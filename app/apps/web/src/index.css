@@ -3612,6 +3612,27 @@ html[data-theme="dark"] {
     container-type: inline-size;
   }
 
+  .request-project-guide {
+    display: flex;
+    flex: 1 0 auto;
+    flex-direction: column;
+  }
+
+  .request-project-guide::before {
+    content: "";
+    flex: 1 0 0;
+  }
+
+  .request-guide-actions {
+    display: flex;
+    flex: 1 0 0;
+    flex-wrap: wrap;
+    align-content: start;
+    align-items: center;
+    justify-content: center;
+    min-height: min-content;
+    column-gap: var(--s2u);
+  }
   .request-heading {
     display: flex;
     flex-direction: column;

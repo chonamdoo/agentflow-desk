@@ -160,21 +160,20 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     >
       <NewSessionHeader project={project} />
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-[var(--s4u)] py-[var(--s6u)] scroll-pb-[var(--s6u)] scroll-thin sm:px-[var(--s6u)]">
-        <div className="request-guide">
-          <NewSessionStarters
-            key={project.id}
-            project={project}
-            lang={lang}
-            supportsSlashCommands={resolved.provider !== null}
-            isComposing={activeComposing}
-            hasConflict={Boolean(start.conflict)}
-            sending={start.sending}
-            blockKind={blockKind}
-            permissionGeneration={capturedGeneration}
-          />
+        <NewSessionStarters
+          key={project.id}
+          project={project}
+          lang={lang}
+          supportsSlashCommands={resolved.provider !== null}
+          isComposing={activeComposing}
+          hasConflict={Boolean(start.conflict)}
+          sending={start.sending}
+          blockKind={blockKind}
+          permissionGeneration={capturedGeneration}
+        >
           <div
             data-testid="new-session-preflight"
-            className="mt-2 flex flex-wrap items-center justify-center gap-2"
+            className="flex min-w-0 flex-wrap items-center justify-center gap-2"
           >
             <span className="chip t-3xs font-mono" data-preflight="location">
               {resolved.workspace === "repo_root"
@@ -218,14 +217,14 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
               onWorkKey={(key) => setWorkKey(projectId, key)}
             />
           </div>
-          <p className="mx-auto max-w-[64ch] text-center text-xs text-[var(--fg3)]">
+          <p className="mx-auto max-w-[64ch] basis-full text-center text-xs text-[var(--fg3)]">
             {project.isGitRepo === false
               ? t("newSession.descRepoRoot")
               : resolved.workspace === "repo_root"
                 ? t("newSession.descProjectFolder")
                 : t("newSession.descWorktree")}
           </p>
-        </div>
+        </NewSessionStarters>
       </div>
       {start.conflict && (
         <div className="mx-auto w-full max-w-[860px] px-3 pb-4 sm:px-6">

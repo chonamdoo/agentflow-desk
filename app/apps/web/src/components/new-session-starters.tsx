@@ -75,6 +75,7 @@ function useBrowserOnline(): boolean {
 }
 
 export function NewSessionStarters({
+  children,
   project,
   lang,
   supportsSlashCommands,
@@ -84,6 +85,7 @@ export function NewSessionStarters({
   blockKind,
   permissionGeneration,
 }: {
+  children: ReactNode;
   project: Project;
   lang: UiLanguage;
   supportsSlashCommands: boolean;
@@ -328,159 +330,165 @@ export function NewSessionStarters({
       ref={mountRef}
       data-testid="new-session-starters"
       aria-label={copy.heading}
-      className="w-full text-left"
+      className="request-guide request-project-guide"
     >
-      {canUndo && (
-        <div
-          role="status"
-          data-testid="starter-undo-banner"
-          className="mb-[var(--s3u)] flex flex-wrap items-center justify-between gap-[var(--s2u)] rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s2)] px-[var(--s4u)] py-[var(--s3u)] text-xs text-[var(--fg2)]"
-        >
-          <span>{copy.undoAppliedNotice}</span>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            data-testid="starter-undo-replace"
-            className="h-11 min-h-11"
-            onClick={handleUndoReplace}
+      <div className="min-w-0 shrink-0 text-left">
+        {canUndo && (
+          <div
+            role="status"
+            data-testid="starter-undo-banner"
+            className="mb-[var(--s3u)] flex flex-wrap items-center justify-between gap-[var(--s2u)] rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s2)] px-[var(--s4u)] py-[var(--s3u)] text-xs text-[var(--fg2)]"
           >
-            <RotateCcw className="size-3.5" />
-            {copy.undoReplace}
-          </Button>
-        </div>
-      )}
-
-      {!showExpandedSurface ? (
-        <div
-          data-testid="new-session-starters-collapsed"
-          className="flex flex-wrap items-center justify-between gap-[var(--s2u)] rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s4u)] shadow-[var(--lift-1)]"
-        >
-          <p className="min-w-0 flex-1 text-xs text-[var(--fg3)]">
-            {hidden ? copy.subheading : copy.collapsedHint}
-          </p>
-          <div className="flex flex-wrap items-center gap-[var(--s2u)]">
+            <span>{copy.undoAppliedNotice}</span>
             <Button
-              ref={guideTriggerRef}
               type="button"
               variant="outline"
               size="sm"
-              data-testid="starter-collapsed-guide"
-              aria-expanded={guideOpen}
+              data-testid="starter-undo-replace"
               className="h-11 min-h-11"
-              onClick={() => setGuideOpen((open) => !open)}
+              onClick={handleUndoReplace}
             >
-              <BookOpen className="size-3.5" />
-              {guideOpen ? copy.guideClose : copy.guideCardTitle}
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              data-testid="starter-reopen"
-              className="h-11 min-h-11 text-[var(--fg2)]"
-              onClick={() => {
-                setHidden(false);
-                setExpandedSignature(collapseSignature);
-              }}
-            >
-              <Sparkles className="size-3.5" />
-              {copy.showStarters}
+              <RotateCcw className="size-3.5" />
+              {copy.undoReplace}
             </Button>
           </div>
-        </div>
-      ) : (
-        <div data-testid="new-session-starters-panel">
-          <RequestHeading title={copy.heading} />
-          {lastFailure && (
-            <Link
-              to="/sessions/$sessionId"
-              params={{ sessionId: lastFailure.id }}
-              className="mt-4 flex min-h-11 items-center gap-3 rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)] px-4 py-3"
-            >
-              <AlertCircle className="size-5 shrink-0 text-[var(--needs)]" />
-              <span className="min-w-0 flex-1 truncate">
-                {lastFailure.title || lastFailure.purpose}
-              </span>
-              <span className="text-sm text-[var(--fg3)]">{copy.previousFailure}</span>
-            </Link>
-          )}
-          {blockKind && (
-            <div
-              role="status"
-              data-testid="starter-blocked-note"
-              data-block-kind={blockKind}
-              className="mt-[var(--s3u)] flex items-start gap-[var(--s2u)] rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--needs)_35%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,var(--s2))] px-[var(--s4u)] py-[var(--s3u)] text-xs text-[var(--fg)]"
-            >
-              <Lock className="size-4 shrink-0 text-[var(--needs)]" />
-              <span className="min-w-0 break-words leading-relaxed">
-                {copy.blockNotices[blockKind]}
-              </span>
-            </div>
-          )}
+        )}
 
-          {issueNoticeText && (
-            <div
-              role="status"
-              data-testid="starter-issue-status"
-              data-issue-status={issueNoticeKind}
-              className="mt-[var(--s3u)] flex items-start gap-[var(--s2u)] rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s2)] px-[var(--s4u)] py-[var(--s3u)] text-xs text-[var(--fg3)]"
-            >
-              {issueNoticeKind === "offline" ? (
-                <WifiOff className="size-4 shrink-0 text-[var(--fg3)]" />
-              ) : (
-                <AlertCircle className="size-4 shrink-0 text-[var(--fg3)]" />
-              )}
-              <span className="min-w-0 break-words leading-relaxed">{issueNoticeText}</span>
+        {!showExpandedSurface ? (
+          <div
+            data-testid="new-session-starters-collapsed"
+            className="flex flex-wrap items-center justify-between gap-[var(--s2u)] rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s4u)] shadow-[var(--lift-1)]"
+          >
+            <p className="min-w-0 flex-1 text-xs text-[var(--fg3)]">
+              {hidden ? copy.subheading : copy.collapsedHint}
+            </p>
+            <div className="flex flex-wrap items-center gap-[var(--s2u)]">
+              <Button
+                ref={guideTriggerRef}
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="starter-collapsed-guide"
+                aria-expanded={guideOpen}
+                className="h-11 min-h-11"
+                onClick={() => setGuideOpen((open) => !open)}
+              >
+                <BookOpen className="size-3.5" />
+                {guideOpen ? copy.guideClose : copy.guideCardTitle}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                data-testid="starter-reopen"
+                className="h-11 min-h-11 text-[var(--fg2)]"
+                onClick={() => {
+                  setHidden(false);
+                  setExpandedSignature(collapseSignature);
+                }}
+              >
+                <Sparkles className="size-3.5" />
+                {copy.showStarters}
+              </Button>
             </div>
-          )}
-
-          <div data-testid="starter-examples-section">
-            <fieldset
-              className="request-grid min-w-0"
-              data-testid="starter-examples-grid"
-              aria-label={copy.examplesSectionTitle}
-            >
-              {copy.examples.map((example, index) => (
-                <RequestExample
-                  key={example.id}
-                  data-testid={`starter-card-${example.id}`}
-                  icon={exampleIcons[example.id]}
-                  disabled={!canFillDraft}
-                  onClick={() => requestStarterFill(example.prompt)}
-                  className={cn(!mobileExpanded && index >= 2 && "hidden sm:flex")}
-                >
-                  {example.title}
-                </RequestExample>
-              ))}
-            </fieldset>
-            <p className="request-hint">{copy.subheading}</p>
-            {remainingMobileCount > 0 && (
-              <div className="mt-[var(--s3u)] sm:hidden">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  data-testid="starter-expand-mobile"
-                  aria-expanded={mobileExpanded}
-                  className="h-11 min-h-11 w-full justify-center"
-                  onClick={() => setMobileExpanded((prev) => !prev)}
-                >
-                  {mobileExpanded ? (
-                    <>
-                      <ChevronUp className="size-4" />
-                      {copy.showLessCards}
-                    </>
-                  ) : (
-                    <>
-                      <ChevronDown className="size-4" />
-                      {copy.showMoreCards(remainingMobileCount)}
-                    </>
-                  )}
-                </Button>
+          </div>
+        ) : (
+          <div data-testid="new-session-starters-panel">
+            <RequestHeading title={copy.heading} />
+            {lastFailure && (
+              <Link
+                to="/sessions/$sessionId"
+                params={{ sessionId: lastFailure.id }}
+                className="mt-4 flex min-h-11 items-center gap-3 rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)] px-4 py-3"
+              >
+                <AlertCircle className="size-5 shrink-0 text-[var(--needs)]" />
+                <span className="min-w-0 flex-1 truncate">
+                  {lastFailure.title || lastFailure.purpose}
+                </span>
+                <span className="text-sm text-[var(--fg3)]">{copy.previousFailure}</span>
+              </Link>
+            )}
+            {blockKind && (
+              <div
+                role="status"
+                data-testid="starter-blocked-note"
+                data-block-kind={blockKind}
+                className="mt-[var(--s3u)] flex items-start gap-[var(--s2u)] rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--needs)_35%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,var(--s2))] px-[var(--s4u)] py-[var(--s3u)] text-xs text-[var(--fg)]"
+              >
+                <Lock className="size-4 shrink-0 text-[var(--needs)]" />
+                <span className="min-w-0 break-words leading-relaxed">
+                  {copy.blockNotices[blockKind]}
+                </span>
               </div>
             )}
+
+            {issueNoticeText && (
+              <div
+                role="status"
+                data-testid="starter-issue-status"
+                data-issue-status={issueNoticeKind}
+                className="mt-[var(--s3u)] flex items-start gap-[var(--s2u)] rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s2)] px-[var(--s4u)] py-[var(--s3u)] text-xs text-[var(--fg3)]"
+              >
+                {issueNoticeKind === "offline" ? (
+                  <WifiOff className="size-4 shrink-0 text-[var(--fg3)]" />
+                ) : (
+                  <AlertCircle className="size-4 shrink-0 text-[var(--fg3)]" />
+                )}
+                <span className="min-w-0 break-words leading-relaxed">{issueNoticeText}</span>
+              </div>
+            )}
+
+            <div data-testid="starter-examples-section">
+              <fieldset
+                className="request-grid min-w-0"
+                data-testid="starter-examples-grid"
+                aria-label={copy.examplesSectionTitle}
+              >
+                {copy.examples.map((example, index) => (
+                  <RequestExample
+                    key={example.id}
+                    data-testid={`starter-card-${example.id}`}
+                    icon={exampleIcons[example.id]}
+                    disabled={!canFillDraft}
+                    onClick={() => requestStarterFill(example.prompt)}
+                    className={cn(!mobileExpanded && index >= 2 && "hidden sm:flex")}
+                  >
+                    {example.title}
+                  </RequestExample>
+                ))}
+              </fieldset>
+              <p className="request-hint">{copy.subheading}</p>
+              {remainingMobileCount > 0 && (
+                <div className="mt-[var(--s3u)] sm:hidden">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid="starter-expand-mobile"
+                    aria-expanded={mobileExpanded}
+                    className="h-11 min-h-11 w-full justify-center"
+                    onClick={() => setMobileExpanded((prev) => !prev)}
+                  >
+                    {mobileExpanded ? (
+                      <>
+                        <ChevronUp className="size-4" />
+                        {copy.showLessCards}
+                      </>
+                    ) : (
+                      <>
+                        <ChevronDown className="size-4" />
+                        {copy.showMoreCards(remainingMobileCount)}
+                      </>
+                    )}
+                  </Button>
+                </div>
+              )}
+            </div>
           </div>
+        )}
+      </div>
+      <div className="request-guide-actions">
+        {showExpandedSurface && (
           <div className="flex flex-wrap items-center justify-center text-[var(--fg3)]">
             <Button
               ref={guideTriggerRef}
@@ -510,41 +518,41 @@ export function NewSessionStarters({
               {copy.hideStarters}
             </Button>
           </div>
-        </div>
-      )}
-
-      {guideOpen && (
-        <section
-          data-testid="new-session-guide"
-          aria-label={copy.guideTitle}
-          className="mt-[var(--s3u)] rounded-[var(--r-xl)] border border-[var(--line-2)] bg-[var(--s2)] p-[var(--s4u)] text-left shadow-[var(--lift-1)]"
-        >
-          <div className="flex items-center justify-between gap-[var(--s2u)]">
-            <h4 className="t-title text-[var(--fg)]">{copy.guideTitle}</h4>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              data-testid="starter-guide-close"
-              className="h-11 min-h-11"
-              onClick={handleCloseGuide}
-            >
-              {copy.guideClose}
-            </Button>
-          </div>
-          <ol className="mt-[var(--s3u)] flex flex-col gap-[var(--s2u)] text-xs leading-relaxed text-[var(--fg2)]">
-            {copy.guideSteps.map((step) => (
-              <li key={step}>{step}</li>
-            ))}
-          </ol>
-          <div className="mt-[var(--s3u)] flex flex-col gap-[var(--s2u)] border-t border-[var(--line)] pt-[var(--s3u)] text-xs text-[var(--fg3)]">
-            <p data-testid="starter-guide-at">{copy.guideAtHint}</p>
-            <p data-testid="starter-guide-slash">
-              {supportsSlashCommands ? copy.guideSlashHint : copy.guideSlashUnavailable}
-            </p>
-          </div>
-        </section>
-      )}
+        )}
+        {children}
+        {guideOpen && (
+          <section
+            data-testid="new-session-guide"
+            aria-label={copy.guideTitle}
+            className="mt-[var(--s3u)] rounded-[var(--r-xl)] border border-[var(--line-2)] bg-[var(--s2)] p-[var(--s4u)] text-left shadow-[var(--lift-1)]"
+          >
+            <div className="flex items-center justify-between gap-[var(--s2u)]">
+              <h4 className="t-title text-[var(--fg)]">{copy.guideTitle}</h4>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                data-testid="starter-guide-close"
+                className="h-11 min-h-11"
+                onClick={handleCloseGuide}
+              >
+                {copy.guideClose}
+              </Button>
+            </div>
+            <ol className="mt-[var(--s3u)] flex flex-col gap-[var(--s2u)] text-xs leading-relaxed text-[var(--fg2)]">
+              {copy.guideSteps.map((step) => (
+                <li key={step}>{step}</li>
+              ))}
+            </ol>
+            <div className="mt-[var(--s3u)] flex flex-col gap-[var(--s2u)] border-t border-[var(--line)] pt-[var(--s3u)] text-xs text-[var(--fg3)]">
+              <p data-testid="starter-guide-at">{copy.guideAtHint}</p>
+              <p data-testid="starter-guide-slash">
+                {supportsSlashCommands ? copy.guideSlashHint : copy.guideSlashUnavailable}
+              </p>
+            </div>
+          </section>
+        )}
+      </div>
 
       <AlertDialog
         open={visiblePendingChoice !== null}
