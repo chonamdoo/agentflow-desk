@@ -478,6 +478,40 @@ impl DeskDb {
         Ok(updated)
     }
 
+    pub fn expire_unconsumed_session_tool_approval(
+        &self,
+        approval_id: &str,
+        reason: &str,
+        now_rfc3339: &str,
+    ) -> Result<Option<SessionToolApprovalRecord>, DbError> {
+        let approval_id = approval_id.trim();
+        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        self.touch_access_time();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE session_tool_approvals \
+             SET status = ?1, decision = ?2, decision_reason = ?3, \
+                 decided_by = 'system:stop', decided_at = ?4 \
+             WHERE approval_id = ?5 AND status IN (?6, ?7) AND consumed_at IS NULL",
+            params![
+                TOOL_APPROVAL_STATUS_EXPIRED,
+                TOOL_APPROVAL_DECISION_DENY,
+                reason.trim(),
+                now_rfc3339,
+                approval_id,
+                TOOL_APPROVAL_STATUS_PENDING,
+                TOOL_APPROVAL_STATUS_APPROVED,
+            ],
+        )?;
+        let updated = if changed == 1 {
+            select_by_id(&tx, approval_id)?
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(updated)
+    }
+
     pub fn expire_pending_session_tool_approvals_for_turn(
         &self,
         session_id: &str,
@@ -528,6 +562,96 @@ impl DeskDb {
                 expired.push(rec);
             }
         }
+        tx.commit()?;
+        Ok(expired)
+    }
+}
+
+pub(crate) fn session_tool_approval_resolved_event_payload(
+    rec: &SessionToolApprovalRecord,
+) -> Value {
+    json!({
+        "approvalId": rec.approval_id,
+        "sessionId": rec.session_id,
+        "turnId": rec.turn_id,
+        "provider": rec.provider,
+        "requestId": rec.request_id,
+        "toolName": rec.tool_name,
+        "riskLevel": rec.risk_level,
+        "mobileApprovable": rec.mobile_approvable,
+        "actionHash": rec.action_hash,
+        "status": rec.status,
+        "decision": rec.decision,
+        "reason": rec.decision_reason,
+        "decidedBy": rec.decided_by,
+        "decidedAt": rec.decided_at,
+    })
+}
+
+pub(crate) fn expire_pending_session_tool_approvals_on_conn(
+    conn: &Connection,
+    non_af_only: bool,
+    reason: &str,
+    now_rfc3339: &str,
+) -> Result<Vec<SessionToolApprovalRecord>, DbError> {
+    let mut candidates = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT approval_id, session_id FROM session_tool_approvals \
+             WHERE status IN (?1, ?2) AND consumed_at IS NULL",
+        )?;
+        let rows = stmt.query_map(
+            params![TOOL_APPROVAL_STATUS_PENDING, TOOL_APPROVAL_STATUS_APPROVED],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )?;
+        for item in rows {
+            candidates.push(item?);
+        }
+    }
+    let mut expired = Vec::new();
+    for (aid, sid) in candidates {
+        if non_af_only
+            && let Ok(sess) = crate::read::get_session_on_conn(conn, &sid)
+            && sess.is_af_bound()
+        {
+            continue;
+        }
+        let changed = conn.execute(
+            "UPDATE session_tool_approvals \
+             SET status = ?1, decision = ?2, decision_reason = ?3, \
+                 decided_by = 'system:stop', decided_at = ?4 \
+             WHERE approval_id = ?5 AND status IN (?6, ?7) AND consumed_at IS NULL",
+            params![
+                TOOL_APPROVAL_STATUS_EXPIRED,
+                TOOL_APPROVAL_DECISION_DENY,
+                reason.trim(),
+                now_rfc3339,
+                aid,
+                TOOL_APPROVAL_STATUS_PENDING,
+                TOOL_APPROVAL_STATUS_APPROVED,
+            ],
+        )?;
+        if changed == 1
+            && let Some(rec) = select_by_id(conn, &aid)?
+        {
+            expired.push(rec);
+        }
+    }
+    Ok(expired)
+}
+
+impl DeskDb {
+    pub fn expire_pending_session_tool_approvals(
+        &self,
+        non_af_only: bool,
+        reason: &str,
+        now_rfc3339: &str,
+    ) -> Result<Vec<SessionToolApprovalRecord>, DbError> {
+        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        self.touch_access_time();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let expired =
+            expire_pending_session_tool_approvals_on_conn(&tx, non_af_only, reason, now_rfc3339)?;
         tx.commit()?;
         Ok(expired)
     }

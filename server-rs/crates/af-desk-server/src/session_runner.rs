@@ -2770,6 +2770,15 @@ async fn drain_next_queued_turn(
     data_dir: &Path,
     session_id: &str,
 ) {
+    let drain_host_mode = state.current_host_mode();
+    let stop_blocked = run_db(db, move |d| {
+        Ok(crate::policy_shadow::enforce_stop_policy(d, drain_host_mode, false, false).is_err())
+    })
+    .await
+    .unwrap_or(true);
+    if stop_blocked {
+        return;
+    }
     let next_queued = match retry_queue_drain_db(
         session_id,
         "next_queued_session_turn",
@@ -6405,6 +6414,7 @@ struct GatedSessionAttemptCtx<'a> {
     thread_id: &'a str,
     turn_id: &'a str,
     session_af_bound: bool,
+    authorized_estop_epoch: i64,
     provider_label: &'a str,
     requested_model: Option<&'a str>,
     requested_account: Option<&'a str>,
@@ -6440,10 +6450,16 @@ async fn run_gated_session_turn_attempt(
     let gate_account = ctx.requested_account.map(ToString::to_string);
     let gate_sid = ctx.session_id.to_string();
     let gate_provenance = ctx.provenance;
+    let gate_authorized_estop_epoch = ctx.authorized_estop_epoch;
     let gate_cli_cwd = cli.cwd.clone();
     let policy_check = run_db(ctx.db, move |d| {
         let fresh_session = d.get_session(&gate_sid)?;
-        let fresh_settings = read_settings_json(&gate_data_dir);
+        let fresh_settings = crate::policy_shadow::seed_provider_policy_logged(
+            d,
+            &gate_data_dir,
+            "session_turn_attempt",
+        )
+        .unwrap_or_else(|| read_settings_json(&gate_data_dir));
         let fresh_raw = resolve_raw_session_autonomy_on_db(d, &fresh_settings, &fresh_session);
         let fresh_autonomy = crate::policy_shadow::build_session_autonomy_input(
             d,
@@ -6464,13 +6480,25 @@ async fn run_gated_session_turn_attempt(
         {
             write_targets.push_path(gate_cli_cwd);
         }
-        Ok(crate::policy_shadow::enforce_provider_policy(
-            crate::policy_shadow::ProviderPolicyParams {
-                db: d,
+        let (estop_now, _, epoch_now) = d.get_estop_state()?;
+        let estop_fenced =
+            estop_now || (!fresh_session.is_af_bound() && epoch_now != gate_authorized_estop_epoch);
+        let (scope_paused, project_paused) =
+            crate::policy_shadow::resolve_unattended_automation_stop_flags(
+                d,
+                &gate_data_dir,
+                &fresh_session,
+                gate_provenance,
+            );
+        Ok(crate::policy_shadow::enforce_provider_policy_with_stop(
+            crate::policy_shadow::ProviderPolicyStopParams {
+                stop: af_protocol::policy::StopInput {
+                    host_mode,
+                    estop: estop_fenced,
+                    scope_paused,
+                    project_paused,
+                },
                 data_dir: &gate_data_dir,
-                host_mode,
-                scope_paused: false,
-                project_paused: false,
                 requested_provider: &gate_provider,
                 requested_model: gate_model.as_deref(),
                 requested_account: gate_account.as_deref(),
@@ -7558,12 +7586,25 @@ pub fn spawn_session_turn_with_provenance(
     mut params: SpawnTurnParams,
     mut provenance: crate::policy_shadow::TurnProvenance,
 ) {
-    if let Err(reason) = crate::policy_shadow::enforce_stop_policy(
-        &params.db,
-        params.state.current_host_mode(),
-        false,
-        false,
-    ) {
+    let (estop_active, authorized_estop_epoch) = match params.db.get_estop_state() {
+        Ok((active, _, epoch)) => (active, epoch),
+        Err(_) => (true, -1),
+    };
+    let (initial_scope_paused, initial_project_paused) =
+        crate::policy_shadow::resolve_unattended_automation_stop_flags(
+            &params.db,
+            &params.data_dir,
+            &params.session,
+            provenance,
+        );
+    if let Err(reason) =
+        crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
+            host_mode: params.state.current_host_mode(),
+            estop: estop_active,
+            scope_paused: initial_scope_paused,
+            project_paused: initial_project_paused,
+        })
+    {
         if let Err(err) = params.db.append_session_turn_message(
             &params.session.id,
             "interrupt",
@@ -7687,6 +7728,43 @@ pub fn spawn_session_turn_with_provenance(
                 af_bound: params.session.is_af_bound(),
             },
         );
+    }
+
+    let post_register_estop_blocked = match params.db.get_estop_state() {
+        Ok((active, _, epoch_now)) => {
+            active || (!params.session.is_af_bound() && epoch_now != authorized_estop_epoch)
+        }
+        Err(_) => true,
+    };
+    if post_register_estop_blocked {
+        {
+            let mut guard = params
+                .state
+                .active_turns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard
+                .get(&params.session.id)
+                .is_some_and(|h| h.turn_id == params.turn_id)
+            {
+                guard.remove(&params.session.id);
+            }
+        }
+        let reason = af_protocol::policy::PolicyDenyReason::EstopActive;
+        let _ = params.db.append_session_turn_message(
+            &params.session.id,
+            "interrupt",
+            &json!({
+                "reason": reason.as_str(),
+                "message": crate::policy_shadow::stop_deny_message(reason),
+            }),
+            TurnOrigin::Host,
+        );
+        params.state.clear_queued_turn_wakes(&params.session.id);
+        crate::policy_shadow::clear_queued_turn_provenance_db(&params.db, &params.session.id);
+        let (db, realtime) = (params.db, params.realtime);
+        tokio::spawn(async move { sync_db_events_and_notify(&db, &realtime).await });
+        return;
     }
 
     tokio::spawn(async move {
@@ -7825,13 +7903,25 @@ pub fn spawn_session_turn_with_provenance(
                 &policy_session,
                 &autonomy_input,
             );
-            let enforced = crate::policy_shadow::enforce_provider_policy(
-                crate::policy_shadow::ProviderPolicyParams {
-                    db: d,
+            let (estop_now, _, epoch_now) = d.get_estop_state()?;
+            let estop_fenced =
+                estop_now || (!policy_session.is_af_bound() && epoch_now != authorized_estop_epoch);
+            let (scope_paused, project_paused) =
+                crate::policy_shadow::resolve_unattended_automation_stop_flags(
+                    d,
+                    &policy_data_dir,
+                    &policy_session,
+                    provenance,
+                );
+            let enforced = crate::policy_shadow::enforce_provider_policy_with_stop(
+                crate::policy_shadow::ProviderPolicyStopParams {
+                    stop: af_protocol::policy::StopInput {
+                        host_mode: policy_host_mode,
+                        estop: estop_fenced,
+                        scope_paused,
+                        project_paused,
+                    },
                     data_dir: &policy_data_dir,
-                    host_mode: policy_host_mode,
-                    scope_paused: false,
-                    project_paused: false,
                     requested_provider: &policy_provider,
                     requested_model: policy_session.model.as_deref(),
                     requested_account: policy_session.account_id.as_deref(),
@@ -8523,6 +8613,7 @@ pub fn spawn_session_turn_with_provenance(
             thread_id: turn.thread_id,
             turn_id: &turn_id,
             session_af_bound: session.is_af_bound(),
+            authorized_estop_epoch,
             provider_label: provider.id(),
             requested_model: effective_session_model.as_deref(),
             requested_account: resolved_account_id.as_deref(),
@@ -8623,13 +8714,28 @@ pub fn spawn_session_turn_with_provenance(
                 Ok(()) | Err(oneshot::error::TryRecvError::Closed)
             );
             let reseed_host_mode = state.current_host_mode();
+            let reseed_data_dir = data_dir.clone();
+            let reseed_session_check = session.clone();
             let stop_active = crate::policy_shadow::enforce_stop_run_db_result(
                 run_db(&db, move |d| {
-                    Ok(crate::policy_shadow::enforce_stop_policy(
-                        d,
-                        reseed_host_mode,
-                        false,
-                        false,
+                    let (estop_now, _, epoch_now) = d.get_estop_state()?;
+                    let estop_fenced = estop_now
+                        || (!reseed_session_check.is_af_bound()
+                            && epoch_now != authorized_estop_epoch);
+                    let (scope_paused, project_paused) =
+                        crate::policy_shadow::resolve_unattended_automation_retry_stop_flags(
+                            d,
+                            &reseed_data_dir,
+                            &reseed_session_check,
+                            provenance,
+                        );
+                    Ok(crate::policy_shadow::enforce_stop_with_input(
+                        af_protocol::policy::StopInput {
+                            host_mode: reseed_host_mode,
+                            estop: estop_fenced,
+                            scope_paused,
+                            project_paused,
+                        },
                     ))
                 })
                 .await,
@@ -9739,15 +9845,19 @@ async fn maybe_schedule_usage_limit_auto_retry(
             .unwrap_or(Duration::ZERO),
     };
     let (sid_check, tid_check) = (session_id.to_string(), failed_turn_id.to_string());
-    if !run_db(db, move |d| {
-        is_eligible_for_usage_limit_retry(d, &sid_check, &tid_check)
+    let Ok((true, scheduled_estop_epoch)) = run_db(db, move |d| {
+        let (estop_now, _, estop_epoch) = d.get_estop_state()?;
+        if estop_now {
+            return Ok((false, estop_epoch));
+        }
+        let eligible = is_eligible_for_usage_limit_retry(d, &sid_check, &tid_check)?;
+        Ok((eligible, estop_epoch))
     })
     .await
-    .unwrap_or(false)
-    {
+    else {
         return;
-    }
-    let epoch = state.current_session_limit_retry_epoch(session_id);
+    };
+    let epoch = state.register_session_limit_retry_epoch(session_id);
     let (db_c, state_c, realtime_c, data_dir_c) = (
         Arc::clone(db),
         Arc::clone(state),
@@ -9811,15 +9921,31 @@ async fn maybe_schedule_usage_limit_auto_retry(
             let write_targets =
                 crate::policy_shadow::resolve_session_write_targets_on_db(d, &current, &autonomy);
             let af_bound = current.is_af_bound();
+            let (estop_now, _, epoch_now) = d.get_estop_state()?;
+            let estop_fenced = estop_now || (!af_bound && epoch_now != scheduled_estop_epoch);
+            let (scope_paused, project_paused) =
+                crate::policy_shadow::resolve_unattended_automation_retry_stop_flags(
+                    d,
+                    &retry_data_dir,
+                    &current,
+                    retry_provenance,
+                );
+            crate::policy_shadow::seed_provider_policy_logged(
+                d,
+                &retry_data_dir,
+                "usage_limit_retry",
+            );
             Ok((
                 af_bound,
-                crate::policy_shadow::enforce_provider_policy(
-                    crate::policy_shadow::ProviderPolicyParams {
-                        db: d,
+                crate::policy_shadow::enforce_provider_policy_with_stop(
+                    crate::policy_shadow::ProviderPolicyStopParams {
+                        stop: af_protocol::policy::StopInput {
+                            host_mode: host_mode_retry,
+                            estop: estop_fenced,
+                            scope_paused,
+                            project_paused,
+                        },
                         data_dir: &retry_data_dir,
-                        host_mode: host_mode_retry,
-                        scope_paused: false,
-                        project_paused: false,
                         requested_provider: &current.provider,
                         requested_model: current.model.as_deref(),
                         requested_account: current.account_id.as_deref(),

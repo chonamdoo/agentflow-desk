@@ -263,7 +263,8 @@ impl TurnToolApprovalContext {
             created_at.clone(),
             expires_at.clone(),
         );
-        let created = match run_db(&self.db, move |d| {
+        let (created, created_estop_epoch) = match run_db(&self.db, move |d| {
+            let (_, _, created_estop_epoch) = d.get_estop_state()?;
             let rec = d.create_session_tool_approval(&CreateSessionToolApprovalInput {
                 approval_id: &aid_c,
                 session_id: &sid_c,
@@ -279,11 +280,11 @@ impl TurnToolApprovalContext {
             })?;
             let payload = approval_requested_event_payload(&rec);
             d.append_event(Some(&sid_c), "session.tool_approval.requested", &payload)?;
-            Ok(rec)
+            Ok((rec, created_estop_epoch))
         })
         .await
         {
-            Ok(rec) => rec,
+            Ok(pair) => pair,
             Err(_) => {
                 self.broker.remove_waiter(&approval_id);
                 return ToolApprovalVerdict::Deny {
@@ -331,6 +332,22 @@ impl TurnToolApprovalContext {
             action_hash,
         );
         let now_rfc = Utc::now().to_rfc3339();
+        let sid_stop = self.session_id.clone();
+        let estop_blocked = run_db(&self.db, move |d| {
+            let af_bound = d
+                .get_session(&sid_stop)
+                .map(|s| s.is_af_bound())
+                .unwrap_or(false);
+            let (estop_now, _, epoch_now) = d.get_estop_state()?;
+            Ok(!af_bound && (estop_now || epoch_now != created_estop_epoch))
+        })
+        .await
+        .unwrap_or(true);
+        if estop_blocked {
+            self.expire_unconsumed_and_notify(&created.approval_id, "estop_active")
+                .await;
+            return ToolApprovalVerdict::Cancelled;
+        }
         match run_db(&self.db, move |d| {
             d.consume_approved_session_tool_action(&ConsumeSessionToolApprovalInput {
                 approval_id: &aid_k,
@@ -391,6 +408,25 @@ impl TurnToolApprovalContext {
         let now_rfc = Utc::now().to_rfc3339();
         let expired = run_db(&self.db, move |d| {
             let rec = d.expire_session_tool_approval(&aid, &reason_owned, &now_rfc)?;
+            if let Some(ref updated) = rec {
+                let payload = approval_resolved_event_payload(updated);
+                d.append_event(Some(&sid), "session.tool_approval.resolved", &payload)?;
+            }
+            Ok(rec.is_some())
+        })
+        .await;
+        if matches!(expired, Ok(true)) {
+            sync_db_events_and_notify(&self.db, &self.realtime).await;
+        }
+    }
+
+    async fn expire_unconsumed_and_notify(&self, approval_id: &str, reason: &str) {
+        let aid = approval_id.to_string();
+        let reason_owned = reason.to_string();
+        let sid = self.session_id.clone();
+        let now_rfc = Utc::now().to_rfc3339();
+        let expired = run_db(&self.db, move |d| {
+            let rec = d.expire_unconsumed_session_tool_approval(&aid, &reason_owned, &now_rfc)?;
             if let Some(ref updated) = rec {
                 let payload = approval_resolved_event_payload(updated);
                 d.append_event(Some(&sid), "session.tool_approval.resolved", &payload)?;
@@ -1016,6 +1052,27 @@ async fn handle_decision(
     }
     if let Err((code, msg)) = check_actor_can_decide(ctx.actor, decision, existing.risk_level) {
         return ctx.err(StatusCode::FORBIDDEN, code, &msg);
+    }
+
+    if decision == TOOL_APPROVAL_DECISION_APPROVE {
+        let host_mode = ctx.host_state.current_mode();
+        let sid_stop = existing.session_id.clone();
+        let stop_check = run_db(ctx.db, move |d| {
+            let af_bound = d
+                .get_session(&sid_stop)
+                .map(|s| s.is_af_bound())
+                .unwrap_or(false);
+            if af_bound && host_mode == crate::config::HostMode::Normal {
+                return Ok(Ok(()));
+            }
+            Ok(crate::policy_shadow::enforce_stop_policy(
+                d, host_mode, false, false,
+            ))
+        })
+        .await;
+        if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+            return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
+        }
     }
 
     let (aid_u, sid_u, hash_u, dec_u, actor_u, now_rfc) = (

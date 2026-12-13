@@ -238,6 +238,19 @@ async fn handle_summarize_new_chain(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
+    if starter_prompt.is_some() {
+        let host_mode = ctx.host_state.current_mode();
+        let stop_check = run_db(ctx.db, move |db| {
+            Ok(crate::policy_shadow::enforce_stop_policy(
+                db, host_mode, false, false,
+            ))
+        })
+        .await;
+        if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+            return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
+        }
+    }
+
     if !stop_active && has_blocking_active_room_run(ctx.db, ctx.state, room_id).await {
         return ctx.err(
             StatusCode::CONFLICT,
@@ -339,6 +352,16 @@ async fn handle_room_queue(
             })
         }
         (&Method::POST, None) => {
+            let host_mode = ctx.host_state.current_mode();
+            let stop_check = run_db(ctx.db, move |db| {
+                Ok(crate::policy_shadow::enforce_stop_policy(
+                    db, host_mode, false, false,
+                ))
+            })
+            .await;
+            if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+                return Some(stop_err.http_response(ctx.csp_host, ctx.skip_csp));
+            }
             let body = match ctx.parse_json() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),

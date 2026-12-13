@@ -2135,9 +2135,12 @@ impl DeskDb {
         })
     }
 
-    /// Toggles Desk emergency stop and monotonically increments `estop_epoch` within the same write transaction.
-    pub fn set_estop(&self, enabled: bool) -> Result<Value, DbError> {
+    pub fn set_estop_with_expired_approvals(
+        &self,
+        enabled: bool,
+    ) -> Result<(Value, Vec<String>), DbError> {
         let now = now_millis();
+        let now_rfc = chrono::Utc::now().to_rfc3339();
         let val = if enabled { "true" } else { "false" };
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -2152,21 +2155,54 @@ impl DeskDb {
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                     params![next_epoch.to_string(), now],
                 )?;
+                let mut expired_tool_approval_ids = Vec::new();
                 if enabled {
-                    let _ = tx.execute(
+                    tx.execute(
                         "UPDATE bots SET state = 'estopped', updated_at = ?1 WHERE state = 'active'",
                         [now],
-                    );
-                    let _ = tx.execute(
+                    )?;
+                    tx.execute(
                         "UPDATE bot_runs SET state = 'ESTOPPED', updated_at = ?1, finished_at = COALESCE(finished_at, ?1) \
                          WHERE state IN ('QUEUED','PRECHECK','RUNNING','WAITING_APPROVAL','WAITING_HUMAN_WALL','WAITING_DELEGATION')",
                         [now],
-                    );
+                    )?;
+                    tx.execute(
+                        "UPDATE bot_approvals SET status = 'void' WHERE status IN ('pending', 'approved')",
+                        [],
+                    )?;
+                    tx.execute(
+                        "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?1 WHERE status = 'waiting'",
+                        [now],
+                    )?;
+                    tx.execute(
+                        "UPDATE outbound_send_approvals SET status = 'rejected' WHERE status = 'pending'",
+                        [],
+                    )?;
+                    let expired_rows =
+                        crate::session_tool_approvals::expire_pending_session_tool_approvals_on_conn(
+                            tx,
+                            true,
+                            "estop_active",
+                            &now_rfc,
+                        )?;
+                    for rec in &expired_rows {
+                        let payload =
+                            crate::session_tool_approvals::session_tool_approval_resolved_event_payload(
+                                rec,
+                            );
+                        append_event_on_conn(
+                            tx,
+                            Some(&rec.session_id),
+                            "session.tool_approval.resolved",
+                            &payload,
+                        )?;
+                        expired_tool_approval_ids.push(rec.approval_id.clone());
+                    }
                 } else {
-                    let _ = tx.execute(
+                    tx.execute(
                         "UPDATE bots SET state = 'active', updated_at = ?1 WHERE state = 'estopped'",
                         [now],
-                    );
+                    )?;
                 }
                 let seq = append_event_on_conn(
                     tx,
@@ -2185,16 +2221,25 @@ impl DeskDb {
                         estop: Some(enabled),
                     },
                 )?;
-                Ok(json!({
-                    "ok": true,
-                    "estop": enabled,
-                    "active": enabled,
-                    "estopEpoch": next_epoch,
-                    "updatedAt": now,
-                    "seq": seq,
-                }))
+                Ok((
+                    json!({
+                        "ok": true,
+                        "estop": enabled,
+                        "active": enabled,
+                        "estopEpoch": next_epoch,
+                        "updatedAt": now,
+                        "seq": seq,
+                    }),
+                    expired_tool_approval_ids,
+                ))
             })
         })
+    }
+
+    /// Toggles Desk emergency stop and monotonically increments `estop_epoch` within the same write transaction.
+    pub fn set_estop(&self, enabled: bool) -> Result<Value, DbError> {
+        self.set_estop_with_expired_approvals(enabled)
+            .map(|(v, _)| v)
     }
 
     pub fn create_bot(&self, input: &Value) -> Result<Value, DbError> {
@@ -2334,6 +2379,12 @@ impl DeskDb {
         let wants_workspace_write = settings.write_mode == Some(Some("workspace_write"));
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if state == "active" && is_estop_on_conn(tx)? {
+                    return Err(DbError::Forbidden {
+                        code: "estop_active",
+                        message: "Desk emergency stop is active.".to_string(),
+                    });
+                }
                 if exec_host_patch.is_some()
                     && let Some(ref host_id) = exec_host_id
                 {
@@ -2376,6 +2427,13 @@ impl DeskDb {
                     "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
                     [&bid],
                 )?;
+                if state != "active" {
+                    tx.execute(
+                        "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?2 \
+                         WHERE bot_id = ?1 AND status = 'waiting'",
+                        params![bid, now],
+                    )?;
+                }
                 settings.persist(tx, &bid, now)?;
                 let touches_write_mode =
                     patch.get("writeMode").is_some() || patch.get("write_mode").is_some();
@@ -2537,6 +2595,36 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
+                let tx_bot = get_bot_on_conn(tx, &bid)?;
+                let tx_bot_state = tx_bot
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("active");
+                if tx_bot_state == "archived" {
+                    return Err(DbError::Conflict {
+                        code: "bot_archived",
+                        message: format!("Bot {bid} is archived"),
+                    });
+                }
+                if let Some(reason) =
+                    af_protocol::policy::stop_decision(&af_protocol::policy::StopInput {
+                        host_mode: af_protocol::HostMode::Normal,
+                        estop: tx_bot_state.eq_ignore_ascii_case("estopped"),
+                        scope_paused: tx_bot_state.eq_ignore_ascii_case("paused"),
+                        project_paused: false,
+                    })
+                {
+                    return Err(match reason {
+                        af_protocol::policy::PolicyDenyReason::EstopActive => DbError::Forbidden {
+                            code: reason.as_str(),
+                            message: format!("Bot {bid} is estopped"),
+                        },
+                        _ => DbError::Conflict {
+                            code: reason.as_str(),
+                            message: format!("Bot {bid} is paused"),
+                        },
+                    });
+                }
                 ensure_bot_exec_host_local_ready_on_conn(tx, &bid)?;
                 let mut effective_state = initial_state.clone();
                 let mut resolved_routine_id = routine_id.clone();
@@ -6172,7 +6260,7 @@ impl DeskDb {
                 ensure_not_estopped_on_conn(tx)?;
                 let bot = get_bot_on_conn(tx, bot_id)?;
                 let bot_state = bot.get("state").and_then(Value::as_str).unwrap_or("active");
-                if bot_state == "estopped" || bot_state == "archived" {
+                if bot_state != "active" {
                     return Ok(false);
                 }
                 let Some((canonical_rid, _, watch_disabled, _)) =
@@ -6230,7 +6318,7 @@ impl DeskDb {
                      WHERE r.routine_id IS NOT NULL \
                        AND r.finished_at IS NULL \
                        AND r.state = 'QUEUED' \
-                       AND b.state NOT IN ('archived', 'estopped') \
+                       AND b.state = 'active' \
                        AND NOT EXISTS ( \
                            SELECT 1 FROM bot_runs a \
                            WHERE a.bot_id = r.bot_id AND a.routine_id = r.routine_id \
@@ -8784,7 +8872,8 @@ mod bot_name_dedup_tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use serde_json::json;
+    use rusqlite::params;
+    use serde_json::{Value, json};
 
     use crate::{BotMessagePhase, DeskDb};
 
@@ -10511,5 +10600,334 @@ mod bot_name_dedup_tests {
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn set_estop_rolls_back_atomically_on_injected_trigger_failure_and_expires_non_af_atomically_after_drop()
+     {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open memory db");
+        let bot = db
+            .create_bot(&json!({ "displayName": "Atomic Estop Bot", "role": "ops" }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("bot id").to_string();
+        let run = db
+            .create_bot_run(&bot_id, &json!({ "domain": "custom", "prompt": "atomic" }))
+            .expect("create run");
+        let run_id = run["runId"].as_str().expect("run id").to_string();
+        let approval = db
+            .create_bot_approval(&bot_id, &run_id, "step-atomic", "write_external", None)
+            .expect("create bot approval");
+        let approval_id = approval["approvalId"]
+            .as_str()
+            .expect("approval id")
+            .to_string();
+        let payload_sha = approval["payloadSha256"]
+            .as_str()
+            .expect("payload sha")
+            .to_string();
+        let policy_epoch = approval["policyEpoch"].as_i64().expect("epoch");
+        db.attach_pending_approval_meta(&crate::bot_approvals::AttachPendingApprovalMetaInput {
+            approval_id: &approval_id,
+            bot_id: &bot_id,
+            run_id: &run_id,
+            action_id: "step-atomic",
+            action_class: "write_external",
+            payload_sha256: &payload_sha,
+            policy_epoch,
+            tool_name: Some("write_external"),
+            target: Some("ext-atomic"),
+            question_options: &[],
+            prompt: Some("approve atomic write"),
+        })
+        .expect("attach pending action");
+
+        let conn_rec = db
+            .upsert_connector(&json!({
+                "id": "conn-atomic-estop",
+                "kind": "slack",
+                "label": "atomic-slack",
+                "transportMode": "webhook"
+            }))
+            .expect("upsert connector");
+        let conn_id = conn_rec["id"].as_str().expect("conn id").to_string();
+        db.upsert_bot_channel_binding(&bot_id, &conn_id, "send_with_approval", true, &json!({}))
+            .expect("bind bot channel");
+        let (outbound_rec, _) = db
+            .create_outbound_send_approval(&crate::connectors::CreateOutboundSendApprovalInput {
+                bot_id: bot_id.clone(),
+                run_id: run_id.clone(),
+                action_id: Some("send-atomic-1".to_string()),
+                action_class: "send".to_string(),
+                preview: crate::connectors::OutboundSendPreviewData {
+                    connector_id: conn_id,
+                    kind: "slack".to_string(),
+                    account_label: "atomic-slack".to_string(),
+                    recipients_or_target: vec!["#ops".to_string()],
+                    subject: None,
+                    body_preview: "atomic rollback check".to_string(),
+                    attachment_count: 0,
+                    attachment_sha256s: Vec::new(),
+                    thread_id: None,
+                },
+                ttl_ms: Some(300_000),
+            })
+            .expect("create outbound approval");
+
+        let (normal_sess, _) = db
+            .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
+            .expect("create normal session");
+        let (af_sess, _) = db
+            .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
+            .expect("create af session");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE sessions SET af_run = 'run-atomic-af-1' WHERE id = ?1",
+                params![af_sess.id],
+            )?;
+            Ok(())
+        })
+        .expect("bind af_run");
+
+        let now_utc = chrono::Utc::now();
+        let created_at = now_utc.to_rfc3339();
+        let expires_at = (now_utc + chrono::Duration::seconds(300)).to_rfc3339();
+        let normal_hash = crate::compute_tool_action_hash(
+            &normal_sess.id,
+            "turn-n",
+            "claude",
+            "req-n",
+            "Bash",
+            &json!({ "command": "echo n" }),
+        );
+        let af_hash = crate::compute_tool_action_hash(
+            &af_sess.id,
+            "turn-a",
+            "claude",
+            "req-a",
+            "Edit",
+            &json!({ "file_path": "src/lib.rs" }),
+        );
+        db.create_session_tool_approval(&crate::CreateSessionToolApprovalInput {
+            approval_id: "tapp-atomic-normal",
+            session_id: &normal_sess.id,
+            turn_id: "turn-n",
+            provider: "claude",
+            request_id: "req-n",
+            tool_name: "Bash",
+            tool_input: &json!({ "command": "echo n" }),
+            risk_level: crate::ToolApprovalRiskLevel::High,
+            action_hash: &normal_hash,
+            created_at: &created_at,
+            expires_at: &expires_at,
+        })
+        .expect("create normal tool approval");
+        db.create_session_tool_approval(&crate::CreateSessionToolApprovalInput {
+            approval_id: "tapp-atomic-af",
+            session_id: &af_sess.id,
+            turn_id: "turn-a",
+            provider: "claude",
+            request_id: "req-a",
+            tool_name: "Edit",
+            tool_input: &json!({ "file_path": "src/lib.rs" }),
+            risk_level: crate::ToolApprovalRiskLevel::Medium,
+            action_hash: &af_hash,
+            created_at: &created_at,
+            expires_at: &expires_at,
+        })
+        .expect("create af tool approval");
+
+        let (estop_before, _, epoch_before) = db.get_estop_state().expect("estop before");
+        assert!(!estop_before);
+
+        db.with_write_tx(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER fail_estop_outbound_update \
+                 BEFORE UPDATE ON outbound_send_approvals \
+                 BEGIN SELECT RAISE(ABORT, 'injected_estop_failure'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("install abort trigger");
+
+        let err = db
+            .set_estop_with_expired_approvals(true)
+            .expect_err("injected trigger failure must abort atomic estop tx");
+        assert!(format!("{err}").contains("injected_estop_failure"));
+
+        let (estop_after_fail, _, epoch_after_fail) =
+            db.get_estop_state().expect("estop after rollback");
+        assert!(!estop_after_fail);
+        assert_eq!(epoch_after_fail, epoch_before);
+        assert_eq!(
+            db.get_bot(&bot_id)
+                .expect("bot")
+                .get("state")
+                .and_then(Value::as_str),
+            Some("active")
+        );
+        assert_eq!(
+            db.get_session_tool_approval("tapp-atomic-normal")
+                .expect("normal tapp")
+                .expect("exists")
+                .status,
+            crate::TOOL_APPROVAL_STATUS_PENDING
+        );
+        assert_eq!(
+            db.get_session_tool_approval("tapp-atomic-af")
+                .expect("af tapp")
+                .expect("exists")
+                .status,
+            crate::TOOL_APPROVAL_STATUS_PENDING
+        );
+        let (ba_st, bpa_st, osa_st): (String, String, String) = db
+            .with_conn(|conn| {
+                let ba: String = conn.query_row(
+                    "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                    [&approval_id],
+                    |r| r.get(0),
+                )?;
+                let bpa: String = conn.query_row(
+                    "SELECT status FROM bot_pending_actions WHERE approval_id = ?1",
+                    [&approval_id],
+                    |r| r.get(0),
+                )?;
+                let osa: String = conn.query_row(
+                    "SELECT status FROM outbound_send_approvals WHERE approval_id = ?1",
+                    [&outbound_rec.approval_id],
+                    |r| r.get(0),
+                )?;
+                Ok((ba, bpa, osa))
+            })
+            .expect("query statuses after rollback");
+        assert_eq!(ba_st, "pending");
+        assert_eq!(bpa_st, "waiting");
+        assert_eq!(osa_st, "pending");
+
+        db.with_write_tx(|tx| {
+            tx.execute_batch("DROP TRIGGER fail_estop_outbound_update;")?;
+            Ok(())
+        })
+        .expect("drop abort trigger");
+
+        let (res, expired_ids) = db
+            .set_estop_with_expired_approvals(true)
+            .expect("atomic estop commit succeeds after dropping trigger");
+        assert_eq!(res["estop"], true);
+        assert_eq!(res["estopEpoch"], epoch_before + 1);
+        assert_eq!(expired_ids, vec!["tapp-atomic-normal".to_string()]);
+
+        let (estop_after_ok, _, epoch_after_ok) = db.get_estop_state().expect("estop after commit");
+        assert!(estop_after_ok);
+        assert_eq!(epoch_after_ok, epoch_before + 1);
+        assert_eq!(
+            db.get_session_tool_approval("tapp-atomic-normal")
+                .expect("normal tapp after")
+                .expect("exists")
+                .status,
+            crate::TOOL_APPROVAL_STATUS_EXPIRED
+        );
+        assert_eq!(
+            db.get_session_tool_approval("tapp-atomic-af")
+                .expect("af tapp after")
+                .expect("exists")
+                .status,
+            crate::TOOL_APPROVAL_STATUS_PENDING
+        );
+        let (ba_st2, bpa_st2, osa_st2): (String, String, String) = db
+            .with_conn(|conn| {
+                let ba: String = conn.query_row(
+                    "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                    [&approval_id],
+                    |r| r.get(0),
+                )?;
+                let bpa: String = conn.query_row(
+                    "SELECT status FROM bot_pending_actions WHERE approval_id = ?1",
+                    [&approval_id],
+                    |r| r.get(0),
+                )?;
+                let osa: String = conn.query_row(
+                    "SELECT status FROM outbound_send_approvals WHERE approval_id = ?1",
+                    [&outbound_rec.approval_id],
+                    |r| r.get(0),
+                )?;
+                Ok((ba, bpa, osa))
+            })
+            .expect("query statuses after commit");
+        assert_eq!(ba_st2, "void");
+        assert_eq!(bpa_st2, "denied");
+        assert_eq!(osa_st2, "rejected");
+    }
+
+    #[test]
+    fn update_bot_pause_rolls_back_atomically_on_pending_action_trigger_failure() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open memory db");
+        let bot = db
+            .create_bot(&json!({ "displayName": "Pause Rollback Bot", "role": "ops" }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("bot id").to_string();
+        let run = db
+            .create_bot_run(&bot_id, &json!({ "domain": "custom", "prompt": "pause" }))
+            .expect("create run");
+        let run_id = run["runId"].as_str().expect("run id").to_string();
+        let approval = db
+            .create_bot_approval(&bot_id, &run_id, "step-pause", "write_external", None)
+            .expect("create approval");
+        let approval_id = approval["approvalId"]
+            .as_str()
+            .expect("approval id")
+            .to_string();
+        let payload_sha = approval["payloadSha256"]
+            .as_str()
+            .expect("payload sha")
+            .to_string();
+        let policy_epoch = approval["policyEpoch"].as_i64().expect("epoch");
+        db.attach_pending_approval_meta(&crate::bot_approvals::AttachPendingApprovalMetaInput {
+            approval_id: &approval_id,
+            bot_id: &bot_id,
+            run_id: &run_id,
+            action_id: "step-pause",
+            action_class: "write_external",
+            payload_sha256: &payload_sha,
+            policy_epoch,
+            tool_name: Some("write_external"),
+            target: Some("ext-pause"),
+            question_options: &[],
+            prompt: Some("approve pause write"),
+        })
+        .expect("attach pending action");
+
+        db.with_write_tx(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER fail_pause_pending_action_update \
+                 BEFORE UPDATE ON bot_pending_actions \
+                 BEGIN SELECT RAISE(ABORT, 'injected_pause_failure'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("install pause trigger");
+
+        let err = db
+            .update_bot(&bot_id, &json!({ "state": "paused" }))
+            .expect_err("pause must fail and roll back when bot_pending_actions update fails");
+        assert!(format!("{err}").contains("injected_pause_failure"));
+        assert_eq!(
+            db.get_bot(&bot_id)
+                .expect("bot")
+                .get("state")
+                .and_then(Value::as_str),
+            Some("active")
+        );
+        let ba_st: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                    [&approval_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("query bot_approvals");
+        assert_eq!(ba_st, "pending");
     }
 }

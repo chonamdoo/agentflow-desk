@@ -1960,10 +1960,12 @@ pub async fn dispatch_automation_event(
         {
             continue;
         }
-        let eff_ev_pid = project_id.or(target_pid).map(ToString::to_string);
-        let ev_auto_id = auto.id.clone();
+        let explicit_ev_pid = project_id.map(ToString::to_string);
+        let auto_for_pause = auto.clone();
         let ev_paused = run_db_err(&runtime.db, move |db| {
-            db.is_automation_paused(&ev_auto_id, eff_ev_pid.as_deref())
+            let eff_pid =
+                resolve_effective_project_id(db, &auto_for_pause, explicit_ev_pid.as_deref());
+            db.is_automation_paused(&auto_for_pause.id, eff_pid.as_deref())
         })
         .await
         .unwrap_or(true);

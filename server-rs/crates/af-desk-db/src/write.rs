@@ -1776,6 +1776,22 @@ impl DeskDb {
         })
     }
 
+    pub fn find_automation_run_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(String, String)>, DbError> {
+        self.with_conn(|conn| {
+            let val: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT automation_id, triggered_by FROM automation_runs WHERE session_id = ?1 ORDER BY started_at DESC LIMIT 1",
+                    [session_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            Ok(val)
+        })
+    }
+
     pub fn prune_orphaned_queued_turn_provenance(&self) -> Result<usize, DbError> {
         self.with_conn(prune_orphaned_queued_turn_provenance_on_conn)
     }
