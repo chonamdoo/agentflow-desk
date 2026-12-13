@@ -67,7 +67,10 @@ pub(super) const ROWS: &[Row] = &[
     },
     Row {
         capability: Capability::SessionsConversationQuote,
-        routes: &[route(Verb::Get, "/api/sessions/*/items/*/source")],
+        routes: &[
+            route(Verb::Get, "/api/sessions/*/items/*/source"),
+            route(Verb::Get, "/api/recall/audit"),
+        ],
         state: conversation_quote_state,
     },
     Row {

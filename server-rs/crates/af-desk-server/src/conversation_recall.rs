@@ -186,6 +186,64 @@ pub async fn handle_owner_transcript_search(
     }
 }
 
+pub async fn handle_list_recall_audit(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> {
+    if let State::Unavailable(reason) = conversation_quote_state(&ctx.capability_probe) {
+        return unavailable_response(
+            Capability::SessionsConversationQuote,
+            reason,
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    if !actor_can_read_recall(ctx.actor) {
+        let actor = ctx.actor.to_string();
+        let _ = run_db(ctx.db, move |db| {
+            let entry = RecallAuditEntry::new(
+                actor,
+                "audit_read",
+                "deny",
+                Some(ERR_RECALL_PERMISSION_DENIED.to_string()),
+            );
+            record_audit_best_effort(db, &entry);
+            Ok(())
+        })
+        .await;
+        return json_error_opts(
+            StatusCode::FORBIDDEN,
+            ERR_RECALL_PERMISSION_DENIED,
+            "Caller is not permitted to read conversation recall audit entries.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let q = crate::routes_batch1::parse_query_map(ctx.raw_query);
+    let limit = match q.get("limit") {
+        None => 50usize,
+        Some(raw) => match raw.trim().parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                return json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Invalid limit",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            }
+        },
+    };
+    let res = run_db(ctx.db, move |db| db.list_recall_audit(limit)).await;
+    match res {
+        Ok(items) => json_response_opts(
+            StatusCode::OK,
+            &json!({ "items": items }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(err) => map_db_error_to_recall(err).into_response(ctx.csp_host, ctx.skip_csp),
+    }
+}
+
 pub async fn handle_get_item_source(
     session_id: &str,
     item_id: &str,

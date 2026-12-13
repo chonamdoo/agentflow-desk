@@ -2635,6 +2635,12 @@ async fn cr1_redesign_unified_reseed_handoff_claude_codex_and_fail_closed() {
     }
 
     set_conversation_quote_enabled(&data_dir, false);
+    let (st, audit_disabled, _) = http_req(port, Method::GET, "/api/recall/audit", None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{audit_disabled}");
+    assert_eq!(
+        audit_disabled["error"]["capability"],
+        "sessions.conversation_quote"
+    );
     let (st, cap_revoked, _) = http_req(
         port,
         Method::POST,
@@ -2676,6 +2682,25 @@ async fn cr1_redesign_unified_reseed_handoff_claude_codex_and_fail_closed() {
     assert_eq!(st, StatusCode::NOT_FOUND, "{del_err}");
     assert_eq!(del_err["error"]["code"], "source_item_not_found");
     assert_eq!(provider_call_count(&count_file), calls_before_db_fail);
+
+    let (st, audit_ok, audit_raw) =
+        http_req(port, Method::GET, "/api/recall/audit?limit=50", None).await;
+    assert_eq!(st, StatusCode::OK, "{audit_ok}");
+    let audit_items = audit_ok["items"].as_array().expect("audit items");
+    assert!(
+        audit_items
+            .iter()
+            .any(|e| e["decision"] == "deny" && e["reasonCode"] == "source_item_not_found"),
+        "{audit_ok}"
+    );
+    assert!(
+        audit_items
+            .iter()
+            .any(|e| e["decision"] == "allow" && e["action"] == "one_shot_quote"),
+        "{audit_ok}"
+    );
+    assert!(!audit_raw.contains(q_text_one_shot));
+    assert!(!audit_raw.contains(q_text_revoke));
 
     for entry in fs::read_dir(&prompts_dir).expect("read prompts dir") {
         let path = entry.expect("entry").path();
