@@ -4392,4 +4392,97 @@ mod tests {
         assert!(matches!(read_err, DbError::Io(_)));
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn r3_map_null_delete_is_idempotent_on_missing_and_corrupted_parent_containers() {
+        let dir = temp_dir("r3-map-null-idempotent");
+        let file = dir.join("settings.json");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        let default_delete_patch = json!({
+            "projects": { "p-missing": null },
+            "providers": {
+                "fallbacks": { "orchestrator": null },
+                "projects": {
+                    "p-missing": null,
+                    "p-slot": { "orchestrator": null }
+                }
+            },
+            "imageGeneration": { "projects": { "p-missing": null } },
+            "tokenSaver": { "projects": { "p-missing": null } },
+            "af": { "workflowDefaults": { "wf-missing": null } }
+        });
+        let fresh = db
+            .patch_settings_json(&dir, &default_delete_patch)
+            .expect("null delete on missing parent containers must succeed without tombstones");
+        assert!(fresh["projects"].get("p-missing").is_none());
+        assert!(
+            fresh["providers"]["fallbacks"]
+                .get("orchestrator")
+                .is_none()
+        );
+        assert!(fresh["providers"]["projects"].get("p-missing").is_none());
+        assert!(
+            fresh["providers"]["projects"]["p-slot"]
+                .get("orchestrator")
+                .is_none()
+        );
+        assert!(
+            fresh["imageGeneration"]["projects"]
+                .get("p-missing")
+                .is_none()
+        );
+        assert!(fresh["tokenSaver"]["projects"].get("p-missing").is_none());
+        assert!(fresh["af"]["workflowDefaults"].get("wf-missing").is_none());
+
+        fs::write(
+            &file,
+            json!({
+                "version": 1,
+                "projects": 7,
+                "providers": {
+                    "fallbacks": 7,
+                    "projects": 7
+                },
+                "imageGeneration": { "projects": 7 },
+                "tokenSaver": { "projects": 7 },
+                "af": { "workflowDefaults": 7 }
+            })
+            .to_string(),
+        )
+        .expect("seed corrupted scalar parent containers");
+        let repaired = db
+            .patch_settings_json(&dir, &default_delete_patch)
+            .expect("null delete on corrupted scalar parent containers must succeed");
+        assert_eq!(repaired["projects"], json!({}));
+        assert_eq!(repaired["providers"]["fallbacks"], json!({}));
+        assert_eq!(repaired["providers"]["projects"], json!({ "p-slot": {} }));
+        assert_eq!(repaired["imageGeneration"]["projects"], json!({}));
+        assert_eq!(repaired["tokenSaver"]["projects"], json!({}));
+        assert_eq!(repaired["af"]["workflowDefaults"], json!({}));
+
+        fs::write(
+            &file,
+            json!({
+                "version": 1,
+                "providers": { "projects": { "p-slot": 7 } }
+            })
+            .to_string(),
+        )
+        .expect("seed corrupted scalar nested project slot container");
+        let repaired_nested = db
+            .patch_settings_json(
+                &dir,
+                &json!({ "providers": { "projects": { "p-slot": { "orchestrator": null } } } }),
+            )
+            .expect("null delete on corrupted nested providers.projects.<pid> must succeed");
+        assert_eq!(
+            repaired_nested["providers"]["projects"],
+            json!({ "p-slot": {} })
+        );
+        let persisted: Value =
+            serde_json::from_slice(&fs::read(&file).expect("read final")).expect("json");
+        validate_merged_settings(&persisted).expect("persisted file valid without null tombstones");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

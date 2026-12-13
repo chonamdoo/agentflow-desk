@@ -1982,3 +1982,72 @@ async fn g3_r2_canonical_normalization_map_null_delete_and_bom_guard() {
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn g3_r3_map_null_delete_idempotent_on_default_and_corrupted_containers() {
+    let root = unique_temp_dir("g3-r3-map-null-idempotent");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    let file = data_dir.join("settings.json");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let delete_all = json!({
+        "projects": { "p-missing": null },
+        "providers": {
+            "fallbacks": { "orchestrator": null },
+            "projects": {
+                "p-missing": null,
+                "p-slot": { "orchestrator": null }
+            }
+        },
+        "imageGeneration": { "projects": { "p-missing": null } },
+        "tokenSaver": { "projects": { "p-missing": null } },
+        "af": { "workflowDefaults": { "wf-missing": null } }
+    });
+    let (st_fresh, fresh) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(delete_all.clone()),
+    )
+    .await;
+    assert_eq!(st_fresh, StatusCode::OK, "{fresh}");
+    assert_eq!(fresh["projects"], json!({}));
+    assert_eq!(fresh["providers"]["fallbacks"], json!({}));
+    assert_eq!(fresh["providers"]["projects"], json!({ "p-slot": {} }));
+    assert_eq!(fresh["imageGeneration"]["projects"], json!({}));
+    assert_eq!(fresh["tokenSaver"]["projects"], json!({}));
+    assert_eq!(fresh["af"]["workflowDefaults"], json!({}));
+
+    fs::write(
+        &file,
+        json!({
+            "version": 1,
+            "projects": 7,
+            "providers": { "fallbacks": 7, "projects": 7 },
+            "imageGeneration": { "projects": 7 },
+            "tokenSaver": { "projects": 7 },
+            "af": { "workflowDefaults": 7 }
+        })
+        .to_string(),
+    )
+    .expect("seed corrupted parent containers");
+    let (st_corrupt, repaired) =
+        http_req(port, Method::PATCH, "/api/settings", Some(delete_all)).await;
+    assert_eq!(st_corrupt, StatusCode::OK, "{repaired}");
+    assert_eq!(repaired["projects"], json!({}));
+    assert_eq!(repaired["providers"]["fallbacks"], json!({}));
+    assert_eq!(repaired["providers"]["projects"], json!({ "p-slot": {} }));
+    assert_eq!(repaired["imageGeneration"]["projects"], json!({}));
+    assert_eq!(repaired["tokenSaver"]["projects"], json!({}));
+    assert_eq!(repaired["af"]["workflowDefaults"], json!({}));
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

@@ -4556,15 +4556,17 @@ fn merge_settings_value_at_path<'a>(base: &mut Value, patch: &'a Value, path: &m
                     b.insert(k.clone(), Value::Null);
                     continue;
                 }
-                match b.get_mut(k) {
-                    Some(existing) if existing.is_object() && v.is_object() => {
+                if v.is_object() {
+                    if !b.get(k).is_some_and(Value::is_object) {
+                        b.insert(k.clone(), Value::Object(serde_json::Map::new()));
+                    }
+                    if let Some(existing) = b.get_mut(k) {
                         path.push(k.as_str());
                         merge_settings_value_at_path(existing, v, path);
                         path.pop();
                     }
-                    _ => {
-                        b.insert(k.clone(), v.clone());
-                    }
+                } else {
+                    b.insert(k.clone(), v.clone());
                 }
             }
         }
