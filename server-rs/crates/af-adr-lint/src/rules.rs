@@ -6,7 +6,7 @@ use crate::comments::check_comments_and_doc_attrs;
 use crate::design_values::check_gpui_direct_design_values;
 use crate::spacing_values::{
     check_android_direct_spacing_values, check_ios_direct_spacing_values,
-    check_web_direct_spacing_values,
+    check_web_css_direct_spacing_values, check_web_direct_spacing_values,
 };
 use crate::diff::{FileDiff, FileStatus, HunkLine};
 use crate::lexer::{Language, LexedFile, lex_source};
@@ -71,6 +71,7 @@ pub fn check_file_diff(
 
     if path.ends_with(".css") {
         check_css_design_system(path, file_diff, violations);
+        check_web_css_direct_spacing_values(path, file_diff, violations);
         return;
     }
 

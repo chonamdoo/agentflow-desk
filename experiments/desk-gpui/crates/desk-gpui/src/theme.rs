@@ -200,8 +200,11 @@ pub fn is_primary_shortcut_modifier(mods: &gpui::Modifiers) -> bool {
     is_primary_shortcut_modifier_for_os(IS_MACOS, mods)
 }
 
+#[path = "generated_spacing.rs"]
+mod generated_spacing;
+
 pub mod space {
-    pub use crate::generated_spacing::{
+    pub use super::generated_spacing::{
         S0_5U, S1_5U, S1U, S2_5U, S2U, S3_5U, S3U, S4U, S5U, S6U, S7U, S8U, S9U,
     };
 
@@ -232,7 +235,11 @@ pub mod space {
     }
 }
 
-pub const SPACE_SCALE: [f32; 13] = crate::generated_spacing::SPACE_SCALE;
+pub use generated_spacing::SPACE_SCALE;
+
+pub const fn space_scale() -> &'static [f32] {
+    &SPACE_SCALE
+}
 
 pub mod border {
     pub const HAIRLINE: f32 = 1.0;

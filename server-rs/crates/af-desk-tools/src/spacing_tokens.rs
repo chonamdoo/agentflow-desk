@@ -16,6 +16,28 @@ pub const ANDROID_SPACING_OUT_REL: &str = "mobile/android/core/designsystem/src/
 pub const IOS_SPACING_OUT_REL: &str =
     "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/GeneratedAgentFlowSpace.swift";
 
+pub const WEB_WIRING_REL: &str = "app/apps/web/src/index.css";
+pub const GPUI_WIRING_REL: &str = "experiments/desk-gpui/crates/desk-gpui/src/theme.rs";
+pub const ANDROID_WIRING_REL: &str = "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/AgentFlowTheme.kt";
+pub const IOS_WIRING_REL: &str =
+    "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/Theme.swift";
+
+const REQUIRED_TOKENS: [(&str, &str, &str, &str, &str, bool); 13] = [
+    ("s0_5u", "--s0_5u", "S0_5U", "s0_5u", "u0_5", true),
+    ("s1u", "--s1u", "S1U", "s1u", "u1", false),
+    ("s1_5u", "--s1_5u", "S1_5U", "s1_5u", "u1_5", true),
+    ("s2u", "--s2u", "S2U", "s2u", "u2", false),
+    ("s2_5u", "--s2_5u", "S2_5U", "s2_5u", "u2_5", true),
+    ("s3u", "--s3u", "S3U", "s3u", "u3", false),
+    ("s3_5u", "--s3_5u", "S3_5U", "s3_5u", "u3_5", true),
+    ("s4u", "--s4u", "S4U", "s4u", "u4", false),
+    ("s5u", "--s5u", "S5U", "s5u", "u5", false),
+    ("s6u", "--s6u", "S6U", "s6u", "u6", false),
+    ("s7u", "--s7u", "S7U", "s7u", "u7", false),
+    ("s8u", "--s8u", "S8U", "s8u", "u8", false),
+    ("s9u", "--s9u", "S9U", "s9u", "u9", false),
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpacingTokenSpec {
@@ -40,12 +62,14 @@ pub struct SpacingToken {
 pub enum SpacingDriftKind {
     Missing,
     Modified,
+    WiringDrift,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SpacingDriftEntry {
     pub path: String,
     pub kind: SpacingDriftKind,
+    pub detail: String,
 }
 
 pub fn load_spec(path: &Path) -> Result<SpacingTokenSpec, String> {
@@ -64,18 +88,25 @@ pub fn validate_spec(spec: &SpacingTokenSpec) -> Result<(), String> {
             spec.schema, SPACING_SCHEMA
         ));
     }
-    if spec.base_unit_px == 0 {
-        return Err("base_unit_px must be > 0".to_string());
+    if spec.base_unit_px == 0 || !spec.base_unit_px.is_multiple_of(2) {
+        return Err(format!(
+            "base_unit_px={} must be a positive even integer",
+            spec.base_unit_px
+        ));
     }
     if spec.tokens.is_empty() {
         return Err("spacing tokens list must not be empty".to_string());
     }
+
+    let base = spec.base_unit_px;
+    let half = base / 2;
 
     let mut seen_ids = BTreeSet::new();
     let mut seen_css = BTreeSet::new();
     let mut seen_rust = BTreeSet::new();
     let mut seen_kotlin = BTreeSet::new();
     let mut seen_swift = BTreeSet::new();
+    let mut by_id = BTreeMap::new();
     let mut prev_px = 0u32;
 
     for token in &spec.tokens {
@@ -89,6 +120,20 @@ pub fn validate_spec(spec: &SpacingTokenSpec) -> Result<(), String> {
             ));
         }
         prev_px = token.px;
+
+        if token.half_step {
+            if token.px % base != half {
+                return Err(format!(
+                    "half-step token {:?} px={} must satisfy px % {} == {}",
+                    token.id, token.px, base, half
+                ));
+            }
+        } else if token.px % base != 0 {
+            return Err(format!(
+                "full-step token {:?} px={} must be a multiple of base_unit_px={}",
+                token.id, token.px, base
+            ));
+        }
 
         if !is_valid_ascii_ident(&token.id) {
             return Err(format!("invalid token id {:?}", token.id));
@@ -120,6 +165,24 @@ pub fn validate_spec(spec: &SpacingTokenSpec) -> Result<(), String> {
         }
         if !seen_swift.insert(token.swift.as_str()) {
             return Err(format!("duplicate swift ident {:?}", token.swift));
+        }
+        by_id.insert(token.id.as_str(), token);
+    }
+
+    for (req_id, req_css, req_rust, req_kotlin, req_swift, req_half) in REQUIRED_TOKENS {
+        let Some(token) = by_id.get(req_id) else {
+            return Err(format!("missing required spacing token {:?}", req_id));
+        };
+        if token.css != req_css
+            || token.rust != req_rust
+            || token.kotlin != req_kotlin
+            || token.swift != req_swift
+            || token.half_step != req_half
+        {
+            return Err(format!(
+                "required spacing token {:?} symbol/half_step mismatch",
+                req_id
+            ));
         }
     }
 
@@ -315,15 +378,298 @@ pub fn check_spacing_tokens(
             Some(_) => drift.push(SpacingDriftEntry {
                 path: (*rel).to_string(),
                 kind: SpacingDriftKind::Modified,
+                detail: "generated file differs from design/tokens/spacing.json".to_string(),
             }),
             None => drift.push(SpacingDriftEntry {
                 path: (*rel).to_string(),
                 kind: SpacingDriftKind::Missing,
+                detail: "generated file is missing".to_string(),
             }),
         }
     }
+    check_web_wiring(repo_root, spec, &mut drift)?;
+    check_gpui_wiring(repo_root, spec, &mut drift)?;
+    check_android_wiring(repo_root, spec, &mut drift)?;
+    check_ios_wiring(repo_root, spec, &mut drift)?;
     drift.sort();
     Ok(drift)
+}
+
+fn check_web_wiring(
+    repo_root: &Path,
+    spec: &SpacingTokenSpec,
+    drift: &mut Vec<SpacingDriftEntry>,
+) -> Result<(), String> {
+    let Some(content) = read_regular_utf8_no_follow(&repo_root.join(WEB_WIRING_REL))? else {
+        drift.push(SpacingDriftEntry {
+            path: WEB_WIRING_REL.to_string(),
+            kind: SpacingDriftKind::Missing,
+            detail: "web wiring file is missing".to_string(),
+        });
+        return Ok(());
+    };
+    let has_import = content
+        .lines()
+        .any(|line| line.trim() == "@import \"./styles/generated-spacing.css\";");
+    if !has_import {
+        drift.push(SpacingDriftEntry {
+            path: WEB_WIRING_REL.to_string(),
+            kind: SpacingDriftKind::WiringDrift,
+            detail: "missing @import \"./styles/generated-spacing.css\";".to_string(),
+        });
+    }
+    for token in &spec.tokens {
+        let decl_prefix = format!("{}:", token.css);
+        if content
+            .lines()
+            .any(|line| line.trim_start().starts_with(&decl_prefix))
+        {
+            drift.push(SpacingDriftEntry {
+                path: WEB_WIRING_REL.to_string(),
+                kind: SpacingDriftKind::WiringDrift,
+                detail: format!("manual redefinition of {} is forbidden", token.css),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_gpui_wiring(
+    repo_root: &Path,
+    spec: &SpacingTokenSpec,
+    drift: &mut Vec<SpacingDriftEntry>,
+) -> Result<(), String> {
+    let Some(content) = read_regular_utf8_no_follow(&repo_root.join(GPUI_WIRING_REL))? else {
+        drift.push(SpacingDriftEntry {
+            path: GPUI_WIRING_REL.to_string(),
+            kind: SpacingDriftKind::Missing,
+            detail: "gpui wiring file is missing".to_string(),
+        });
+        return Ok(());
+    };
+    if !content.contains("#[path = \"generated_spacing.rs\"]")
+        || !content.contains("mod generated_spacing;")
+    {
+        drift.push(SpacingDriftEntry {
+            path: GPUI_WIRING_REL.to_string(),
+            kind: SpacingDriftKind::WiringDrift,
+            detail: "missing #[path = \"generated_spacing.rs\"] mod generated_spacing;".to_string(),
+        });
+    }
+    if !content.contains("pub use generated_spacing::SPACE_SCALE;")
+        || content.contains("pub const SPACE_SCALE")
+    {
+        drift.push(SpacingDriftEntry {
+            path: GPUI_WIRING_REL.to_string(),
+            kind: SpacingDriftKind::WiringDrift,
+            detail: "SPACE_SCALE must be re-exported via pub use generated_spacing::SPACE_SCALE;"
+                .to_string(),
+        });
+    }
+    let Some(space_block) = extract_braced_block(&content, "pub mod space") else {
+        drift.push(SpacingDriftEntry {
+            path: GPUI_WIRING_REL.to_string(),
+            kind: SpacingDriftKind::WiringDrift,
+            detail: "missing pub mod space block".to_string(),
+        });
+        return Ok(());
+    };
+    let space_top = strip_nested_block(space_block, "pub mod legacy");
+    let reexported = collect_gpui_reexported_consts(&space_top);
+    for token in &spec.tokens {
+        let manual_decl = format!("pub const {}", token.rust);
+        if space_top.contains(&manual_decl) {
+            drift.push(SpacingDriftEntry {
+                path: GPUI_WIRING_REL.to_string(),
+                kind: SpacingDriftKind::WiringDrift,
+                detail: format!("manual declaration of space::{} is forbidden", token.rust),
+            });
+        } else if !reexported.contains(token.rust.as_str()) {
+            drift.push(SpacingDriftEntry {
+                path: GPUI_WIRING_REL.to_string(),
+                kind: SpacingDriftKind::WiringDrift,
+                detail: format!(
+                    "space::{} is not re-exported from super::generated_spacing",
+                    token.rust
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_android_wiring(
+    repo_root: &Path,
+    spec: &SpacingTokenSpec,
+    drift: &mut Vec<SpacingDriftEntry>,
+) -> Result<(), String> {
+    let Some(content) = read_regular_utf8_no_follow(&repo_root.join(ANDROID_WIRING_REL))? else {
+        drift.push(SpacingDriftEntry {
+            path: ANDROID_WIRING_REL.to_string(),
+            kind: SpacingDriftKind::Missing,
+            detail: "android wiring file is missing".to_string(),
+        });
+        return Ok(());
+    };
+    let Some(block) = extract_braced_block(&content, "object AgentFlowSpacing") else {
+        drift.push(SpacingDriftEntry {
+            path: ANDROID_WIRING_REL.to_string(),
+            kind: SpacingDriftKind::WiringDrift,
+            detail: "missing object AgentFlowSpacing block".to_string(),
+        });
+        return Ok(());
+    };
+    if block.contains(".dp") || block.contains("Dp(") {
+        drift.push(SpacingDriftEntry {
+            path: ANDROID_WIRING_REL.to_string(),
+            kind: SpacingDriftKind::WiringDrift,
+            detail: "manual dp literal inside object AgentFlowSpacing is forbidden".to_string(),
+        });
+    }
+    for token in &spec.tokens {
+        let expected = format!(
+            "val {} = GeneratedAgentFlowSpacing.{}",
+            token.kotlin, token.kotlin
+        );
+        let found = block.lines().any(|line| normalize_ws(line) == expected);
+        if !found {
+            drift.push(SpacingDriftEntry {
+                path: ANDROID_WIRING_REL.to_string(),
+                kind: SpacingDriftKind::WiringDrift,
+                detail: format!(
+                    "AgentFlowSpacing.{} must delegate to GeneratedAgentFlowSpacing.{}",
+                    token.kotlin, token.kotlin
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_ios_wiring(
+    repo_root: &Path,
+    spec: &SpacingTokenSpec,
+    drift: &mut Vec<SpacingDriftEntry>,
+) -> Result<(), String> {
+    let Some(content) = read_regular_utf8_no_follow(&repo_root.join(IOS_WIRING_REL))? else {
+        drift.push(SpacingDriftEntry {
+            path: IOS_WIRING_REL.to_string(),
+            kind: SpacingDriftKind::Missing,
+            detail: "ios wiring file is missing".to_string(),
+        });
+        return Ok(());
+    };
+    let Some(block) = extract_braced_block(&content, "public enum AgentFlowSpace") else {
+        drift.push(SpacingDriftEntry {
+            path: IOS_WIRING_REL.to_string(),
+            kind: SpacingDriftKind::WiringDrift,
+            detail: "missing public enum AgentFlowSpace block".to_string(),
+        });
+        return Ok(());
+    };
+    for token in &spec.tokens {
+        let expected = format!(
+            "public static let {}: CGFloat = GeneratedAgentFlowSpace.{}",
+            token.swift, token.swift
+        );
+        let found = block.lines().any(|line| normalize_ws(line) == expected);
+        if !found {
+            drift.push(SpacingDriftEntry {
+                path: IOS_WIRING_REL.to_string(),
+                kind: SpacingDriftKind::WiringDrift,
+                detail: format!(
+                    "AgentFlowSpace.{} must delegate to GeneratedAgentFlowSpace.{}",
+                    token.swift, token.swift
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn extract_braced_block<'a>(source: &'a str, header: &str) -> Option<&'a str> {
+    let start = source.find(header)?;
+    let after = &source[start + header.len()..];
+    let open_rel = after.find('{')?;
+    let body_start = start + header.len() + open_rel + 1;
+    let bytes = source.as_bytes();
+    let mut depth = 1usize;
+    let mut i = body_start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&source[body_start..i]);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_nested_block(source: &str, header: &str) -> String {
+    let Some(start) = source.find(header) else {
+        return source.to_string();
+    };
+    let after = &source[start + header.len()..];
+    let Some(open_rel) = after.find('{') else {
+        return source.to_string();
+    };
+    let body_start = start + header.len() + open_rel + 1;
+    let bytes = source.as_bytes();
+    let mut depth = 1usize;
+    let mut i = body_start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return format!("{}{}", &source[..start], &source[i + 1..]);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    source.to_string()
+}
+
+fn collect_gpui_reexported_consts(space_top: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let compact: String = space_top
+        .chars()
+        .map(|c| if c.is_ascii_whitespace() { ' ' } else { c })
+        .collect();
+    let prefix = "pub use super::generated_spacing::";
+    let mut rest = compact.as_str();
+    while let Some(pos) = rest.find(prefix) {
+        let after = &rest[pos + prefix.len()..];
+        let Some(semi) = after.find(';') else {
+            break;
+        };
+        let item = after[..semi].trim();
+        if let Some(inner) = item.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            for part in inner.split(',') {
+                let ident = part.trim();
+                if !ident.is_empty() {
+                    names.insert(ident.to_string());
+                }
+            }
+        } else if !item.is_empty() {
+            names.insert(item.to_string());
+        }
+        rest = &after[semi + 1..];
+    }
+    names
+}
+
+fn normalize_ws(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub fn run_cli<W1: Write + ?Sized, W2: Write + ?Sized>(
@@ -404,8 +750,8 @@ pub fn run_cli<W1: Write + ?Sized, W2: Write + ?Sized>(
                 for entry in &drift {
                     let _ = writeln!(
                         stderr,
-                        "gen-spacing-tokens: drift ({:?}): {}",
-                        entry.kind, entry.path
+                        "gen-spacing-tokens: drift ({:?}): {} ({})",
+                        entry.kind, entry.path, entry.detail
                     );
                 }
                 1

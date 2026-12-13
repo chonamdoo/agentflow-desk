@@ -59,102 +59,185 @@ fn run_cli_diff(diff: &str) -> (i32, String) {
 }
 
 #[test]
-fn web_blocks_arbitrary_spacing_and_inline_static_spacing_while_allowing_closed_exceptions() {
-    let bad_tailwind = make_added_file_diff(
-        "app/apps/web/src/components/sample-card.tsx",
-        "export function SampleCard() {\n  return <div className=\"p-[17px] gap-[11px]\">ok</div>;\n}",
-    );
-    assert!(has_rule(
-        &lint_diff_text(&bad_tailwind, false),
-        WEB_SPACING_RULE_ID
-    ));
+fn web_blocks_arbitrary_non_scale_inline_css_and_bypasses_while_allowing_closed_exceptions() {
+    let blocked_cases = [
+        (
+            "arbitrary-px",
+            "app/apps/web/src/components/sample-card.tsx",
+            "export function SampleCard() {\n  return <div className=\"p-[17px] gap-[11px]\">ok</div>;\n}",
+        ),
+        (
+            "variant-negative-arbitrary",
+            "app/apps/web/src/components/sample-card.tsx",
+            "export function SampleCard() {\n  return <div className=\"sm:-mt-[10px]\">ok</div>;\n}",
+        ),
+        (
+            "non-scale-decimal-utility",
+            "app/apps/web/src/components/sample-card.tsx",
+            "export function SampleCard() {\n  return <div className=\"p-4.25\">ok</div>;\n}",
+        ),
+        (
+            "non-scale-int-utility",
+            "app/apps/web/src/components/sample-card.tsx",
+            "export function SampleCard() {\n  return <div className=\"p-7 gap-11\">ok</div>;\n}",
+        ),
+        (
+            "arbitrary-css-property",
+            "app/apps/web/src/components/sample-card.tsx",
+            "export function SampleCard() {\n  return <div className=\"[padding:17px]\">ok</div>;\n}",
+        ),
+        (
+            "safe-area-spoof",
+            "app/apps/web/src/components/sample-card.tsx",
+            "export function SampleCard() {\n  return <div className=\"p-[safe-area-17px]\">ok</div>;\n}",
+        ),
+        (
+            "inline-style-num",
+            "app/apps/web/src/components/sample-card.tsx",
+            "export function SampleCard() {\n  return <div style={{ padding: 12 }}>ok</div>;\n}",
+        ),
+        (
+            "inline-style-str",
+            "app/apps/web/src/components/sample-card.tsx",
+            "export function SampleCard() {\n  return <div style={{ gap: \"10px\" }}>ok</div>;\n}",
+        ),
+        (
+            "inline-style-ternary",
+            "app/apps/web/src/components/sample-card.tsx",
+            "export function SampleCard({ c }: { c: boolean }) {\n  return <div style={{ padding: c ? 12 : 16 }}>ok</div>;\n}",
+        ),
+        (
+            "inline-style-local-const",
+            "app/apps/web/src/components/sample-card.tsx",
+            "const PAD = \"17px\";\nexport function SampleCard() {\n  return <div style={{ padding: PAD }}>ok</div>;\n}",
+        ),
+        (
+            "dom-style-assignment",
+            "app/apps/web/src/components/sample-card.tsx",
+            "export function setPad(el: HTMLElement) {\n  el.style.padding = \"12px\";\n}",
+        ),
+        (
+            "index-css-direct-px",
+            "app/apps/web/src/index.css",
+            ".new-panel {\n  padding: 17px;\n}",
+        ),
+        (
+            "index-css-apply-non-scale",
+            "app/apps/web/src/index.css",
+            ".new-panel {\n  @apply p-7;\n}",
+        ),
+    ];
 
-    let bad_variant = make_added_file_diff(
-        "app/apps/web/src/components/sample-card.tsx",
-        "export function SampleCard() {\n  return <div className=\"sm:-mt-[10px]\">ok</div>;\n}",
-    );
-    assert!(has_rule(
-        &lint_diff_text(&bad_variant, false),
-        WEB_SPACING_RULE_ID
-    ));
+    for (label, path, body) in blocked_cases {
+        let diff = make_added_file_diff(path, body);
+        let violations = lint_diff_text(&diff, false);
+        assert!(
+            has_rule(&violations, WEB_SPACING_RULE_ID),
+            "expected {WEB_SPACING_RULE_ID} for {label}, got: {violations:?}"
+        );
+    }
 
-    let bad_inline_num = make_added_file_diff(
-        "app/apps/web/src/components/sample-card.tsx",
-        "export function SampleCard() {\n  return <div style={{ padding: 12 }}>ok</div>;\n}",
-    );
-    assert!(has_rule(
-        &lint_diff_text(&bad_inline_num, false),
-        WEB_SPACING_RULE_ID
-    ));
-
-    let bad_inline_str = make_added_file_diff(
-        "app/apps/web/src/components/sample-card.tsx",
-        "export function SampleCard() {\n  return <div style={{ gap: \"10px\" }}>ok</div>;\n}",
-    );
-    assert!(has_rule(
-        &lint_diff_text(&bad_inline_str, false),
-        WEB_SPACING_RULE_ID
-    ));
-
-    let allowed = make_added_file_diff(
+    let allowed_tsx = make_added_file_diff(
         "app/apps/web/src/components/sample-card.tsx",
         concat!(
-            "export function SampleCard({ indent }: { indent: number }) {\n",
+            "export const LABELS = { padding: \"여백\", gap: \"간격\" };\n",
+            "export function SampleCard({ indent, count }: { indent: number; count: number }) {\n",
+            "  const floating = shift({ padding: 8 });\n",
+            "  const virt = useVirtualizer({ gap: 8 });\n",
             "  return (\n",
             "    <div\n",
-            "      className=\"p-[var(--s4u)] gap-[var(--s2u)] p-[0px] pb-[max(1rem,env(safe-area-inset-bottom))] rounded-[12px]\"\n",
-            "      style={{ padding: \"var(--s3u)\", marginTop: 0, paddingLeft: indent, paddingBottom: \"env(safe-area-inset-bottom)\" }}\n",
+            "      data-k=\"p-[한글]\"\n",
+            "      className=\"p-0 p-0.5 p-1 p-1.5 p-2 p-2.5 p-3 p-3.5 p-4 p-5 p-6 p-8 p-12 p-18 mx-auto space-x-reverse p-[var(--s4u)] [padding:var(--s3u)] gap-[var(--s2u)] p-[0px] pb-[max(1rem,env(safe-area-inset-bottom))] rounded-[12px]\"\n",
+            "      style={{\n",
+            "        padding: \"var(--s3u)\",\n",
+            "        gap: count > 1 ? \"var(--s2u)\" : \"var(--s1u)\",\n",
+            "        marginTop: 0,\n",
+            "        paddingLeft: indent,\n",
+            "        paddingBottom: \"env(safe-area-inset-bottom)\",\n",
+            "      }}\n",
             "    >\n",
-            "      ok\n",
+            "      {floating}{virt}\n",
             "    </div>\n",
             "  );\n",
             "}",
         ),
     );
+    let allowed_tsx_violations = lint_diff_text(&allowed_tsx, false);
     assert!(
-        !has_rule(&lint_diff_text(&allowed, false), WEB_SPACING_RULE_ID),
-        "unexpected violation: {:?}",
-        lint_diff_text(&allowed, false)
+        !has_rule(&allowed_tsx_violations, WEB_SPACING_RULE_ID),
+        "unexpected violation on allowed tsx: {allowed_tsx_violations:?}"
+    );
+
+    let allowed_css = make_added_file_diff(
+        "app/apps/web/src/index.css",
+        concat!(
+            ".clean-panel {\n",
+            "  padding: var(--s4u);\n",
+            "  margin: 0 auto;\n",
+            "  gap: var(--s2u);\n",
+            "  padding-bottom: max(var(--s4u), env(safe-area-inset-bottom));\n",
+            "}",
+        ),
+    );
+    let allowed_css_violations = lint_diff_text(&allowed_css, false);
+    assert!(
+        !has_rule(&allowed_css_violations, WEB_SPACING_RULE_ID),
+        "unexpected violation on allowed css: {allowed_css_violations:?}"
     );
 }
 
 #[test]
-fn android_blocks_direct_dp_spacing_while_allowing_closed_exceptions() {
-    let bad_padding = make_added_file_diff(
-        "mobile/android/feature/home/src/main/kotlin/SampleScreen.kt",
-        "fun Sample() {\n    Box(modifier = Modifier.padding(12.dp))\n}",
-    );
-    assert!(has_rule(
-        &lint_diff_text(&bad_padding, false),
-        ANDROID_SPACING_RULE_ID
-    ));
+fn android_blocks_direct_dp_constructor_spacer_and_local_const_while_allowing_closed_exceptions() {
+    let blocked_cases = [
+        (
+            "padding-dp",
+            "fun Sample() {\n    Box(modifier = Modifier.padding(12.dp))\n}",
+        ),
+        (
+            "multiline-padding",
+            "fun Sample() {\n    Box(\n        modifier = Modifier.padding(\n            horizontal = 16.dp,\n            vertical = 8.dp,\n        ),\n    )\n}",
+        ),
+        (
+            "spaced-by",
+            "fun Sample() {\n    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {}\n}",
+        ),
+        (
+            "dp-constructor",
+            "fun Sample() {\n    Box(modifier = Modifier.padding(Dp(12f)))\n}",
+        ),
+        (
+            "spacer-height",
+            "fun Sample() {\n    Spacer(Modifier.height(10.dp))\n}",
+        ),
+        (
+            "spacer-required-height",
+            "fun Sample() {\n    Spacer(Modifier.requiredHeight(12.dp))\n}",
+        ),
+        (
+            "spacer-required-width",
+            "fun Sample() {\n    Spacer(Modifier.requiredWidth(8.dp))\n}",
+        ),
+        (
+            "local-const-dp",
+            "fun Sample() {\n    val pad = 12.dp\n    Box(modifier = Modifier.padding(pad))\n}",
+        ),
+        (
+            "named-arg-after-window-insets",
+            "fun Sample() {\n    Row(modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars), horizontalSpacing = 8.dp) {}\n}",
+        ),
+    ];
 
-    let bad_multiline_padding = make_added_file_diff(
-        "mobile/android/feature/home/src/main/kotlin/SampleScreen.kt",
-        "fun Sample() {\n    Box(\n        modifier = Modifier.padding(\n            horizontal = 16.dp,\n            vertical = 8.dp,\n        ),\n    )\n}",
-    );
-    assert!(has_rule(
-        &lint_diff_text(&bad_multiline_padding, false),
-        ANDROID_SPACING_RULE_ID
-    ));
-
-    let bad_spaced_by = make_added_file_diff(
-        "mobile/android/feature/home/src/main/kotlin/SampleScreen.kt",
-        "fun Sample() {\n    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {}\n}",
-    );
-    assert!(has_rule(
-        &lint_diff_text(&bad_spaced_by, false),
-        ANDROID_SPACING_RULE_ID
-    ));
-
-    let bad_spacer = make_added_file_diff(
-        "mobile/android/feature/home/src/main/kotlin/SampleScreen.kt",
-        "fun Sample() {\n    Spacer(Modifier.height(10.dp))\n}",
-    );
-    assert!(has_rule(
-        &lint_diff_text(&bad_spacer, false),
-        ANDROID_SPACING_RULE_ID
-    ));
+    for (label, body) in blocked_cases {
+        let diff = make_added_file_diff(
+            "mobile/android/feature/home/src/main/kotlin/SampleScreen.kt",
+            body,
+        );
+        let violations = lint_diff_text(&diff, false);
+        assert!(
+            has_rule(&violations, ANDROID_SPACING_RULE_ID),
+            "expected {ANDROID_SPACING_RULE_ID} for {label}, got: {violations:?}"
+        );
+    }
 
     let allowed = make_added_file_diff(
         "mobile/android/feature/home/src/main/kotlin/SampleScreen.kt",
@@ -162,6 +245,7 @@ fn android_blocks_direct_dp_spacing_while_allowing_closed_exceptions() {
             "fun Sample() {\n",
             "    val shape = RoundedCornerShape(12.dp)\n",
             "    val border = BorderStroke(1.dp, Color.Black)\n",
+            "    val insets = WindowInsets(top = 8.dp)\n",
             "    Icon(modifier = Modifier.size(18.dp))\n",
             "    Box(\n",
             "        modifier = Modifier\n",
@@ -191,46 +275,80 @@ fn android_blocks_direct_dp_spacing_while_allowing_closed_exceptions() {
 }
 
 #[test]
-fn ios_blocks_direct_spacing_while_allowing_closed_exceptions() {
-    let bad_padding = make_added_file_diff(
-        "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/SampleView.swift",
-        "struct SampleView: View {\n    var body: some View {\n        Text(\"ok\").padding(12)\n    }\n}",
-    );
-    assert!(has_rule(
-        &lint_diff_text(&bad_padding, false),
-        IOS_SPACING_RULE_ID
-    ));
+fn ios_blocks_direct_spacing_bypasses_while_allowing_closed_exceptions_and_foundation_padding() {
+    let blocked_cases = [
+        (
+            "padding-direct",
+            "struct SampleView: View {\n    var body: some View {\n        Text(\"ok\").padding(12)\n    }\n}",
+        ),
+        (
+            "padding-edge",
+            "struct SampleView: View {\n    var body: some View {\n        Text(\"ok\").padding(.horizontal, 16)\n    }\n}",
+        ),
+        (
+            "vstack-spacing",
+            "struct SampleView: View {\n    var body: some View {\n        VStack(spacing: 8) {\n            Text(\"ok\")\n        }\n    }\n}",
+        ),
+        (
+            "multiline-labeled-spacing",
+            "struct SampleView: View {\n    var body: some View {\n        VStack(\n            spacing:\n                8\n        ) {\n            Text(\"ok\")\n        }\n    }\n}",
+        ),
+        (
+            "spacer-min-length",
+            "struct SampleView: View {\n    var body: some View {\n        Spacer(minLength: 12)\n    }\n}",
+        ),
+        (
+            "spacer-frame-height",
+            "struct SampleView: View {\n    var body: some View {\n        Spacer().frame(height: 12)\n    }\n}",
+        ),
+        (
+            "ternary-spacing",
+            "struct SampleView: View {\n    let isCompact: Bool\n    var body: some View {\n        Text(\"ok\").padding(isCompact ? 8 : 12)\n    }\n}",
+        ),
+        (
+            "arithmetic-spacing",
+            "struct SampleView: View {\n    var body: some View {\n        VStack(spacing: AgentFlowSpace.u2 + 2) {\n            Text(\"ok\")\n        }\n    }\n}",
+        ),
+        (
+            "local-const-spacing",
+            "struct SampleView: View {\n    var body: some View {\n        let gap: CGFloat = 12\n        VStack(spacing: gap) {\n            Text(\"ok\")\n        }\n    }\n}",
+        ),
+        (
+            "safe-area-padding-not-exempt",
+            "struct SampleView: View {\n    var body: some View {\n        VStack(spacing: 0) {\n            Text(\"ok\")\n        }.safeAreaPadding(.top, 12)\n    }\n}",
+        ),
+    ];
 
-    let bad_edge_padding = make_added_file_diff(
-        "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/SampleView.swift",
-        "struct SampleView: View {\n    var body: some View {\n        Text(\"ok\").padding(.horizontal, 16)\n    }\n}",
-    );
-    assert!(has_rule(
-        &lint_diff_text(&bad_edge_padding, false),
-        IOS_SPACING_RULE_ID
-    ));
-
-    let bad_vstack_spacing = make_added_file_diff(
-        "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/SampleView.swift",
-        "struct SampleView: View {\n    var body: some View {\n        VStack(spacing: 8) {\n            Text(\"ok\")\n        }\n    }\n}",
-    );
-    assert!(has_rule(
-        &lint_diff_text(&bad_vstack_spacing, false),
-        IOS_SPACING_RULE_ID
-    ));
+    for (label, body) in blocked_cases {
+        let diff = make_added_file_diff(
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/SampleView.swift",
+            body,
+        );
+        let violations = lint_diff_text(&diff, false);
+        assert!(
+            has_rule(&violations, IOS_SPACING_RULE_ID),
+            "expected {IOS_SPACING_RULE_ID} for {label}, got: {violations:?}"
+        );
+    }
 
     let allowed = make_added_file_diff(
         "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/SampleView.swift",
         concat!(
             "struct SampleView: View {\n",
+            "    let count: Int\n",
             "    var body: some View {\n",
+            "        let padded = \"x\".padding(toLength: 10, withPad: \" \", startingAt: 0)\n",
             "        GeometryReader { proxy in\n",
-            "            VStack(spacing: AgentFlowSpace.u2) {\n",
+            "            VStack(spacing: count > 1 ? AgentFlowSpace.u2 : AgentFlowSpace.u1) {\n",
+            "                Spacer()\n",
+            "                Spacer(minLength: 0)\n",
+            "                Spacer().frame(height: AgentFlowSpace.u2)\n",
             "                Image(systemName: \"star\").frame(width: 16, height: 16)\n",
             "                RoundedRectangle(cornerRadius: 12).strokeBorder(Color.gray, lineWidth: 1)\n",
-            "                Text(\"ok\")\n",
+            "                Text(padded)\n",
             "                    .padding(0)\n",
             "                    .padding(.horizontal, AgentFlowSpace.u4)\n",
+            "                    .padding(.horizontal, proxy.size.width * 0.05)\n",
             "                    .padding(.top, proxy.safeAreaInsets.top)\n",
             "                    .frame(minWidth: 44, minHeight: 44)\n",
             "            }\n",
@@ -242,10 +360,10 @@ fn ios_blocks_direct_spacing_while_allowing_closed_exceptions() {
             "}",
         ),
     );
+    let allowed_violations = lint_diff_text(&allowed, false);
     assert!(
-        !has_rule(&lint_diff_text(&allowed, false), IOS_SPACING_RULE_ID),
-        "unexpected violation: {:?}",
-        lint_diff_text(&allowed, false)
+        !has_rule(&allowed_violations, IOS_SPACING_RULE_ID),
+        "unexpected violation: {allowed_violations:?}"
     );
 
     let ssot_generated = make_added_file_diff(
@@ -310,4 +428,14 @@ fn gpui_generated_spacing_is_ssot_and_cli_blocks_all_four_platform_negative_cont
             "{platform} negative control output missing {expected_rule}:\n{output}"
         );
     }
+
+    let utf8_korean = make_added_file_diff(
+        "app/apps/web/src/components/labels.ts",
+        "export const LABELS = { padding: \"여백\", gap: \"간격\" };\nexport const CLASS = \"p-[한글]\";",
+    );
+    let (rc, output) = run_cli_diff(&utf8_korean);
+    assert_eq!(
+        rc, 0,
+        "UTF-8 Korean strings must not crash or false-positive; output:\n{output}"
+    );
 }
