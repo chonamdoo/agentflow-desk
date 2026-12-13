@@ -1484,3 +1484,189 @@ fn room_queue_unknown_blocks_auto_retry_and_requires_recheck_before_retry_with_s
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn room_queue_delete_blocks_unknown_cleans_reserved_and_confirmed_executed_cleans_attachments() {
+    use af_desk_db::room_summary::{
+        QueueLaunchCheckResult, QueueLaunchState, RoomBotLaunchAdmission,
+    };
+
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+    af_desk_db::test_support::seed_room_bots(&db, &["bot-a", "bot-b"]);
+    db.create_or_upsert_p4_room(&json!({
+        "roomId": "r-del",
+        "name": "DeleteGuard",
+        "mode": "coordinator",
+        "memberBotIds": ["bot-a", "bot-b"]
+    }))
+    .expect("create room");
+
+    let q_reserved = db
+        .enqueue_p4_room_queue(
+            "r-del",
+            &json!({
+                "content": "RESERVED_DEL",
+                "replyTarget": { "mode": "bot", "botId": "bot-b" }
+            }),
+        )
+        .expect("enqueue reserved");
+    let qid_res = q_reserved["queueItem"]["queueId"]
+        .as_str()
+        .expect("qid_res")
+        .to_owned();
+    let req_res = q_reserved["queueItem"]["requestId"]
+        .as_str()
+        .expect("req_res")
+        .to_owned();
+    let (_, claim_res) = db
+        .pop_next_p4_room_queued_item_and_open_turn("r-del")
+        .expect("pop reserved")
+        .expect("claimed reserved");
+    let cid_res = claim_res["room"]["activeChainId"]
+        .as_str()
+        .expect("cid_res")
+        .to_owned();
+
+    db.delete_p4_room_queued_item("r-del", &qid_res)
+        .expect("delete reserved succeeds");
+    assert!(
+        db.get_room_queue_launch_record("r-del", &qid_res)
+            .expect("launch record")
+            .is_none()
+    );
+    assert!(
+        db.get_room_queue_launch_by_request_id("r-del", &req_res)
+            .expect("request record")
+            .is_none()
+    );
+    let active_after_del: Option<String> = db
+        .with_conn(|conn| {
+            let v = conn
+                .query_row(
+                    "SELECT value FROM p4_room_meta WHERE key = 'room:r-del:active_queue_launch'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok();
+            Ok(v)
+        })
+        .expect("query active_queue_launch");
+    assert!(active_after_del.is_none());
+    assert_eq!(db.get_p4_room("r-del").expect("room")["state"], "IDLE");
+    let mut launches = 0usize;
+    let denied = db
+        .with_room_bot_launch(
+            "r-del",
+            Some(&cid_res),
+            "bot-b",
+            |_| true,
+            |_| {
+                launches += 1;
+                Ok(())
+            },
+        )
+        .expect("launch after reserved delete");
+    assert!(denied.is_none());
+    assert_eq!(launches, 0);
+
+    let q_unknown = db
+        .enqueue_p4_room_queue(
+            "r-del",
+            &json!({
+                "content": "UNKNOWN_DEL",
+                "replyTarget": { "mode": "bot", "botId": "bot-b" }
+            }),
+        )
+        .expect("enqueue unknown");
+    let qid_unk = q_unknown["queueItem"]["queueId"]
+        .as_str()
+        .expect("qid_unk")
+        .to_owned();
+    let req_unk = q_unknown["queueItem"]["requestId"]
+        .as_str()
+        .expect("req_unk")
+        .to_owned();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO temp_blob (id, relpath, kind, expires_ms, phase, created_at) VALUES ('blob-orphan-1', 'chat-attachments/rooms/r-del/blob-orphan-1.txt', 'chat_attachment', 9999999999999, 'live', 1)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO p4_room_meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params![
+                format!("room:r-del:attachments:{qid_unk}"),
+                serde_json::to_string(&vec!["blob-orphan-1"]).expect("json")
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO blob_pin (kind, owner_id, blob_id, created_at) VALUES ('chat_message', 'r-del', 'blob-orphan-1', 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("attach blob to queued item");
+
+    let (_, claim_unk) = db
+        .pop_next_p4_room_queued_item_and_open_turn("r-del")
+        .expect("pop unknown")
+        .expect("claimed unknown");
+    let cid_unk = claim_unk["room"]["activeChainId"]
+        .as_str()
+        .expect("cid_unk")
+        .to_owned();
+    let admission = db
+        .begin_room_bot_launch("r-del", Some(&cid_unk), "bot-b", |_| true)
+        .expect("enter unknown");
+    assert!(matches!(admission, RoomBotLaunchAdmission::Queued(_)));
+
+    let del_err = db
+        .delete_p4_room_queued_item("r-del", &qid_unk)
+        .expect_err("deleting unknown must fail");
+    assert!(matches!(
+        del_err,
+        DbError::Conflict {
+            code: "room_queue_launch_uncertain",
+            ..
+        }
+    ));
+    assert_eq!(
+        db.get_room_queue_launch_record("r-del", &qid_unk)
+            .expect("still unknown")
+            .expect("record")
+            .state,
+        QueueLaunchState::Unknown
+    );
+    assert_eq!(db.list_p4_room_queue("r-del").expect("queue").len(), 1);
+
+    assert!(
+        db.recover_p4_room_to_idle_on_commit_failure("r-del", Some(&cid_unk), "interrupted")
+            .expect("recover")
+    );
+    let settled = db
+        .recheck_room_queue_launch_status(
+            "r-del",
+            &qid_unk,
+            &req_unk,
+            QueueLaunchCheckResult::ConfirmedExecuted {
+                external_pid: Some(8888),
+            },
+        )
+        .expect("confirmed executed");
+    assert_eq!(settled.state, QueueLaunchState::Accepted);
+    assert!(
+        db.room_message_attachment_ids("r-del", &qid_unk)
+            .expect("attachment ids")
+            .is_empty()
+    );
+    let pin_count: i64 = db
+        .with_conn(|conn| {
+            let n = conn.query_row(
+                "SELECT COUNT(*) FROM blob_pin WHERE kind='chat_message' AND owner_id='r-del' AND blob_id='blob-orphan-1'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(n)
+        })
+        .expect("pin count");
+    assert_eq!(pin_count, 0);
+}

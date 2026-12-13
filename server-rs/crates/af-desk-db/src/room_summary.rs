@@ -231,6 +231,24 @@ pub(crate) fn replay_launch_state_on_conn(
     }
 }
 
+fn delete_queue_attachments_tx(
+    tx: &rusqlite::Connection,
+    room_id: &str,
+    queue_id: &str,
+) -> Result<(), DbError> {
+    let key = format!("attachments:{queue_id}");
+    if let Some(ids) = load_room_meta(tx, room_id, &key)? {
+        for id in serde_json::from_str::<Vec<String>>(&ids)? {
+            tx.execute(
+                "DELETE FROM blob_pin WHERE kind='chat_message' AND owner_id=?1 AND blob_id=?2",
+                params![room_id, id],
+            )?;
+        }
+        set_room_meta_tx(tx, room_id, &key, None)?;
+    }
+    Ok(())
+}
+
 fn move_queue_files(
     tx: &rusqlite::Connection,
     room_id: &str,
@@ -495,9 +513,10 @@ impl DeskDb {
         room_id: &str,
         queue_id: &str,
     ) -> Result<Value, DbError> {
+        let now = now_millis();
         self.with_conn(|conn| {
             let queue = with_write_tx(conn, |tx| {
-                let _ = load_room_row(tx, room_id)?;
+                let room = load_room_row(tx, room_id)?;
                 let mut items = load_room_queue_on_conn(tx, room_id)?;
                 let before = items.len();
                 items.retain(|it| it.get("queueId").and_then(Value::as_str) != Some(queue_id));
@@ -507,15 +526,41 @@ impl DeskDb {
                         message: format!("Queue item {queue_id} not found"),
                     });
                 }
+                if let Some(record) = load_queue_launch_record(tx, room_id, queue_id)? {
+                    if record.state == QueueLaunchState::Unknown {
+                        return Err(DbError::Conflict {
+                            code: "room_queue_launch_uncertain",
+                            message: "Cannot delete a queued item while its launch outcome is unknown; re-check status first".to_owned(),
+                        });
+                    }
+                    if record.state == QueueLaunchState::Reserved {
+                        set_room_meta_tx(tx, room_id, &queue_request_key(&record.request_id), None)?;
+                        if load_active_queue_launch(tx, room_id)?
+                            .is_some_and(|active| active.queue_id == queue_id)
+                        {
+                            set_room_meta_tx(tx, room_id, ACTIVE_QUEUE_LAUNCH_KEY, None)?;
+                        }
+                        if room.state == "TURN_ACTIVE"
+                            && room.active_chain_id.as_deref() == Some(record.chain_id.as_str())
+                        {
+                            tx.execute(
+                                "UPDATE p4_rooms SET state = 'IDLE', turn_owner = NULL, turn_seq = turn_seq + 1, updated_at = ?1 WHERE room_id = ?2",
+                                params![now, room_id],
+                            )?;
+                            tx.execute(
+                                "UPDATE p4_room_chains SET status = 'closed' WHERE chain_id = ?1",
+                                [&record.chain_id],
+                            )?;
+                        }
+                    }
+                }
                 set_room_meta_tx(tx, room_id, &queue_scope_key(queue_id), None)?;
                 set_room_meta_tx(tx, room_id, &queue_launch_key(queue_id), None)?;
-                let key = format!("attachments:{queue_id}");
-                if let Some(ids) = load_room_meta(tx, room_id, &key)? {
-                    for id in serde_json::from_str::<Vec<String>>(&ids)? {
-                        tx.execute("DELETE FROM blob_pin WHERE kind='chat_message' AND owner_id=?1 AND blob_id=?2", params![room_id, id])?;
-                    }
-                    set_room_meta_tx(tx, room_id, &key, None)?;
-                }
+                tx.execute(
+                    "DELETE FROM desk_flags WHERE key = ?1",
+                    [format!("room_queue_grant:{room_id}:{queue_id}")],
+                )?;
+                delete_queue_attachments_tx(tx, room_id, queue_id)?;
                 save_room_queue_tx(tx, room_id, &items)?;
                 emit_room_updated_event_tx(tx, room_id)?;
                 Ok(items)
@@ -587,10 +632,7 @@ impl DeskDb {
                 else {
                     return Ok(RoomBotLaunchAdmission::Denied);
                 };
-                if record.request_id != active.request_id
-                    || record.bot_id != bot_id
-                    || record.chain_id != active.chain_id
-                {
+                if record.request_id != active.request_id || record.chain_id != active.chain_id {
                     return Ok(RoomBotLaunchAdmission::Denied);
                 }
                 if record.state != QueueLaunchState::Reserved {
@@ -613,11 +655,38 @@ impl DeskDb {
                 let Some(item) = items.first() else {
                     return Ok(RoomBotLaunchAdmission::Denied);
                 };
-                if item["queueId"] != record.queue_id
-                    || !matches!(queue_target(item), QueueTarget::Bot(id) if id == bot_id)
-                    || !scope_matches(tx, room_id, &record.queue_id, &bot)?
-                {
+                if item["queueId"] != record.queue_id {
                     return Ok(RoomBotLaunchAdmission::Denied);
+                }
+                match queue_target(item) {
+                    QueueTarget::Bot(id) => {
+                        if id != bot_id
+                            || record.bot_id != bot_id
+                            || !scope_matches(tx, room_id, &record.queue_id, &bot)?
+                        {
+                            return Ok(RoomBotLaunchAdmission::Denied);
+                        }
+                    }
+                    QueueTarget::All => {
+                        let members = load_room_members(tx, room_id)?;
+                        if members.is_empty() {
+                            return Ok(RoomBotLaunchAdmission::Denied);
+                        }
+                        for member in &members {
+                            if crate::rooms::active_room_member_on_conn(tx, room_id, member)?
+                                .is_none()
+                            {
+                                return Ok(RoomBotLaunchAdmission::Denied);
+                            }
+                        }
+                        record.bot_id = bot_id.to_owned();
+                    }
+                    QueueTarget::Auto => {
+                        record.bot_id = bot_id.to_owned();
+                    }
+                    QueueTarget::Invalid => {
+                        return Ok(RoomBotLaunchAdmission::Denied);
+                    }
                 }
                 record.state = QueueLaunchState::Unknown;
                 record.updated_at = now;
@@ -693,25 +762,39 @@ impl DeskDb {
                 let mut items = load_room_queue_on_conn(tx, room_id)?;
                 if let Some(pos) = items.iter().position(|it| it["queueId"] == ticket.queue_id) {
                     let item = items.remove(pos);
+                    let content = item["content"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Continue the discussion.");
+                    let reply_target = match queue_target(&item) {
+                        QueueTarget::Bot(id) => Some(json!({ "mode": "bot", "botId": id })),
+                        QueueTarget::All => Some(json!({ "mode": "all" })),
+                        QueueTarget::Auto | QueueTarget::Invalid => {
+                            item.get("replyTarget").filter(|v| !v.is_null()).cloned()
+                        }
+                    };
+                    let handoff_to = (room.mode == "pipeline")
+                        .then(|| {
+                            item["targetBotId"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                        })
+                        .flatten();
                     let msg = insert_room_message_tx(
                         tx,
                         room_id,
                         Some(&ticket.chain_id),
                         "owner",
                         "owner",
-                        item["content"]
-                            .as_str()
-                            .ok_or_else(|| std::io::Error::other("missing queued content"))?,
+                        content,
                         now,
                         &RoomMessageMeta {
                             turn_seq: Some(ticket.turn_seq),
-                            reply_target: Some(json!({
-                                "mode": "bot",
-                                "botId": ticket.bot_id,
-                            })),
-                            handoff_to: (room.mode == "pipeline"
-                                && item["targetBotId"].is_string())
-                            .then(|| ticket.bot_id.clone()),
+                            reply_target,
+                            handoff_to,
                             ..RoomMessageMeta::default()
                         },
                     )?;
@@ -820,6 +903,7 @@ impl DeskDb {
                             "DELETE FROM desk_flags WHERE key = ?1",
                             [format!("room_queue_grant:{room_id}:{}", record.queue_id)],
                         )?;
+                        delete_queue_attachments_tx(tx, room_id, &record.queue_id)?;
                         if load_active_queue_launch(tx, room_id)?
                             .is_some_and(|active| active.queue_id == record.queue_id)
                         {
@@ -882,49 +966,53 @@ impl DeskDb {
                 }
                 let mut next_item = items.remove(0);
                 let chain_id = open_fresh_chain_tx(tx, &mut room, now)?;
-                match queue_target(&next_item) {
-                    QueueTarget::Bot(id) => {
-                        let bot_id = id.to_owned();
-                        let queue_id = next_item["queueId"]
-                            .as_str()
-                            .ok_or_else(|| std::io::Error::other("missing room queue id"))?
-                            .to_owned();
-                        let existing_by_queue = load_queue_launch_record(tx, room_id, &queue_id)?;
-                        let item_req_id = next_item["requestId"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToOwned::to_owned);
-                        let existing_by_req = match item_req_id.as_deref() {
-                            Some(rid) => load_queue_launch_by_request(tx, room_id, rid)?,
-                            None => None,
-                        };
-                        if let Some(blocking) = existing_by_queue
+                let queue_id = next_item["queueId"]
+                    .as_str()
+                    .ok_or_else(|| std::io::Error::other("missing room queue id"))?
+                    .to_owned();
+                let existing_by_queue = load_queue_launch_record(tx, room_id, &queue_id)?;
+                let item_req_id = next_item["requestId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let existing_by_req = match item_req_id.as_deref() {
+                    Some(rid) => load_queue_launch_by_request(tx, room_id, rid)?,
+                    None => None,
+                };
+                if let Some(blocking) = existing_by_queue
+                    .as_ref()
+                    .filter(|rec| rec.state != QueueLaunchState::Reserved)
+                    .or_else(|| {
+                        existing_by_req
                             .as_ref()
                             .filter(|rec| rec.state != QueueLaunchState::Reserved)
-                            .or_else(|| {
-                                existing_by_req
-                                    .as_ref()
-                                    .filter(|rec| rec.state != QueueLaunchState::Reserved)
-                            })
-                        {
-                            let evidence = json!({
-                                "queueId": queue_id,
-                                "requestId": blocking.request_id,
-                                "launchState": blocking.state,
-                            })
-                            .to_string();
-                            crate::rooms::halt_room_loop_with_evidence_tx(
-                                tx,
-                                &room,
-                                &chain_id,
-                                "room_queue_launch_uncertain",
-                                Some(&bot_id),
-                                Some(&evidence),
-                                now,
-                            )?;
-                            return Ok(None);
-                        }
+                    })
+                {
+                    let evidence = json!({
+                        "queueId": queue_id,
+                        "requestId": blocking.request_id,
+                        "launchState": blocking.state,
+                    })
+                    .to_string();
+                    let blocked_bot = match queue_target(&next_item) {
+                        QueueTarget::Bot(id) => Some(id.to_owned()),
+                        _ => Some(blocking.bot_id.clone()),
+                    };
+                    crate::rooms::halt_room_loop_with_evidence_tx(
+                        tx,
+                        &room,
+                        &chain_id,
+                        "room_queue_launch_uncertain",
+                        blocked_bot.as_deref(),
+                        Some(&evidence),
+                        now,
+                    )?;
+                    return Ok(None);
+                }
+                let initial_bot_id = match queue_target(&next_item) {
+                    QueueTarget::Bot(id) => {
+                        let bot_id = id.to_owned();
                         let bot = crate::rooms::active_room_member_on_conn(tx, room_id, &bot_id)?;
                         let allowed = match bot {
                             Some(bot) => scope_matches(tx, room_id, &queue_id, &bot)?,
@@ -941,43 +1029,8 @@ impl DeskDb {
                             )?;
                             return Ok(None);
                         }
-                        let request_id = existing_by_queue
-                            .map(|rec| rec.request_id)
-                            .or(item_req_id)
-                            .unwrap_or_else(|| format!("rql_{}", new_uuid()));
-                        let seq = room.turn_seq + 1;
-                        let record = QueueLaunchRecord {
-                            request_id: request_id.clone(),
-                            queue_id: queue_id.clone(),
-                            chain_id: chain_id.clone(),
-                            bot_id: bot_id.clone(),
-                            turn_seq: seq,
-                            state: QueueLaunchState::Reserved,
-                            message_id: None,
-                            external_pid: None,
-                            updated_at: now,
-                        };
-                        save_queue_launch_record_tx(tx, room_id, &record)?;
-                        let active = serde_json::to_string(&ActiveQueueLaunch {
-                            chain_id: chain_id.clone(),
-                            queue_id: queue_id.clone(),
-                            request_id: request_id.clone(),
-                            turn_seq: seq,
-                        })?;
-                        set_room_meta_tx(tx, room_id, ACTIVE_QUEUE_LAUNCH_KEY, Some(&active))?;
-                        tx.execute(
-                            "UPDATE p4_rooms SET state = 'TURN_ACTIVE', turn_owner = ?1, turn_seq = ?2, updated_at = ?3 WHERE room_id = ?4",
-                            params![bot_id, seq, now, room_id],
-                        )?;
-                        emit_room_updated_event_tx(tx, room_id)?;
-                        let claim = json!({
-                            "pendingQueueId": queue_id,
-                            "requestId": request_id,
-                            "turnSeq": seq,
-                        });
-                        next_item["requestId"] = Value::String(request_id);
                         next_item["replyTarget"] = json!({ "mode": "bot", "botId": bot_id });
-                        return Ok(Some((next_item, claim)));
+                        bot_id
                     }
                     QueueTarget::Invalid => {
                         crate::rooms::halt_room_loop_tx(
@@ -990,66 +1043,108 @@ impl DeskDb {
                         )?;
                         return Ok(None);
                     }
-                    QueueTarget::All => next_item["replyTarget"] = json!({ "mode": "all" }),
-                    QueueTarget::Auto => {}
-                }
-                save_room_queue_tx(tx, room_id, &items)?;
-                let content = next_item
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Continue the discussion.")
-                    .to_string();
-                let target_bot_id = next_item
-                    .get("targetBotId")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                let reply_target = next_item.get("replyTarget").cloned();
-                let members = load_room_members(tx, room_id)?;
-                let next_turn_seq = room.turn_seq + 1;
-                let msg_meta = RoomMessageMeta {
-                    turn_seq: Some(next_turn_seq),
-                    handoff_to: (room.mode == "pipeline").then_some(target_bot_id).flatten(),
-                    in_room_handoff: false,
-                    reply_target,
-                    ..RoomMessageMeta::default()
+                    QueueTarget::All => {
+                        let members = load_room_members(tx, room_id)?;
+                        if members.is_empty() {
+                            crate::rooms::halt_room_loop_tx(
+                                tx,
+                                &room,
+                                &chain_id,
+                                "room_member_unavailable",
+                                None,
+                                now,
+                            )?;
+                            return Ok(None);
+                        }
+                        for member in &members {
+                            if crate::rooms::active_room_member_on_conn(tx, room_id, member)?
+                                .is_none()
+                            {
+                                crate::rooms::halt_room_loop_tx(
+                                    tx,
+                                    &room,
+                                    &chain_id,
+                                    "room_member_unavailable",
+                                    Some(member),
+                                    now,
+                                )?;
+                                return Ok(None);
+                            }
+                        }
+                        next_item["replyTarget"] = json!({ "mode": "all" });
+                        members[0].clone()
+                    }
+                    QueueTarget::Auto => {
+                        let members = load_room_members(tx, room_id)?;
+                        let mut speaker = None;
+                        if room.mode == "coordinator"
+                            && let Some(coord) = room.coordinator_bot_id.as_deref()
+                            && members.iter().any(|m| m == coord)
+                            && crate::rooms::active_room_member_on_conn(tx, room_id, coord)?
+                                .is_some()
+                        {
+                            speaker = Some(coord.to_owned());
+                        }
+                        if speaker.is_none() {
+                            for member in &members {
+                                if crate::rooms::active_room_member_on_conn(tx, room_id, member)?
+                                    .is_some()
+                                {
+                                    speaker = Some(member.clone());
+                                    break;
+                                }
+                            }
+                        }
+                        let Some(chosen) = speaker else {
+                            crate::rooms::halt_room_loop_tx(
+                                tx,
+                                &room,
+                                &chain_id,
+                                "room_target_unavailable",
+                                None,
+                                now,
+                            )?;
+                            return Ok(None);
+                        };
+                        chosen
+                    }
                 };
-                let msg = insert_room_message_tx(
-                    tx,
-                    room_id,
-                    Some(&chain_id),
-                    "owner",
-                    "owner",
-                    &content,
-                    now,
-                    &msg_meta,
-                )?;
-                if let Some(queue_id) = next_item["queueId"].as_str() {
-                    move_queue_files(tx, room_id, queue_id, &msg)?;
-                }
-                let next_owner = members.first().cloned();
-                let next_state = if next_owner.is_some() {
-                    "TURN_ACTIVE"
-                } else {
-                    "IDLE"
+                let request_id = existing_by_queue
+                    .map(|rec| rec.request_id)
+                    .or(item_req_id)
+                    .unwrap_or_else(|| format!("rql_{}", new_uuid()));
+                let seq = room.turn_seq + 1;
+                let record = QueueLaunchRecord {
+                    request_id: request_id.clone(),
+                    queue_id: queue_id.clone(),
+                    chain_id: chain_id.clone(),
+                    bot_id: initial_bot_id.clone(),
+                    turn_seq: seq,
+                    state: QueueLaunchState::Reserved,
+                    message_id: None,
+                    external_pid: None,
+                    updated_at: now,
                 };
+                save_queue_launch_record_tx(tx, room_id, &record)?;
+                let active = serde_json::to_string(&ActiveQueueLaunch {
+                    chain_id: chain_id.clone(),
+                    queue_id: queue_id.clone(),
+                    request_id: request_id.clone(),
+                    turn_seq: seq,
+                })?;
+                set_room_meta_tx(tx, room_id, ACTIVE_QUEUE_LAUNCH_KEY, Some(&active))?;
                 tx.execute(
-                    "UPDATE p4_rooms
-                     SET state = ?1, turn_owner = ?2, turn_seq = turn_seq + 1, updated_at = ?3
-                     WHERE room_id = ?4",
-                    params![next_state, next_owner, now, room_id],
-                )?;
-                emit_room_message_event_tx(
-                    tx,
-                    room_id,
-                    Some(&chain_id),
-                    next_state,
-                    next_turn_seq,
-                    &msg,
+                    "UPDATE p4_rooms SET state = 'TURN_ACTIVE', turn_owner = ?1, turn_seq = ?2, updated_at = ?3 WHERE room_id = ?4",
+                    params![initial_bot_id, seq, now, room_id],
                 )?;
                 emit_room_updated_event_tx(tx, room_id)?;
-                Ok(Some((next_item, msg)))
+                let claim = json!({
+                    "pendingQueueId": queue_id,
+                    "requestId": request_id,
+                    "turnSeq": seq,
+                });
+                next_item["requestId"] = Value::String(request_id);
+                Ok(Some((next_item, claim)))
             })?;
             match popped {
                 Some((item, msg)) => {
