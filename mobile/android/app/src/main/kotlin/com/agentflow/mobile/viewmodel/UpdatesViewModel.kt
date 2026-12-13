@@ -9,6 +9,7 @@ import com.agentflow.mobile.core.model.CapabilityDecision
 import com.agentflow.mobile.core.model.CliInstallState
 import com.agentflow.mobile.core.model.CliProviderId
 import com.agentflow.mobile.core.model.CliUpdateOutcome
+import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.HostUpdatesOverview
 import com.agentflow.mobile.core.model.MobileScope
@@ -64,6 +65,14 @@ class UpdatesViewModel internal constructor(
         val id: String?,
         val baseUrl: String?,
         val scope: String?,
+        val pairedAtEpochMs: Long?,
+    )
+
+    private fun connectionKeyOf(host: HostProfile?): ConnectionKey = ConnectionKey(
+        id = host?.id,
+        baseUrl = host?.baseUrl,
+        scope = host?.scope,
+        pairedAtEpochMs = host?.pairedAtEpochMs,
     )
 
     private val mutableState = MutableStateFlow(
@@ -78,14 +87,26 @@ class UpdatesViewModel internal constructor(
     private var actionJob: Job? = null
     private var loadGeneration = 0L
     private var connectionEpoch = 0L
-    private var lastSyncedConnectionKey: ConnectionKey? = null
+    private var observedConnectionKey: ConnectionKey = connectionKeyOf(hostRepository.activeProfile.value)
+
+    init {
+        viewModelScope.launch {
+            hostRepository.activeProfile.collect { host ->
+                val nextKey = connectionKeyOf(host)
+                if (nextKey != observedConnectionKey) {
+                    observedConnectionKey = nextKey
+                    resetForConnectionChange()
+                }
+            }
+        }
+    }
 
     fun syncConnectionAndLoad(host: HostProfile?) {
-        val nextKey = ConnectionKey(host?.id, host?.baseUrl, host?.scope)
-        if (lastSyncedConnectionKey != null && lastSyncedConnectionKey != nextKey) {
+        val nextKey = connectionKeyOf(host)
+        if (nextKey != observedConnectionKey) {
+            observedConnectionKey = nextKey
             resetForConnectionChange()
         }
-        lastSyncedConnectionKey = nextKey
         if (host != null) {
             load(refresh = false)
         } else {
@@ -255,6 +276,7 @@ class UpdatesViewModel internal constructor(
     fun refreshCheck() = load(refresh = true)
 
     fun requestServerInstall(version: String? = null, restart: Boolean? = null) {
+        if (mutableState.value.isMutating) return
         val host = hostRepository.activeProfile.value
         if (host == null) {
             recordOfflineBlock()
@@ -288,6 +310,7 @@ class UpdatesViewModel internal constructor(
     }
 
     fun requestServerRestart() {
+        if (mutableState.value.isMutating) return
         val host = hostRepository.activeProfile.value
         if (host == null) {
             recordOfflineBlock()
@@ -318,6 +341,7 @@ class UpdatesViewModel internal constructor(
     }
 
     fun requestServerRollback() {
+        if (mutableState.value.isMutating) return
         val host = hostRepository.activeProfile.value
         if (host == null) {
             recordOfflineBlock()
@@ -348,6 +372,7 @@ class UpdatesViewModel internal constructor(
     }
 
     fun requestProviderCliUpdate(provider: CliProviderId) {
+        if (mutableState.value.isMutating) return
         val host = hostRepository.activeProfile.value
         if (host == null) {
             recordOfflineBlock()
@@ -721,7 +746,7 @@ class UpdatesViewModel internal constructor(
         UpdateRemoteBlockReason.OFFLINE ->
             if (snapshotVerified) null else prevBlock
         UpdateRemoteBlockReason.HOST_BOOT_HOLD ->
-            if (snapshotVerified && hostMode != null && !hostMode.equals("boot_hold", ignoreCase = true)) null else prevBlock
+            if (snapshotVerified && hostMode != null && HostMode.fromWire(hostMode) != HostMode.BOOT_HOLD) null else prevBlock
         UpdateRemoteBlockReason.CONFLICT_409 ->
             if (snapshotVerified && serverLoadSucceeded) null else prevBlock
         UpdateRemoteBlockReason.ESTOP_ACTIVE ->

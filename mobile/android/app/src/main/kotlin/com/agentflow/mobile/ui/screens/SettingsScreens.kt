@@ -494,7 +494,7 @@ private fun rememberHiltUpdatesBinding(
 ): Triple<UpdatesUiState, () -> Unit, (CliProviderId) -> Unit> {
     val viewModel: UpdatesViewModel = hiltViewModel()
     val state by viewModel.state.collectAsStateWithLifecycle()
-    androidx.compose.runtime.LaunchedEffect(host?.id, host?.baseUrl, host?.scope) {
+    androidx.compose.runtime.LaunchedEffect(host?.id, host?.baseUrl, host?.scope, host?.pairedAtEpochMs) {
         viewModel.syncConnectionAndLoad(host)
     }
     return Triple(state, viewModel::refreshCheck, viewModel::requestProviderCliUpdate)

@@ -62,6 +62,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -103,13 +104,18 @@ class UpdatesSettingsViewModelAndUiTest {
         Dispatchers.resetMain()
     }
 
-    private fun hostProfile(scope: String = "mobile:standard", id: String = "host-1") = HostProfile(
+    private fun hostProfile(
+        scope: String = "mobile:standard",
+        id: String = "host-1",
+        pairedAtEpochMs: Long = 100L,
+    ) = HostProfile(
         id = id,
         displayName = "desk.tail9f.ts.net",
         baseUrl = "https://desk.tail9f.ts.net",
         transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
         scope = scope,
         isActive = true,
+        pairedAtEpochMs = pairedAtEpochMs,
     )
 
     private class FakeHostRepo(initial: HostProfile?) : HostConnectionRepository {
@@ -167,6 +173,8 @@ class UpdatesSettingsViewModelAndUiTest {
                 message = UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN.detailKo,
             ),
         )
+        var installGate: CompletableDeferred<Unit>? = null
+        var providerUpdateGate: CompletableDeferred<Unit>? = null
         var loadCalls = 0
         var installCalls = 0
         var restartCalls = 0
@@ -180,6 +188,7 @@ class UpdatesSettingsViewModelAndUiTest {
 
         override suspend fun installServerUpdate(version: String?, restart: Boolean?): Result<ServerDeskUpdateStatus> {
             installCalls += 1
+            installGate?.await()
             return installResult
         }
 
@@ -195,6 +204,7 @@ class UpdatesSettingsViewModelAndUiTest {
 
         override suspend fun triggerProviderCliUpdate(provider: CliProviderId): Result<ProviderCliToolStatus> {
             providerUpdateCalls += 1
+            providerUpdateGate?.await()
             return providerUpdateResult
         }
     }
@@ -746,7 +756,7 @@ class UpdatesSettingsViewModelAndUiTest {
                     Result.success(
                         sampleOverview(
                             appCap = CapabilityDecision(CapabilityAvailability.AVAILABLE),
-                            hostMode = "boot_hold",
+                            hostMode = "boot-hold",
                             estopActive = true,
                         ),
                     ),
@@ -788,6 +798,157 @@ class UpdatesSettingsViewModelAndUiTest {
         advanceUntilIdle()
         assertEquals(0, repo.installCalls)
         assertEquals(0, repo.providerUpdateCalls)
+    }
+
+    @Test
+    fun bootHold409LatchPersistsAcrossBootHoldRefreshAndClearsOnNormalAndReentryGuardBlocksDuplicateMutations() = runTest {
+        val installGate = CompletableDeferred<Unit>()
+        val repo = FakeUpdatesRepo().apply {
+            this.installGate = installGate
+            overviewQueue = ArrayDeque(
+                listOf(
+                    Result.success(
+                        sampleOverview(
+                            appCap = CapabilityDecision(CapabilityAvailability.AVAILABLE),
+                            hostMode = "normal",
+                            estopActive = false,
+                        ),
+                    ),
+                    Result.success(
+                        sampleOverview(
+                            appCap = CapabilityDecision(CapabilityAvailability.AVAILABLE),
+                            hostMode = "boot-hold",
+                            estopActive = false,
+                        ),
+                    ),
+                    Result.success(
+                        sampleOverview(
+                            appCap = CapabilityDecision(CapabilityAvailability.AVAILABLE),
+                            hostMode = "normal",
+                            estopActive = false,
+                        ),
+                    ),
+                ),
+            )
+            installResult = Result.failure(
+                UpdateActionException(
+                    kind = UpdateActionFailureKind.HOST_BOOT_HOLD,
+                    code = "host_boot_hold",
+                    httpStatus = 409,
+                    message = "호스트가 보류 상태여서 업데이트를 시작할 수 없습니다 (HTTP 409).",
+                ),
+            )
+        }
+        val vm = UpdatesViewModel(
+            updatesRepository = repo,
+            hostRepository = FakeHostRepo(hostProfile("mobile:standard")),
+            sessionExpiry = SessionExpiry(),
+            androidAppInfo = AndroidAppUpdateInfo(installedVersion = "0.7.12", versionCode = 712),
+        )
+
+        vm.load(refresh = false)
+        advanceUntilIdle()
+
+        vm.requestServerInstall()
+        vm.requestServerInstall()
+        vm.requestServerRestart()
+        vm.requestServerRollback()
+        vm.requestProviderCliUpdate(CliProviderId.CLAUDE)
+        assertTrue(vm.state.value.isMutating)
+        installGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(1, repo.installCalls)
+        assertEquals(0, repo.restartCalls)
+        assertEquals(0, repo.rollbackCalls)
+        assertEquals(0, repo.providerUpdateCalls)
+        assertEquals(UpdateRemoteBlockReason.HOST_BOOT_HOLD, vm.state.value.overview.serverRuntimeBlockReason)
+
+        vm.refreshCheck()
+        advanceUntilIdle()
+        assertEquals(UpdateRemoteBlockReason.HOST_BOOT_HOLD, vm.state.value.overview.serverRuntimeBlockReason)
+        assertFalse(UpdateAccessPolicy.canRequestServerInstall("mobile:standard", vm.state.value.overview))
+
+        vm.refreshCheck()
+        advanceUntilIdle()
+        assertNull(vm.state.value.overview.serverRuntimeBlockReason)
+        assertTrue(UpdateAccessPolicy.canRequestServerInstall("mobile:standard", vm.state.value.overview))
+    }
+
+    @Test
+    fun nonSemVerNeverClaimsUpToDateOrAvailableAndPartial403IsReportedAndRepairClearsCachesOutsideSettings() = runTest {
+        val devStatus = ServerDeskUpdateStatus(
+            currentVersion = "dev",
+            latestVersion = "0.7.15",
+            updateAvailable = true,
+            checkEnabled = true,
+        )
+        assertFalse(devStatus.effectiveUpdateAvailable)
+        assertFalse(devStatus.isConfirmedUpToDate)
+        val devDiag = UpdateAccessPolicy.serverDiagnosticsSummary(null, devStatus, null, null)
+        assertFalse(devDiag.contains("최신"))
+        assertTrue(devDiag.contains("확인 불가"))
+
+        val unknownLatestStatus = ServerDeskUpdateStatus(
+            currentVersion = "0.7.14",
+            latestVersion = "unknown",
+            updateAvailable = false,
+            checkEnabled = true,
+        )
+        assertFalse(unknownLatestStatus.effectiveUpdateAvailable)
+        assertFalse(unknownLatestStatus.isConfirmedUpToDate)
+        val unknownDiag = UpdateAccessPolicy.serverDiagnosticsSummary(null, unknownLatestStatus, null, null)
+        assertFalse(unknownDiag.contains("최신"))
+        assertTrue(unknownDiag.contains("확인 불가"))
+
+        val partial403Overview = sampleOverview(
+            tools = listOf(
+                ProviderCliToolStatus(
+                    provider = CliProviderId.CLAUDE,
+                    installState = CliInstallState.READY,
+                    installed = true,
+                    currentVersion = "1.0.21",
+                    remoteUpdateAccess = RemoteUpdateAccess.SERVER_FORBIDDEN_403,
+                    probeHttpStatus = 403,
+                ),
+                ProviderCliToolStatus(
+                    provider = CliProviderId.CODEX,
+                    installState = CliInstallState.READY,
+                    installed = true,
+                    currentVersion = "0.42.0",
+                    remoteUpdateAccess = RemoteUpdateAccess.MOBILE_POLICY_BLOCKED,
+                ),
+            ),
+        )
+        val boundarySummary = UpdateAccessPolicy.remoteInstallBoundarySummary("mobile:standard", partial403Overview)
+        assertTrue(boundarySummary.contains("CLI 일부 서버 거절 (HTTP 403)"))
+
+        val initialHost = hostProfile(scope = "mobile:standard", id = "host-1", pairedAtEpochMs = 100L)
+        val hostRepo = FakeHostRepo(initialHost)
+        val repo = FakeUpdatesRepo().apply {
+            overviewResult = Result.success(
+                sampleOverview(
+                    appCap = CapabilityDecision(CapabilityAvailability.UNAVAILABLE, "disabled"),
+                ),
+            )
+        }
+        val vm = UpdatesViewModel(
+            updatesRepository = repo,
+            hostRepository = hostRepo,
+            sessionExpiry = SessionExpiry(),
+            androidAppInfo = AndroidAppUpdateInfo(installedVersion = "0.7.12", versionCode = 712),
+        )
+        vm.load(refresh = false)
+        advanceUntilIdle()
+        assertEquals("0.7.14", vm.state.value.overview.serverHealthyCache?.version)
+        assertEquals(UpdateRemoteBlockReason.CAPABILITY_DISABLED, vm.state.value.overview.serverRuntimeBlockReason)
+        assertTrue(vm.state.value.overview.providerCliTools.isNotEmpty())
+
+        hostRepo.activeProfile.value = hostProfile(scope = "mobile:standard", id = "host-1", pairedAtEpochMs = 200L)
+        advanceUntilIdle()
+        assertNull(vm.state.value.overview.serverHealthyCache)
+        assertNull(vm.state.value.overview.serverRuntimeBlockReason)
+        assertTrue(vm.state.value.overview.providerCliTools.isEmpty())
     }
 
     @Test
@@ -920,5 +1081,71 @@ class UpdatesSettingsViewModelAndUiTest {
         composeRule.onNodeWithText("문제 해결 정보").performClick()
         composeRule.onNodeWithText("Android 앱 (스토어)").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("원격 설치 경계").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun nonSemVerServerCardNeverDisplaysUpToDatePill() {
+        val host = hostProfile("mobile:standard")
+        val updatesState = UpdatesUiState(
+            androidApp = AndroidAppUpdateInfo(installedVersion = "0.7.12", versionCode = 712),
+            activeScope = "mobile:standard",
+            overview = HostUpdatesOverview(
+                serverUpdate = ServerDeskUpdateStatus(
+                    currentVersion = "dev",
+                    latestVersion = "0.7.15",
+                    updateAvailable = false,
+                    checkEnabled = true,
+                    phase = ServerUpdatePhase.IDLE,
+                ),
+            ),
+        )
+        val workspaceVm = WorkspaceViewModel(FakeWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+
+        composeRule.setContent {
+            AgentFlowTheme {
+                SettingsScreen(
+                    host = host,
+                    serverVersion = "dev",
+                    reachable = true,
+                    prefs = DevicePrefsState(),
+                    onNotifications = {},
+                    onReadAloud = {},
+                    onQuietHours = {},
+                    onQuietRange = { _, _ -> },
+                    onDisplayMode = {},
+                    onFollowUps = {},
+                    onProjects = {},
+                    onSchedules = {},
+                    onBots = {},
+                    writable = true,
+                    workspace = workspaceVm,
+                    onOpenScope = {},
+                    onOpenUsage = {},
+                    onOpenIncidents = {},
+                    onOpenReference = {},
+                    onOpenPairing = {},
+                    onSignOut = {},
+                    devices = Loadable.Idle,
+                    nowMs = 1_700_000_000_000L,
+                    onLoadDevices = {},
+                    onRevokeCurrentDevice = {},
+                    onRegisterBiometric = {},
+                    onBack = {},
+                    updatesState = updatesState,
+                    onRefreshUpdates = {},
+                    onRequestProviderCliUpdate = {},
+                )
+            }
+        }
+
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("기기 · 업데이트"))
+        composeRule.onNodeWithText("기기 · 업데이트").performClick()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("update-server-card"))
+        composeRule.onNodeWithTag("update-server-card").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithText("최신 버전").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithText("새 버전 있음").fetchSemanticsNodes().size)
+        composeRule.onNode(
+            hasText("확인 불가") and hasAnyAncestor(hasTestTag("update-server-card")),
+        ).performScrollTo().assertIsDisplayed()
     }
 }

@@ -250,7 +250,9 @@ private fun ServerUpdateCard(
                 status?.effectiveUpdateAvailable == true -> "새 버전 있음" to StatusTone.NEEDS
                 status?.checkEnabled == false -> "확인 꺼짐" to StatusTone.IDLE
                 !status?.checkError.isNullOrBlank() -> "확인 오류" to StatusTone.FAILED
-                status?.latestVersion != null -> "최신 버전" to StatusTone.DONE
+                status?.isConfirmedUpToDate == true -> "최신 버전" to StatusTone.DONE
+                status != null && (!status.hasValidCurrentSemVer || (!status.latestVersion.isNullOrBlank() && !status.hasValidLatestSemVer)) ->
+                    "확인 불가" to StatusTone.IDLE
                 else -> "확인 대기" to StatusTone.IDLE
             }
             StatusPill(pillText, pillTone)

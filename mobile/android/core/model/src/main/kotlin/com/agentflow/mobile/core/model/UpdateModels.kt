@@ -189,8 +189,27 @@ data class ServerDeskUpdateStatus(
     val warning: String? = null,
     val remoteInstallBlockedReason: UpdateRemoteBlockReason? = null,
 ) {
+    val hasValidCurrentSemVer: Boolean
+        get() = UpdateAccessPolicy.isStrictSemVer(currentVersion)
+
+    val hasValidLatestSemVer: Boolean
+        get() = UpdateAccessPolicy.isStrictSemVer(latestVersion)
+
     val effectiveUpdateAvailable: Boolean
-        get() = updateAvailable && checkEnabled && checkError.isNullOrBlank() && installError.isNullOrBlank()
+        get() = updateAvailable &&
+            checkEnabled &&
+            checkError.isNullOrBlank() &&
+            installError.isNullOrBlank() &&
+            hasValidCurrentSemVer &&
+            hasValidLatestSemVer
+
+    val isConfirmedUpToDate: Boolean
+        get() = checkEnabled &&
+            checkError.isNullOrBlank() &&
+            installError.isNullOrBlank() &&
+            !effectiveUpdateAvailable &&
+            hasValidCurrentSemVer &&
+            hasValidLatestSemVer
 
     val preservedVersionAfterFailure: String?
         get() {
@@ -425,6 +444,14 @@ class UpdateActionException(
 ) : IllegalStateException(message)
 
 object UpdateAccessPolicy {
+    private val STRICT_SEMVER_REGEX = Regex("""^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$""")
+
+    fun isStrictSemVer(raw: String?): Boolean {
+        val trimmed = raw?.trim() ?: return false
+        if (trimmed.isEmpty()) return false
+        return STRICT_SEMVER_REGEX.matches(trimmed)
+    }
+
     fun isReadOnlyScope(scope: String?): Boolean =
         MobileScope.fromWire(scope) == MobileScope.MOBILE_READONLY
 
@@ -457,7 +484,7 @@ object UpdateAccessPolicy {
             }
             CapabilityAvailability.AVAILABLE -> when {
                 runtimeBlock != null && !runtimeBlock.isTransient -> runtimeBlock
-                hostMode.equals("boot_hold", ignoreCase = true) -> UpdateRemoteBlockReason.HOST_BOOT_HOLD
+                HostMode.fromWire(hostMode) == HostMode.BOOT_HOLD -> UpdateRemoteBlockReason.HOST_BOOT_HOLD
                 estopActive == true -> UpdateRemoteBlockReason.ESTOP_ACTIVE
                 runtimeBlock != null -> runtimeBlock
                 else -> null
@@ -616,7 +643,9 @@ object UpdateAccessPolicy {
                 "$base → ${status.latestVersion} 확인됨"
             !status.checkEnabled -> "$base · 확인 꺼짐"
             !status.checkError.isNullOrBlank() -> "$base · 확인 오류"
-            !status.latestVersion.isNullOrBlank() -> "$base · 최신"
+            status.isConfirmedUpToDate -> "$base · 최신"
+            !status.hasValidCurrentSemVer || (!status.latestVersion.isNullOrBlank() && !status.hasValidLatestSemVer) ->
+                "$base · 확인 불가"
             else -> "$base · 확인 대기"
         }
         return when {
@@ -686,6 +715,8 @@ object UpdateAccessPolicy {
         val cliSummary = when {
             resolvedCliAccesses.isNotEmpty() && resolvedCliAccesses.all { it == RemoteUpdateAccess.SERVER_FORBIDDEN_403 } ->
                 "CLI 서버 거절 (HTTP 403)"
+            resolvedCliAccesses.any { it == RemoteUpdateAccess.SERVER_FORBIDDEN_403 } ->
+                "CLI 일부 서버 거절 (HTTP 403)"
             resolvedCliAccesses.any { it == RemoteUpdateAccess.CONFLICT_409 } ->
                 "CLI 충돌·보류 (HTTP 409)"
             resolvedCliAccesses.any { it == RemoteUpdateAccess.CAPABILITY_UNAVAILABLE } ||
