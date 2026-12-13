@@ -1415,14 +1415,14 @@ fn validate_runtime_settings_sections(patch: &Value) -> Result<(), DbError> {
                 if v.is_null() {
                     continue;
                 }
-                let ok = v.as_object().is_some_and(|o| match o.get("level") {
-                    Some(Value::Null) | None => o.contains_key("level"),
-                    Some(Value::String(s)) => TokenSaverLevel::parse(s).is_some(),
-                    _ => false,
+                let ok = v.as_object().is_some_and(|o| {
+                    o.get("level")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| TokenSaverLevel::parse(s).is_some())
                 });
                 if !ok {
                     return Err(invalid_settings_patch(format!(
-                        "tokenSaver.projects.{pid}.level must be off, lite, full, ultra, or null"
+                        "tokenSaver.projects.{pid}.level must be off, lite, full, or ultra"
                     )));
                 }
             }
@@ -2356,7 +2356,7 @@ pub(crate) fn try_read_persisted_settings_json(data_dir: &Path) -> Result<Value,
                 || factory.get("killSwitch").is_some_and(|v| !v.is_boolean())
                 || factory
                     .get("killSwitchRevision")
-                    .is_some_and(|v| !v.is_u64())
+                    .is_some_and(|v| v.as_u64().is_none_or(|n| n > AF_ATTACH_SAFE_INTEGER_MAX))
         })
     {
         return Err(std::io::Error::new(
@@ -4124,6 +4124,272 @@ mod tests {
             serde_json::from_slice(&fs::read(dir.join("settings.json")).expect("read final"))
                 .expect("json");
         validate_merged_settings(&persisted).expect("final persisted settings valid");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_normalizes_token_saver_and_autonomy_across_write_read_and_events() {
+        let dir = temp_dir("r2-normalize-enum");
+        let file = dir.join("settings.json");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        fs::write(
+            &file,
+            json!({
+                "version": 1,
+                "autonomy": { "default": " read-only ", "ownerCap": " FULL ", "unattendedCap": " SUPERVISED " },
+                "tokenSaver": {
+                    "default": " FULL ",
+                    "roles": { "orchestrator": " LITE ", "pm": " Ultra ", "agent": null },
+                    "projects": { "p1": { "level": " FULL " }, "p2": { "level": "bad" } }
+                }
+            })
+            .to_string(),
+        )
+        .expect("seed non-canonical settings");
+        let read_view = try_read_settings_json(&dir).expect("read sanitized view");
+        assert_eq!(read_view["autonomy"]["default"], json!("read_only"));
+        assert_eq!(read_view["autonomy"]["ownerCap"], json!("full"));
+        assert_eq!(read_view["autonomy"]["unattendedCap"], json!("supervised"));
+        assert_eq!(read_view["tokenSaver"]["default"], json!("full"));
+        assert_eq!(
+            read_view["tokenSaver"]["roles"]["orchestrator"],
+            json!("lite")
+        );
+        assert_eq!(read_view["tokenSaver"]["roles"]["pm"], json!("ultra"));
+        assert_eq!(
+            read_view["tokenSaver"]["projects"]["p1"]["level"],
+            json!("full")
+        );
+        assert!(read_view["tokenSaver"]["projects"].get("p2").is_none());
+
+        fs::write(&file, json!({ "version": 1 }).to_string()).expect("reset clean");
+        let patched = db
+            .patch_settings_json(
+                &dir,
+                &json!({
+                    "autonomy": { "default": " read-only ", "ownerCap": " FULL ", "unattendedCap": " SUPERVISED " },
+                    "tokenSaver": {
+                        "default": " FULL ",
+                        "roles": { "orchestrator": " LITE ", "pm": " Ultra " },
+                        "projects": { "p1": { "level": " Lite " } }
+                    }
+                }),
+            )
+            .expect("canonicalizing patch must succeed");
+        assert_eq!(patched["autonomy"]["default"], json!("read_only"));
+        assert_eq!(patched["autonomy"]["ownerCap"], json!("full"));
+        assert_eq!(patched["autonomy"]["unattendedCap"], json!("supervised"));
+        assert_eq!(patched["tokenSaver"]["default"], json!("full"));
+        assert_eq!(
+            patched["tokenSaver"]["roles"]["orchestrator"],
+            json!("lite")
+        );
+        assert_eq!(patched["tokenSaver"]["roles"]["pm"], json!("ultra"));
+        assert_eq!(
+            patched["tokenSaver"]["projects"]["p1"]["level"],
+            json!("lite")
+        );
+
+        let on_disk: Value =
+            serde_json::from_slice(&fs::read(&file).expect("read disk")).expect("json");
+        assert_eq!(on_disk["autonomy"]["default"], json!("read_only"));
+        assert_eq!(on_disk["tokenSaver"]["default"], json!("full"));
+        assert_eq!(
+            on_disk["tokenSaver"]["projects"]["p1"]["level"],
+            json!("lite")
+        );
+
+        let events = db.list_events_after(0, 50).expect("events");
+        let last = events
+            .iter()
+            .rev()
+            .find(|ev| ev.event_type == "settings.updated")
+            .expect("settings.updated");
+        assert_eq!(
+            last.payload["settings"]["autonomy"]["default"],
+            json!("read_only")
+        );
+        assert_eq!(
+            last.payload["settings"]["tokenSaver"]["default"],
+            json!("full")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_map_null_deletes_arrays_and_corrupted_scalars_and_rejects_token_saver_level_null() {
+        let dir = temp_dir("r2-map-null-delete");
+        let file = dir.join("settings.json");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        db.patch_settings_json(
+            &dir,
+            &json!({
+                "providers": {
+                    "fallbacks": {
+                        "orchestrator": [{ "provider": "claude", "model": "claude-sonnet-4" }]
+                    },
+                    "projects": {
+                        "p1": {
+                            "orchestrator": { "provider": "claude", "model": "claude-sonnet-4" }
+                        }
+                    }
+                }
+            }),
+        )
+        .expect("seed fallbacks and project slot");
+        let cleared_fallback = db
+            .patch_settings_json(
+                &dir,
+                &json!({ "providers": { "fallbacks": { "orchestrator": null } } }),
+            )
+            .expect("null deletes array entry in providers.fallbacks");
+        assert!(
+            cleared_fallback["providers"]["fallbacks"]
+                .get("orchestrator")
+                .is_none()
+        );
+
+        fs::write(
+            &file,
+            json!({
+                "version": 1,
+                "providers": {
+                    "fallbacks": { "orchestrator": 7 },
+                    "projects": { "p-bad": 7, "p-slot": { "orchestrator": 7 } }
+                },
+                "imageGeneration": { "projects": { "p-img": 7 } },
+                "tokenSaver": { "projects": { "p-ts": 7 } },
+                "af": { "workflowDefaults": { "wf-bad": 7 } }
+            })
+            .to_string(),
+        )
+        .expect("seed corrupted scalar map entries");
+        let repaired = db
+            .patch_settings_json(
+                &dir,
+                &json!({
+                    "providers": {
+                        "fallbacks": { "orchestrator": null },
+                        "projects": { "p-bad": null, "p-slot": { "orchestrator": null } }
+                    },
+                    "imageGeneration": { "projects": { "p-img": null } },
+                    "tokenSaver": { "projects": { "p-ts": null } },
+                    "af": { "workflowDefaults": { "wf-bad": null } }
+                }),
+            )
+            .expect("null deletes corrupted scalar entries across all map-delete containers");
+        assert!(
+            repaired["providers"]["fallbacks"]
+                .get("orchestrator")
+                .is_none()
+        );
+        assert!(repaired["providers"]["projects"].get("p-bad").is_none());
+        assert!(
+            repaired["providers"]["projects"]["p-slot"]
+                .get("orchestrator")
+                .is_none()
+        );
+        assert!(
+            repaired["imageGeneration"]["projects"]
+                .get("p-img")
+                .is_none()
+        );
+        assert!(repaired["tokenSaver"]["projects"].get("p-ts").is_none());
+        assert!(repaired["af"]["workflowDefaults"].get("wf-bad").is_none());
+
+        let err_pre = validate_settings_patch(&json!({
+            "tokenSaver": { "projects": { "p1": { "level": null } } }
+        }))
+        .expect_err("tokenSaver.projects.<pid>.level: null must fail pre-validation");
+        assert!(matches!(
+            err_pre,
+            DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                ..
+            }
+        ));
+        let err_patch = db
+            .patch_settings_json(
+                &dir,
+                &json!({ "tokenSaver": { "projects": { "p1": { "level": null } } } }),
+            )
+            .expect_err("tokenSaver.projects.<pid>.level: null must fail patch");
+        assert!(matches!(
+            err_patch,
+            DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                ..
+            }
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_workflow_default_model_bom_trim_and_factory_revision_safe_int_guard() {
+        let dir = temp_dir("r2-bom-and-safe-int");
+        let file = dir.join("settings.json");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        for bad_model in ["\u{feff}", "\u{feff}   ", " \u{feff}\t "] {
+            let err = db
+                .patch_settings_json(
+                    &dir,
+                    &json!({
+                        "af": {
+                            "workflowDefaults": {
+                                "wf1": { "provider": "claude", "model": bad_model }
+                            }
+                        }
+                    }),
+                )
+                .expect_err("BOM-only workflowDefaults model must fail write");
+            assert!(matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    ..
+                }
+            ));
+        }
+
+        fs::write(
+            &file,
+            json!({
+                "version": 1,
+                "af": {
+                    "workflowDefaults": {
+                        "wf1": { "provider": "claude", "model": "\u{feff} ", "effort": "high" }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("seed BOM model");
+        let view = try_read_settings_json(&dir).expect("read sanitized BOM model");
+        assert_eq!(view["af"]["workflowDefaults"]["wf1"]["model"], Value::Null);
+        assert_eq!(
+            view["af"]["workflowDefaults"]["wf1"]["provider"],
+            json!("claude")
+        );
+
+        fs::write(
+            &file,
+            json!({
+                "version": 1,
+                "factory": {
+                    "enabled": false,
+                    "killSwitch": false,
+                    "killSwitchRevision": AF_ATTACH_SAFE_INTEGER_MAX + 1
+                }
+            })
+            .to_string(),
+        )
+        .expect("seed unsafe killSwitchRevision");
+        let read_err = try_read_settings_json(&dir)
+            .expect_err("killSwitchRevision above MAX_SAFE_INTEGER must fail closed on read");
+        assert!(matches!(read_err, DbError::Io(_)));
         let _ = fs::remove_dir_all(&dir);
     }
 }

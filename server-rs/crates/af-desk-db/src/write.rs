@@ -4446,6 +4446,7 @@ fn apply_settings_patch_on_conn(
     merge_settings_value(&mut base, patch);
     crate::settings::sync_patch_touched_aliases(&mut base, patch);
     crate::settings::validate_merged_settings(&base)?;
+    crate::settings_contract::normalize_validated_settings_fields_in_place(&mut base);
     crate::settings::sync_setup_completion_fields(&mut base, Some(patch), true);
     crate::settings::sync_appearance_fields(&mut base, Some(patch));
     crate::settings::dedup_disabled_providers(&mut base);
@@ -4521,12 +4522,34 @@ fn persist_settings_on_conn(
     write_atomic_json_file(&data_dir.join("settings.json"), settings, true)
 }
 
+fn is_map_delete_container(path: &[&str]) -> bool {
+    matches!(
+        path,
+        ["projects"]
+            | ["providers", "fallbacks"]
+            | ["providers", "projects"]
+            | ["providers", "projects", _]
+            | ["imageGeneration", "projects"]
+            | ["tokenSaver", "projects"]
+            | ["af", "workflowDefaults"]
+    )
+}
+
 fn merge_settings_value(base: &mut Value, patch: &Value) {
+    let mut path = Vec::new();
+    merge_settings_value_at_path(base, patch, &mut path);
+}
+
+fn merge_settings_value_at_path<'a>(base: &mut Value, patch: &'a Value, path: &mut Vec<&'a str>) {
     match (base, patch) {
         (Value::Object(b), Value::Object(p)) => {
+            let delete_on_null = is_map_delete_container(path);
             for (k, v) in p {
                 if v.is_null() {
-                    if b.get(k).is_some_and(Value::is_object) || !b.contains_key(k) {
+                    if delete_on_null
+                        || b.get(k).is_some_and(Value::is_object)
+                        || !b.contains_key(k)
+                    {
                         b.remove(k);
                         continue;
                     }
@@ -4535,7 +4558,9 @@ fn merge_settings_value(base: &mut Value, patch: &Value) {
                 }
                 match b.get_mut(k) {
                     Some(existing) if existing.is_object() && v.is_object() => {
-                        merge_settings_value(existing, v);
+                        path.push(k.as_str());
+                        merge_settings_value_at_path(existing, v, path);
+                        path.pop();
                     }
                     _ => {
                         b.insert(k.clone(), v.clone());

@@ -1885,3 +1885,100 @@ async fn g3_corrupted_model_history_syncs_all_profiles_and_guards_concurrent_pat
         }
     }
 }
+
+#[tokio::test]
+async fn g3_r2_canonical_normalization_map_null_delete_and_bom_guard() {
+    let root = unique_temp_dir("g3-r2-regressions");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    let file = data_dir.join("settings.json");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st_norm, patched) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "autonomy": { "default": " read-only ", "ownerCap": " FULL " },
+            "tokenSaver": {
+                "default": " FULL ",
+                "roles": { "pm": " LITE " },
+                "projects": { "p1": { "level": " Ultra " } }
+            },
+            "providers": {
+                "fallbacks": {
+                    "orchestrator": [{ "provider": "claude", "model": "claude-sonnet-4" }]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_norm, StatusCode::OK, "{patched}");
+    assert_eq!(patched["autonomy"]["default"], json!("read_only"));
+    assert_eq!(patched["autonomy"]["ownerCap"], json!("full"));
+    assert_eq!(patched["tokenSaver"]["default"], json!("full"));
+    assert_eq!(patched["tokenSaver"]["roles"]["pm"], json!("lite"));
+    assert_eq!(
+        patched["tokenSaver"]["projects"]["p1"]["level"],
+        json!("ultra")
+    );
+
+    let (st_del, cleared) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "providers": { "fallbacks": { "orchestrator": null } } })),
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::OK, "{cleared}");
+    assert!(
+        cleared["providers"]["fallbacks"]
+            .get("orchestrator")
+            .is_none()
+    );
+
+    let (st_lvl_null, err_lvl_null) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "tokenSaver": { "projects": { "p1": { "level": null } } } })),
+    )
+    .await;
+    assert_eq!(st_lvl_null, StatusCode::BAD_REQUEST, "{err_lvl_null}");
+    assert_eq!(err_lvl_null["error"]["code"], "invalid_settings_patch");
+
+    let (st_bom, err_bom) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "af": { "workflowDefaults": { "wf1": { "provider": "claude", "model": "\u{feff} " } } }
+        })),
+    )
+    .await;
+    assert_eq!(st_bom, StatusCode::BAD_REQUEST, "{err_bom}");
+    assert_eq!(err_bom["error"]["code"], "invalid_settings_patch");
+
+    fs::write(
+        &file,
+        json!({
+            "version": 1,
+            "factory": { "enabled": false, "killSwitch": false, "killSwitchRevision": 9007199254740992u64 }
+        })
+        .to_string(),
+    )
+    .expect("seed unsafe revision");
+    let (st_unsafe_get, _) = http_req(port, Method::GET, "/api/settings", None).await;
+    assert_eq!(st_unsafe_get, StatusCode::INTERNAL_SERVER_ERROR);
+    let (st_unsafe_snap, _) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st_unsafe_snap, StatusCode::INTERNAL_SERVER_ERROR);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

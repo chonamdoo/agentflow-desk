@@ -150,10 +150,12 @@ fn is_valid_iso_datetime(raw: &str) -> bool {
     DateTime::parse_from_rfc3339(raw).is_ok()
 }
 
+fn js_trimmed_str(raw: &str) -> &str {
+    raw.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
+}
+
 fn js_trimmed_text(value: &Value, max_utf16: usize) -> Option<&str> {
-    let text = value
-        .as_str()?
-        .trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'));
+    let text = js_trimmed_str(value.as_str()?);
     (!text.is_empty() && text.encode_utf16().count() <= max_utf16).then_some(text)
 }
 
@@ -768,7 +770,7 @@ fn validate_af_contract(val: &Value, allow_map_null_deletes: bool) -> Result<(),
             }
             if let Some(model) = w.get("model")
                 && !model.is_null()
-                && model.as_str().is_none_or(|s| s.trim().is_empty())
+                && model.as_str().is_none_or(|s| js_trimmed_str(s).is_empty())
             {
                 return Err(invalid_patch(format!(
                     "af.workflowDefaults.{key}.model must be a non-empty string or null"
@@ -831,10 +833,10 @@ fn validate_token_saver_merged(val: &Value, allow_map_null_deletes: bool) -> Res
             if allow_map_null_deletes && v.is_null() {
                 continue;
             }
-            let ok = v.as_object().is_some_and(|o| match o.get("level") {
-                Some(Value::String(s)) => TokenSaverLevel::parse(s).is_some(),
-                Some(Value::Null) if allow_map_null_deletes => true,
-                _ => false,
+            let ok = v.as_object().is_some_and(|o| {
+                o.get("level")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| TokenSaverLevel::parse(s).is_some())
             });
             if !ok {
                 return Err(invalid_patch(format!(
@@ -1019,6 +1021,51 @@ pub(crate) fn validate_settings_contract_patch(patch: &Value) -> Result<(), DbEr
 
 pub(crate) fn validate_merged_settings_contract(settings: &Value) -> Result<(), DbError> {
     validate_settings_contract_inner(settings, false)
+}
+
+pub(crate) fn normalize_validated_settings_fields_in_place(settings: &mut Value) {
+    let Some(root) = settings.as_object_mut() else {
+        return;
+    };
+    if let Some(autonomy) = root.get_mut("autonomy").and_then(Value::as_object_mut) {
+        for field in ["default", "ownerCap", "unattendedCap"] {
+            if let Some(norm) = autonomy
+                .get(field)
+                .and_then(Value::as_str)
+                .and_then(|s| normalize_autonomy_level(Some(s)))
+            {
+                autonomy.insert(field.to_string(), Value::String(norm.to_string()));
+            }
+        }
+    }
+    if let Some(ts) = root.get_mut("tokenSaver").and_then(Value::as_object_mut) {
+        if let Some(level) = ts
+            .get("default")
+            .and_then(Value::as_str)
+            .and_then(TokenSaverLevel::parse)
+        {
+            ts.insert("default".to_string(), Value::String(level.as_str().into()));
+        }
+        if let Some(roles) = ts.get_mut("roles").and_then(Value::as_object_mut) {
+            for value in roles.values_mut() {
+                if let Some(level) = value.as_str().and_then(TokenSaverLevel::parse) {
+                    *value = Value::String(level.as_str().into());
+                }
+            }
+        }
+        if let Some(projs) = ts.get_mut("projects").and_then(Value::as_object_mut) {
+            for entry in projs.values_mut() {
+                if let Some(obj) = entry.as_object_mut()
+                    && let Some(level) = obj
+                        .get("level")
+                        .and_then(Value::as_str)
+                        .and_then(TokenSaverLevel::parse)
+                {
+                    obj.insert("level".to_string(), Value::String(level.as_str().into()));
+                }
+            }
+        }
+    }
 }
 
 fn sanitize_role_defaults(obj: &mut Map<String, Value>) {
@@ -1451,22 +1498,24 @@ fn sanitize_token_saver(root: &mut Map<String, Value>) {
         root.remove("tokenSaver");
         return;
     };
-    if let Some(def) = obj.get("default")
-        && def
-            .as_str()
-            .is_none_or(|s| TokenSaverLevel::parse(s).is_none())
-    {
-        obj.remove("default");
+    if let Some(def) = obj.get("default") {
+        if let Some(level) = def.as_str().and_then(TokenSaverLevel::parse) {
+            obj.insert("default".to_string(), Value::String(level.as_str().into()));
+        } else {
+            obj.remove("default");
+        }
     }
     if let Some(roles) = obj.get_mut("roles") {
         if let Some(r_obj) = roles.as_object_mut() {
             for key in ["orchestrator", "pm", "agent"] {
                 if let Some(v) = r_obj.get(key)
                     && !v.is_null()
-                    && v.as_str()
-                        .is_none_or(|s| TokenSaverLevel::parse(s).is_none())
                 {
-                    r_obj.insert(key.to_string(), Value::Null);
+                    if let Some(level) = v.as_str().and_then(TokenSaverLevel::parse) {
+                        r_obj.insert(key.to_string(), Value::String(level.as_str().into()));
+                    } else {
+                        r_obj.insert(key.to_string(), Value::Null);
+                    }
                 }
             }
         } else {
@@ -1476,11 +1525,18 @@ fn sanitize_token_saver(root: &mut Map<String, Value>) {
     if let Some(projs) = obj.get_mut("projects") {
         if let Some(p_map) = projs.as_object_mut() {
             p_map.retain(|_, entry| {
-                entry
-                    .as_object()
-                    .and_then(|o| o.get("level"))
+                let Some(p_obj) = entry.as_object_mut() else {
+                    return false;
+                };
+                let Some(level) = p_obj
+                    .get("level")
                     .and_then(Value::as_str)
-                    .is_some_and(|s| TokenSaverLevel::parse(s).is_some())
+                    .and_then(TokenSaverLevel::parse)
+                else {
+                    return false;
+                };
+                p_obj.insert("level".to_string(), Value::String(level.as_str().into()));
+                true
             });
         } else {
             obj.remove("projects");
@@ -1529,7 +1585,7 @@ fn sanitize_af_sections(root: &mut Map<String, Value>) {
                 }
                 if let Some(model) = w_obj.get("model")
                     && !model.is_null()
-                    && model.as_str().is_none_or(|s| s.trim().is_empty())
+                    && model.as_str().is_none_or(|s| js_trimmed_str(s).is_empty())
                 {
                     w_obj.insert("model".to_string(), Value::Null);
                 }
@@ -1570,12 +1626,13 @@ pub(crate) fn sanitize_settings_contract_for_read(settings: &mut Value) {
             for field in ["ownerCap", "unattendedCap"] {
                 if let Some(val) = obj.get(field)
                     && !val.is_null()
-                    && val
-                        .as_str()
-                        .and_then(|s| normalize_autonomy_level(Some(s)))
-                        .is_none()
                 {
-                    obj.remove(field);
+                    if let Some(norm) = val.as_str().and_then(|s| normalize_autonomy_level(Some(s)))
+                    {
+                        obj.insert(field.to_string(), Value::String(norm.to_string()));
+                    } else {
+                        obj.remove(field);
+                    }
                 }
             }
         } else {
