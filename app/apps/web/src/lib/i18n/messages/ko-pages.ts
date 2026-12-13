@@ -137,8 +137,6 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "search.emptyTitle": "모든 대화 기록 검색",
   "search.emptyBody":
     "보관된 세션을 포함해 모든 세션에서 주고받은 메시지, 명령, 파일 경로를 찾아보세요.",
-  "search.keepTypingTitle": "더 입력해 주세요",
-  "search.keepTypingBody": "검색하려면 최소 3글자 이상의 단어가 필요합니다.",
   "search.errorTitle": "대화 기록을 검색할 수 없습니다",
   "search.noMatchesTitle": "일치하는 결과 없음",
   "search.noMatchesFiltered":

@@ -32,6 +32,7 @@ export function syncSessionQueries(
   prevSession?: Session,
 ): void {
   if (env.type === "project.rekeyed") {
+    void queryClient.resetQueries({ queryKey: ["search", "transcripts"] });
     void queryClient.invalidateQueries({ queryKey: archivedSessionsKey(env.payload.fromId) });
     void queryClient.invalidateQueries({ queryKey: archivedSessionsKey(env.payload.toId) });
     return;
@@ -42,6 +43,15 @@ export function syncSessionQueries(
   const existingRecord = queryClient.getQueryData<Session>(record);
   const previous = prevSession ?? existingRecord;
   if (existingRecord) queryClient.setQueryData(record, session);
+  if (
+    env.type === "session.updated" &&
+    (!previous ||
+      previous.archivedAt !== session.archivedAt ||
+      previous.projectId !== session.projectId ||
+      previous.role !== session.role)
+  ) {
+    void queryClient.resetQueries({ queryKey: ["search", "transcripts"] });
+  }
   if (
     env.type === "session.updated" &&
     (!previous ||
