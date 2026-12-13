@@ -2434,7 +2434,7 @@ impl DeskDb {
         self.report_qa_attempt_with_evidence_impl(request_id, platform, attempt, input, None)
     }
 
-    pub fn report_qa_attempt_with_evidence_at(
+    pub(crate) fn report_qa_attempt_with_evidence_at(
         &self,
         request_id: Option<&str>,
         platform: Option<&str>,

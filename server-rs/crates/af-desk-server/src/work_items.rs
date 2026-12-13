@@ -463,25 +463,6 @@ fn open_status_priority_rank(status: &str) -> u8 {
     }
 }
 
-/// Converts open `SessionWorkItemRecord` rows into live `LiveOpenItemRef::WorkItem` entries ordered `in_progress`, `blocked`, then `open`.
-pub fn to_live_work_item_refs(items: &[SessionWorkItemRecord]) -> Vec<LiveOpenItemRef> {
-    let mut open_items: Vec<&SessionWorkItemRecord> = items
-        .iter()
-        .filter(|item| item.is_open_for_reinjection())
-        .collect();
-    open_items.sort_by_key(|item| open_status_priority_rank(&item.status));
-    open_items
-        .into_iter()
-        .map(|item| LiveOpenItemRef::WorkItem {
-            id: item.id.clone(),
-            origin_turn_seq: item.origin_turn_seq,
-            status: item.status.clone(),
-            title: item.title.clone(),
-            verbatim_constraint: item.verbatim_constraint.clone(),
-        })
-        .collect()
-}
-
 fn omitted_items_footer(omitted: usize) -> String {
     format!("\n... (+{omitted} more open work items)")
 }

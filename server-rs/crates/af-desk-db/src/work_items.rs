@@ -276,54 +276,30 @@ pub(crate) fn ensure_work_items_schema(conn: &Connection) -> Result<(), DbError>
         );",
     )?;
     if table_has_legacy_single_id_pk(conn)? {
-        let existing_cols: HashSet<String> = work_item_table_columns(conn)?
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
-        let assignee_expr = if existing_cols.contains("assignee") {
-            "assignee"
-        } else {
-            "NULL"
-        };
-        let depends_expr = if existing_cols.contains("depends_on_json") {
-            "COALESCE(depends_on_json, '[]')"
-        } else {
-            "'[]'"
-        };
-        let revision_expr = if existing_cols.contains("revision") {
-            "CASE WHEN revision >= 1 THEN revision ELSE 1 END"
-        } else {
-            "1"
-        };
-        let migrate_sql = format!(
-            "CREATE TABLE session_work_items_v2 (
-                id TEXT NOT NULL,
-                session_id TEXT NOT NULL,
-                project_id TEXT,
-                origin_turn_seq INTEGER NOT NULL,
-                title TEXT NOT NULL,
-                assignee TEXT,
-                depends_on_json TEXT NOT NULL DEFAULT '[]',
-                verbatim_constraint TEXT,
-                status TEXT NOT NULL,
-                evidence_ref TEXT,
-                revision INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (session_id, id),
-                CHECK (status IN ('open', 'in_progress', 'blocked', 'verified_done', 'dropped_by_user')),
-                CHECK (status != 'verified_done' OR (evidence_ref IS NOT NULL AND length(trim(evidence_ref)) > 0)),
-                CHECK (revision >= 1)
-            );
-            INSERT INTO session_work_items_v2
-                (id, session_id, project_id, origin_turn_seq, title, assignee, depends_on_json, verbatim_constraint, status, evidence_ref, revision, created_at, updated_at)
-            SELECT id, session_id, project_id, origin_turn_seq, title, {assignee_expr}, {depends_expr}, verbatim_constraint, status, evidence_ref, {revision_expr}, created_at, updated_at
-            FROM session_work_items;
-            DROP TABLE session_work_items;
-            ALTER TABLE session_work_items_v2 RENAME TO session_work_items;"
-        );
         with_write_tx(conn, |tx| {
-            tx.execute_batch(&migrate_sql)?;
+            tx.execute_batch(
+                "CREATE TABLE session_work_items_v2 (
+                    id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    project_id TEXT,
+                    origin_turn_seq INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    verbatim_constraint TEXT,
+                    status TEXT NOT NULL,
+                    evidence_ref TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (session_id, id),
+                    CHECK (status IN ('open', 'in_progress', 'blocked', 'verified_done', 'dropped_by_user')),
+                    CHECK (status != 'verified_done' OR (evidence_ref IS NOT NULL AND length(trim(evidence_ref)) > 0))
+                );
+                INSERT INTO session_work_items_v2
+                    (id, session_id, project_id, origin_turn_seq, title, verbatim_constraint, status, evidence_ref, created_at, updated_at)
+                SELECT id, session_id, project_id, origin_turn_seq, title, verbatim_constraint, status, evidence_ref, created_at, updated_at
+                FROM session_work_items;
+                DROP TABLE session_work_items;
+                ALTER TABLE session_work_items_v2 RENAME TO session_work_items;",
+            )?;
             Ok(())
         })?;
     }
@@ -809,19 +785,25 @@ fn lookup_mutation_receipt_on_tx<T: for<'de> Deserialize<'de>>(
     actor: WorkItemActor,
     request_fingerprint: &str,
 ) -> Result<Option<T>, DbError> {
-    let row: Option<(String, String, String, String)> = tx
+    let row: Option<(String, String, String, String, i64)> = tx
         .query_row(
-            "SELECT actor, operation, request_fingerprint, response_json
+            "SELECT actor, operation, request_fingerprint, response_json, seq
              FROM session_work_item_mutations
              WHERE session_id = ?1 AND idempotency_key = ?2
              LIMIT 1",
             params![session_id, idempotency_key],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((stored_actor, stored_op, stored_fp, response_json)) = row else {
+    let Some((stored_actor, stored_op, stored_fp, response_json, stored_seq)) = row else {
         return Ok(None);
     };
+    if stored_seq < 0 {
+        return Err(DbError::Conflict {
+            code: ERR_WORK_ITEM_IDEMPOTENCY_CONFLICT,
+            message: format!("Stored idempotency receipt for '{idempotency_key}' has invalid seq"),
+        });
+    }
     if stored_actor != actor.as_str() || stored_op != operation || stored_fp != request_fingerprint
     {
         return Err(DbError::Conflict {
@@ -874,7 +856,7 @@ fn store_mutation_receipt_on_tx<T: Serialize>(
              SELECT rowid
              FROM session_work_item_mutations
              WHERE session_id = ?1
-             ORDER BY created_at DESC, rowid DESC
+             ORDER BY seq DESC, created_at DESC, rowid DESC
              LIMIT -1 OFFSET ?2
          )",
         params![
@@ -1547,8 +1529,8 @@ impl DeskDb {
         })
     }
 
-    /// Atomically creates or updates a batch of session work items in a single SQLite transaction.
-    pub fn upsert_session_work_items_batch(
+    #[cfg(test)]
+    fn upsert_session_work_items_batch(
         &self,
         session_id: &str,
         inputs: Vec<UpsertSessionWorkItemInput>,

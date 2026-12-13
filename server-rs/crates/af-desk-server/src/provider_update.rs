@@ -364,7 +364,7 @@ impl ProviderUpdateManager {
         Self::default()
     }
 
-    pub fn set_timeout_override(&self, timeout: Option<Duration>) {
+    pub(crate) fn set_timeout_override(&self, timeout: Option<Duration>) {
         *self
             .timeout_override
             .lock()
@@ -389,14 +389,6 @@ impl ProviderUpdateManager {
     pub fn is_provider_id_updating(&self, raw_provider: &str) -> bool {
         SupportedProvider::from_id(raw_provider)
             .is_ok_and(|provider| self.is_provider_updating(provider))
-    }
-
-    pub fn running_provider_turns(&self, provider: SupportedProvider) -> usize {
-        let guard = self
-            .runtime
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.running_turns[provider.ordinal()]
     }
 
     pub fn try_acquire_turn_guard(
