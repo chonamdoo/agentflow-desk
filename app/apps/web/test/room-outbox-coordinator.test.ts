@@ -415,4 +415,103 @@ describe("RoomOutboxCoordinator (Choice A single-owner serialized coordinator)",
     });
     expect(thirdCoordinator.beginSend(SCOPE_A, msgReserved.clientMessageId)).toBeNull();
   });
+
+  it("reconciles blocked delivery status via server lookup outcomes: accepted clears, not_executed unlocks retryable, unknown/reserved/failure stay fail-closed", async () => {
+    const outbox = createControllableOutbox();
+    const onClearError = vi.fn();
+    const coordinator = new RoomOutboxCoordinator({
+      openOutbox: async () => outbox.box,
+      onClearError,
+    });
+    await coordinator.ensureHydrated(SCOPE_A);
+
+    const msg1 = makePayload(SCOPE_A, "accepted 수렴");
+    const t1 = coordinator.beginSend(SCOPE_A, msg1.clientMessageId);
+    if (!t1) throw new Error("expected t1");
+    await coordinator.persistBeforeSend(t1, msg1, false);
+    await coordinator.failSend(t1, msg1, {
+      ok: false,
+      statusCode: 409,
+      code: "room_queue_launch_uncertain",
+      launchState: "unknown",
+      error: "launch state unknown",
+    });
+    expect(coordinator.beginSend(SCOPE_A, msg1.clientMessageId)).toBeNull();
+
+    await coordinator.recheckBlockedDelivery(SCOPE_A, msg1.clientMessageId, async () => {
+      throw new Error("network error");
+    });
+    expect(coordinator.getPending(SCOPE_A)?.deliveryState).toBe("unknown");
+    expect(coordinator.beginSend(SCOPE_A, msg1.clientMessageId)).toBeNull();
+
+    await coordinator.recheckBlockedDelivery(SCOPE_A, msg1.clientMessageId, async () => ({
+      status: "reserved",
+      statusMessage: "still reserved",
+    }));
+    expect(coordinator.getPending(SCOPE_A)).toMatchObject({
+      deliveryState: "reserved",
+      statusMessage: "still reserved",
+    });
+    expect(outbox.saveSpy).toHaveBeenLastCalledWith(msg1, "reserved");
+    expect(coordinator.beginSend(SCOPE_A, msg1.clientMessageId)).toBeNull();
+
+    await coordinator.recheckBlockedDelivery(SCOPE_A, msg1.clientMessageId, async () => ({
+      status: "accepted",
+    }));
+    expect(coordinator.getPending(SCOPE_A)).toBeNull();
+    expect(outbox.stored.size).toBe(0);
+    expect(onClearError).toHaveBeenCalledWith(SCOPE_A);
+
+    const msg2 = makePayload(SCOPE_A, "not_executed 전환");
+    const t2 = coordinator.beginSend(SCOPE_A, msg2.clientMessageId);
+    if (!t2) throw new Error("expected t2");
+    await coordinator.persistBeforeSend(t2, msg2, false);
+    await coordinator.failSend(t2, msg2, {
+      ok: false,
+      statusCode: 409,
+      code: "room_queue_launch_uncertain",
+      launchState: "unknown",
+      error: "launch state unknown",
+    });
+
+    await coordinator.recheckBlockedDelivery(SCOPE_A, msg2.clientMessageId, async () => ({
+      status: "not_executed",
+    }));
+    expect(coordinator.getPending(SCOPE_A)).toEqual({
+      payload: msg2,
+      deliveryState: "retryable",
+    });
+    expect(outbox.saveSpy).toHaveBeenLastCalledWith(msg2, "retryable");
+    const retryTicket = coordinator.beginSend(SCOPE_A, msg2.clientMessageId);
+    expect(retryTicket).not.toBeNull();
+    if (retryTicket) await coordinator.completeSend(retryTicket);
+
+    const msg3 = makePayload(SCOPE_A, "조회 중 취소 무효화");
+    const t3 = coordinator.beginSend(SCOPE_A, msg3.clientMessageId);
+    if (!t3) throw new Error("expected t3");
+    await coordinator.persistBeforeSend(t3, msg3, false);
+    await coordinator.failSend(t3, msg3, {
+      ok: false,
+      statusCode: 409,
+      code: "room_queue_launch_reserved",
+      launchState: "reserved",
+      error: "launch reserved",
+    });
+    const lookupStarted = Promise.withResolvers<void>();
+    const releaseLookup = Promise.withResolvers<{ readonly status: "not_executed" }>();
+    const recheckPromise = coordinator.recheckBlockedDelivery(
+      SCOPE_A,
+      msg3.clientMessageId,
+      async () => {
+        lookupStarted.resolve();
+        return releaseLookup.promise;
+      },
+    );
+    await lookupStarted.promise;
+    await coordinator.cancelPending(SCOPE_A, msg3.clientMessageId);
+    releaseLookup.resolve({ status: "not_executed" });
+    expect(await recheckPromise).toBeNull();
+    expect(coordinator.getPending(SCOPE_A)).toBeNull();
+    expect(outbox.stored.size).toBe(0);
+  });
 });

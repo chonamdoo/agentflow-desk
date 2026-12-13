@@ -11,6 +11,13 @@ import {
 
 export type RoomRetryDeliveryState = RoomOutboxDeliveryState;
 
+export type RoomDeliveryLookupOutcome =
+  | { readonly status: "accepted" }
+  | { readonly status: "not_executed" }
+  | { readonly status: "unknown"; readonly statusMessage?: string }
+  | { readonly status: "reserved"; readonly statusMessage?: string }
+  | { readonly status: "lookup_failed"; readonly statusMessage?: string };
+
 export interface PendingRoomRetry {
   readonly payload: PostBotRoomMessagePayload;
   readonly deliveryState: RoomRetryDeliveryState;
@@ -674,6 +681,168 @@ export class RoomOutboxCoordinator {
         }
       }
     });
+  }
+
+  reconcileDeliveryStatus(
+    ownerKey: string,
+    requestId: string,
+    outcome: RoomDeliveryLookupOutcome,
+  ): Promise<void> {
+    const slot = this.slots.get(ownerKey);
+    if (!slot || slot.sendingRequestId !== null) return Promise.resolve();
+    const pending = slot.pending;
+    if (!pending || pending.payload.clientMessageId !== requestId) return Promise.resolve();
+    if (pending.deliveryState !== "unknown" && pending.deliveryState !== "reserved") {
+      return Promise.resolve();
+    }
+
+    if (outcome.status === "accepted") {
+      const box = slot.box;
+      slot.generation += 1;
+      slot.pending = null;
+      this.hooks.onClearError?.(ownerKey);
+      this.notify();
+      if (!box) return Promise.resolve();
+      return this.enqueueLocal(slot, async () => {
+        try {
+          await box.clear(requestId);
+        } catch {
+          if (!this.disposed) {
+            this.hooks.onToastError?.(
+              "전송 기록을 지우지 못했어요. 새로고침하면 이전 요청이 다시 표시될 수 있어요.",
+            );
+          }
+        }
+      });
+    }
+
+    if (outcome.status === "not_executed") {
+      slot.generation += 1;
+      slot.pending = { payload: pending.payload, deliveryState: "retryable" };
+      this.hooks.onClearError?.(ownerKey);
+      const capturedBox = slot.box;
+      const reconcileGeneration = slot.generation;
+      this.notify();
+      if (!capturedBox || slot.phase !== "ready") return Promise.resolve();
+      return this.enqueueLocal(slot, async () => {
+        if (
+          this.disposed ||
+          slot.box !== capturedBox ||
+          slot.phase !== "ready" ||
+          slot.generation !== reconcileGeneration ||
+          slot.pending?.payload.clientMessageId !== requestId
+        ) {
+          return;
+        }
+        try {
+          await capturedBox.save(pending.payload, "retryable");
+          if (
+            this.disposed ||
+            slot.box !== capturedBox ||
+            slot.generation !== reconcileGeneration ||
+            slot.pending?.payload.clientMessageId !== requestId
+          ) {
+            await capturedBox.clear(requestId).catch((cleanupError) => {
+              console.debug("room-outbox invalidated reconcile save cleanup failed", cleanupError);
+            });
+          }
+        } catch (error) {
+          if (this.disposed || slot.box !== capturedBox) return;
+          this.markSlotUnavailable(slot, toUnavailableReason(error));
+        }
+      });
+    }
+
+    if (outcome.status === "unknown" || outcome.status === "reserved") {
+      const nextState = outcome.status;
+      const stateChanged = pending.deliveryState !== nextState;
+      slot.pending = {
+        payload: pending.payload,
+        deliveryState: nextState,
+        statusMessage: outcome.statusMessage ?? pending.statusMessage,
+      };
+      if (!stateChanged) {
+        this.notify();
+        return Promise.resolve();
+      }
+      slot.generation += 1;
+      const capturedBox = slot.box;
+      const reconcileGeneration = slot.generation;
+      this.notify();
+      if (!capturedBox || slot.phase !== "ready") return Promise.resolve();
+      return this.enqueueLocal(slot, async () => {
+        if (
+          this.disposed ||
+          slot.box !== capturedBox ||
+          slot.phase !== "ready" ||
+          slot.generation !== reconcileGeneration ||
+          slot.pending?.payload.clientMessageId !== requestId
+        ) {
+          return;
+        }
+        try {
+          await capturedBox.save(pending.payload, nextState);
+          if (
+            this.disposed ||
+            slot.box !== capturedBox ||
+            slot.generation !== reconcileGeneration ||
+            slot.pending?.payload.clientMessageId !== requestId
+          ) {
+            await capturedBox.clear(requestId).catch((cleanupError) => {
+              console.debug(
+                "room-outbox invalidated blocked-state save cleanup failed",
+                cleanupError,
+              );
+            });
+          }
+        } catch (error) {
+          if (this.disposed || slot.box !== capturedBox) return;
+          this.markSlotUnavailable(slot, toUnavailableReason(error));
+        }
+      });
+    }
+
+    slot.pending = {
+      payload: pending.payload,
+      deliveryState: pending.deliveryState,
+      statusMessage: outcome.statusMessage ?? pending.statusMessage,
+    };
+    this.notify();
+    return Promise.resolve();
+  }
+
+  async recheckBlockedDelivery(
+    ownerKey: string,
+    requestId: string,
+    lookup: (requestId: string) => Promise<RoomDeliveryLookupOutcome>,
+  ): Promise<RoomDeliveryLookupOutcome | null> {
+    const slot = this.slots.get(ownerKey);
+    if (!slot || slot.sendingRequestId !== null) return null;
+    const pending = slot.pending;
+    if (
+      !pending ||
+      pending.payload.clientMessageId !== requestId ||
+      (pending.deliveryState !== "unknown" && pending.deliveryState !== "reserved")
+    ) {
+      return null;
+    }
+    const startGeneration = slot.generation;
+    let outcome: RoomDeliveryLookupOutcome;
+    try {
+      outcome = await lookup(requestId);
+    } catch (lookupError) {
+      console.debug("room-outbox delivery status lookup failed closed", lookupError);
+      outcome = { status: "lookup_failed" };
+    }
+    if (
+      this.disposed ||
+      slot.generation !== startGeneration ||
+      slot.pending?.payload.clientMessageId !== requestId
+    ) {
+      return null;
+    }
+    await this.reconcileDeliveryStatus(ownerKey, requestId, outcome);
+    return outcome;
   }
 
   markUnavailable(ownerKey: string, reason: OutboxUnavailableReason = "ownership_conflict"): void {

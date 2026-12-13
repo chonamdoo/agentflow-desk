@@ -5,6 +5,7 @@ import type { PostBotRoomMessagePayload, PostBotRoomMessageResult } from "./bots
 import type { OutboxUnavailableReason } from "./room-outbox";
 import {
   type PendingRoomRetry,
+  type RoomDeliveryLookupOutcome,
   RoomOutboxCoordinator,
   type RoomSendTicket,
 } from "./room-outbox-coordinator";
@@ -44,6 +45,16 @@ export interface RoomOutboxController {
   ) => void;
   readonly abortSendAttempt: (ticket: RoomSendTicket) => void;
   readonly cancelPending: (draftKey: string, clientMessageId: string) => void;
+  readonly reconcileDeliveryStatus: (
+    draftKey: string,
+    clientMessageId: string,
+    outcome: RoomDeliveryLookupOutcome,
+  ) => Promise<void>;
+  readonly recheckBlockedDelivery: (
+    draftKey: string,
+    clientMessageId: string,
+    lookup: (requestId: string) => Promise<RoomDeliveryLookupOutcome>,
+  ) => Promise<RoomDeliveryLookupOutcome | null>;
   readonly dismissRecoveryNotice: (draftKey: string) => void;
 }
 
@@ -124,6 +135,16 @@ export function useRoomOutbox({
     cancelPending: (draftKey: string, clientMessageId: string) => {
       void coordinator.cancelPending(draftKey, clientMessageId);
     },
+    reconcileDeliveryStatus: (
+      draftKey: string,
+      clientMessageId: string,
+      outcome: RoomDeliveryLookupOutcome,
+    ) => coordinator.reconcileDeliveryStatus(draftKey, clientMessageId, outcome),
+    recheckBlockedDelivery: (
+      draftKey: string,
+      clientMessageId: string,
+      lookup: (requestId: string) => Promise<RoomDeliveryLookupOutcome>,
+    ) => coordinator.recheckBlockedDelivery(draftKey, clientMessageId, lookup),
     dismissRecoveryNotice: (draftKey: string) => {
       coordinator.dismissRecoveryNotice(draftKey);
     },

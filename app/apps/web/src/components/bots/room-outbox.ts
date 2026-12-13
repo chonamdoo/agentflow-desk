@@ -388,9 +388,12 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
       const store = tx.objectStore(STORE_NAME);
       const req = run(store);
       tx.oncomplete = () => done.resolve(req.result);
-      tx.onabort = () => done.reject(tx.error ?? new Error("indexeddb transaction aborted"));
-      tx.onerror = () => done.reject(tx.error ?? new Error("indexeddb transaction failed"));
+      tx.onabort = () => done.reject(new OutboxUnavailableError("indexeddb_unavailable"));
+      tx.onerror = () => done.reject(new OutboxUnavailableError("indexeddb_unavailable"));
       return await done.promise;
+    } catch (error) {
+      if (error instanceof OutboxUnavailableError) throw error;
+      throw new OutboxUnavailableError("indexeddb_unavailable");
     } finally {
       db.close();
     }
@@ -640,98 +643,106 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
 
   const verifyOrReacquireSession = (): Promise<ExclusiveTabSession> => {
     return runSingleFlightSessionOp(async () => {
-      const epochAtStart = bfcacheEpoch;
-      const cryptoApi = requireCrypto();
-      const locks = requireLocks();
-      const storage = requireWritableSessionStorage(cryptoApi);
-      if (ownershipIsolated) {
-        throw new OutboxUnavailableError("ownership_conflict");
-      }
-      const current = activeSession;
-      if (current) {
-        const stored = readStoredTabSession(storage);
-        const nameState = checkWindowNameOwnership(current.tabId);
-        if (
-          current.isAlive() &&
-          stored &&
-          stored.tabId === current.tabId &&
-          stored.secret === current.secret &&
-          nameState !== "cloned"
-        ) {
-          const ownHeld = await probeOwnLeaseHeld(locks, current);
-          if (ownHeld && activeSession === current) {
-            if (bfcacheEpoch === epochAtStart) needsOwnershipReverify = false;
-            ownershipIsolated = false;
-            return current;
+      while (true) {
+        const epochAtStart = bfcacheEpoch;
+        const cryptoApi = requireCrypto();
+        const locks = requireLocks();
+        const storage = requireWritableSessionStorage(cryptoApi);
+        if (ownershipIsolated) {
+          throw new OutboxUnavailableError("ownership_conflict");
+        }
+        const current = activeSession;
+        if (current) {
+          const stored = readStoredTabSession(storage);
+          const nameState = checkWindowNameOwnership(current.tabId);
+          if (
+            current.isAlive() &&
+            stored &&
+            stored.tabId === current.tabId &&
+            stored.secret === current.secret &&
+            nameState !== "cloned"
+          ) {
+            const ownHeld = await probeOwnLeaseHeld(locks, current);
+            if (bfcacheEpoch !== epochAtStart) continue;
+            if (ownHeld && activeSession === current) {
+              needsOwnershipReverify = false;
+              ownershipIsolated = false;
+              return current;
+            }
+          }
+          if (activeSession === current) {
+            current.releaseLock();
+            activeSession = null;
           }
         }
-        if (activeSession === current) {
-          current.releaseLock();
-          activeSession = null;
-        }
-      }
 
-      const stored = readStoredTabSession(storage);
-      if (!stored) {
-        clearLegacySessionPointers(storage);
-        const fresh = await createFreshSession(cryptoApi, locks, storage, false);
-        activeSession = fresh;
-        if (bfcacheEpoch === epochAtStart) needsOwnershipReverify = false;
-        ownershipIsolated = false;
-        return fresh;
-      }
-
-      const nameState = checkWindowNameOwnership(stored.tabId);
-      if (nameState === "cloned") {
-        clearOwnSessionPointers(storage);
-        if (needsOwnershipReverify || current !== null) {
-          ownershipIsolated = true;
+        const stored = readStoredTabSession(storage);
+        if (!stored) {
+          clearLegacySessionPointers(storage);
+          const fresh = await createFreshSession(cryptoApi, locks, storage, false);
+          activeSession = fresh;
+          if (bfcacheEpoch !== epochAtStart) continue;
           needsOwnershipReverify = false;
-          throw new OutboxUnavailableError("ownership_conflict");
+          ownershipIsolated = false;
+          return fresh;
         }
-        const rotated = await createFreshSession(cryptoApi, locks, storage, true);
-        activeSession = rotated;
-        if (bfcacheEpoch === epochAtStart) needsOwnershipReverify = false;
-        ownershipIsolated = false;
-        return rotated;
-      }
 
-      const allowReloadRetry = !needsOwnershipReverify && current === null && nameState === "match";
-      const lease = await tryAcquireExclusiveLease(
-        locks,
-        cryptoApi,
-        stored.tabId,
-        allowReloadRetry,
-      );
-      if (!lease.acquired) {
-        clearOwnSessionPointers(storage);
-        if (needsOwnershipReverify || current !== null) {
-          ownershipIsolated = true;
+        const nameState = checkWindowNameOwnership(stored.tabId);
+        if (nameState === "cloned") {
+          clearOwnSessionPointers(storage);
+          if (needsOwnershipReverify || current !== null) {
+            ownershipIsolated = true;
+            needsOwnershipReverify = false;
+            throw new OutboxUnavailableError("ownership_conflict");
+          }
+          const rotated = await createFreshSession(cryptoApi, locks, storage, true);
+          activeSession = rotated;
+          if (bfcacheEpoch !== epochAtStart) continue;
           needsOwnershipReverify = false;
-          throw new OutboxUnavailableError("ownership_conflict");
+          ownershipIsolated = false;
+          return rotated;
         }
-        const rotated = await createFreshSession(cryptoApi, locks, storage, true);
-        activeSession = rotated;
-        if (bfcacheEpoch === epochAtStart) needsOwnershipReverify = false;
-        ownershipIsolated = false;
-        return rotated;
-      }
 
-      stampWindowName(stored.tabId);
-      bindLifecycleListeners();
-      const resumed: ExclusiveTabSession = {
-        tabId: stored.tabId,
-        secret: stored.secret,
-        leaseNonce: lease.leaseNonce,
-        lockGeneration: lease.lockGeneration,
-        clonedFromParent: false,
-        isAlive: lease.isAlive,
-        releaseLock: lease.release,
-      };
-      activeSession = resumed;
-      if (bfcacheEpoch === epochAtStart) needsOwnershipReverify = false;
-      ownershipIsolated = false;
-      return resumed;
+        const allowReloadRetry =
+          !needsOwnershipReverify && current === null && nameState === "match";
+        const lease = await tryAcquireExclusiveLease(
+          locks,
+          cryptoApi,
+          stored.tabId,
+          allowReloadRetry,
+        );
+        if (!lease.acquired) {
+          clearOwnSessionPointers(storage);
+          if (needsOwnershipReverify || current !== null) {
+            ownershipIsolated = true;
+            needsOwnershipReverify = false;
+            throw new OutboxUnavailableError("ownership_conflict");
+          }
+          const rotated = await createFreshSession(cryptoApi, locks, storage, true);
+          activeSession = rotated;
+          if (bfcacheEpoch !== epochAtStart) continue;
+          needsOwnershipReverify = false;
+          ownershipIsolated = false;
+          return rotated;
+        }
+
+        stampWindowName(stored.tabId);
+        bindLifecycleListeners();
+        const resumed: ExclusiveTabSession = {
+          tabId: stored.tabId,
+          secret: stored.secret,
+          leaseNonce: lease.leaseNonce,
+          lockGeneration: lease.lockGeneration,
+          clonedFromParent: false,
+          isAlive: lease.isAlive,
+          releaseLock: lease.release,
+        };
+        activeSession = resumed;
+        if (bfcacheEpoch !== epochAtStart) continue;
+        needsOwnershipReverify = false;
+        ownershipIsolated = false;
+        return resumed;
+      }
     });
   };
 
@@ -740,6 +751,7 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
     const run = (async (): Promise<boolean> => {
       suspendedInBfcache = false;
       needsOwnershipReverify = true;
+      bfcacheEpoch += 1;
       let ok = false;
       try {
         await verifyOrReacquireSession();

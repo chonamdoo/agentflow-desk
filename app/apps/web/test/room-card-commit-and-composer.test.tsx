@@ -1067,6 +1067,83 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     expect(input.value).toBe("불확정 요청");
   });
 
+  it("reconciles §39.2 unknown/reserved via optional onRecheckRoomDelivery without auto-sending or fabricating endpoints", async () => {
+    const refresh = vi.fn();
+    const recheck = vi
+      .fn()
+      .mockResolvedValueOnce({ status: "unknown" as const, statusMessage: "still checking" })
+      .mockResolvedValueOnce({ status: "not_executed" as const });
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        statusCode: 409,
+        code: "room_queue_launch_uncertain",
+        launchState: "unknown" as const,
+        error: "launch state unknown",
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        statusCode: 409,
+        code: "room_queue_launch_reserved",
+        launchState: "reserved" as const,
+        error: "launch reserved",
+      });
+    const scope = "f".repeat(64);
+    render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[
+            {
+              roomId: "reconcile-room",
+              name: "reconcile-room",
+              memberCount: 1,
+              activeChainStatus: "idle",
+              roomSendScope: scope,
+            },
+          ]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="reconcile-room"
+          onSendRoomMessage={send}
+          onRefreshRoom={refresh}
+          onRecheckRoomDelivery={recheck}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+    const form = screen.getByTestId("room-composer-form");
+    await waitFor(() => expect(input.disabled).toBe(false));
+    fireEvent.change(input, { target: { value: "상태 조회 수렴 메시지" } });
+    fireEvent.submit(form);
+
+    const recheckBtn = await screen.findByTestId("room-composer-recheck-btn");
+    fireEvent.click(recheckBtn);
+    await waitFor(() => expect(recheck).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId("room-composer-retry-btn")).toBeNull();
+    expect(send).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(recheckBtn);
+    const retryBtn = await screen.findByTestId("room-composer-retry-btn");
+    expect(retryBtn).toBeTruthy();
+    expect(send).toHaveBeenCalledTimes(1);
+
+    fireEvent.submit(form);
+    const recheckBtn2 = await screen.findByTestId("room-composer-recheck-btn");
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1]?.[1]?.clientMessageId).toBe(send.mock.calls[0]?.[1]?.clientMessageId);
+
+    recheck.mockResolvedValueOnce({ status: "accepted" as const });
+    fireEvent.click(recheckBtn2);
+    await waitFor(() => expect(screen.queryByTestId("room-composer-recheck-btn")).toBeNull());
+    await waitFor(() => expect(input.disabled).toBe(false));
+    expect(input.value).toBe("");
+  });
+
   it("deduplicates outbox hydration under React StrictMode so recoveryLost notice is preserved", async () => {
     const read = vi
       .fn()

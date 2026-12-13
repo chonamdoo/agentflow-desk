@@ -139,6 +139,7 @@ import {
 import { DiagnosticsDrawer } from "./diagnostics-drawer";
 import { ReviewAlphaCard } from "./review-alpha-card";
 import { roomRequestId } from "./room-outbox";
+import type { PendingRoomRetry, RoomDeliveryLookupOutcome } from "./room-outbox-coordinator";
 import { RoutineEditor } from "./routine-editor";
 import { StopReasonBanner } from "./stop-reason-banner";
 import { useRoomOutbox } from "./use-room-outbox";
@@ -390,6 +391,10 @@ export interface BotWorkspaceProps {
     payload: PostBotRoomMessagePayload,
   ) => Promise<PostBotRoomMessageResult>;
   readonly onRefreshRoom?: (roomId: string) => void;
+  readonly onRecheckRoomDelivery?: (
+    roomId: string,
+    clientMessageId: string,
+  ) => Promise<RoomDeliveryLookupOutcome>;
   readonly onOpenCodingSessionPrefill?: (prefill: {
     readonly projectId: string | null;
     readonly task: string;
@@ -1001,6 +1006,7 @@ export function BotWorkspace({
   onCommitRoomCard,
   onSendRoomMessage,
   onRefreshRoom,
+  onRecheckRoomDelivery,
   onOpenCodingSessionPrefill,
 }: BotWorkspaceProps) {
   const orderedBots = useMemo(() => {
@@ -1765,6 +1771,43 @@ export function BotWorkspace({
     } finally {
       if (!settled) roomOutbox.abortSendAttempt(ticket);
       setRoomSendBusyByRoomId((prev) => ({ ...prev, [draftKey]: false }));
+    }
+  };
+
+  const handleRecheckBlockedRoomDelivery = async (
+    room: BotRoomSummary,
+    pending: PendingRoomRetry,
+  ) => {
+    const draftKey = room.roomSendScope ?? room.roomId;
+    onRefreshRoom?.(room.roomId);
+    if (!onRecheckRoomDelivery) return;
+    const outcome = await roomOutbox.recheckBlockedDelivery(
+      draftKey,
+      pending.payload.clientMessageId,
+      (requestId) => onRecheckRoomDelivery(room.roomId, requestId),
+    );
+    if (!outcome) return;
+    if (outcome.status === "accepted") {
+      setRoomPromptByRoomId((prev) => ({ ...prev, [draftKey]: "" }));
+      setRoomAttachmentsByRoomId((prev) => {
+        const nextMap = { ...prev, [draftKey]: [] };
+        roomAttachmentsRef.current = nextMap;
+        return nextMap;
+      });
+      onRefreshRoom?.(room.roomId);
+      onRefreshWorkspace?.();
+      return;
+    }
+    if (
+      (outcome.status === "unknown" ||
+        outcome.status === "reserved" ||
+        outcome.status === "lookup_failed") &&
+      outcome.statusMessage
+    ) {
+      setRoomSendErrorByRoomId((prev) => ({
+        ...prev,
+        [draftKey]: outcome.statusMessage ?? prev[draftKey] ?? null,
+      }));
     }
   };
 
@@ -4304,7 +4347,9 @@ export function BotWorkspace({
                             type="button"
                             data-testid="room-composer-recheck-btn"
                             disabled={activeRoomSendBusy}
-                            onClick={() => onRefreshRoom?.(activeRoom.roomId)}
+                            onClick={() =>
+                              void handleRecheckBlockedRoomDelivery(activeRoom, pendingRetry)
+                            }
                             className="ds-press shrink-0 rounded-full bg-[var(--action,var(--foreground))] px-3 py-2 text-xs font-medium text-[var(--action-ink,var(--background))] disabled:opacity-40"
                           >
                             전송 상태 다시 확인
