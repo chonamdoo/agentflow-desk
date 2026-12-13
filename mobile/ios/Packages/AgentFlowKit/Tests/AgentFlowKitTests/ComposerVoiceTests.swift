@@ -781,6 +781,70 @@ final class ComposerVoiceTests: XCTestCase {
 
         racingController.stopListening()
         XCTAssertFalse(reader.isRecordingSuppressed)
+
+        let errorRacingPipeline = SuspendedStartVoiceAudioPipeline()
+        let errorRacingController = ComposerVoiceController(
+            authorizationProvider: auth,
+            pipeline: errorRacingPipeline,
+            speechReader: reader
+        )
+        errorRacingController.toggleListening(currentText: "실패 첫 세션") { _ in }
+        for _ in 0..<20 where !errorRacingPipeline.hasSuspendedStart() {
+            await Task.yield()
+        }
+        XCTAssertTrue(errorRacingPipeline.hasSuspendedStart())
+        XCTAssertTrue(reader.isRecordingSuppressed)
+
+        errorRacingController.stopListening()
+        XCTAssertFalse(reader.isRecordingSuppressed)
+
+        errorRacingController.toggleListening(currentText: "유지 둘째 세션") { _ in }
+        for _ in 0..<20 where !errorRacingController.state.isListening {
+            await Task.yield()
+        }
+        XCTAssertTrue(errorRacingController.state.isListening)
+        XCTAssertTrue(reader.isRecordingSuppressed)
+
+        errorRacingPipeline.resumeSuspendedStarts(error: VoicePipelineFailure.noAudioInput)
+        for _ in 0..<20 {
+            await Task.yield()
+        }
+        XCTAssertTrue(errorRacingController.state.isListening)
+        XCTAssertTrue(reader.isRecordingSuppressed)
+
+        errorRacingController.stopListening()
+        XCTAssertFalse(reader.isRecordingSuppressed)
+
+        let immediatePipeline = StubVoiceAudioPipeline()
+        let immediateController = ComposerVoiceController(
+            authorizationProvider: auth,
+            pipeline: immediatePipeline,
+            speechReader: reader
+        )
+        reader.speak("즉시 취소 중 유지할 읽기")
+        XCTAssertEqual(reader.state, .speaking(text: "즉시 취소 중 유지할 읽기"))
+
+        immediateController.toggleListening(currentText: "초안") { _ in }
+        immediateController.stopListening()
+        for _ in 0..<20 {
+            await Task.yield()
+        }
+        XCTAssertEqual(immediateController.state, .idle())
+        XCTAssertEqual(immediatePipeline.snapshot().starts, 0)
+        XCTAssertEqual(reader.state, .speaking(text: "즉시 취소 중 유지할 읽기"))
+        XCTAssertFalse(reader.isRecordingSuppressed)
+
+        immediateController.toggleListening(currentText: "첫 세대") { _ in }
+        immediateController.stopListening()
+        immediateController.toggleListening(currentText: "신 세대") { _ in }
+        for _ in 0..<20 where !immediateController.state.isListening {
+            await Task.yield()
+        }
+        XCTAssertTrue(immediateController.state.isListening)
+        XCTAssertEqual(immediatePipeline.snapshot().starts, 1)
+        XCTAssertTrue(reader.isRecordingSuppressed)
+        immediateController.stopListening()
+        XCTAssertFalse(reader.isRecordingSuppressed)
         #endif
     }
 }

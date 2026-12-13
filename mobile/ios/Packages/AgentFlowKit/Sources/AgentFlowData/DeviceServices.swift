@@ -46,11 +46,41 @@ public protocol SpeechSynthesizerDriver: AnyObject {
     func stopImmediate()
 }
 
+private final class UtteranceStateBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var activeUtteranceId: ObjectIdentifier?
+    private var activeToken: UInt64?
+
+    func set(utteranceId: ObjectIdentifier, token: UInt64) {
+        lock.lock()
+        activeUtteranceId = utteranceId
+        activeToken = token
+        lock.unlock()
+    }
+
+    func clear() {
+        lock.lock()
+        activeUtteranceId = nil
+        activeToken = nil
+        lock.unlock()
+    }
+
+    func consume(matching utteranceId: ObjectIdentifier) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeUtteranceId == utteranceId, let token = activeToken else {
+            return nil
+        }
+        activeUtteranceId = nil
+        activeToken = nil
+        return token
+    }
+}
+
 @MainActor
 private final class LiveSpeechSynthesizerDriver: NSObject, SpeechSynthesizerDriver, AVSpeechSynthesizerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
-    private var activeUtteranceId: ObjectIdentifier?
-    private var activeToken: UInt64?
+    private let activeState = UtteranceStateBox()
     var onFinished: (@MainActor (UInt64) -> Void)?
 
     override init() {
@@ -63,41 +93,32 @@ private final class LiveSpeechSynthesizerDriver: NSObject, SpeechSynthesizerDriv
     }
 
     func speak(_ text: String, language: String, token: UInt64) {
+        activeState.clear()
         if synthesizer.isSpeaking {
-            activeUtteranceId = nil
-            activeToken = nil
             synthesizer.stopSpeaking(at: .immediate)
         }
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = AVSpeechSynthesisVoice(language: language)
-        activeUtteranceId = ObjectIdentifier(utterance)
-        activeToken = token
+        activeState.set(utteranceId: ObjectIdentifier(utterance), token: token)
         synthesizer.speak(utterance)
     }
 
     func stopImmediate() {
-        activeUtteranceId = nil
-        activeToken = nil
+        activeState.clear()
         synthesizer.stopSpeaking(at: .immediate)
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        let finishedId = ObjectIdentifier(utterance)
+        guard let token = activeState.consume(matching: ObjectIdentifier(utterance)) else { return }
         Task { @MainActor [weak self] in
-            guard let self, self.activeUtteranceId == finishedId, let token = self.activeToken else { return }
-            self.activeUtteranceId = nil
-            self.activeToken = nil
-            self.onFinished?(token)
+            self?.onFinished?(token)
         }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        let cancelledId = ObjectIdentifier(utterance)
+        guard let token = activeState.consume(matching: ObjectIdentifier(utterance)) else { return }
         Task { @MainActor [weak self] in
-            guard let self, self.activeUtteranceId == cancelledId, let token = self.activeToken else { return }
-            self.activeUtteranceId = nil
-            self.activeToken = nil
-            self.onFinished?(token)
+            self?.onFinished?(token)
         }
     }
 }

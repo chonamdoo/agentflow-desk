@@ -856,6 +856,7 @@ public final class ComposerVoiceController: ObservableObject {
                 permissionTask = nil
             }
         }
+        guard !Task.isCancelled, sessionGate.isCurrent(generation: generation) else { return }
         var speechStatus = authorizationProvider.currentSpeechStatus()
         var micStatus = authorizationProvider.currentMicrophoneStatus()
 
@@ -907,6 +908,7 @@ public final class ComposerVoiceController: ObservableObject {
         generation: UInt64,
         onEdit: @escaping @MainActor (String) -> Void
     ) async {
+        guard !Task.isCancelled, sessionGate.isCurrent(generation: generation) else { return }
         acquireRecordingSuppression(generation: generation)
         do {
             try await pipeline.startAsync(
