@@ -29,6 +29,16 @@ class ParallelReviewMapperTest {
     )
 
     @Test
+    fun rejectsMissingAndUnknownSchemasEvenWithAvailableReview() {
+        val missing = CapabilitiesSnapshotDto(
+            items = mapOf("af.parallel_review" to CapabilityEntryDto(state = "available")),
+        )
+        assertFalse(ParallelReviewMapper.isParallelReviewAvailable(missing))
+        assertFalse(ParallelReviewMapper.isParallelReviewAvailable(missing.copy(schema = 2)))
+        assertTrue(ParallelReviewMapper.isParallelReviewAvailable(missing.copy(schema = 1)))
+    }
+
+    @Test
     fun hidesParallelReviewWhenCapabilityUnavailableOrAbsent() {
         assertFalse(ParallelReviewMapper.isParallelReviewAvailable(null))
         assertFalse(

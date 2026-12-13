@@ -13,6 +13,7 @@ object ParallelReviewMapper {
 
     fun isParallelReviewAvailable(capabilities: CapabilitiesSnapshotDto?): Boolean =
         capabilities
+            ?.takeIf { it.schema == 1 }
             ?.items
             ?.get(PARALLEL_REVIEW_CAPABILITY_ID)
             ?.state
