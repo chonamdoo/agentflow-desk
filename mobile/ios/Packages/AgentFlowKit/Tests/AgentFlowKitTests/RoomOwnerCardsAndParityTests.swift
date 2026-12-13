@@ -345,6 +345,10 @@ final class RoomOwnerCardsAndParityTests: XCTestCase {
         RoomParityMockURLProtocol.configure { request in
             let url = try XCTUnwrap(request.url)
             let path = url.path
+            if request.httpMethod == "GET" && path == "/api/bots/rooms/room-1" {
+                let json = #"{"roomId":"room-1","roomSendScope":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","maxHops":6}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
             let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
             if path == "/api/bots/rooms/room-1/messages" {
                 let isResume = body["resume"] as? Bool ?? false
