@@ -18,6 +18,11 @@ pub const A2UI_MAX_BLOCKS_PER_DOCUMENT: usize = 8;
 pub const A2UI_MAX_IDENTIFIER_LEN: usize = 128;
 pub const A2UI_MAX_POINTER_LEN: usize = 256;
 pub const A2UI_MAX_STRING_LEN: usize = 8_192;
+pub const A2UI_MAX_TEMPLATE_EXPAND_BYTES: usize = A2UI_MAX_STRING_LEN * 2;
+pub const A2UI_MAX_TEXT_CANDIDATE_BYTES: usize = A2UI_MAX_STRING_LEN * 4;
+pub const A2UI_MAX_TEXT_CANDIDATES_PER_NODE: usize = 32;
+pub const A2UI_MAX_COMBINATION_BUDGET: usize = 64;
+pub const A2UI_MAX_POLICY_WORK_STEPS: usize = 4_096;
 
 pub const A2UI_CORE_CATALOG_COMPONENTS: [&str; 17] = [
     "Row",
@@ -839,10 +844,15 @@ pub fn extract_a2ui_document_blocks(
     })
 }
 
-pub fn compile_a2ui_express(
-    input: &str,
-    options: &A2UiCompileOptions,
-) -> Result<A2UiCompiledSurface, A2UiExpressError> {
+fn validate_compile_options(options: &A2UiCompileOptions) -> Result<(), A2UiExpressError> {
+    if has_unsafe_control_or_bidi(&options.surface_id)
+        || options.surface_id.chars().any(char::is_control)
+    {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafeControlChars,
+            "surface_id in compile options contains unsafe control or bidi characters",
+        ));
+    }
     if !is_safe_identifier(&options.surface_id) {
         return Err(A2UiExpressError::new(
             A2UiRejectionCode::InvalidSyntax,
@@ -850,6 +860,14 @@ pub fn compile_a2ui_express(
         ));
     }
     let _ = validate_catalog_id_str(&options.catalog_id)?;
+    Ok(())
+}
+
+pub fn compile_a2ui_express(
+    input: &str,
+    options: &A2UiCompileOptions,
+) -> Result<A2UiCompiledSurface, A2UiExpressError> {
+    validate_compile_options(options)?;
     if input.len() > options.max_source_bytes {
         return Err(A2UiExpressError::new(
             A2UiRejectionCode::SizeLimitExceeded,
@@ -876,6 +894,7 @@ pub fn validate_wire_messages(
     options: &A2UiCompileOptions,
     replay_mode: A2UiReplayMode,
 ) -> Result<A2UiValidatedSurface, A2UiExpressError> {
+    validate_compile_options(options)?;
     if messages.is_empty() {
         return Err(A2UiExpressError::new(
             A2UiRejectionCode::EmptyInput,
@@ -1115,6 +1134,7 @@ pub fn validate_stored_record(
     raw: &Value,
     options: &A2UiCompileOptions,
 ) -> Result<A2UiValidatedSurface, A2UiExpressError> {
+    validate_compile_options(options)?;
     if let Some(arr) = raw.as_array() {
         return validate_wire_messages(arr, options, A2UiReplayMode::ReadOnlyReplay);
     }
@@ -3266,12 +3286,19 @@ fn parse_wire_component(
         ));
     };
     reject_forged_trust_keys_in_map(obj)?;
-    let Some(id) = obj.get("id").and_then(Value::as_str).map(str::trim) else {
+    let Some(raw_id) = obj.get("id").and_then(Value::as_str) else {
         return Err(A2UiExpressError::new(
             A2UiRejectionCode::InvalidLegacyRecord,
             "component entry missing string 'id'",
         ));
     };
+    if has_unsafe_control_or_bidi(raw_id) || raw_id.chars().any(char::is_control) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafeControlChars,
+            "component id contains unsafe control or bidi characters",
+        ));
+    }
+    let id = raw_id.trim();
     if !is_safe_identifier(id) {
         return Err(A2UiExpressError::new(
             A2UiRejectionCode::InvalidLegacyRecord,
@@ -3323,6 +3350,12 @@ fn parse_wire_component(
     let child = match raw_child {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
+            if has_unsafe_control_or_bidi(s) || s.chars().any(char::is_control) {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::UnsafeControlChars,
+                    "child id contains unsafe control or bidi characters",
+                ));
+            }
             let trimmed = s.trim();
             if trimmed.is_empty() || !is_safe_identifier(trimmed) {
                 return Err(A2UiExpressError::new(
@@ -3476,8 +3509,17 @@ fn validate_surface_graph_and_policy(
     let mut data_entries = 0usize;
     validate_json_value_security(data_model, options, 0, &mut data_entries)?;
 
+    let mut summaries: HashMap<&str, NodeTextSummary> = HashMap::new();
+    let mut work_steps = 0usize;
     for node in components {
-        validate_component_policy(node, &by_id, data_model, options)?;
+        validate_component_policy(
+            node,
+            &by_id,
+            data_model,
+            options,
+            &mut summaries,
+            &mut work_steps,
+        )?;
     }
 
     Ok(())
@@ -3536,6 +3578,8 @@ fn validate_component_policy<'a>(
     by_id: &HashMap<&'a str, &'a A2UiWireComponent>,
     data_model: &Value,
     options: &A2UiCompileOptions,
+    summaries: &mut HashMap<&'a str, NodeTextSummary>,
+    work_steps: &mut usize,
 ) -> Result<(), A2UiExpressError> {
     for (prop_key, prop_val) in &node.props {
         reject_unsafe_object_key(prop_key)?;
@@ -3556,7 +3600,8 @@ fn validate_component_policy<'a>(
             node.props.get(title_key),
             data_model,
             options.max_data_depth,
-        ) {
+            work_steps,
+        )? {
             if is_forbidden_title(&candidate) {
                 return Err(A2UiExpressError::new(
                     A2UiRejectionCode::AuthorityMimicry,
@@ -3567,40 +3612,41 @@ fn validate_component_policy<'a>(
     }
 
     if !node.child_ids().is_empty() {
-        let mut subtree_texts = Vec::new();
-        let mut seen_nodes = HashSet::new();
-        let ctx = SubtreeCollectCtx {
+        let ctx = SubtreeSummaryCtx {
             by_id,
             data_model,
             max_depth: options.max_nesting_depth,
             max_data_depth: options.max_data_depth,
         };
-        collect_subtree_texts(node, &ctx, &mut seen_nodes, &mut subtree_texts, 0);
-        let joined_tight = subtree_texts.join("");
-        let joined_spaced = subtree_texts.join(" ");
-        if is_forbidden_title(&joined_tight) || is_forbidden_title(&joined_spaced) {
-            return Err(A2UiExpressError::new(
-                A2UiRejectionCode::AuthorityMimicry,
-                "combined component text mimics host authority chrome",
-            ));
+        compute_node_text_summary_owned(node.id.as_str(), &ctx, summaries, work_steps, 0)?;
+        let summary = summaries.get(node.id.as_str()).cloned().unwrap_or_default();
+        for variant in summary
+            .tight_variants
+            .iter()
+            .chain(summary.spaced_variants.iter())
+            .chain(summary.leaf_texts.iter())
+        {
+            if is_forbidden_title(variant) {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::AuthorityMimicry,
+                    "combined component text mimics host authority chrome",
+                ));
+            }
         }
 
         if node.component == "Button" {
-            for txt in &subtree_texts {
+            for txt in summary
+                .leaf_texts
+                .iter()
+                .chain(summary.tight_variants.iter())
+                .chain(summary.spaced_variants.iter())
+            {
                 if is_forbidden_approval_copy(txt) {
                     return Err(A2UiExpressError::new(
                         A2UiRejectionCode::AuthorityMimicry,
                         format!("button text '{txt}' mimics approval copy"),
                     ));
                 }
-            }
-            if is_forbidden_approval_copy(&joined_tight)
-                || is_forbidden_approval_copy(&joined_spaced)
-            {
-                return Err(A2UiExpressError::new(
-                    A2UiRejectionCode::AuthorityMimicry,
-                    "combined button text mimics approval copy",
-                ));
             }
         }
     }
@@ -3611,7 +3657,8 @@ fn validate_component_policy<'a>(
                 node.props.get(btn_key),
                 data_model,
                 options.max_data_depth,
-            ) {
+                work_steps,
+            )? {
                 if is_forbidden_approval_copy(&candidate) {
                     return Err(A2UiExpressError::new(
                         A2UiRejectionCode::AuthorityMimicry,
@@ -3640,7 +3687,8 @@ fn validate_component_policy<'a>(
             node.props.get("variant"),
             data_model,
             options.max_data_depth,
-        ) {
+            work_steps,
+        )? {
             if matches!(
                 normalize_policy_text(&variant).as_str(),
                 "password" | "obscured"
@@ -3656,7 +3704,8 @@ fn validate_component_policy<'a>(
                 node.props.get(key),
                 data_model,
                 options.max_data_depth,
-            ) {
+                work_steps,
+            )? {
                 if is_secret_field_hint(&candidate) {
                     return Err(A2UiExpressError::new(
                         A2UiRejectionCode::SecretFieldForbidden,
@@ -3685,39 +3734,194 @@ fn validate_component_policy<'a>(
     Ok(())
 }
 
-struct SubtreeCollectCtx<'a> {
-    by_id: &'a HashMap<&'a str, &'a A2UiWireComponent>,
-    data_model: &'a Value,
+#[derive(Debug, Clone, Default)]
+struct NodeTextSummary {
+    tight_variants: Vec<String>,
+    spaced_variants: Vec<String>,
+    leaf_texts: Vec<String>,
+}
+
+struct SubtreeSummaryCtx<'ctx, 'node> {
+    by_id: &'ctx HashMap<&'node str, &'node A2UiWireComponent>,
+    data_model: &'ctx Value,
     max_depth: usize,
     max_data_depth: usize,
 }
 
-fn collect_subtree_texts<'a>(
-    node: &'a A2UiWireComponent,
-    ctx: &SubtreeCollectCtx<'a>,
-    seen: &mut HashSet<&'a str>,
-    out: &mut Vec<String>,
-    depth: usize,
-) {
-    if depth > ctx.max_depth {
-        return;
+fn charge_work_step(work_steps: &mut usize) -> Result<(), A2UiExpressError> {
+    *work_steps += 1;
+    if *work_steps > A2UI_MAX_POLICY_WORK_STEPS {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::SizeLimitExceeded,
+            "surface policy evaluation exceeds maximum work step budget",
+        ));
     }
-    for child_id in node.child_ids() {
-        if !seen.insert(child_id) {
-            continue;
-        }
-        if let Some(child) = ctx.by_id.get(child_id) {
-            for key in ["text", "label", "title"] {
-                let candidates = collect_resolved_text_candidates(
-                    child.props.get(key),
-                    ctx.data_model,
-                    ctx.max_data_depth,
-                );
-                out.extend(candidates);
+    Ok(())
+}
+
+fn combine_variant_sets(
+    left: &[String],
+    right: &[String],
+    separator: &str,
+    work_steps: &mut usize,
+) -> Result<Vec<String>, A2UiExpressError> {
+    if right.is_empty() {
+        return Ok(left.to_vec());
+    }
+    if left.is_empty() {
+        return Ok(right.to_vec());
+    }
+    if left.len().saturating_mul(right.len()) > A2UI_MAX_COMBINATION_BUDGET {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::SizeLimitExceeded,
+            "component branch text combinations exceed maximum budget",
+        ));
+    }
+    let mut out = Vec::with_capacity(left.len() * right.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut total_bytes = 0usize;
+    for lhs in left {
+        for rhs in right {
+            charge_work_step(work_steps)?;
+            let needs_sep = !separator.is_empty() && !lhs.is_empty() && !rhs.is_empty();
+            let combined_len = lhs
+                .len()
+                .saturating_add(rhs.len())
+                .saturating_add(if needs_sep { separator.len() } else { 0 });
+            if combined_len > A2UI_MAX_TEXT_CANDIDATE_BYTES {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::SizeLimitExceeded,
+                    "combined component text exceeds maximum byte budget",
+                ));
             }
-            collect_subtree_texts(child, ctx, seen, out, depth + 1);
+            total_bytes = total_bytes.saturating_add(combined_len);
+            if total_bytes > A2UI_MAX_TEXT_CANDIDATE_BYTES * 2 {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::SizeLimitExceeded,
+                    "combined component text variants exceed cumulative byte budget",
+                ));
+            }
+            let mut combined = String::with_capacity(combined_len);
+            combined.push_str(lhs);
+            if needs_sep {
+                combined.push_str(separator);
+            }
+            combined.push_str(rhs);
+            if seen.insert(combined.clone()) {
+                if out.len() >= A2UI_MAX_COMBINATION_BUDGET {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::SizeLimitExceeded,
+                        "distinct combined text variants exceed maximum budget",
+                    ));
+                }
+                out.push(combined);
+            }
         }
     }
+    Ok(out)
+}
+
+fn push_unique_bounded(
+    target: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    total_bytes: &mut usize,
+    value: &str,
+) -> Result<(), A2UiExpressError> {
+    if seen.contains(value) {
+        return Ok(());
+    }
+    if target.len() >= A2UI_MAX_COMBINATION_BUDGET {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::SizeLimitExceeded,
+            "collected subtree text count exceeds maximum budget",
+        ));
+    }
+    *total_bytes = total_bytes.saturating_add(value.len());
+    if *total_bytes > A2UI_MAX_TEXT_CANDIDATE_BYTES * 2 {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::SizeLimitExceeded,
+            "collected subtree text bytes exceed maximum budget",
+        ));
+    }
+    let owned = value.to_string();
+    seen.insert(owned.clone());
+    target.push(owned);
+    Ok(())
+}
+
+fn compute_node_text_summary_owned<'a>(
+    id: &'a str,
+    ctx: &SubtreeSummaryCtx<'_, 'a>,
+    memo: &mut HashMap<&'a str, NodeTextSummary>,
+    work_steps: &mut usize,
+    depth: usize,
+) -> Result<(), A2UiExpressError> {
+    charge_work_step(work_steps)?;
+    if memo.contains_key(id) {
+        return Ok(());
+    }
+    if depth > ctx.max_depth {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::DepthLimitExceeded,
+            "component subtree depth exceeds maximum limit",
+        ));
+    }
+    let Some(node) = ctx.by_id.get(id) else {
+        memo.insert(id, NodeTextSummary::default());
+        return Ok(());
+    };
+
+    let mut tight_variants: Vec<String> = Vec::new();
+    let mut spaced_variants: Vec<String> = Vec::new();
+    let mut leaf_texts: Vec<String> = Vec::new();
+    let mut leaf_seen: HashSet<String> = HashSet::new();
+    let mut leaf_bytes = 0usize;
+
+    for key in ["text", "label", "title"] {
+        let candidates = collect_resolved_text_candidates(
+            node.props.get(key),
+            ctx.data_model,
+            ctx.max_data_depth,
+            work_steps,
+        )?;
+        if !candidates.is_empty() {
+            for item in &candidates {
+                push_unique_bounded(&mut leaf_texts, &mut leaf_seen, &mut leaf_bytes, item)?;
+            }
+            tight_variants = combine_variant_sets(&tight_variants, &candidates, "", work_steps)?;
+            spaced_variants = combine_variant_sets(&spaced_variants, &candidates, " ", work_steps)?;
+        }
+    }
+
+    for child_id in node.child_ids() {
+        compute_node_text_summary_owned(child_id, ctx, memo, work_steps, depth + 1)?;
+        let child_summary = memo.get(child_id).cloned().unwrap_or_default();
+        for item in &child_summary.leaf_texts {
+            push_unique_bounded(&mut leaf_texts, &mut leaf_seen, &mut leaf_bytes, item)?;
+        }
+        tight_variants = combine_variant_sets(
+            &tight_variants,
+            &child_summary.tight_variants,
+            "",
+            work_steps,
+        )?;
+        spaced_variants = combine_variant_sets(
+            &spaced_variants,
+            &child_summary.spaced_variants,
+            " ",
+            work_steps,
+        )?;
+    }
+
+    memo.insert(
+        id,
+        NodeTextSummary {
+            tight_variants,
+            spaced_variants,
+            leaf_texts,
+        },
+    );
+    Ok(())
 }
 
 fn validate_prop_value_expressions(
@@ -3902,6 +4106,9 @@ fn validate_action_policy(
 
 fn extract_wire_action_name(raw: &Value) -> Option<String> {
     if let Some(s) = raw.as_str() {
+        if has_unsafe_control_or_bidi(s) || s.chars().any(char::is_control) {
+            return None;
+        }
         let trimmed = s.trim();
         return (!trimmed.is_empty()).then(|| trimmed.to_string());
     }
@@ -3912,6 +4119,9 @@ fn extract_wire_action_name(raw: &Value) -> Option<String> {
         return None;
     }
     if has_event {
+        if obj.len() != 1 {
+            return None;
+        }
         let ev = obj.get("event")?.as_object()?;
         for k in ev.keys() {
             if k != "name" && k != "context" {
@@ -3923,11 +4133,29 @@ fn extract_wire_action_name(raw: &Value) -> Option<String> {
         {
             return None;
         }
-        let name = ev.get("name")?.as_str()?.trim();
+        let raw_name = ev.get("name")?.as_str()?;
+        if has_unsafe_control_or_bidi(raw_name) || raw_name.chars().any(char::is_control) {
+            return None;
+        }
+        let name = raw_name.trim();
         return (!name.is_empty()).then(|| name.to_string());
     }
     if has_name {
-        let name = obj.get("name")?.as_str()?.trim();
+        for k in obj.keys() {
+            if k != "name" && k != "context" {
+                return None;
+            }
+        }
+        if let Some(ctx) = obj.get("context")
+            && !ctx.is_object()
+        {
+            return None;
+        }
+        let raw_name = obj.get("name")?.as_str()?;
+        if has_unsafe_control_or_bidi(raw_name) || raw_name.chars().any(char::is_control) {
+            return None;
+        }
+        let name = raw_name.trim();
         return (!name.is_empty()).then(|| name.to_string());
     }
     None
@@ -3941,45 +4169,131 @@ fn extract_path_pointer(value: &Value) -> Option<&str> {
     obj.get("@path")?.as_str()
 }
 
-fn expand_template_interpolations(template: &str, data_model: &Value) -> Option<String> {
-    if !template.contains("${/") {
-        return None;
+fn push_bounded_str(
+    buf: &mut String,
+    piece: &str,
+    max_bytes: usize,
+) -> Result<(), A2UiExpressError> {
+    if buf.len().saturating_add(piece.len()) > max_bytes {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::SizeLimitExceeded,
+            "template interpolation exceeds maximum expanded byte budget",
+        ));
     }
-    let mut expanded = String::with_capacity(template.len());
+    buf.push_str(piece);
+    Ok(())
+}
+
+fn expand_template_interpolations(
+    template: &str,
+    data_model: &Value,
+    max_bytes: usize,
+) -> Result<Option<String>, A2UiExpressError> {
+    if !template.contains("${/") {
+        return Ok(None);
+    }
+    let mut expanded = String::with_capacity(template.len().min(max_bytes));
     let mut rest = template;
     while let Some(start) = rest.find("${/") {
-        expanded.push_str(&rest[..start]);
+        push_bounded_str(&mut expanded, &rest[..start], max_bytes)?;
         let after_open = &rest[start + 2..];
         let Some(end) = after_open.find('}') else {
-            expanded.push_str(&rest[start..]);
-            return Some(expanded);
+            push_bounded_str(&mut expanded, &rest[start..], max_bytes)?;
+            return Ok(Some(expanded));
         };
         let pointer = &after_open[..end];
         if let Some(resolved) = resolve_json_pointer(data_model, pointer) {
             match resolved {
-                Value::String(s) => expanded.push_str(s),
-                Value::Number(n) => expanded.push_str(&n.to_string()),
-                Value::Bool(b) => expanded.push_str(if *b { "true" } else { "false" }),
+                Value::String(s) => push_bounded_str(&mut expanded, s, max_bytes)?,
+                Value::Number(n) => push_bounded_str(&mut expanded, &n.to_string(), max_bytes)?,
+                Value::Bool(b) => {
+                    push_bounded_str(&mut expanded, if *b { "true" } else { "false" }, max_bytes)?;
+                }
                 _ => {}
             }
         }
         rest = &after_open[end + 1..];
     }
-    expanded.push_str(rest);
-    Some(expanded)
+    push_bounded_str(&mut expanded, rest, max_bytes)?;
+    Ok(Some(expanded))
+}
+
+struct TextCandidateBudget {
+    total_bytes: usize,
+    visited_nodes: usize,
+}
+
+impl TextCandidateBudget {
+    fn new() -> Self {
+        Self {
+            total_bytes: 0,
+            visited_nodes: 0,
+        }
+    }
+
+    fn visit_node(&mut self) -> Result<(), A2UiExpressError> {
+        self.visited_nodes += 1;
+        if self.visited_nodes > A2UI_MAX_DATA_ENTRIES * 4 {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::SizeLimitExceeded,
+                "text candidate extraction exceeds maximum node budget",
+            ));
+        }
+        Ok(())
+    }
+
+    fn charge_bytes(&mut self, bytes: usize) -> Result<(), A2UiExpressError> {
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        if self.total_bytes > A2UI_MAX_TEXT_CANDIDATE_BYTES {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::SizeLimitExceeded,
+                "text candidate extraction exceeds maximum byte budget",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn push_candidate_unique(
+    out: &mut Vec<String>,
+    value: String,
+    budget: &mut TextCandidateBudget,
+) -> Result<(), A2UiExpressError> {
+    budget.charge_bytes(value.len())?;
+    if out.iter().any(|existing| existing == &value) {
+        return Ok(());
+    }
+    if out.len() >= A2UI_MAX_TEXT_CANDIDATES_PER_NODE {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::SizeLimitExceeded,
+            "expression produces more text branch candidates than allowed",
+        ));
+    }
+    out.push(value);
+    Ok(())
 }
 
 fn collect_resolved_text_candidates(
     raw: Option<&Value>,
     data_model: &Value,
     max_depth: usize,
-) -> Vec<String> {
+    work_steps: &mut usize,
+) -> Result<Vec<String>, A2UiExpressError> {
     let Some(val) = raw else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut out = Vec::new();
-    collect_text_candidates_inner(val, data_model, 0, max_depth, &mut out);
-    out
+    let mut budget = TextCandidateBudget::new();
+    collect_text_candidates_inner(
+        val,
+        data_model,
+        0,
+        max_depth,
+        &mut out,
+        &mut budget,
+        work_steps,
+    )?;
+    Ok(out)
 }
 
 fn collect_text_candidates_inner(
@@ -3988,54 +4302,146 @@ fn collect_text_candidates_inner(
     depth: usize,
     max_depth: usize,
     out: &mut Vec<String>,
-) {
-    if depth > max_depth || out.len() >= A2UI_MAX_DATA_ENTRIES * 2 {
-        return;
+    budget: &mut TextCandidateBudget,
+    work_steps: &mut usize,
+) -> Result<(), A2UiExpressError> {
+    charge_work_step(work_steps)?;
+    if depth > max_depth {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::DepthLimitExceeded,
+            "text candidate extraction exceeds maximum nesting depth",
+        ));
     }
+    budget.visit_node()?;
     match val {
         Value::String(s) => {
-            out.push(s.clone());
-            if let Some(expanded) = expand_template_interpolations(s, data_model) {
-                out.push(expanded);
+            push_candidate_unique(out, s.clone(), budget)?;
+            if let Some(expanded) =
+                expand_template_interpolations(s, data_model, A2UI_MAX_TEMPLATE_EXPAND_BYTES)?
+            {
+                push_candidate_unique(out, expanded, budget)?;
             }
+            Ok(())
         }
         Value::Array(items) => {
-            let start = out.len();
             for item in items {
-                collect_text_candidates_inner(item, data_model, depth + 1, max_depth, out);
+                collect_text_candidates_inner(
+                    item,
+                    data_model,
+                    depth + 1,
+                    max_depth,
+                    out,
+                    budget,
+                    work_steps,
+                )?;
             }
-            if out.len() > start + 1 && out.len() < A2UI_MAX_DATA_ENTRIES * 2 {
-                let tight = out[start..].join("");
-                let spaced = out[start..].join(" ");
-                out.push(tight);
-                out.push(spaced);
-            }
+            Ok(())
         }
         Value::Object(map) => {
             if let Some(ptr) = extract_path_pointer(val) {
                 if let Some(resolved) = resolve_json_pointer(data_model, ptr) {
-                    collect_text_candidates_inner(resolved, data_model, depth + 1, max_depth, out);
+                    collect_text_candidates_inner(
+                        resolved,
+                        data_model,
+                        depth + 1,
+                        max_depth,
+                        out,
+                        budget,
+                        work_steps,
+                    )?;
                 }
-                return;
+                return Ok(());
             }
-            if map.contains_key("@call") {
-                if let Some(args) = map.get("args") {
-                    let start = out.len();
-                    collect_text_candidates_inner(args, data_model, depth + 1, max_depth, out);
-                    if out.len() > start + 1 && out.len() < A2UI_MAX_DATA_ENTRIES * 2 {
-                        let tight = out[start..].join("");
-                        let spaced = out[start..].join(" ");
-                        out.push(tight);
-                        out.push(spaced);
+            if let Some(func) = map.get("@call").and_then(Value::as_str) {
+                if let Some(args) = map.get("args").and_then(Value::as_object) {
+                    match func {
+                        "if" => {
+                            for branch_key in ["then", "else"] {
+                                if let Some(branch) = args.get(branch_key) {
+                                    collect_text_candidates_inner(
+                                        branch,
+                                        data_model,
+                                        depth + 1,
+                                        max_depth,
+                                        out,
+                                        budget,
+                                        work_steps,
+                                    )?;
+                                }
+                            }
+                        }
+                        "pluralize" => {
+                            for branch_key in ["zero", "one", "two", "few", "many", "other"] {
+                                if let Some(branch) = args.get(branch_key) {
+                                    collect_text_candidates_inner(
+                                        branch,
+                                        data_model,
+                                        depth + 1,
+                                        max_depth,
+                                        out,
+                                        budget,
+                                        work_steps,
+                                    )?;
+                                }
+                            }
+                        }
+                        "formatString" | "formatNumber" | "formatCurrency" | "formatDate"
+                        | "upper" | "lower" | "trim" => {
+                            if let Some(v) = args.get("value") {
+                                collect_text_candidates_inner(
+                                    v,
+                                    data_model,
+                                    depth + 1,
+                                    max_depth,
+                                    out,
+                                    budget,
+                                    work_steps,
+                                )?;
+                            } else {
+                                for v in args.values() {
+                                    collect_text_candidates_inner(
+                                        v,
+                                        data_model,
+                                        depth + 1,
+                                        max_depth,
+                                        out,
+                                        budget,
+                                        work_steps,
+                                    )?;
+                                }
+                            }
+                        }
+                        _ => {
+                            for v in args.values() {
+                                collect_text_candidates_inner(
+                                    v,
+                                    data_model,
+                                    depth + 1,
+                                    max_depth,
+                                    out,
+                                    budget,
+                                    work_steps,
+                                )?;
+                            }
+                        }
                     }
                 }
-                return;
+                return Ok(());
             }
             for v in map.values() {
-                collect_text_candidates_inner(v, data_model, depth + 1, max_depth, out);
+                collect_text_candidates_inner(
+                    v,
+                    data_model,
+                    depth + 1,
+                    max_depth,
+                    out,
+                    budget,
+                    work_steps,
+                )?;
             }
+            Ok(())
         }
-        _ => {}
+        _ => Ok(()),
     }
 }
 
@@ -4085,7 +4491,7 @@ fn resolve_json_pointer<'a>(data_model: &'a Value, pointer: &str) -> Option<&'a 
                 current = map.get(&seg)?;
             }
             Value::Array(items) => {
-                let idx = seg.parse::<usize>().ok()?;
+                let idx = parse_canonical_array_index(&seg).ok()?;
                 current = items.get(idx)?;
             }
             _ => return None,
@@ -4288,6 +4694,12 @@ fn require_safe_string_meta<'a>(
             format!("wire metadata '{field_name}' must be a string"),
         ));
     };
+    if has_unsafe_control_or_bidi(s) || s.chars().any(char::is_control) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafeControlChars,
+            format!("wire metadata '{field_name}' contains unsafe control or bidi characters"),
+        ));
+    }
     let trimmed = s.trim();
     if !is_safe_identifier(trimmed) {
         return Err(A2UiExpressError::new(
@@ -4309,6 +4721,12 @@ fn validate_catalog_id_value(raw: &Value) -> Result<String, A2UiExpressError> {
 }
 
 fn validate_catalog_id_str(cat: &str) -> Result<String, A2UiExpressError> {
+    if has_unsafe_control_or_bidi(cat) || cat.chars().any(char::is_control) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafeControlChars,
+            "catalogId contains unsafe control or bidi characters",
+        ));
+    }
     let trimmed = cat.trim();
     if trimmed.is_empty() || trimmed.len() > A2UI_MAX_POINTER_LEN {
         return Err(A2UiExpressError::new(
@@ -4316,12 +4734,10 @@ fn validate_catalog_id_str(cat: &str) -> Result<String, A2UiExpressError> {
             "invalid catalogId length",
         ));
     }
-    if has_unsafe_control_or_bidi(trimmed)
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
+    if trimmed.chars().any(char::is_whitespace) {
         return Err(A2UiExpressError::new(
             A2UiRejectionCode::UnsafeControlChars,
-            "catalogId contains unsafe control or whitespace characters",
+            "catalogId contains whitespace characters",
         ));
     }
     validate_string_security(trimmed)?;
