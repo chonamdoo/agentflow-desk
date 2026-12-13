@@ -2523,13 +2523,21 @@ impl DeskDb {
                     !is_reported_replay,
                 )?;
 
-                let owner_node = if is_reported_replay {
+                let interrupted_recovery = row.state == "unknown"
+                    && row.lease_id.as_deref() == Some(supplied_lid)
+                    && row.stop_requested_at.is_none()
+                    && parsed.verdict_raw.as_deref() == Some("BLOCKED")
+                    && parsed.code.as_deref() == Some("interrupted")
+                    && parsed.reason_code.as_deref() == Some("interrupted")
+                    && !has_evidence_metadata;
+                let owner_node = if is_reported_replay || interrupted_recovery {
+                    let lease_state = if interrupted_recovery { "expired" } else { "completed" };
                     let lease_owner: Option<String> = tx
                         .query_row(
                             "SELECT node_id FROM qa_job_leases
-                             WHERE lease_id = ?1 AND request_id = ?2 AND platform = ?3 AND attempt = ?4 AND state = 'completed'
+                             WHERE lease_id = ?1 AND request_id = ?2 AND platform = ?3 AND attempt = ?4 AND state = ?5
                              LIMIT 1",
-                            params![supplied_lid, row.request_id, row.platform, row.attempt],
+                            params![supplied_lid, row.request_id, row.platform, row.attempt, lease_state],
                             |r| r.get(0),
                         )
                         .optional()?;
@@ -2621,17 +2629,6 @@ impl DeskDb {
                     &row.platform,
                     &req.project_id,
                 )?;
-                let registered_devices =
-                    registered_devices_for_platform(node.simulators_json.as_deref(), &row.platform);
-                if let Some(ref pinned) = row.device_id
-                    && !registered_devices.iter().any(|dev| dev == pinned)
-                {
-                    return Err(DbError::Conflict {
-                        code: "report_target_mismatch",
-                        message: "Pinned device is no longer registered on this QA node"
-                            .to_string(),
-                    });
-                }
                 validate_evidence_devices_strict(input, &row.platform, row.device_id.as_deref())?;
 
                 let catalog_ids =
@@ -2683,12 +2680,23 @@ impl DeskDb {
 
                 if let Some(prev_sha) = row.result_sha256.as_deref() {
                     if prev_sha == computed_result_sha {
-                        touch_node_on_conn(tx, &owner_node, &now, commit_mono)?;
                         return Ok((row.request_id, row.platform, row.attempt));
                     }
                     return Err(DbError::Conflict {
                         code: "result_conflict",
                         message: "QA attempt result already recorded with a different digest"
+                            .to_string(),
+                    });
+                }
+
+                let registered_devices =
+                    registered_devices_for_platform(node.simulators_json.as_deref(), &row.platform);
+                if let Some(ref pinned) = row.device_id
+                    && !registered_devices.iter().any(|dev| dev == pinned)
+                {
+                    return Err(DbError::Conflict {
+                        code: "report_target_mismatch",
+                        message: "Pinned device is no longer registered on this QA node"
                             .to_string(),
                     });
                 }

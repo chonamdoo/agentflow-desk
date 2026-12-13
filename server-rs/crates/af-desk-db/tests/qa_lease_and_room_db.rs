@@ -219,6 +219,34 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
         })
     ));
 
+    let recovery = json!({
+        "leaseId": lease2,
+        "nodeId": "node-mac-2",
+        "verdict": "BLOCKED",
+        "code": "interrupted",
+        "reasonCode": "interrupted",
+        "failedStep": "recovered_interrupted_attempt"
+    });
+    let recover = |body: &serde_json::Value| {
+        db.report_qa_attempt_with_evidence(Some("req-lease-1"), Some("android"), Some(1), body)
+    };
+    for (key, value) in [
+        ("leaseId", "different-lease"),
+        ("nodeId", "node-mac-1"),
+        ("afRun", "other-run"),
+        ("deviceId", "other-device"),
+        ("verdict", "PASS"),
+    ] {
+        let mut invalid = recovery.clone();
+        invalid[key] = json!(value);
+        assert!(recover(&invalid).is_err(), "{key}");
+    }
+    let recovered = recover(&recovery).expect("same lease interrupted after expiry");
+    assert_eq!(recovered["state"], "reported");
+    assert_eq!(recovered["verdict"], "BLOCKED");
+    assert_eq!(recovered["reasonCode"], "interrupted");
+    assert_eq!(recover(&recovery).expect("replay recovery"), recovered);
+
     let rerun_att = db.rerun_qa_job("req-lease-1", "android").expect("rerun 2");
     assert_eq!(rerun_att["attempt"], 2);
     let claimed_2 = db
@@ -241,33 +269,47 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
     )
     .expect("start 2");
 
-    let valid_report = db
-        .report_qa_attempt_with_evidence(
-            Some("req-lease-1"),
-            Some("android"),
-            Some(2),
-            &json!({
-                "leaseId": lease3,
-                "nodeId": "node-mac-2",
-                "deviceId": "mac2-android",
-                "devices": [{ "id": "mac2-android", "platform": "android" }],
-                "verdict": "PASS",
-                "builtCommitSha": "abcdef1234",
-                "checkoutSha": "abcdef1234",
-                "artifactSha256": valid_sha,
-                "installedSha256": valid_sha,
-                "appQaRunId": "dq-req-lease-1-android-2",
-                "requiredTestIds": ["smoke.launch", "smoke.sync"],
-                "tests": [
-                    { "id": "smoke.launch", "status": "PASS", "deviceId": "mac2-android" },
-                    { "id": "smoke.sync", "status": "PASS", "deviceId": "mac2-android" }
-                ]
-            }),
-        )
-        .expect("valid report");
+    let report_body = json!({
+        "leaseId": lease3,
+        "nodeId": "node-mac-2",
+        "deviceId": "mac2-android",
+        "devices": [{ "id": "mac2-android", "platform": "android" }],
+        "verdict": "PASS",
+        "builtCommitSha": "abcdef1234",
+        "checkoutSha": "abcdef1234",
+        "artifactSha256": valid_sha,
+        "installedSha256": valid_sha,
+        "appQaRunId": "dq-req-lease-1-android-2",
+        "requiredTestIds": ["smoke.launch", "smoke.sync"],
+        "tests": [
+            { "id": "smoke.launch", "status": "PASS", "deviceId": "mac2-android" },
+            { "id": "smoke.sync", "status": "PASS", "deviceId": "mac2-android" }
+        ]
+    });
+    let submit = |body: &serde_json::Value| {
+        db.report_qa_attempt_with_evidence(Some("req-lease-1"), Some("android"), Some(2), body)
+    };
+    let valid_report = submit(&report_body).expect("valid report");
     assert_eq!(valid_report["state"], "reported");
     assert_eq!(valid_report["verdict"], "PASS");
     assert_eq!(valid_report["bindingChain"]["matched"], true);
+
+    db.heartbeat_qa_node(&json!({
+        "nodeId": "node-mac-2",
+        "simulators": [{ "platform": "android", "udidOrAvd": "replacement-android" }]
+    }))
+    .expect("rotate devices after result was committed");
+    let replay = submit(&report_body).expect("same result after device rotation");
+    assert_eq!(replay, valid_report);
+    let mut wrong_owner = report_body.clone();
+    wrong_owner["nodeId"] = json!("node-mac-1");
+    assert!(matches!(
+        submit(&wrong_owner),
+        Err(DbError::Forbidden {
+            code: "lease_owner_mismatch",
+            ..
+        })
+    ));
 
     let conflict = db.report_qa_attempt_with_evidence(
         Some("req-lease-1"),
