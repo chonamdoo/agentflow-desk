@@ -615,18 +615,20 @@ public struct RoomDetailReducer: MviReducer {
         case .retryRejected(let context, let record, let draft, let message):
             guard next.draftOwners[context.roomId] == context else { return ReduceResult(state: next) }
             let targetRoomId = context.roomId
+            let previousPending = next.pendingByRoomId[targetRoomId]
             next.sendingRoomIds.remove(targetRoomId)
             next.inFlightSendDraftsByRoomId.removeValue(forKey: targetRoomId)
             next.pendingByRoomId[targetRoomId] = record
             guard next.roomId == targetRoomId else {
                 let existingDraft = next.draftsByRoomId[targetRoomId] ?? RoomComposerDraft()
-                if existingDraft.isEmpty {
+                if existingDraft.composerText.isEmpty && existingDraft.attachments.isEmpty {
                     next.draftsByRoomId[targetRoomId] = draft
                 }
                 return ReduceResult(state: next)
             }
             var explanation = message
-            if next.pending == record, next.composerText.isEmpty, next.attachments.isEmpty {
+            let matchesPending = next.pending == record || (next.pending == nil && previousPending == record)
+            if matchesPending, next.composerText.isEmpty, next.attachments.isEmpty {
                 next.composerText = draft.composerText
                 next.attachments = draft.attachments
                 next.replyTarget = draft.replyTarget
@@ -783,7 +785,8 @@ public struct RoomDetailReducer: MviReducer {
             next.sendingAttachmentCount = 0
             next.awaitingReplySince = nil
             next.errorMessage = message
-            if let targetRoomId, code == "room_not_active" || code == "turn_seq_conflict" {
+            if let targetRoomId,
+               code == "room_not_active" || code == "turn_seq_conflict" || code == "room_sender_changed" {
                 next.isLoading = true
                 return ReduceResult(state: next, effects: [.fetchRoom(roomId: targetRoomId)])
             }

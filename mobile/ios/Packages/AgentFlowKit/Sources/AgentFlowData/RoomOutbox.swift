@@ -174,16 +174,26 @@ actor RoomOutbox {
     private let confirmations: any RoomConfirmationStore
     private let fileSystem: any RoomOutboxFileSystem
 
+    static let defaultStorageScope = "default"
+
     init(
-        directory: URL = URL.applicationSupportDirectory.appending(path: "PendingRooms"),
+        directory: URL? = nil,
+        storageScope: String? = nil,
         confirmations: any RoomConfirmationStore = UserDefaultsRoomConfirmationStore(),
         fileSystem: any RoomOutboxFileSystem = LiveRoomOutboxFileSystem()
     ) {
-        self.directory = directory
-        let canonicalPath = directory.standardizedFileURL.path
-        self.storageScope = SHA256.hash(data: Data(canonicalPath.utf8))
-            .map { String(format: "%02x", $0) }
-            .joined()
+        let resolvedDirectory = directory ?? URL.applicationSupportDirectory.appending(path: "PendingRooms")
+        self.directory = resolvedDirectory
+        if let storageScope, !storageScope.isEmpty {
+            self.storageScope = storageScope
+        } else if directory == nil {
+            self.storageScope = Self.defaultStorageScope
+        } else {
+            let canonicalPath = resolvedDirectory.standardizedFileURL.path
+            self.storageScope = SHA256.hash(data: Data(canonicalPath.utf8))
+                .map { String(format: "%02x", $0) }
+                .joined()
+        }
         self.confirmations = confirmations
         self.fileSystem = fileSystem
     }

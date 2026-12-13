@@ -801,4 +801,162 @@ final class RoomOutboxRedesignTests: XCTestCase {
         let dmgAfterDiscard = try await outbox.pending(keyDamaged)
         XCTAssertNil(dmgAfterDiscard)
     }
+
+    func testR2BlockingRetryRejectedRestoresDraftAfterTargetSendAndABAReturn() {
+        let reducer = RoomDetailReducer()
+        let roomA = RoomSummary(id: "room-a", name: "A", mode: "coordinator", state: "IDLE", memberCount: 2, maxHops: 6, members: ["bot-a", "bot-b"])
+        let roomB = RoomSummary(id: "room-b", name: "B", mode: "coordinator", state: "IDLE", memberCount: 2, maxHops: 6, members: ["bot-a", "bot-b"])
+        let contextA = RoomDeliveryContext(roomId: "room-a", scope: String(repeating: "a", count: 64), slot: "slot-a")
+        let contextB = RoomDeliveryContext(roomId: "room-b", scope: String(repeating: "b", count: 64), slot: "slot-b")
+        let recordA = PendingRoomDelivery(id: "req-a-r2", damaged: false, confirmed: false)
+        let attachment = ChatAttachmentDraft(name: "doc.txt", mimeType: "text/plain", dataBase64: "ZG9j", sizeBytes: 3)
+        let draftA = RoomComposerDraft(
+            composerText: "targeted-message",
+            replyTarget: .bot(botId: "bot-a", displayName: "bot-a"),
+            attachments: [attachment]
+        )
+
+        var state = RoomDetailState()
+        state = reducer.reduce(state: state, intent: .open(roomId: "room-a")).state
+        state = reducer.reduce(state: state, intent: .loaded(roomA)).state
+        state = reducer.reduce(state: state, intent: .deliveryLoaded(roomId: "room-a", context: contextA, pending: nil)).state
+        state = reducer.reduce(state: state, intent: .selectReplyTarget(.bot(botId: "bot-a", displayName: "Bot A"))).state
+        state = reducer.reduce(state: state, intent: .updateComposer("targeted-message")).state
+        state = reducer.reduce(state: state, intent: .updateAttachments([attachment])).state
+        state = reducer.reduce(state: state, intent: .sendMessage(now: Date(timeIntervalSince1970: 10))).state
+        state = reducer.reduce(state: state, intent: .deliveryDeferred(contextA, recordA, message: "lost")).state
+        XCTAssertEqual(state.draftsByRoomId["room-a"]?.composerText, "")
+        XCTAssertEqual(state.draftsByRoomId["room-a"]?.replyTarget, .bot(botId: "bot-a", displayName: "Bot A"))
+        XCTAssertFalse(state.draftsByRoomId["room-a"]?.isEmpty ?? true)
+
+        state = reducer.reduce(state: state, intent: .retryDelivery(recordA)).state
+        state = reducer.reduce(state: state, intent: .open(roomId: "room-b")).state
+        state = reducer.reduce(state: state, intent: .loaded(roomB)).state
+        state = reducer.reduce(state: state, intent: .deliveryLoaded(roomId: "room-b", context: contextB, pending: nil)).state
+
+        let awayRejected = reducer.reduce(
+            state: state,
+            intent: .retryRejected(contextA, recordA, draftA, message: "turn_seq_conflict")
+        )
+        XCTAssertEqual(awayRejected.state.draftsByRoomId["room-a"], draftA)
+        XCTAssertEqual(awayRejected.state.pendingByRoomId["room-a"], recordA)
+        XCTAssertEqual(awayRejected.state.roomId, "room-b")
+
+        var abaState = RoomDetailState()
+        abaState = reducer.reduce(state: abaState, intent: .open(roomId: "room-a")).state
+        abaState = reducer.reduce(state: abaState, intent: .loaded(roomA)).state
+        abaState = reducer.reduce(state: abaState, intent: .deliveryLoaded(roomId: "room-a", context: contextA, pending: recordA)).state
+        abaState = reducer.reduce(state: abaState, intent: .retryDelivery(recordA)).state
+        abaState = reducer.reduce(state: abaState, intent: .open(roomId: "room-b")).state
+        abaState = reducer.reduce(state: abaState, intent: .open(roomId: "room-a")).state
+        XCTAssertNil(abaState.pending)
+        XCTAssertEqual(abaState.pendingByRoomId["room-a"], recordA)
+
+        let abaRejected = reducer.reduce(
+            state: abaState,
+            intent: .retryRejected(contextA, recordA, draftA, message: "turn_seq_conflict")
+        )
+        XCTAssertEqual(abaRejected.state.composerText, "targeted-message")
+        XCTAssertEqual(abaRejected.state.attachments, [attachment])
+        XCTAssertEqual(abaRejected.state.replyTarget, .bot(botId: "bot-a", displayName: "bot-a"))
+        XCTAssertEqual(abaRejected.state.draftsByRoomId["room-a"], draftA)
+        XCTAssertEqual(abaRejected.state.pending, recordA)
+        XCTAssertEqual(abaRejected.effects, [RoomDetailEffect.fetchRoom(roomId: "room-a")])
+
+        let senderChanged = reducer.reduce(
+            state: abaRejected.state,
+            intent: .sendFailed("sender changed", roomId: "room-a", code: "room_sender_changed")
+        )
+        XCTAssertTrue(senderChanged.state.isLoading)
+        XCTAssertEqual(senderChanged.effects, [RoomDetailEffect.fetchRoom(roomId: "room-a")])
+    }
+
+    func testR2ContainerRelocationPreservesConfirmedStateAndProfileCleanupIsNonFatal() async throws {
+        let baseTemp = FileManager.default.temporaryDirectory.appending(path: "af-room-r2-reloc-\(UUID().uuidString)")
+        let container1 = baseTemp.appending(path: "container-uuid-1").appending(path: "PendingRooms")
+        let container2 = baseTemp.appending(path: "container-uuid-2").appending(path: "PendingRooms")
+        defer { try? FileManager.default.removeItem(at: baseTemp) }
+
+        let suiteName = "af.room.r2.reloc.\(UUID().uuidString)"
+        let sharedDefaults = UserDefaultsRoomConfirmationStore(suiteName: suiteName)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+
+        let fs = FaultInjectingRoomOutboxFileSystem()
+        let outbox1 = RoomOutbox(
+            directory: container1,
+            storageScope: RoomOutbox.defaultStorageScope,
+            confirmations: sharedDefaults,
+            fileSystem: fs
+        )
+        let profile = try makeProfile(id: "reloc-host", url: "https://reloc-a.ts.net")
+        let scope = String(repeating: "7", count: 64)
+        let key = try RoomDeliveryKey(profile: profile, token: "tok-reloc", roomId: "room-reloc", scope: scope)
+        let req = SendRoomMessageRequestDTO(content: "confirmed-before-update", roomSendScope: scope, clientMessageId: "req-reloc-1")
+        let summary = RoomSummary(id: "room-reloc", name: "R", mode: "coordinator", state: "COMPLETED", memberCount: 2, maxHops: 4)
+
+        fs.setBlockAllRemovals(true)
+        do {
+            _ = try await outbox1.deliver(key, request: req, retry: nil) { _ in summary }
+            XCTFail("Expected RoomDeliveryConfirmed")
+        } catch let confirmed as RoomDeliveryConfirmed {
+            XCTAssertTrue(confirmed.record.confirmed)
+        }
+
+        try FileManager.default.createDirectory(at: container2.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: container1, to: container2)
+
+        let outbox2 = RoomOutbox(
+            directory: container2,
+            storageScope: RoomOutbox.defaultStorageScope,
+            confirmations: sharedDefaults,
+            fileSystem: fs
+        )
+        let relocatedPending = try await outbox2.pending(key)
+        XCTAssertEqual(relocatedPending, PendingRoomDelivery(id: "req-reloc-1", damaged: false, confirmed: true))
+
+        let retryCalls = LockedBox<Int>(0)
+        do {
+            _ = try await outbox2.deliver(key, request: nil, retry: relocatedPending) { _ in
+                retryCalls.withLock { $0 += 1 }
+                return summary
+            }
+            XCTFail("Confirmed record after container relocation must block retry")
+        } catch {
+            XCTAssertEqual(retryCalls.withLock { $0 }, 0)
+        }
+
+        let tokenStore = OutboxMemoryTokenStore()
+        let client = AgentFlowAPIClient(session: makeMockSession())
+        let profileStore = RemoteProfileStore(tokenStore: tokenStore, apiClient: client, roomOutbox: outbox2)
+        try await profileStore.saveProfile(profile, bearerToken: "tok-reloc")
+        _ = try await profileStore.selectProfile(id: profile.id)
+
+        let rotatedProfile = try makeProfile(id: "reloc-host", url: "https://reloc-b.ts.net")
+        try await profileStore.saveProfile(rotatedProfile, bearerToken: "tok-reloc-2")
+        let stillConfirmedAfterBlockedSave = try await outbox2.pending(key)
+        XCTAssertEqual(stillConfirmedAfterBlockedSave, PendingRoomDelivery(id: "req-reloc-1", damaged: false, confirmed: true))
+
+        try await profileStore.deleteProfile(id: rotatedProfile.id)
+
+        fs.setBlockAllRemovals(false)
+        let routeOnlyProfileA = try makeProfile(id: "route-only-host", url: "https://route-old.ts.net")
+        let routeOnlyProfileB = try makeProfile(id: "route-only-host", url: "https://route-new.ts.net")
+        let keyRouteOld = try RoomDeliveryKey(profile: routeOnlyProfileA, token: "tok-same", roomId: "room-r", scope: scope)
+        try await profileStore.saveProfile(routeOnlyProfileA, bearerToken: "tok-same")
+        let reqRoute = SendRoomMessageRequestDTO(content: "route-change", roomSendScope: scope, clientMessageId: "req-route-1")
+        do {
+            _ = try await outbox2.deliver(keyRouteOld, request: reqRoute, retry: nil) { _ in
+                throw URLError(.networkConnectionLost)
+            }
+            XCTFail("Expected deferred")
+        } catch is RoomDeliveryDeferred {
+        }
+        let pendingBeforeRouteChange = try await outbox2.pending(keyRouteOld)
+        XCTAssertNotNil(pendingBeforeRouteChange)
+
+        try await profileStore.saveProfile(routeOnlyProfileB, bearerToken: nil)
+        let pendingAfterRouteOnlyChange = try await outbox2.pending(keyRouteOld)
+        XCTAssertNil(pendingAfterRouteOnlyChange)
+        try await profileStore.deleteProfile(id: routeOnlyProfileB.id)
+    }
 }

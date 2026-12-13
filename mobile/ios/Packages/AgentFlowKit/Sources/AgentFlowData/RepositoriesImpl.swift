@@ -86,10 +86,11 @@ public actor RemoteProfileStore: ConnectionRepository {
         persist()
         if let bearerToken, !bearerToken.isEmpty {
             try tokenStore.saveToken(bearerToken, forKey: "token.\(profile.id)")
-            if let oldProfile, let oldToken,
-               (oldToken != bearerToken || oldProfile.baseURL != profile.baseURL) {
-                try await roomOutbox.clear(owner: RoomDeliveryKey.owner(profile: oldProfile, token: oldToken))
-            }
+        }
+        let tokenChanged = bearerToken.map { !$0.isEmpty && $0 != oldToken } ?? false
+        let routeChanged = oldProfile.map { $0.baseURL != profile.baseURL } ?? false
+        if let oldProfile, let oldToken, (tokenChanged || routeChanged) {
+            try? await roomOutbox.clear(owner: RoomDeliveryKey.owner(profile: oldProfile, token: oldToken))
         }
     }
 
@@ -112,7 +113,7 @@ public actor RemoteProfileStore: ConnectionRepository {
         }
         persist()
         if let previous, let token {
-            try await roomOutbox.clear(owner: RoomDeliveryKey.owner(profile: previous, token: token))
+            try? await roomOutbox.clear(owner: RoomDeliveryKey.owner(profile: previous, token: token))
         }
     }
 
