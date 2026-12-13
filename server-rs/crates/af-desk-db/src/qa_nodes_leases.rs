@@ -58,6 +58,22 @@ fn extract_expected_artifact_for_platform(
         .map(str::to_ascii_lowercase)
 }
 
+fn catalog_required_tests(
+    suite_id: &str,
+    version: &str,
+    platform: &str,
+) -> &'static [&'static str] {
+    match (suite_id, version, platform) {
+        ("p0-smoke", "1" | "v1" | "v4", "android" | "ios") => &["agentflow-launch-smoke"],
+        ("smoke", "1", "android" | "ios") | ("af-mobile-smoke", "v4", "android" | "ios") => {
+            &["smoke.launch"]
+        }
+        ("smoke", "v1", "android" | "ios") => &["smoke.login"],
+        ("af-mobile-smoke", "1", "android" | "ios") => &["smoke.launch", "smoke.sync"],
+        _ => &[],
+    }
+}
+
 struct ClaimedJobFields<'a> {
     req_id: &'a str,
     plat: &'a str,
@@ -85,6 +101,7 @@ fn build_claimed_job_json(fields: ClaimedJobFields<'_>) -> Value {
         "commitSha": fields.commit_sha,
         "suiteId": fields.suite_id,
         "suiteVersion": fields.suite_ver,
+        "requiredTestIds": catalog_required_tests(fields.suite_id, fields.suite_ver, fields.plat),
         "leaseExpiresInMs": fields.ttl_ms,
     });
     if let (Some(expected), Some(map)) = (
@@ -397,6 +414,7 @@ pub(crate) fn sweep_expired_qa_leases_on_conn(
                 let changed = tx.execute(
                     "UPDATE qa_attempts
                      SET state = ?1,
+                         device_id = NULL,
                          lease_id = NULL,
                          leased_by_node_id = NULL,
                          lease_granted_at = NULL,
@@ -560,16 +578,53 @@ fn touch_node_on_conn(
     Ok(())
 }
 
-type AttemptLeaseRow = (
-    String,
-    String,
-    i64,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
+struct AttemptCommitRow {
+    request_id: String,
+    platform: String,
+    attempt: i64,
+    state: String,
+    lease_id: Option<String>,
+    leased_by_node_id: Option<String>,
+    lease_expires_mono_ms: Option<i64>,
+    stop_requested_at: Option<String>,
+    result_sha256: Option<String>,
+    device_id: Option<String>,
+}
+
+struct RequestCommitRow {
+    project_id: String,
+    af_run: String,
+    card_key: String,
+    commit_sha: String,
+    suite_id: String,
+    suite_version: String,
+    expected_artifacts_json: String,
+    state: String,
+    discarded_at: Option<String>,
+    required_platforms: Vec<String>,
+}
+
+struct NodeCommitRow {
+    state: String,
+    platforms: Vec<String>,
+    project_ids: Vec<String>,
+    simulators_json: Option<String>,
+}
+
+fn map_attempt_commit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AttemptCommitRow> {
+    Ok(AttemptCommitRow {
+        request_id: r.get(0)?,
+        platform: r.get(1)?,
+        attempt: r.get(2)?,
+        state: r.get(3)?,
+        lease_id: r.get(4)?,
+        leased_by_node_id: r.get(5)?,
+        lease_expires_mono_ms: r.get(6)?,
+        stop_requested_at: r.get(7)?,
+        result_sha256: r.get(8)?,
+        device_id: r.get(9)?,
+    })
+}
 
 fn find_attempt_for_lease_action(
     conn: &Connection,
@@ -577,27 +632,18 @@ fn find_attempt_for_lease_action(
     platform: Option<&str>,
     attempt: Option<i64>,
     lease_id: Option<&str>,
-) -> Result<Option<AttemptLeaseRow>, DbError> {
+) -> Result<Option<AttemptCommitRow>, DbError> {
+    const SELECT_ATTEMPT_COLS: &str = "SELECT request_id, platform, attempt, state, lease_id, leased_by_node_id, lease_expires_mono_ms, stop_requested_at, result_sha256, device_id FROM qa_attempts";
     if let (Some(rid), Some(plat), Some(att)) = (request_id, platform, attempt) {
         validate_qa_platform(plat)?;
         validate_qa_attempt_number(att)?;
         return conn
             .query_row(
-                "SELECT request_id, platform, attempt, state, lease_id, leased_by_node_id, stop_requested_at, result_sha256
-                 FROM qa_attempts WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 LIMIT 1",
+                &format!(
+                    "{SELECT_ATTEMPT_COLS} WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 LIMIT 1"
+                ),
                 params![rid, plat, att],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                    ))
-                },
+                map_attempt_commit_row,
             )
             .optional()
             .map_err(DbError::from);
@@ -605,21 +651,9 @@ fn find_attempt_for_lease_action(
     if let Some(lid) = lease_id {
         if let Some(row) = conn
             .query_row(
-                "SELECT request_id, platform, attempt, state, lease_id, leased_by_node_id, stop_requested_at, result_sha256
-                 FROM qa_attempts WHERE lease_id = ?1 LIMIT 1",
+                &format!("{SELECT_ATTEMPT_COLS} WHERE lease_id = ?1 LIMIT 1"),
                 params![lid],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                    ))
-                },
+                map_attempt_commit_row,
             )
             .optional()?
         {
@@ -635,21 +669,11 @@ fn find_attempt_for_lease_action(
         {
             return conn
                 .query_row(
-                    "SELECT request_id, platform, attempt, state, lease_id, leased_by_node_id, stop_requested_at, result_sha256
-                     FROM qa_attempts WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 LIMIT 1",
+                    &format!(
+                        "{SELECT_ATTEMPT_COLS} WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 LIMIT 1"
+                    ),
                     params![rid, plat, att],
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                            r.get(7)?,
-                        ))
-                    },
+                    map_attempt_commit_row,
                 )
                 .optional()
                 .map_err(DbError::from);
@@ -664,13 +688,13 @@ fn find_attempt_for_lease_action(
 
 fn check_lease_match_on_conn(
     conn: &Connection,
-    attempt_row: &AttemptLeaseRow,
+    attempt_row: &AttemptCommitRow,
     supplied_lease_id: Option<&str>,
     supplied_node_id: Option<&str>,
     allow_completed_lease: bool,
 ) -> Result<(), DbError> {
     let Some(lid) = supplied_lease_id else {
-        if attempt_row.4.is_some() {
+        if attempt_row.lease_id.is_some() {
             return Err(DbError::Conflict {
                 code: "stale_lease",
                 message: "Active lease requires matching leaseId".to_string(),
@@ -684,7 +708,7 @@ fn check_lease_match_on_conn(
         }
         return Ok(());
     };
-    if let Some(active_lid) = attempt_row.4.as_deref() {
+    if let Some(active_lid) = attempt_row.lease_id.as_deref() {
         if active_lid != lid {
             return Err(DbError::Conflict {
                 code: "stale_lease",
@@ -692,7 +716,7 @@ fn check_lease_match_on_conn(
             });
         }
         if let Some(nid) = supplied_node_id
-            && attempt_row.5.as_deref() != Some(nid)
+            && attempt_row.leased_by_node_id.as_deref() != Some(nid)
         {
             return Err(DbError::Forbidden {
                 code: "lease_owner_mismatch",
@@ -706,7 +730,12 @@ fn check_lease_match_on_conn(
             .query_row(
                 "SELECT node_id, state FROM qa_job_leases
                  WHERE lease_id = ?1 AND request_id = ?2 AND platform = ?3 AND attempt = ?4 LIMIT 1",
-                params![lid, attempt_row.0, attempt_row.1, attempt_row.2],
+                params![
+                    lid,
+                    attempt_row.request_id,
+                    attempt_row.platform,
+                    attempt_row.attempt
+                ],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -730,10 +759,363 @@ fn check_lease_match_on_conn(
     })
 }
 
+fn load_request_for_commit(
+    conn: &Connection,
+    request_id: &str,
+) -> Result<RequestCommitRow, DbError> {
+    let row = conn
+        .query_row(
+            "SELECT project_id, af_run, card_key, commit_sha, suite_id, suite_version,
+                    expected_artifacts_json, state, discarded_at, required_platforms_json
+             FROM qa_requests WHERE request_id = ?1 LIMIT 1",
+            [request_id],
+            |r| {
+                let plats_raw: String = r.get(9)?;
+                Ok(RequestCommitRow {
+                    project_id: r.get(0)?,
+                    af_run: r.get(1)?,
+                    card_key: r.get(2)?,
+                    commit_sha: r.get(3)?,
+                    suite_id: r.get(4)?,
+                    suite_version: r.get(5)?,
+                    expected_artifacts_json: r.get(6)?,
+                    state: r.get(7)?,
+                    discarded_at: r.get(8)?,
+                    required_platforms: parse_string_vec(Some(&plats_raw)),
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound {
+            code: "qa_request_not_found",
+            message: format!("No QA request {request_id}"),
+        })?;
+    Ok(row)
+}
+
+fn load_active_scoped_node_for_commit(
+    conn: &Connection,
+    owner_node_id: &str,
+    supplied_node_id: Option<&str>,
+    platform: &str,
+    project_id: &str,
+) -> Result<NodeCommitRow, DbError> {
+    if supplied_node_id != Some(owner_node_id) {
+        return Err(DbError::Forbidden {
+            code: "lease_owner_mismatch",
+            message: "A matching active QA node is required".to_string(),
+        });
+    }
+    let node = conn
+        .query_row(
+            "SELECT state, platforms_json, project_ids_json, simulators_json
+             FROM qa_nodes WHERE node_id = ?1 LIMIT 1",
+            [owner_node_id],
+            |r| {
+                let plats_raw: String = r.get(1)?;
+                let projs_raw: String = r.get(2)?;
+                Ok(NodeCommitRow {
+                    state: r.get(0)?,
+                    platforms: parse_string_vec(Some(&plats_raw)),
+                    project_ids: parse_string_vec(Some(&projs_raw)),
+                    simulators_json: r.get(3)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| DbError::Forbidden {
+            code: "lease_owner_mismatch",
+            message: "QA node is not registered".to_string(),
+        })?;
+    if node.state != "active" {
+        return Err(DbError::Forbidden {
+            code: "qa_node_revoked",
+            message: "QA node is revoked".to_string(),
+        });
+    }
+    if !node.platforms.is_empty() && !node.platforms.iter().any(|p| p == platform) {
+        return Err(DbError::Forbidden {
+            code: "qa_node_scope_mismatch",
+            message: "QA node is not authorized for this platform".to_string(),
+        });
+    }
+    if !node.project_ids.is_empty() && !node.project_ids.iter().any(|p| p == project_id) {
+        return Err(DbError::Forbidden {
+            code: "qa_node_scope_mismatch",
+            message: "QA node is not authorized for this project".to_string(),
+        });
+    }
+    Ok(node)
+}
+
+fn registered_devices_for_platform(simulators_json: Option<&str>, platform: &str) -> Vec<String> {
+    parse_simulators_vec(simulators_json)
+        .into_iter()
+        .filter(|device| {
+            device
+                .get("platform")
+                .and_then(Value::as_str)
+                .is_some_and(|p| p.trim().eq_ignore_ascii_case(platform))
+        })
+        .filter_map(|device| {
+            device
+                .get("udidOrAvd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+fn parse_explicit_device_id(input: &Value) -> Result<Option<String>, DbError> {
+    let Some(raw) = input.get("deviceId") else {
+        return Ok(None);
+    };
+    let Some(id) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(DbError::Conflict {
+            code: "report_target_mismatch",
+            message: "deviceId must be a non-empty string matching the leased device".to_string(),
+        });
+    };
+    Ok(Some(id.to_string()))
+}
+
+fn parse_optional_target_str(input: &Value, key: &str) -> Result<Option<String>, DbError> {
+    let Some(raw) = input.get(key) else {
+        return Ok(None);
+    };
+    let Some(val) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(DbError::Conflict {
+            code: "report_target_mismatch",
+            message: format!("{key} must be a non-empty string matching the leased QA target"),
+        });
+    };
+    Ok(Some(val.to_string()))
+}
+
+fn verify_active_lease_unexpired_at_commit(
+    conn: &Connection,
+    attempt_row: &AttemptCommitRow,
+    lease_id: &str,
+    owner_node: &str,
+    commit_mono_ms: i64,
+) -> Result<bool, DbError> {
+    let attempt_unexpired = attempt_row
+        .lease_expires_mono_ms
+        .is_some_and(|exp| exp > commit_mono_ms);
+    if !attempt_unexpired {
+        return Ok(false);
+    }
+    let lease_row: Option<(String, String, i64)> = conn
+        .query_row(
+            "SELECT node_id, state, expires_mono_ms FROM qa_job_leases
+             WHERE lease_id = ?1 AND request_id = ?2 AND platform = ?3 AND attempt = ?4 LIMIT 1",
+            params![
+                lease_id,
+                attempt_row.request_id,
+                attempt_row.platform,
+                attempt_row.attempt
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((lease_node, lease_state, lease_exp)) = lease_row else {
+        return Ok(false);
+    };
+    if lease_node != owner_node {
+        return Err(DbError::Forbidden {
+            code: "lease_owner_mismatch",
+            message: "Lease belongs to a different QA node".to_string(),
+        });
+    }
+    Ok(lease_state == "active" && lease_exp > commit_mono_ms)
+}
+
+fn validate_evidence_devices_strict(
+    input: &Value,
+    platform: &str,
+    pinned_device: Option<&str>,
+) -> Result<(), DbError> {
+    if let Some(top_device) = parse_explicit_device_id(input)?
+        && Some(top_device.as_str()) != pinned_device
+    {
+        return Err(DbError::Conflict {
+            code: "report_target_mismatch",
+            message: "deviceId does not match the leased device for this QA attempt".to_string(),
+        });
+    }
+
+    if let Some(devices_val) = input.get("devices") {
+        let Some(devices_arr) = devices_val.as_array() else {
+            return Err(DbError::Conflict {
+                code: "report_target_mismatch",
+                message: "devices must be a non-empty array of leased device entries".to_string(),
+            });
+        };
+        if devices_arr.is_empty() {
+            return Err(DbError::Conflict {
+                code: "report_target_mismatch",
+                message: "devices array cannot be empty".to_string(),
+            });
+        }
+        for entry in devices_arr {
+            let Some(obj) = entry.as_object() else {
+                return Err(DbError::Conflict {
+                    code: "report_target_mismatch",
+                    message: "Each devices entry must be an object".to_string(),
+                });
+            };
+            let Some(entry_plat) = obj
+                .get("platform")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            else {
+                return Err(DbError::Conflict {
+                    code: "report_target_mismatch",
+                    message: "Each devices entry requires an explicit non-null platform"
+                        .to_string(),
+                });
+            };
+            if !entry_plat.eq_ignore_ascii_case(platform) {
+                return Err(DbError::Conflict {
+                    code: "report_target_mismatch",
+                    message: "devices entry platform does not match the leased QA attempt"
+                        .to_string(),
+                });
+            }
+            let Some(entry_id) = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            else {
+                return Err(DbError::Conflict {
+                    code: "report_target_mismatch",
+                    message: "Each devices entry requires an explicit non-empty device id"
+                        .to_string(),
+                });
+            };
+            if Some(entry_id) != pinned_device {
+                return Err(DbError::Conflict {
+                    code: "report_target_mismatch",
+                    message: "Evidence device in devices array does not match the leased device"
+                        .to_string(),
+                });
+            }
+            for alias_key in ["deviceId", "udidOrAvd"] {
+                if let Some(alias_val) = obj.get(alias_key) {
+                    let alias_ok = alias_val
+                        .as_str()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty() && Some(s) == pinned_device);
+                    if !alias_ok {
+                        return Err(DbError::Conflict {
+                            code: "report_target_mismatch",
+                            message: "Evidence device alias does not match the leased device"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(tests_val) = input.get("tests") {
+        let Some(tests_arr) = tests_val.as_array() else {
+            return Err(DbError::Conflict {
+                code: "report_target_mismatch",
+                message: "tests must be an array".to_string(),
+            });
+        };
+        for test in tests_arr {
+            let Some(obj) = test.as_object() else {
+                return Err(DbError::Conflict {
+                    code: "report_target_mismatch",
+                    message: "Each tests entry must be an object".to_string(),
+                });
+            };
+            if let Some(dev_val) = obj.get("deviceId") {
+                let dev_ok = dev_val
+                    .as_str()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty() && Some(s) == pinned_device);
+                if !dev_ok {
+                    return Err(DbError::Conflict {
+                        code: "report_target_mismatch",
+                        message: "Test evidence deviceId does not match the leased device"
+                            .to_string(),
+                    });
+                }
+            }
+            if let Some(plat_val) = obj.get("platform") {
+                let plat_ok = plat_val
+                    .as_str()
+                    .map(str::trim)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(platform));
+                if !plat_ok {
+                    return Err(DbError::Conflict {
+                        code: "report_target_mismatch",
+                        message: "Test evidence platform does not match the leased QA attempt"
+                            .to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_request_active_and_body_target(
+    req: &RequestCommitRow,
+    rid: &str,
+    plat: &str,
+    att: i64,
+    parsed: &ParsedReportInput,
+    require_active_request: bool,
+) -> Result<(), DbError> {
+    if require_active_request && (req.state != "approved" || req.discarded_at.is_some()) {
+        return Err(DbError::Conflict {
+            code: "qa_request_not_active",
+            message: format!("QA request {rid} is not active and approved"),
+        });
+    }
+    if req.af_run.trim().is_empty() || !req.required_platforms.iter().any(|p| p == plat) {
+        return Err(DbError::Conflict {
+            code: "report_target_mismatch",
+            message: format!("QA attempt ({rid}, {plat}, {att}) does not match request scope"),
+        });
+    }
+    if parsed.body_request_id.as_deref().is_some_and(|r| r != rid)
+        || parsed.body_platform.as_deref().is_some_and(|p| p != plat)
+        || parsed.body_attempt.is_some_and(|a| a != att)
+        || parsed
+            .body_af_run
+            .as_deref()
+            .is_some_and(|run| run != req.af_run)
+        || parsed
+            .body_project_id
+            .as_deref()
+            .is_some_and(|pid| pid != req.project_id)
+    {
+        return Err(DbError::Conflict {
+            code: "report_target_mismatch",
+            message: format!(
+                "Report body target does not match resolved attempt ({rid}, {plat}, {att})"
+            ),
+        });
+    }
+    Ok(())
+}
+
 struct ParsedReportInput {
     body_request_id: Option<String>,
     body_platform: Option<String>,
     body_attempt: Option<i64>,
+    body_af_run: Option<String>,
+    body_project_id: Option<String>,
     lease_id: Option<String>,
     node_id: Option<String>,
     verdict_raw: Option<String>,
@@ -748,6 +1130,7 @@ struct ParsedReportInput {
     device_name: Option<String>,
     os_version: Option<String>,
     required_test_ids: Option<Vec<String>>,
+    invalid_required_test_ids: bool,
     tests: Option<Vec<Value>>,
     failed_step: Option<String>,
     result_sha256: Option<String>,
@@ -783,16 +1166,25 @@ fn parse_report_input(input: &Value) -> Result<ParsedReportInput, DbError> {
             });
         }
     };
-    let required_test_ids = input.get("requiredTestIds").and_then(|v| {
-        v.as_array().map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-        })
-    });
+    let (required_test_ids, invalid_required_test_ids) = match input.get("requiredTestIds") {
+        None | Some(Value::Null) => (None, false),
+        Some(Value::Array(arr)) => {
+            let parsed_ids = arr
+                .iter()
+                .map(|id| {
+                    id.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect::<Option<Vec<_>>>();
+            match parsed_ids {
+                Some(ids) => (Some(ids), false),
+                None => (None, true),
+            }
+        }
+        Some(_) => (None, true),
+    };
     let tests = input
         .get("tests")
         .and_then(Value::as_array)
@@ -819,10 +1211,15 @@ fn parse_report_input(input: &Value) -> Result<ParsedReportInput, DbError> {
         }
     };
 
+    let body_af_run = parse_optional_target_str(input, "afRun")?;
+    let body_project_id = parse_optional_target_str(input, "projectId")?;
+
     Ok(ParsedReportInput {
         body_request_id: opt_str("requestId"),
         body_platform: opt_str("platform"),
         body_attempt: input.get("attempt").and_then(Value::as_i64),
+        body_af_run,
+        body_project_id,
         lease_id: opt_str("leaseId"),
         node_id: opt_str("nodeId"),
         verdict_raw,
@@ -837,6 +1234,7 @@ fn parse_report_input(input: &Value) -> Result<ParsedReportInput, DbError> {
         device_name: opt_str("deviceName"),
         os_version: opt_str("osVersion"),
         required_test_ids,
+        invalid_required_test_ids,
         tests,
         failed_step: opt_str("failedStep"),
         result_sha256,
@@ -852,14 +1250,27 @@ struct BindingEvaluation {
     binding_chain: Option<Value>,
 }
 
-fn evaluate_binding_and_verdict(
-    request_id: &str,
-    platform: &str,
+struct BindingContext<'a> {
+    request_id: &'a str,
+    platform: &'a str,
     attempt: i64,
-    approved_commit_sha: &str,
-    expected_artifact_sha256: Option<&str>,
+    approved_commit_sha: &'a str,
+    expected_artifact_sha256: Option<&'a str>,
+    catalog_ids: &'a [&'a str],
+    pinned_device: Option<&'a str>,
+}
+
+fn evaluate_binding_and_verdict(
+    ctx: &BindingContext<'_>,
     parsed: &ParsedReportInput,
 ) -> BindingEvaluation {
+    let request_id = ctx.request_id;
+    let platform = ctx.platform;
+    let attempt = ctx.attempt;
+    let approved_commit_sha = ctx.approved_commit_sha;
+    let expected_artifact_sha256 = ctx.expected_artifact_sha256;
+    let catalog_ids = ctx.catalog_ids;
+    let pinned_device = ctx.pinned_device;
     let requested_verdict = parsed.verdict_raw.as_deref().unwrap_or("PASS");
 
     let has_evidence_metadata = parsed.built_commit_sha.is_some()
@@ -868,9 +1279,11 @@ fn evaluate_binding_and_verdict(
         || parsed.installed_sha256.is_some()
         || parsed.app_qa_run_id.is_some()
         || parsed.required_test_ids.is_some()
+        || parsed.invalid_required_test_ids
         || parsed.tests.is_some();
 
     let mut normalized_tests = Vec::new();
+    let mut has_malformed_test_entry = false;
     if let Some(raw_tests) = &parsed.tests {
         for item in raw_tests {
             let Some(id) = item
@@ -879,6 +1292,7 @@ fn evaluate_binding_and_verdict(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
+                has_malformed_test_entry = true;
                 continue;
             };
             let raw_st = item
@@ -952,7 +1366,7 @@ fn evaluate_binding_and_verdict(
     let checkout_ok = parsed
         .checkout_sha
         .as_deref()
-        .is_none_or(|c| c.eq_ignore_ascii_case(approved_commit_sha));
+        .is_some_and(|c| c.eq_ignore_ascii_case(approved_commit_sha));
     let expected_artifact_ok = expected_artifact_sha256.is_none_or(|exp| {
         parsed
             .artifact_sha256
@@ -975,7 +1389,13 @@ fn evaluate_binding_and_verdict(
         .app_qa_run_id
         .as_deref()
         .is_some_and(|r| r == expected_run_id);
-    let chain_links_matched = commit_ok && checkout_ok && artifact_ok && run_id_ok;
+    let device_ok = pinned_device.is_some() && parsed.device_id.as_deref() == pinned_device;
+    let chain_links_matched = commit_ok
+        && checkout_ok
+        && artifact_ok
+        && run_id_ok
+        && device_ok
+        && !has_malformed_test_entry;
 
     if matches!(requested_verdict, "BLOCKED" | "unknown") {
         let reason = parsed.reason_code.clone().or_else(|| {
@@ -1009,10 +1429,22 @@ fn evaluate_binding_and_verdict(
     }
 
     let req_ids = parsed.required_test_ids.as_deref().unwrap_or(&[]);
-    if req_ids.is_empty() {
+    let req_set: HashSet<&str> = req_ids.iter().map(String::as_str).collect();
+    let catalog_set: HashSet<&str> = catalog_ids.iter().copied().collect();
+    if parsed.invalid_required_test_ids
+        || catalog_set.is_empty()
+        || req_set.len() != req_ids.len()
+        || req_set != catalog_set
+    {
+        let code =
+            if parsed.invalid_required_test_ids || catalog_set.is_empty() || !req_ids.is_empty() {
+                "suite_mismatch"
+            } else {
+                "required_missing"
+            };
         return BindingEvaluation {
             verdict: "BLOCKED".to_string(),
-            code: Some("required_missing".to_string()),
+            code: Some(code.to_string()),
             reason_code: Some("required_missing".to_string()),
             normalized_tests,
             failed_step: parsed.failed_step.clone(),
@@ -1026,7 +1458,14 @@ fn evaluate_binding_and_verdict(
             t.get("id").and_then(Value::as_str),
             t.get("status").and_then(Value::as_str),
         ) {
-            test_status_by_id.insert(id, st);
+            test_status_by_id
+                .entry(id)
+                .and_modify(|previous| {
+                    if *previous == "PASS" || st == "FAIL" {
+                        *previous = st;
+                    }
+                })
+                .or_insert(st);
         }
     }
 
@@ -1553,7 +1992,6 @@ impl DeskDb {
         })
     }
 
-    /// Transitions a leased attempt to `running` after validating lease ownership and cancellation state.
     pub fn start_qa_job_lease(
         &self,
         request_id: Option<&str>,
@@ -1562,15 +2000,18 @@ impl DeskDb {
         input: &Value,
     ) -> Result<Value, DbError> {
         let now = now_iso();
-        let mono = now_mono_ms();
+        let pre_mono = now_mono_ms();
         let ttl_ms = resolve_ttl_ms(input);
-        let deadline_mono = mono.saturating_add(ttl_ms);
         let lease_id = input.get("leaseId").and_then(Value::as_str);
         let node_id = input.get("nodeId").and_then(Value::as_str);
+        let supplied_device = parse_explicit_device_id(input)?;
 
         self.with_conn(|conn| {
-            sweep_expired_qa_leases_on_conn(conn, mono)?;
-            with_write_tx(conn, |tx| {
+            sweep_expired_qa_leases_on_conn(conn, pre_mono)?;
+            let mut expired_at_commit = false;
+            let tx_res = with_write_tx(conn, |tx| {
+                let commit_mono = now_mono_ms();
+                let deadline_mono = commit_mono.saturating_add(ttl_ms);
                 let Some(row) =
                     find_attempt_for_lease_action(tx, request_id, platform, attempt, lease_id)?
                 else {
@@ -1580,74 +2021,168 @@ impl DeskDb {
                     });
                 };
                 check_lease_match_on_conn(tx, &row, lease_id, node_id, false)?;
-                let (rid, plat, att, state, active_lid, owner_node, stop_req, _) = row;
-
-                if let Some(nid) = owner_node.as_deref() {
-                    touch_node_on_conn(tx, nid, &now, mono)?;
-                }
-
-                if state == "cancelled" {
+                if row.state == "cancelled" {
                     return Err(DbError::Conflict {
                         code: "attempt_cancelled",
                         message: "QA attempt is already cancelled".to_string(),
                     });
                 }
-                if state == "leased" && stop_req.is_some() {
+                let Some(active_lid) = row.lease_id.as_deref() else {
+                    return Err(DbError::Conflict {
+                        code: "stale_lease",
+                        message: "Lease is invalid or expired".to_string(),
+                    });
+                };
+                let Some(owner_node) = row.leased_by_node_id.as_deref() else {
+                    return Err(DbError::Forbidden {
+                        code: "lease_owner_mismatch",
+                        message: "A matching active QA node is required".to_string(),
+                    });
+                };
+                if !verify_active_lease_unexpired_at_commit(
+                    tx,
+                    &row,
+                    active_lid,
+                    owner_node,
+                    commit_mono,
+                )? {
+                    expired_at_commit = true;
+                    return Err(DbError::Conflict {
+                        code: "stale_lease",
+                        message: "QA attempt lease has expired".to_string(),
+                    });
+                }
+
+                let req = load_request_for_commit(tx, &row.request_id)?;
+                if req.state != "approved" || req.discarded_at.is_some() {
+                    return Err(DbError::Conflict {
+                        code: "qa_request_not_active",
+                        message: format!("QA request {} is not active and approved", row.request_id),
+                    });
+                }
+                let node = load_active_scoped_node_for_commit(
+                    tx,
+                    owner_node,
+                    node_id,
+                    &row.platform,
+                    &req.project_id,
+                )?;
+                touch_node_on_conn(tx, owner_node, &now, commit_mono)?;
+
+                if row.state == "leased" && row.stop_requested_at.is_some() {
                     tx.execute(
                         "UPDATE qa_attempts
                          SET state = 'cancelled',
+                             device_id = NULL,
                              lease_id = NULL,
                              leased_by_node_id = NULL,
                              lease_granted_at = NULL,
                              lease_expires_mono_ms = NULL,
                              updated_at = ?1
                          WHERE request_id = ?2 AND platform = ?3 AND attempt = ?4",
-                        params![now, rid, plat, att],
+                        params![now, row.request_id, row.platform, row.attempt],
                     )?;
-                    if let Some(lid) = active_lid.as_deref() {
-                        tx.execute(
-                            "UPDATE qa_job_leases SET state = 'released', released_at = ?1 WHERE lease_id = ?2",
-                            params![now, lid],
-                        )?;
-                    }
+                    tx.execute(
+                        "UPDATE qa_job_leases SET state = 'released', released_at = ?1 WHERE lease_id = ?2",
+                        params![now, active_lid],
+                    )?;
                     return Err(DbError::Conflict {
                         code: "attempt_cancelled",
                         message: "QA attempt was cancelled before start".to_string(),
                     });
                 }
-                if state == "leased" || state == "running" {
+                if row.state == "leased" || row.state == "running" {
+                    let registered = registered_devices_for_platform(
+                        node.simulators_json.as_deref(),
+                        &row.platform,
+                    );
+                    let pinned_device = if row.state == "leased" {
+                        match supplied_device.as_deref() {
+                            Some(dev) => {
+                                if !registered.iter().any(|r| r == dev) {
+                                    return Err(DbError::Conflict {
+                                        code: "report_target_mismatch",
+                                        message: "deviceId is not registered for this QA node and platform"
+                                            .to_string(),
+                                    });
+                                }
+                                Some(dev.to_string())
+                            }
+                            None => match registered.len() {
+                                0 => None,
+                                1 => Some(registered[0].clone()),
+                                _ => {
+                                    return Err(DbError::Conflict {
+                                        code: "report_target_mismatch",
+                                        message: "deviceId is required when multiple devices are registered for this platform"
+                                            .to_string(),
+                                    });
+                                }
+                            },
+                        }
+                    } else {
+                        if let Some(ref existing_dev) = row.device_id
+                            && !registered.iter().any(|r| r == existing_dev)
+                        {
+                            return Err(DbError::Conflict {
+                                code: "report_target_mismatch",
+                                message: "Pinned device is no longer registered on this QA node"
+                                    .to_string(),
+                            });
+                        }
+                        if supplied_device.is_some()
+                            && supplied_device.as_deref() != row.device_id.as_deref()
+                        {
+                            return Err(DbError::Conflict {
+                                code: "report_target_mismatch",
+                                message: "deviceId does not match the pinned device for this QA attempt"
+                                    .to_string(),
+                            });
+                        }
+                        row.device_id.clone()
+                    };
                     tx.execute(
                         "UPDATE qa_attempts
-                         SET state = 'running', lease_expires_mono_ms = ?1, updated_at = ?2
+                         SET state = 'running', lease_expires_mono_ms = ?1, updated_at = ?2,
+                             device_id = ?6
                          WHERE request_id = ?3 AND platform = ?4 AND attempt = ?5",
-                        params![deadline_mono, now, rid, plat, att],
+                        params![
+                            deadline_mono,
+                            now,
+                            row.request_id,
+                            row.platform,
+                            row.attempt,
+                            pinned_device
+                        ],
                     )?;
-                    if let Some(lid) = active_lid.as_deref() {
-                        tx.execute(
-                            "UPDATE qa_job_leases SET expires_mono_ms = ?1, last_heartbeat_at = ?2
-                             WHERE lease_id = ?3 AND state = 'active'",
-                            params![deadline_mono, now, lid],
-                        )?;
-                    }
+                    tx.execute(
+                        "UPDATE qa_job_leases SET expires_mono_ms = ?1, last_heartbeat_at = ?2
+                         WHERE lease_id = ?3 AND state = 'active'",
+                        params![deadline_mono, now, active_lid],
+                    )?;
                     return Ok(json!({
                         "ok": true,
-                        "requestId": rid,
-                        "platform": plat,
-                        "attempt": att,
+                        "requestId": row.request_id,
+                        "platform": row.platform,
+                        "attempt": row.attempt,
                         "state": "running",
-                        "cancelRequested": stop_req.is_some(),
+                        "deviceId": pinned_device,
+                        "cancelRequested": row.stop_requested_at.is_some(),
                         "leaseExpiresInMs": ttl_ms,
                     }));
                 }
                 Err(DbError::Conflict {
                     code: "stale_lease",
-                    message: format!("Cannot start QA attempt in state '{state}'"),
+                    message: format!("Cannot start QA attempt in state '{}'", row.state),
                 })
-            })
+            });
+            if expired_at_commit {
+                let _ = sweep_expired_qa_leases_on_conn(conn, now_mono_ms());
+            }
+            tx_res
         })
     }
 
-    /// Renews an active `leased` or `running` QA attempt lease.
     pub fn heartbeat_qa_job_lease(
         &self,
         request_id: Option<&str>,
@@ -1656,15 +2191,17 @@ impl DeskDb {
         input: &Value,
     ) -> Result<Value, DbError> {
         let now = now_iso();
-        let mono = now_mono_ms();
+        let pre_mono = now_mono_ms();
         let ttl_ms = resolve_ttl_ms(input);
-        let deadline_mono = mono.saturating_add(ttl_ms);
         let lease_id = input.get("leaseId").and_then(Value::as_str);
         let node_id = input.get("nodeId").and_then(Value::as_str);
 
         self.with_conn(|conn| {
-            sweep_expired_qa_leases_on_conn(conn, mono)?;
-            with_write_tx(conn, |tx| {
+            sweep_expired_qa_leases_on_conn(conn, pre_mono)?;
+            let mut expired_at_commit = false;
+            let tx_res = with_write_tx(conn, |tx| {
+                let commit_mono = now_mono_ms();
+                let deadline_mono = commit_mono.saturating_add(ttl_ms);
                 let Some(row) =
                     find_attempt_for_lease_action(tx, request_id, platform, attempt, lease_id)?
                 else {
@@ -1674,49 +2211,95 @@ impl DeskDb {
                     });
                 };
                 check_lease_match_on_conn(tx, &row, lease_id, node_id, false)?;
-                let (rid, plat, att, state, active_lid, owner_node, stop_req, _) = row;
 
-                if state == "cancelled" {
+                if row.state == "cancelled" {
                     return Err(DbError::Conflict {
                         code: "attempt_cancelled",
                         message: "QA attempt is already cancelled".to_string(),
                     });
                 }
-                if state != "leased" && state != "running" {
+                if row.state != "leased" && row.state != "running" {
                     return Err(DbError::Conflict {
                         code: "stale_lease",
-                        message: format!("Lease is not active in state '{state}'"),
+                        message: format!("Lease is not active in state '{}'", row.state),
                     });
                 }
+                let Some(active_lid) = row.lease_id.as_deref() else {
+                    return Err(DbError::Conflict {
+                        code: "stale_lease",
+                        message: "Lease is invalid or expired".to_string(),
+                    });
+                };
+                let Some(owner_node) = row.leased_by_node_id.as_deref() else {
+                    return Err(DbError::Forbidden {
+                        code: "lease_owner_mismatch",
+                        message: "A matching active QA node is required".to_string(),
+                    });
+                };
+                if !verify_active_lease_unexpired_at_commit(
+                    tx,
+                    &row,
+                    active_lid,
+                    owner_node,
+                    commit_mono,
+                )? {
+                    expired_at_commit = true;
+                    return Err(DbError::Conflict {
+                        code: "stale_lease",
+                        message: "QA attempt lease has expired".to_string(),
+                    });
+                }
+                let req = load_request_for_commit(tx, &row.request_id)?;
+                if req.state != "approved" || req.discarded_at.is_some() {
+                    return Err(DbError::Conflict {
+                        code: "qa_request_not_active",
+                        message: format!(
+                            "QA request {} is not active and approved",
+                            row.request_id
+                        ),
+                    });
+                }
+                let _ = load_active_scoped_node_for_commit(
+                    tx,
+                    owner_node,
+                    node_id,
+                    &row.platform,
+                    &req.project_id,
+                )?;
                 tx.execute(
                     "UPDATE qa_attempts SET lease_expires_mono_ms = ?1, updated_at = ?2
                      WHERE request_id = ?3 AND platform = ?4 AND attempt = ?5",
-                    params![deadline_mono, now, rid, plat, att],
+                    params![
+                        deadline_mono,
+                        now,
+                        row.request_id,
+                        row.platform,
+                        row.attempt
+                    ],
                 )?;
-                if let Some(lid) = active_lid.as_deref() {
-                    tx.execute(
-                        "UPDATE qa_job_leases SET expires_mono_ms = ?1, last_heartbeat_at = ?2
-                         WHERE lease_id = ?3 AND state = 'active'",
-                        params![deadline_mono, now, lid],
-                    )?;
-                }
-                if let Some(nid) = owner_node.as_deref() {
-                    touch_node_on_conn(tx, nid, &now, mono)?;
-                }
+                tx.execute(
+                    "UPDATE qa_job_leases SET expires_mono_ms = ?1, last_heartbeat_at = ?2
+                     WHERE lease_id = ?3 AND state = 'active'",
+                    params![deadline_mono, now, active_lid],
+                )?;
+                touch_node_on_conn(tx, owner_node, &now, commit_mono)?;
                 Ok(json!({
                     "ok": true,
-                    "requestId": rid,
-                    "platform": plat,
-                    "attempt": att,
-                    "state": state,
-                    "cancelRequested": stop_req.is_some(),
+                    "requestId": row.request_id,
+                    "platform": row.platform,
+                    "attempt": row.attempt,
+                    "state": row.state,
+                    "cancelRequested": row.stop_requested_at.is_some(),
                     "leaseExpiresInMs": ttl_ms,
                 }))
-            })
+            });
+            if expired_at_commit {
+                let _ = sweep_expired_qa_leases_on_conn(conn, now_mono_ms());
+            }
+            tx_res
         })
     }
 
-    /// Releases an unstarted (`leased` or `unknown`) QA attempt lease back to `queued` or `cancelled`.
     pub fn release_qa_job_lease(
         &self,
         request_id: Option<&str>,
@@ -1741,14 +2324,13 @@ impl DeskDb {
                     });
                 };
                 check_lease_match_on_conn(tx, &row, lease_id, node_id, false)?;
-                let (rid, plat, att, state, active_lid, owner_node, stop_req, _) = row;
-                if state != "leased" && state != "unknown" {
+                if row.state != "leased" && row.state != "unknown" {
                     return Err(DbError::Conflict {
                         code: "invalid_attempt_state",
-                        message: format!("Cannot release QA attempt in state '{state}'"),
+                        message: format!("Cannot release QA attempt in state '{}'", row.state),
                     });
                 }
-                let next_state = if stop_req.is_some() {
+                let next_state = if row.stop_requested_at.is_some() {
                     "cancelled"
                 } else {
                     "queued"
@@ -1759,30 +2341,30 @@ impl DeskDb {
                          verdict = NULL,
                          code = NULL,
                          reason_code = NULL,
+                         device_id = NULL,
                          lease_id = NULL,
                          leased_by_node_id = NULL,
                          lease_granted_at = NULL,
                          lease_expires_mono_ms = NULL,
                          updated_at = ?2
                      WHERE request_id = ?3 AND platform = ?4 AND attempt = ?5",
-                    params![next_state, now, rid, plat, att],
+                    params![next_state, now, row.request_id, row.platform, row.attempt],
                 )?;
-                if let Some(lid) = active_lid.as_deref() {
+                if let Some(lid) = row.lease_id.as_deref() {
                     tx.execute(
                         "UPDATE qa_job_leases SET state = 'released', released_at = ?1 WHERE lease_id = ?2",
                         params![now, lid],
                     )?;
                 }
-                if let Some(nid) = owner_node.as_deref() {
+                if let Some(nid) = row.leased_by_node_id.as_deref() {
                     touch_node_on_conn(tx, nid, &now, mono)?;
                 }
-                Ok((rid, plat, att))
+                Ok((row.request_id, row.platform, row.attempt))
             })?;
             get_qa_attempt_on_conn(conn, &rid, &plat, att)
         })
     }
 
-    /// Acknowledges cancellation from the QA runner and releases the attempt lease.
     pub fn cancel_ack_qa_job_lease(
         &self,
         request_id: Option<&str>,
@@ -1807,14 +2389,13 @@ impl DeskDb {
                     });
                 };
                 check_lease_match_on_conn(tx, &row, lease_id, node_id, false)?;
-                let (rid, plat, att, state, active_lid, owner_node, _, _) = row;
-                if state == "reported" {
+                if row.state == "reported" {
                     return Err(DbError::Conflict {
                         code: "attempt_already_reported",
                         message: "Cannot cancel an already reported QA attempt".to_string(),
                     });
                 }
-                if state != "cancelled" {
+                if row.state != "cancelled" {
                     tx.execute(
                         "UPDATE qa_attempts
                          SET state = 'cancelled',
@@ -1825,25 +2406,24 @@ impl DeskDb {
                              lease_expires_mono_ms = NULL,
                              updated_at = ?1
                          WHERE request_id = ?2 AND platform = ?3 AND attempt = ?4",
-                        params![now, rid, plat, att],
+                        params![now, row.request_id, row.platform, row.attempt],
                     )?;
                 }
-                if let Some(lid) = active_lid.as_deref() {
+                if let Some(lid) = row.lease_id.as_deref() {
                     tx.execute(
                         "UPDATE qa_job_leases SET state = 'released', released_at = ?1 WHERE lease_id = ?2",
                         params![now, lid],
                     )?;
                 }
-                if let Some(nid) = owner_node.as_deref() {
+                if let Some(nid) = row.leased_by_node_id.as_deref() {
                     touch_node_on_conn(tx, nid, &now, mono)?;
                 }
-                Ok((rid, plat, att))
+                Ok((row.request_id, row.platform, row.attempt))
             })?;
             get_qa_attempt_on_conn(conn, &rid, &plat, att)
         })
     }
 
-    /// Reports a QA attempt result with optional 6-link binding chain verification and first-wins enforcement.
     pub fn report_qa_attempt_with_evidence(
         &self,
         request_id: Option<&str>,
@@ -1851,20 +2431,54 @@ impl DeskDb {
         attempt: Option<i64>,
         input: &Value,
     ) -> Result<Value, DbError> {
+        self.report_qa_attempt_with_evidence_impl(request_id, platform, attempt, input, None)
+    }
+
+    pub fn report_qa_attempt_with_evidence_at(
+        &self,
+        request_id: Option<&str>,
+        platform: Option<&str>,
+        attempt: Option<i64>,
+        input: &Value,
+        commit_mono_ms: i64,
+    ) -> Result<Value, DbError> {
+        self.report_qa_attempt_with_evidence_impl(
+            request_id,
+            platform,
+            attempt,
+            input,
+            Some(commit_mono_ms),
+        )
+    }
+
+    fn report_qa_attempt_with_evidence_impl(
+        &self,
+        request_id: Option<&str>,
+        platform: Option<&str>,
+        attempt: Option<i64>,
+        input: &Value,
+        override_mono_ms: Option<i64>,
+    ) -> Result<Value, DbError> {
         let parsed = parse_report_input(input)?;
         let now = now_iso();
-        let mono = now_mono_ms();
         let has_evidence_metadata = parsed.built_commit_sha.is_some()
             || parsed.checkout_sha.is_some()
             || parsed.artifact_sha256.is_some()
             || parsed.installed_sha256.is_some()
             || parsed.app_qa_run_id.is_some()
             || parsed.required_test_ids.is_some()
+            || parsed.invalid_required_test_ids
             || parsed.tests.is_some();
 
         self.with_conn(|conn| {
-            sweep_expired_qa_leases_on_conn(conn, mono)?;
-            let (rid, plat, att) = with_write_tx(conn, |tx| {
+            let pre_mono = override_mono_ms.unwrap_or_else(now_mono_ms);
+            if override_mono_ms.is_none() {
+                sweep_expired_qa_leases_on_conn(conn, pre_mono)?;
+            }
+            let mut expired_at_commit = false;
+            let mut expired_sweep_mono = pre_mono;
+            let tx_res = with_write_tx(conn, |tx| {
+                let commit_mono = override_mono_ms.unwrap_or_else(now_mono_ms);
                 let Some(row) = find_attempt_for_lease_action(
                     tx,
                     request_id,
@@ -1891,53 +2505,139 @@ impl DeskDb {
                     parsed.node_id.as_deref(),
                     true,
                 )?;
-                if parsed.lease_id.is_none() {
+                let Some(supplied_lid) = parsed.lease_id.as_deref() else {
                     return Err(DbError::Conflict {
                         code: "lease_required",
                         message: "QA attempt report requires an active lease".to_string(),
                     });
-                }
-                let (rid, plat, att, state, active_lid, owner_node, _, existing_result_sha) = row;
-                if parsed.body_request_id.as_deref().is_some_and(|r| r != rid)
-                    || parsed.body_platform.as_deref().is_some_and(|p| p != plat)
-                    || parsed.body_attempt.is_some_and(|a| a != att)
+                };
+
+                let req = load_request_for_commit(tx, &row.request_id)?;
+                let is_reported_replay = row.state == "reported";
+                verify_request_active_and_body_target(
+                    &req,
+                    &row.request_id,
+                    &row.platform,
+                    row.attempt,
+                    &parsed,
+                    !is_reported_replay,
+                )?;
+
+                let owner_node = if is_reported_replay {
+                    let lease_owner: Option<String> = tx
+                        .query_row(
+                            "SELECT node_id FROM qa_job_leases
+                             WHERE lease_id = ?1 AND request_id = ?2 AND platform = ?3 AND attempt = ?4 AND state = 'completed'
+                             LIMIT 1",
+                            params![supplied_lid, row.request_id, row.platform, row.attempt],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    lease_owner.ok_or_else(|| DbError::Conflict {
+                        code: "stale_lease",
+                        message: "Lease is invalid or expired".to_string(),
+                    })?
+                } else {
+                    if row.state == "cancelled" {
+                        return Err(DbError::Conflict {
+                            code: "attempt_cancelled",
+                            message: "QA attempt is already cancelled".to_string(),
+                        });
+                    }
+                    if row.state == "unknown" {
+                        return Err(DbError::Conflict {
+                            code: "stale_lease",
+                            message: "QA attempt lease has expired".to_string(),
+                        });
+                    }
+                    if row.state == "leased" {
+                        if let (Some(active_lid), Some(owner)) =
+                            (row.lease_id.as_deref(), row.leased_by_node_id.as_deref())
+                            && !verify_active_lease_unexpired_at_commit(
+                                tx,
+                                &row,
+                                active_lid,
+                                owner,
+                                commit_mono,
+                            )?
+                        {
+                            expired_at_commit = true;
+                            expired_sweep_mono = commit_mono;
+                            return Err(DbError::Conflict {
+                                code: "stale_lease",
+                                message: "QA attempt lease has expired".to_string(),
+                            });
+                        }
+                        return Err(DbError::Conflict {
+                            code: "invalid_attempt_state",
+                            message: format!(
+                                "QA attempt must be running before reporting (current state: {})",
+                                row.state
+                            ),
+                        });
+                    }
+                    if row.state != "running" {
+                        return Err(DbError::Conflict {
+                            code: "invalid_attempt_state",
+                            message: format!(
+                                "QA attempt must be running before reporting (current state: {})",
+                                row.state
+                            ),
+                        });
+                    }
+                    let Some(active_lid) = row.lease_id.as_deref() else {
+                        return Err(DbError::Conflict {
+                            code: "stale_lease",
+                            message: "Lease is invalid or expired".to_string(),
+                        });
+                    };
+                    let Some(owner) = row.leased_by_node_id.as_deref() else {
+                        return Err(DbError::Forbidden {
+                            code: "lease_owner_mismatch",
+                            message: "A matching active QA node is required".to_string(),
+                        });
+                    };
+                    if !verify_active_lease_unexpired_at_commit(
+                        tx,
+                        &row,
+                        active_lid,
+                        owner,
+                        commit_mono,
+                    )? {
+                        expired_at_commit = true;
+                        expired_sweep_mono = commit_mono;
+                        return Err(DbError::Conflict {
+                            code: "stale_lease",
+                            message: "QA attempt lease has expired".to_string(),
+                        });
+                    }
+                    owner.to_string()
+                };
+
+                let node = load_active_scoped_node_for_commit(
+                    tx,
+                    &owner_node,
+                    parsed.node_id.as_deref(),
+                    &row.platform,
+                    &req.project_id,
+                )?;
+                let registered_devices =
+                    registered_devices_for_platform(node.simulators_json.as_deref(), &row.platform);
+                if let Some(ref pinned) = row.device_id
+                    && !registered_devices.iter().any(|dev| dev == pinned)
                 {
                     return Err(DbError::Conflict {
                         code: "report_target_mismatch",
-                        message: format!(
-                            "Report body target does not match resolved attempt ({rid}, {plat}, {att})"
-                        ),
+                        message: "Pinned device is no longer registered on this QA node"
+                            .to_string(),
                     });
                 }
-                if state == "cancelled" {
-                    return Err(DbError::Conflict {
-                        code: "attempt_cancelled",
-                        message: "QA attempt is already cancelled".to_string(),
-                    });
-                }
-                if !matches!(state.as_str(), "running" | "unknown" | "reported") {
-                    return Err(DbError::Conflict {
-                        code: "invalid_attempt_state",
-                        message: format!(
-                            "QA attempt must be running or unknown before reporting (current state: {state})"
-                        ),
-                    });
-                }
+                validate_evidence_devices_strict(input, &row.platform, row.device_id.as_deref())?;
 
-                let (project_id, af_run, card_key, commit_sha, expected_artifacts_json): (
-                    String,
-                    String,
-                    String,
-                    String,
-                    String,
-                ) = tx.query_row(
-                    "SELECT project_id, af_run, card_key, commit_sha, expected_artifacts_json
-                     FROM qa_requests WHERE request_id = ?1 LIMIT 1",
-                    [&rid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )?;
+                let catalog_ids =
+                    catalog_required_tests(&req.suite_id, &req.suite_version, &row.platform);
                 let expected_artifact_sha256 =
-                    extract_expected_artifact_for_platform(&expected_artifacts_json, &plat);
+                    extract_expected_artifact_for_platform(&req.expected_artifacts_json, &row.platform);
 
                 let BindingEvaluation {
                     verdict: final_verdict,
@@ -1947,18 +2647,23 @@ impl DeskDb {
                     failed_step: final_failed_step,
                     binding_chain,
                 } = evaluate_binding_and_verdict(
-                    &rid,
-                    &plat,
-                    att,
-                    &commit_sha,
-                    expected_artifact_sha256.as_deref(),
+                    &BindingContext {
+                        request_id: &row.request_id,
+                        platform: &row.platform,
+                        attempt: row.attempt,
+                        approved_commit_sha: &req.commit_sha,
+                        expected_artifact_sha256: expected_artifact_sha256.as_deref(),
+                        catalog_ids,
+                        pinned_device: row.device_id.as_deref(),
+                    },
                     &parsed,
                 );
 
                 let digest_payload = json!({
-                    "requestId": rid,
-                    "platform": plat,
-                    "attempt": att,
+                    "requestId": row.request_id,
+                    "platform": row.platform,
+                    "attempt": row.attempt,
+                    "deviceId": row.device_id,
                     "status": final_verdict,
                     "code": final_code,
                     "reasonCode": final_reason_code,
@@ -1976,12 +2681,10 @@ impl DeskDb {
                     .clone()
                     .unwrap_or_else(|| sha256_lower_hex(digest_payload.to_string().as_bytes()));
 
-                if let Some(prev_sha) = existing_result_sha.as_deref() {
+                if let Some(prev_sha) = row.result_sha256.as_deref() {
                     if prev_sha == computed_result_sha {
-                        if let Some(nid) = owner_node.as_deref() {
-                            touch_node_on_conn(tx, nid, &now, mono)?;
-                        }
-                        return Ok((rid, plat, att));
+                        touch_node_on_conn(tx, &owner_node, &now, commit_mono)?;
+                        return Ok((row.request_id, row.platform, row.attempt));
                     }
                     return Err(DbError::Conflict {
                         code: "result_conflict",
@@ -2023,7 +2726,7 @@ impl DeskDb {
                          artifact_sha256 = COALESCE(?6, artifact_sha256),
                          installed_sha256 = COALESCE(?7, installed_sha256),
                          app_qa_run_id = COALESCE(?8, app_qa_run_id),
-                         device_id = COALESCE(?9, device_id),
+                         device_id = ?9,
                          device_name = COALESCE(?10, device_name),
                          os_version = COALESCE(?11, os_version),
                          required_test_ids_json = COALESCE(?12, required_test_ids_json),
@@ -2048,7 +2751,7 @@ impl DeskDb {
                         parsed.artifact_sha256,
                         parsed.installed_sha256,
                         parsed.app_qa_run_id,
-                        parsed.device_id,
+                        row.device_id,
                         parsed.device_name,
                         parsed.os_version,
                         req_tests_json,
@@ -2057,32 +2760,30 @@ impl DeskDb {
                         stored_result_sha,
                         binding_chain_json,
                         now,
-                        rid,
-                        plat,
-                        att,
+                        row.request_id,
+                        row.platform,
+                        row.attempt,
                     ],
                 )?;
-                if let Some(lid) = active_lid.as_deref() {
+                if let Some(lid) = row.lease_id.as_deref() {
                     tx.execute(
                         "UPDATE qa_job_leases SET state = 'completed', released_at = ?1 WHERE lease_id = ?2",
                         params![now, lid],
                     )?;
                 }
-                if let Some(nid) = owner_node.as_deref() {
-                    touch_node_on_conn(tx, nid, &now, mono)?;
-                }
+                touch_node_on_conn(tx, &owner_node, &now, commit_mono)?;
                 if matches!(final_verdict.as_str(), "FAIL" | "BLOCKED" | "unknown") {
                     append_event_on_conn(
                         tx,
                         None,
                         "qa.result",
                         &json!({
-                            "requestId": rid,
-                            "projectId": project_id,
-                            "afRun": af_run,
-                            "cardKey": card_key,
-                            "platform": plat,
-                            "attempt": att,
+                            "requestId": row.request_id,
+                            "projectId": req.project_id,
+                            "afRun": req.af_run,
+                            "cardKey": req.card_key,
+                            "platform": row.platform,
+                            "attempt": row.attempt,
                             "status": final_verdict,
                             "code": final_code,
                             "reasonCode": final_reason_code,
@@ -2091,8 +2792,12 @@ impl DeskDb {
                         }),
                     )?;
                 }
-                Ok((rid, plat, att))
-            })?;
+                Ok((row.request_id, row.platform, row.attempt))
+            });
+            if expired_at_commit {
+                let _ = sweep_expired_qa_leases_on_conn(conn, expired_sweep_mono);
+            }
+            let (rid, plat, att) = tx_res?;
             get_qa_attempt_on_conn(conn, &rid, &plat, att)
         })
     }

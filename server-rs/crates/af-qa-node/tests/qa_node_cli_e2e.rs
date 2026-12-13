@@ -627,7 +627,7 @@ async fn run_once_happy_path_sends_lease_id_and_verifies_artifacts_sha256() {
     fs::write(&png_path, VALID_PNG).expect("write png fixture");
 
     let script = format!(
-        "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"{}\"\nresult_json=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--result-json\" ]; then\n    result_json=\"$2\"\n    shift 2\n  else\n    shift\n  fi\ndone\nsleep 0.14\nresult_dir=$(dirname \"$result_json\")\ncp \"{}\" \"$result_dir/shot-1.png\"\ncat <<'EOF' > \"$result_json\"\n{{\n  \"$schema\": \"app-qa/summary/v2\",\n  \"runId\": \"dq-req-happy-1-android-1\",\n  \"qaStatus\": \"PASS\",\n  \"builtCommitSha\": \"abc123456789\",\n  \"checkoutSha\": \"abc123456789\",\n  \"artifactSha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n  \"installedSha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n  \"tests\": [{{\"id\": \"smoke.login\", \"qaStatus\": \"PASS\", \"durationMs\": 42}}],\n  \"artifacts\": [{{\"relPath\": \"shot-1.png\", \"path\": \"shot-1.png\", \"contentType\": \"image/png\"}}]\n}}\nEOF\n",
+        "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"{}\"\nresult_json=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--result-json\" ]; then\n    result_json=\"$2\"\n    shift 2\n  else\n    shift\n  fi\ndone\nsleep 0.14\nresult_dir=$(dirname \"$result_json\")\ncp \"{}\" \"$result_dir/shot-1.png\"\ncat <<'EOF' > \"$result_json\"\n{{\n  \"$schema\": \"app-qa/summary/v2\",\n  \"runId\": \"dq-req-happy-1-android-1\",\n  \"qaStatus\": \"PASS\",\n  \"deviceId\": \"emulator-5554\",\n  \"devices\": [{{\"platform\": \"android\", \"id\": \"emulator-5554\", \"name\": \"Pixel_8\"}}],\n  \"builtCommitSha\": \"abc123456789\",\n  \"checkoutSha\": \"abc123456789\",\n  \"artifactSha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n  \"installedSha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n  \"tests\": [{{\"id\": \"smoke.login\", \"qaStatus\": \"PASS\", \"deviceId\": \"emulator-5554\", \"durationMs\": 42}}],\n  \"artifacts\": [{{\"relPath\": \"shot-1.png\", \"path\": \"shot-1.png\", \"contentType\": \"image/png\"}}]\n}}\nEOF\n",
         args_log.display(),
         png_path.display()
     );
@@ -678,6 +678,7 @@ async fn run_once_happy_path_sends_lease_id_and_verifies_artifacts_sha256() {
         paths[2],
         ("POST", "/api/qa-node/jobs/req-happy-1/android/1/started")
     );
+    assert_eq!(st.requests[2].json()["deviceId"], "emulator-5554");
     assert_eq!(
         st.requests[0].json()["simulators"][0]["udidOrAvd"],
         "emulator-5554"
@@ -1006,15 +1007,83 @@ fn closed_world_verdict_mapping_never_fabricates_binding_or_required_test_ids() 
 
     let fail_with_binding = parse_app_qa_summary_v2(
         &format!(
-            r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","builtCommitSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"FAIL"}}]}}"#
+            r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","deviceId":"emulator-5554","builtCommitSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"FAIL","deviceId":"emulator-5554"}}]}}"#
         ),
         &job,
     );
     assert_eq!(fail_with_binding.verdict, QaVerdict::Fail);
 
+    let bad_device_summaries = [
+        (
+            "missing_device",
+            format!(
+                r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","builtCommitSha":"deadbeef","checkoutSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"PASS"}}]}}"#
+            ),
+        ),
+        (
+            "foreign_device_top",
+            format!(
+                r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","deviceId":"foreign-device","builtCommitSha":"deadbeef","checkoutSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"PASS"}}]}}"#
+            ),
+        ),
+        (
+            "mixed_foreign_platform_null",
+            format!(
+                r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","deviceId":"emulator-5554","devices":[{{"platform":"android","id":"emulator-5554"}},{{"platform":null,"id":"foreign-device"}}],"builtCommitSha":"deadbeef","checkoutSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"PASS","deviceId":"emulator-5554"}}]}}"#
+            ),
+        ),
+        (
+            "same_device_platform_null",
+            format!(
+                r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","deviceId":"emulator-5554","devices":[{{"platform":null,"id":"emulator-5554"}}],"builtCommitSha":"deadbeef","checkoutSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"PASS","deviceId":"emulator-5554"}}]}}"#
+            ),
+        ),
+        (
+            "missing_id_in_devices_array",
+            format!(
+                r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","deviceId":"emulator-5554","devices":[{{"platform":"android","id":"emulator-5554"}},{{"platform":"android"}}],"builtCommitSha":"deadbeef","checkoutSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"PASS","deviceId":"emulator-5554"}}]}}"#
+            ),
+        ),
+        (
+            "missing_platform_with_foreign",
+            format!(
+                r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","deviceId":"emulator-5554","devices":[{{"id":"foreign-device"}}],"builtCommitSha":"deadbeef","checkoutSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"PASS","deviceId":"emulator-5554"}}]}}"#
+            ),
+        ),
+        (
+            "test_level_null_device",
+            format!(
+                r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","deviceId":"emulator-5554","devices":[{{"platform":"android","id":"emulator-5554"}}],"builtCommitSha":"deadbeef","checkoutSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"PASS","deviceId":null}}]}}"#
+            ),
+        ),
+    ];
+    for (label, raw) in bad_device_summaries {
+        let out = parse_app_qa_summary_v2(&raw, &job);
+        assert_eq!(out.verdict, QaVerdict::Blocked, "{label} must be BLOCKED");
+        assert_eq!(
+            out.code.as_deref(),
+            Some("binding_mismatch"),
+            "{label} code must be binding_mismatch"
+        );
+        assert!(out.device_id.is_none(), "{label} must clear device_id");
+    }
+
+    let valid_device_summary = parse_app_qa_summary_v2(
+        &format!(
+            r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","deviceId":"emulator-5554","devices":[{{"platform":"android","id":"emulator-5554","name":"Pixel_8"}}],"builtCommitSha":"deadbeef","checkoutSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"PASS","deviceId":"emulator-5554"}}]}}"#
+        ),
+        &job,
+    );
+    assert_eq!(valid_device_summary.verdict, QaVerdict::Pass);
+    assert_eq!(
+        valid_device_summary.device_id.as_deref(),
+        Some("emulator-5554")
+    );
+    assert_eq!(valid_device_summary.devices.len(), 1);
+
     let valid_pass = parse_app_qa_summary_v2(
         &format!(
-            r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","builtCommitSha":"deadbeef","checkoutSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"PASS"}}]}}"#
+            r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","deviceId":"emulator-5554","devices":[{{"platform":"android","id":"emulator-5554"}}],"builtCommitSha":"deadbeef","checkoutSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"PASS","deviceId":"emulator-5554"}}]}}"#
         ),
         &job,
     );
@@ -1074,6 +1143,7 @@ async fn artifact_507_409_and_digest_mismatch_report_structured_error_without_si
                 device_id: Some("emulator-5554".to_string()),
                 device_name: Some("Pixel_8".to_string()),
                 os_version: Some("14".to_string()),
+                devices: Vec::new(),
                 required_test_ids: vec!["smoke.login".to_string()],
                 tests: Vec::new(),
                 failed_step: None,
@@ -1188,6 +1258,7 @@ async fn hygiene_finding_prevents_register_and_claim() {
             device_id: None,
             device_name: None,
             os_version: None,
+            devices: Vec::new(),
             required_test_ids: Vec::new(),
             tests: Vec::new(),
             failed_step: None,
@@ -1260,6 +1331,7 @@ async fn journal_blocks_duplicate_or_unwritable_exec_and_reaps_verified_pgid_onl
             device_id: None,
             device_name: None,
             os_version: None,
+            devices: Vec::new(),
             required_test_ids: Vec::new(),
             tests: Vec::new(),
             failed_step: None,
@@ -1445,6 +1517,7 @@ async fn journal_reporting_replays_pass_verdict_and_reserved_recovery_releases_l
     let pass_report = ReportAttemptRequest {
         lease_id: "lease-replay-1".to_string(),
         node_id: "mac-qa-01".to_string(),
+        af_run: Some("run-replay-1".to_string()),
         verdict: "PASS".to_string(),
         code: None,
         reason_code: None,
@@ -1456,6 +1529,7 @@ async fn journal_reporting_replays_pass_verdict_and_reserved_recovery_releases_l
         device_id: Some("emulator-5554".to_string()),
         device_name: Some("Pixel_8".to_string()),
         os_version: Some("14".to_string()),
+        devices: Vec::new(),
         required_test_ids: vec!["smoke.1".to_string()],
         tests: Vec::new(),
         failed_step: None,
@@ -1503,6 +1577,7 @@ async fn journal_reporting_replays_pass_verdict_and_reserved_recovery_releases_l
             device_id: None,
             device_name: None,
             os_version: None,
+            devices: Vec::new(),
             required_test_ids: Vec::new(),
             tests: Vec::new(),
             failed_step: None,
@@ -1739,6 +1814,7 @@ async fn loopback_only_http_validation_and_zero_devices_idle_without_claim() {
             device_id: None,
             device_name: None,
             os_version: None,
+            devices: Vec::new(),
             required_test_ids: Vec::new(),
             tests: Vec::new(),
             failed_step: None,
@@ -1879,6 +1955,7 @@ async fn system_probe_timeout_symlink_and_codesign_fail_closed() {
             device_id: None,
             device_name: None,
             os_version: None,
+            devices: Vec::new(),
             required_test_ids: Vec::new(),
             tests: Vec::new(),
             failed_step: None,
