@@ -62,6 +62,8 @@ export function ConfigFilesView({
   emptyText,
   rowAddon,
   onFilesChanged,
+  selectOnClickOnly = false,
+  addonsPending = false,
 }: {
   projectId: string | null;
   kinds: AgentConfigKind[];
@@ -70,6 +72,8 @@ export function ConfigFilesView({
   emptyText: string;
   rowAddon?: (file: AgentConfigFile) => RowAddon | undefined;
   onFilesChanged?: () => void;
+  selectOnClickOnly?: boolean;
+  addonsPending?: boolean;
 }) {
   const files = useAgentConfigFiles(projectId);
   const queryClient = useQueryClient();
@@ -95,19 +99,24 @@ export function ConfigFilesView({
     setSelectedKey(null);
     setFileOpen(false);
   };
-  const list = (files.data?.files ?? [])
-    .filter(
-      (f) => kinds.includes(f.kind) || (kinds.includes("memory") && isUnifiedInstructionsFile(f)),
-    )
-    .sort((a, b) => scopeOrder[a.scope] - scopeOrder[b.scope] || a.path.localeCompare(b.path));
+  const listLoading = files.isLoading || addonsPending;
+  const list = listLoading
+    ? []
+    : (files.data?.files ?? [])
+        .filter(
+          (f) =>
+            kinds.includes(f.kind) || (kinds.includes("memory") && isUnifiedInstructionsFile(f)),
+        )
+        .sort((a, b) => scopeOrder[a.scope] - scopeOrder[b.scope] || a.path.localeCompare(b.path));
   const unifiedGroup = list.filter((f) => f.provider === "all" || isUnifiedInstructionsFile(f));
   const unifiedKeys = new Set(unifiedGroup.map(fileKey));
-  const current =
-    list.find((f) => fileKey(f) === selectedKey) ??
-    unifiedGroup[0] ??
-    list.find((f) => f.exists) ??
-    list[0] ??
-    null;
+  const current = selectOnClickOnly
+    ? (list.find((f) => fileKey(f) === selectedKey) ?? null)
+    : (list.find((f) => fileKey(f) === selectedKey) ??
+      unifiedGroup[0] ??
+      list.find((f) => f.exists) ??
+      list[0] ??
+      null);
   const showList = !phone || !fileOpen || !current;
   const showFile = !phone || !showList;
 
@@ -131,7 +140,7 @@ export function ConfigFilesView({
           </div>
         )}
         <div className="min-h-0 flex-1 overflow-y-auto p-3 scroll-thin">
-          {files.isLoading && (
+          {listLoading && (
             <div className="space-y-2 p-2">
               {[0, 1, 2, 3].map((i) => (
                 <Skeleton key={i} className="h-8" />
@@ -181,7 +190,9 @@ export function ConfigFilesView({
               </div>
             );
           })}
-          {files.data && list.length === 0 && <p className="p-3 text-xs text-fg3">{emptyText}</p>}
+          {!listLoading && files.data && list.length === 0 && (
+            <p className="p-3 text-xs text-fg3">{emptyText}</p>
+          )}
           {files.data?.autoMemoryDir && kinds.includes("auto_memory") && (
             <p className="mt-3 flex items-start gap-1.5 px-2 font-mono text-3xs break-all text-fg4">
               <FolderOpen className="mt-px size-3 shrink-0" /> Auto memory:{" "}

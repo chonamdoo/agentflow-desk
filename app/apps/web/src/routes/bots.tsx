@@ -938,6 +938,7 @@ export function BotsPage({
           return;
         }
         setDispatchError(result.error);
+        triggerRefresh();
       });
     },
     [onTicketDispatched, triggerRefresh],

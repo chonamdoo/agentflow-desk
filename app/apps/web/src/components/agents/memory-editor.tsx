@@ -1,6 +1,7 @@
 import { Chip } from "@/components/ui/design-system";
 import { ConfigFilesView } from "./config-files-view";
 import { useSkillSwitches } from "./skill-switches";
+import { SkillSyncPanel } from "./skill-sync-panel";
 
 export function MemoryEditor({ projectId }: { projectId: string | null }) {
   return (
@@ -27,11 +28,14 @@ export function SkillsView({ projectId }: { projectId: string | null }) {
         projectId={projectId}
         kinds={["skill"]}
         create="skill"
+        selectOnClickOnly
+        addonsPending={switches.isPending}
         placeholder="Describe when the skill applies and the steps to follow…"
-        emptyText="No skills yet. Create one to teach agents a repeatable workflow."
+        emptyText="Select a skill from the list to load its SKILL.md, or create a new skill."
         rowAddon={switches.addon}
         onFilesChanged={() => void switches.refetch()}
       />
+      <SkillSyncPanel onSynced={() => void switches.refetch()} />
       <div className="card hidden shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 px-4 py-2.5 text-2xs md:flex">
         <span className="font-semibold text-fg">Skill switch levels</span>
         {SKILL_SWITCH_STAGES.map((stage) => (
