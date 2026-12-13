@@ -13,7 +13,12 @@ import { hasRightPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
 import { cn } from "@/lib/utils";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
-import { RIGHT, resolveRightPanelLayout, resolveSidebarWidth, useLayoutStore } from "@/stores/layout";
+import {
+  RIGHT,
+  resolveRightPanelLayout,
+  resolveSidebarWidth,
+  useLayoutStore,
+} from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import { AmbientStatusFooter, AmbientTopBar } from "./ambient-bar";
 import { CommandPalette } from "./command-palette";

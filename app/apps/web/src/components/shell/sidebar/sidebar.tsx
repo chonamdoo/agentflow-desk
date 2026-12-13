@@ -306,7 +306,8 @@ export function Sidebar({
   const compact = others.length > 5 && !term;
   const folded = compact && !showProjects;
   const selectedProjectId =
-    projectId ?? (sessionId && data?.sessions.find((session) => session.id === sessionId)?.projectId);
+    projectId ??
+    (sessionId && data?.sessions.find((session) => session.id === sessionId)?.projectId);
 
   return (
     <aside
@@ -457,11 +458,11 @@ export function Sidebar({
               projects={others}
               sessions={data?.sessions ?? []}
               label={t("nav.projects")}
-              fixedOrder={fixedOrder || Boolean(term)}
-              visible={(project, index) =>
-                term
-                  ? project.name.toLowerCase().includes(term)
-                  : !compact || showProjects || index < 4 || project.id === selectedProjectId
+              fixedOrder={fixedOrder || Boolean(term) || folded}
+              visible={
+                folded
+                  ? (project, index) => index < 4 || project.id === selectedProjectId
+                  : undefined
               }
             />
             {compact && (
