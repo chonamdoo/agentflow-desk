@@ -1272,6 +1272,9 @@ pub async fn try_handle_batch2(
     if trimmed.starts_with("/skills/sync/") {
         return handle_skills_sync_route(method, trimmed, ctx).await;
     }
+    if let Some(resp) = crate::starter_issues::handle(method, trimmed, ctx).await {
+        return Some(resp);
+    }
     if trimmed == "/projects"
         || trimmed.starts_with("/projects/")
             && !trimmed.contains("/automations")
