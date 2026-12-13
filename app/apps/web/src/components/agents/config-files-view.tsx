@@ -60,6 +60,9 @@ export function ConfigFilesView({
   create,
   placeholder,
   emptyText,
+  selectOnClickOnly = false,
+  selectPrompt,
+  addonsPending = false,
   rowAddon,
   onFilesChanged,
 }: {
@@ -68,6 +71,9 @@ export function ConfigFilesView({
   create?: NewConfigKind;
   placeholder?: string;
   emptyText: string;
+  selectOnClickOnly?: boolean;
+  selectPrompt?: string;
+  addonsPending?: boolean;
   rowAddon?: (file: AgentConfigFile) => RowAddon | undefined;
   onFilesChanged?: () => void;
 }) {
@@ -78,22 +84,31 @@ export function ConfigFilesView({
     void files.refetch();
     onFilesChanged?.();
   };
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [selectionState, setSelectionState] = useState<{
+    readonly projectId: string | null;
+    readonly key: string | null;
+    readonly fileOpen: boolean;
+  }>({ projectId, key: null, fileOpen: false });
+  const selectedKey = selectionState.projectId === projectId ? selectionState.key : null;
+  const fileOpen = selectionState.projectId === projectId ? selectionState.fileOpen : false;
   const [creating, setCreating] = useState(false);
   const { phone } = useViewport();
-  /** On phones: the open file is shown instead of the list. */
-  const [fileOpen, setFileOpen] = useState(false);
   const open = (key: string) => {
-    setSelectedKey(key);
-    setFileOpen(true);
+    setSelectionState({ projectId, key, fileOpen: true });
+  };
+  const closeFile = () => {
+    setSelectionState((prev) => ({
+      projectId,
+      key: prev.projectId === projectId ? prev.key : null,
+      fileOpen: false,
+    }));
   };
   const deleted = (deletedFile: AgentConfigFile) => {
     const targetKey = fileKey(deletedFile);
     queryClient.setQueryData<AgentConfigListResponse>(["agent-config-files", projectId], (prev) =>
       prev ? { ...prev, files: prev.files.filter((f) => fileKey(f) !== targetKey) } : prev,
     );
-    setSelectedKey(null);
-    setFileOpen(false);
+    setSelectionState({ projectId, key: null, fileOpen: false });
   };
   const list = (files.data?.files ?? [])
     .filter(
@@ -102,14 +117,16 @@ export function ConfigFilesView({
     .sort((a, b) => scopeOrder[a.scope] - scopeOrder[b.scope] || a.path.localeCompare(b.path));
   const unifiedGroup = list.filter((f) => f.provider === "all" || isUnifiedInstructionsFile(f));
   const unifiedKeys = new Set(unifiedGroup.map(fileKey));
-  const current =
-    list.find((f) => fileKey(f) === selectedKey) ??
-    unifiedGroup[0] ??
-    list.find((f) => f.exists) ??
-    list[0] ??
-    null;
+  const current = selectOnClickOnly
+    ? (list.find((f) => fileKey(f) === selectedKey) ?? null)
+    : (list.find((f) => fileKey(f) === selectedKey) ??
+      unifiedGroup[0] ??
+      list.find((f) => f.exists) ??
+      list[0] ??
+      null);
   const showList = !phone || !fileOpen || !current;
   const showFile = !phone || !showList;
+  const resolveAddon = (file: AgentConfigFile) => (addonsPending ? undefined : rowAddon?.(file));
 
   return (
     <div className="card flex min-h-0 flex-1 overflow-hidden">
@@ -139,7 +156,13 @@ export function ConfigFilesView({
             </div>
           )}
           {files.error && (
-            <p className="p-2 text-xs text-[var(--failed)]">{(files.error as Error).message}</p>
+            <p
+              role="alert"
+              data-testid="config-files-error"
+              className="p-(--s2u) text-xs text-[var(--failed)]"
+            >
+              {(files.error as Error).message}
+            </p>
           )}
           {unifiedGroup.length > 0 && (
             <div className="mb-4 last:mb-0" data-testid="config-group-common">
@@ -153,7 +176,7 @@ export function ConfigFilesView({
                     file={f}
                     active={current ? fileKey(current) === fileKey(f) : false}
                     onSelect={() => open(fileKey(f))}
-                    addon={rowAddon?.(f)}
+                    addon={resolveAddon(f)}
                   />
                 ))}
               </div>
@@ -174,14 +197,18 @@ export function ConfigFilesView({
                       file={f}
                       active={current ? fileKey(current) === fileKey(f) : false}
                       onSelect={() => open(fileKey(f))}
-                      addon={rowAddon?.(f)}
+                      addon={resolveAddon(f)}
                     />
                   ))}
                 </div>
               </div>
             );
           })}
-          {files.data && list.length === 0 && <p className="p-3 text-xs text-fg3">{emptyText}</p>}
+          {!files.error && files.data && list.length === 0 && (
+            <p data-testid="config-files-empty" className="p-(--s3u) text-xs text-fg3">
+              {emptyText}
+            </p>
+          )}
           {files.data?.autoMemoryDir && kinds.includes("auto_memory") && (
             <p className="mt-3 flex items-start gap-1.5 px-2 font-mono text-3xs break-all text-fg4">
               <FolderOpen className="mt-px size-3 shrink-0" /> Auto memory:{" "}
@@ -198,12 +225,22 @@ export function ConfigFilesView({
           onChanged={changed}
           onDeleted={deleted}
           hidden={!showFile}
-          onBack={phone ? () => setFileOpen(false) : undefined}
+          onBack={phone ? closeFile : undefined}
         />
+      ) : files.error ? (
+        <div
+          hidden={!showFile}
+          data-testid="config-files-detail-error"
+          className="flex flex-1 items-center justify-center"
+        >
+          <EmptyState icon={<FileText />} title="Failed to load">
+            {(files.error as Error).message}
+          </EmptyState>
+        </div>
       ) : (
         <div hidden={!showFile} className="flex flex-1 items-center justify-center">
           <EmptyState icon={<FileText />} title="Nothing selected">
-            {emptyText}
+            {list.length > 0 && selectPrompt ? selectPrompt : emptyText}
           </EmptyState>
         </div>
       )}
