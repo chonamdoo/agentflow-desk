@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -7,25 +7,44 @@ use af_desk_db::{
     ProjectionReader, is_provider_disabled, is_setup_completed, read_disabled_providers,
     read_settings_json,
 };
+use af_protocol::policy::normalize_provider_key;
+use af_protocol::review_policy::{
+    LegacyReviewConfig, LegacyReviewSlot, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, ReviewFloor,
+    ReviewPolicy, ReviewPolicyErrorCode, count_distinct_primary_providers, effective_max_parallel,
+    legacy_max_slot_cap, parse_review_show_policy, serialize_review_policy_stdin,
+    validate_legacy_review_config, validate_review_policy,
+};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::providers::SupportedProvider;
-use crate::providers::drivers::is_safe_effort_token;
 use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
-use super::cli::{AfCallKind, AfInvokeOptions, AfInvokeResult, invoke_af_with_options};
+use super::cli::{
+    AfCallKind, AfInvokeOptions, AfInvokeResult, invoke_af_with_options,
+    invoke_af_with_options_and_stdin,
+};
+use super::review_policy_bridge::{
+    build_review_support_catalog, is_extended_policy_request, map_af_write_failure,
+    parse_extended_policy_request, parse_legacy_config_request, review_policy_error_response,
+    summarize_provider_accounts,
+};
 
-pub const AFDESK_REVIEW_CAPABILITY: &str = "afdesk/6";
-pub const AFDESK_AGY_REVIEW_CAPABILITY: &str = "afdesk/8";
+pub use af_protocol::review_policy::{
+    AFDESK_AGY_REVIEW_CAPABILITY, AFDESK_PARALLEL_REVIEW_POLICY_CAPABILITY,
+    AFDESK_REVIEW_CAPABILITY,
+};
+
 const DEFAULT_POOL_PROVIDERS: [SupportedProvider; 2] =
     [SupportedProvider::Claude, SupportedProvider::Codex];
+
+pub type DeclaredReviewSlot = LegacyReviewSlot;
+pub type DeclaredReviewConfig = LegacyReviewConfig;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewProviderInput<'a> {
@@ -40,21 +59,10 @@ pub struct ReviewProviderInput<'a> {
     pub allow_agy_review: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeclaredReviewSlot {
-    pub provider: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeclaredReviewConfig {
-    pub slots: Vec<DeclaredReviewSlot>,
-    pub max_parallel: u64,
+struct ReviewStatusBundle {
+    status: Value,
+    show_json: Option<Value>,
+    accounts: Vec<Value>,
 }
 
 pub fn evaluate_provider_usability(
@@ -157,7 +165,10 @@ pub async fn collect_start_preflight(
 ) -> Option<Value> {
     let disk_kit = read_kit_from_disk(project_root);
     let capabilities = extract_kit_capabilities(disk_kit.as_ref());
-    if !capabilities.iter().any(|c| c == AFDESK_REVIEW_CAPABILITY) {
+    if !capabilities
+        .iter()
+        .any(|c| c == AFDESK_REVIEW_CAPABILITY || c == AFDESK_PARALLEL_REVIEW_POLICY_CAPABILITY)
+    {
         return None;
     }
     let project_id = if project_arg.trim().is_empty() {
@@ -168,11 +179,17 @@ pub async fn collect_start_preflight(
     let status = build_review_status(&project_id, project_root, disk_kit, true, ctx).await;
     Some(json!({
         "supportsReviewConfig": status.get("supportsReviewConfig").cloned().unwrap_or(json!(false)),
-        "floor": status.get("floor").cloned().unwrap_or(json!("cross_provider")),
+        "supportsPolicyConfig": status.get("supportsPolicyConfig").cloned().unwrap_or(json!(false)),
+        "floor": status.get("floor").cloned().unwrap_or(json!(ReviewFloor::CrossProvider.as_str())),
         "required": status.get("required").cloned().unwrap_or(json!(2)),
         "usableCount": status.get("usableCount").cloned().unwrap_or(json!(0)),
         "recommendedMaxParallel": status.get("recommendedMaxParallel").cloned().unwrap_or(json!(1)),
+        "effectiveMaxParallel": status.get("effectiveMaxParallel").cloned().unwrap_or(json!(1)),
+        "independentProviderCount": status.get("independentProviderCount").cloned().unwrap_or(json!(0)),
         "drift": status.get("drift").cloned().unwrap_or(json!("none")),
+        "revision": status.get("revision").cloned().unwrap_or(Value::Null),
+        "policy": status.get("policy").cloned().unwrap_or(Value::Null),
+        "stackConflict": status.get("stackConflict").cloned().unwrap_or(json!(false)),
         "declared": status.get("declared").cloned().unwrap_or_else(|| json!({ "slots": [], "maxParallel": 1 })),
         "units": status.get("units").cloned().unwrap_or_else(|| json!([])),
         "checkedAt": status.get("checkedAt").cloned().unwrap_or_else(|| json!(now_iso())),
@@ -213,167 +230,148 @@ async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
 
     let disk_kit = read_kit_from_disk(&project_root);
     let capabilities = extract_kit_capabilities(disk_kit.as_ref());
-    if !capabilities.iter().any(|c| c == AFDESK_REVIEW_CAPABILITY) {
+    let has_afdesk6 = capabilities.iter().any(|c| c == AFDESK_REVIEW_CAPABILITY);
+    let has_afdesk9 = capabilities
+        .iter()
+        .any(|c| c == AFDESK_PARALLEL_REVIEW_POLICY_CAPABILITY);
+    let allow_agy_review = capabilities
+        .iter()
+        .any(|c| c == AFDESK_AGY_REVIEW_CAPABILITY);
+
+    if is_extended_policy_request(&body) {
+        if !has_afdesk9 {
+            return review_error(
+                StatusCode::CONFLICT,
+                ReviewPolicyErrorCode::KitTooOld.as_str(),
+                "Project kit lacks afdesk/9; upgrade kit before configuring review policy.",
+                ctx,
+            );
+        }
+
+        let bundle =
+            build_review_status_bundle(&project_id, &project_root, disk_kit.clone(), false, ctx)
+                .await;
+        if !bundle
+            .status
+            .get("supportsPolicyConfig")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return review_error(
+                StatusCode::CONFLICT,
+                ReviewPolicyErrorCode::KitTooOld.as_str(),
+                "af review show is unavailable for this project kit; upgrade af and project kit.",
+                ctx,
+            );
+        }
+
+        let parsed = match parse_extended_policy_request(&body) {
+            Ok(policy) => policy,
+            Err(err) => return review_policy_error_response(&err, ctx),
+        };
+        let catalog = build_review_support_catalog(
+            &bundle.status,
+            bundle.show_json.as_ref(),
+            &bundle.accounts,
+            allow_agy_review,
+            true,
+        );
+        let normalized = match validate_review_policy(&parsed, &catalog) {
+            Ok(policy) => policy,
+            Err(err) => return review_policy_error_response(&err, ctx),
+        };
+        let encoded = match serialize_review_policy_stdin(&normalized) {
+            Ok(json_str) => json_str,
+            Err(err) => {
+                return review_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "policy_encode_failed",
+                    &format!("Failed to serialize review policy: {err}"),
+                    ctx,
+                );
+            }
+        };
+
+        let argv = vec![
+            "review".to_string(),
+            "set".to_string(),
+            "--project".to_string(),
+            project_id.clone(),
+            "--policy-stdin".to_string(),
+        ];
+        let out =
+            match invoke_af_write_with_stdin(&argv, Some(encoded.as_bytes()), &project_root, ctx)
+                .await
+            {
+                Ok(out) => out,
+                Err(resp) => return resp,
+            };
+        if let Some(err_resp) = map_af_write_failure(&out, "invalid_review_config", ctx) {
+            return err_resp;
+        }
+
+        let refreshed = build_review_status(&project_id, &project_root, disk_kit, false, ctx).await;
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "status": refreshed,
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+
+    if !has_afdesk6 {
         return review_error(
             StatusCode::CONFLICT,
-            "kit_too_old",
+            ReviewPolicyErrorCode::KitTooOld.as_str(),
             "Project kit lacks afdesk/6; upgrade kit before configuring review slots.",
             ctx,
         );
     }
-    let allow_agy_review = capabilities
-        .iter()
-        .any(|c| c == AFDESK_AGY_REVIEW_CAPABILITY);
-    let max_cap = if allow_agy_review { 3 } else { 2 };
 
-    let Some(slots_arr) = body.get("slots").and_then(Value::as_array) else {
-        return review_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Field 'slots' must be a non-empty array",
-            ctx,
-        );
+    let legacy_req = match parse_legacy_config_request(&body) {
+        Ok(cfg) => cfg,
+        Err(err) => return review_policy_error_response(&err, ctx),
     };
-    if slots_arr.is_empty() || slots_arr.len() > max_cap {
-        return review_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            &format!("Field 'slots' must contain between 1 and {max_cap} entries"),
-            ctx,
-        );
-    }
 
-    let Some(max_parallel) = body.get("maxParallel").and_then(Value::as_u64) else {
-        return review_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Field 'maxParallel' must be a positive integer",
-            ctx,
-        );
-    };
-    if max_parallel < 1 || max_parallel > slots_arr.len() as u64 {
-        return review_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_max_parallel",
-            "Field 'maxParallel' must be between 1 and the number of configured slots",
-            ctx,
-        );
-    }
-
-    let mut parsed_slots = Vec::with_capacity(slots_arr.len());
-    let mut seen_providers = HashSet::new();
-    let status =
-        build_review_status(&project_id, &project_root, disk_kit.clone(), false, ctx).await;
-    if !status
+    let bundle =
+        build_review_status_bundle(&project_id, &project_root, disk_kit.clone(), false, ctx).await;
+    if !bundle
+        .status
         .get("supportsReviewConfig")
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
         return review_error(
             StatusCode::CONFLICT,
-            "kit_too_old",
+            ReviewPolicyErrorCode::KitTooOld.as_str(),
             "af review show is unavailable for this project kit; upgrade af and project kit.",
             ctx,
         );
     }
 
-    for entry in slots_arr {
-        let Some(provider_raw) = entry.get("provider").and_then(Value::as_str) else {
-            return review_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_provider",
-                "Each review slot requires a 'provider' string",
-                ctx,
-            );
-        };
-        let parsed_provider = SupportedProvider::from_id(provider_raw.trim());
-        let Ok(sp) = parsed_provider else {
-            return review_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_provider",
-                &format!("Unsupported review provider: {provider_raw}"),
-                ctx,
-            );
-        };
-        if sp == SupportedProvider::Agy && !allow_agy_review {
-            return review_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_provider",
-                &format!("Unsupported review provider: {provider_raw}"),
-                ctx,
-            );
-        }
-        let provider = sp.descriptor().id.to_string();
-        if !seen_providers.insert(provider.clone()) {
-            return review_error(
-                StatusCode::BAD_REQUEST,
-                "duplicate_provider",
-                &format!("Duplicate review provider: {provider}"),
-                ctx,
-            );
-        }
-
-        let model = match extract_optional_token(entry.get("model"), is_safe_model_token) {
-            Ok(m) => m,
-            Err(msg) => {
-                return review_error(StatusCode::BAD_REQUEST, "invalid_model", &msg, ctx);
-            }
-        };
-        let effort = match extract_optional_token(entry.get("effort"), is_safe_effort_token) {
-            Ok(e) => e,
-            Err(msg) => {
-                return review_error(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "invalid_effort",
-                    &msg,
-                    ctx,
-                );
-            }
-        };
-
-        if effort.is_some() && !provider_supports_effort(&status, &provider) {
-            return review_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "invalid_effort",
-                &format!("Provider '{provider}' does not support reasoning effort"),
-                ctx,
-            );
-        }
-        if let (Some(model_id), Some(effort_val)) = (&model, &effort)
-            && !model_allows_effort(&status, &provider, model_id, effort_val)
-        {
-            return review_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "invalid_effort",
-                &format!(
-                    "Effort '{effort_val}' is not supported for '{provider}' model '{model_id}'"
-                ),
-                ctx,
-            );
-        }
-
-        if let Some(reason) = unusable_reason_for_provider(&status, &provider) {
-            return json_response_opts(
-                StatusCode::CONFLICT,
-                &json!({
-                    "error": {
-                        "code": "provider_unusable",
-                        "message": format!("Provider '{provider}' is not usable ({reason})"),
-                        "provider": provider,
-                        "reason": reason,
-                    }
-                }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            );
-        }
-
-        parsed_slots.push(DeclaredReviewSlot {
-            provider,
-            model,
-            effort,
-        });
+    if bundle.status.get("policy").is_some_and(Value::is_object) {
+        return review_error(
+            StatusCode::CONFLICT,
+            ReviewPolicyErrorCode::ReviewPolicyRequired.as_str(),
+            "Project uses extended review policy (afdesk/9); update with policy payload instead of legacy slots.",
+            ctx,
+        );
     }
+
+    let catalog = build_review_support_catalog(
+        &bundle.status,
+        bundle.show_json.as_ref(),
+        &bundle.accounts,
+        allow_agy_review,
+        false,
+    );
+    let validated = match validate_legacy_review_config(&legacy_req, &catalog) {
+        Ok(cfg) => cfg,
+        Err(err) => return review_policy_error_response(&err, ctx),
+    };
 
     let mut argv = vec![
         "review".to_string(),
@@ -381,12 +379,12 @@ async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
         "--project".to_string(),
         project_id.clone(),
     ];
-    for slot in &parsed_slots {
+    for slot in &validated.slots {
         argv.push("--slot".to_string());
         argv.push(format_slot_arg(slot));
     }
     argv.push("--max-parallel".to_string());
-    argv.push(max_parallel.to_string());
+    argv.push(validated.max_parallel.to_string());
 
     let out = match invoke_af_write(&argv, &project_root, ctx).await {
         Ok(out) => out,
@@ -427,19 +425,11 @@ async fn handle_set_floor(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
             ctx,
         );
     }
-    let floor = body
-        .get("floor")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    if floor != "single" && floor != "cross_provider" {
-        return review_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_floor",
-            "Field 'floor' must be 'single' or 'cross_provider'",
-            ctx,
-        );
-    }
+    let floor_raw = body.get("floor").and_then(Value::as_str).unwrap_or("");
+    let floor = match ReviewFloor::parse(floor_raw) {
+        Ok(parsed) => parsed,
+        Err(err) => return review_policy_error_response(&err, ctx),
+    };
 
     let (project_id, project_root) = match resolve_review_project_root(raw_project_id, ctx).await {
         Ok(pair) => pair,
@@ -447,10 +437,13 @@ async fn handle_set_floor(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     };
     let disk_kit = read_kit_from_disk(&project_root);
     let capabilities = extract_kit_capabilities(disk_kit.as_ref());
-    if !capabilities.iter().any(|c| c == AFDESK_REVIEW_CAPABILITY) {
+    if !capabilities
+        .iter()
+        .any(|c| c == AFDESK_REVIEW_CAPABILITY || c == AFDESK_PARALLEL_REVIEW_POLICY_CAPABILITY)
+    {
         return review_error(
             StatusCode::CONFLICT,
-            "kit_too_old",
+            ReviewPolicyErrorCode::KitTooOld.as_str(),
             "Project kit lacks afdesk/6; upgrade kit before changing review floor.",
             ctx,
         );
@@ -461,7 +454,7 @@ async fn handle_set_floor(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         "set".to_string(),
         project_id.clone(),
         "--review-floor".to_string(),
-        floor.to_string(),
+        floor.as_str().to_string(),
     ];
     let out = match invoke_af_write(&argv, &project_root, ctx).await {
         Ok(out) => out,
@@ -488,48 +481,31 @@ async fn invoke_af_write(
     project_root: &Path,
     ctx: &Batch2Context<'_>,
 ) -> Result<AfInvokeResult, Response<Full<Bytes>>> {
-    invoke_af_with_options(AfInvokeOptions {
-        home_dir: ctx.data_dir,
-        cwd: project_root,
-        argv,
-        kind: AfCallKind::Write,
-        human: true,
-        timeout_override: None,
-        kill_grace_override: None,
-        state_root_override: None,
-        publish_credential: None,
-    })
-    .await
-    .map_err(|err| review_error(StatusCode::BAD_GATEWAY, err.code, &err.message, ctx))
+    invoke_af_write_with_stdin(argv, None, project_root, ctx).await
 }
 
-fn map_af_write_failure(
-    out: &AfInvokeResult,
-    default_code: &str,
+async fn invoke_af_write_with_stdin(
+    argv: &[String],
+    stdin_bytes: Option<&[u8]>,
+    project_root: &Path,
     ctx: &Batch2Context<'_>,
-) -> Option<Response<Full<Bytes>>> {
-    if out.timed_out {
-        return Some(review_error(
-            StatusCode::GATEWAY_TIMEOUT,
-            "af_timeout",
-            "af command timed out",
-            ctx,
-        ));
-    }
-    if out.code == Some(0) {
-        return None;
-    }
-    let exit_code = out.code.unwrap_or(-1);
-    let (status, code) = match exit_code {
-        78 => (StatusCode::CONFLICT, "kit_too_old"),
-        2 => (StatusCode::UNPROCESSABLE_ENTITY, default_code),
-        _ => (StatusCode::BAD_GATEWAY, "af_failed"),
-    };
-    let msg = first_non_empty_line(&out.stderr)
-        .or_else(|| first_non_empty_line(&out.stdout))
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("af exited with code {exit_code}"));
-    Some(review_error(status, code, &msg, ctx))
+) -> Result<AfInvokeResult, Response<Full<Bytes>>> {
+    invoke_af_with_options_and_stdin(
+        AfInvokeOptions {
+            home_dir: ctx.data_dir,
+            cwd: project_root,
+            argv,
+            kind: AfCallKind::Write,
+            human: true,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+            publish_credential: None,
+        },
+        stdin_bytes,
+    )
+    .await
+    .map_err(|err| review_error(StatusCode::BAD_GATEWAY, err.code, &err.message, ctx))
 }
 
 async fn build_review_status(
@@ -539,12 +515,27 @@ async fn build_review_status(
     refresh: bool,
     ctx: &Batch2Context<'_>,
 ) -> Value {
+    build_review_status_bundle(project_id, project_root, disk_kit, refresh, ctx)
+        .await
+        .status
+}
+
+async fn build_review_status_bundle(
+    project_id: &str,
+    project_root: &Path,
+    disk_kit: Option<Value>,
+    refresh: bool,
+    ctx: &Batch2Context<'_>,
+) -> ReviewStatusBundle {
     let capabilities = extract_kit_capabilities(disk_kit.as_ref());
     let has_afdesk6 = capabilities.iter().any(|c| c == AFDESK_REVIEW_CAPABILITY);
+    let has_afdesk9 = capabilities
+        .iter()
+        .any(|c| c == AFDESK_PARALLEL_REVIEW_POLICY_CAPABILITY);
     let allow_agy_review = capabilities
         .iter()
         .any(|c| c == AFDESK_AGY_REVIEW_CAPABILITY);
-    let max_cap = if allow_agy_review { 3usize } else { 2usize };
+    let max_cap = legacy_max_slot_cap(allow_agy_review);
 
     let settings = read_settings_json(ctx.data_dir);
     let setup_completed = is_setup_completed(&settings);
@@ -559,18 +550,20 @@ async fn build_review_status(
         .unwrap_or_default();
 
     let (available_models, supports_effort) = build_provider_model_metadata(ctx, &accounts);
-    let show_json = if has_afdesk6 {
+    let show_json = if has_afdesk6 || has_afdesk9 {
         invoke_review_show(project_id, project_root, ctx).await
     } else {
         None
     };
 
-    let (supports_review_config, degraded_reason) = match (&show_json, has_afdesk6) {
+    let has_show_capability = has_afdesk6 || has_afdesk9;
+    let (supports_review_config, degraded_reason) = match (&show_json, has_show_capability) {
         (Some(_), true) => (true, None),
         (None, false) => (false, Some("kit_too_old")),
         (None, true) => (false, Some("af_unavailable")),
         (Some(_), false) => (false, Some("kit_too_old")),
     };
+    let supports_policy_config = has_afdesk9 && show_json.is_some();
 
     let disk_pins = extract_kit_pinned_providers(disk_kit.as_ref());
     let show_val = show_json.as_ref();
@@ -592,14 +585,38 @@ async fn build_review_status(
     let floor = show_val
         .and_then(|v| v.get("floor"))
         .and_then(Value::as_str)
-        .filter(|s| *s == "single" || *s == "cross_provider")
-        .unwrap_or("cross_provider")
-        .to_string();
+        .and_then(|raw| ReviewFloor::parse(raw).ok())
+        .unwrap_or(ReviewFloor::CrossProvider);
     let required = show_val
         .and_then(|v| v.get("required"))
         .and_then(Value::as_u64)
-        .unwrap_or(if floor == "single" { 1 } else { 2 });
-    let declared = parse_declared_config(show_val);
+        .unwrap_or_else(|| u64::from(floor.required_approvals(2)));
+
+    let parsed_policy = parse_review_show_policy(show_val);
+    let runner_parallel_cap = show_val
+        .and_then(|v| {
+            v.get("runner_max_parallel")
+                .or_else(|| v.get("max_parallel_cap"))
+                .or_else(|| v.get("maxParallelCap"))
+                .and_then(Value::as_u64)
+        })
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or_else(|| {
+            if has_afdesk9 {
+                parsed_policy
+                    .policy
+                    .as_ref()
+                    .map(|p| p.slots.len())
+                    .unwrap_or(1)
+                    .max(max_cap)
+            } else {
+                max_cap
+            }
+        });
+
+    let declared =
+        parse_declared_config(show_val, parsed_policy.policy.as_ref(), runner_parallel_cap);
 
     let mut raw_units_by_provider: BTreeMap<String, &Value> = BTreeMap::new();
     if let Some(arr) = show_val
@@ -610,7 +627,7 @@ async fn build_review_status(
             if let Some(p) = item
                 .get("provider")
                 .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
+                .map(normalize_provider_key)
                 .filter(|s| !s.is_empty())
             {
                 raw_units_by_provider.entry(p).or_insert(item);
@@ -677,7 +694,8 @@ async fn build_review_status(
             usable_count += 1;
         }
 
-        let (account_count, account_labels) = summarize_provider_accounts(&accounts, &provider);
+        let (account_count, account_labels, account_ids) =
+            summarize_provider_accounts(&accounts, &provider);
         let provider_supports_effort = supports_effort
             .get(&provider)
             .and_then(Value::as_bool)
@@ -697,32 +715,66 @@ async fn build_review_status(
             "supportsEffort": provider_supports_effort,
             "accountCount": account_count,
             "accountLabels": account_labels,
+            "accountIds": account_ids,
         }));
     }
 
     let capped_usable = usable_count.min(max_cap);
     let recommended_max_parallel = if capped_usable >= 2 { 2 } else { 1 };
+    let effective_parallel = match parsed_policy.policy.as_ref() {
+        Some(policy) => {
+            effective_max_parallel(policy.parallel, policy.slots.len(), runner_parallel_cap)
+        }
+        None => (declared.max_parallel as usize).max(1),
+    };
+    let independent_provider_count = match parsed_policy.policy.as_ref() {
+        Some(policy) => count_distinct_primary_providers(&policy.slots),
+        None => {
+            let distinct: BTreeSet<String> = declared
+                .slots
+                .iter()
+                .map(|slot| normalize_provider_key(&slot.provider))
+                .filter(|s| !s.is_empty())
+                .collect();
+            distinct.len()
+        }
+    };
     let drift = compute_drift(supports_review_config, declared.slots.len(), capped_usable);
 
-    json!({
+    let status = json!({
         "projectId": project_id,
         "supportsReviewConfig": supports_review_config,
+        "supportsPolicyConfig": supports_policy_config,
         "degradedReason": degraded_reason,
         "kitCapabilities": capabilities,
         "profile": profile,
         "backend": backend,
-        "floor": floor,
+        "floor": floor.as_str(),
         "required": required,
         "usableCount": capped_usable,
         "maxParallelCap": max_cap,
         "recommendedMaxParallel": recommended_max_parallel,
+        "effectiveMaxParallel": effective_parallel,
+        "independentProviderCount": independent_provider_count,
+        "minRoundsCap": MIN_REVIEW_ROUNDS,
+        "maxRoundsCap": MAX_REVIEW_ROUNDS,
         "drift": drift,
+        "revision": parsed_policy.revision,
+        "policy": parsed_policy.policy,
+        "stackPolicies": parsed_policy.stack_policies,
+        "stackConflict": parsed_policy.stack_conflict,
         "declared": declared,
         "units": units_out,
         "availableModels": Value::Object(available_models),
         "supportsEffort": Value::Object(supports_effort),
         "checkedAt": now_iso(),
-    })
+    });
+
+    ReviewStatusBundle {
+        status,
+        show_json,
+        accounts,
+    }
 }
 
 async fn invoke_review_show(
@@ -761,55 +813,78 @@ async fn invoke_review_show(
     }
 }
 
-fn parse_declared_config(show_val: Option<&Value>) -> DeclaredReviewConfig {
-    let Some(decl) = show_val.and_then(|v| v.get("declared")) else {
-        return DeclaredReviewConfig {
-            slots: Vec::new(),
-            max_parallel: 1,
-        };
-    };
-    let max_parallel = decl
-        .get("max_parallel")
-        .or_else(|| decl.get("maxParallel"))
-        .and_then(Value::as_u64)
-        .filter(|n| *n >= 1)
-        .unwrap_or(1);
-    let slots = decl
-        .get("slots")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    let provider = item
-                        .get("provider")
-                        .or_else(|| item.get("reviewer"))
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .filter(|s| !s.is_empty())?;
-                    let model = item
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-                    let effort = item
-                        .get("effort")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-                    Some(DeclaredReviewSlot {
-                        provider,
-                        model,
-                        effort,
+fn parse_declared_config(
+    show_val: Option<&Value>,
+    policy: Option<&ReviewPolicy>,
+    runner_parallel_cap: usize,
+) -> DeclaredReviewConfig {
+    if let Some(decl) = show_val.and_then(|v| v.get("declared")) {
+        let max_parallel = decl
+            .get("max_parallel")
+            .or_else(|| decl.get("maxParallel"))
+            .and_then(Value::as_u64)
+            .filter(|n| *n >= 1)
+            .unwrap_or(1);
+        let slots = decl
+            .get("slots")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let provider = item
+                            .get("provider")
+                            .or_else(|| item.get("reviewer"))
+                            .and_then(Value::as_str)
+                            .map(normalize_provider_key)
+                            .filter(|s| !s.is_empty())?;
+                        let model = item
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let effort = item
+                            .get("effort")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        Some(DeclaredReviewSlot {
+                            provider,
+                            model,
+                            effort,
+                        })
                     })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+                    .collect()
+            })
+            .unwrap_or_default();
+        return DeclaredReviewConfig {
+            slots,
+            max_parallel,
+        };
+    }
+
+    if let Some(p) = policy {
+        let slots = p
+            .slots
+            .iter()
+            .map(|slot| DeclaredReviewSlot {
+                provider: normalize_provider_key(&slot.primary.provider),
+                model: slot.primary.model.clone(),
+                effort: slot.primary.effort.clone(),
+            })
+            .collect();
+        let max_parallel =
+            effective_max_parallel(p.parallel, p.slots.len(), runner_parallel_cap) as u64;
+        return DeclaredReviewConfig {
+            slots,
+            max_parallel,
+        };
+    }
+
     DeclaredReviewConfig {
-        slots,
-        max_parallel,
+        slots: Vec::new(),
+        max_parallel: 1,
     }
 }
 
@@ -865,7 +940,7 @@ fn extract_kit_pinned_providers(disk_kit: Option<&Value>) -> HashSet<String> {
             .and_then(Value::as_array)
         {
             for v in arr {
-                if let Some(s) = v.as_str().map(|s| s.trim().to_ascii_lowercase())
+                if let Some(s) = v.as_str().map(normalize_provider_key)
                     && !s.is_empty()
                 {
                     pins.insert(s);
@@ -887,7 +962,7 @@ fn extract_kit_pinned_providers(disk_kit: Option<&Value>) -> HashSet<String> {
                     Value::Object(_) | Value::Array(_) | Value::Number(_) => true,
                 };
                 if present {
-                    pins.insert(k.trim().to_ascii_lowercase());
+                    pins.insert(normalize_provider_key(k));
                 }
             }
         }
@@ -936,92 +1011,6 @@ fn build_provider_model_metadata(
     (available_models, supports_effort)
 }
 
-fn summarize_provider_accounts(accounts: &[Value], provider: &str) -> (usize, Vec<String>) {
-    let mut count = 0usize;
-    let mut labels = Vec::new();
-    for acc in accounts {
-        let acc_provider = acc
-            .get("providerKind")
-            .or_else(|| acc.get("provider"))
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase());
-        if acc_provider.as_deref() != Some(provider) {
-            continue;
-        }
-        if acc.get("enabled").and_then(Value::as_bool) == Some(false) {
-            continue;
-        }
-        if acc.get("archivedAt").is_some_and(|v| !v.is_null()) {
-            continue;
-        }
-        count += 1;
-        if let Some(label) = acc
-            .get("label")
-            .or_else(|| acc.get("name"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            labels.push(label.to_string());
-        }
-    }
-    (count, labels)
-}
-
-fn provider_supports_effort(status: &Value, provider: &str) -> bool {
-    status
-        .get("supportsEffort")
-        .and_then(|m| m.get(provider))
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| {
-            SupportedProvider::from_id(provider)
-                .is_ok_and(|p| p.descriptor().models.reasoning_effort)
-        })
-}
-
-fn model_allows_effort(status: &Value, provider: &str, model_id: &str, effort: &str) -> bool {
-    let Some(models) = status
-        .get("availableModels")
-        .and_then(|m| m.get(provider))
-        .and_then(Value::as_array)
-    else {
-        return true;
-    };
-    let Some(model_obj) = models.iter().find(|item| {
-        item.get("id").and_then(Value::as_str) == Some(model_id)
-            || item.get("resolvedId").and_then(Value::as_str) == Some(model_id)
-    }) else {
-        return true;
-    };
-    let Some(efforts) = model_obj.get("efforts").and_then(Value::as_array) else {
-        return true;
-    };
-    if efforts.is_empty() {
-        return false;
-    }
-    efforts
-        .iter()
-        .filter_map(Value::as_str)
-        .any(|e| e.eq_ignore_ascii_case(effort))
-}
-
-fn unusable_reason_for_provider(status: &Value, provider: &str) -> Option<String> {
-    let units = status.get("units")?.as_array()?;
-    let unit = units
-        .iter()
-        .find(|u| u.get("provider").and_then(Value::as_str) == Some(provider))?;
-    if unit.get("usable").and_then(Value::as_bool) == Some(true) {
-        None
-    } else {
-        Some(
-            unit.get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string(),
-        )
-    }
-}
-
 pub fn format_slot_arg(slot: &DeclaredReviewSlot) -> String {
     match (&slot.model, &slot.effort) {
         (Some(m), Some(e)) => format!("{}:{m}:{e}", slot.provider),
@@ -1029,40 +1018,6 @@ pub fn format_slot_arg(slot: &DeclaredReviewSlot) -> String {
         (None, Some(e)) => format!("{}::{e}", slot.provider),
         (None, None) => slot.provider.clone(),
     }
-}
-
-fn extract_optional_token(
-    raw: Option<&Value>,
-    validator: fn(&str) -> bool,
-) -> Result<Option<String>, String> {
-    let Some(val) = raw else {
-        return Ok(None);
-    };
-    if val.is_null() {
-        return Ok(None);
-    }
-    let Some(s) = val.as_str() else {
-        return Err("Token field must be a string or null".to_string());
-    };
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if !validator(trimmed) {
-        return Err(format!("Invalid token '{trimmed}'"));
-    }
-    Ok(Some(trimmed.to_string()))
-}
-
-fn is_safe_model_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
-}
-
-fn first_non_empty_line(raw: &str) -> Option<&str> {
-    raw.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
 fn review_error(
