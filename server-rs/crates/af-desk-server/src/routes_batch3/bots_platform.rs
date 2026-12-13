@@ -5447,6 +5447,18 @@ async fn handle_bot_subroute(
         }
     }
 
+    if (tail == "dashboard" || tail.starts_with("dashboard/"))
+        && let Some(resp) = crate::routes_batch3::bot_dashboard::handle_bot_dashboard_route(
+            bot_id.clone(),
+            tail,
+            method,
+            ctx,
+        )
+        .await
+    {
+        return Some(resp);
+    }
+
     if tail == "pages" {
         if *method == Method::GET {
             let bid = bot_id.clone();
@@ -5471,6 +5483,14 @@ async fn handle_bot_subroute(
             return Some(match res {
                 Ok(v) => {
                     if let Some(pid) = v.get("pageId").and_then(Value::as_str) {
+                        if let Some(exp_ms) = v.get("expiresAt").and_then(Value::as_i64) {
+                            let anchor_wall = v
+                                .get("updatedAt")
+                                .and_then(Value::as_i64)
+                                .unwrap_or_else(now_millis);
+                            ctx.state
+                                .record_page_expiry_anchor(pid, anchor_wall, exp_ms);
+                        }
                         let rel = format!("pages/{pid}/bundle.json");
                         let _ = fs::create_dir_all(ctx.data_dir.join("pages"));
                         if let Ok(bundle_path) = resolve_contained_path(ctx.data_dir, &rel) {
@@ -5520,7 +5540,9 @@ async fn handle_bot_subroute(
                 ));
             }
             if let Some(expires_at) = page.get("expiresAt").and_then(Value::as_i64)
-                && now_millis() >= expires_at
+                && ctx
+                    .state
+                    .is_page_expired_with_monotonic(page_id, expires_at, now_millis())
             {
                 return Some(json_response_opts(
                     StatusCode::GONE,

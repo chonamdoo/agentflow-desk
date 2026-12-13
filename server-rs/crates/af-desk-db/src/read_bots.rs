@@ -1021,6 +1021,15 @@ impl DeskDb {
 
     pub fn list_bot_pages(&self, bot_id: &str) -> Result<Vec<Value>, DbError> {
         self.with_conn(|conn| {
+            let canonical_id = match get_bot_on_conn(conn, bot_id) {
+                Ok(bot) => bot
+                    .get("botId")
+                    .and_then(Value::as_str)
+                    .unwrap_or(bot_id)
+                    .to_string(),
+                Err(DbError::NotFound { .. }) => bot_id.to_string(),
+                Err(err) => return Err(err),
+            };
             let mut stmt = conn.prepare(
                 "SELECT page_id, bot_id, owner_id, title, source_kind, current_version, approved_version, \
                  visibility, allowed_readers_json, share_approval_id, share_approval_digest, bundle_path, \
@@ -1029,7 +1038,7 @@ impl DeskDb {
                  FROM bot_pages WHERE bot_id = ?1 ORDER BY updated_at DESC LIMIT 50",
             )?;
             let rows = stmt
-                .query_map([bot_id], row_to_bot_page_json)?
+                .query_map([canonical_id], row_to_bot_page_json)?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
@@ -1037,13 +1046,22 @@ impl DeskDb {
 
     pub fn get_bot_page(&self, bot_id: &str, page_id: &str) -> Result<Value, DbError> {
         self.with_conn(|conn| {
+            let canonical_id = match get_bot_on_conn(conn, bot_id) {
+                Ok(bot) => bot
+                    .get("botId")
+                    .and_then(Value::as_str)
+                    .unwrap_or(bot_id)
+                    .to_string(),
+                Err(DbError::NotFound { .. }) => bot_id.to_string(),
+                Err(err) => return Err(err),
+            };
             conn.query_row(
                 "SELECT page_id, bot_id, owner_id, title, source_kind, current_version, approved_version, \
                  visibility, allowed_readers_json, share_approval_id, share_approval_digest, bundle_path, \
                  compiled_sha256, source_sha256, data_snapshot_sha256, assets_sha256, style_sha256, \
                  compiler_version, expires_at, revoked_at, created_at, updated_at \
                  FROM bot_pages WHERE bot_id = ?1 AND page_id = ?2 LIMIT 1",
-                params![bot_id, page_id],
+                params![canonical_id, page_id],
                 row_to_bot_page_json,
             )
             .optional()?

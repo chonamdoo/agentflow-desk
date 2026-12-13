@@ -159,6 +159,7 @@ SERVER_TEST_TARGETS=(
   "usage_af_run_breakdown_e2e"
   "provider_cli_update_e2e"
   "c51_todo_subagent_lifecycle"
+  "bot_dashboard_n01_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(
