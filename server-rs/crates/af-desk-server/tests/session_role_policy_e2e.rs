@@ -697,8 +697,8 @@ async fn single_session_role_policy_enforced_across_read_write_ws_and_sse() {
             })
             .to_string();
             conn.execute(
-                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at)
-                 VALUES (?1, ?2, ?3, ?4, 1, 'assistant_message', 'completed', ?5, ?6)",
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'assistant_message', 'completed', ?5, ?6, ?6)",
                 af_desk_db::rusqlite::params![sid, iid, tid, turn_id, data, now],
             )?;
             conn.execute(
