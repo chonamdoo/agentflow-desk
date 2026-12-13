@@ -470,20 +470,10 @@ fn input_size_limits_and_work_traversal_expansion_budgets_are_explicitly_separat
 
     let big_str = "x".repeat(4_000);
     assert!(big_str.len() <= A2UI_MAX_STRING_LEN);
-    let mut nested_leaf = json!([
-        { "@path": "/big" },
-        { "@path": "/big" },
-        { "@path": "/big" },
-        { "@path": "/big" },
-        { "@path": "/big" },
-        { "@path": "/big" },
-        { "@path": "/big" },
-        { "@path": "/big" },
-        { "@path": "/big" }
-    ]);
-    for _ in 0..6 {
-        nested_leaf = json!([nested_leaf]);
-    }
+    let nested_leaf = json!({
+        "@call": "formatString",
+        "args": { "value": "${/big}".repeat(9) }
+    });
     let nested_wire = vec![json!({
         "version": "1.0",
         "createSurface": {
@@ -1059,4 +1049,239 @@ fn express_call_depth_matches_wire_evaluation() {
             );
         }
     }
+}
+
+fn wire_surface(components: serde_json::Value) -> Vec<serde_json::Value> {
+    vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "s1",
+            "root": "root",
+            "components": components
+        }
+    })]
+}
+
+fn live_code(components: serde_json::Value) -> Option<A2UiRejectionCode> {
+    validate_wire_messages(
+        &wire_surface(components),
+        &A2UiCompileOptions::default(),
+        A2UiReplayMode::Live,
+    )
+    .err()
+    .map(|err| err.code)
+}
+
+#[test]
+fn display_property_pollution_and_childless_button_copy_are_blocked() {
+    assert_eq!(
+        live_code(json!([
+            { "id": "root", "component": "Button", "child": "row",
+              "action": { "event": { "name": "choice.submit" } } },
+            { "id": "row", "component": "Row", "children": ["a", "b"] },
+            { "id": "a", "component": "Text", "text": "App", "label": "X" },
+            { "id": "b", "component": "Text", "text": "rove" }
+        ])),
+        Some(A2UiRejectionCode::AuthorityMimicry)
+    );
+    for key in ["title", "subtitle", "description", "header", "heading"] {
+        let mut button = json!({
+            "id": "root", "component": "Button", "text": "Go",
+            "action": { "event": { "name": "choice.submit" } }
+        });
+        button[key] = json!("Approve");
+        assert_eq!(
+            live_code(json!([button])),
+            Some(A2UiRejectionCode::AuthorityMimicry),
+            "childless Button {key}"
+        );
+    }
+    assert_eq!(
+        live_code(json!([
+            { "id": "root", "component": "Button", "text": "Save",
+              "action": { "event": { "name": "form.submit" } } }
+        ])),
+        None
+    );
+}
+
+#[test]
+fn unselected_nondisplay_and_action_context_expressions_fail_closed() {
+    let regex_call = json!({
+        "@call": "regex",
+        "args": { "value": "a", "pattern": "a" }
+    });
+    assert_eq!(
+        live_code(json!([
+            { "id": "root", "component": "Button", "text": "Go",
+              "enabled": regex_call.clone(),
+              "action": { "event": { "name": "form.submit" } } }
+        ])),
+        Some(A2UiRejectionCode::UnprovableEvaluationEquivalence)
+    );
+    assert_eq!(
+        live_code(json!([{
+            "id": "root", "component": "Text",
+            "text": { "@call": "if", "args": {
+                "condition": true, "then": "ok",
+                "else": { "@call": "if", "args": {
+                    "condition": regex_call, "then": "a", "else": "b" } }
+            } }
+        }])),
+        Some(A2UiRejectionCode::UnprovableEvaluationEquivalence)
+    );
+    assert_eq!(
+        live_code(json!([{
+            "id": "root", "component": "Text",
+            "text": { "@call": "if", "args": {
+                "condition": true, "then": "ok",
+                "else": { "@call": "if", "args": {
+                    "condition": "not-a-bool", "then": "a", "else": "b" } }
+            } }
+        }])),
+        Some(A2UiRejectionCode::UnprovableEvaluationEquivalence)
+    );
+    let script_parts = json!({
+        "@call": "formatString",
+        "args": { "value": "${p}${q}", "p": "<scr", "q": "ipt>alert(1)" }
+    });
+    assert!(
+        live_code(json!([{
+            "id": "root", "component": "Button", "text": "Go",
+            "action": { "event": { "name": "form.submit",
+                "context": { "note": script_parts.clone() } } }
+        }]))
+        .is_some()
+    );
+    assert!(
+        live_code(json!([{
+            "id": "root", "component": "Button", "text": "Go", "enabled": script_parts,
+            "action": { "event": { "name": "form.submit" } }
+        }]))
+        .is_some()
+    );
+    assert_eq!(
+        live_code(json!([{
+            "id": "root", "component": "ChoicePicker",
+            "options": [{ "label": "Password", "value": "x" }]
+        }])),
+        Some(A2UiRejectionCode::SecretFieldForbidden)
+    );
+}
+
+#[test]
+fn evaluator_matches_web_and_gpui_semantics_for_flat_values_numbers_and_dates() {
+    let dm = json!({ "x": 1 });
+    assert_eq!(
+        evaluate_a2ui_expression(
+            &json!({ "@call": "eq", "args": {
+                "a": [{ "@path": "/x" }], "b": [1] } }),
+            &dm
+        )
+        .expect("flat arrays are not recursively evaluated"),
+        json!(false)
+    );
+    assert!(
+        evaluate_a2ui_expression(
+            &json!({ "@call": "gt", "args": { "a": "1.", "b": 0 } }),
+            &dm
+        )
+        .is_err()
+    );
+    for literal in ["1.5", ".5", "+2", "1e3"] {
+        assert_eq!(
+            evaluate_a2ui_expression(
+                &json!({ "@call": "gt", "args": { "a": literal, "b": 0 } }),
+                &dm
+            )
+            .unwrap_or_else(|err| panic!("{literal}: {err:?}")),
+            json!(true)
+        );
+    }
+    assert!(
+        evaluate_a2ui_expression(
+            &json!({ "@call": "numeric", "args": { "value": "abc", "min": 5, "max": 1 } }),
+            &dm
+        )
+        .is_err()
+    );
+    assert_eq!(
+        evaluate_a2ui_expression(
+            &json!({ "@call": "numeric", "args": { "value": "abc", "min": 1, "max": 5 } }),
+            &dm
+        )
+        .expect("non-numeric value under valid bounds"),
+        json!(false)
+    );
+    for bad in ["+202-+5-+1", "2026-12-13T09:30.5Z", "2026-1 -13"] {
+        assert!(
+            evaluate_a2ui_expression(
+                &json!({ "@call": "formatDate", "args": { "value": bad } }),
+                &dm
+            )
+            .is_err(),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        evaluate_a2ui_expression(
+            &json!({ "@call": "formatDate", "args": { "value": "2026-12-13" } }),
+            &dm
+        )
+        .expect("plain date"),
+        json!("2026-12-13")
+    );
+}
+
+#[test]
+fn expression_array_cap_and_literal_template_are_validated_up_front() {
+    let wide: Vec<i32> = (0..33).collect();
+    assert_eq!(
+        live_code(json!([{
+            "id": "root", "component": "Text",
+            "text": { "@call": "length", "args": { "value": wide, "min": 1 } }
+        }])),
+        Some(A2UiRejectionCode::SizeLimitExceeded)
+    );
+    assert!(
+        live_code(json!([{
+            "id": "root", "component": "Button", "text": "Go",
+            "enabled": { "@call": "if", "args": {
+                "condition": true, "then": true,
+                "else": { "@call": "formatString", "args": { "value": "${bad name}" } } } },
+            "action": { "event": { "name": "form.submit" } }
+        }]))
+        .is_some()
+    );
+}
+
+#[test]
+fn password_text_field_type_and_oversized_children_are_rejected() {
+    assert_eq!(
+        live_code(json!([{
+            "id": "root", "component": "TextField", "label": "Name", "type": "password"
+        }])),
+        Some(A2UiRejectionCode::SecretFieldForbidden)
+    );
+    let many: Vec<String> = (0..300).map(|i| format!("c{i}")).collect();
+    assert_eq!(
+        live_code(json!([{ "id": "root", "component": "Column", "children": many }])),
+        Some(A2UiRejectionCode::SizeLimitExceeded)
+    );
+}
+
+#[test]
+fn legacy_flat_block_checks_top_level_and_content_fields_independently() {
+    let opts = A2UiCompileOptions::default();
+    let record = json!({
+        "kind": "choice_list",
+        "title": "Pick release channel",
+        "content": { "title": "AgentFlow 검증 요약" }
+    });
+    assert_eq!(
+        validate_stored_record(&record, &opts)
+            .expect_err("content title is checked even when a top-level title exists")
+            .code,
+        A2UiRejectionCode::AuthorityMimicry
+    );
 }

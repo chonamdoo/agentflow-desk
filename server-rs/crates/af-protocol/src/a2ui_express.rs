@@ -18,6 +18,7 @@ pub const A2UI_MAX_IDENTIFIER_LEN: usize = 128;
 pub const A2UI_MAX_POINTER_LEN: usize = 256;
 
 pub const A2UI_MAX_EXPR_DEPTH: usize = 8;
+pub const A2UI_MAX_EXPR_ARRAY_LEN: usize = 32;
 pub const A2UI_MAX_NESTING_DEPTH: usize = 16;
 pub const A2UI_MAX_DATA_DEPTH: usize = 12;
 pub const A2UI_MAX_FMT_PLACEHOLDERS: usize = 64;
@@ -121,7 +122,7 @@ const DISPLAY_TEXT_PROP_KEYS: [&str; 7] = [
     "heading",
 ];
 
-const MATERIALIZABLE_DISPLAY_KEYS: [&str; 11] = [
+const MATERIALIZABLE_DISPLAY_KEYS: [&str; 12] = [
     "title",
     "text",
     "label",
@@ -129,6 +130,7 @@ const MATERIALIZABLE_DISPLAY_KEYS: [&str; 11] = [
     "description",
     "header",
     "heading",
+    "totalLabel",
     "placeholder",
     "hint",
     "variant",
@@ -909,6 +911,9 @@ pub fn revalidate_surface_with_data_update(
     options: &A2UiCompileOptions,
 ) -> Result<A2UiCompiledSurface, A2UiExpressError> {
     validate_compile_options(options)?;
+    let mut bound_options = options.clone();
+    bound_options.issuer = surface.issuer.clone();
+    let options = &bound_options;
     let mut next_dm = surface.data_model.clone();
     let mut data_entries = 0usize;
     match update {
@@ -1479,46 +1484,38 @@ fn validate_legacy_flat_genui_block(
     let wrapped = Value::Object(obj.clone());
     validate_json_value_security(&wrapped, options, 0, &mut data_entries)?;
 
-    if let Some(title) = obj
-        .get("title")
-        .or_else(|| {
-            obj.get("content")
-                .and_then(Value::as_object)
-                .and_then(|c| c.get("title"))
-        })
-        .and_then(Value::as_str)
-        && is_forbidden_title(title)
-    {
-        return Err(A2UiExpressError::new(
-            A2UiRejectionCode::AuthorityMimicry,
-            "legacy record title mimics host authority chrome",
-        ));
+    let content_obj = obj.get("content").and_then(Value::as_object);
+    let both_levels = |key: &str| -> Vec<&Value> {
+        obj.get(key)
+            .into_iter()
+            .chain(content_obj.and_then(|c| c.get(key)))
+            .collect()
+    };
+
+    for title in both_levels("title").into_iter().filter_map(Value::as_str) {
+        if is_forbidden_title(title) {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::AuthorityMimicry,
+                "legacy record title mimics host authority chrome",
+            ));
+        }
     }
 
-    if let Some(submit_label) = obj
-        .get("submitLabel")
-        .or_else(|| {
-            obj.get("content")
-                .and_then(Value::as_object)
-                .and_then(|c| c.get("submitLabel"))
-        })
-        .and_then(Value::as_str)
-        && is_forbidden_approval_copy(submit_label)
+    for submit_label in both_levels("submitLabel")
+        .into_iter()
+        .filter_map(Value::as_str)
     {
-        return Err(A2UiExpressError::new(
-            A2UiRejectionCode::AuthorityMimicry,
-            "legacy record submit label mimics approval copy",
-        ));
+        if is_forbidden_approval_copy(submit_label) {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::AuthorityMimicry,
+                "legacy record submit label mimics approval copy",
+            ));
+        }
     }
 
-    if let Some(fields) = obj
-        .get("fields")
-        .or_else(|| {
-            obj.get("content")
-                .and_then(Value::as_object)
-                .and_then(|c| c.get("fields"))
-        })
-        .and_then(Value::as_array)
+    for fields in both_levels("fields")
+        .into_iter()
+        .filter_map(Value::as_array)
     {
         for field in fields {
             if let Some(fobj) = field.as_object() {
@@ -3620,6 +3617,12 @@ fn parse_wire_component(
     match raw_children {
         None | Some(Value::Null) => {}
         Some(Value::Array(items)) => {
+            if items.len() > options.input_limits.max_data_entries {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::SizeLimitExceeded,
+                    "children list exceeds maximum entry count",
+                ));
+            }
             for item in items {
                 let Some(cid) = item.as_str() else {
                     return Err(A2UiExpressError::new(
@@ -3649,6 +3652,12 @@ fn parse_wire_component(
                     "children object must contain explicitList array",
                 ));
             };
+            if list.len() > options.input_limits.max_data_entries {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::SizeLimitExceeded,
+                    "explicitList exceeds maximum entry count",
+                ));
+            }
             for item in list {
                 let Some(cid) = item.as_str() else {
                     return Err(A2UiExpressError::new(
@@ -3843,6 +3852,9 @@ fn evaluate_and_validate_surface(
             reject_unsafe_object_key(prop_key)?;
             reject_forged_trust_key(prop_key)?;
             validate_expr_ast(prop_val, 0, 0, &options.work_limits, &mut budget)?;
+            if replay_mode == A2UiReplayMode::Live {
+                reject_unprovable_calls(prop_val)?;
+            }
 
             let is_display_key =
                 MATERIALIZABLE_DISPLAY_KEYS.contains(&prop_key.as_str()) || prop_key == "name";
@@ -3855,6 +3867,21 @@ fn evaluate_and_validate_surface(
                     )
                 })?;
                 validate_action_policy(&action_name, &options.issuer, 0, 0)?;
+                if let Some(context) = wire_action_context(prop_val) {
+                    let mut entries = 0usize;
+                    validate_json_value_security(context, options, 0, &mut entries)?;
+                    if let Some(fields) = context.as_object() {
+                        for field in fields.values() {
+                            validated_outcomes(
+                                field,
+                                data_model,
+                                options,
+                                &mut budget,
+                                replay_mode,
+                            )?;
+                        }
+                    }
+                }
                 node_eval_props.insert(prop_key.clone(), prop_val.clone());
                 continue;
             }
@@ -3912,9 +3939,21 @@ fn evaluate_and_validate_surface(
                         }
                     }
                     prop_outcomes.insert((node.id.as_str(), prop_key.as_str()), branch_strings);
+                } else {
+                    let outcomes = validated_outcomes(
+                        prop_val,
+                        data_model,
+                        options,
+                        &mut budget,
+                        replay_mode,
+                    )?;
+                    reject_secret_option_labels(node.component.as_str(), prop_key, &outcomes)?;
                 }
             } else {
                 node_eval_props.insert(prop_key.clone(), prop_val.clone());
+                let outcomes =
+                    validated_outcomes(prop_val, data_model, options, &mut budget, replay_mode)?;
+                reject_secret_option_labels(node.component.as_str(), prop_key, &outcomes)?;
             }
         }
 
@@ -3932,7 +3971,7 @@ fn evaluate_and_validate_surface(
         }
 
         if node.component == "Button" {
-            for btn_key in ["label", "text"] {
+            for btn_key in DISPLAY_TEXT_PROP_KEYS {
                 if let Some(outcomes) = prop_outcomes.get(&(node.id.as_str(), btn_key)) {
                     for candidate in outcomes {
                         if is_forbidden_approval_copy(candidate) {
@@ -3973,6 +4012,23 @@ fn evaluate_and_validate_surface(
                                 ),
                             ));
                         }
+                    }
+                }
+            }
+            if let Some(type_prop) = node.props.get("type") {
+                let type_outcomes =
+                    validated_outcomes(type_prop, data_model, options, &mut budget, replay_mode)?;
+                for outcome in &type_outcomes {
+                    if let Some(kind) = outcome.as_str()
+                        && matches!(
+                            normalize_policy_text(kind).as_str(),
+                            "password" | "obscured"
+                        )
+                    {
+                        return Err(A2UiExpressError::new(
+                            A2UiRejectionCode::SecretFieldForbidden,
+                            "obscured/password input fields are forbidden in A2UI surfaces",
+                        ));
                     }
                 }
             }
@@ -4209,16 +4265,26 @@ fn compute_node_text_summary_owned<'a>(
     let mut leaf_texts: Vec<String> = Vec::new();
     let mut leaf_seen: HashSet<String> = HashSet::new();
 
-    for key in ["text", "label", "title"] {
-        if let Some(candidates) = ctx.prop_outcomes.get(&(id, key))
-            && !candidates.is_empty()
-        {
+    let mut own_variants: Vec<String> = Vec::new();
+    for key in DISPLAY_TEXT_PROP_KEYS {
+        if let Some(candidates) = ctx.prop_outcomes.get(&(id, key)) {
             for item in candidates {
                 push_unique_leaf(&mut leaf_texts, &mut leaf_seen, item, budget)?;
+                if !own_variants.contains(item) {
+                    if own_variants.len() >= budget.max_branch_combinations {
+                        return Err(A2UiExpressError::new(
+                            A2UiRejectionCode::WorkBudgetExceeded,
+                            "component own text variants exceed work budget",
+                        ));
+                    }
+                    own_variants.push(item.clone());
+                }
             }
-            tight_variants = combine_variant_sets(&tight_variants, candidates, "", budget)?;
-            spaced_variants = combine_variant_sets(&spaced_variants, candidates, " ", budget)?;
         }
+    }
+    if !own_variants.is_empty() {
+        tight_variants = combine_variant_sets(&tight_variants, &own_variants, "", budget)?;
+        spaced_variants = combine_variant_sets(&spaced_variants, &own_variants, " ", budget)?;
     }
 
     for child_id in node.child_ids() {
@@ -4245,6 +4311,89 @@ fn compute_node_text_summary_owned<'a>(
             leaf_texts,
         },
     );
+    Ok(())
+}
+
+fn reject_unprovable_calls(val: &Value) -> Result<(), A2UiExpressError> {
+    match val {
+        Value::Array(items) => items.iter().try_for_each(reject_unprovable_calls),
+        Value::Object(map) => {
+            if map.get("@call").and_then(Value::as_str) == Some("regex") {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                    "@call 'regex' cannot prove deterministic display equivalence in af-protocol",
+                ));
+            }
+            map.values().try_for_each(reject_unprovable_calls)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn wire_action_context(action: &Value) -> Option<&Value> {
+    let obj = action.as_object()?;
+    match obj.get("event") {
+        Some(event) => event.as_object()?.get("context"),
+        None => obj.get("context"),
+    }
+}
+
+fn validated_outcomes(
+    expr: &Value,
+    dm: &Value,
+    options: &A2UiCompileOptions,
+    budget: &mut WorkBudget,
+    replay_mode: A2UiReplayMode,
+) -> Result<Vec<Value>, A2UiExpressError> {
+    let gathered = (|| {
+        let mut outcomes = vec![eval_expr_active(expr, dm, 0, &options.work_limits, budget)?];
+        for branch in eval_expr_all_branches(expr, dm, 0, &options.work_limits, budget)? {
+            if !outcomes.contains(&branch) {
+                outcomes.push(branch);
+            }
+        }
+        Ok::<Vec<Value>, A2UiExpressError>(outcomes)
+    })();
+    let outcomes = match gathered {
+        Ok(outcomes) => outcomes,
+        Err(err)
+            if replay_mode == A2UiReplayMode::ReadOnlyReplay
+                && err.code == A2UiRejectionCode::UnprovableEvaluationEquivalence =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(err),
+    };
+    for outcome in &outcomes {
+        let mut entries = 0usize;
+        validate_json_value_security(outcome, options, 0, &mut entries)?;
+    }
+    Ok(outcomes)
+}
+
+fn reject_secret_option_labels(
+    component: &str,
+    prop_key: &str,
+    outcomes: &[Value],
+) -> Result<(), A2UiExpressError> {
+    if component != "ChoicePicker" || prop_key != "options" {
+        return Ok(());
+    }
+    for outcome in outcomes {
+        let Some(items) = outcome.as_array() else {
+            continue;
+        };
+        for item in items {
+            if let Some(label) = item.get("label").and_then(Value::as_str)
+                && is_secret_field_hint(label)
+            {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::SecretFieldForbidden,
+                    "evaluated choice option label requests secret credentials",
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -4286,7 +4435,7 @@ fn validate_expr_ast(
             Ok(())
         }
         Value::Array(items) => {
-            if items.len() > A2UI_MAX_DATA_ENTRIES {
+            if items.len() > A2UI_MAX_EXPR_ARRAY_LEN {
                 return Err(A2UiExpressError::new(
                     A2UiRejectionCode::SizeLimitExceeded,
                     "array in expression exceeds maximum length",
@@ -4374,6 +4523,12 @@ fn validate_expr_ast(
                             format!("unexpected argument key in @call '{func}'"),
                         ));
                     }
+                    if func == "formatString"
+                        && let Some(template) = args.get("value").and_then(Value::as_str)
+                    {
+                        let mut scratch = WorkBudget::new(limits);
+                        scan_format_string(template, &Value::Null, &Map::new(), &mut scratch)?;
+                    }
                     for v in args.values() {
                         validate_expr_ast(v, expr_depth + 1, container_depth + 1, limits, budget)?;
                     }
@@ -4403,13 +4558,6 @@ fn eval_expr_active(
         ));
     }
     let Some(map) = node.as_object() else {
-        if let Some(arr) = node.as_array() {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                out.push(eval_expr_active(item, dm, depth + 1, limits, budget)?);
-            }
-            return Ok(Value::Array(out));
-        }
         return Ok(node.clone());
     };
     if let Some(ptr) = map.get("@path").and_then(Value::as_str) {
@@ -4418,14 +4566,7 @@ fn eval_expr_active(
             .unwrap_or(Value::Null));
     }
     let Some(fn_name) = map.get("@call").and_then(Value::as_str) else {
-        let mut out = Map::new();
-        for (k, v) in map {
-            out.insert(
-                k.clone(),
-                eval_expr_active(v, dm, depth + 1, limits, budget)?,
-            );
-        }
-        return Ok(Value::Object(out));
+        return Ok(node.clone());
     };
 
     let empty = Map::new();
@@ -4538,16 +4679,6 @@ fn eval_expr_all_branches(
         ));
     }
     let Some(map) = node.as_object() else {
-        if let Some(arr) = node.as_array() {
-            let mut out = Vec::new();
-            for item in arr {
-                let sub = eval_expr_all_branches(item, dm, depth + 1, limits, budget)?;
-                for v in sub {
-                    push_unique_value(&mut out, v, budget.max_branch_combinations)?;
-                }
-            }
-            return Ok(out);
-        }
         return Ok(vec![node.clone()]);
     };
     if let Some(ptr) = map.get("@path").and_then(Value::as_str) {
@@ -4567,6 +4698,15 @@ fn eval_expr_all_branches(
 
     match fn_name {
         "if" => {
+            let cond_raw = require_arg(raw, "condition", fn_name)?;
+            for cond_val in eval_expr_all_branches(cond_raw, dm, next, limits, budget)? {
+                if !cond_val.is_boolean() {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                        "@call 'if' condition must evaluate to a boolean",
+                    ));
+                }
+            }
             let then_raw = require_arg(raw, "then", fn_name)?;
             let mut out = eval_expr_all_branches(then_raw, dm, next, limits, budget)?;
             if let Some(else_raw) = raw.get("else") {
@@ -4918,11 +5058,14 @@ fn eval_eager_function(
         }
         "numeric" => {
             let v = require_arg(ev, "value", fn_name)?;
-            let Some(num) = to_num(v) else {
-                return Ok(Value::Bool(false));
-            };
             let min = opt_f64_arg(ev, "min")?;
             let max = opt_f64_arg(ev, "max")?;
+            if matches!((min, max), (Some(lo), Some(hi)) if lo > hi) {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                    "@call 'numeric' requires min <= max",
+                ));
+            }
             let integer = match ev.get("integer") {
                 None => false,
                 Some(b) => b.as_bool().ok_or_else(|| {
@@ -4931,6 +5074,9 @@ fn eval_eager_function(
                         "@call 'numeric' integer must be boolean",
                     )
                 })?,
+            };
+            let Some(num) = to_num(v) else {
+                return Ok(Value::Bool(false));
             };
             let ok = min.is_none_or(|lo| num >= lo)
                 && max.is_none_or(|hi| num <= hi)
@@ -5097,7 +5243,7 @@ fn to_num(v: &Value) -> Option<f64> {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => {
             let t = s.trim();
-            if t.is_empty() || t.eq_ignore_ascii_case("nan") || t.eq_ignore_ascii_case("inf") {
+            if !is_decimal_literal(t) {
                 return None;
             }
             t.parse::<f64>().ok()
@@ -5105,6 +5251,49 @@ fn to_num(v: &Value) -> Option<f64> {
         _ => None,
     }?;
     f.is_finite().then_some(if f == 0.0 { 0.0 } else { f })
+}
+
+fn is_decimal_literal(t: &str) -> bool {
+    let b = t.as_bytes();
+    let mut i = usize::from(matches!(b.first(), Some(b'+' | b'-')));
+    let int_start = i;
+    while b.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    let int_digits = i - int_start;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        let frac_start = i;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+    } else if int_digits == 0 {
+        return false;
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let exp_start = i;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == b.len()
+}
+
+fn ascii_digits<T: std::str::FromStr>(part: Option<&str>) -> Option<T> {
+    let text = part?;
+    (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
 }
 
 fn opt_uint_arg(
@@ -5267,9 +5456,9 @@ fn parse_utc_date_parts(v: &Value) -> Option<UtcDateParts> {
     if b[4] != b'-' || b[7] != b'-' {
         return None;
     }
-    let year: i32 = s.get(0..4)?.parse().ok()?;
-    let month: u32 = s.get(5..7)?.parse().ok()?;
-    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let year: i32 = ascii_digits(s.get(0..4))?;
+    let month: u32 = ascii_digits(s.get(5..7))?;
+    let day: u32 = ascii_digits(s.get(8..10))?;
     if !is_valid_civil_date(year, month, day) {
         return None;
     }
@@ -5292,11 +5481,12 @@ fn parse_utc_date_parts(v: &Value) -> Option<UtcDateParts> {
     if time_part.len() < 5 || time_part.as_bytes()[2] != b':' {
         return None;
     }
-    let hour: u32 = time_part.get(0..2)?.parse().ok()?;
-    let minute: u32 = time_part.get(3..5)?.parse().ok()?;
+    let hour: u32 = ascii_digits(time_part.get(0..2))?;
+    let minute: u32 = ascii_digits(time_part.get(3..5))?;
     let mut idx = 5usize;
-    let second: u32 = if time_part.as_bytes().get(idx) == Some(&b':') {
-        let sec: u32 = time_part.get(idx + 1..idx + 3)?.parse().ok()?;
+    let has_seconds = time_part.as_bytes().get(idx) == Some(&b':');
+    let second: u32 = if has_seconds {
+        let sec: u32 = ascii_digits(time_part.get(idx + 1..idx + 3))?;
         idx += 3;
         sec
     } else {
@@ -5305,7 +5495,7 @@ fn parse_utc_date_parts(v: &Value) -> Option<UtcDateParts> {
     if hour > 23 || minute > 59 || second > 59 {
         return None;
     }
-    if time_part.as_bytes().get(idx) == Some(&b'.') {
+    if has_seconds && time_part.as_bytes().get(idx) == Some(&b'.') {
         idx += 1;
         let frac_start = idx;
         while time_part
@@ -5324,8 +5514,8 @@ fn parse_utc_date_parts(v: &Value) -> Option<UtcDateParts> {
     let offset_secs: i64 = if tz.is_empty() || tz.eq_ignore_ascii_case("z") {
         0
     } else if tz.len() == 6 && matches!(tz.as_bytes()[0], b'+' | b'-') && tz.as_bytes()[3] == b':' {
-        let th: i64 = tz.get(1..3)?.parse().ok()?;
-        let tm: i64 = tz.get(4..6)?.parse().ok()?;
+        let th: i64 = ascii_digits(tz.get(1..3))?;
+        let tm: i64 = ascii_digits(tz.get(4..6))?;
         if th > 23 || tm > 59 {
             return None;
         }
