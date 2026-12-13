@@ -34,6 +34,7 @@ import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.svg.SvgDecoder
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -57,6 +58,12 @@ private fun ButtonLabel(label: String, icon: ImageVector?, tint: Color) {
     }
 }
 
+internal fun primaryDisabledContainerColor(tokens: AgentFlowColors): Color =
+    if (tokens.isDark) tokens.s2 else tokens.sunk
+
+internal fun primaryDisabledContentColor(tokens: AgentFlowColors): Color =
+    if (tokens.isDark) tokens.fg4 else tokens.fg3
+
 @Composable
 fun PrimaryActionButton(
     label: String,
@@ -66,6 +73,8 @@ fun PrimaryActionButton(
     icon: ImageVector? = null,
 ) {
     val tokens = AgentFlowTokens.colors
+    val disabledContainer = primaryDisabledContainerColor(tokens)
+    val disabledContent = primaryDisabledContentColor(tokens)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val scaleState = animateFloatAsState(
@@ -88,11 +97,11 @@ fun PrimaryActionButton(
         colors = ButtonDefaults.buttonColors(
             containerColor = tokens.action,
             contentColor = tokens.actionInk,
-            disabledContainerColor = tokens.s2,
-            disabledContentColor = tokens.fg4,
+            disabledContainerColor = disabledContainer,
+            disabledContentColor = disabledContent,
         ),
         contentPadding = ButtonPadding,
-    ) { ButtonLabel(label, icon, if (enabled) tokens.actionInk else tokens.fg4) }
+    ) { ButtonLabel(label, icon, if (enabled) tokens.actionInk else disabledContent) }
 }
 
 @Composable

@@ -3,7 +3,10 @@ package com.agentflow.mobile.core.designsystem
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.SnackbarTone
+import com.agentflow.mobile.core.designsystem.components.bottomSheetDragHandleColor
 import com.agentflow.mobile.core.designsystem.components.inferSnackbarTone
+import com.agentflow.mobile.core.designsystem.components.primaryDisabledContainerColor
+import com.agentflow.mobile.core.designsystem.components.primaryDisabledContentColor
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDarkColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDuration
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
@@ -114,6 +117,35 @@ class AgentFlowDesignTokensTest {
         assertEquals(420, AgentFlowDuration.dur4Ms)
         assertEquals(StatusTone.RUNNING, WaitingKind.CI.tone)
         assertEquals(StatusTone.REFUSAL, WaitingKind.CONTROLLER.tone)
+    }
+
+    @Test
+    fun guaranteesDisabledPrimaryButtonAndSheetHandleContrastInDarkAndLight() {
+        assertEquals(AgentFlowLightColors.sunk, primaryDisabledContainerColor(AgentFlowLightColors))
+        assertEquals(AgentFlowLightColors.fg3, primaryDisabledContentColor(AgentFlowLightColors))
+        assertNotEquals(AgentFlowLightColors.s1, primaryDisabledContainerColor(AgentFlowLightColors))
+
+        assertEquals(AgentFlowDarkColors.s2, primaryDisabledContainerColor(AgentFlowDarkColors))
+        assertEquals(AgentFlowDarkColors.fg4, primaryDisabledContentColor(AgentFlowDarkColors))
+
+        for (palette in listOf(AgentFlowDarkColors, AgentFlowLightColors)) {
+            val disabledRatio = wcagContrast(
+                primaryDisabledContentColor(palette),
+                primaryDisabledContainerColor(palette),
+            )
+            assertTrue(
+                "Expected >= 4.5:1 disabled primary contrast (isDark=${palette.isDark}), got $disabledRatio",
+                disabledRatio >= 4.5,
+            )
+            val handleRatio = wcagContrast(
+                bottomSheetDragHandleColor(palette),
+                palette.sheetBg,
+            )
+            assertTrue(
+                "Expected >= 3.0:1 drag handle contrast (isDark=${palette.isDark}), got $handleRatio",
+                handleRatio >= 3.0,
+            )
+        }
     }
 
     @Test

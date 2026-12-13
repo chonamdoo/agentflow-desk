@@ -19,15 +19,21 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AgentFlowTabBar
 import com.agentflow.mobile.core.designsystem.components.BackHeader
+import com.agentflow.mobile.core.designsystem.components.ButtonPhase
 import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.PhasedActionButton
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
@@ -137,6 +143,7 @@ class E810AndroidTokensAndShellMeasurementTest {
             composeRule.waitForIdle()
 
             val header = composeRule.onNodeWithTag("e810-header").assertIsDisplayed().getUnclippedBoundsInRoot()
+            composeRule.onNodeWithContentDescription("뒤로").assertIsDisplayed().assertHasClickAction()
             val textAction = composeRule.onNodeWithTag("e810-text-action").assertIsDisplayed().getUnclippedBoundsInRoot()
             val title = composeRule.onNodeWithTag("e810-title").assertIsDisplayed().getUnclippedBoundsInRoot()
             val card = composeRule.onNodeWithTag("e810-card").assertIsDisplayed().getUnclippedBoundsInRoot()
@@ -179,6 +186,61 @@ class E810AndroidTokensAndShellMeasurementTest {
             assertEquals(740f, dock.bottom.value, 0.5f)
             assertTrue("dock tab height >= 54dp (actual=$tabHomeH)", tabHomeH >= 53.5f)
             assertTrue("no horizontal clipping", primaryBtn.right.value <= 360.5f && secondaryBtn.right.value <= 360.5f)
+        }
+    }
+
+    @Test
+    fun backHeaderCentersTitleWithoutTrailingAndExposesBackSemanticsAndDisabledButtonsRender() {
+        var darkTheme by mutableStateOf(false)
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                val tokens = AgentFlowTokens.colors
+                Column(
+                    modifier = Modifier
+                        .width(360.dp)
+                        .height(740.dp)
+                        .background(tokens.bg)
+                        .padding(horizontal = AgentFlowSpacing.s4u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                ) {
+                    BackHeader(
+                        onBack = {},
+                        title = "연결 설정",
+                        modifier = Modifier.testTag("e810-centered-header"),
+                    )
+                    PhasedActionButton(
+                        label = "보내기",
+                        phase = ButtonPhase.SUBMITTING,
+                        onClick = {},
+                        modifier = Modifier.fillMaxWidth().testTag("e810-submitting-btn"),
+                    )
+                }
+            }
+        }
+
+        for (isDark in listOf(false, true)) {
+            darkTheme = isDark
+            composeRule.waitForIdle()
+
+            composeRule.onNodeWithContentDescription("뒤로").assertIsDisplayed().assertHasClickAction()
+            val header = composeRule.onNodeWithTag("e810-centered-header").assertIsDisplayed().getUnclippedBoundsInRoot()
+            val titleNode = composeRule.onNodeWithText("연결 설정").assertIsDisplayed().getUnclippedBoundsInRoot()
+            val headerCenterX = (header.left.value + header.right.value) / 2f
+            val titleCenterX = (titleNode.left.value + titleNode.right.value) / 2f
+            assertTrue(
+                "Expected centered BackHeader title (headerCenter=$headerCenterX, titleCenter=$titleCenterX, isDark=$isDark)",
+                abs(headerCenterX - titleCenterX) <= 1.5f,
+            )
+
+            val submittingBtn = composeRule.onNodeWithTag("e810-submitting-btn")
+                .assertIsDisplayed()
+                .assertIsNotEnabled()
+                .getUnclippedBoundsInRoot()
+            assertTrue(
+                "Expected submitting button height >= 50dp",
+                (submittingBtn.bottom - submittingBtn.top).value >= 49.5f,
+            )
         }
     }
 }

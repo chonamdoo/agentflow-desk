@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -150,7 +152,12 @@ fun BackHeader(
                     .border(1.dp, tokens.line, CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(DsIcons.Back, contentDescription = null, tint = tokens.fg2, modifier = Modifier.size(22.dp))
+                Icon(
+                    DsIcons.Back,
+                    contentDescription = if (title != null) label else null,
+                    tint = tokens.fg2,
+                    modifier = Modifier.size(22.dp),
+                )
             }
             if (title == null) {
                 Text(label, style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
@@ -180,7 +187,11 @@ fun BackHeader(
                 }
             }
         }
-        trailing?.invoke()
+        if (trailing != null) {
+            trailing()
+        } else if (title != null) {
+            Spacer(modifier = Modifier.width(56.dp))
+        }
     }
 }
 
