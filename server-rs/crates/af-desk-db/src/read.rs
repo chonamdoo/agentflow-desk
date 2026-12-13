@@ -1869,16 +1869,8 @@ impl DeskDb {
         })
     }
 
-    pub fn usage_af_run_breakdown(
-        &self,
-        from: &str,
-        to: &str,
-        project_id: Option<&str>,
-    ) -> Result<AfRunUsageBreakdown, DbError> {
-        self.usage_af_run_breakdown_with_tz(from, to, project_id, 0)
-    }
-
-    pub fn usage_af_run_breakdown_with_tz(
+    #[cfg(test)]
+    fn usage_af_run_breakdown_with_tz(
         &self,
         from: &str,
         to: &str,

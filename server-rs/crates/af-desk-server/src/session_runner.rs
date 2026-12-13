@@ -5817,7 +5817,7 @@ async fn run_session_bot_handoff(
     let (text, files) = match bot_turn {
         Some(bot_turn) => {
             let file_sink = Arc::clone(&bot_turn.file_sink);
-            let text = execute_bot_turn(runtime, &bot_turn, Some(cancel)).await?;
+            let text = Box::pin(execute_bot_turn(runtime, &bot_turn, Some(cancel))).await?;
             let files = std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner()))
                 .finish(false);
             (text, files)
@@ -7760,7 +7760,14 @@ pub fn spawn_session_turn_with_provenance(
             realtime: realtime.clone(),
             data_dir: data_dir.clone(),
         };
-        if route_session_bot_mention(&bot_runtime, &turn, provenance, &mut cancel_rx).await {
+        if Box::pin(route_session_bot_mention(
+            &bot_runtime,
+            &turn,
+            provenance,
+            &mut cancel_rx,
+        ))
+        .await
+        {
             return;
         }
 
