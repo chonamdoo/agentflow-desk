@@ -9,6 +9,7 @@ import {
   TailscalePairResponse,
   TailscaleStatus,
 } from "@codeden/contracts";
+import { purgePersistedComposerDrafts } from "@/stores/composer";
 import { ApiRequestError, type Fetcher } from "./http";
 
 export interface TailscaleNetworkApi {
@@ -46,9 +47,14 @@ export function httpNetworkApi(http: Fetcher): NetworkApi {
     setEnabled: (enabled) => http.call("PUT", "/network", { enabled }, parse),
     setPassword: (input) =>
       http.post("/network/password", input, (v) => SetNetworkPasswordResponse.parse(v)),
-    signOutDevice: (id) =>
-      http.call("DELETE", `/network/devices/${encodeURIComponent(id)}`, undefined, parse),
-    signOutAll: () => http.call("DELETE", "/network/devices", undefined, parse),
+    signOutDevice: (id) => {
+      purgePersistedComposerDrafts();
+      return http.call("DELETE", `/network/devices/${encodeURIComponent(id)}`, undefined, parse);
+    },
+    signOutAll: () => {
+      purgePersistedComposerDrafts();
+      return http.call("DELETE", "/network/devices", undefined, parse);
+    },
     tailscale: {
       status: () => http.get("/network/tailscale", parseTailscale),
       enable: (input) => http.post("/network/tailscale/enable", input ?? {}, parseTailscale),
@@ -67,6 +73,7 @@ export function httpAuthApi(origin: string): AuthApi {
       return AuthStatus.parse(await res.json());
     },
     async signOut() {
+      purgePersistedComposerDrafts();
       await fetch(`${base}/sign-out`, { method: "POST", credentials: "include" });
     },
   };

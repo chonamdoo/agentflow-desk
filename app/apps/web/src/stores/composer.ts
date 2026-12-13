@@ -1,6 +1,22 @@
 import type { AutonomyLevel, ImageMediaType, ReasoningEffort } from "@codeden/contracts";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import {
+  clearScopedComposerDraftStorage,
+  type DraftStorageWarning,
+  getHydratedDraftScope,
+  readScopedComposerDrafts,
+  writeScopedComposerDrafts,
+} from "./composer-draft-storage";
+import { useConnectionStore } from "./connection";
+
+export {
+  COMPOSER_SCOPED_DRAFT_STORAGE_KEY,
+  type DraftStorageWarning,
+  MAX_PERSISTED_ATTACHMENT_BYTES,
+  MAX_PERSISTED_ATTACHMENTS_PER_DRAFT,
+  MAX_PERSISTED_TOTAL_ATTACHMENT_BYTES,
+} from "./composer-draft-storage";
 
 export type ComposerAttachment =
   | {
@@ -40,10 +56,12 @@ interface ComposerState {
   options: Record<string, TurnOptions>;
   /** Bumped when something outside the composer wants it focused. */
   focusToken: number;
+  storageWarning: DraftStorageWarning;
   setText: (sessionId: string, text: string) => void;
   addAttachments: (sessionId: string, items: ComposerAttachment[]) => void;
   removeAttachment: (sessionId: string, id: string) => void;
   clear: (sessionId: string) => void;
+  dismissStorageWarning: () => void;
   setOptions: (sessionId: string, options: Partial<TurnOptions>, fallback: TurnOptions) => void;
   focus: () => void;
 }
@@ -55,60 +73,6 @@ export function getDraft(state: { drafts: Record<string, Draft> }, sessionId: st
 }
 
 const NEW_SESSION_PREFIX = "new:";
-const SESSION_DRAFTS_KEY = "agentflow.session-drafts";
-
-function getSessionStorage(): Storage | null {
-  try {
-    return typeof globalThis.sessionStorage === "undefined" ? null : globalThis.sessionStorage;
-  } catch {
-    return null;
-  }
-}
-
-function readSessionDrafts(): Record<string, Draft> {
-  const storage = getSessionStorage();
-  if (!storage) return {};
-  try {
-    const raw = storage.getItem(SESSION_DRAFTS_KEY);
-    if (!raw) return {};
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const out: Record<string, Draft> = {};
-    for (const [key, value] of Object.entries(parsed)) {
-      if (typeof value === "string" && value.length > 0 && !key.startsWith(NEW_SESSION_PREFIX)) {
-        out[key] = { text: value, attachments: [] };
-      }
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
-
-function writeSessionDraft(sessionId: string, text: string): void {
-  if (sessionId.startsWith(NEW_SESSION_PREFIX)) return;
-  const storage = getSessionStorage();
-  if (!storage) return;
-  try {
-    const current = readSessionDrafts();
-    const next: Record<string, string> = {};
-    for (const [key, draft] of Object.entries(current)) {
-      if (key !== sessionId && draft.text.length > 0) {
-        next[key] = draft.text;
-      }
-    }
-    if (text.length > 0) {
-      next[sessionId] = text;
-    }
-    if (Object.keys(next).length === 0) {
-      storage.removeItem(SESSION_DRAFTS_KEY);
-      return;
-    }
-    storage.setItem(SESSION_DRAFTS_KEY, JSON.stringify(next));
-  } catch {
-    return;
-  }
-}
 
 /** Composer draft key of a project's New session draft (the session doesn't exist yet). */
 export const newSessionDraftKey = (projectId: string) => `${NEW_SESSION_PREFIX}${projectId}`;
@@ -130,39 +94,43 @@ export function persistedDrafts(drafts: Record<string, Draft>): Record<string, D
 export const useComposerStore = create<ComposerState>()(
   persist(
     (set) => ({
-      drafts: readSessionDrafts(),
+      drafts: readScopedComposerDrafts(),
       options: {},
       focusToken: 0,
-      setText: (sessionId, text) => {
-        writeSessionDraft(sessionId, text);
-        set((s) => ({
-          drafts: { ...s.drafts, [sessionId]: { ...getDraft(s, sessionId), text } },
-        }));
-      },
+      storageWarning: null,
+      setText: (sessionId, text) =>
+        set((s) => {
+          const drafts = { ...s.drafts, [sessionId]: { ...getDraft(s, sessionId), text } };
+          const storageWarning = writeScopedComposerDrafts(drafts);
+          return { drafts, storageWarning };
+        }),
       addAttachments: (sessionId, items) =>
         set((s) => {
           const d = getDraft(s, sessionId);
-          return {
-            drafts: {
-              ...s.drafts,
-              [sessionId]: { ...d, attachments: [...d.attachments, ...items] },
-            },
+          const drafts = {
+            ...s.drafts,
+            [sessionId]: { ...d, attachments: [...d.attachments, ...items] },
           };
+          const storageWarning = writeScopedComposerDrafts(drafts);
+          return { drafts, storageWarning };
         }),
       removeAttachment: (sessionId, id) =>
         set((s) => {
           const d = getDraft(s, sessionId);
-          return {
-            drafts: {
-              ...s.drafts,
-              [sessionId]: { ...d, attachments: d.attachments.filter((a) => a.id !== id) },
-            },
+          const drafts = {
+            ...s.drafts,
+            [sessionId]: { ...d, attachments: d.attachments.filter((a) => a.id !== id) },
           };
+          const storageWarning = writeScopedComposerDrafts(drafts);
+          return { drafts, storageWarning };
         }),
-      clear: (sessionId) => {
-        writeSessionDraft(sessionId, "");
-        set((s) => ({ drafts: { ...s.drafts, [sessionId]: empty } }));
-      },
+      clear: (sessionId) =>
+        set((s) => {
+          const drafts = { ...s.drafts, [sessionId]: empty };
+          const storageWarning = writeScopedComposerDrafts(drafts);
+          return { drafts, storageWarning };
+        }),
+      dismissStorageWarning: () => set({ storageWarning: null }),
       setOptions: (sessionId, options, fallback) =>
         set((s) => ({
           options: {
@@ -177,12 +145,72 @@ export const useComposerStore = create<ComposerState>()(
       partialize: (s) => ({ drafts: persistedDrafts(s.drafts) }),
       merge: (persisted, current) => {
         const saved = (persisted as Partial<ComposerState> | undefined) ?? {};
+        const scopedDrafts = readScopedComposerDrafts();
+        const mergedDrafts: Record<string, Draft> = { ...(saved.drafts ?? {}) };
+        for (const [key, scoped] of Object.entries(scopedDrafts)) {
+          const existing = mergedDrafts[key] ?? empty;
+          mergedDrafts[key] = {
+            text: existing.text.length > 0 ? existing.text : scoped.text,
+            attachments: scoped.attachments.length > 0 ? scoped.attachments : existing.attachments,
+          };
+        }
         return {
           ...current,
           ...saved,
-          drafts: { ...readSessionDrafts(), ...(saved.drafts ?? {}) },
+          drafts: mergedDrafts,
         };
       },
     },
   ),
 );
+
+export function purgePersistedComposerDrafts(): void {
+  clearScopedComposerDraftStorage();
+  useComposerStore.setState((state) => {
+    let changed = state.storageWarning !== null;
+    const nextDrafts: Record<string, Draft> = {};
+    for (const [key, draft] of Object.entries(state.drafts)) {
+      if (key.startsWith(NEW_SESSION_PREFIX)) {
+        if (draft.attachments.length > 0) {
+          changed = true;
+          nextDrafts[key] = { text: draft.text, attachments: [] };
+        } else {
+          nextDrafts[key] = draft;
+        }
+      } else if (draft.text.length > 0 || draft.attachments.length > 0) {
+        changed = true;
+      }
+    }
+    return changed ? { drafts: nextDrafts, storageWarning: null } : state;
+  });
+}
+
+useConnectionStore.subscribe((next, prev) => {
+  if (next.auth === "unauthorized" || (prev.auth === "ok" && next.auth !== "ok")) {
+    purgePersistedComposerDrafts();
+    return;
+  }
+  const hydrated = getHydratedDraftScope();
+  const hostChanged = prev.hostInstanceId !== next.hostInstanceId;
+  const accountChanged = prev.accountScope !== next.accountScope;
+  if (
+    (hostChanged &&
+      ((prev.hostInstanceId !== null && next.hostInstanceId !== prev.hostInstanceId) ||
+        (hydrated?.hostInstanceId !== null &&
+          hydrated?.hostInstanceId !== undefined &&
+          next.hostInstanceId !== null &&
+          next.hostInstanceId !== hydrated.hostInstanceId))) ||
+    (accountChanged &&
+      ((prev.accountScope !== null && next.accountScope !== prev.accountScope) ||
+        (hydrated?.accountScope !== null &&
+          hydrated?.accountScope !== undefined &&
+          next.accountScope !== null &&
+          next.accountScope !== hydrated.accountScope)))
+  ) {
+    purgePersistedComposerDrafts();
+    return;
+  }
+  if (hostChanged || accountChanged) {
+    writeScopedComposerDrafts(useComposerStore.getState().drafts);
+  }
+});
