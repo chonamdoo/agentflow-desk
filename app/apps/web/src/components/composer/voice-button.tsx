@@ -43,7 +43,7 @@ export function VoiceButton({ dictation }: { dictation: Dictation }) {
             aria-label={label}
             aria-pressed={recording}
             className={cn(
-              "relative text-muted-foreground",
+              "relative size-[44px] border-0 text-muted-foreground focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--sealed,var(--ring))]",
               recording &&
                 "bg-status-failed/12 text-status-failed hover:bg-status-failed/20 hover:text-status-failed",
             )}

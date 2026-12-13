@@ -221,17 +221,17 @@ export function Composer({
         <Button
           size="icon-sm"
           variant="secondary"
-          className="rounded-full"
+          className="size-[44px] rounded-full focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--sealed,var(--ring))]"
           disabled={stopping}
           onClick={onStop}
           aria-label="답변 멈추기"
         >
-          <Square className="size-3 fill-current" />
+          <Square className="size-3.5 fill-current" />
         </Button>
       ) : (
         <Button
           size="icon-sm"
-          className="rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90"
+          className="size-[44px] rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--sealed,var(--ring))]"
           onClick={() => submit()}
           disabled={!canSend || sending}
           aria-label={

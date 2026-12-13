@@ -7,6 +7,7 @@ import {
   DropdownMenuLabel,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { cn } from "@/lib/utils";
 import { TRIGGER_CLASS } from "./model-picker/trigger";
 
 /**
@@ -18,7 +19,12 @@ export function WorkspacePicker({ path }: { path: string }) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="sm" className={TRIGGER_CLASS} aria-label="Workspace">
+        <Button
+          variant="ghost"
+          size="sm"
+          className={cn(TRIGGER_CLASS, "px-[10px]")}
+          aria-label="Workspace"
+        >
           <FolderOpen className="size-3.5" />
           Project folder
         </Button>

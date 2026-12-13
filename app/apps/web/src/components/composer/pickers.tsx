@@ -1,5 +1,5 @@
 import type { AutonomyLevel } from "@codeden/contracts";
-import { Check, ClipboardList } from "lucide-react";
+import { Check, ChevronDown, ClipboardList } from "lucide-react";
 import { useId } from "react";
 import { useTapTooltip } from "@/components/common/tap-tooltip";
 import { AUTONOMY, AUTONOMY_LEVELS } from "@/components/thread/autonomy";
@@ -59,7 +59,11 @@ export function PlanToggle({
         <Button
           variant="ghost"
           size="sm"
-          className={cn(TRIGGER_CLASS, value && "bg-primary/10 text-primary hover:text-primary")}
+          className={cn(
+            TRIGGER_CLASS,
+            "px-[10px]",
+            value && "bg-primary/10 text-primary hover:text-primary",
+          )}
           aria-label="Plan mode"
           aria-pressed={value}
           disabled={disabled}
@@ -96,7 +100,7 @@ function PlanUnavailableToggle(unavailable: PlanUnavailable) {
             size="sm"
             className={cn(
               TRIGGER_CLASS,
-              "cursor-not-allowed opacity-50 hover:text-muted-foreground",
+              "cursor-not-allowed px-[10px] opacity-50 hover:text-muted-foreground",
             )}
             aria-label="Plan mode"
             aria-pressed={false}
@@ -143,12 +147,17 @@ export function AutonomyPicker({
         <Button
           variant="ghost"
           size="sm"
-          className={TRIGGER_CLASS}
+          className={cn(TRIGGER_CLASS, "gap-[var(--s2u)] px-[length:var(--s3u)]")}
           aria-label="Permissions"
           disabled={disabled}
         >
-          <a.icon className={cn("size-3.5", a.tone)} />
-          {a.short}
+          <a.icon className={cn("size-4 shrink-0", a.tone)} />
+          <span>{a.short}</span>
+          <ChevronDown
+            className="size-4 shrink-0 opacity-60"
+            data-testid="autonomy-picker-chevron"
+            aria-hidden
+          />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-80" data-testid="permissions-menu">

@@ -46,7 +46,11 @@ export function ChecksToggle({
         <Button
           variant="ghost"
           size="sm"
-          className={cn(TRIGGER_CLASS, on && "bg-primary/10 text-primary hover:text-primary")}
+          className={cn(
+            TRIGGER_CLASS,
+            "px-[10px]",
+            on && "bg-primary/10 text-primary hover:text-primary",
+          )}
           aria-label="Keep going until checks pass"
           aria-pressed={on}
           disabled={disabled}

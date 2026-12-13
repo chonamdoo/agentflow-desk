@@ -8,7 +8,7 @@ import { EffortGlyph } from "./effort-glyph";
 import { DEFAULT_MODEL_ID, EFFORT_NAME, modelName, type ResolvedModel, triggerText } from "./logic";
 
 export const TRIGGER_CLASS =
-  "h-7 gap-1.5 px-2 text-xs font-normal text-muted-foreground hover:text-foreground data-[state=open]:bg-accent data-[state=open]:text-foreground";
+  "h-[44px] min-h-[44px] border-0 gap-[7px] text-[13px] font-medium text-muted-foreground hover:text-foreground data-[state=open]:bg-accent data-[state=open]:text-foreground focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--sealed,var(--ring))]";
 
 /** The picker's button: provider mark, model, and the effort as bars plus its name. */
 export function PickerTrigger({
@@ -58,7 +58,7 @@ export function PickerTrigger({
       aria-label={label}
       title={label.replace("Provider and model: ", "")}
       // Shrinks in a narrow composer: the model name truncates before anything overflows.
-      className={cn(TRIGGER_CLASS, "min-w-0 shrink", className)}
+      className={cn(TRIGGER_CLASS, "min-w-0 shrink px-[10px]", className)}
       {...props}
     >
       {providerId ? (
@@ -86,7 +86,11 @@ export function PickerTrigger({
           {EFFORT_NAME[effort]}
         </span>
       )}
-      <ChevronDown className="size-3 shrink-0 opacity-50" aria-hidden />
+      <ChevronDown
+        className="size-4 shrink-0 opacity-60"
+        data-testid="model-picker-chevron"
+        aria-hidden
+      />
     </Button>
   );
 }

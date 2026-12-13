@@ -144,12 +144,13 @@ export function ComposerBox({
   };
 
   return (
-    <div className="mx-auto w-full max-w-[46rem] px-3 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-6 sm:pb-6">
+    <div className="mx-auto w-full max-w-[780px] px-[var(--s3u)] pb-[max(var(--s4u),env(safe-area-inset-bottom))] sm:px-[var(--s6u)] sm:pb-[var(--s6u)]">
       <div className="relative">
         {menu}
         {pinnedBanner}
         <fieldset
           ref={box}
+          data-testid="composer-box"
           aria-label={t("composer.boxAria")}
           onDragOver={(e) => {
             e.preventDefault();
@@ -158,16 +159,13 @@ export function ComposerBox({
           onDragLeave={() => setDragging(false)}
           onDrop={onDrop}
           className={cn(
-            "m-0 min-w-0 p-0 border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] transition-[border-color,box-shadow,transform] duration-[var(--dur-2)] ease-[var(--e-spring)] focus-within:border-[color-mix(in_oklch,var(--fg,var(--foreground))_28%,transparent)] focus-within:shadow-[0_0_0_3px_color-mix(in_oklch,var(--ring)_22%,transparent),var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]",
-            pinnedBanner ? "rounded-b-[16px] border-t-0" : "rounded-[16px]",
+            "m-0 flex min-w-0 flex-col gap-[var(--s2u)] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] pt-[var(--s3u)] pb-0 shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] transition-[border-color,box-shadow,outline-color] duration-[var(--dur-2)] ease-[var(--e-spring)] focus-within:border-[var(--sealed,var(--ring))] has-[textarea:focus-visible]:outline-solid has-[textarea:focus-visible]:outline-2 has-[textarea:focus-visible]:outline-offset-1 has-[textarea:focus-visible]:outline-[var(--sealed,var(--ring))]",
+            pinnedBanner ? "rounded-b-[19px] border-t-0" : "rounded-[19px]",
+            !footer && "pb-[var(--s3u)]",
             dragging &&
               "border-dashed border-[color-mix(in_oklch,var(--ember,var(--primary))_60%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_4%,var(--s1,var(--card)))]",
           )}
         >
-          <AttachmentStrip
-            items={draft.attachments}
-            onRemove={(id) => removeAttachment(draftKey, id)}
-          />
           <textarea
             ref={ref}
             value={draft.text}
@@ -190,10 +188,14 @@ export function ComposerBox({
                   "aria-activedescendant": combobox.open ? combobox.activeId : undefined,
                 }
               : {})}
-            className="keep block max-h-64 min-h-[56px] w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-[14px] leading-relaxed tracking-normal outline-none [field-sizing:content] placeholder:text-muted-foreground/70"
+            className="keep block max-h-64 min-h-[76px] w-full resize-none border-0 bg-transparent px-[var(--s5u)] py-[2px] text-[16px] leading-[24px] tracking-normal shadow-none outline-none [field-sizing:content] placeholder:text-muted-foreground/70 focus:border-0 focus:outline-none focus-visible:border-0 focus-visible:ring-0 focus-visible:outline-none"
+          />
+          <AttachmentStrip
+            items={draft.attachments}
+            onRemove={(id) => removeAttachment(draftKey, id)}
           />
           <DictationStrip dictation={dictation} />
-          <div className="flex flex-wrap items-center gap-0.5 gap-y-1 px-2 pb-2">
+          <div className="flex flex-wrap items-center gap-[var(--s1u)] gap-y-[var(--s1u)] pr-[var(--s3u)] pl-[6px]">
             <input
               ref={fileInput}
               type="file"
@@ -210,24 +212,25 @@ export function ComposerBox({
                 <Button
                   variant="ghost"
                   size="icon-sm"
-                  className="text-muted-foreground"
+                  data-testid="composer-attach-btn"
+                  className="size-[44px] border-0 text-muted-foreground focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--sealed,var(--ring))]"
                   onClick={() => fileInput.current?.click()}
                   aria-label={t("composer.attachAria")}
                 >
-                  <Paperclip />
+                  <Paperclip className="size-4" />
                 </Button>
               </TooltipTrigger>
               <TooltipContent>{t("composer.attachTooltip")}</TooltipContent>
             </Tooltip>
             {options}
-            <div className="ml-auto flex items-center gap-1">
+            <div className="ml-auto flex items-center gap-[var(--s2u)]">
               {actions}
               <VoiceButton dictation={dictation} />
               {children}
             </div>
           </div>
           {footer && (
-            <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))]/40 px-3 py-1.5 text-3xs text-[var(--fg3,var(--muted-foreground))] rounded-b-[15px]">
+            <div className="flex flex-wrap items-center gap-[var(--s2u)] rounded-b-[18px] border-t border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))]/40 px-[var(--s5u)] py-[var(--s2u)] text-3xs text-[var(--fg3,var(--muted-foreground))]">
               {footer}
             </div>
           )}

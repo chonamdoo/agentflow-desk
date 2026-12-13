@@ -1,4 +1,4 @@
-import type { UpdateStatus } from "@codeden/contracts";
+import { CODEDEN_VERSION, type UpdateStatus } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw, RotateCcw } from "lucide-react";
 import { canUpdate } from "@/components/shell/update-banner";
@@ -70,6 +70,11 @@ export function UpdateCheck() {
     ? `Roll back to ${data.rollbackTo}`
     : "Roll back to the previous version";
   const showInstall = data.updateAvailable && canUpdate(data) && data.state === "idle";
+  const bundleDiffersFromServer = data.current !== CODEDEN_VERSION;
+  const triggerRefresh = () => {
+    if (refresh.isPending) return;
+    refresh.mutate();
+  };
 
   return (
     <div className="mt-2 space-y-1.5 text-2xs" data-testid="update-check">
@@ -77,7 +82,6 @@ export function UpdateCheck() {
         <span className={data.updateAvailable ? "text-status-waiting" : "text-muted-foreground"}>
           {text}
         </span>
-        {/* One group, so on a narrow card the buttons wrap together under the text. */}
         {((selfUpdateAvailable && showInstall) || data.enabled) && (
           <div className="flex flex-wrap items-center gap-2">
             {selfUpdateAvailable ? showInstall ? <UpdateInstallButton busy={busy} /> : null : null}
@@ -85,7 +89,7 @@ export function UpdateCheck() {
               <Button
                 size="xs"
                 variant="ghost"
-                onClick={() => refresh.mutate()}
+                onClick={triggerRefresh}
                 disabled={refresh.isPending}
               >
                 <RefreshCw className={refresh.isPending ? "animate-spin" : undefined} /> Check now
@@ -94,6 +98,11 @@ export function UpdateCheck() {
           </div>
         )}
       </div>
+      {bundleDiffersFromServer && (
+        <p className="text-muted-foreground tabular-nums" data-testid="update-check-version-split">
+          Web bundle v{CODEDEN_VERSION} · Server v{data.current}
+        </p>
+      )}
       {data.source === "source" ? (
         <p className="text-muted-foreground">
           Update this source build with <code className="font-mono">{data.command}</code>.
