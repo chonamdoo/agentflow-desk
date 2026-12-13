@@ -10,7 +10,9 @@ import com.agentflow.mobile.core.model.McpInstallSummary
 import com.agentflow.mobile.core.model.McpPreviewServer
 import com.agentflow.mobile.core.model.DeviceOverview
 import com.agentflow.mobile.core.model.EvidenceImage
+import com.agentflow.mobile.core.model.GenUiAlreadySubmittedException
 import com.agentflow.mobile.core.model.GenUiSubmission
+import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PairedDevice
 import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.core.model.ChatModelOption
@@ -35,6 +37,8 @@ import com.agentflow.mobile.domain.repository.EvidenceImageRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import kotlinx.coroutines.CancellationException
 import com.agentflow.mobile.domain.repository.PushRegistrationRepository
 import java.security.MessageDigest
 import java.util.UUID
@@ -52,26 +56,52 @@ class GenUiRepositoryImpl @Inject constructor(
 ) : GenUiRepository {
 
     override suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission> =
-        runCatching {
-            hostRepository.requireActiveHost()
-            val response = api.submitGenUiBlock(botId, blockId, GenUiSubmitRequestDto(values))
-            val body = response.body()
-            if (response.isSuccessful && body != null && body.approvalId.isNotBlank()) {
-                return@runCatching GenUiSubmission(body.blockId.ifBlank { blockId }, body.approvalId, body.cardId, body.actionClass)
+        try {
+            val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+            if (!MobileScope.isMobileOwner(active.scope)) {
+                throw SecurityException("거부 — 읽기 전용 세션은 폼을 보낼 수 없습니다 (mobile_readonly)")
             }
-            val error = parseApiError(response.errorBody()?.string())
-            throw IllegalStateException(submitFailure(response.code(), error?.code, error?.message))
+            val response = api.submitGenUiBlock(botId, blockId, GenUiSubmitRequestDto(values))
+            if (response.code() == 401) throw UnauthorizedSessionException()
+            val body = response.body()
+            val approvalId = body?.approvalId?.trim().orEmpty()
+            if (response.isSuccessful && body != null && approvalId.isNotEmpty()) {
+                val resolvedBlockId = body.blockId.trim().ifBlank { blockId }
+                val resolvedCardId = body.cardId.trim().ifBlank { "apr:$approvalId" }
+                Result.success(GenUiSubmission(resolvedBlockId, approvalId, resolvedCardId, body.actionClass.trim()))
+            } else {
+                val error = parseApiError(response.errorBody()?.string())
+                val code = error?.code?.trim()?.takeIf { it.isNotEmpty() }
+                val message = submitFailure(response.code(), code, error?.message)
+                when {
+                    code == "block_already_submitted" || code == "block_not_open" ->
+                        throw GenUiAlreadySubmittedException(blockId, code, message)
+                    response.code() == 403 || code == "mobile_scope_denied" || code == "mobile_readonly" ->
+                        throw SecurityException(message)
+                    else -> throw IllegalStateException(message)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
         }
 
     private fun submitFailure(httpCode: Int, code: String?, serverMessage: String?): String = when (code) {
         "mobile_scope_denied", "mobile_readonly" -> "거부 — 읽기 전용 세션은 폼을 보낼 수 없습니다 ($code)"
-        "block_not_open" -> "이미 보낸 폼입니다 ($code)"
+        "block_already_submitted", "block_not_open" -> "이미 보낸 폼입니다 ($code)"
         "block_not_found" -> "이 폼은 더 이상 열려 있지 않습니다 ($code)"
         "block_not_form" -> "보낼 수 있는 폼이 아닙니다 ($code)"
-        "invalid_values" -> "입력값을 확인하세요${serverMessage?.let { " — $it" }.orEmpty()} ($code)"
+        "bot_not_active" -> "봇이 활성 상태가 아니라 보낼 수 없습니다 ($code)"
+        "run_bot_mismatch" -> "실행 대상 봇과 일치하지 않아 보낼 수 없습니다 ($code)"
+        "invalid_values", "invalid_genui_submit" -> "입력값을 확인하세요${serverMessage?.let { " — $it" }.orEmpty()} ($code)"
         "invalid_datetime" -> mapInvalidDateTimeError(code, serverMessage) ?: "날짜 또는 시각이 올바르지 않습니다 ($code)"
         "E_ESTOP" -> "전체 봇 멈춤 중이라 보낼 수 없습니다 ($code)"
-        else -> if (code != null) "보내지 못했습니다 (HTTP $httpCode · $code)" else "보내지 못했습니다 (HTTP $httpCode)"
+        else -> when {
+            httpCode == 403 -> "거부 — 읽기 전용 세션은 폼을 보낼 수 없습니다 (HTTP 403)"
+            code != null -> "보내지 못했습니다 (HTTP $httpCode · $code)"
+            else -> "보내지 못했습니다 (HTTP $httpCode)"
+        }
     }
 }
 

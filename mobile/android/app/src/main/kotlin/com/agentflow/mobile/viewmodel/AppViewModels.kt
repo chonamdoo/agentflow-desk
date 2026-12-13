@@ -35,8 +35,11 @@ import kotlinx.collections.immutable.toImmutableSet
 import android.os.Build
 import com.agentflow.mobile.core.model.ApprovalAlertPolicy
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.GenUiAlreadySubmittedException
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.domain.mvi.FormSubmitState
+import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import kotlinx.coroutines.CancellationException
 import com.agentflow.mobile.domain.repository.BiometricKeyRepository
 import com.agentflow.mobile.domain.repository.DeviceRepository
 import com.agentflow.mobile.domain.repository.EvidenceImageRepository
@@ -492,9 +495,16 @@ class BotLiveViewModel @Inject constructor(
     val browserScreenshots: StateFlow<ImmutableMap<String, EvidenceViewModel.ImageState>> =
         mutableBrowserScreenshots.asStateFlow()
 
-    /** Submits the filled form to the host. 접수 is reported only after the host created the approval. */
     fun submitForm(botId: String, block: GenUiGateResult.Allowed, values: Map<String, String>) {
-        if (mutableForms.value[block.id] is FormSubmitState.Submitting) return
+        val current = mutableForms.value[block.id]
+        if (
+            block.isSubmitted ||
+            current is FormSubmitState.Submitting ||
+            current is FormSubmitState.Accepted ||
+            current is FormSubmitState.AlreadySubmitted
+        ) {
+            return
+        }
         mutableForms.value = (mutableForms.value + (block.id to FormSubmitState.Submitting)).toImmutableMap()
         val submitted = block.payload.fields.associate { field -> field.id to (values[field.id] ?: field.value).trim() }
             .filterValues { it.isNotEmpty() }
@@ -505,10 +515,31 @@ class BotLiveViewModel @Inject constructor(
                     submittedChannel.trySend(it.approvalId)
                     effectChannel.trySend("접수했습니다 · 승인 카드로 올라갔습니다")
                 }
-                .onFailure {
-                    val message = it.message ?: "봇에 보내지 못했습니다"
-                    mutableForms.value = (mutableForms.value + (block.id to FormSubmitState.Failed(message))).toImmutableMap()
-                    effectChannel.trySend(message)
+                .onFailure { error ->
+                    when (error) {
+                        is CancellationException -> throw error
+                        is GenUiAlreadySubmittedException -> {
+                            val message = error.message ?: "이미 보낸 폼입니다"
+                            mutableForms.value = (mutableForms.value + (block.id to FormSubmitState.AlreadySubmitted(message))).toImmutableMap()
+                            submittedChannel.trySend(block.blockId)
+                            effectChannel.trySend("$message · 확인 대기 승인 카드를 확인하세요")
+                        }
+                        is UnauthorizedSessionException -> {
+                            val message = "연결이 만료됐습니다. 기기를 다시 연결하세요."
+                            mutableForms.value = (mutableForms.value + (block.id to FormSubmitState.Failed(message))).toImmutableMap()
+                            effectChannel.trySend(message)
+                        }
+                        is HostNotConnectedException, is IOException -> {
+                            val message = "호스트 연결을 확인한 뒤 다시 시도하세요."
+                            mutableForms.value = (mutableForms.value + (block.id to FormSubmitState.Failed(message))).toImmutableMap()
+                            effectChannel.trySend(message)
+                        }
+                        else -> {
+                            val message = error.message ?: "봇에 보내지 못했습니다"
+                            mutableForms.value = (mutableForms.value + (block.id to FormSubmitState.Failed(message))).toImmutableMap()
+                            effectChannel.trySend(message)
+                        }
+                    }
                 }
         }
     }

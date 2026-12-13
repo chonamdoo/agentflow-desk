@@ -366,11 +366,94 @@ class HostFeatureRepositoriesTest {
                 Response.error(status, """{"error":{"code":"$code","message":"m"}}""".toResponseBody())
         }
         val repo = GenUiRepositoryImpl(FakeHostRepository(), api)
-        assertTrue(repo.submit("b", "g", emptyMap()).exceptionOrNull()!!.message!!.contains("block_not_open"))
+        val legacyDup = repo.submit("b", "g", emptyMap()).exceptionOrNull()
+        assertTrue(legacyDup is com.agentflow.mobile.core.model.GenUiAlreadySubmittedException)
+        assertTrue(legacyDup!!.message!!.contains("block_not_open"))
+        code = "block_already_submitted"; status = 409
+        val serverDup = repo.submit("b", "g", emptyMap()).exceptionOrNull()
+        assertTrue(serverDup is com.agentflow.mobile.core.model.GenUiAlreadySubmittedException)
+        assertTrue(serverDup!!.message!!.contains("block_already_submitted"))
+        code = "bot_not_active"; status = 409
+        val botInactive = repo.submit("b", "g", emptyMap()).exceptionOrNull()
+        assertFalse(botInactive is com.agentflow.mobile.core.model.GenUiAlreadySubmittedException)
+        assertTrue(botInactive!!.message!!.contains("bot_not_active"))
         code = "mobile_scope_denied"; status = 403
-        assertTrue(repo.submit("b", "g", emptyMap()).exceptionOrNull()!!.message!!.contains("읽기 전용"))
+        val denied = repo.submit("b", "g", emptyMap()).exceptionOrNull()
+        assertTrue(denied is SecurityException)
+        assertTrue(denied!!.message!!.contains("읽기 전용"))
         code = "invalid_values"; status = 400
         assertTrue(repo.submit("b", "g", emptyMap()).isFailure)
+        code = "unauthorized"; status = 401
+        assertTrue(repo.submit("b", "g", emptyMap()).exceptionOrNull() is com.agentflow.mobile.domain.repository.UnauthorizedSessionException)
+    }
+
+    @Test
+    fun genUiSubmitDecodesNumericExpiresAt201AndBlocksReadOnlyBeforeDispatch() = runTest {
+        val json = NetworkModule.provideJson()
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setResponseCode(201).setBody(
+                    """
+                    {
+                      "blockId": "blk-c13a",
+                      "approvalId": "apr-c13a-1",
+                      "cardId": "apr:apr-c13a-1",
+                      "runId": null,
+                      "actionClass": "write_external",
+                      "payloadSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      "policyEpoch": 3,
+                      "expiresAt": 1765588000000,
+                      "values": {"target": "prod"}
+                    }
+                    """.trimIndent(),
+                ),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(409).setBody(
+                    """{"error":{"code":"block_already_submitted","message":"GenUI block already submitted"}}""",
+                ),
+            )
+            val registry = ActiveHostRegistry().apply { update(server.url("/").toString().trimEnd('/'), "test-token") }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, json))
+
+            val ownerRepo = GenUiRepositoryImpl(FakeHostRepository(), api)
+            val first = ownerRepo.submit("bot-1", "blk-c13a", mapOf("target" to "prod")).getOrThrow()
+            assertEquals("blk-c13a", first.blockId)
+            assertEquals("apr-c13a-1", first.approvalId)
+            assertEquals("apr:apr-c13a-1", first.cardId)
+            assertEquals("write_external", first.actionClass)
+
+            val dupErr = ownerRepo.submit("bot-1", "blk-c13a", mapOf("target" to "prod")).exceptionOrNull()
+            assertTrue(dupErr is com.agentflow.mobile.core.model.GenUiAlreadySubmittedException)
+            assertEquals("block_already_submitted", (dupErr as com.agentflow.mobile.core.model.GenUiAlreadySubmittedException).errorCode)
+            assertEquals(2, server.requestCount)
+
+            val readonlyProfile = com.agentflow.mobile.core.model.HostProfile(
+                id = "ro-desk",
+                displayName = "desk.tail9f.ts.net",
+                baseUrl = server.url("/").toString().trimEnd('/'),
+                transportKind = com.agentflow.mobile.core.model.TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+                scope = "mobile:readonly",
+                isActive = true,
+            )
+            val readonlyHost = object : com.agentflow.mobile.domain.repository.HostConnectionRepository {
+                override val profiles = kotlinx.coroutines.flow.MutableStateFlow(listOf(readonlyProfile))
+                override val activeProfile = kotlinx.coroutines.flow.MutableStateFlow<com.agentflow.mobile.core.model.HostProfile?>(readonlyProfile)
+                override val vpnState = kotlinx.coroutines.flow.MutableStateFlow(com.agentflow.mobile.core.model.VpnTransportState())
+                override suspend fun saveAndActivateProfile(profile: com.agentflow.mobile.core.model.HostProfile, bearerToken: String?) = Unit
+                override suspend fun switchActiveHost(profileId: String) = readonlyProfile
+                override suspend fun removeProfile(profileId: String) = Unit
+                override suspend fun pairFromPayload(payload: com.agentflow.mobile.core.model.PairingPayload, deviceLabel: String) = Result.success(readonlyProfile)
+                override suspend fun probeHost(baseUrl: String, bearerToken: String?) = com.agentflow.mobile.core.model.HostProbeResult(reachable = true)
+                override suspend fun activeBearerToken() = "tok"
+                override suspend fun signOutActiveDevice() = Result.success(Unit)
+                override suspend fun previewHost(baseUrl: String) = com.agentflow.mobile.core.model.HostPreview()
+            }
+            val roResult = GenUiRepositoryImpl(readonlyHost, api).submit("bot-1", "blk-c13a", mapOf("target" to "prod"))
+            assertTrue(roResult.exceptionOrNull() is SecurityException)
+            assertEquals(2, server.requestCount)
+        }
     }
 
     @Test

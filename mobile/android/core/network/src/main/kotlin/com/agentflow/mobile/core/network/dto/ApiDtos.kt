@@ -934,11 +934,11 @@ data class GenUiSubmitResponseDto(
     val blockId: String = "",
     val approvalId: String = "",
     val cardId: String = "",
-    val runId: String = "",
+    val runId: String? = null,
     val actionClass: String = "",
     val payloadSha256: String = "",
-    val policyEpoch: Int = 0,
-    val expiresAt: String = "",
+    val policyEpoch: Long = 0L,
+    val expiresAt: JsonPrimitive? = null,
 )
 
 @Serializable

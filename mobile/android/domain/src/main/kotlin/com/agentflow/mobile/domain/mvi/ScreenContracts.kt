@@ -228,5 +228,7 @@ sealed interface FormSubmitState {
     @Immutable
     data class Accepted(val approvalId: String) : FormSubmitState
     @Immutable
+    data class AlreadySubmitted(val message: String) : FormSubmitState
+    @Immutable
     data class Failed(val message: String) : FormSubmitState
 }
