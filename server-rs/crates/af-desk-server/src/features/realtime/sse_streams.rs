@@ -508,6 +508,7 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
         ticker.tick().await;
         loop {
             tokio::select! {
+                _ = tx.closed() => break,
                 _ = ticker.tick() => {
                     if tx.send(Bytes::from_static(b": heartbeat\n\n")).await.is_err() {
                         break;
@@ -763,6 +764,7 @@ pub async fn handle_computer_stream(
         ticker.tick().await;
         loop {
             tokio::select! {
+                _ = tx.closed() => break,
                 _ = ticker.tick() => {
                     if tx.send(Bytes::from_static(b": heartbeat\n\n")).await.is_err() {
                         break;

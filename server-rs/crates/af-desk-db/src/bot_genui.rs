@@ -202,6 +202,12 @@ fn load_block_row(
 
 impl DeskDb {
     pub fn create_bot_genui_block(&self, bot_id: &str, block: &Value) -> Result<Value, DbError> {
+        if !block.is_object() {
+            return Err(invalid_input(
+                "invalid_genui_block",
+                "GenUI block must be a JSON object",
+            ));
+        }
         let block_id = non_empty_prop(block, "blockId").unwrap_or_else(new_uuid);
         if block_id.contains('/') || block_id.contains("..") {
             return Err(invalid_input(
@@ -233,11 +239,26 @@ impl DeskDb {
                         |r| r.get(0),
                     )
                     .optional()?;
-                if matches!(existing_status.as_deref(), Some("submitted" | "submitting")) {
-                    return Err(conflict("block_already_submitted", "GenUI block already submitted"));
+                match existing_status.as_deref() {
+                    Some("submitted" | "submitting") => {
+                        return Err(conflict(
+                            "block_already_submitted",
+                            "GenUI block already submitted",
+                        ));
+                    }
+                    Some(status) if status != "open" => {
+                        return Err(conflict(
+                            "block_already_settled",
+                            "GenUI block is already settled",
+                        ));
+                    }
+                    _ => {}
                 }
                 let mut stored_block = block.clone();
                 if let Some(obj) = stored_block.as_object_mut() {
+                    obj.remove("approvalId");
+                    obj.remove("submittedValues");
+                    obj.remove("deliveredAt");
                     obj.insert("blockId".to_string(), Value::String(block_id.clone()));
                     obj.insert("botId".to_string(), Value::String(canonical_bot_id.clone()));
                     obj.insert("status".to_string(), Value::String(requested_status.clone()));
