@@ -1198,6 +1198,86 @@ fn find_turn_by_client_message_id_on_conn(
     .map_err(DbError::from)
 }
 
+fn canonical_started_by_kind(raw: &str) -> &'static str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("human")
+        || trimmed.eq_ignore_ascii_case("user")
+    {
+        "user"
+    } else if trimmed.eq_ignore_ascii_case("orchestrator") {
+        "orchestrator"
+    } else if trimmed.eq_ignore_ascii_case("pm") {
+        "pm"
+    } else {
+        "automation"
+    }
+}
+
+pub(crate) fn normalize_started_by_value(raw: &Value) -> Value {
+    match raw {
+        Value::Object(obj) => {
+            let mut normalized = obj.clone();
+            let raw_kind = obj
+                .get("kind")
+                .or_else(|| obj.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let kind = canonical_started_by_kind(raw_kind);
+            if !obj.contains_key("kind") {
+                normalized.remove("type");
+            }
+            normalized.insert("kind".to_string(), Value::String(kind.to_string()));
+            Value::Object(normalized)
+        }
+        Value::String(s) => json!({ "kind": canonical_started_by_kind(s) }),
+        _ => json!({ "kind": "user" }),
+    }
+}
+
+pub(crate) fn normalize_forked_from_value(raw: &Value) -> Option<Value> {
+    match raw {
+        Value::Null => None,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| {
+                json!({
+                    "sessionId": trimmed,
+                    "checkpoint": Value::Null,
+                    "kind": "fork",
+                })
+            })
+        }
+        Value::Object(obj) => {
+            let session_id = obj
+                .get("sessionId")
+                .or_else(|| obj.get("session_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let mut normalized = obj.clone();
+            normalized.insert("sessionId".to_string(), Value::String(session_id));
+            normalized.remove("session_id");
+            if !normalized.contains_key("checkpoint") {
+                normalized.insert("checkpoint".to_string(), Value::Null);
+            }
+            if let Some(started_by) = normalized.get("startedBy").cloned() {
+                if started_by.is_null() {
+                    normalized.remove("startedBy");
+                } else {
+                    normalized.insert(
+                        "startedBy".to_string(),
+                        normalize_started_by_value(&started_by),
+                    );
+                }
+            }
+            Some(Value::Object(normalized))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn create_session_on_conn(
     tx: &Connection,
     input: &Value,
@@ -1278,11 +1358,9 @@ pub(crate) fn create_session_on_conn_with_data_dir(
         .get("parentSessionId")
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    let started_by = match input.get("startedBy") {
-        Some(Value::String(s)) => serde_json::to_string(&Value::String(s.clone()))?,
-        Some(v) if !v.is_null() => serde_json::to_string(v)?,
-        _ => serde_json::to_string(&json!({ "kind": "user" }))?,
-    };
+    let started_by = serde_json::to_string(&normalize_started_by_value(
+        input.get("startedBy").unwrap_or(&Value::Null),
+    ))?;
     let purpose = input
         .get("purpose")
         .or_else(|| input.get("prompt"))
@@ -1475,12 +1553,10 @@ pub(crate) fn create_session_on_conn_with_data_dir(
         .get("planMode")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let forked_from = input.get("forkedFrom").and_then(|v| match v {
-        Value::Null => None,
-        Value::String(s) if s.trim().is_empty() => None,
-        Value::String(s) => Some(s.clone()),
-        other => json_text(Some(other)),
-    });
+    let forked_from = input
+        .get("forkedFrom")
+        .and_then(normalize_forked_from_value)
+        .and_then(|v| json_text(Some(&v)));
     let account_id = input
         .get("accountId")
         .or_else(|| input.get("account_id"))
@@ -3791,11 +3867,24 @@ impl DeskDb {
         } else {
             source.cwd.clone()
         };
+        let turn_id = body
+            .get("turnId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut forked_from = json!({
+            "sessionId": source.id,
+            "checkpoint": Value::Null,
+            "kind": "fork",
+        });
+        if let Some(tid) = turn_id {
+            forked_from["turnId"] = Value::String(tid.to_string());
+        }
         let input = json!({
             "projectId": source.project_id,
             "role": source.role,
             "parentSessionId": source.id,
-            "startedBy": "human",
+            "startedBy": { "kind": "user" },
             "purpose": body.get("purpose").and_then(Value::as_str).unwrap_or(&source.purpose),
             "scope": source.scope,
             "title": title,
@@ -3807,7 +3896,7 @@ impl DeskDb {
             "status": "idle",
             "cwd": propagated_cwd,
             "worktreePath": propagated_worktree,
-            "forkedFrom": source_id,
+            "forkedFrom": forked_from,
             "accountId": source.account_id
         });
         self.create_session(&input)
@@ -6435,6 +6524,105 @@ mod tests {
             "session_not_found",
         ] {
             assert!(super::is_retryable_failure_code(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn fork_session_writes_canonical_started_by_and_forked_from_and_read_normalizes_legacy_rows() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).unwrap();
+        let (proj, _) = db
+            .create_project(&json!({ "name": "ForkContract", "path": "/tmp/fork-contract" }))
+            .unwrap();
+        let (source, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "role": "agent",
+                "provider": "claude",
+                "title": "Source session",
+                "cwd": "/tmp/fork-contract"
+            }))
+            .unwrap();
+        let (forked, _) = db
+            .fork_session(&source.id, &json!({ "turnId": "turn-42" }))
+            .unwrap();
+        assert_eq!(forked.started_by, json!({ "kind": "user" }));
+        assert_eq!(
+            forked.forked_from,
+            Some(json!({
+                "sessionId": source.id,
+                "checkpoint": null,
+                "kind": "fork",
+                "turnId": "turn-42"
+            }))
+        );
+
+        let (legacy_input_sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "role": "agent",
+                "provider": "codex",
+                "startedBy": "human",
+                "forkedFrom": source.id,
+                "cwd": "/tmp/fork-contract"
+            }))
+            .unwrap();
+        assert_eq!(legacy_input_sess.started_by, json!({ "kind": "user" }));
+        assert_eq!(
+            legacy_input_sess.forked_from,
+            Some(json!({
+                "sessionId": source.id,
+                "checkpoint": null,
+                "kind": "fork"
+            }))
+        );
+
+        for (raw_started_by, raw_forked_from, expected_started_by, expected_forked_from) in [
+            (
+                r#""human""#,
+                Some(source.id.as_str()),
+                json!({ "kind": "user" }),
+                Some(json!({
+                    "sessionId": source.id,
+                    "checkpoint": null,
+                    "kind": "fork"
+                })),
+            ),
+            (
+                "human",
+                Some(r#"{"sessionId":"legacy-src","kind":"handoff"}"#),
+                json!({ "kind": "user" }),
+                Some(json!({
+                    "sessionId": "legacy-src",
+                    "checkpoint": null,
+                    "kind": "handoff"
+                })),
+            ),
+            (
+                r#"{"kind":"human"}"#,
+                Some(
+                    r#"{"sessionId":"legacy-src","checkpoint":2,"kind":"review","reviewedSha":"abc123"}"#,
+                ),
+                json!({ "kind": "user" }),
+                Some(json!({
+                    "sessionId": "legacy-src",
+                    "checkpoint": 2,
+                    "kind": "review",
+                    "reviewedSha": "abc123"
+                })),
+            ),
+            (r#""schedule""#, None, json!({ "kind": "automation" }), None),
+        ] {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET started_by = ?1, forked_from = ?2 WHERE id = ?3",
+                    rusqlite::params![raw_started_by, raw_forked_from, legacy_input_sess.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let loaded = db.get_session(&legacy_input_sess.id).unwrap();
+            assert_eq!(loaded.started_by, expected_started_by);
+            assert_eq!(loaded.forked_from, expected_forked_from);
         }
     }
 }

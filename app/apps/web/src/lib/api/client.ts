@@ -238,7 +238,7 @@ export interface CodeDenClient extends AfCompositionsApi {
     evaluate(
       input: Pick<
         StartSessionRequestInit,
-        "projectId" | "provider" | "model" | "accountId" | "autonomy" | "planMode"
+        "projectId" | "role" | "provider" | "model" | "accountId" | "autonomy" | "planMode"
       >,
     ): Promise<ExecutionDecision>;
     candidates(): Promise<{ provider: string; model: string; account: string }[]>;
