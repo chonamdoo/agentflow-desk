@@ -62,14 +62,21 @@ class OfflineErrorLocalizationRealServerE2eTest {
 
                 composeRule.onAllNodesWithText("봇").onFirst().assertIsDisplayed().performClick()
                 composeRule.waitForIdle()
-                assertTrue("Seeded room '$roomName' must be listed under 봇 tab", waitForNode(roomName, 15_000L))
+                logSafeScreen("after_bots_tab_click")
+                assertTrue(
+                    "Seeded room '$roomName' must be listed under 봇 tab (labels=${safeVisibleLabels()})",
+                    waitForScrollableNode(roomName, 15_000L),
+                )
+                logSafeScreen("after_scroll_to_room")
 
                 postProxyControl(proxyCtrlUrl, "/__test_proxy/cut")
                 scrollToAndClick(roomName)
+                logSafeScreen("after_room_outage_click")
 
                 val roomErrorVisible = waitForCondition(20_000L) {
                     hasSubstringNode("호스트에 연결할 수 없습니다") && hasAnyNodeWithText("다시 시도")
                 }
+                logSafeScreen("after_room_outage_error")
                 assertTrue(
                     "Room screen must display localized '호스트에 연결할 수 없습니다' and '다시 시도' button during outage (labels=${safeVisibleLabels()})",
                     roomErrorVisible,
@@ -82,21 +89,31 @@ class OfflineErrorLocalizationRealServerE2eTest {
                 val roomRecovered = waitForCondition(20_000L) {
                     !hasSubstringNode("호스트에 연결할 수 없습니다") && hasAnyNodeWithText(roomName)
                 }
-                assertTrue("Room '$roomName' must recover cleanly after tapping 다시 시도", roomRecovered)
+                logSafeScreen("after_room_recovered")
+                assertTrue("Room '$roomName' must recover cleanly after tapping 다시 시도 (labels=${safeVisibleLabels()})", roomRecovered)
                 assertNoRawNetworkErrorLeaks()
 
                 Espresso.pressBack()
                 composeRule.waitForIdle()
-                assertTrue("Must return to bottom tab bar before opening 프로젝트 tab", waitForNode("프로젝트", 10_000L))
+                assertTrue("Must return to bottom tab bar before opening 프로젝트 tab (labels=${safeVisibleLabels()})", waitForNode("프로젝트", 10_000L))
 
                 composeRule.onAllNodesWithText("프로젝트").onFirst().assertIsDisplayed().performClick()
                 composeRule.waitForIdle()
-                assertTrue("Seeded project '$projectName' must be listed under 프로젝트 tab", waitForNode(projectName, 15_000L))
+                logSafeScreen("after_projects_tab_click")
+                assertTrue(
+                    "Seeded project '$projectName' must be listed under 프로젝트 tab (labels=${safeVisibleLabels()})",
+                    waitForScrollableNode(projectName, 15_000L),
+                )
                 scrollToAndClick(projectName)
+                logSafeScreen("after_project_open")
                 if (waitForCondition(4_000L) { hasAnyNodeWithText("작업 · PR") } && !hasAnyNodeWithText(sessionTitle)) {
                     scrollToAndClick("작업 · PR")
                 }
-                assertTrue("Seeded session '$sessionTitle' must be listed under '$projectName'", waitForNode(sessionTitle, 15_000L))
+                assertTrue(
+                    "Seeded session '$sessionTitle' must be listed under '$projectName' (labels=${safeVisibleLabels()})",
+                    waitForScrollableNode(sessionTitle, 15_000L),
+                )
+                logSafeScreen("after_scroll_to_session")
 
                 postProxyControl(proxyCtrlUrl, "/__test_proxy/cut")
                 scrollToAndClick(sessionTitle)
@@ -233,29 +250,39 @@ class OfflineErrorLocalizationRealServerE2eTest {
         }
     }
 
-    private fun waitForScrollableText(text: String, timeoutMs: Long) {
+    private fun waitForScrollableNode(text: String, timeoutMs: Long): Boolean {
         val deadlineMs = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadlineMs) {
             if (hasAnyNodeWithText(text)) {
-                return
+                return true
             }
             val scrollables = composeRule.onAllNodes(hasScrollAction())
-            val count = scrollables.fetchSemanticsNodes().size
-            for (index in 0 until count) {
+            val nodes = scrollables.fetchSemanticsNodes()
+            for (index in nodes.indices) {
                 if (runCatching { scrollables[index].performScrollToNode(hasText(text)) }.isSuccess) {
                     composeRule.waitForIdle()
                     if (hasAnyNodeWithText(text)) {
-                        return
+                        return true
                     }
                 }
             }
-            if (count > 0) {
-                runCatching { scrollables[0].performTouchInput { swipeUp() } }
+            val primaryIdx = nodes.indices.maxByOrNull { nodes[it].boundsInRoot.height }
+            if (primaryIdx != null) {
+                runCatching { scrollables[primaryIdx].performTouchInput { swipeUp() } }
                 composeRule.waitForIdle()
+                if (hasAnyNodeWithText(text)) {
+                    return true
+                }
             }
             Thread.sleep(250L)
         }
-        waitForText(text, timeoutMs = 1_000L)
+        return hasAnyNodeWithText(text)
+    }
+
+    private fun waitForScrollableText(text: String, timeoutMs: Long) {
+        if (!waitForScrollableNode(text, timeoutMs)) {
+            waitForText(text, timeoutMs = 1_000L)
+        }
     }
 
     private fun waitForAnyScrollableText(labels: List<String>, timeoutMs: Long): String {
@@ -289,8 +316,8 @@ class OfflineErrorLocalizationRealServerE2eTest {
 
     private fun scrollToAndClick(label: String) {
         val scrollables = composeRule.onAllNodes(hasScrollAction())
-        val count = scrollables.fetchSemanticsNodes().size
-        for (index in 0 until count) {
+        val nodes = scrollables.fetchSemanticsNodes()
+        for (index in nodes.indices) {
             if (runCatching { scrollables[index].performScrollToNode(hasText(label)) }.isSuccess) {
                 composeRule.waitForIdle()
                 break
@@ -299,10 +326,11 @@ class OfflineErrorLocalizationRealServerE2eTest {
         val target = composeRule.onAllNodesWithText(label).onFirst()
         runCatching { target.performScrollTo() }
         composeRule.waitForIdle()
-        if (!isDisplayed(target) && count > 0) {
+        val primaryIdx = nodes.indices.maxByOrNull { nodes[it].boundsInRoot.height }
+        if (!isDisplayed(target) && primaryIdx != null) {
             repeat(5) {
                 if (!isDisplayed(target)) {
-                    runCatching { scrollables[0].performTouchInput { swipeUp() } }
+                    runCatching { scrollables[primaryIdx].performTouchInput { swipeUp() } }
                     composeRule.waitForIdle()
                 }
             }
@@ -355,6 +383,6 @@ class OfflineErrorLocalizationRealServerE2eTest {
     }
 
     companion object {
-        private val SENSITIVE_CODE_REGEX = Regex("[0-9A-Fa-f]{4,}|\\b\\d{3}[\\s-]\\d{3}\\b")
+        private val SENSITIVE_CODE_REGEX = Regex("[0-9A-Fa-f]{4,}|[0-9A-Fa-f]{3}\\s*[-—–]\\s*[0-9A-Fa-f]{3}")
     }
 }
