@@ -1929,6 +1929,9 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
             ),
             "replaying minimal counterexample must classify as Reproduced({expected_code}): {replayed_still_fails:?}"
         );
+        replayed_still_fails
+            .verify_current_run_mac(&signing_key)
+            .expect("Reproduced verdict current_run_mac must verify");
 
         let replayed_same_build_flaky = replay_counterexample_with_options(
             &saved_path,
@@ -1955,6 +1958,9 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
             ),
             "passing on identical binary must classify as FlakyPass for {control:?}: {replayed_same_build_flaky:?}"
         );
+        replayed_same_build_flaky
+            .verify_current_run_mac(&signing_key)
+            .expect("FlakyPass verdict current_run_mac must verify");
 
         let replayed_cross_build_fixed = replay_counterexample_with_options(
             &saved_path,
@@ -1983,6 +1989,9 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
             ),
             "consistent pass on distinct server binary must classify as FixedPass for {control:?}: {replayed_cross_build_fixed:?}"
         );
+        replayed_cross_build_fixed
+            .verify_current_run_mac(&signing_key)
+            .expect("FixedPass verdict current_run_mac must verify");
 
         let class_b_mismatch = replay_counterexample_with_options(
             &saved_path,
@@ -2162,6 +2171,26 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
             .expect("live browser artifact");
     let ui_path = artifacts.join("live-browser-ce.json");
     fs::write(&ui_path, serde_json::to_vec_pretty(&ui_art).expect("ser")).expect("write ui art");
+    let incomparable_same_build = replay_counterexample_with_options(
+        &ui_path,
+        &build_a,
+        &paths,
+        ReplayExecutionOptions {
+            policy: ReplayBuildPolicy::SameBuildOnly,
+            class_b_off: true,
+            guard: GuardControl::Enforced,
+            signing_key: Some(&signing_key),
+        },
+    )
+    .await
+    .expect_err(
+        "server-API-only replay must reject LiveBrowserSession artifact under SameBuildOnly too",
+    );
+    assert_eq!(
+        incomparable_same_build.code(),
+        ERR_INSUFFICIENT_COMPARABLE_EVIDENCE
+    );
+
     let incomparable = replay_counterexample_with_options(
         &ui_path,
         &build_b,
@@ -2959,10 +2988,12 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
         ERR_PROVENANCE_KEY_MISMATCH, ERR_PROVENANCE_KEY_MISSING, ERR_PROVENANCE_SIGNATURE_INVALID,
         ERR_PROVENANCE_SIGNATURE_MISSING, ERR_REPLAY_METADATA_MISMATCH, ERR_SCHEMA_V1_UNSUPPORTED,
         EXIT_CODE_FAILURE_OR_REPRODUCED, EXIT_CODE_FLAKY_PASS, EXIT_CODE_HARNESS_OR_CONTRACT,
-        EXIT_CODE_TRUSTED_PASS, EvidenceAuthority, ExecutionProvenance, FIX_CONFIRMATION_RUNS,
-        GeneratorConfig, GuardControl, JourneyCommand, ModelActor, ModelProvider, ObservationFault,
-        PROVENANCE_KEY_ID_ENV, PROVENANCE_SIGNING_KEY_ENV, ProvenanceSigningKey,
-        RuntimeBuildContext, other_build_sha, run_sequence_against_real_server, shrink_sequence,
+        EXIT_CODE_SIGNATURE_REJECTED, EXIT_CODE_TRUSTED_PASS, EXIT_CODE_UNTRUSTED_LOCAL,
+        EvidenceAuthority, ExecutionProvenance, FIX_CONFIRMATION_RUNS, GeneratorConfig,
+        GuardControl, JourneyCommand, ModelActor, ModelProvider, ObservationFault,
+        PROVENANCE_KEY_ID_ENV, PROVENANCE_SIGNING_KEY_ENV, ProvenanceSigningKey, ReplayVerdict,
+        RuntimeBuildContext, StateModelRunReport, other_build_sha,
+        run_sequence_against_real_server, shrink_sequence,
     };
     use af_journey_runner::ui_core::Surface;
 
@@ -3001,7 +3032,7 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
         .expect("gen without key");
     assert_eq!(
         gen_no_key.status.code(),
-        Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT))
+        Some(i32::from(EXIT_CODE_UNTRUSTED_LOCAL))
     );
     assert!(String::from_utf8_lossy(&gen_no_key.stderr).contains(ERR_PROVENANCE_KEY_MISSING));
 
@@ -3018,10 +3049,48 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
     let short_stderr = String::from_utf8_lossy(&gen_short_key.stderr);
     assert_eq!(
         gen_short_key.status.code(),
-        Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT))
+        Some(i32::from(EXIT_CODE_SIGNATURE_REJECTED))
     );
     assert!(short_stderr.contains(ERR_PROVENANCE_KEY_INVALID));
     assert_no_signing_secret_leak("short-key stderr", &short_stderr, short_secret);
+
+    let nonexistent_server_bin = dir.join("nonexistent-af-desk-server");
+    let missing_bin_out = Command::new(&paths.runner_bin)
+        .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
+        .env(PROVENANCE_KEY_ID_ENV, key_id_a)
+        .args(["state-model", "--length", "2", "--server-bin"])
+        .arg(&nonexistent_server_bin)
+        .arg("--migrations-dir")
+        .arg(&paths.migrations_dir)
+        .output()
+        .expect("missing server bin");
+    let missing_bin_stderr = String::from_utf8_lossy(&missing_bin_out.stderr);
+    assert_eq!(
+        missing_bin_out.status.code(),
+        Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT)),
+        "missing --server-bin must exit 2 (HarnessError), never 1 (Reproduced): {missing_bin_stderr}"
+    );
+    assert_no_signing_secret_leak("missing-bin stderr", &missing_bin_stderr, secret_a);
+
+    let invalid_surface_out = Command::new(&paths.runner_bin)
+        .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
+        .env(PROVENANCE_KEY_ID_ENV, key_id_a)
+        .args([
+            "state-model",
+            "--surface",
+            "invalid-surface",
+            "--server-bin",
+        ])
+        .arg(&paths.server_bin)
+        .arg("--migrations-dir")
+        .arg(&paths.migrations_dir)
+        .output()
+        .expect("invalid surface");
+    assert_eq!(
+        invalid_surface_out.status.code(),
+        Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT)),
+        "invalid --surface must exit 2 (HarnessError), never 1"
+    );
 
     let gen_signed = Command::new(&paths.runner_bin)
         .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
@@ -3058,6 +3127,7 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
     let gen_json: Value = serde_json::from_str(&gen_stdout).expect("gen json");
     assert_eq!(gen_json["status"], "passed");
     assert_eq!(gen_json["authority"], "class_a_runner");
+    assert_eq!(gen_json["key_id"], key_id_a);
     assert_eq!(gen_json["keyed_hmac_verified"], true);
     assert_eq!(gen_json["class_b_off"], true);
     assert_eq!(gen_json["restart_verified"], true);
@@ -3067,6 +3137,11 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
         build_a.server.server_bin_sha256
     );
     assert_eq!(gen_json["current_run_mac"].as_str().map(str::len), Some(64));
+    let gen_report: StateModelRunReport =
+        serde_json::from_str(&gen_stdout).expect("gen StateModelRunReport");
+    gen_report
+        .verify_current_run_mac(&key_a)
+        .expect("CLI passed report current_run_mac must verify");
 
     let canary = ["gh", "p_", &"k".repeat(40)].concat();
     let private_body = "private-user-prompt-body-7741";
@@ -3136,7 +3211,7 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
         .expect("ce1 missing key");
     assert_eq!(
         ce1_missing_key.status.code(),
-        Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT))
+        Some(i32::from(EXIT_CODE_UNTRUSTED_LOCAL))
     );
     assert!(String::from_utf8_lossy(&ce1_missing_key.stderr).contains(ERR_PROVENANCE_KEY_MISSING));
 
@@ -3158,7 +3233,7 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
     let ce2a_stderr = String::from_utf8_lossy(&ce2a_wrong_id.stderr);
     assert_eq!(
         ce2a_wrong_id.status.code(),
-        Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT))
+        Some(i32::from(EXIT_CODE_SIGNATURE_REJECTED))
     );
     assert!(ce2a_stderr.contains(ERR_PROVENANCE_KEY_MISMATCH));
     assert_no_signing_secret_leak("ce2a stderr", &ce2a_stderr, secret_b);
@@ -3181,7 +3256,7 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
     let ce2b_stderr = String::from_utf8_lossy(&ce2b_wrong_secret.stderr);
     assert_eq!(
         ce2b_wrong_secret.status.code(),
-        Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT))
+        Some(i32::from(EXIT_CODE_SIGNATURE_REJECTED))
     );
     assert!(ce2b_stderr.contains(ERR_PROVENANCE_SIGNATURE_INVALID));
     assert_no_signing_secret_leak("ce2b stderr", &ce2b_stderr, secret_b);
@@ -3220,7 +3295,7 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
             .expect("ce3 forged");
         assert_eq!(
             out.status.code(),
-            Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT))
+            Some(i32::from(EXIT_CODE_SIGNATURE_REJECTED))
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -3280,7 +3355,7 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
             out.status.code(),
-            Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT))
+            Some(i32::from(EXIT_CODE_SIGNATURE_REJECTED))
         );
         assert!(stderr.contains(expected_err), "{name}: {stderr}");
         assert_no_signing_secret_leak(name, &stderr, secret_a);
@@ -3354,7 +3429,13 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
     assert_eq!(flaky_json["same_server_binary"], true);
     assert_eq!(flaky_json["same_run_metadata"], false);
     assert_eq!(flaky_json["authority"], "class_a_runner");
+    assert_eq!(flaky_json["key_id"], key_id_a);
     assert_eq!(flaky_json["keyed_hmac_verified"], true);
+    let flaky_verdict: ReplayVerdict =
+        serde_json::from_str(&flaky_stdout).expect("flaky ReplayVerdict");
+    flaky_verdict
+        .verify_current_run_mac(&key_a)
+        .expect("CLI FlakyPass current_run_mac must verify");
 
     let pos_fixed = Command::new(&paths.runner_bin)
         .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
@@ -3383,6 +3464,7 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
     let fixed_json: Value = serde_json::from_str(&fixed_stdout).expect("fixed json");
     assert_eq!(fixed_json["status"], "fixed_pass");
     assert_eq!(fixed_json["authority"], "class_a_runner");
+    assert_eq!(fixed_json["key_id"], key_id_a);
     assert_eq!(fixed_json["same_server_binary"], false);
     assert_eq!(fixed_json["keyed_hmac_verified"], true);
     assert_eq!(
@@ -3390,9 +3472,26 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
         FIX_CONFIRMATION_RUNS
     );
     assert_eq!(
+        fixed_json["artifact_content_sha256"],
+        signed_artifact.content_sha256
+    );
+    assert_eq!(
+        fixed_json["saved_server"]["serverBinSha256"],
+        build_a.server.server_bin_sha256
+    );
+    assert_ne!(
+        fixed_json["replay_server"]["serverBinSha256"],
+        build_a.server.server_bin_sha256
+    );
+    assert_eq!(
         fixed_json["current_run_mac"].as_str().map(str::len),
         Some(64)
     );
+    let fixed_verdict: ReplayVerdict =
+        serde_json::from_str(&fixed_stdout).expect("fixed ReplayVerdict");
+    fixed_verdict
+        .verify_current_run_mac(&key_a)
+        .expect("CLI FixedPass current_run_mac must verify");
 
     let replay_mode_mismatch = Command::new(&paths.runner_bin)
         .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
@@ -3537,7 +3636,12 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
     let rep_json: Value = serde_json::from_str(&rep_stdout).expect("rep json");
     assert_eq!(rep_json["status"], "reproduced");
     assert_eq!(rep_json["authority"], "class_a_runner");
+    assert_eq!(rep_json["key_id"], key_id_a);
     assert_eq!(rep_json["keyed_hmac_verified"], true);
+    let rep_verdict: ReplayVerdict = serde_json::from_str(&rep_stdout).expect("rep ReplayVerdict");
+    rep_verdict
+        .verify_current_run_mac(&key_a)
+        .expect("CLI Reproduced current_run_mac must verify");
 
     let _ = fs::remove_dir_all(&dir);
 }

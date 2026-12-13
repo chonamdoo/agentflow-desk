@@ -19,11 +19,11 @@ use af_journey_runner::schema::{
 use af_journey_runner::self_test::run_class_a_self_tests;
 use af_journey_runner::state_model::{
     EXIT_CODE_DIFFERENT_FAILURE, EXIT_CODE_FAILURE_OR_REPRODUCED, EXIT_CODE_FLAKY_PASS,
-    EXIT_CODE_HARNESS_OR_CONTRACT, EXIT_CODE_TRUSTED_PASS, EvidenceAuthority, GeneratorConfig,
-    GuardControl, ModelProvider, ProvenanceSigningKey, ReplayBuildPolicy, ReplayExecutionOptions,
-    ReplayVerdict, RuntimeBuildContext, StateModelRunReport,
-    execute_and_shrink_real_server_with_key, parse_surface, redact_text_with_key,
-    replay_counterexample_with_options,
+    EXIT_CODE_HARNESS_OR_CONTRACT, EXIT_CODE_SIGNATURE_REJECTED, EXIT_CODE_TRUSTED_PASS,
+    EvidenceAuthority, GeneratorConfig, GuardControl, ModelProvider, ProvenanceSigningKey,
+    ReplayBuildPolicy, ReplayExecutionOptions, ReplayVerdict, RuntimeBuildContext,
+    StateModelRunReport, execute_and_shrink_real_server_with_key, parse_surface,
+    redact_text_with_key, replay_counterexample_with_options,
 };
 use serde_json::json;
 
@@ -428,17 +428,35 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "state-model" => {
-            let paths = resolve_default_paths(o.srv.as_deref(), o.mig.as_deref())?;
-            let build = RuntimeBuildContext::from_runtime(
-                &paths,
-                o.commit_sha.as_deref(),
-                o.build_id.as_deref(),
-            )?;
             let signing_key = match ProvenanceSigningKey::try_from_env() {
                 Ok(key) => key,
                 Err(err) => {
                     eprintln!("ERROR: {}", redact_text_with_key(&err.to_string(), None));
                     return Ok(ExitCode::from(err.exit_code()));
+                }
+            };
+            let paths = match resolve_default_paths(o.srv.as_deref(), o.mig.as_deref()) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!(
+                        "ERROR: {}",
+                        redact_text_with_key(&err, signing_key.as_ref())
+                    );
+                    return Ok(ExitCode::from(EXIT_CODE_HARNESS_OR_CONTRACT));
+                }
+            };
+            let build = match RuntimeBuildContext::from_runtime(
+                &paths,
+                o.commit_sha.as_deref(),
+                o.build_id.as_deref(),
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!(
+                        "ERROR: {}",
+                        redact_text_with_key(&err, signing_key.as_ref())
+                    );
+                    return Ok(ExitCode::from(EXIT_CODE_HARNESS_OR_CONTRACT));
                 }
             };
             if let Some(replay_path) = o.replay {
@@ -474,12 +492,22 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
                         authority: EvidenceAuthority::ClassARunner,
                         keyed_hmac_verified: true,
                         same_server_binary: false,
-                        current_run_mac,
                         ..
-                    } if !current_run_mac.is_empty() => ExitCode::from(EXIT_CODE_TRUSTED_PASS),
-                    ReplayVerdict::FixedPass { .. } => {
-                        ExitCode::from(EXIT_CODE_HARNESS_OR_CONTRACT)
-                    }
+                    } => match signing_key
+                        .as_ref()
+                        .map(|k| verdict.verify_current_run_mac(k))
+                    {
+                        Some(Ok(())) => ExitCode::from(EXIT_CODE_TRUSTED_PASS),
+                        Some(Err(err)) => {
+                            eprintln!(
+                                "ERROR: {}",
+                                redact_text_with_key(&err.to_string(), signing_key.as_ref())
+                            );
+                            return Ok(ExitCode::from(err.exit_code()));
+                        }
+                        None => ExitCode::from(EXIT_CODE_SIGNATURE_REJECTED),
+                    },
+                    ReplayVerdict::FixedPass { .. } => ExitCode::from(EXIT_CODE_SIGNATURE_REJECTED),
                     ReplayVerdict::Reproduced { .. } => {
                         ExitCode::from(EXIT_CODE_FAILURE_OR_REPRODUCED)
                     }
@@ -495,12 +523,39 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
                     }
                     ReplayVerdict::FlakyPass { .. } => ExitCode::from(EXIT_CODE_FLAKY_PASS),
                 };
-                let raw = serde_json::to_string(&verdict).map_err(|e| e.to_string())?;
+                let raw = match serde_json::to_string(&verdict) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!(
+                            "ERROR: {}",
+                            redact_text_with_key(&err.to_string(), signing_key.as_ref())
+                        );
+                        return Ok(ExitCode::from(EXIT_CODE_HARNESS_OR_CONTRACT));
+                    }
+                };
                 println!("{}", redact_text_with_key(&raw, signing_key.as_ref()));
                 return Ok(code);
             }
-            let surface = parse_surface(&o.surface)?;
-            let provider = ModelProvider::parse(&o.provider)?;
+            let surface = match parse_surface(&o.surface) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!(
+                        "ERROR: {}",
+                        redact_text_with_key(&err, signing_key.as_ref())
+                    );
+                    return Ok(ExitCode::from(EXIT_CODE_HARNESS_OR_CONTRACT));
+                }
+            };
+            let provider = match ModelProvider::parse(&o.provider) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!(
+                        "ERROR: {}",
+                        redact_text_with_key(&err, signing_key.as_ref())
+                    );
+                    return Ok(ExitCode::from(EXIT_CODE_HARNESS_OR_CONTRACT));
+                }
+            };
             let cfg = GeneratorConfig {
                 seed: o.seed,
                 surface,
@@ -531,15 +586,36 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
                 StateModelRunReport::Passed {
                     authority: EvidenceAuthority::ClassARunner,
                     keyed_hmac_verified: true,
-                    current_run_mac,
                     ..
-                } if !current_run_mac.is_empty() => ExitCode::from(EXIT_CODE_TRUSTED_PASS),
-                StateModelRunReport::Passed { .. } => ExitCode::from(EXIT_CODE_HARNESS_OR_CONTRACT),
+                } => match signing_key
+                    .as_ref()
+                    .map(|k| report.verify_current_run_mac(k))
+                {
+                    Some(Ok(())) => ExitCode::from(EXIT_CODE_TRUSTED_PASS),
+                    Some(Err(err)) => {
+                        eprintln!(
+                            "ERROR: {}",
+                            redact_text_with_key(&err.to_string(), signing_key.as_ref())
+                        );
+                        return Ok(ExitCode::from(err.exit_code()));
+                    }
+                    None => ExitCode::from(EXIT_CODE_SIGNATURE_REJECTED),
+                },
+                StateModelRunReport::Passed { .. } => ExitCode::from(EXIT_CODE_SIGNATURE_REJECTED),
                 StateModelRunReport::Failed { .. } => {
                     ExitCode::from(EXIT_CODE_FAILURE_OR_REPRODUCED)
                 }
             };
-            let raw = serde_json::to_string(&report).map_err(|e| e.to_string())?;
+            let raw = match serde_json::to_string(&report) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!(
+                        "ERROR: {}",
+                        redact_text_with_key(&err.to_string(), signing_key.as_ref())
+                    );
+                    return Ok(ExitCode::from(EXIT_CODE_HARNESS_OR_CONTRACT));
+                }
+            };
             println!("{}", redact_text_with_key(&raw, signing_key.as_ref()));
             Ok(code)
         }
@@ -590,13 +666,21 @@ fn main() -> ExitCode {
     };
     let expect_fail = opts.expect_fail;
     let Ok(rt) = tokio::runtime::Runtime::new() else {
-        return ExitCode::from(if expect_fail { 2 } else { 1 });
+        return ExitCode::from(if expect_fail || cmd == "state-model" {
+            2
+        } else {
+            1
+        });
     };
     match rt.block_on(execute(cmd, opts)) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("ERROR: {}", redact_text_with_key(&err, env_key.as_ref()));
-            ExitCode::from(if expect_fail { 2 } else { 1 })
+            ExitCode::from(if expect_fail || cmd == "state-model" {
+                2
+            } else {
+                1
+            })
         }
     }
 }

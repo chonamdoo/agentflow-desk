@@ -68,6 +68,8 @@ pub const EXIT_CODE_FAILURE_OR_REPRODUCED: u8 = 1;
 pub const EXIT_CODE_HARNESS_OR_CONTRACT: u8 = 2;
 pub const EXIT_CODE_DIFFERENT_FAILURE: u8 = 3;
 pub const EXIT_CODE_FLAKY_PASS: u8 = 4;
+pub const EXIT_CODE_SIGNATURE_REJECTED: u8 = 5;
+pub const EXIT_CODE_UNTRUSTED_LOCAL: u8 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateModelError {
@@ -97,7 +99,29 @@ impl StateModelError {
     }
 
     pub fn exit_code(&self) -> u8 {
-        EXIT_CODE_HARNESS_OR_CONTRACT
+        match self {
+            Self::ProvenanceRejected { code, .. } if *code == ERR_PROVENANCE_KEY_MISSING => {
+                EXIT_CODE_UNTRUSTED_LOCAL
+            }
+            Self::ProvenanceRejected { code, .. }
+                if matches!(
+                    *code,
+                    ERR_PROVENANCE_KEY_INVALID
+                        | ERR_PROVENANCE_KEY_MISMATCH
+                        | ERR_PROVENANCE_SIGNATURE_MISSING
+                        | ERR_PROVENANCE_SIGNATURE_INVALID
+                        | ERR_CONTENT_DIGEST_MISMATCH
+                        | ERR_PROVENANCE_DIGEST_MISMATCH
+                        | ERR_PROVENANCE_BUILD_MISMATCH
+                        | ERR_EVIDENCE_AUTHORITY_REJECTED
+                ) =>
+            {
+                EXIT_CODE_SIGNATURE_REJECTED
+            }
+            Self::ProvenanceRejected { .. } | Self::ContractOrHarness { .. } => {
+                EXIT_CODE_HARNESS_OR_CONTRACT
+            }
+        }
     }
 }
 
@@ -268,10 +292,15 @@ pub fn derive_single_surface_ui_evidence(
             if accessibility_elements
                 .iter()
                 .any(|el| el.surface != surface)
+                || minimal_trace.iter().any(|step| {
+                    step.accessibility_elements
+                        .iter()
+                        .any(|el| el.surface != surface)
+                })
             {
                 return Err(StateModelError::provenance(
                     ERR_SURFACE_DRIVER_MISMATCH,
-                    "accessibility_elements surface disagrees with artifact surface",
+                    "accessibility_elements or minimal_trace surface disagrees with artifact surface",
                 ));
             }
             true
@@ -1153,6 +1182,16 @@ fn normalize_signature_http_path(path: &str) -> String {
     {
         return format!("/api/bots/{}/approvals/:id/:decision", parts[3]);
     }
+    if parts.len() == 7
+        && parts[0].is_empty()
+        && parts[1] == "api"
+        && parts[2] == "bots"
+        && parts[4] == "tools"
+        && parts[5] == "receipts"
+        && !parts[6].is_empty()
+    {
+        return format!("/api/bots/{}/tools/receipts/:callId", parts[3]);
+    }
     if parts.len() == 5
         && parts[0].is_empty()
         && parts[1] == "api"
@@ -1679,58 +1718,113 @@ pub fn inspect_legacy_v1_artifact(raw: &str) -> Result<LegacyV1Inspection, State
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct CurrentRunAttestationInput<'a> {
+struct PassedRunMacInput<'a> {
     schema_version: u32,
+    status: &'static str,
     authority: EvidenceAuthority,
     key_id: &'a str,
+    keyed_hmac_verified: bool,
+    seed: &'a str,
+    surface: Surface,
+    provider: ModelProvider,
     server: &'a ServerBinaryIdentity,
     run_metadata: &'a ReplayRunMetadata,
     class_b_off: bool,
-    verdict_kind: &'a str,
-    reference_digest: &'a str,
+    client_kind: ClientExecutionKind,
+    surface_ui_evidence_verified: bool,
+    client_ui_evidence_complete: bool,
+    pending_platform_issues: &'a [String],
+    steps_executed: usize,
+    restart_verified: bool,
+    side_effects: &'a SideEffectCounts,
 }
 
-fn compute_current_run_mac(
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum ReplayVerdictMacInput<'a> {
+    Reproduced {
+        schema_version: u32,
+        authority: EvidenceAuthority,
+        key_id: &'a str,
+        artifact_content_sha256: &'a str,
+        saved_server: &'a ServerBinaryIdentity,
+        replay_server: &'a ServerBinaryIdentity,
+        replay_run_metadata: &'a ReplayRunMetadata,
+        saved_class_b_off: bool,
+        replay_class_b_off: bool,
+        same_server_binary: bool,
+        same_run_metadata: bool,
+        keyed_hmac_verified: bool,
+        expected_signature: &'a FailureSignature,
+        observed_mismatch: &'a MismatchReport,
+    },
+    DifferentFailure {
+        schema_version: u32,
+        authority: EvidenceAuthority,
+        key_id: &'a str,
+        artifact_content_sha256: &'a str,
+        saved_server: &'a ServerBinaryIdentity,
+        replay_server: &'a ServerBinaryIdentity,
+        replay_run_metadata: &'a ReplayRunMetadata,
+        saved_class_b_off: bool,
+        replay_class_b_off: bool,
+        same_server_binary: bool,
+        same_run_metadata: bool,
+        keyed_hmac_verified: bool,
+        expected_signature: &'a FailureSignature,
+        observed_signature: &'a FailureSignature,
+        observed_mismatch: &'a MismatchReport,
+    },
+    FixedPass {
+        schema_version: u32,
+        authority: EvidenceAuthority,
+        key_id: &'a str,
+        artifact_content_sha256: &'a str,
+        saved_server: &'a ServerBinaryIdentity,
+        replay_server: &'a ServerBinaryIdentity,
+        replay_run_metadata: &'a ReplayRunMetadata,
+        saved_class_b_off: bool,
+        replay_class_b_off: bool,
+        same_server_binary: bool,
+        same_run_metadata: bool,
+        keyed_hmac_verified: bool,
+        confirmation_runs_passed: usize,
+        expected_signature: &'a FailureSignature,
+        steps_executed: usize,
+        restart_verified: bool,
+        side_effects: &'a SideEffectCounts,
+    },
+    FlakyPass {
+        schema_version: u32,
+        authority: EvidenceAuthority,
+        key_id: &'a str,
+        artifact_content_sha256: &'a str,
+        saved_server: &'a ServerBinaryIdentity,
+        replay_server: &'a ServerBinaryIdentity,
+        replay_run_metadata: &'a ReplayRunMetadata,
+        saved_class_b_off: bool,
+        replay_class_b_off: bool,
+        same_server_binary: bool,
+        same_run_metadata: bool,
+        keyed_hmac_verified: bool,
+        confirmation_runs_passed: usize,
+        expected_signature: &'a FailureSignature,
+        steps_executed: usize,
+        restart_verified: bool,
+        side_effects: &'a SideEffectCounts,
+    },
+}
+
+fn sign_domain_v2_run_payload<T: Serialize>(
     key: &ProvenanceSigningKey,
-    build: &RuntimeBuildContext,
-    class_b_off: bool,
-    verdict_kind: &str,
-    reference_digest: &str,
+    input: &T,
 ) -> Result<String, StateModelError> {
-    let input = CurrentRunAttestationInput {
-        schema_version: STATE_MODEL_CONTRACT_VERSION,
-        authority: EvidenceAuthority::ClassARunner,
-        key_id: key.key_id(),
-        server: &build.server,
-        run_metadata: &build.run_metadata,
-        class_b_off,
-        verdict_kind,
-        reference_digest,
-    };
-    let body = serde_json::to_vec(&input)
+    let body = serde_json::to_vec(input)
         .map_err(|e| StateModelError::harness("MAC_COMPUTE_ERROR", e.to_string()))?;
     let mut payload = Vec::with_capacity(PROVENANCE_RUN_MAC_DOMAIN_V2.len() + body.len());
     payload.extend_from_slice(PROVENANCE_RUN_MAC_DOMAIN_V2);
     payload.extend_from_slice(&body);
     Ok(hmac_sha256_hex(&key.secret, &payload))
-}
-
-fn authenticate_current_run(
-    key: &ProvenanceSigningKey,
-    build: &RuntimeBuildContext,
-    class_b_off: bool,
-    verdict_kind: &str,
-    reference_digest: &str,
-) -> Result<String, StateModelError> {
-    let mac = compute_current_run_mac(key, build, class_b_off, verdict_kind, reference_digest)?;
-    let verify = compute_current_run_mac(key, build, class_b_off, verdict_kind, reference_digest)?;
-    if !constant_time_eq(&mac, &verify) {
-        return Err(StateModelError::provenance(
-            ERR_PROVENANCE_SIGNATURE_INVALID,
-            "current run HMAC self-verification failed",
-        ));
-    }
-    Ok(mac)
 }
 
 fn check_raw_schema_version(raw: &str) -> Result<(), StateModelError> {
@@ -2176,6 +2270,7 @@ impl CounterexampleArtifact {
 pub enum StateModelRunReport {
     Passed {
         authority: EvidenceAuthority,
+        key_id: String,
         keyed_hmac_verified: bool,
         current_run_mac: String,
         seed: String,
@@ -2201,11 +2296,130 @@ pub enum StateModelRunReport {
     },
 }
 
+impl StateModelRunReport {
+    pub fn compute_current_run_mac(
+        &self,
+        key: &ProvenanceSigningKey,
+    ) -> Result<Option<String>, StateModelError> {
+        match self {
+            Self::Passed {
+                authority,
+                key_id,
+                keyed_hmac_verified,
+                seed,
+                surface,
+                provider,
+                server,
+                run_metadata,
+                class_b_off,
+                client_kind,
+                surface_ui_evidence_verified,
+                client_ui_evidence_complete,
+                pending_platform_issues,
+                steps_executed,
+                restart_verified,
+                side_effects,
+                ..
+            } => {
+                let input = PassedRunMacInput {
+                    schema_version: STATE_MODEL_CONTRACT_VERSION,
+                    status: "passed",
+                    authority: *authority,
+                    key_id,
+                    keyed_hmac_verified: *keyed_hmac_verified,
+                    seed,
+                    surface: *surface,
+                    provider: *provider,
+                    server,
+                    run_metadata,
+                    class_b_off: *class_b_off,
+                    client_kind: *client_kind,
+                    surface_ui_evidence_verified: *surface_ui_evidence_verified,
+                    client_ui_evidence_complete: *client_ui_evidence_complete,
+                    pending_platform_issues,
+                    steps_executed: *steps_executed,
+                    restart_verified: *restart_verified,
+                    side_effects,
+                };
+                sign_domain_v2_run_payload(key, &input).map(Some)
+            }
+            Self::Failed { .. } => Ok(None),
+        }
+    }
+
+    pub fn verify_current_run_mac(
+        &self,
+        key: &ProvenanceSigningKey,
+    ) -> Result<(), StateModelError> {
+        match self {
+            Self::Passed {
+                authority,
+                key_id,
+                keyed_hmac_verified,
+                current_run_mac,
+                ..
+            } => {
+                require_class_a_authority(*authority)?;
+                if !*keyed_hmac_verified {
+                    return Err(StateModelError::provenance(
+                        ERR_PROVENANCE_SIGNATURE_INVALID,
+                        "passed report has keyed_hmac_verified=false",
+                    ));
+                }
+                if key_id != key.key_id() {
+                    return Err(StateModelError::provenance(
+                        ERR_PROVENANCE_KEY_MISMATCH,
+                        "passed report key_id mismatch",
+                    ));
+                }
+                if !is_sha256_hex(current_run_mac) {
+                    return Err(StateModelError::provenance(
+                        ERR_PROVENANCE_SIGNATURE_INVALID,
+                        "malformed passed report current_run_mac",
+                    ));
+                }
+                let expected = self.compute_current_run_mac(key)?.ok_or_else(|| {
+                    StateModelError::provenance(
+                        ERR_PROVENANCE_SIGNATURE_MISSING,
+                        "missing passed report current_run_mac",
+                    )
+                })?;
+                if !constant_time_eq(current_run_mac, &expected) {
+                    return Err(StateModelError::provenance(
+                        ERR_PROVENANCE_SIGNATURE_INVALID,
+                        "passed report current_run_mac verification failed",
+                    ));
+                }
+                Ok(())
+            }
+            Self::Failed { artifact, .. } => {
+                let build = RuntimeBuildContext {
+                    server: artifact.server.clone(),
+                    run_metadata: artifact.run_metadata.clone(),
+                };
+                artifact
+                    .verify_with_policy(
+                        &build,
+                        ReplayBuildPolicy::SameBuildOnly,
+                        Some(artifact.class_b_off),
+                        Some(key),
+                    )
+                    .map(|_| ())
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ReplayVerdict {
     Reproduced {
         authority: EvidenceAuthority,
+        key_id: String,
+        artifact_content_sha256: String,
+        saved_server: ServerBinaryIdentity,
+        replay_server: ServerBinaryIdentity,
+        replay_run_metadata: ReplayRunMetadata,
         saved_class_b_off: bool,
         replay_class_b_off: bool,
         same_server_binary: bool,
@@ -2217,6 +2431,11 @@ pub enum ReplayVerdict {
     },
     DifferentFailure {
         authority: EvidenceAuthority,
+        key_id: String,
+        artifact_content_sha256: String,
+        saved_server: ServerBinaryIdentity,
+        replay_server: ServerBinaryIdentity,
+        replay_run_metadata: ReplayRunMetadata,
         saved_class_b_off: bool,
         replay_class_b_off: bool,
         same_server_binary: bool,
@@ -2229,6 +2448,11 @@ pub enum ReplayVerdict {
     },
     FixedPass {
         authority: EvidenceAuthority,
+        key_id: String,
+        artifact_content_sha256: String,
+        saved_server: ServerBinaryIdentity,
+        replay_server: ServerBinaryIdentity,
+        replay_run_metadata: ReplayRunMetadata,
         saved_class_b_off: bool,
         replay_class_b_off: bool,
         same_server_binary: bool,
@@ -2243,6 +2467,11 @@ pub enum ReplayVerdict {
     },
     FlakyPass {
         authority: EvidenceAuthority,
+        key_id: String,
+        artifact_content_sha256: String,
+        saved_server: ServerBinaryIdentity,
+        replay_server: ServerBinaryIdentity,
+        replay_run_metadata: ReplayRunMetadata,
         saved_class_b_off: bool,
         replay_class_b_off: bool,
         same_server_binary: bool,
@@ -2260,8 +2489,326 @@ pub enum ReplayVerdict {
     },
 }
 
+impl ReplayVerdict {
+    pub fn compute_current_run_mac(
+        &self,
+        key: &ProvenanceSigningKey,
+    ) -> Result<Option<String>, StateModelError> {
+        let input = match self {
+            Self::Reproduced {
+                authority,
+                key_id,
+                artifact_content_sha256,
+                saved_server,
+                replay_server,
+                replay_run_metadata,
+                saved_class_b_off,
+                replay_class_b_off,
+                same_server_binary,
+                same_run_metadata,
+                keyed_hmac_verified,
+                expected_signature,
+                observed_mismatch,
+                ..
+            } => ReplayVerdictMacInput::Reproduced {
+                schema_version: STATE_MODEL_CONTRACT_VERSION,
+                authority: *authority,
+                key_id,
+                artifact_content_sha256,
+                saved_server,
+                replay_server,
+                replay_run_metadata,
+                saved_class_b_off: *saved_class_b_off,
+                replay_class_b_off: *replay_class_b_off,
+                same_server_binary: *same_server_binary,
+                same_run_metadata: *same_run_metadata,
+                keyed_hmac_verified: *keyed_hmac_verified,
+                expected_signature,
+                observed_mismatch,
+            },
+            Self::DifferentFailure {
+                authority,
+                key_id,
+                artifact_content_sha256,
+                saved_server,
+                replay_server,
+                replay_run_metadata,
+                saved_class_b_off,
+                replay_class_b_off,
+                same_server_binary,
+                same_run_metadata,
+                keyed_hmac_verified,
+                expected_signature,
+                observed_signature,
+                observed_mismatch,
+                ..
+            } => ReplayVerdictMacInput::DifferentFailure {
+                schema_version: STATE_MODEL_CONTRACT_VERSION,
+                authority: *authority,
+                key_id,
+                artifact_content_sha256,
+                saved_server,
+                replay_server,
+                replay_run_metadata,
+                saved_class_b_off: *saved_class_b_off,
+                replay_class_b_off: *replay_class_b_off,
+                same_server_binary: *same_server_binary,
+                same_run_metadata: *same_run_metadata,
+                keyed_hmac_verified: *keyed_hmac_verified,
+                expected_signature,
+                observed_signature,
+                observed_mismatch,
+            },
+            Self::FixedPass {
+                authority,
+                key_id,
+                artifact_content_sha256,
+                saved_server,
+                replay_server,
+                replay_run_metadata,
+                saved_class_b_off,
+                replay_class_b_off,
+                same_server_binary,
+                same_run_metadata,
+                keyed_hmac_verified,
+                confirmation_runs_passed,
+                expected_signature,
+                steps_executed,
+                restart_verified,
+                side_effects,
+                ..
+            } => ReplayVerdictMacInput::FixedPass {
+                schema_version: STATE_MODEL_CONTRACT_VERSION,
+                authority: *authority,
+                key_id,
+                artifact_content_sha256,
+                saved_server,
+                replay_server,
+                replay_run_metadata,
+                saved_class_b_off: *saved_class_b_off,
+                replay_class_b_off: *replay_class_b_off,
+                same_server_binary: *same_server_binary,
+                same_run_metadata: *same_run_metadata,
+                keyed_hmac_verified: *keyed_hmac_verified,
+                confirmation_runs_passed: *confirmation_runs_passed,
+                expected_signature,
+                steps_executed: *steps_executed,
+                restart_verified: *restart_verified,
+                side_effects,
+            },
+            Self::FlakyPass {
+                authority,
+                key_id,
+                artifact_content_sha256,
+                saved_server,
+                replay_server,
+                replay_run_metadata,
+                saved_class_b_off,
+                replay_class_b_off,
+                same_server_binary,
+                same_run_metadata,
+                keyed_hmac_verified,
+                confirmation_runs_passed,
+                expected_signature,
+                steps_executed,
+                restart_verified,
+                side_effects,
+                ..
+            } => ReplayVerdictMacInput::FlakyPass {
+                schema_version: STATE_MODEL_CONTRACT_VERSION,
+                authority: *authority,
+                key_id,
+                artifact_content_sha256,
+                saved_server,
+                replay_server,
+                replay_run_metadata,
+                saved_class_b_off: *saved_class_b_off,
+                replay_class_b_off: *replay_class_b_off,
+                same_server_binary: *same_server_binary,
+                same_run_metadata: *same_run_metadata,
+                keyed_hmac_verified: *keyed_hmac_verified,
+                confirmation_runs_passed: *confirmation_runs_passed,
+                expected_signature,
+                steps_executed: *steps_executed,
+                restart_verified: *restart_verified,
+                side_effects,
+            },
+            Self::HarnessError { .. } => return Ok(None),
+        };
+        sign_domain_v2_run_payload(key, &input).map(Some)
+    }
+
+    pub fn sign_current_run(&mut self, key: &ProvenanceSigningKey) -> Result<(), StateModelError> {
+        match self {
+            Self::Reproduced { key_id, .. }
+            | Self::DifferentFailure { key_id, .. }
+            | Self::FixedPass { key_id, .. }
+            | Self::FlakyPass { key_id, .. } => {
+                *key_id = key.key_id().to_owned();
+            }
+            Self::HarnessError { .. } => return Ok(()),
+        }
+        let mac = self.compute_current_run_mac(key)?.ok_or_else(|| {
+            StateModelError::provenance(
+                ERR_PROVENANCE_SIGNATURE_MISSING,
+                "cannot compute current_run_mac for harness_error",
+            )
+        })?;
+        match self {
+            Self::Reproduced {
+                current_run_mac, ..
+            }
+            | Self::DifferentFailure {
+                current_run_mac, ..
+            }
+            | Self::FixedPass {
+                current_run_mac, ..
+            }
+            | Self::FlakyPass {
+                current_run_mac, ..
+            } => {
+                *current_run_mac = mac;
+            }
+            Self::HarnessError { .. } => {}
+        }
+        Ok(())
+    }
+
+    pub fn verify_current_run_mac(
+        &self,
+        key: &ProvenanceSigningKey,
+    ) -> Result<(), StateModelError> {
+        let (
+            authority,
+            key_id,
+            artifact_content_sha256,
+            saved_server,
+            replay_server,
+            same_server_binary,
+            keyed_hmac_verified,
+            current_run_mac,
+        ) = match self {
+            Self::Reproduced {
+                authority,
+                key_id,
+                artifact_content_sha256,
+                saved_server,
+                replay_server,
+                same_server_binary,
+                keyed_hmac_verified,
+                current_run_mac,
+                ..
+            }
+            | Self::DifferentFailure {
+                authority,
+                key_id,
+                artifact_content_sha256,
+                saved_server,
+                replay_server,
+                same_server_binary,
+                keyed_hmac_verified,
+                current_run_mac,
+                ..
+            }
+            | Self::FixedPass {
+                authority,
+                key_id,
+                artifact_content_sha256,
+                saved_server,
+                replay_server,
+                same_server_binary,
+                keyed_hmac_verified,
+                current_run_mac,
+                ..
+            }
+            | Self::FlakyPass {
+                authority,
+                key_id,
+                artifact_content_sha256,
+                saved_server,
+                replay_server,
+                same_server_binary,
+                keyed_hmac_verified,
+                current_run_mac,
+                ..
+            } => (
+                *authority,
+                key_id.as_str(),
+                artifact_content_sha256.as_str(),
+                saved_server,
+                replay_server,
+                *same_server_binary,
+                *keyed_hmac_verified,
+                current_run_mac.as_str(),
+            ),
+            Self::HarnessError { .. } => {
+                return Err(StateModelError::provenance(
+                    ERR_PROVENANCE_SIGNATURE_MISSING,
+                    "harness_error verdict carries no current_run_mac",
+                ));
+            }
+        };
+        require_class_a_authority(authority)?;
+        if !keyed_hmac_verified {
+            return Err(StateModelError::provenance(
+                ERR_PROVENANCE_SIGNATURE_INVALID,
+                "verdict has keyed_hmac_verified=false",
+            ));
+        }
+        if !is_sha256_hex(artifact_content_sha256) {
+            return Err(StateModelError::provenance(
+                ERR_CONTENT_DIGEST_MISMATCH,
+                "malformed artifact_content_sha256 in verdict",
+            ));
+        }
+        if same_server_binary != saved_server.same_server_binary(replay_server) {
+            return Err(StateModelError::provenance(
+                ERR_PROVENANCE_SIGNATURE_INVALID,
+                "verdict same_server_binary disagrees with saved_server and replay_server",
+            ));
+        }
+        if let Self::FixedPass {
+            confirmation_runs_passed,
+            ..
+        } = self
+            && (same_server_binary || *confirmation_runs_passed < FIX_CONFIRMATION_RUNS)
+        {
+            return Err(StateModelError::provenance(
+                ERR_PROVENANCE_SIGNATURE_INVALID,
+                "fixed_pass violates server binary change or repeat consistency invariant",
+            ));
+        }
+        if key_id != key.key_id() {
+            return Err(StateModelError::provenance(
+                ERR_PROVENANCE_KEY_MISMATCH,
+                "verdict key_id mismatch",
+            ));
+        }
+        if !is_sha256_hex(current_run_mac) {
+            return Err(StateModelError::provenance(
+                ERR_PROVENANCE_SIGNATURE_INVALID,
+                "malformed verdict current_run_mac",
+            ));
+        }
+        let expected = self.compute_current_run_mac(key)?.ok_or_else(|| {
+            StateModelError::provenance(
+                ERR_PROVENANCE_SIGNATURE_MISSING,
+                "missing verdict current_run_mac",
+            )
+        })?;
+        if !constant_time_eq(current_run_mac, &expected) {
+            return Err(StateModelError::provenance(
+                ERR_PROVENANCE_SIGNATURE_INVALID,
+                "verdict current_run_mac verification failed",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub struct ReplayOutcomeContext<'a> {
     pub policy: ReplayBuildPolicy,
+    pub artifact_content_sha256: &'a str,
     pub saved_server: &'a ServerBinaryIdentity,
     pub replay_server: &'a ServerBinaryIdentity,
     pub saved_meta: &'a ReplayRunMetadata,
@@ -2269,7 +2816,7 @@ pub struct ReplayOutcomeContext<'a> {
     pub saved_class_b_off: bool,
     pub replay_class_b_off: bool,
     pub verified: VerifiedProvenance,
-    pub current_run_mac: String,
+    pub signing_key: Option<&'a ProvenanceSigningKey>,
     pub confirmation_runs_passed: usize,
     pub confirmation_runs_required: usize,
     pub expected_signature: FailureSignature,
@@ -2285,9 +2832,8 @@ pub fn classify_replay_outcome(
     let keyed_hmac_verified = ctx.verified.keyed_hmac_verified;
     let saved_class_b_off = ctx.saved_class_b_off;
     let replay_class_b_off = ctx.replay_class_b_off;
-    let current_run_mac = ctx.current_run_mac;
     let expected_signature = ctx.expected_signature;
-    match outcome {
+    let mut verdict = match outcome {
         RunOutcome::Pass {
             steps_executed,
             side_effects,
@@ -2296,25 +2842,30 @@ pub fn classify_replay_outcome(
         } => {
             if !keyed_hmac_verified
                 || authority != EvidenceAuthority::ClassARunner
-                || current_run_mac.is_empty()
+                || ctx.signing_key.is_none()
             {
-                ReplayVerdict::HarnessError {
+                return ReplayVerdict::HarnessError {
                     error: format!(
                         "{ERR_PROVENANCE_SIGNATURE_INVALID}: trusted verdict requires verified past and current HMAC"
                     ),
-                }
+                };
             } else if !same_server_binary
                 && ctx.policy == ReplayBuildPolicy::AllowCrossBuildFixVerification
                 && ctx.confirmation_runs_passed >= ctx.confirmation_runs_required
             {
                 ReplayVerdict::FixedPass {
                     authority: EvidenceAuthority::ClassARunner,
+                    key_id: String::new(),
+                    artifact_content_sha256: ctx.artifact_content_sha256.to_owned(),
+                    saved_server: ctx.saved_server.clone(),
+                    replay_server: ctx.replay_server.clone(),
+                    replay_run_metadata: ctx.replay_meta.clone(),
                     saved_class_b_off,
                     replay_class_b_off,
                     same_server_binary,
                     same_run_metadata,
                     keyed_hmac_verified: true,
-                    current_run_mac,
+                    current_run_mac: String::new(),
                     confirmation_runs_passed: ctx.confirmation_runs_passed,
                     expected_signature,
                     steps_executed,
@@ -2324,12 +2875,17 @@ pub fn classify_replay_outcome(
             } else {
                 ReplayVerdict::FlakyPass {
                     authority,
+                    key_id: String::new(),
+                    artifact_content_sha256: ctx.artifact_content_sha256.to_owned(),
+                    saved_server: ctx.saved_server.clone(),
+                    replay_server: ctx.replay_server.clone(),
+                    replay_run_metadata: ctx.replay_meta.clone(),
                     saved_class_b_off,
                     replay_class_b_off,
                     same_server_binary,
                     same_run_metadata,
                     keyed_hmac_verified,
-                    current_run_mac,
+                    current_run_mac: String::new(),
                     confirmation_runs_passed: ctx.confirmation_runs_passed,
                     expected_signature,
                     steps_executed,
@@ -2344,34 +2900,62 @@ pub fn classify_replay_outcome(
             if observed_signature == expected_signature {
                 ReplayVerdict::Reproduced {
                     authority,
+                    key_id: String::new(),
+                    artifact_content_sha256: ctx.artifact_content_sha256.to_owned(),
+                    saved_server: ctx.saved_server.clone(),
+                    replay_server: ctx.replay_server.clone(),
+                    replay_run_metadata: ctx.replay_meta.clone(),
                     saved_class_b_off,
                     replay_class_b_off,
                     same_server_binary,
                     same_run_metadata,
                     keyed_hmac_verified,
-                    current_run_mac,
+                    current_run_mac: String::new(),
                     expected_signature,
                     observed_mismatch: Box::new(redacted),
                 }
             } else {
                 ReplayVerdict::DifferentFailure {
                     authority,
+                    key_id: String::new(),
+                    artifact_content_sha256: ctx.artifact_content_sha256.to_owned(),
+                    saved_server: ctx.saved_server.clone(),
+                    replay_server: ctx.replay_server.clone(),
+                    replay_run_metadata: ctx.replay_meta.clone(),
                     saved_class_b_off,
                     replay_class_b_off,
                     same_server_binary,
                     same_run_metadata,
                     keyed_hmac_verified,
-                    current_run_mac,
+                    current_run_mac: String::new(),
                     expected_signature,
                     observed_signature,
                     observed_mismatch: Box::new(redacted),
                 }
             }
         }
-        RunOutcome::HarnessError(err) => ReplayVerdict::HarnessError {
-            error: redact_text(&err),
-        },
+        RunOutcome::HarnessError(err) => {
+            return ReplayVerdict::HarnessError {
+                error: redact_text_with_key(&err, ctx.signing_key),
+            };
+        }
+    };
+    let Some(key) = ctx.signing_key else {
+        return ReplayVerdict::HarnessError {
+            error: format!(
+                "{ERR_PROVENANCE_KEY_MISSING}: signing key required to sign replay verdict"
+            ),
+        };
+    };
+    if let Err(err) = verdict
+        .sign_current_run(key)
+        .and_then(|()| verdict.verify_current_run_mac(key))
+    {
+        return ReplayVerdict::HarnessError {
+            error: redact_text_with_key(&err.to_string(), Some(key)),
+        };
     }
+    verdict
 }
 
 fn surface_nodes(surface: Surface, test_id: &str, label: &str, kind: &str) -> Vec<SemanticNode> {
@@ -5188,21 +5772,15 @@ pub async fn execute_and_shrink_real_server_with_key(
             ..
         } => {
             let seed = format!("0x{:016x}", cfg.seed);
-            let current_run_mac = authenticate_current_run(
-                key,
-                &cfg.build,
-                cfg.class_b_off,
-                "passed",
-                &af_redact::sha256_hex(seed.as_bytes()),
-            )?;
             let pending_platform_issues = PENDING_PLATFORM_ISSUES
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect();
-            Ok(StateModelRunReport::Passed {
+            let mut report = StateModelRunReport::Passed {
                 authority: EvidenceAuthority::ClassARunner,
+                key_id: key.key_id().to_owned(),
                 keyed_hmac_verified: true,
-                current_run_mac,
+                current_run_mac: String::new(),
                 seed,
                 surface: cfg.surface,
                 provider: cfg.provider,
@@ -5216,7 +5794,21 @@ pub async fn execute_and_shrink_real_server_with_key(
                 steps_executed,
                 restart_verified,
                 side_effects: Box::new(side_effects),
-            })
+            };
+            let mac = report.compute_current_run_mac(key)?.ok_or_else(|| {
+                StateModelError::provenance(
+                    ERR_PROVENANCE_SIGNATURE_MISSING,
+                    "missing passed report current_run_mac",
+                )
+            })?;
+            if let StateModelRunReport::Passed {
+                current_run_mac, ..
+            } = &mut report
+            {
+                *current_run_mac = mac;
+            }
+            report.verify_current_run_mac(key)?;
+            Ok(report)
         }
         RunOutcome::Mismatch(initial) => {
             let shrink = shrink_sequence(&original, *initial, |cand| {
@@ -5317,13 +5909,11 @@ pub async fn replay_counterexample_with_options(
             format!("{PROVENANCE_SIGNING_KEY_ENV} is required to authenticate current replay run"),
         ));
     };
-    if options.policy == ReplayBuildPolicy::AllowCrossBuildFixVerification
-        && artifact.provenance.client_kind != ClientExecutionKind::ServerApiContractOnly
-    {
+    if artifact.provenance.client_kind != ClientExecutionKind::ServerApiContractOnly {
         return Err(StateModelError::harness(
             ERR_INSUFFICIENT_COMPARABLE_EVIDENCE,
             format!(
-                "cannot issue server-API-only fix verdict for {:?} artifact without matching platform driver",
+                "cannot replay {:?} artifact through server-API-only runner without matching platform driver",
                 artifact.provenance.client_kind
             ),
         ));
@@ -5378,30 +5968,10 @@ pub async fn replay_counterexample_with_options(
             (first_outcome, passed, FIX_CONFIRMATION_RUNS)
         };
 
-    let verdict_kind = match &final_outcome {
-        RunOutcome::Pass { .. }
-            if !same_server_binary
-                && options.policy == ReplayBuildPolicy::AllowCrossBuildFixVerification
-                && confirmation_runs_passed >= confirmation_runs_required =>
-        {
-            "fixed_pass"
-        }
-        RunOutcome::Pass { .. } => "flaky_pass",
-        RunOutcome::Mismatch(m) if m.redacted().signature() == expected_signature => "reproduced",
-        RunOutcome::Mismatch(_) => "different_failure",
-        RunOutcome::HarnessError(_) => "harness_error",
-    };
-    let current_run_mac = authenticate_current_run(
-        key,
-        expected,
-        options.class_b_off,
-        verdict_kind,
-        &artifact.content_sha256,
-    )?;
-
     Ok(classify_replay_outcome(
         ReplayOutcomeContext {
             policy: options.policy,
+            artifact_content_sha256: &artifact.content_sha256,
             saved_server: &artifact.server,
             replay_server: &expected.server,
             saved_meta: &artifact.run_metadata,
@@ -5409,7 +5979,7 @@ pub async fn replay_counterexample_with_options(
             saved_class_b_off: artifact.class_b_off,
             replay_class_b_off: options.class_b_off,
             verified,
-            current_run_mac,
+            signing_key: Some(key),
             confirmation_runs_passed,
             confirmation_runs_required,
             expected_signature,
@@ -5678,7 +6248,7 @@ mod tests {
         let empty_id = ProvenanceSigningKey::new("   ", raw_secret.as_bytes().to_vec())
             .expect_err("blank key_id rejected");
         assert_eq!(empty_id.code(), ERR_PROVENANCE_KEY_INVALID);
-        assert_eq!(empty_id.exit_code(), EXIT_CODE_HARNESS_OR_CONTRACT);
+        assert_eq!(empty_id.exit_code(), EXIT_CODE_SIGNATURE_REJECTED);
 
         let short_secret = "too-short-15byt";
         let short_err = ProvenanceSigningKey::new("runner-k1", short_secret.as_bytes().to_vec())
@@ -5775,7 +6345,7 @@ mod tests {
         )
         .expect_err("ClassARunner creation without key must fail closed");
         assert_eq!(unsigned_create.code(), ERR_PROVENANCE_KEY_MISSING);
-        assert_eq!(unsigned_create.exit_code(), EXIT_CODE_HARNESS_OR_CONTRACT);
+        assert_eq!(unsigned_create.exit_code(), EXIT_CODE_UNTRUSTED_LOCAL);
 
         let artifact = CounterexampleArtifact::from_shrink_signed(
             &cfg,
@@ -5835,7 +6405,7 @@ mod tests {
             )
             .expect_err("counterexample 1: missing signing key must fail closed");
         assert_eq!(err_missing_key.code(), ERR_PROVENANCE_KEY_MISSING);
-        assert_eq!(err_missing_key.exit_code(), EXIT_CODE_HARNESS_OR_CONTRACT);
+        assert_eq!(err_missing_key.exit_code(), EXIT_CODE_UNTRUSTED_LOCAL);
 
         let err_other_id = artifact
             .verify_with_policy(
@@ -5846,7 +6416,7 @@ mod tests {
             )
             .expect_err("counterexample 2a: mismatched key_id must fail closed");
         assert_eq!(err_other_id.code(), ERR_PROVENANCE_KEY_MISMATCH);
-        assert_eq!(err_other_id.exit_code(), EXIT_CODE_HARNESS_OR_CONTRACT);
+        assert_eq!(err_other_id.exit_code(), EXIT_CODE_SIGNATURE_REJECTED);
 
         let err_wrong_secret = artifact
             .verify_with_policy(
@@ -5857,7 +6427,7 @@ mod tests {
             )
             .expect_err("counterexample 2b: wrong secret same key_id must fail closed");
         assert_eq!(err_wrong_secret.code(), ERR_PROVENANCE_SIGNATURE_INVALID);
-        assert_eq!(err_wrong_secret.exit_code(), EXIT_CODE_HARNESS_OR_CONTRACT);
+        assert_eq!(err_wrong_secret.exit_code(), EXIT_CODE_SIGNATURE_REJECTED);
 
         let mut forged_unsigned = artifact.clone();
         forged_unsigned.provenance_mac = None;
@@ -5875,7 +6445,7 @@ mod tests {
                 )
                 .expect_err("counterexample 3: stripped mac/key_id forgery must fail closed");
             assert_eq!(err_forged.code(), ERR_PROVENANCE_SIGNATURE_MISSING);
-            assert_eq!(err_forged.exit_code(), EXIT_CODE_HARNESS_OR_CONTRACT);
+            assert_eq!(err_forged.exit_code(), EXIT_CODE_SIGNATURE_REJECTED);
         }
 
         let mut tamper_body = artifact.clone();
@@ -5889,7 +6459,7 @@ mod tests {
             )
             .expect_err("counterexample 4a: 1-byte body tamper");
         assert_eq!(err_body.code(), ERR_CONTENT_DIGEST_MISMATCH);
-        assert_eq!(err_body.exit_code(), EXIT_CODE_HARNESS_OR_CONTRACT);
+        assert_eq!(err_body.exit_code(), EXIT_CODE_SIGNATURE_REJECTED);
 
         let mut tamper_content_sha = artifact.clone();
         tamper_content_sha.content_sha256 = flip_one_hex_char(&tamper_content_sha.content_sha256);
@@ -5902,7 +6472,7 @@ mod tests {
             )
             .expect_err("counterexample 4b: 1-byte content_sha256 tamper");
         assert_eq!(err_csha.code(), ERR_CONTENT_DIGEST_MISMATCH);
-        assert_eq!(err_csha.exit_code(), EXIT_CODE_HARNESS_OR_CONTRACT);
+        assert_eq!(err_csha.exit_code(), EXIT_CODE_SIGNATURE_REJECTED);
 
         let mut tamper_prov_sha = artifact.clone();
         tamper_prov_sha.provenance_sha256 = flip_one_hex_char(&tamper_prov_sha.provenance_sha256);
@@ -5915,7 +6485,7 @@ mod tests {
             )
             .expect_err("counterexample 4c: 1-byte provenance_sha256 tamper");
         assert_eq!(err_psha.code(), ERR_PROVENANCE_DIGEST_MISMATCH);
-        assert_eq!(err_psha.exit_code(), EXIT_CODE_HARNESS_OR_CONTRACT);
+        assert_eq!(err_psha.exit_code(), EXIT_CODE_SIGNATURE_REJECTED);
 
         let mut tamper_mac = artifact.clone();
         tamper_mac.provenance_mac = tamper_mac.provenance_mac.as_deref().map(flip_one_hex_char);
@@ -5928,7 +6498,7 @@ mod tests {
             )
             .expect_err("counterexample 4d: 1-byte provenance_mac tamper");
         assert_eq!(err_mac.code(), ERR_PROVENANCE_SIGNATURE_INVALID);
-        assert_eq!(err_mac.exit_code(), EXIT_CODE_HARNESS_OR_CONTRACT);
+        assert_eq!(err_mac.exit_code(), EXIT_CODE_SIGNATURE_REJECTED);
 
         let mut tamper_body_rehashed = artifact.clone();
         tamper_body_rehashed.mismatch_message.push('y');
@@ -5947,7 +6517,7 @@ mod tests {
             )
             .expect_err("counterexample 4e: 1-byte body tamper + recomputed hashes");
         assert_eq!(err_rehashed.code(), ERR_PROVENANCE_SIGNATURE_INVALID);
-        assert_eq!(err_rehashed.exit_code(), EXIT_CODE_HARNESS_OR_CONTRACT);
+        assert_eq!(err_rehashed.exit_code(), EXIT_CODE_SIGNATURE_REJECTED);
 
         let mut downgrade_v1 = artifact.clone();
         downgrade_v1.schema_version = 1;
@@ -6018,7 +6588,7 @@ mod tests {
             )
             .expect_err("ExplorationMcp authority must be rejected");
         assert_eq!(err_mcp.code(), ERR_EVIDENCE_AUTHORITY_REJECTED);
-        assert_eq!(err_mcp.exit_code(), EXIT_CODE_HARNESS_OR_CONTRACT);
+        assert_eq!(err_mcp.exit_code(), EXIT_CODE_SIGNATURE_REJECTED);
     }
 
     #[test]
@@ -6026,6 +6596,15 @@ mod tests {
      {
         let build_a = test_build('a');
         let build_b = test_build('b');
+        let key = ProvenanceSigningKey::new(
+            "runner-classify-v1",
+            b"c50-classify-signing-key-v1".to_vec(),
+        )
+        .expect("key");
+        let wrong_key =
+            ProvenanceSigningKey::new("runner-classify-v1", b"c50-classify-wrong-key-v9".to_vec())
+                .expect("wrong key");
+        let artifact_sha = "d".repeat(64);
         let mut meta_only_changed = build_a.clone();
         meta_only_changed.run_metadata.commit_sha =
             other_build_sha(&build_a.run_metadata.commit_sha);
@@ -6058,6 +6637,7 @@ mod tests {
         let same_srv_diff_meta = classify_replay_outcome(
             ReplayOutcomeContext {
                 policy: ReplayBuildPolicy::AllowCrossBuildFixVerification,
+                artifact_content_sha256: &artifact_sha,
                 saved_server: &build_a.server,
                 replay_server: &meta_only_changed.server,
                 saved_meta: &build_a.run_metadata,
@@ -6065,7 +6645,7 @@ mod tests {
                 saved_class_b_off: true,
                 replay_class_b_off: true,
                 verified: trusted,
-                current_run_mac: "c".repeat(64),
+                signing_key: Some(&key),
                 confirmation_runs_passed: 2,
                 confirmation_runs_required: FIX_CONFIRMATION_RUNS,
                 expected_signature: sig.clone(),
@@ -6081,10 +6661,12 @@ mod tests {
                 ..
             }
         ));
+        assert!(same_srv_diff_meta.verify_current_run_mac(&key).is_ok());
 
         let diff_srv_inconsistent = classify_replay_outcome(
             ReplayOutcomeContext {
                 policy: ReplayBuildPolicy::AllowCrossBuildFixVerification,
+                artifact_content_sha256: &artifact_sha,
                 saved_server: &build_a.server,
                 replay_server: &build_b.server,
                 saved_meta: &build_a.run_metadata,
@@ -6092,7 +6674,7 @@ mod tests {
                 saved_class_b_off: true,
                 replay_class_b_off: true,
                 verified: trusted,
-                current_run_mac: "c".repeat(64),
+                signing_key: Some(&key),
                 confirmation_runs_passed: 1,
                 confirmation_runs_required: FIX_CONFIRMATION_RUNS,
                 expected_signature: sig.clone(),
@@ -6107,10 +6689,12 @@ mod tests {
                 ..
             }
         ));
+        assert!(diff_srv_inconsistent.verify_current_run_mac(&key).is_ok());
 
         let diff_srv_consistent = classify_replay_outcome(
             ReplayOutcomeContext {
                 policy: ReplayBuildPolicy::AllowCrossBuildFixVerification,
+                artifact_content_sha256: &artifact_sha,
                 saved_server: &build_a.server,
                 replay_server: &build_b.server,
                 saved_meta: &build_a.run_metadata,
@@ -6118,7 +6702,7 @@ mod tests {
                 saved_class_b_off: true,
                 replay_class_b_off: true,
                 verified: trusted,
-                current_run_mac: "c".repeat(64),
+                signing_key: Some(&key),
                 confirmation_runs_passed: 2,
                 confirmation_runs_required: FIX_CONFIRMATION_RUNS,
                 expected_signature: sig.clone(),
@@ -6135,10 +6719,113 @@ mod tests {
                 ..
             }
         ));
+        assert!(diff_srv_consistent.verify_current_run_mac(&key).is_ok());
+        assert_eq!(
+            diff_srv_consistent
+                .verify_current_run_mac(&wrong_key)
+                .unwrap_err()
+                .exit_code(),
+            EXIT_CODE_SIGNATURE_REJECTED
+        );
+
+        let mut tamper_confirm = diff_srv_consistent.clone();
+        if let ReplayVerdict::FixedPass {
+            confirmation_runs_passed,
+            ..
+        } = &mut tamper_confirm
+        {
+            *confirmation_runs_passed = 3;
+        }
+        let err_confirm = tamper_confirm
+            .verify_current_run_mac(&key)
+            .expect_err("1-byte confirmation_runs_passed tamper must fail MAC");
+        assert_eq!(err_confirm.code(), ERR_PROVENANCE_SIGNATURE_INVALID);
+        assert_eq!(err_confirm.exit_code(), EXIT_CODE_SIGNATURE_REJECTED);
+
+        let mut tamper_same_bin = diff_srv_consistent.clone();
+        if let ReplayVerdict::FixedPass {
+            same_server_binary, ..
+        } = &mut tamper_same_bin
+        {
+            *same_server_binary = true;
+        }
+        let err_same_bin = tamper_same_bin
+            .verify_current_run_mac(&key)
+            .expect_err("same_server_binary tamper must fail MAC");
+        assert_eq!(err_same_bin.code(), ERR_PROVENANCE_SIGNATURE_INVALID);
+        assert_eq!(err_same_bin.exit_code(), EXIT_CODE_SIGNATURE_REJECTED);
+
+        let mut tamper_steps = diff_srv_consistent.clone();
+        if let ReplayVerdict::FixedPass { steps_executed, .. } = &mut tamper_steps {
+            *steps_executed = 9;
+        }
+        assert_eq!(
+            tamper_steps
+                .verify_current_run_mac(&key)
+                .unwrap_err()
+                .code(),
+            ERR_PROVENANCE_SIGNATURE_INVALID
+        );
+
+        let mut tamper_mac = diff_srv_consistent.clone();
+        if let ReplayVerdict::FixedPass {
+            current_run_mac, ..
+        } = &mut tamper_mac
+        {
+            *current_run_mac = flip_one_hex_char(current_run_mac);
+        }
+        assert_eq!(
+            tamper_mac.verify_current_run_mac(&key).unwrap_err().code(),
+            ERR_PROVENANCE_SIGNATURE_INVALID
+        );
+
+        let mut passed_report = StateModelRunReport::Passed {
+            authority: EvidenceAuthority::ClassARunner,
+            key_id: key.key_id().to_owned(),
+            keyed_hmac_verified: true,
+            current_run_mac: String::new(),
+            seed: "0x0000000000000855".into(),
+            surface: Surface::Web,
+            provider: ModelProvider::Claude,
+            server: build_a.server.clone(),
+            run_metadata: build_a.run_metadata.clone(),
+            class_b_off: true,
+            client_kind: ClientExecutionKind::ServerApiContractOnly,
+            surface_ui_evidence_verified: false,
+            client_ui_evidence_complete: false,
+            pending_platform_issues: PENDING_PLATFORM_ISSUES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            steps_executed: 6,
+            restart_verified: true,
+            side_effects: Box::new(SideEffectCounts::default()),
+        };
+        let passed_mac = passed_report
+            .compute_current_run_mac(&key)
+            .expect("compute passed mac")
+            .expect("some mac");
+        if let StateModelRunReport::Passed {
+            current_run_mac, ..
+        } = &mut passed_report
+        {
+            *current_run_mac = passed_mac;
+        }
+        assert!(passed_report.verify_current_run_mac(&key).is_ok());
+        let mut tampered_passed = passed_report.clone();
+        if let StateModelRunReport::Passed { steps_executed, .. } = &mut tampered_passed {
+            *steps_executed = 7;
+        }
+        let err_passed = tampered_passed
+            .verify_current_run_mac(&key)
+            .expect_err("tampered Passed steps_executed must fail MAC");
+        assert_eq!(err_passed.code(), ERR_PROVENANCE_SIGNATURE_INVALID);
+        assert_eq!(err_passed.exit_code(), EXIT_CODE_SIGNATURE_REJECTED);
 
         let diff_srv_unverified = classify_replay_outcome(
             ReplayOutcomeContext {
                 policy: ReplayBuildPolicy::AllowCrossBuildFixVerification,
+                artifact_content_sha256: &artifact_sha,
                 saved_server: &build_a.server,
                 replay_server: &build_b.server,
                 saved_meta: &build_a.run_metadata,
@@ -6146,7 +6833,7 @@ mod tests {
                 saved_class_b_off: true,
                 replay_class_b_off: true,
                 verified: unverified,
-                current_run_mac: String::new(),
+                signing_key: None,
                 confirmation_runs_passed: 2,
                 confirmation_runs_required: FIX_CONFIRMATION_RUNS,
                 expected_signature: sig,
@@ -6389,6 +7076,93 @@ mod tests {
                 .unwrap_err()
                 .code(),
             ERR_PENDING_PLATFORMS_MISMATCH
+        );
+
+        let mut case9_cross_trace = web_art.clone();
+        case9_cross_trace.minimal_trace[0].accessibility_elements =
+            vec![real_ui_descriptor(Surface::Ios, "ios-save-btn")];
+        case9_cross_trace.content_sha256 = case9_cross_trace.compute_content_sha256().expect("c");
+        case9_cross_trace.provenance_sha256 =
+            case9_cross_trace.compute_provenance_sha256().expect("p");
+        case9_cross_trace.provenance_mac =
+            Some(case9_cross_trace.compute_provenance_mac(&key).expect("m"));
+        assert_eq!(
+            case9_cross_trace
+                .verify_with_policy(
+                    &build_a,
+                    ReplayBuildPolicy::SameBuildOnly,
+                    Some(true),
+                    Some(&key)
+                )
+                .unwrap_err()
+                .code(),
+            ERR_SURFACE_DRIVER_MISMATCH
+        );
+    }
+
+    #[test]
+    fn receipt_reconcile_mismatch_normalizes_call_id_for_stable_shrink_signature() {
+        let cmd = JourneyCommand::OfflineDisconnectAndRetry {
+            preset_after_reconnect: "friendly".into(),
+        };
+        let elements = vec![synthetic_descriptor_for(
+            Surface::Web,
+            "connection-status",
+            "Connection Status",
+            "status",
+        )];
+        let mut oracle_a = ModelOracle::with_server_version("0.2.0-test".into());
+        oracle_a.record_step(
+            0,
+            cmd.clone(),
+            elements.clone(),
+            Some((
+                "GET",
+                "/api/bots/c50-approval-bot/tools/receipts/call-uuid-1111",
+                404,
+            )),
+            json!({"error": "not_found"}),
+        );
+        let RunOutcome::Mismatch(m_a) = oracle_a.mismatch(
+            0,
+            "RETRY_RECONCILE_RESULT_MISMATCH",
+            "missing receipt a".into(),
+            elements.clone(),
+            json!({"error": "not_found"}),
+            None,
+        ) else {
+            panic!("expected mismatch a");
+        };
+
+        let mut oracle_b = ModelOracle::with_server_version("0.2.0-test".into());
+        oracle_b.record_step(
+            0,
+            cmd,
+            elements.clone(),
+            Some((
+                "GET",
+                "/api/bots/c50-approval-bot/tools/receipts/call-uuid-9999",
+                404,
+            )),
+            json!({"error": "not_found"}),
+        );
+        let RunOutcome::Mismatch(m_b) = oracle_b.mismatch(
+            0,
+            "RETRY_RECONCILE_RESULT_MISMATCH",
+            "missing receipt b".into(),
+            elements,
+            json!({"error": "not_found"}),
+            None,
+        ) else {
+            panic!("expected mismatch b");
+        };
+
+        let sig_a = m_a.signature();
+        let sig_b = m_b.signature();
+        assert_eq!(sig_a, sig_b);
+        assert_eq!(
+            sig_a.http_path.as_deref(),
+            Some("/api/bots/c50-approval-bot/tools/receipts/:callId")
         );
     }
 
