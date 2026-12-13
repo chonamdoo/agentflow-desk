@@ -2236,16 +2236,23 @@ async fn c56_parent_abort_archive_and_budget_exhaustion_preserve_detached_handof
         "del_1 must persist af_run_seals"
     );
     assert!(!harness.root.join("af-abort-calls").exists());
-    let live_msgs = db
-        .list_bot_chat_messages("bot-c56-indep", Some("conv-c56-live"))
-        .expect("list live msgs");
-    assert!(
-        live_msgs.iter().any(|m| {
-            m["linkedRunId"] == "af-run-c56-1"
+    let notice_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let live_msgs = db
+            .list_bot_chat_messages("bot-c56-indep", Some("conv-c56-live"))
+            .expect("list live msgs");
+        if live_msgs.iter().any(|m| {
+            m["linkedRunId"].as_str() == Some("af-run-c56-1")
                 && m["content"].as_str().unwrap_or("").contains("run.done")
-        }),
-        "expected verified run.done notice in conv-c56-live: {live_msgs:?}"
-    );
+        }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < notice_deadline,
+            "expected verified run.done notice in conv-c56-live: {live_msgs:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     fs::write(harness.root.join("hold-af-run-c56-2"), b"hold").expect("hold af run 2");
     let (st, bot_msg_2) = harness
