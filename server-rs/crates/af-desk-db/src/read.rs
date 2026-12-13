@@ -863,7 +863,7 @@ impl DeskDb {
             let owners = if threads.iter().any(|t| t.id != root_id) {
                 ThreadOwners::load(conn, session_id, &root_id)?
             } else {
-                ThreadOwners::empty(&root_id)
+                ThreadOwners::empty()
             };
             let window = TranscriptWindow {
                 conn,
@@ -2824,7 +2824,13 @@ fn load_root_turn_window(
     limit: usize,
     before: Option<&str>,
 ) -> Result<(Vec<(i64, TurnRecord)>, bool), DbError> {
-    let fetch_limit = (limit + 1) as i64;
+    if limit == 0 {
+        return Err(DbError::InvalidInput {
+            code: "invalid_query",
+            message: "Invalid transcript window".into(),
+        });
+    }
+    let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
     let mut rows: Vec<(i64, TurnRecord)> = match before {
         Some(cursor_id) => {
             let (cursor_started, cursor_rowid): (String, i64) = conn
@@ -3070,6 +3076,7 @@ fn list_items_on_conn(conn: &Connection, session_id: &str) -> Result<Vec<ItemRec
     Ok(out)
 }
 
+#[derive(Clone)]
 struct ParentItem {
     thread: String,
     item: String,
@@ -3077,61 +3084,172 @@ struct ParentItem {
 }
 
 struct ThreadOwners {
-    root: String,
-    parents: HashMap<String, ParentItem>,
+    resolved: HashMap<String, ParentItem>,
 }
 
 impl ThreadOwners {
-    fn empty(root: &str) -> Self {
+    fn empty() -> Self {
         Self {
-            root: root.to_owned(),
-            parents: HashMap::new(),
+            resolved: HashMap::new(),
         }
     }
 
     fn load(conn: &Connection, session_id: &str, root: &str) -> Result<Self, DbError> {
         let mut stmt = conn.prepare_cached(
-            "SELECT t.id, i.thread_id, i.id, i.turn_id
+            "SELECT t.id, t.parent_thread_id, p.thread_id, p.id, p.turn_id
              FROM threads t
-             JOIN items i ON i.session_id = t.session_id AND i.id = COALESCE(
-                 (SELECT p.id FROM items p WHERE p.session_id = t.session_id AND p.id = t.parent_item_id
-                  AND p.thread_id <> t.id
-                  AND (t.parent_thread_id IS NULL OR p.thread_id = t.parent_thread_id)),
-                 (SELECT p.id FROM items p WHERE p.session_id = t.session_id AND p.kind = 'subagent'
-                  AND p.thread_id <> t.id
-                  AND (t.parent_thread_id IS NULL OR p.thread_id = t.parent_thread_id)
-                  AND json_valid(p.data)
-                  AND json_extract(p.data, '$.childThreadId') = t.id ORDER BY p.rowid LIMIT 1))
-             WHERE t.session_id = ?1 AND t.id <> ?2",
+             LEFT JOIN items p
+               ON p.session_id = t.session_id
+              AND p.id = t.parent_item_id
+              AND p.thread_id <> t.id
+              AND (t.parent_thread_id IS NULL OR p.thread_id = t.parent_thread_id)
+             WHERE t.session_id = ?1 AND t.id <> ?2
+             ORDER BY t.created_at ASC, t.id ASC",
         )?;
-        let parents = stmt
-            .query_map(params![session_id, root], |row| {
+        let mut thread_order = Vec::new();
+        let mut candidates: HashMap<String, Vec<ParentItem>> = HashMap::new();
+        let mut fallback_threads: HashMap<String, Option<String>> = HashMap::new();
+        let rows = stmt.query_map(params![session_id, root], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (tid, parent_thread_id, item_thread, item_id, item_turn) = row?;
+            thread_order.push(tid.clone());
+            if let (Some(thread), Some(item), Some(turn)) = (item_thread, item_id, item_turn) {
+                candidates.insert(tid, vec![ParentItem { thread, item, turn }]);
+            } else {
+                fallback_threads.insert(tid, parent_thread_id);
+            }
+        }
+        if !fallback_threads.is_empty() {
+            let mut sub_stmt = conn.prepare_cached(
+                "SELECT json_extract(p.data, '$.childThreadId'), p.thread_id, p.id, p.turn_id
+                 FROM items p
+                 WHERE p.session_id = ?1
+                   AND p.kind = 'subagent'
+                   AND json_valid(p.data)
+                   AND json_type(p.data, '$.childThreadId') = 'text'
+                 ORDER BY p.rowid ASC",
+            )?;
+            let sub_rows = sub_stmt.query_map(params![session_id], |row| {
                 Ok((
-                    row.get(0)?,
-                    ParentItem {
-                        thread: row.get(1)?,
-                        item: row.get(2)?,
-                        turn: row.get(3)?,
-                    },
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
                 ))
-            })?
-            .collect::<Result<_, _>>()?;
+            })?;
+            for row in sub_rows {
+                let (child_id, thread, item, turn) = row?;
+                let Some(required_parent) = fallback_threads.get(&child_id) else {
+                    continue;
+                };
+                if thread == child_id {
+                    continue;
+                }
+                if required_parent
+                    .as_deref()
+                    .is_some_and(|expected| expected != thread)
+                {
+                    continue;
+                }
+                candidates
+                    .entry(child_id)
+                    .or_default()
+                    .push(ParentItem { thread, item, turn });
+            }
+        }
         Ok(Self {
-            root: root.to_owned(),
-            parents,
+            resolved: resolve_thread_owners(root, &thread_order, &candidates),
         })
     }
 
     fn get(&self, id: &str) -> Option<&ParentItem> {
-        let mut parent = self.parents.get(id)?;
-        for _ in 0..self.parents.len() {
-            if parent.thread == self.root {
-                return Some(parent);
-            }
-            parent = self.parents.get(&parent.thread)?;
-        }
-        None
+        self.resolved.get(id)
     }
+}
+
+fn resolve_thread_owners(
+    root: &str,
+    thread_order: &[String],
+    candidates: &HashMap<String, Vec<ParentItem>>,
+) -> HashMap<String, ParentItem> {
+    let mut rev: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (child, edges) in candidates {
+        for edge in edges {
+            rev.entry(edge.thread.as_str())
+                .or_default()
+                .push(child.as_str());
+        }
+    }
+    let mut reachable: HashSet<&str> = HashSet::from([root]);
+    let mut queue = std::collections::VecDeque::from([root]);
+    while let Some(parent) = queue.pop_front() {
+        if let Some(children) = rev.get(parent) {
+            for &child in children {
+                if reachable.insert(child) {
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+
+    let mut resolved: HashMap<String, ParentItem> = HashMap::new();
+    for start in thread_order {
+        let start_id = start.as_str();
+        if start_id == root || !reachable.contains(start_id) || resolved.contains_key(start_id) {
+            continue;
+        }
+        let mut stack: Vec<(&str, usize)> = vec![(start_id, 0)];
+        let mut seen: HashSet<&str> = HashSet::from([start_id]);
+        let mut found: Option<ParentItem> = None;
+        while let Some((node, next_idx)) = stack.last_mut() {
+            let node_id = *node;
+            let Some(edges) = candidates.get(node_id) else {
+                stack.pop();
+                continue;
+            };
+            let mut pushed = false;
+            while *next_idx < edges.len() {
+                let edge = &edges[*next_idx];
+                *next_idx += 1;
+                if edge.thread == root {
+                    found = Some(edge.clone());
+                    break;
+                }
+                if !reachable.contains(edge.thread.as_str()) {
+                    continue;
+                }
+                if let Some(owner) = resolved.get(&edge.thread) {
+                    found = Some(owner.clone());
+                    break;
+                }
+                if seen.insert(edge.thread.as_str()) {
+                    stack.push((edge.thread.as_str(), 0));
+                    pushed = true;
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+            if !pushed {
+                stack.pop();
+            }
+        }
+        if let Some(owner) = found {
+            for (node_id, _) in stack {
+                resolved.insert(node_id.to_owned(), owner.clone());
+            }
+        }
+    }
+    resolved
 }
 
 fn build_search_snippet(text: &str, query: &str, max_chars: usize) -> String {
@@ -6288,5 +6406,307 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn session_snapshot_skips_unattached_subagent_refs_caches_deep_chains_and_guards_limits() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        let chain_depth: usize = 1000;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+                 VALUES ('p1', 'local', 'Alpha', 'alpha', '/tmp/alpha', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
+                 INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, root_thread_id, created_at, updated_at)
+                 VALUES ('s1', 'p1', 'agent', 'user', 'R3', 'wk1', '{}', 'claude', 'assisted', 'idle', '/tmp/alpha', 'th1', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
+                 INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
+                 VALUES ('s1', 'th1', NULL, NULL, '2026-12-10T00:00:00Z'),
+                        ('s1', 'orphan-a', NULL, NULL, '2026-12-10T00:00:01Z'),
+                        ('s1', 'cyc-x', 'cyc-y', 'cyc-y-it', '2026-12-10T00:00:02Z'),
+                        ('s1', 'cyc-y', 'cyc-x', 'cyc-x-it', '2026-12-10T00:00:03Z'),
+                        ('s1', 'child-fallback', NULL, NULL, '2026-12-10T00:00:04Z'),
+                        ('s1', 'child-explicit-orphan', 'orphan-a', 'orphan-anchor', '2026-12-10T00:00:05Z'),
+                        ('s1', 'mutual-b', NULL, NULL, '2026-12-10T00:00:06Z'),
+                        ('s1', 'mutual-a', NULL, NULL, '2026-12-10T00:00:07Z');
+                 INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                 VALUES ('s1', 'tu1', 'th1', 'completed', '2026-12-10T00:01:00Z'),
+                        ('s1', 'tu2', 'th1', 'completed', '2026-12-10T00:02:00Z'),
+                        ('s1', 'tu3', 'th1', 'completed', '2026-12-10T00:03:00Z'),
+                        ('s1', 'orphan-tu', 'orphan-a', 'completed', '2026-12-10T00:00:01Z'),
+                        ('s1', 'cyc-x-tu', 'cyc-x', 'completed', '2026-12-10T00:00:02Z'),
+                        ('s1', 'cyc-y-tu', 'cyc-y', 'completed', '2026-12-10T00:00:03Z'),
+                        ('s1', 'fallback-tu', 'child-fallback', 'completed', '2026-12-10T00:00:04Z'),
+                        ('s1', 'explicit-orphan-tu', 'child-explicit-orphan', 'completed', '2026-12-10T00:00:05Z'),
+                        ('s1', 'mutual-b-tu', 'mutual-b', 'completed', '2026-12-10T00:00:06Z'),
+                        ('s1', 'mutual-a-tu', 'mutual-a', 'completed', '2026-12-10T00:00:07Z');
+                 INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                 VALUES ('s1', 'orphan-anchor', 'orphan-a', 'orphan-tu', 0, 'assistant_message', 'completed', '{\"id\":\"orphan-anchor\",\"kind\":\"assistant_message\",\"text\":\"orphan\"}', '2026-12-10T00:00:01Z', '2026-12-10T00:00:01Z'),
+                        ('s1', 'sub-orphan-first', 'orphan-a', 'orphan-tu', 1, 'subagent', 'completed', '{\"id\":\"sub-orphan-first\",\"kind\":\"subagent\",\"childThreadId\":\"child-fallback\"}', '2026-12-10T00:00:01Z', '2026-12-10T00:00:01Z'),
+                        ('s1', 'cyc-x-it', 'cyc-x', 'cyc-x-tu', 0, 'subagent', 'completed', '{\"id\":\"cyc-x-it\",\"kind\":\"subagent\",\"childThreadId\":\"child-fallback\"}', '2026-12-10T00:00:02Z', '2026-12-10T00:00:02Z'),
+                        ('s1', 'cyc-y-it', 'cyc-y', 'cyc-y-tu', 0, 'assistant_message', 'completed', '{\"id\":\"cyc-y-it\",\"kind\":\"assistant_message\",\"text\":\"cyc-y\"}', '2026-12-10T00:00:03Z', '2026-12-10T00:00:03Z'),
+                        ('s1', 'sub-root-early', 'th1', 'tu1', 0, 'subagent', 'completed', '{\"id\":\"sub-root-early\",\"kind\":\"subagent\",\"childThreadId\":\"child-fallback\"}', '2026-12-10T00:01:00Z', '2026-12-10T00:01:00Z'),
+                        ('s1', 'chain-root-anchor', 'th1', 'tu1', 1, 'assistant_message', 'completed', '{\"id\":\"chain-root-anchor\",\"kind\":\"assistant_message\",\"text\":\"chain-start\"}', '2026-12-10T00:01:01Z', '2026-12-10T00:01:01Z'),
+                        ('s1', 'tu2-msg', 'th1', 'tu2', 0, 'assistant_message', 'completed', '{\"id\":\"tu2-msg\",\"kind\":\"assistant_message\",\"text\":\"mid\"}', '2026-12-10T00:02:00Z', '2026-12-10T00:02:00Z'),
+                        ('s1', 'sub-root-late', 'th1', 'tu3', 0, 'subagent', 'completed', '{\"id\":\"sub-root-late\",\"kind\":\"subagent\",\"childThreadId\":\"child-fallback\"}', '2026-12-10T00:03:00Z', '2026-12-10T00:03:00Z'),
+                        ('s1', 'sub-hijack-explicit', 'th1', 'tu3', 1, 'subagent', 'completed', '{\"id\":\"sub-hijack-explicit\",\"kind\":\"subagent\",\"childThreadId\":\"child-explicit-orphan\"}', '2026-12-10T00:03:01Z', '2026-12-10T00:03:01Z'),
+                        ('s1', 'fallback-msg', 'child-fallback', 'fallback-tu', 0, 'assistant_message', 'completed', '{\"id\":\"fallback-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-fallback-r3\"}', '2026-12-10T00:00:04Z', '2026-12-10T00:00:04Z'),
+                        ('s1', 'explicit-orphan-msg', 'child-explicit-orphan', 'explicit-orphan-tu', 0, 'assistant_message', 'completed', '{\"id\":\"explicit-orphan-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-explicit-orphan-r3\"}', '2026-12-10T00:00:05Z', '2026-12-10T00:00:05Z'),
+                        ('s1', 'mutual-b-to-a', 'mutual-b', 'mutual-b-tu', 0, 'subagent', 'completed', '{\"id\":\"mutual-b-to-a\",\"kind\":\"subagent\",\"childThreadId\":\"mutual-a\"}', '2026-12-10T00:00:06Z', '2026-12-10T00:00:06Z'),
+                        ('s1', 'mutual-a-to-b', 'mutual-a', 'mutual-a-tu', 0, 'subagent', 'completed', '{\"id\":\"mutual-a-to-b\",\"kind\":\"subagent\",\"childThreadId\":\"mutual-b\"}', '2026-12-10T00:00:07Z', '2026-12-10T00:00:07Z'),
+                        ('s1', 'mutual-root-to-a', 'th1', 'tu1', 2, 'subagent', 'completed', '{\"id\":\"mutual-root-to-a\",\"kind\":\"subagent\",\"childThreadId\":\"mutual-a\"}', '2026-12-10T00:01:02Z', '2026-12-10T00:01:02Z'),
+                        ('s1', 'mutual-b-msg', 'mutual-b', 'mutual-b-tu', 1, 'assistant_message', 'completed', '{\"id\":\"mutual-b-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-mutual-r3\"}', '2026-12-10T00:00:08Z', '2026-12-10T00:00:08Z');",
+            )?;
+
+            let mut thread_stmt = conn.prepare(
+                "INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
+                 VALUES ('s1', ?1, ?2, ?3, ?4)",
+            )?;
+            let mut turn_stmt = conn.prepare(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                 VALUES ('s1', ?1, ?2, 'completed', '2026-12-10T00:01:05Z')",
+            )?;
+            let mut item_stmt = conn.prepare(
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                 VALUES ('s1', ?1, ?2, ?3, 0, 'assistant_message', 'completed', ?4, '2026-12-10T00:01:05Z', '2026-12-10T00:01:05Z')",
+            )?;
+
+            for i in 1..=chain_depth {
+                let tid = format!("chain-{i:04}");
+                let (pt, pi) = if i == 1 {
+                    ("th1".to_string(), "chain-root-anchor".to_string())
+                } else {
+                    (format!("chain-{:04}", i - 1), format!("chain-it-{:04}", i - 1))
+                };
+                let created = format!("2026-12-10T01:{:02}:{:02}Z", (chain_depth - i) / 60, (chain_depth - i) % 60);
+                thread_stmt.execute(params![tid, pt, pi, created])?;
+                let turn_id = format!("chain-tu-{i:04}");
+                turn_stmt.execute(params![turn_id, tid])?;
+                let item_id = format!("chain-it-{i:04}");
+                let text = if i == chain_depth {
+                    "needle-chain-1000-r3"
+                } else {
+                    "hop"
+                };
+                let data = format!(
+                    "{{\"id\":\"{item_id}\",\"kind\":\"assistant_message\",\"text\":\"{text}\"}}"
+                );
+                item_stmt.execute(params![item_id, tid, turn_id, data])?;
+            }
+
+            for i in 1..=chain_depth {
+                let tid = format!("dead-{i:04}");
+                let prev = if i == 1 { chain_depth } else { i - 1 };
+                let pt = format!("dead-{prev:04}");
+                let pi = format!("dead-it-{prev:04}");
+                thread_stmt.execute(params![tid, pt, pi, "2026-12-10T02:00:00Z"])?;
+                let turn_id = format!("dead-tu-{i:04}");
+                turn_stmt.execute(params![turn_id, tid])?;
+                let item_id = format!("dead-it-{i:04}");
+                let data = format!(
+                    "{{\"id\":\"{item_id}\",\"kind\":\"assistant_message\",\"text\":\"dead\"}}"
+                );
+                item_stmt.execute(params![item_id, tid, turn_id, data])?;
+            }
+            Ok(())
+        })
+        .expect("seed r3 graph");
+
+        let fallback_hits = db
+            .search_transcripts(
+                "needle-fallback-r3",
+                crate::models::TranscriptSearchScope::default(),
+                10,
+                None,
+            )
+            .expect("search fallback");
+        assert_eq!(fallback_hits.hits.len(), 1);
+        assert_eq!(fallback_hits.hits[0].item_id, "fallback-msg");
+        assert_eq!(fallback_hits.hits[0].anchor_item_id, "sub-root-early");
+
+        let mutual_hits = db
+            .search_transcripts(
+                "needle-mutual-r3",
+                crate::models::TranscriptSearchScope::default(),
+                10,
+                None,
+            )
+            .expect("search mutual");
+        assert_eq!(mutual_hits.hits.len(), 1);
+        assert_eq!(mutual_hits.hits[0].anchor_item_id, "mutual-root-to-a");
+
+        let chain_hits = db
+            .search_transcripts(
+                "needle-chain-1000-r3",
+                crate::models::TranscriptSearchScope::default(),
+                10,
+                None,
+            )
+            .expect("search chain 1000");
+        assert_eq!(chain_hits.hits.len(), 1);
+        assert_eq!(chain_hits.hits[0].item_id, "chain-it-1000");
+        assert_eq!(chain_hits.hits[0].anchor_item_id, "chain-root-anchor");
+
+        let snap_fallback = db
+            .session_snapshot(
+                "s1",
+                Some(SnapshotQuery {
+                    turns: 1,
+                    before: None,
+                    item: Some("fallback-msg"),
+                    count_earlier: false,
+                }),
+            )
+            .expect("snapshot fallback focus");
+        assert_eq!(
+            snap_fallback
+                .threads
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["th1"]
+        );
+        assert_eq!(
+            snap_fallback
+                .turns
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tu3"]
+        );
+        let focused = snap_fallback.focused.expect("focused fallback");
+        assert!(focused.threads.iter().any(|t| t.id == "child-fallback"));
+        assert!(focused.threads.iter().any(|t| t.id == "mutual-a"));
+        assert!(focused.threads.iter().any(|t| t.id == "mutual-b"));
+        assert!(focused.threads.iter().any(|t| t.id == "chain-1000"));
+        assert!(
+            !focused
+                .threads
+                .iter()
+                .any(|t| t.id == "child-explicit-orphan")
+        );
+        assert!(!focused.threads.iter().any(|t| t.id.starts_with("dead-")));
+        assert!(focused.turns.iter().any(|t| t.id == "tu1"));
+        assert!(focused.items.iter().any(|i| i.item["id"] == "fallback-msg"));
+
+        let snap_normal_tu1 = db
+            .session_snapshot(
+                "s1",
+                Some(SnapshotQuery {
+                    turns: 1,
+                    before: Some("tu2"),
+                    item: None,
+                    count_earlier: true,
+                }),
+            )
+            .expect("normal page tu1");
+        assert!(
+            snap_normal_tu1
+                .threads
+                .iter()
+                .any(|t| t.id == "child-fallback")
+        );
+        assert!(
+            snap_normal_tu1
+                .items
+                .iter()
+                .any(|i| i.item["id"] == "fallback-msg")
+        );
+        assert!(
+            !snap_normal_tu1
+                .threads
+                .iter()
+                .any(|t| t.id == "child-explicit-orphan")
+        );
+
+        let snap_explicit_orphan = db
+            .session_snapshot(
+                "s1",
+                Some(SnapshotQuery {
+                    turns: 1,
+                    before: None,
+                    item: Some("explicit-orphan-msg"),
+                    count_earlier: false,
+                }),
+            )
+            .expect("explicit orphan preserved");
+        assert!(snap_explicit_orphan.focused.is_none());
+        assert_eq!(
+            snap_explicit_orphan
+                .threads
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["th1"]
+        );
+
+        let snap_deep_chain = db
+            .session_snapshot(
+                "s1",
+                Some(SnapshotQuery {
+                    turns: 1,
+                    before: None,
+                    item: Some("chain-it-1000"),
+                    count_earlier: false,
+                }),
+            )
+            .expect("deep chain 1000 focus");
+        let deep_focused = snap_deep_chain.focused.expect("deep chain focused");
+        assert!(deep_focused.turns.iter().any(|t| t.id == "tu1"));
+        assert!(
+            deep_focused
+                .items
+                .iter()
+                .any(|i| i.item["id"] == "chain-it-1000")
+        );
+
+        let snap_dead_chain = db
+            .session_snapshot(
+                "s1",
+                Some(SnapshotQuery {
+                    turns: 1,
+                    before: None,
+                    item: Some("dead-it-1000"),
+                    count_earlier: false,
+                }),
+            )
+            .expect("dead chain 1000");
+        assert!(snap_dead_chain.focused.is_none());
+
+        for bad_turns in [0usize, 501, usize::MAX] {
+            let err = db
+                .session_snapshot(
+                    "s1",
+                    Some(SnapshotQuery {
+                        turns: bad_turns,
+                        before: None,
+                        item: None,
+                        count_earlier: true,
+                    }),
+                )
+                .expect_err("invalid turns rejected");
+            assert!(matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "invalid_query",
+                    ..
+                }
+            ));
+        }
+
+        db.with_conn(|conn| {
+            let err = load_root_turn_window(conn, "s1", "th1", 0, None)
+                .expect_err("limit 0 rejected directly");
+            assert!(matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "invalid_query",
+                    ..
+                }
+            ));
+            let (rows, has_more) = load_root_turn_window(conn, "s1", "th1", usize::MAX, None)?;
+            assert_eq!(rows.len(), 3);
+            assert!(!has_more);
+            Ok(())
+        })
+        .expect("direct window limit guards");
     }
 }

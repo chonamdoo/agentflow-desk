@@ -332,6 +332,8 @@ async fn check_transcript_windows(port: u16, db: &af_desk_db::DeskDb) {
             INSERT INTO threads (session_id,id,parent_thread_id,parent_item_id,created_at)
             VALUES ('s1','child','th1','it1','now'),
                    ('s1','nested','child','stale-parent','now'),
+                   ('s1','orphan','missing-root',NULL,'now'),
+                   ('s1','fallback-child',NULL,NULL,'now'),
                    ('s1','cyc-a','cyc-b','cyc-b-it','now'),
                    ('s1','cyc-b','cyc-a','cyc-a-it','now'),
                    ('s1','cyc-self',NULL,'cyc-self-it','now');
@@ -341,12 +343,19 @@ async fn check_transcript_windows(port: u16, db: &af_desk_db::DeskDb) {
             VALUES ('s1','tu3','th1','completed','2026-11-28T00:01:03Z'),
                    ('s1','child-turn','child','completed','now'),
                    ('s1','nested-turn','nested','completed','now'),
+                   ('s1','orphan-turn','orphan','completed','now'),
+                   ('s1','fallback-turn','fallback-child','completed','now'),
                    ('s1','cyc-a-turn','cyc-a','completed','now'),
                    ('s1','cyc-b-turn','cyc-b','completed','now'),
                    ('s1','cyc-self-turn','cyc-self','completed','now');
             INSERT INTO items(session_id,id,thread_id,turn_id,position,kind,status,data,created_at,updated_at)
             VALUES ('s1','bridge','child','child-turn',0,'subagent','completed','{"id":"bridge","kind":"subagent","childThreadId":"nested"}','now','now'),
                    ('s1','deep','nested','nested-turn',0,'assistant_message','completed','{"id":"deep","kind":"assistant_message","text":"deep-match-988"}','now','now'),
+                   ('s1','orphan-sub','orphan','orphan-turn',0,'subagent','completed','{"id":"orphan-sub","kind":"subagent","childThreadId":"fallback-child"}','now','now'),
+                   ('s1','cyc-sub','cyc-a','cyc-a-turn',1,'subagent','completed','{"id":"cyc-sub","kind":"subagent","childThreadId":"fallback-child"}','now','now'),
+                   ('s1','fallback-root-early','th1','tu1',1,'subagent','completed','{"id":"fallback-root-early","kind":"subagent","childThreadId":"fallback-child"}','now','now'),
+                   ('s1','fallback-root-late','th1','tu3',52,'subagent','completed','{"id":"fallback-root-late","kind":"subagent","childThreadId":"fallback-child"}','now','now'),
+                   ('s1','fallback-deep','fallback-child','fallback-turn',0,'assistant_message','completed','{"id":"fallback-deep","kind":"assistant_message","text":"fallback-match-988"}','now','now'),
                    ('s1','repeat','th1','tu3',51,'subagent','completed','{"id":"repeat","kind":"subagent","childThreadId":"child"}','now','now'),
                    ('s1','latest','th1','tu3',50,'agent_message','completed','{"id":"latest","kind":"agent_message"}','now','now'),
                    ('s1','cyc-a-it','cyc-a','cyc-a-turn',0,'assistant_message','completed','{"id":"cyc-a-it","kind":"assistant_message","text":"cyc-match-988"}','now','now'),
@@ -367,6 +376,19 @@ async fn check_transcript_windows(port: u16, db: &af_desk_db::DeskDb) {
     assert_eq!(hits["hits"][0]["anchorItemId"], "it1");
     let (status, _, body) = send_get(
         port,
+        "/api/search/transcripts?q=fallback-match-988&includeArchived=true",
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let fallback_hits = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+    assert_eq!(fallback_hits["hits"][0]["itemId"], "fallback-deep");
+    assert_eq!(
+        fallback_hits["hits"][0]["anchorItemId"],
+        "fallback-root-early"
+    );
+    let (status, _, body) = send_get(
+        port,
         "/api/search/transcripts?q=cyc-match-988&includeArchived=true",
         true,
     )
@@ -384,6 +406,7 @@ async fn check_transcript_windows(port: u16, db: &af_desk_db::DeskDb) {
     for q in [
         "&item=deep&countEarlier=false",
         "&item=it1&countEarlier=false",
+        "&item=fallback-deep&countEarlier=false",
     ] {
         let page = snapshot("s1", q).await;
         assert_eq!(page["earlierTurns"], 0);
@@ -392,16 +415,20 @@ async fn check_transcript_windows(port: u16, db: &af_desk_db::DeskDb) {
         assert_eq!(page["items"][0]["item"]["id"], "latest");
         assert_eq!(page["threads"].as_array().unwrap().len(), 1);
         assert_eq!(page["threads"][0]["id"], "th1");
-        assert_eq!(page["items"].as_array().unwrap().len(), 2);
+        assert_eq!(page["items"].as_array().unwrap().len(), 3);
         let focus = &page["focused"];
-        let focus_threads: Vec<&str> = focus["threads"]
+        let mut focus_threads: Vec<&str> = focus["threads"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|t| t["id"].as_str())
             .collect();
-        assert_eq!(focus_threads, vec!["th1", "child", "nested"]);
-        assert_eq!(focus["turns"].as_array().unwrap().len(), 3);
+        focus_threads.sort_unstable();
+        assert_eq!(
+            focus_threads,
+            vec!["child", "fallback-child", "nested", "th1"]
+        );
+        assert_eq!(focus["turns"].as_array().unwrap().len(), 4);
         assert_eq!(focus["turns"][0]["id"], "tu1");
         assert!(
             focus["items"]
@@ -409,6 +436,13 @@ async fn check_transcript_windows(port: u16, db: &af_desk_db::DeskDb) {
                 .unwrap()
                 .iter()
                 .any(|i| i["item"]["id"] == "deep")
+        );
+        assert!(
+            focus["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["item"]["id"] == "fallback-deep")
         );
     }
     for (session, q) in [
@@ -449,6 +483,20 @@ async fn check_transcript_windows(port: u16, db: &af_desk_db::DeskDb) {
     let first = snapshot("s1", "&before=tu2").await;
     assert_eq!(first["turns"][0]["id"], "tu1");
     assert_eq!(first["hasMoreTurns"], false);
+    assert!(
+        first["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == "fallback-child")
+    );
+    assert!(
+        first["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["item"]["id"] == "fallback-deep")
+    );
     assert_eq!(
         snapshot("s1", "&before=tu1").await["turns"],
         serde_json::json!([])
