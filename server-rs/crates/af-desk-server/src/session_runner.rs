@@ -42,8 +42,13 @@ use crate::prompt_compaction::{
 };
 use crate::providers::agy::{extract_agy_usage_snapshot, parse_agy_captured_output};
 use crate::providers::drivers::{
-    self, ProviderCli, TurnHandles, json_f64, json_i64, json_object_has_error_signal,
-    non_empty_trimmed, parse_json_objects_rev, run_turn_with_evidence_and_approval,
+    self, LiveProgressStreamConfig, ProviderCli, TurnHandles, json_f64, json_i64,
+    json_object_has_error_signal, non_empty_trimmed, parse_json_objects_rev,
+    run_turn_with_live_progress,
+};
+use crate::providers::live_progress::{
+    NormalizedProgressEvent, NormalizedSubagentStats, NormalizedTodoEntry,
+    parse_persisted_todo_entries,
 };
 use crate::providers::{
     AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ProfileDirEnv, ProviderError,
@@ -5714,7 +5719,7 @@ async fn run_session_bot_handoff(
     let (text, files) = match bot_turn {
         Some(bot_turn) => {
             let file_sink = Arc::clone(&bot_turn.file_sink);
-            let text = execute_bot_turn(runtime, &bot_turn, Some(cancel)).await?;
+            let text = Box::pin(execute_bot_turn(runtime, &bot_turn, Some(cancel))).await?;
             let files = std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner()))
                 .finish(false);
             (text, files)
@@ -6291,6 +6296,7 @@ struct GatedSessionAttemptCtx<'a> {
     realtime: &'a Arc<Batch4State>,
     data_dir: &'a Path,
     session_id: &'a str,
+    thread_id: &'a str,
     turn_id: &'a str,
     session_af_bound: bool,
     provider_label: &'a str,
@@ -6426,38 +6432,1007 @@ async fn run_gated_session_turn_attempt(
         cancel_rx: Some(acp_cancel_rx),
     };
     let activity_for_progress = Arc::clone(ctx.activity_sink);
-    let mut cli_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
-        cli,
-        transport,
-        handles,
-        Some(Arc::clone(evidence_sink)),
-        ctx.tool_approval_ctx.clone(),
-        |signal| {
-            let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
-            emit_turn_progress(
-                ctx.realtime,
-                ctx.session_id,
-                ctx.turn_id,
-                active_label
-                    .as_deref()
-                    .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
-                Some("running"),
-                signal,
-                Some(ctx.trace),
-            );
-        }
-    ));
-    tokio::select! {
-        biased;
-        _ = cancel_rx => {
-            if let Some(tx) = acp_cancel_tx.take() {
-                let _ = tx.send(());
+    let initial_todos = load_latest_session_todos(ctx.db, ctx.session_id).await;
+    let (live_progress_tx, live_progress_handle) = spawn_live_progress_consumer(
+        Arc::clone(ctx.db),
+        Arc::clone(ctx.realtime),
+        ctx.session_id.to_string(),
+        ctx.thread_id.to_string(),
+        ctx.turn_id.to_string(),
+    );
+    let outcome = {
+        let mut cli_fut = std::pin::pin!(run_turn_with_live_progress(
+            cli,
+            transport,
+            handles,
+            Some(Arc::clone(evidence_sink)),
+            ctx.tool_approval_ctx.clone(),
+            Some(LiveProgressStreamConfig {
+                tx: live_progress_tx,
+                initial_todos,
+            }),
+            |signal| {
+                let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
+                emit_turn_progress(
+                    ctx.realtime,
+                    ctx.session_id,
+                    ctx.turn_id,
+                    active_label
+                        .as_deref()
+                        .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
+                    Some("running"),
+                    signal,
+                    Some(ctx.trace),
+                );
             }
-            let _ = tokio::time::timeout(ctx.cancel_timeout, &mut cli_fut).await;
-            GatedSessionAttemptOutcome::Cancelled
+        ));
+        tokio::select! {
+            biased;
+            _ = cancel_rx => {
+                if let Some(tx) = acp_cancel_tx.take() {
+                    let _ = tx.send(());
+                }
+                let _ = tokio::time::timeout(ctx.cancel_timeout, &mut cli_fut).await;
+                GatedSessionAttemptOutcome::Cancelled
+            }
+            result = &mut cli_fut => GatedSessionAttemptOutcome::Finished(Box::new(result)),
         }
-        result = &mut cli_fut => GatedSessionAttemptOutcome::Finished(Box::new(result)),
+    };
+    let drain_report =
+        drain_live_progress_consumer(live_progress_handle, LIVE_PROGRESS_DRAIN_TIMEOUT).await;
+    match outcome {
+        GatedSessionAttemptOutcome::Finished(boxed) => match *boxed {
+            Ok(output) => {
+                if let Some(err) = live_progress_drain_error(&drain_report) {
+                    GatedSessionAttemptOutcome::Finished(Box::new(Err(err)))
+                } else {
+                    GatedSessionAttemptOutcome::Finished(Box::new(Ok(output)))
+                }
+            }
+            Err(err) => GatedSessionAttemptOutcome::Finished(Box::new(Err(err))),
+        },
+        other => other,
     }
+}
+
+const LIVE_PROGRESS_MAX_ID_CHARS: usize = 200;
+const LIVE_PROGRESS_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn is_terminal_item_status_str(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "declined" | "cancelled")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LivePersistOutcome {
+    Persisted,
+    SkippedDuplicate,
+    SkippedImmutable,
+    TurnClosed,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LiveProgressDrainReport {
+    persisted_count: usize,
+    turn_closed_dropped_count: usize,
+    db_error_count: usize,
+    last_db_error: Option<String>,
+    timed_out: bool,
+}
+
+fn live_progress_drain_error(report: &LiveProgressDrainReport) -> Option<CliTurnError> {
+    if report.timed_out {
+        return Some(CliTurnError::new(
+            "live_progress_drain_timeout",
+            "Live progress persistence timed out before turn completion.",
+        ));
+    }
+    if report.db_error_count > 0 {
+        let detail = report
+            .last_db_error
+            .as_deref()
+            .unwrap_or("database write failed");
+        return Some(CliTurnError::new(
+            "live_progress_persist_failed",
+            format!("Live progress persistence failed: {detail}"),
+        ));
+    }
+    if report.turn_closed_dropped_count > 0 {
+        return Some(CliTurnError::new(
+            "live_progress_dropped",
+            "Live progress events were dropped because the turn was already closed.",
+        ));
+    }
+    None
+}
+
+async fn drain_live_progress_consumer(
+    mut handle: tokio::task::JoinHandle<LiveProgressDrainReport>,
+    timeout: Duration,
+) -> LiveProgressDrainReport {
+    match tokio::time::timeout(timeout, &mut handle).await {
+        Ok(Ok(report)) => report,
+        Ok(Err(join_err)) => LiveProgressDrainReport {
+            db_error_count: 1,
+            last_db_error: Some(format!("consumer task failed: {join_err}")),
+            ..LiveProgressDrainReport::default()
+        },
+        Err(_) => {
+            handle.abort();
+            LiveProgressDrainReport {
+                timed_out: true,
+                ..LiveProgressDrainReport::default()
+            }
+        }
+    }
+}
+
+async fn load_latest_session_todos(db: &Arc<DeskDb>, session_id: &str) -> Vec<NormalizedTodoEntry> {
+    use af_desk_db::rusqlite::OptionalExtension;
+
+    let sid = session_id.to_string();
+    run_db(db, move |d| {
+        d.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT data FROM items \
+                     WHERE session_id = ?1 AND kind = 'todo_list' \
+                     ORDER BY position DESC LIMIT 1",
+                    [&sid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw) = raw else {
+                return Ok(Vec::new());
+            };
+            let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+                return Ok(Vec::new());
+            };
+            Ok(parse_persisted_todo_entries(&parsed))
+        })
+    })
+    .await
+    .unwrap_or_default()
+}
+
+fn bounded_scoped_id(raw: &str) -> String {
+    if raw.chars().count() <= LIVE_PROGRESS_MAX_ID_CHARS {
+        return raw.to_string();
+    }
+    let hash = af_redact::sha256_hex(raw.as_bytes());
+    let short_hash = &hash[..16];
+    let prefix = truncate_utf8_chars(raw, LIVE_PROGRESS_MAX_ID_CHARS - 17);
+    format!("{prefix}:{short_hash}")
+}
+
+fn live_todo_item_id(turn_id: &str, provider_item_id: Option<&str>) -> String {
+    match provider_item_id {
+        Some(pid) if !pid.is_empty() => bounded_scoped_id(&format!("todo:{turn_id}:{pid}")),
+        _ => bounded_scoped_id(&format!("todo:{turn_id}")),
+    }
+}
+
+fn live_subagent_child_thread_id(root_thread_id: &str, turn_id: &str, child_id: &str) -> String {
+    if child_id == root_thread_id {
+        bounded_scoped_id(&format!("sub:{turn_id}:{child_id}"))
+    } else {
+        bounded_scoped_id(child_id)
+    }
+}
+
+fn live_subagent_item_id(turn_id: &str, child_thread_id: &str) -> String {
+    bounded_scoped_id(&format!("subagent:{turn_id}:{child_thread_id}"))
+}
+
+fn sync_subagent_item_search_on_conn(
+    conn: &af_desk_db::rusqlite::Connection,
+    session_id: &str,
+    item_id: &str,
+    item: &Value,
+) -> Result<(), DbError> {
+    use af_desk_db::rusqlite::{OptionalExtension, params};
+
+    let has_table: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'item_search' LIMIT 1",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !has_table {
+        return Ok(());
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for key in ["agentType", "description", "summary"] {
+        if let Some(s) = item.get(key).and_then(Value::as_str).map(str::trim)
+            && !s.is_empty()
+            && !parts.contains(&s)
+        {
+            parts.push(s);
+        }
+    }
+    let text = parts.join("\n");
+    if text.is_empty() {
+        return Ok(());
+    }
+    let existing_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM item_search WHERE session_id = ?1 AND item_id = ?2 LIMIT 1",
+            params![session_id, item_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = existing_id {
+        conn.execute(
+            "UPDATE item_search SET text = ?2 WHERE id = ?1 AND text IS NOT ?2",
+            params![id, text],
+        )?;
+        return Ok(());
+    }
+    let item_rowid: Option<i64> = conn
+        .query_row(
+            "SELECT rowid FROM items WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+            params![session_id, item_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(rowid) = item_rowid {
+        conn.execute(
+            "INSERT INTO item_search (id, session_id, item_id, text) \
+             SELECT CASE WHEN EXISTS (SELECT 1 FROM item_search WHERE id = ?1) \
+                         THEN (SELECT COALESCE(MAX(id), 0) + 1 FROM item_search) \
+                         ELSE ?1 END, \
+                    ?2, ?3, ?4",
+            params![rowid, session_id, item_id, text],
+        )?;
+    }
+    Ok(())
+}
+
+fn parse_persisted_subagent_stats(val: &Value) -> Option<NormalizedSubagentStats> {
+    let stats = NormalizedSubagentStats {
+        total_tokens: val.get("totalTokens").and_then(Value::as_u64),
+        tool_uses: val.get("toolUses").and_then(Value::as_u64),
+        duration_ms: val.get("durationMs").and_then(Value::as_u64),
+    };
+    if stats.is_empty() { None } else { Some(stats) }
+}
+
+async fn load_existing_live_subagent_state(
+    db: &Arc<DeskDb>,
+    session_id: &str,
+    child_thread_id: &str,
+) -> Result<Option<LiveSubagentState>, DbError> {
+    use af_desk_db::rusqlite::{OptionalExtension, params};
+
+    struct ExistingChildThreadRow {
+        parent_thread_id: Option<String>,
+        parent_item_id: Option<String>,
+        title: Option<String>,
+        agent_type: Option<String>,
+    }
+
+    let sid = session_id.to_string();
+    let cid = child_thread_id.to_string();
+    run_db(db, move |d| {
+        d.with_conn(|conn| {
+            let thread_row = conn
+                .query_row(
+                    "SELECT parent_thread_id, parent_item_id, title, agent_type \
+                     FROM threads WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                    params![&sid, &cid],
+                    |r| {
+                        Ok(ExistingChildThreadRow {
+                            parent_thread_id: r.get(0)?,
+                            parent_item_id: r.get(1)?,
+                            title: r.get(2)?,
+                            agent_type: r.get(3)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(ExistingChildThreadRow {
+                parent_thread_id,
+                parent_item_id: Some(parent_item_id),
+                title: thread_title,
+                agent_type: thread_agent_type,
+            }) = thread_row
+            else {
+                return Ok(None);
+            };
+            let item_row: Option<(String, String, String, String)> = conn
+                .query_row(
+                    "SELECT thread_id, turn_id, status, data FROM items \
+                     WHERE session_id = ?1 AND id = ?2 AND kind = 'subagent' LIMIT 1",
+                    params![&sid, &parent_item_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((item_thread_id, owner_turn_id, existing_status, raw_data)) = item_row else {
+                return Ok(None);
+            };
+            let parsed_item = serde_json::from_str::<Value>(&raw_data).ok();
+            let agent_type = parsed_item
+                .as_ref()
+                .and_then(|v| v.get("agentType").and_then(Value::as_str))
+                .map(ToString::to_string)
+                .or(thread_agent_type);
+            let description = parsed_item
+                .as_ref()
+                .and_then(|v| v.get("description").and_then(Value::as_str))
+                .map(ToString::to_string)
+                .or(thread_title);
+            let summary = parsed_item
+                .as_ref()
+                .and_then(|v| v.get("summary").and_then(Value::as_str))
+                .map(ToString::to_string);
+            let stats = parsed_item
+                .as_ref()
+                .and_then(|v| v.get("stats"))
+                .and_then(parse_persisted_subagent_stats);
+            Ok(Some(LiveSubagentState {
+                item_id: parent_item_id,
+                owner_turn_id,
+                child_thread_id: cid,
+                parent_thread_id: parent_thread_id.unwrap_or(item_thread_id),
+                agent_type,
+                description,
+                summary,
+                stats,
+                terminal: is_terminal_item_status_str(&existing_status),
+                thread_started: true,
+                last_item_json: parsed_item,
+            }))
+        })
+    })
+    .await
+}
+
+struct LiveTodoState {
+    last_item_json: Value,
+    terminal: bool,
+}
+
+struct LiveSubagentState {
+    item_id: String,
+    owner_turn_id: String,
+    child_thread_id: String,
+    parent_thread_id: String,
+    agent_type: Option<String>,
+    description: Option<String>,
+    summary: Option<String>,
+    stats: Option<NormalizedSubagentStats>,
+    terminal: bool,
+    thread_started: bool,
+    last_item_json: Option<Value>,
+}
+
+struct LiveTurnProgressProjector {
+    session_id: String,
+    root_thread_id: String,
+    turn_id: String,
+    todo_items: HashMap<String, LiveTodoState>,
+    subagents: HashMap<String, LiveSubagentState>,
+}
+
+impl LiveTurnProgressProjector {
+    fn new(session_id: String, root_thread_id: String, turn_id: String) -> Self {
+        Self {
+            session_id,
+            root_thread_id,
+            turn_id,
+            todo_items: HashMap::new(),
+            subagents: HashMap::new(),
+        }
+    }
+
+    async fn apply(
+        &mut self,
+        db: &Arc<DeskDb>,
+        realtime: &Arc<Batch4State>,
+        event: NormalizedProgressEvent,
+        report: &mut LiveProgressDrainReport,
+    ) {
+        match event {
+            NormalizedProgressEvent::TodoList {
+                provider_item_id,
+                status,
+                todos,
+            } => {
+                let item_id = live_todo_item_id(&self.turn_id, provider_item_id.as_deref());
+                let wire_todos: Vec<Value> = todos
+                    .iter()
+                    .map(NormalizedTodoEntry::to_wire_json)
+                    .collect();
+                let item_json = json!({
+                    "id": item_id,
+                    "kind": "todo_list",
+                    "status": status.as_str(),
+                    "todos": wire_todos,
+                });
+                if let Some(existing) = self.todo_items.get(&item_id)
+                    && (existing.terminal || existing.last_item_json == item_json)
+                {
+                    return;
+                }
+                let sid = self.session_id.clone();
+                let tid = self.root_thread_id.clone();
+                let trid = self.turn_id.clone();
+                let iid = item_id.clone();
+                let item_status = status.as_str().to_string();
+                let is_terminal = status.is_terminal();
+                let item_for_db = item_json.clone();
+                let persisted = run_db(db, move |d| {
+                    persist_live_todo_on_db(
+                        d,
+                        PersistLiveTodoParams {
+                            session_id: &sid,
+                            thread_id: &tid,
+                            turn_id: &trid,
+                            item_id: &iid,
+                            status: &item_status,
+                            is_terminal,
+                            item_json: &item_for_db,
+                        },
+                    )
+                })
+                .await;
+                match persisted {
+                    Ok(LivePersistOutcome::Persisted) => {
+                        report.persisted_count = report.persisted_count.saturating_add(1);
+                        self.todo_items.insert(
+                            item_id,
+                            LiveTodoState {
+                                last_item_json: item_json,
+                                terminal: is_terminal,
+                            },
+                        );
+                        sync_db_events_and_notify(db, realtime).await;
+                    }
+                    Ok(LivePersistOutcome::SkippedImmutable) => {
+                        self.todo_items.insert(
+                            item_id,
+                            LiveTodoState {
+                                last_item_json: item_json,
+                                terminal: true,
+                            },
+                        );
+                    }
+                    Ok(LivePersistOutcome::SkippedDuplicate) => {}
+                    Ok(LivePersistOutcome::TurnClosed) => {
+                        report.turn_closed_dropped_count =
+                            report.turn_closed_dropped_count.saturating_add(1);
+                    }
+                    Err(err) => {
+                        report.db_error_count = report.db_error_count.saturating_add(1);
+                        report.last_db_error = Some(err.to_string());
+                    }
+                }
+            }
+            NormalizedProgressEvent::Subagent {
+                child_id,
+                parent_child_id,
+                status,
+                child_started,
+                agent_type,
+                description,
+                summary,
+                stats,
+            } => {
+                let child_thread_id =
+                    live_subagent_child_thread_id(&self.root_thread_id, &self.turn_id, &child_id);
+                let resolved_parent_thread_id = parent_child_id
+                    .as_deref()
+                    .map(|pid| {
+                        live_subagent_child_thread_id(&self.root_thread_id, &self.turn_id, pid)
+                    })
+                    .filter(|pid| {
+                        self.subagents
+                            .get(pid)
+                            .is_some_and(|parent| parent.thread_started)
+                    })
+                    .unwrap_or_else(|| self.root_thread_id.clone());
+                if !self.subagents.contains_key(&child_thread_id) {
+                    let restored = match load_existing_live_subagent_state(
+                        db,
+                        &self.session_id,
+                        &child_thread_id,
+                    )
+                    .await
+                    {
+                        Ok(found) => found,
+                        Err(err) => {
+                            report.db_error_count = report.db_error_count.saturating_add(1);
+                            report.last_db_error = Some(err.to_string());
+                            return;
+                        }
+                    };
+                    let initial_state = restored.unwrap_or_else(|| LiveSubagentState {
+                        item_id: live_subagent_item_id(&self.turn_id, &child_thread_id),
+                        owner_turn_id: self.turn_id.clone(),
+                        child_thread_id: child_thread_id.clone(),
+                        parent_thread_id: resolved_parent_thread_id.clone(),
+                        agent_type: None,
+                        description: None,
+                        summary: None,
+                        stats: None,
+                        terminal: false,
+                        thread_started: false,
+                        last_item_json: None,
+                    });
+                    self.subagents
+                        .insert(child_thread_id.clone(), initial_state);
+                }
+                let Some(entry) = self.subagents.get_mut(&child_thread_id) else {
+                    return;
+                };
+                if entry.terminal {
+                    return;
+                }
+                if let Some(at) = agent_type {
+                    entry.agent_type = Some(at);
+                }
+                if let Some(desc) = description {
+                    entry.description = Some(desc);
+                }
+                if status.is_terminal()
+                    && let Some(sum) = summary
+                {
+                    entry.summary = Some(sum);
+                }
+                if let Some(st) = stats {
+                    entry.stats = Some(st);
+                }
+                let mut item_obj = serde_json::Map::new();
+                item_obj.insert("id".to_string(), Value::String(entry.item_id.clone()));
+                item_obj.insert("kind".to_string(), Value::String("subagent".to_string()));
+                item_obj.insert(
+                    "status".to_string(),
+                    Value::String(status.as_str().to_string()),
+                );
+                item_obj.insert(
+                    "childThreadId".to_string(),
+                    Value::String(entry.child_thread_id.clone()),
+                );
+                if let Some(at) = &entry.agent_type {
+                    item_obj.insert("agentType".to_string(), Value::String(at.clone()));
+                }
+                if let Some(desc) = &entry.description {
+                    item_obj.insert("description".to_string(), Value::String(desc.clone()));
+                }
+                if let Some(sum) = &entry.summary {
+                    item_obj.insert("summary".to_string(), Value::String(sum.clone()));
+                }
+                if let Some(stats_json) = entry
+                    .stats
+                    .as_ref()
+                    .and_then(NormalizedSubagentStats::to_wire_json)
+                {
+                    item_obj.insert("stats".to_string(), stats_json);
+                }
+                let item_json = Value::Object(item_obj);
+                let effective_started = child_started || entry.thread_started;
+                let emit_thread_started = child_started && !entry.thread_started;
+                if entry.last_item_json.as_ref() == Some(&item_json) && !emit_thread_started {
+                    return;
+                }
+
+                let sid = self.session_id.clone();
+                let active_trid = self.turn_id.clone();
+                let item_trid = entry.owner_turn_id.clone();
+                let parent_tid = entry.parent_thread_id.clone();
+                let child_tid = entry.child_thread_id.clone();
+                let iid = entry.item_id.clone();
+                let item_status = status.as_str().to_string();
+                let is_terminal = status.is_terminal();
+                let update_existing_thread = effective_started && !emit_thread_started;
+                let thread_title = entry.description.clone();
+                let thread_agent_type = entry.agent_type.clone();
+                let item_for_db = item_json.clone();
+                let persisted = run_db(db, move |d| {
+                    persist_live_subagent_on_db(
+                        d,
+                        PersistLiveSubagentParams {
+                            session_id: &sid,
+                            parent_thread_id: &parent_tid,
+                            child_thread_id: &child_tid,
+                            active_turn_id: &active_trid,
+                            item_turn_id: &item_trid,
+                            item_id: &iid,
+                            status: &item_status,
+                            is_terminal,
+                            emit_thread_started,
+                            update_existing_thread,
+                            thread_title: thread_title.as_deref(),
+                            thread_agent_type: thread_agent_type.as_deref(),
+                            item_json: &item_for_db,
+                        },
+                    )
+                })
+                .await;
+                match persisted {
+                    Ok(LivePersistOutcome::Persisted) => {
+                        report.persisted_count = report.persisted_count.saturating_add(1);
+                        entry.thread_started = effective_started;
+                        entry.terminal = entry.terminal || status.is_terminal();
+                        entry.last_item_json = Some(item_json);
+                        sync_db_events_and_notify(db, realtime).await;
+                    }
+                    Ok(LivePersistOutcome::SkippedImmutable) => {
+                        entry.terminal = true;
+                    }
+                    Ok(LivePersistOutcome::SkippedDuplicate) => {}
+                    Ok(LivePersistOutcome::TurnClosed) => {
+                        report.turn_closed_dropped_count =
+                            report.turn_closed_dropped_count.saturating_add(1);
+                    }
+                    Err(err) => {
+                        report.db_error_count = report.db_error_count.saturating_add(1);
+                        report.last_db_error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct PersistLiveTodoParams<'a> {
+    session_id: &'a str,
+    thread_id: &'a str,
+    turn_id: &'a str,
+    item_id: &'a str,
+    status: &'a str,
+    is_terminal: bool,
+    item_json: &'a Value,
+}
+
+fn persist_live_todo_on_db(
+    db: &DeskDb,
+    p: PersistLiveTodoParams<'_>,
+) -> Result<LivePersistOutcome, DbError> {
+    use af_desk_db::rusqlite::{OptionalExtension, params};
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let data_json = serde_json::to_string(p.item_json)?;
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let turn_status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                params![p.session_id, p.turn_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if !matches!(turn_status.as_deref(), Some("running" | "starting")) {
+            return Ok(LivePersistOutcome::TurnClosed);
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
+            params![p.session_id, p.thread_id, now],
+        )?;
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT status, data FROM items WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                params![p.session_id, p.item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let existed = if let Some((existing_status, existing_data)) = existing {
+            if is_terminal_item_status_str(&existing_status) {
+                return Ok(LivePersistOutcome::SkippedImmutable);
+            }
+            if existing_data == data_json {
+                return Ok(LivePersistOutcome::SkippedDuplicate);
+            }
+            tx.execute(
+                "UPDATE items SET status = ?3, data = ?4, updated_at = ?5 \
+                 WHERE session_id = ?1 AND id = ?2",
+                params![p.session_id, p.item_id, p.status, data_json, now],
+            )?;
+            true
+        } else {
+            let next_pos: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
+                [p.session_id],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'todo_list', ?6, ?7, ?8, ?8)",
+                params![
+                    p.session_id,
+                    p.item_id,
+                    p.thread_id,
+                    p.turn_id,
+                    next_pos,
+                    p.status,
+                    data_json,
+                    now
+                ],
+            )?;
+            false
+        };
+        let (event_type, agent_type) = if p.is_terminal {
+            ("agent.item.completed", "item.completed")
+        } else if existed {
+            ("agent.item.updated", "item.updated")
+        } else {
+            ("agent.item.started", "item.started")
+        };
+        let payload = serde_json::to_string(&json!({
+            "type": agent_type,
+            "sessionId": p.session_id,
+            "threadId": p.thread_id,
+            "turnId": p.turn_id,
+            "item": p.item_json,
+        }))?;
+        tx.execute(
+            "INSERT INTO events (session_id, type, payload, ts) VALUES (?1, ?2, ?3, ?4)",
+            params![p.session_id, event_type, payload, now],
+        )?;
+        tx.commit()?;
+        Ok(LivePersistOutcome::Persisted)
+    })
+}
+
+struct PersistLiveSubagentParams<'a> {
+    session_id: &'a str,
+    parent_thread_id: &'a str,
+    child_thread_id: &'a str,
+    active_turn_id: &'a str,
+    item_turn_id: &'a str,
+    item_id: &'a str,
+    status: &'a str,
+    is_terminal: bool,
+    emit_thread_started: bool,
+    update_existing_thread: bool,
+    thread_title: Option<&'a str>,
+    thread_agent_type: Option<&'a str>,
+    item_json: &'a Value,
+}
+
+fn persist_live_subagent_on_db(
+    db: &DeskDb,
+    p: PersistLiveSubagentParams<'_>,
+) -> Result<LivePersistOutcome, DbError> {
+    use af_desk_db::rusqlite::{OptionalExtension, params};
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let data_json = serde_json::to_string(p.item_json)?;
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let turn_status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                params![p.session_id, p.active_turn_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if !matches!(turn_status.as_deref(), Some("running" | "starting")) {
+            return Ok(LivePersistOutcome::TurnClosed);
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
+            params![p.session_id, p.parent_thread_id, now],
+        )?;
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT status, data FROM items WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                params![p.session_id, p.item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let existed = if let Some((existing_status, existing_data)) = existing {
+            if is_terminal_item_status_str(&existing_status) {
+                return Ok(LivePersistOutcome::SkippedImmutable);
+            }
+            if existing_data == data_json && !p.emit_thread_started {
+                return Ok(LivePersistOutcome::SkippedDuplicate);
+            }
+            tx.execute(
+                "UPDATE items SET status = ?3, data = ?4, updated_at = ?5 \
+                 WHERE session_id = ?1 AND id = ?2",
+                params![p.session_id, p.item_id, p.status, data_json, now],
+            )?;
+            true
+        } else {
+            let next_pos: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
+                [p.session_id],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'subagent', ?6, ?7, ?8, ?8)",
+                params![
+                    p.session_id,
+                    p.item_id,
+                    p.parent_thread_id,
+                    p.item_turn_id,
+                    next_pos,
+                    p.status,
+                    data_json,
+                    now
+                ],
+            )?;
+            false
+        };
+        sync_subagent_item_search_on_conn(&tx, p.session_id, p.item_id, p.item_json)?;
+        let (event_type, agent_type) = if p.is_terminal {
+            ("agent.item.completed", "item.completed")
+        } else if existed {
+            ("agent.item.updated", "item.updated")
+        } else {
+            ("agent.item.started", "item.started")
+        };
+        let item_payload = serde_json::to_string(&json!({
+            "type": agent_type,
+            "sessionId": p.session_id,
+            "threadId": p.parent_thread_id,
+            "turnId": p.item_turn_id,
+            "item": p.item_json,
+        }))?;
+        tx.execute(
+            "INSERT INTO events (session_id, type, payload, ts) VALUES (?1, ?2, ?3, ?4)",
+            params![p.session_id, event_type, item_payload, now],
+        )?;
+
+        if p.emit_thread_started {
+            let inserted_rows = tx.execute(
+                "INSERT OR IGNORE INTO threads (session_id, id, parent_thread_id, parent_item_id, title, agent_type, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    p.session_id,
+                    p.child_thread_id,
+                    p.parent_thread_id,
+                    p.item_id,
+                    p.thread_title,
+                    p.thread_agent_type,
+                    now
+                ],
+            )?;
+            if inserted_rows > 0 {
+                let mut thread_obj = serde_json::Map::new();
+                thread_obj.insert("id".to_string(), Value::String(p.child_thread_id.to_string()));
+                thread_obj.insert(
+                    "parentThreadId".to_string(),
+                    Value::String(p.parent_thread_id.to_string()),
+                );
+                thread_obj.insert(
+                    "parentItemId".to_string(),
+                    Value::String(p.item_id.to_string()),
+                );
+                if let Some(title) = p.thread_title {
+                    thread_obj.insert("title".to_string(), Value::String(title.to_string()));
+                }
+                if let Some(at) = p.thread_agent_type {
+                    thread_obj.insert("agentType".to_string(), Value::String(at.to_string()));
+                }
+                let thread_payload = serde_json::to_string(&json!({
+                    "type": "thread.started",
+                    "sessionId": p.session_id,
+                    "thread": Value::Object(thread_obj),
+                }))?;
+                tx.execute(
+                    "INSERT INTO events (session_id, type, payload, ts) VALUES (?1, 'agent.thread.started', ?2, ?3)",
+                    params![p.session_id, thread_payload, now],
+                )?;
+            }
+        } else if p.update_existing_thread {
+            tx.execute(
+                "UPDATE threads SET title = COALESCE(?3, title), agent_type = COALESCE(?4, agent_type) \
+                 WHERE session_id = ?1 AND id = ?2",
+                params![
+                    p.session_id,
+                    p.child_thread_id,
+                    p.thread_title,
+                    p.thread_agent_type
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(LivePersistOutcome::Persisted)
+    })
+}
+
+async fn finalize_open_todo_items_for_turn(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<(), DbError> {
+    use af_desk_db::rusqlite::{OptionalExtension, params};
+
+    let sid = session_id.to_string();
+    let trid = turn_id.to_string();
+    let finalized = run_db(db, move |d| {
+        let now = chrono::Utc::now().to_rfc3339();
+        d.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let turn_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                    params![sid, trid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if !matches!(turn_status.as_deref(), Some("running" | "starting")) {
+                return Ok(false);
+            }
+            let open_rows: Vec<(String, String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, thread_id, data FROM items \
+                     WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'todo_list' AND status = 'in_progress' \
+                     ORDER BY position ASC",
+                )?;
+                let mapped = stmt.query_map(params![sid, trid], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+                let mut out = Vec::new();
+                for row in mapped {
+                    out.push(row?);
+                }
+                out
+            };
+            if open_rows.is_empty() {
+                return Ok(false);
+            }
+            for (item_id, thread_id, raw_data) in open_rows {
+                let Ok(mut item_json) = serde_json::from_str::<Value>(&raw_data) else {
+                    continue;
+                };
+                if let Some(obj) = item_json.as_object_mut() {
+                    obj.insert("status".to_string(), Value::String("completed".to_string()));
+                }
+                let updated_data = serde_json::to_string(&item_json)?;
+                tx.execute(
+                    "UPDATE items SET status = 'completed', data = ?3, updated_at = ?4 \
+                     WHERE session_id = ?1 AND id = ?2",
+                    params![sid, item_id, updated_data, now],
+                )?;
+                let payload = serde_json::to_string(&json!({
+                    "type": "item.completed",
+                    "sessionId": sid,
+                    "threadId": thread_id,
+                    "turnId": trid,
+                    "item": item_json,
+                }))?;
+                tx.execute(
+                    "INSERT INTO events (session_id, type, payload, ts) VALUES (?1, 'agent.item.completed', ?2, ?3)",
+                    params![sid, payload, now],
+                )?;
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+    })
+    .await?;
+    if finalized {
+        sync_db_events_and_notify(db, realtime).await;
+    }
+    Ok(())
+}
+
+fn spawn_live_progress_consumer(
+    db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
+    session_id: String,
+    root_thread_id: String,
+    turn_id: String,
+) -> (
+    tokio::sync::mpsc::UnboundedSender<NormalizedProgressEvent>,
+    tokio::task::JoinHandle<LiveProgressDrainReport>,
+) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let handle = tokio::spawn(async move {
+        let mut projector = LiveTurnProgressProjector::new(session_id, root_thread_id, turn_id);
+        let mut report = LiveProgressDrainReport::default();
+        while let Some(event) = rx.recv().await {
+            projector.apply(&db, &realtime, event, &mut report).await;
+        }
+        report
+    });
+    (tx, handle)
 }
 
 /// Spawns a background provider CLI task for a session turn, racing completion against cancellation and timeout.
@@ -6686,7 +7661,14 @@ pub fn spawn_session_turn_with_provenance(
             realtime: realtime.clone(),
             data_dir: data_dir.clone(),
         };
-        if route_session_bot_mention(&bot_runtime, &turn, provenance, &mut cancel_rx).await {
+        if Box::pin(route_session_bot_mention(
+            &bot_runtime,
+            &turn,
+            provenance,
+            &mut cancel_rx,
+        ))
+        .await
+        {
             return;
         }
 
@@ -7407,6 +8389,7 @@ pub fn spawn_session_turn_with_provenance(
             realtime: &realtime,
             data_dir: &data_dir,
             session_id: &session.id,
+            thread_id: turn.thread_id,
             turn_id: &turn_id,
             session_af_bound: session.is_af_bound(),
             provider_label: provider.id(),
@@ -8239,18 +9222,33 @@ pub fn spawn_session_turn_with_provenance(
                         .and_then(|u| normalize_optional_model(u.model.as_deref()));
                     let clear_stale_resume =
                         model_downgrade_clear_stale_resume && output.parsed.resume_token.is_none();
-                    let (committed, identity_matches) = complete_turn_and_notify(
-                        &db,
-                        &realtime,
-                        &turn,
-                        output.parsed.text,
-                        output.parsed.resume_token,
-                        files,
-                        genui_blocks,
-                    )
-                    .await;
-                    if committed && identity_matches {
-                        crate::routes_batch3::derived_sessions::capture_git_checkpoint_for_turn(
+                    if let Err(err) =
+                        finalize_open_todo_items_for_turn(&db, &realtime, &session.id, turn.turn_id)
+                            .await
+                    {
+                        fail_turn_and_notify(
+                            &db,
+                            &realtime,
+                            &turn,
+                            "live_progress_persist_failed",
+                            &format!("Failed to finalize live todo state: {err}"),
+                            None,
+                            files,
+                        )
+                        .await;
+                    } else {
+                        let (committed, identity_matches) = complete_turn_and_notify(
+                            &db,
+                            &realtime,
+                            &turn,
+                            output.parsed.text,
+                            output.parsed.resume_token,
+                            files,
+                            genui_blocks,
+                        )
+                        .await;
+                        if committed && identity_matches {
+                            crate::routes_batch3::derived_sessions::capture_git_checkpoint_for_turn(
                             &db,
                             &realtime,
                             &session,
@@ -8258,112 +9256,121 @@ pub fn spawn_session_turn_with_provenance(
                             Some(&turn_id),
                         )
                         .await;
-                        let d_args = (
-                            session.id.clone(),
-                            provider.id().to_string(),
-                            resolved_account_id.clone(),
-                            model_executed.clone(),
-                            observed_for_telemetry.clone(),
-                            attempted_models.clone(),
-                            session.project_id.clone(),
-                            model_requested.clone(),
-                        );
-                        let (origin_done, downgrade_done) =
-                            (failover_origin.take(), model_downgrade_origin.take());
-                        let downgraded = downgrade_done.is_some();
-                        let telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
-                            provider: provider.id(),
-                            account_id: resolved_account_id.as_deref(),
-                            status: "completed",
-                            error_code: None,
-                            model_requested: model_requested.as_deref(),
-                            model_executed: model_executed.as_deref(),
-                            model_observed: observed_for_telemetry.as_deref(),
-                            downgraded,
-                            limit_scope: None,
-                            attempted_models: &attempted_models,
-                        });
-                        let _ = run_db(&db, move |d| {
-                            use crate::account_failover::*;
-                            let (sid, prov, acct, exec_m, obs_m, att_m, proj, req_m) = d_args;
-                            if clear_stale_resume {
-                                let _ = d.clear_session_resume_token(&sid)?;
-                            }
-                            if !downgraded {
-                                clear_account_rate_limit(d, &prov, acct.as_deref());
-                            }
-                            if downgrade_done.is_some() || origin_done.is_some() {
-                                let accounts = d.list_provider_accounts().unwrap_or_default();
-                                let acct_label = lookup_account_label(&accounts, acct.as_deref());
-                                let payload = if let Some((dg_meta, dg_reset)) = downgrade_done {
-                                    build_model_downgrade_event_payload(&ModelDowngradeEventInput {
-                                        provider: &prov,
-                                        account_id: acct.as_deref(),
-                                        account_label: acct_label.as_deref(),
-                                        model_requested: dg_meta.model.as_deref(),
-                                        model_executed: exec_m.as_deref().unwrap_or("default"),
-                                        model_observed: obs_m.as_deref(),
-                                        attempted_models: &att_m,
-                                        resets_at: dg_reset.as_deref(),
-                                        target_id: &sid,
-                                        project_id: proj.as_deref(),
-                                    })
-                                } else {
-                                    let (origin_meta, origin_reset) = origin_done.expect("origin");
-                                    let to_meta = FailoverEndpointMeta {
-                                        provider: prov.clone(),
-                                        account_id: acct.clone(),
-                                        account_label: acct_label,
-                                        model: exec_m.clone(),
-                                    };
-                                    let mut p = build_failover_event_payload(&FailoverEventInput {
-                                        scope: "session",
-                                        reason: "usage_limit_reached",
-                                        from: &origin_meta,
-                                        to: Some(&to_meta),
-                                        resets_at: origin_reset.as_deref(),
-                                        target_id: &sid,
-                                        project_id: proj.as_deref(),
-                                    });
-                                    attach_model_telemetry_to_failover_payload(
-                                        &mut p,
-                                        req_m.as_deref(),
-                                        exec_m.as_deref(),
-                                        obs_m.as_deref(),
-                                        false,
-                                        &att_m,
-                                    );
-                                    p
-                                };
-                                d.append_event(Some(&sid), "provider.failover", &payload)?;
-                            }
-                            d.append_event(Some(&sid), "provider.model_telemetry", &telemetry)?;
-                            Ok(())
-                        })
-                        .await;
-                        sync_db_events_and_notify(&db, &realtime).await;
-                        if let Some(tok) = anchor_token {
-                            let sid_anchor = session.id.clone();
-                            let resolved_acct = resolved_account_id.clone();
+                            let d_args = (
+                                session.id.clone(),
+                                provider.id().to_string(),
+                                resolved_account_id.clone(),
+                                model_executed.clone(),
+                                observed_for_telemetry.clone(),
+                                attempted_models.clone(),
+                                session.project_id.clone(),
+                                model_requested.clone(),
+                            );
+                            let (origin_done, downgrade_done) =
+                                (failover_origin.take(), model_downgrade_origin.take());
+                            let downgraded = downgrade_done.is_some();
+                            let telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
+                                provider: provider.id(),
+                                account_id: resolved_account_id.as_deref(),
+                                status: "completed",
+                                error_code: None,
+                                model_requested: model_requested.as_deref(),
+                                model_executed: model_executed.as_deref(),
+                                model_observed: observed_for_telemetry.as_deref(),
+                                downgraded,
+                                limit_scope: None,
+                                attempted_models: &attempted_models,
+                            });
                             let _ = run_db(&db, move |d| {
-                                d.set_session_resume_anchor(
-                                    &sid_anchor,
-                                    &tok,
-                                    &anchor_seen_turn_ids,
-                                    anchor_floor_position,
-                                )?;
-                                if d.get_session(&sid_anchor)?.resume_token.as_deref()
-                                    == Some(tok.as_str())
-                                {
-                                    d.set_session_resume_account_id(
-                                        &sid_anchor,
-                                        &tok,
-                                        resolved_acct.as_deref(),
-                                    )?;
+                                use crate::account_failover::*;
+                                let (sid, prov, acct, exec_m, obs_m, att_m, proj, req_m) = d_args;
+                                if clear_stale_resume {
+                                    let _ = d.clear_session_resume_token(&sid)?;
                                 }
+                                if !downgraded {
+                                    clear_account_rate_limit(d, &prov, acct.as_deref());
+                                }
+                                if downgrade_done.is_some() || origin_done.is_some() {
+                                    let accounts = d.list_provider_accounts().unwrap_or_default();
+                                    let acct_label =
+                                        lookup_account_label(&accounts, acct.as_deref());
+                                    let payload = if let Some((dg_meta, dg_reset)) = downgrade_done
+                                    {
+                                        build_model_downgrade_event_payload(
+                                            &ModelDowngradeEventInput {
+                                                provider: &prov,
+                                                account_id: acct.as_deref(),
+                                                account_label: acct_label.as_deref(),
+                                                model_requested: dg_meta.model.as_deref(),
+                                                model_executed: exec_m
+                                                    .as_deref()
+                                                    .unwrap_or("default"),
+                                                model_observed: obs_m.as_deref(),
+                                                attempted_models: &att_m,
+                                                resets_at: dg_reset.as_deref(),
+                                                target_id: &sid,
+                                                project_id: proj.as_deref(),
+                                            },
+                                        )
+                                    } else {
+                                        let (origin_meta, origin_reset) =
+                                            origin_done.expect("origin");
+                                        let to_meta = FailoverEndpointMeta {
+                                            provider: prov.clone(),
+                                            account_id: acct.clone(),
+                                            account_label: acct_label,
+                                            model: exec_m.clone(),
+                                        };
+                                        let mut p =
+                                            build_failover_event_payload(&FailoverEventInput {
+                                                scope: "session",
+                                                reason: "usage_limit_reached",
+                                                from: &origin_meta,
+                                                to: Some(&to_meta),
+                                                resets_at: origin_reset.as_deref(),
+                                                target_id: &sid,
+                                                project_id: proj.as_deref(),
+                                            });
+                                        attach_model_telemetry_to_failover_payload(
+                                            &mut p,
+                                            req_m.as_deref(),
+                                            exec_m.as_deref(),
+                                            obs_m.as_deref(),
+                                            false,
+                                            &att_m,
+                                        );
+                                        p
+                                    };
+                                    d.append_event(Some(&sid), "provider.failover", &payload)?;
+                                }
+                                d.append_event(Some(&sid), "provider.model_telemetry", &telemetry)?;
                                 Ok(())
                             })
                             .await;
+                            sync_db_events_and_notify(&db, &realtime).await;
+                            if let Some(tok) = anchor_token {
+                                let sid_anchor = session.id.clone();
+                                let resolved_acct = resolved_account_id.clone();
+                                let _ = run_db(&db, move |d| {
+                                    d.set_session_resume_anchor(
+                                        &sid_anchor,
+                                        &tok,
+                                        &anchor_seen_turn_ids,
+                                        anchor_floor_position,
+                                    )?;
+                                    if d.get_session(&sid_anchor)?.resume_token.as_deref()
+                                        == Some(tok.as_str())
+                                    {
+                                        d.set_session_resume_account_id(
+                                            &sid_anchor,
+                                            &tok,
+                                            resolved_acct.as_deref(),
+                                        )?;
+                                    }
+                                    Ok(())
+                                })
+                                .await;
+                            }
                         }
                     }
                 }
@@ -9242,22 +10249,48 @@ async fn execute_session_failover_attempt(
             cwd: Some(ctx.cli.cwd.clone()),
         });
         let (fut_cli, fut_transport) = ctx.role_extras.exec_target(ctx.cli, &transport);
-        let mut fut = std::pin::pin!(run_turn_with_evidence_and_approval(
-            &fut_cli,
-            &fut_transport,
-            handles,
-            Some(Arc::clone(&backup_evidence_sink)),
-            fo_tool_approval,
-            |_| {}
-        ));
-        tokio::select! {
-            biased;
-            _ = &mut *cancel_rx => {
-                if let Some(tx) = acp_tx.take() { let _ = tx.send(()); }
-                let _ = tokio::time::timeout(ctx.cancel_timeout, &mut fut).await;
-                None
+        let initial_todos = load_latest_session_todos(ctx.db, &attempt_session.id).await;
+        let (live_progress_tx, live_progress_handle) = spawn_live_progress_consumer(
+            Arc::clone(ctx.db),
+            Arc::clone(ctx.realtime),
+            attempt_session.id.clone(),
+            ctx.thread_id.to_string(),
+            ctx.turn_id.to_string(),
+        );
+        let outcome = {
+            let mut fut = std::pin::pin!(run_turn_with_live_progress(
+                &fut_cli,
+                &fut_transport,
+                handles,
+                Some(Arc::clone(&backup_evidence_sink)),
+                fo_tool_approval,
+                Some(LiveProgressStreamConfig {
+                    tx: live_progress_tx,
+                    initial_todos,
+                }),
+                |_| {}
+            ));
+            tokio::select! {
+                biased;
+                _ = &mut *cancel_rx => {
+                    if let Some(tx) = acp_tx.take() { let _ = tx.send(()); }
+                    let _ = tokio::time::timeout(ctx.cancel_timeout, &mut fut).await;
+                    None
+                }
+                res = &mut fut => Some(res),
             }
-            res = &mut fut => Some(res),
+        };
+        let drain_report =
+            drain_live_progress_consumer(live_progress_handle, LIVE_PROGRESS_DRAIN_TIMEOUT).await;
+        match outcome {
+            Some(Ok(out)) => {
+                if let Some(err) = live_progress_drain_error(&drain_report) {
+                    Some(Err(err))
+                } else {
+                    Some(Ok(out))
+                }
+            }
+            other => other,
         }
     };
     drop(_lease);
@@ -16130,6 +17163,333 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             1,
             "partial output must block retry while still clearing stale resume token: {s2_logged}"
         );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_progress_projector_blocks_duplicate_terminals_and_stale_todo_regressions() {
+        use std::sync::Arc;
+
+        use af_desk_db::DeskDb;
+
+        use crate::event_hub::Batch4State;
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-sr-live-order-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(
+            DeskDb::open(
+                &dir.join("desk.sqlite"),
+                Some(
+                    &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../af-desk-db/migrations"),
+                ),
+            )
+            .expect("open db"),
+        );
+        let realtime = Arc::new(Batch4State::default());
+        let (sess, _) = db
+            .create_session(&json!({ "provider": "codex", "cwd": dir.display().to_string() }))
+            .expect("session");
+        let appended = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "test order" }),
+                TurnOrigin::Host,
+            )
+            .expect("turn");
+        let thread_id = appended["threadId"].as_str().unwrap().to_string();
+        let turn_id = appended["turnId"].as_str().unwrap().to_string();
+
+        let mut projector = super::LiveTurnProgressProjector::new(
+            sess.id.clone(),
+            thread_id.clone(),
+            turn_id.clone(),
+        );
+        let mut report = super::LiveProgressDrainReport::default();
+
+        let todo_v1 = vec![
+            crate::providers::live_progress::NormalizedTodoEntry {
+                id: Some("1".to_string()),
+                text: "First".to_string(),
+                status: crate::providers::live_progress::NormalizedTodoStatus::Completed,
+            },
+            crate::providers::live_progress::NormalizedTodoEntry {
+                id: Some("2".to_string()),
+                text: "Second".to_string(),
+                status: crate::providers::live_progress::NormalizedTodoStatus::Pending,
+            },
+        ];
+        let todo_v2 = vec![
+            crate::providers::live_progress::NormalizedTodoEntry {
+                id: Some("1".to_string()),
+                text: "First".to_string(),
+                status: crate::providers::live_progress::NormalizedTodoStatus::Completed,
+            },
+            crate::providers::live_progress::NormalizedTodoEntry {
+                id: Some("2".to_string()),
+                text: "Second".to_string(),
+                status: crate::providers::live_progress::NormalizedTodoStatus::Completed,
+            },
+        ];
+
+        projector
+            .apply(
+                &db,
+                &realtime,
+                crate::providers::live_progress::NormalizedProgressEvent::TodoList {
+                    provider_item_id: Some("t1".to_string()),
+                    status: crate::providers::live_progress::NormalizedItemStatus::Completed,
+                    todos: todo_v2.clone(),
+                },
+                &mut report,
+            )
+            .await;
+        projector
+            .apply(
+                &db,
+                &realtime,
+                crate::providers::live_progress::NormalizedProgressEvent::TodoList {
+                    provider_item_id: Some("t1".to_string()),
+                    status: crate::providers::live_progress::NormalizedItemStatus::InProgress,
+                    todos: todo_v1,
+                },
+                &mut report,
+            )
+            .await;
+        projector
+            .apply(
+                &db,
+                &realtime,
+                crate::providers::live_progress::NormalizedProgressEvent::TodoList {
+                    provider_item_id: Some("t1".to_string()),
+                    status: crate::providers::live_progress::NormalizedItemStatus::Completed,
+                    todos: vec![crate::providers::live_progress::NormalizedTodoEntry {
+                        id: Some("1".to_string()),
+                        text: "Reworded late duplicate".to_string(),
+                        status: crate::providers::live_progress::NormalizedTodoStatus::Pending,
+                    }],
+                },
+                &mut report,
+            )
+            .await;
+
+        projector
+            .apply(
+                &db,
+                &realtime,
+                crate::providers::live_progress::NormalizedProgressEvent::Subagent {
+                    child_id: "child-dup".to_string(),
+                    parent_child_id: None,
+                    status: crate::providers::live_progress::NormalizedItemStatus::InProgress,
+                    child_started: true,
+                    agent_type: Some("worker".to_string()),
+                    description: Some("Worker".to_string()),
+                    summary: None,
+                    stats: None,
+                },
+                &mut report,
+            )
+            .await;
+        projector
+            .apply(
+                &db,
+                &realtime,
+                crate::providers::live_progress::NormalizedProgressEvent::Subagent {
+                    child_id: "child-dup".to_string(),
+                    parent_child_id: None,
+                    status: crate::providers::live_progress::NormalizedItemStatus::Completed,
+                    child_started: true,
+                    agent_type: Some("worker".to_string()),
+                    description: Some("Worker".to_string()),
+                    summary: Some("First terminal summary".to_string()),
+                    stats: None,
+                },
+                &mut report,
+            )
+            .await;
+        projector
+            .apply(
+                &db,
+                &realtime,
+                crate::providers::live_progress::NormalizedProgressEvent::Subagent {
+                    child_id: "child-dup".to_string(),
+                    parent_child_id: None,
+                    status: crate::providers::live_progress::NormalizedItemStatus::Completed,
+                    child_started: true,
+                    agent_type: Some("worker".to_string()),
+                    description: Some("Worker".to_string()),
+                    summary: Some("Different reworded terminal summary".to_string()),
+                    stats: None,
+                },
+                &mut report,
+            )
+            .await;
+        projector
+            .apply(
+                &db,
+                &realtime,
+                crate::providers::live_progress::NormalizedProgressEvent::Subagent {
+                    child_id: "child-dup".to_string(),
+                    parent_child_id: None,
+                    status: crate::providers::live_progress::NormalizedItemStatus::Failed,
+                    child_started: true,
+                    agent_type: Some("worker".to_string()),
+                    description: Some("Worker".to_string()),
+                    summary: Some("Conflicting second terminal".to_string()),
+                    stats: None,
+                },
+                &mut report,
+            )
+            .await;
+
+        assert_eq!(report.db_error_count, 0);
+        assert_eq!(report.turn_closed_dropped_count, 0);
+        let snap = db.session_snapshot(&sess.id, None).expect("snapshot");
+        let todo = snap
+            .items
+            .iter()
+            .find(|e| e.item["kind"] == "todo_list")
+            .expect("todo item");
+        assert_eq!(todo.item["status"], "completed");
+        assert_eq!(todo.item["todos"].as_array().unwrap().len(), 2);
+        assert_eq!(todo.item["todos"][1]["status"], "completed");
+
+        let sub = snap
+            .items
+            .iter()
+            .find(|e| e.item["kind"] == "subagent")
+            .expect("subagent item");
+        assert_eq!(sub.item["status"], "completed");
+        assert_eq!(sub.item["summary"], "First terminal summary");
+
+        let head = db.head_seq().expect("head");
+        let events = db.list_events_in_range(0, head, 500).expect("events");
+        let sub_completed_count = events
+            .iter()
+            .filter(|ev| {
+                ev.session_id.as_deref() == Some(sess.id.as_str())
+                    && ev.event_type == "agent.item.completed"
+                    && ev.payload["item"]["kind"] == "subagent"
+            })
+            .count();
+        assert_eq!(sub_completed_count, 1);
+        let todo_events_count = events
+            .iter()
+            .filter(|ev| {
+                ev.session_id.as_deref() == Some(sess.id.as_str())
+                    && ev.payload["item"]["kind"] == "todo_list"
+            })
+            .count();
+        assert_eq!(todo_events_count, 1);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_progress_drain_surfaces_timeout_turn_closed_and_db_errors() {
+        use std::sync::Arc;
+
+        use af_desk_db::DeskDb;
+
+        use crate::event_hub::Batch4State;
+
+        let slow_handle = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            super::LiveProgressDrainReport::default()
+        });
+        let started = tokio::time::Instant::now();
+        let timeout_report =
+            super::drain_live_progress_consumer(slow_handle, std::time::Duration::from_millis(50))
+                .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(timeout_report.timed_out);
+        let timeout_err = super::live_progress_drain_error(&timeout_report).expect("timeout error");
+        assert_eq!(timeout_err.code, "live_progress_drain_timeout");
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-sr-live-err-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(
+            DeskDb::open(
+                &dir.join("desk.sqlite"),
+                Some(
+                    &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../af-desk-db/migrations"),
+                ),
+            )
+            .expect("open db"),
+        );
+        let realtime = Arc::new(Batch4State::default());
+        let (sess, _) = db
+            .create_session(&json!({ "provider": "codex", "cwd": dir.display().to_string() }))
+            .expect("session");
+        let appended = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "close turn" }),
+                TurnOrigin::Host,
+            )
+            .expect("turn");
+        let thread_id = appended["threadId"].as_str().unwrap().to_string();
+        let turn_id = appended["turnId"].as_str().unwrap().to_string();
+        db.complete_session_turn(&sess.id, &thread_id, &turn_id, "already closed", None, None)
+            .expect("complete turn");
+
+        let mut projector = super::LiveTurnProgressProjector::new(
+            sess.id.clone(),
+            thread_id.clone(),
+            turn_id.clone(),
+        );
+        let mut closed_report = super::LiveProgressDrainReport::default();
+        projector
+            .apply(
+                &db,
+                &realtime,
+                crate::providers::live_progress::NormalizedProgressEvent::TodoList {
+                    provider_item_id: None,
+                    status: crate::providers::live_progress::NormalizedItemStatus::InProgress,
+                    todos: Vec::new(),
+                },
+                &mut closed_report,
+            )
+            .await;
+        assert_eq!(closed_report.turn_closed_dropped_count, 1);
+        let dropped_err = super::live_progress_drain_error(&closed_report).expect("dropped error");
+        assert_eq!(dropped_err.code, "live_progress_dropped");
+
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TABLE turns;")?;
+            Ok(())
+        })
+        .expect("drop turns");
+        let mut db_err_report = super::LiveProgressDrainReport::default();
+        projector
+            .apply(
+                &db,
+                &realtime,
+                crate::providers::live_progress::NormalizedProgressEvent::TodoList {
+                    provider_item_id: Some("after-drop".to_string()),
+                    status: crate::providers::live_progress::NormalizedItemStatus::InProgress,
+                    todos: Vec::new(),
+                },
+                &mut db_err_report,
+            )
+            .await;
+        assert_eq!(db_err_report.db_error_count, 1);
+        let persist_err = super::live_progress_drain_error(&db_err_report).expect("persist error");
+        assert_eq!(persist_err.code, "live_progress_persist_failed");
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

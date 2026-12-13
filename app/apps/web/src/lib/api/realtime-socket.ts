@@ -41,6 +41,7 @@ export class RealtimeSocket {
   private state: ConnectionState = "closed";
   private delay = 500;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private onlineCleanup: (() => void) | undefined;
 
   constructor(
     private readonly url: string,
@@ -50,6 +51,7 @@ export class RealtimeSocket {
   subscribe(fromSeq: number, listener: (msg: UiServerMessage) => void): () => void {
     const sub: Subscription = { seq: fromSeq, listener };
     this.subscription = sub;
+    this.ensureOnlineListener();
     this.ensureOpen();
     this.sendSubscribe();
     return () => {
@@ -136,8 +138,25 @@ export class RealtimeSocket {
     if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
   }
 
+  private ensureOnlineListener(): void {
+    if (this.onlineCleanup || typeof window === "undefined") return;
+    const onOnline = () => {
+      if (!this.subscription || this.ws || !this.timer) return;
+      clearTimeout(this.timer);
+      this.timer = undefined;
+      this.delay = 500;
+      this.connect();
+    };
+    window.addEventListener("online", onOnline);
+    this.onlineCleanup = () => {
+      window.removeEventListener("online", onOnline);
+      this.onlineCleanup = undefined;
+    };
+  }
+
   private closeIfIdle(): void {
     if (this.subscription) return;
+    this.onlineCleanup?.();
     const ws = this.ws;
     this.ws = undefined;
     if (this.timer) clearTimeout(this.timer);

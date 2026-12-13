@@ -214,8 +214,9 @@ class DeskMappersTest {
     fun approvalSummaryFeedsDescriptorBoardCardAndKeepsAmount() {
         val dto = com.agentflow.mobile.core.network.dto.BotApprovalDto(
             approvalId = "apr_1", cardId = "apr:apr_1", botId = "bot-fin", botName = "Finance Recon", runId = "run_91c4",
+            status = "pending",
             actionId = "act-1", actionClass = "financial", payloadSha256 = "b".repeat(64), policyEpoch = 7,
-            createdAt = "2023-11-14T22:03:20Z", expiresAtMs = now + 5 * 60_000L,
+            createdAt = kotlinx.serialization.json.JsonPrimitive("2023-11-14T22:03:20Z"), expiresAtMs = now + 5 * 60_000L,
             summary = com.agentflow.mobile.core.network.dto.ApprovalSummaryDto(
                 tool = "pay.invoice", target = "Vendor A",
                 amount = com.agentflow.mobile.core.network.dto.ApprovalAmountDto(420000, "KRW", "₩420,000"),
@@ -235,6 +236,50 @@ class DeskMappersTest {
         assertNull(plain.summary)
         assertEquals("act-1", plain.descriptor.toolName)
         assertFalse(DeskMappers.mapBoard(null, listOf(plain), now).single().meta.contains("₩"))
+    }
+
+    @Test
+    fun parsesNumericAndIsoWireTimestampsAndDirectDescriptorOnBotApproval() {
+        val dto = com.agentflow.mobile.core.network.dto.BotApprovalDto(
+            approvalId = "apr_wire",
+            botId = "bot-ops",
+            botName = "Ops Bot",
+            runId = "run_wire",
+            actionId = "fallback.act",
+            actionClass = "send",
+            descriptor = com.agentflow.mobile.core.network.dto.NeedsYouDescriptorDto(
+                tool = "slack.send",
+                actionClass = "send",
+                target = "C_TEST",
+            ),
+            payloadSha256 = "c".repeat(64),
+            policyEpoch = 2,
+            status = "pending",
+            createdAt = kotlinx.serialization.json.JsonPrimitive(1797077379232L),
+            expiresAt = kotlinx.serialization.json.JsonPrimitive("2026-12-12T12:24:39.232Z"),
+        )
+        val mapped = DeskMappers.mapApproval(dto, null)
+        assertEquals("slack.send", mapped.descriptor.toolName)
+        assertEquals("C_TEST", mapped.descriptor.target)
+        assertEquals(1797077379232L, mapped.createdAtEpochMs)
+        assertEquals(1797078279232L, mapped.expiresAtEpochMs)
+
+        val secondsDto = dto.copy(
+            createdAt = kotlinx.serialization.json.JsonPrimitive(1797077379L),
+            expiresAt = kotlinx.serialization.json.JsonPrimitive(1797078279L),
+        )
+        val fromSeconds = DeskMappers.mapApproval(secondsDto, null)
+        assertEquals(1797077379000L, fromSeconds.createdAtEpochMs)
+        assertEquals(1797078279000L, fromSeconds.expiresAtEpochMs)
+
+        val offsetDto = dto.copy(
+            createdAt = kotlinx.serialization.json.JsonPrimitive("2026-12-12T21:09:39.232+09:00"),
+            expiresAt = kotlinx.serialization.json.JsonPrimitive("2026-12-12T21:24:39.232+09:00"),
+        )
+        val fromOffset = DeskMappers.mapApproval(offsetDto, null)
+        assertEquals(1797077379232L, fromOffset.createdAtEpochMs)
+        assertEquals(1797078279232L, fromOffset.expiresAtEpochMs)
+        assertEquals(1797078279232L, DeskMappers.parseInstantMs("2026-12-12T07:24:39.232-05:00"))
     }
 
     @Test

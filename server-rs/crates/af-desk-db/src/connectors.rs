@@ -755,31 +755,6 @@ impl DeskDb {
         })
     }
 
-    pub fn upsert_bot_channel_binding_rich(
-        &self,
-        bot_id: &str,
-        connector_id: &str,
-        mode: &str,
-        owner_only: bool,
-        allowlist: &Value,
-    ) -> Result<Value, DbError> {
-        let base =
-            self.upsert_bot_channel_binding(bot_id, connector_id, mode, owner_only, allowlist)?;
-        let canonical_bot_id = base
-            .get("botId")
-            .and_then(Value::as_str)
-            .unwrap_or(bot_id)
-            .to_string();
-        let bindings = self.list_bot_channel_bindings(&canonical_bot_id)?;
-        if let Some(found) = bindings
-            .into_iter()
-            .find(|b| b.get("connectorId").and_then(Value::as_str) == Some(connector_id))
-        {
-            return Ok(found);
-        }
-        Ok(base)
-    }
-
     pub fn list_mcp_connector_summaries(&self) -> Result<Vec<Value>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(

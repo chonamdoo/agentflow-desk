@@ -991,3 +991,253 @@ async fn group_room_single_target_turn_writes_in_the_room_folder_unless_it_becam
     }
     fx.finish().await;
 }
+
+#[tokio::test]
+async fn delete_bot_archives_emits_realtime_event_and_excludes_from_default_list() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let fx = Fx::start().await;
+    fx.srv
+        .set_ws_reconcile_interval(Some(Duration::from_secs(30)));
+    let port = fx.srv.port();
+
+    let mut ws_req = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .expect("ws req");
+    ws_req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TOKEN}").parse().expect("header"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("ws connect");
+    let _ = ws.next().await.expect("hello").expect("ok");
+    ws.send(Message::Text(
+        json!({ "type": "subscribe", "fromSeq": 0 })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("subscribe");
+
+    let (st, keep_resp) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({ "displayName": "Keep Bot", "slug": "keep-bot", "role": "assistant" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let keep_id = keep_resp["bot"]["botId"]
+        .as_str()
+        .expect("keep botId")
+        .to_string();
+
+    let (st, del_resp) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({ "displayName": "Delete Bot", "slug": "delete-bot", "role": "assistant" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let del_id = del_resp["bot"]["botId"]
+        .as_str()
+        .expect("delete botId")
+        .to_string();
+
+    let (st, before_list) = fx.req(Method::GET, "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(before_list["bots"].as_array().map(Vec::len), Some(2));
+
+    let (st, status_before) = fx.req(Method::GET, "/api/bots/status", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status_before["botCount"], 2);
+
+    let (st, deleted) = fx
+        .req(Method::DELETE, &format!("/api/bots/{del_id}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(deleted["ok"], true);
+    assert_eq!(deleted["bot"]["botId"], del_id);
+    assert_eq!(deleted["bot"]["state"], "archived");
+
+    let mut seen_archived_ws = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+    while tokio::time::Instant::now() < deadline && !seen_archived_ws {
+        let Ok(Some(Ok(frame))) = tokio::time::timeout(Duration::from_millis(150), ws.next()).await
+        else {
+            continue;
+        };
+        let Ok(txt) = frame.to_text() else { continue };
+        let Ok(msg) = serde_json::from_str::<Value>(txt) else {
+            continue;
+        };
+        if msg["type"] != "events" {
+            continue;
+        }
+        for ev in msg["events"].as_array().into_iter().flatten() {
+            if ev["type"].as_str() == Some("bot.updated")
+                && ev["payload"]["botId"] == del_id
+                && ev["payload"]["state"] == "archived"
+                && ev["payload"]["action"] == "archived"
+            {
+                seen_archived_ws = true;
+            }
+        }
+    }
+    assert!(
+        seen_archived_ws,
+        "DELETE /api/bots/:id must broadcast bot.updated archived immediately"
+    );
+
+    let (st, after_list) = fx.req(Method::GET, "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let after_ids: Vec<&str> = after_list["bots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b["botId"].as_str())
+        .collect();
+    assert_eq!(after_ids, vec![keep_id.as_str()]);
+
+    let (st, status_after) = fx.req(Method::GET, "/api/bots/status", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status_after["botCount"], 1);
+
+    let (st, with_camel) = fx
+        .req(Method::GET, "/api/bots?includeArchived=true", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(with_camel["bots"].as_array().map(Vec::len), Some(2));
+    assert!(
+        with_camel["bots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|b| {
+                b["botId"].as_str() == Some(del_id.as_str())
+                    && b["state"].as_str() == Some("archived")
+            })
+    );
+
+    let (st, with_snake) = fx
+        .req(Method::GET, "/api/bots?include_archived=1", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(with_snake["bots"].as_array().map(Vec::len), Some(2));
+
+    let (st, direct_detail) = fx
+        .req(Method::GET, &format!("/api/bots/{del_id}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(direct_detail["bot"]["state"], "archived");
+
+    let (st, restored) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/bots/{del_id}"),
+            Some(json!({ "state": "active" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(restored["bot"]["state"], "active");
+
+    let (st, restored_list) = fx.req(Method::GET, "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(restored_list["bots"].as_array().map(Vec::len), Some(2));
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn bots_platform_delete_handler_syncs_realtime_directly() {
+    use std::sync::Arc;
+
+    use af_desk_db::DeskDb;
+    use af_desk_server::auth::IngressMode;
+    use af_desk_server::event_hub::Batch4State;
+    use af_desk_server::model_discovery::ModelDiscoveryCache;
+    use af_desk_server::routes_batch2::Batch2State;
+    use af_desk_server::routes_batch3::{
+        Batch3Context, Batch3State, try_handle_batch3_with_headers,
+    };
+    use af_desk_server::routes_wave0::HostRuntimeState;
+
+    let root = std::env::temp_dir().join(format!("af-bot-archive-direct-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&root).expect("mkdir");
+    let db = Arc::new(
+        DeskDb::open(
+            &root.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db"),
+    );
+    let created = db
+        .create_bot(&json!({
+            "botId": "bot-direct-archive",
+            "slug": "bot-direct-archive",
+            "displayName": "Direct Archive Bot",
+            "role": "assistant"
+        }))
+        .expect("create bot");
+    let bot_id = created["botId"].as_str().expect("botId").to_string();
+
+    let realtime = Arc::new(Batch4State::default());
+    let mut events_rx = realtime.events_tx.subscribe();
+    let mut notify_rx = realtime.db_notify_tx.subscribe();
+    let b2 = Arc::new(Batch2State::default());
+    let state = Arc::new(Batch3State::default());
+    let model_discovery = ModelDiscoveryCache::new(Some(&root));
+    let host_state = HostRuntimeState::new(HostMode::Normal);
+    let ingress_mode = IngressMode::Local;
+    let ctx = Batch3Context {
+        model_discovery: &model_discovery,
+        db: &db,
+        b2: &b2,
+        state: &state,
+        realtime: &realtime,
+        data_dir: &root,
+        host_state: &host_state,
+        ingress_mode: &ingress_mode,
+        actor: "owner",
+        install_token: TOKEN,
+        version: "0.0.0-test",
+        port: 0,
+        csp_host: None,
+        skip_csp: true,
+        bearer_token: Some(TOKEN),
+        raw_query: None,
+        body: &[],
+    };
+
+    let resp =
+        try_handle_batch3_with_headers(&Method::DELETE, &format!("/api/bots/{bot_id}"), None, &ctx)
+            .await
+            .expect("DELETE /api/bots/:id handled");
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let mut saw_archived_event = false;
+    while let Ok(ev) = events_rx.try_recv() {
+        if ev.event_type == "bot.updated"
+            && ev.payload["botId"] == bot_id
+            && ev.payload["state"] == "archived"
+            && ev.payload["action"] == "archived"
+        {
+            saw_archived_event = true;
+        }
+    }
+    assert!(
+        saw_archived_event,
+        "bots_platform DELETE handler must call sync_db_events_and_notify directly"
+    );
+    assert!(
+        notify_rx.try_recv().is_ok(),
+        "db_notify_tx must receive wake notification"
+    );
+    assert!(db.list_bots().expect("list after delete").is_empty());
+
+    let _ = fs::remove_dir_all(&root);
+}
