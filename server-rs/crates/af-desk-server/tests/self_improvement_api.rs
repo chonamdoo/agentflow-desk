@@ -2013,21 +2013,89 @@ async fn c27_duplicate_reports_failure_rates_approver_cancellation_and_lifecycle
     assert_eq!(cohort["failureRateComparison"]["deltaFailureRate"], -0.5);
     assert_eq!(cohort["failureRateComparison"]["deltaIncidentRate"], -0.5);
 
+    let (st_active_cohort, active_cohort) = http_req(
+        port,
+        Method::POST,
+        "/api/af/retro/incident-cohort",
+        Some(json!({
+            "projectId": pid,
+            "cohortScope": "all_started_runs",
+            "totalStartedRuns": 3,
+            "startedRuns": [
+                { "runId": "r-pre-1", "status": "done", "startedAt": "2026-12-01T00:00:00Z", "verifyFailed": 1 },
+                { "runId": "r-pre-2", "status": "done", "startedAt": "2026-12-02T00:00:00Z" },
+                { "runId": "r-post-active", "status": "active", "startedAt": "2026-12-03T00:00:00Z" }
+            ],
+            "incidents": [],
+            "deployedSampleRunIds": ["r-post-active"]
+        })),
+    )
+    .await;
+    assert_eq!(st_active_cohort, StatusCode::OK, "{active_cohort}");
+    assert_eq!(active_cohort["failureRateComparison"]["comparable"], false);
+    assert_eq!(
+        active_cohort["failureRateComparison"]["before"]["failedRunCount"],
+        1
+    );
+    assert_eq!(
+        active_cohort["failureRateComparison"]["before"]["failureRate"],
+        0.5
+    );
+    assert_eq!(
+        active_cohort["failureRateComparison"]["after"]["terminalRunCount"],
+        0
+    );
+    assert!(active_cohort["failureRateComparison"]["after"]["failureRate"].is_null());
+    assert!(active_cohort["failureRateComparison"]["deltaFailureRate"].is_null());
+
+    let refresh_url = format!("/api/projects/{pid}/self-improvement/refresh");
+    let ((st_conc_1, _), (st_conc_2, _)) = tokio::join!(
+        http_req(port, Method::POST, &refresh_url, Some(json!({}))),
+        http_req(port, Method::POST, &refresh_url, Some(json!({}))),
+    );
+    assert_eq!(st_conc_1, StatusCode::OK);
+    assert_eq!(st_conc_2, StatusCode::OK);
+    let (_, after_conc) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{pid}/self-improvement"),
+        None,
+    )
+    .await;
+    assert_eq!(after_conc["proposals"].as_array().unwrap().len(), 1);
+    assert_eq!(after_conc["proposals"][0]["reportCount"], 12);
+
     let review_path = format!("/api/projects/{pid}/self-improvement/proposals/{prop_id}/review");
-    let (st_self, err_self) = http_req(
+    let (st_spoof_rev, err_spoof_rev) = http_req(
         port,
         Method::POST,
         &review_path,
         Some(json!({
             "confirmedDeviceClass": "B",
-            "authorId": "alice",
-            "reviewerId": "Alice",
+            "reviewerId": "spoofed-reviewer",
             "decision": "approve_draft"
         })),
     )
     .await;
-    assert_eq!(st_self, StatusCode::FORBIDDEN, "{err_self}");
-    assert_eq!(err_self["error"]["code"], "self_approval_forbidden");
+    assert_eq!(st_spoof_rev, StatusCode::FORBIDDEN, "{err_spoof_rev}");
+    assert_eq!(err_spoof_rev["error"]["code"], "identity_spoofing_rejected");
+
+    let (st_spoof_auth, err_spoof_auth) = http_req(
+        port,
+        Method::POST,
+        &review_path,
+        Some(json!({
+            "confirmedDeviceClass": "B",
+            "authorId": "spoofed-author",
+            "decision": "approve_draft"
+        })),
+    )
+    .await;
+    assert_eq!(st_spoof_auth, StatusCode::FORBIDDEN, "{err_spoof_auth}");
+    assert_eq!(
+        err_spoof_auth["error"]["code"],
+        "identity_spoofing_rejected"
+    );
 
     let (st_prom, err_prom) = http_req(
         port,
@@ -2035,8 +2103,6 @@ async fn c27_duplicate_reports_failure_rates_approver_cancellation_and_lifecycle
         &review_path,
         Some(json!({
             "confirmedDeviceClass": "B",
-            "authorId": "alice",
-            "reviewerId": "bob",
             "decision": "approve_draft",
             "targetStage": "staged"
         })),
@@ -2051,8 +2117,6 @@ async fn c27_duplicate_reports_failure_rates_approver_cancellation_and_lifecycle
         &review_path,
         Some(json!({
             "confirmedDeviceClass": "B",
-            "authorId": "alice",
-            "reviewerId": "bob",
             "decision": "approve_draft",
             "autoDeploy": true
         })),
@@ -2061,21 +2125,34 @@ async fn c27_duplicate_reports_failure_rates_approver_cancellation_and_lifecycle
     assert_eq!(st_auto, StatusCode::FORBIDDEN, "{err_auto}");
     assert_eq!(err_auto["error"]["code"], "promotion_gated_by_m7_g7");
 
+    let (_, before_valid_review) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{pid}/self-improvement"),
+        None,
+    )
+    .await;
+    assert!(before_valid_review["proposals"][0]["approvedBy"].is_null());
+
     let (st_ok, reviewed) = http_req(
         port,
         Method::POST,
         &review_path,
         Some(json!({
             "confirmedDeviceClass": "B",
-            "authorId": "alice",
-            "reviewerId": "bob",
             "decision": "approve_draft"
         })),
     )
     .await;
     assert_eq!(st_ok, StatusCode::OK, "{reviewed}");
-    assert_eq!(reviewed["proposal"]["approvedBy"], "bob");
-    assert_eq!(reviewed["proposal"]["reviewedBy"], "bob");
+    assert_eq!(
+        reviewed["proposal"]["approvedBy"],
+        "desktop_owner:local-human"
+    );
+    assert_eq!(
+        reviewed["proposal"]["reviewedBy"],
+        "desktop_owner:local-human"
+    );
     assert_eq!(reviewed["proposal"]["reviewStatus"], "reviewed");
     assert_eq!(reviewed["proposal"]["status"], "proposed");
     assert_eq!(reviewed["proposal"]["lifecyclePhase"], "verification");
@@ -2102,7 +2179,75 @@ async fn c27_duplicate_reports_failure_rates_approver_cancellation_and_lifecycle
         cancelled["proposal"]["cancelReason"],
         "Superseded by deterministic gate"
     );
-    assert!(cancelled["proposal"]["dismissedAt"].is_string());
+    let dismissed_at_orig = cancelled["proposal"]["dismissedAt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        cancelled["proposal"]["payload"]["cancellationHistory"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let (st_edit_dismissed, edited_dismissed) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/projects/{pid}/self-improvement/proposals/{prop_id}"),
+        Some(json!({
+            "lesson": "Updated note after dismissal",
+            "cancelReason": "Should not overwrite original reason"
+        })),
+    )
+    .await;
+    assert_eq!(st_edit_dismissed, StatusCode::OK, "{edited_dismissed}");
+    assert_eq!(
+        edited_dismissed["proposal"]["dismissedAt"],
+        dismissed_at_orig
+    );
+    assert_eq!(
+        edited_dismissed["proposal"]["cancelReason"],
+        "Superseded by deterministic gate"
+    );
+    assert_eq!(
+        edited_dismissed["proposal"]["payload"]["cancellationHistory"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let (st_rev_dismissed, err_rev_dismissed) = http_req(
+        port,
+        Method::POST,
+        &review_path,
+        Some(json!({
+            "confirmedDeviceClass": "B",
+            "decision": "approve_draft"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_rev_dismissed,
+        StatusCode::CONFLICT,
+        "{err_rev_dismissed}"
+    );
+    assert_eq!(err_rev_dismissed["error"]["code"], "proposal_dismissed");
+    let (_, after_blocked_review) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{pid}/self-improvement"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        after_blocked_review["proposals"][0]["payload"]["reviewHistory"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     assert_eq!(
         fs::read_to_string(repo_dir.join("AGENTS.md")).unwrap(),
@@ -2188,22 +2333,50 @@ async fn c27_third_round_cap_same_pr_fourth_patch_block_model_switch_replay_and_
         "evidence": [
             "Review round 3 still found stale lock race",
             "Review round 3 still found stale lock race"
-        ]
+        ],
+        "sourceRunIds": ["run-a"]
     });
     let (st_c1, c1) = http_req(port, Method::POST, &imp_path, Some(imp_body.clone())).await;
     assert_eq!(st_c1, StatusCode::CREATED, "{c1}");
     assert_eq!(c1["deduplicated"], false);
     assert_eq!(c1["proposal"]["reportCount"], 1);
     assert_eq!(c1["proposal"]["evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(c1["proposal"]["sourceRunIds"], json!(["run-a"]));
     let imp_id = c1["proposal"]["id"].as_str().unwrap().to_string();
 
-    let (st_c2, c2) = http_req(port, Method::POST, &imp_path, Some(imp_body)).await;
+    let mut imp_body_dup = imp_body.clone();
+    imp_body_dup["evidence"] = json!([
+        "Review round 3 still found stale lock race",
+        "Additional deadlock trace on retry"
+    ]);
+    imp_body_dup["sourceRunIds"] = json!(["run-a", "run-b"]);
+    let (st_c2, c2) = http_req(port, Method::POST, &imp_path, Some(imp_body_dup)).await;
     assert_eq!(st_c2, StatusCode::OK, "{c2}");
     assert_eq!(c2["deduplicated"], true);
     assert_eq!(c2["proposal"]["id"], imp_id);
     assert_eq!(c2["proposal"]["reportCount"], 2);
     assert_eq!(c2["proposal"]["payload"]["duplicateReportCount"], 1);
-    assert_eq!(c2["proposal"]["evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        c2["proposal"]["evidence"],
+        json!([
+            "Review round 3 still found stale lock race",
+            "Additional deadlock trace on retry"
+        ])
+    );
+    assert_eq!(c2["proposal"]["sourceRunIds"], json!(["run-a", "run-b"]));
+
+    let (st_self_imp, err_self_imp) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{pid}/self-improvement/proposals/{imp_id}/review"),
+        Some(json!({
+            "confirmedDeviceClass": "B",
+            "decision": "approve_draft"
+        })),
+    )
+    .await;
+    assert_eq!(st_self_imp, StatusCode::FORBIDDEN, "{err_self_imp}");
+    assert_eq!(err_self_imp["error"]["code"], "self_approval_forbidden");
 
     let (st_list, list) = http_req(
         port,
@@ -2441,6 +2614,228 @@ async fn c27_third_round_cap_same_pr_fourth_patch_block_model_switch_replay_and_
     .await;
     assert_eq!(st_dis_replay, StatusCode::CONFLICT, "{err_dis_replay}");
     assert_eq!(err_dis_replay["error"]["code"], "proposal_dismissed");
+
+    let (st_race_seed, race_seed) = http_req(
+        port,
+        Method::POST,
+        &imp_path,
+        Some(json!({
+            "asked": "Resolve concurrent PR retry race",
+            "wentWrong": "Second attempt failed verification",
+            "reasonCategory": "verification_gap",
+            "failedProvider": "codex",
+            "failedModel": "model-v1",
+            "sourcePrId": "pr-race-837",
+            "roundsAttempted": 2
+        })),
+    )
+    .await;
+    assert_eq!(st_race_seed, StatusCode::CREATED, "{race_seed}");
+    let race_id = race_seed["proposal"]["id"].as_str().unwrap().to_string();
+    let race_replay_path = format!("{imp_path}/{race_id}/replay");
+    let race_req_1 = json!({
+        "model": "model-v2",
+        "prId": "pr-race-837",
+        "acceptanceCriteria": ["Concurrent attempt 1 passes verify"],
+        "verifyCommand": "cargo test race_1"
+    });
+    let race_req_2 = json!({
+        "model": "model-v2",
+        "prId": "pr-race-837",
+        "acceptanceCriteria": ["Concurrent attempt 2 passes verify"],
+        "verifyCommand": "cargo test race_2"
+    });
+    let ((st_r1, b_r1), (st_r2, b_r2)) = tokio::join!(
+        http_req(port, Method::POST, &race_replay_path, Some(race_req_1)),
+        http_req(port, Method::POST, &race_replay_path, Some(race_req_2)),
+    );
+    let statuses = [st_r1, st_r2];
+    assert_eq!(
+        statuses.iter().filter(|s| **s == StatusCode::OK).count(),
+        1,
+        "r1={st_r1:?} {b_r1}, r2={st_r2:?} {b_r2}"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == StatusCode::CONFLICT)
+            .count(),
+        1,
+        "r1={st_r1:?} {b_r1}, r2={st_r2:?} {b_r2}"
+    );
+    let conflict_body = if st_r1 == StatusCode::CONFLICT {
+        &b_r1
+    } else {
+        &b_r2
+    };
+    assert_eq!(conflict_body["error"]["code"], "same_pr_round_cap_reached");
+
+    let (st_r4, b_r4) = http_req(
+        port,
+        Method::POST,
+        &race_replay_path,
+        Some(json!({
+            "model": "model-v2",
+            "prId": "pr-race-837",
+            "acceptanceCriteria": ["Sequential 4th attempt must be blocked"],
+            "verifyCommand": "cargo test race_4"
+        })),
+    )
+    .await;
+    assert_eq!(st_r4, StatusCode::CONFLICT, "{b_r4}");
+    assert_eq!(b_r4["error"]["code"], "same_pr_round_cap_reached");
+
+    let (st_new_pr, b_new_pr) = http_req(
+        port,
+        Method::POST,
+        &race_replay_path,
+        Some(json!({
+            "model": "model-v2",
+            "prId": "pr-new-838",
+            "acceptanceCriteria": ["Fresh PR starts independent attempt counter"],
+            "verifyCommand": "cargo test fresh_pr"
+        })),
+    )
+    .await;
+    assert_eq!(st_new_pr, StatusCode::OK, "{b_new_pr}");
+    assert_eq!(b_new_pr["replaySpec"]["prAttemptTotal"], 1);
+
+    let (_, after_race_list) = http_req(port, Method::GET, &imp_path, None).await;
+    let race_entry = after_race_list["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == race_id)
+        .unwrap();
+    assert_eq!(race_entry["payload"]["replayCount"], 2);
+    assert_eq!(
+        race_entry["payload"]["samePrReplayCounts"]["pr-race-837"],
+        1
+    );
+    assert_eq!(race_entry["payload"]["samePrReplayCounts"]["pr-new-838"], 1);
+
+    let db_arc = handle.state().db.as_ref().unwrap().clone();
+    let pid_cb = pid.clone();
+    let (ledger_cb, _) = tokio::task::spawn_blocking(move || {
+        db_arc.record_impossible_task(
+            &pid_cb,
+            "review-cap-cb-test",
+            Some("review-cap:cb-test"),
+            &json!({
+                "asked": "Review cap class_b normalization check",
+                "wentWrong": "Exceeded MAX_REVIEW_ROUNDS (3)",
+                "reasonCategory": "verification_gap",
+                "deviceClass": "class_b",
+                "provenance": "ledger",
+                "modelObserved": "model-v1",
+                "authorId": "system:review_cap",
+                "roundsAttempted": 3,
+            }),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(ledger_cb["deviceClass"], "class_b");
+    let cb_review_url =
+        format!("/api/projects/{pid}/self-improvement/proposals/review-cap-cb-test/review");
+    let (st_cb_mismatch, err_cb_mismatch) = http_req(
+        port,
+        Method::POST,
+        &cb_review_url,
+        Some(json!({
+            "confirmedDeviceClass": "A",
+            "decision": "approve_draft"
+        })),
+    )
+    .await;
+    assert_eq!(st_cb_mismatch, StatusCode::BAD_REQUEST, "{err_cb_mismatch}");
+    assert_eq!(
+        err_cb_mismatch["error"]["code"],
+        "device_class_confirmation_mismatch"
+    );
+    let (st_cb_ok, cb_ok) = http_req(
+        port,
+        Method::POST,
+        &cb_review_url,
+        Some(json!({
+            "confirmedDeviceClass": "B",
+            "decision": "approve_draft"
+        })),
+    )
+    .await;
+    assert_eq!(st_cb_ok, StatusCode::OK, "{cb_ok}");
+    assert_eq!(cb_ok["proposal"]["approvedBy"], "desktop_owner:local-human");
+    assert_eq!(cb_ok["proposal"]["reviewStatus"], "reviewed");
+
+    let (st_pair_std2, pair_std2) = http_req(
+        port,
+        Method::POST,
+        "/api/network/mobile-pair",
+        Some(json!({ "scope": "mobile:standard", "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(st_pair_std2, StatusCode::OK, "{pair_std2}");
+    let (st_ex_std2, ex_std2) = http_req(
+        port,
+        Method::POST,
+        "/api/auth/pair/exchange",
+        Some(json!({ "code": pair_std2["code"], "deviceName": "ReviewerPhone" })),
+    )
+    .await;
+    assert_eq!(st_ex_std2, StatusCode::OK, "{ex_std2}");
+    let std_token = ex_std2["sessionToken"].as_str().unwrap().to_string();
+
+    let db_arc2 = handle.state().db.as_ref().unwrap().clone();
+    let pid_owner = pid.clone();
+    tokio::task::spawn_blocking(move || {
+        db_arc2.record_impossible_task(
+            &pid_owner,
+            "owner-authored-cb",
+            Some("owner-authored:cb"),
+            &json!({
+                "asked": "Owner authored ledger entry",
+                "wentWrong": "Needs second reviewer",
+                "reasonCategory": "real_model_limit",
+                "deviceClass": "class_b",
+                "provenance": "ledger",
+                "modelObserved": "model-v1",
+                "authorId": "desktop_owner:local-human",
+                "roundsAttempted": 3,
+            }),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let owner_cb_review =
+        format!("/api/projects/{pid}/self-improvement/proposals/owner-authored-cb/review");
+    let (st_self_block, err_self_block) = http_req(
+        port,
+        Method::POST,
+        &owner_cb_review,
+        Some(json!({
+            "confirmedDeviceClass": "B",
+            "decision": "approve_draft"
+        })),
+    )
+    .await;
+    assert_eq!(st_self_block, StatusCode::FORBIDDEN, "{err_self_block}");
+    assert_eq!(err_self_block["error"]["code"], "self_approval_forbidden");
+    let (st_other_ok, other_ok) = http_req_with_token(
+        port,
+        Method::POST,
+        &owner_cb_review,
+        &std_token,
+        Some(json!({
+            "confirmedDeviceClass": "class_b",
+            "decision": "approve_draft"
+        })),
+    )
+    .await;
+    assert_eq!(st_other_ok, StatusCode::OK, "{other_ok}");
+    assert_eq!(other_ok["proposal"]["approvedBy"], "mobile:standard");
+    assert_eq!(other_ok["proposal"]["reviewedBy"], "mobile:standard");
 
     assert_eq!(
         fs::read_to_string(repo_dir.join("AGENTS.md")).unwrap(),

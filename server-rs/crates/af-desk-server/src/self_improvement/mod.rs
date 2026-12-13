@@ -14,7 +14,9 @@ use af_arch_lint::bootstrap::build_bootstrap_plan;
 use af_arch_lint::schema::validate_config;
 use af_arch_lint::toml_io::parse_rules_toml;
 use af_desk_db::migrate::DbError;
-use af_desk_db::self_improvement::{ProposalAuditUpdate, validate_proposal_status_or_stage};
+use af_desk_db::self_improvement::{
+    ProposalAuditUpdate, ReplayAttemptInput, validate_proposal_status_or_stage,
+};
 use af_desk_db::{SelfImprovementSettingsData, read_self_improvement_settings, read_settings_json};
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -33,8 +35,8 @@ use self::retro_proposals::{
     AfRetroRecommendation, AfRetroReport, AttachedLxLesson, ExistingRetroProposalRef,
     IncidentCohortLinkageInput, RetroProposalContext, RetroProposalError, RetroProposalReviewInput,
     RetroProposalReviewProposalRef, derive_verified_ledger_model, evaluate_retro_proposal_review,
-    link_incident_cohort, parse_af_retro_json, parse_af_retro_value, project_retro_proposals,
-    render_experience_markdown,
+    is_valid_code, link_incident_cohort, parse_af_retro_json, parse_af_retro_value,
+    project_retro_proposals, render_experience_markdown,
 };
 
 fn retro_error_response(
@@ -663,9 +665,12 @@ pub(crate) async fn record_review_cap(
                 "wentWrong": format!("Exceeded MAX_REVIEW_ROUNDS ({cap}) without convergence — step back and reconsider the approach"),
                 "reasonCategory": "verification_gap",
                 "failedModel": session.model,
+                "modelObserved": session.model,
                 "failedProvider": session.provider,
                 "sourceSessionId": session.id,
                 "roundsAttempted": cap,
+                "provenance": "ledger",
+                "authorId": "system:review_cap",
             }),
         )
         .await?;
@@ -790,9 +795,14 @@ async fn impossible_route(
         "sourceSessionId": source_session_id,
         "sourcePrId": source_pr_id,
         "roundsAttempted": rounds_attempted,
+        "provenance": "client",
+        "authorId": ctx.actor,
     });
     if let Some(ev) = body.get("evidence") {
         payload["evidence"] = ev.clone();
+    }
+    if let Some(runs) = body.get("sourceRunIds") {
+        payload["sourceRunIds"] = runs.clone();
     }
     match save_impossible(
         ctx,
@@ -903,72 +913,19 @@ async fn prepare_replay(
     }
     let target_pr_owned = target_pr_id.map(ToString::to_string);
     let result = run_db(ctx.db, move |db| {
-        let proposal = db.get_self_improvement_proposal(&pid, &id)?;
-        if proposal["kind"] != "impossible_task" {
-            return Err(DbError::NotFound {
-                code: "proposal_not_found",
-                message: "Impossible task not found".into(),
-            });
-        }
-        if proposal["status"] == "dismissed" {
-            return Err(DbError::Conflict {
-                code: "proposal_dismissed",
-                message: "Dismissed impossible task cannot be replayed".into(),
-            });
-        }
-        let payload = &proposal["payload"];
-        let asked_norm = normalize_ws_lower(payload["asked"].as_str().unwrap_or_default());
-        if !asked_norm.is_empty()
-            && let Some(items) = replay["acceptanceCriteria"].as_array()
-            && items.len() == 1
-            && items[0]
-                .as_str()
-                .is_some_and(|c| normalize_ws_lower(c) == asked_norm)
-        {
-            return Err(DbError::InvalidInput {
-                code: "blind_replay_forbidden",
-                message:
-                    "Strengthen acceptance criteria instead of re-sending the original request verbatim"
-                        .into(),
-            });
-        }
-        let rounds_attempted = payload
-            .get("roundsAttempted")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let source_pr = payload.get("sourcePrId").and_then(Value::as_str);
-        let same_pr_match = target_pr_owned
-            .as_deref()
-            .is_some_and(|pr| source_pr == Some(pr));
-        let existing_pr_replays = target_pr_owned
-            .as_deref()
-            .and_then(|pr| {
-                payload
-                    .get("samePrReplayCounts")
-                    .and_then(|m| m.get(pr))
-                    .and_then(Value::as_u64)
-            })
-            .unwrap_or(0);
-        if (same_pr_flag && rounds_attempted >= max_rounds)
-            || (same_pr_match && rounds_attempted >= max_rounds)
-            || existing_pr_replays >= max_rounds
-        {
-            return Err(DbError::Conflict {
-                code: "same_pr_round_cap_reached",
-                message:
-                    "A 4th incremental patch on the same PR is not allowed; start a fresh approach"
-                        .into(),
-            });
-        }
-        if payload["failedModel"] == replay["model"] && !allow_same {
-            return Err(DbError::InvalidInput {
-                code: "different_model_required",
-                message: "Choose a different model or explicitly enable same-model verification"
-                    .into(),
-            });
-        }
-        let spec = db.record_impossible_replay(&pid, &id, &replay)?;
-        Ok(render_replay_spec(spec, payload))
+        let (spec, payload) = db.record_impossible_replay(
+            &pid,
+            &id,
+            &ReplayAttemptInput {
+                replay: &replay,
+                allow_same_model: allow_same,
+                same_pr_flag,
+                target_pr_id: target_pr_owned.as_deref(),
+                requested_patch_round,
+                max_rounds,
+            },
+        )?;
+        Ok(render_replay_spec(spec, &payload))
     })
     .await;
     match result {
@@ -1621,15 +1578,7 @@ async fn handle_project_refresh(
                 else {
                     continue;
                 };
-                let valid_code = code.len() <= 96
-                    && code
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-                    && code.chars().all(|c| {
-                        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-')
-                    });
-                if !valid_code {
+                if !is_valid_code(code) {
                     continue;
                 }
                 let key = format!("{cat}:{code}");
@@ -1673,11 +1622,22 @@ async fn handle_project_refresh(
         Ok(p) => p,
         Err(err) => return retro_error_response(err, ctx.csp_host, ctx.skip_csp),
     };
-    let projected_items = projection
+    let default_author = if provenance == "ledger" {
+        "system:af_retro"
+    } else {
+        ctx.actor
+    };
+    let mut projected_items = projection
         .get("proposals")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    for item in &mut projected_items {
+        if let Some(obj) = item.as_object_mut() {
+            obj.entry("authorId".to_string())
+                .or_insert_with(|| json!(default_author));
+        }
+    }
 
     let pid_upsert = project_id.to_string();
     let proposals = match run_db(ctx.db, move |db| {
@@ -1867,6 +1827,17 @@ async fn handle_proposal_review(
         );
     }
 
+    let authenticated_actor = match validate_reviewer_actor(ctx.actor) {
+        Ok(actor) => actor,
+        Err(code) => {
+            return ctx.err(
+                StatusCode::FORBIDDEN,
+                code,
+                "Authenticated reviewer identity is required",
+            );
+        }
+    };
+
     let pid_get = project_id.to_string();
     let prop_get = proposal_id.to_string();
     let existing = match run_db(ctx.db, move |db| {
@@ -1878,6 +1849,42 @@ async fn handle_proposal_review(
         Err(err) => return db_error_response(err, &b1),
     };
 
+    if existing.get("status").and_then(Value::as_str) == Some("dismissed") {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "proposal_dismissed",
+            "Dismissed proposal cannot be approved or reviewed",
+        );
+    }
+
+    let stored_author = existing
+        .get("payload")
+        .and_then(|p| p.get("authorId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("system:ledger")
+        .to_string();
+
+    if let Some(body_reviewer) = field(&body, "reviewerId")
+        && !body_reviewer.eq_ignore_ascii_case(authenticated_actor)
+    {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "identity_spoofing_rejected",
+            "reviewerId must match the authenticated actor",
+        );
+    }
+    if let Some(body_author) = field(&body, "authorId")
+        && !body_author.eq_ignore_ascii_case(&stored_author)
+    {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "identity_spoofing_rejected",
+            "authorId cannot override the stored proposal author",
+        );
+    }
+
     let device_class = existing
         .get("deviceClass")
         .and_then(Value::as_str)
@@ -1886,16 +1893,8 @@ async fn handle_proposal_review(
     let confirmed_device_class = field(&body, "confirmedDeviceClass")
         .unwrap_or("")
         .to_string();
-    let author_id = field(&body, "authorId")
-        .or_else(|| {
-            existing
-                .get("payload")
-                .and_then(|p| p.get("authorId"))
-                .and_then(Value::as_str)
-        })
-        .unwrap_or("system")
-        .to_string();
-    let reviewer_id = field(&body, "reviewerId").unwrap_or(ctx.actor).to_string();
+    let author_id = stored_author;
+    let reviewer_id = authenticated_actor.to_string();
     let decision = field(&body, "decision").unwrap_or("").to_string();
     let intent = field(&body, "intent").map(ToString::to_string);
     let target_stage = field(&body, "targetStage")
@@ -1963,8 +1962,8 @@ async fn handle_proposal_review(
         .map(|s| mask_install_token(s, ctx.install_token));
     let review_record = json!({
         "authorId": mask_install_token(&author_id, ctx.install_token),
-        "reviewerId": mask_install_token(&reviewer_id, ctx.install_token),
-        "authenticatedActor": ctx.actor,
+        "reviewerId": authenticated_actor,
+        "authenticatedActor": authenticated_actor,
         "decision": decision,
         "verdict": review_result.verdict,
         "code": review_result.code,
@@ -2281,6 +2280,15 @@ async fn handle_project_arch_proposals(
     )
 }
 
+fn validate_reviewer_actor(raw: &str) -> Result<&str, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || matches!(trimmed, "anonymous" | "proxy") {
+        Err("unauthorized_reviewer")
+    } else {
+        Ok(trimmed)
+    }
+}
+
 fn is_non_false_write_request_value(val: &Value) -> bool {
     match val {
         Value::Null => false,
@@ -2293,5 +2301,25 @@ fn is_non_false_write_request_value(val: &Value) -> bool {
             !norm.is_empty() && norm != "false" && norm != "0" && norm != "no"
         }
         Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_reviewer_actor;
+
+    #[test]
+    fn rejects_unauthenticated_reviewer_actors() {
+        for bad in ["", "   ", "anonymous", "proxy"] {
+            assert_eq!(validate_reviewer_actor(bad), Err("unauthorized_reviewer"));
+        }
+        assert_eq!(
+            validate_reviewer_actor("desktop_owner:local-human"),
+            Ok("desktop_owner:local-human")
+        );
+        assert_eq!(
+            validate_reviewer_actor("mobile:standard"),
+            Ok("mobile:standard")
+        );
     }
 }

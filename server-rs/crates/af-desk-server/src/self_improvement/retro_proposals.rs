@@ -374,6 +374,10 @@ pub struct StartedRunCohortEntry {
     pub model_observed: Option<String>,
     #[serde(default)]
     pub composition: Option<String>,
+    #[serde(default)]
+    pub verify_failed: u64,
+    #[serde(default)]
+    pub verify_error: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -473,7 +477,7 @@ fn is_valid_project_id(raw: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-fn is_valid_code(raw: &str) -> bool {
+pub(crate) fn is_valid_code(raw: &str) -> bool {
     if raw.is_empty() || raw.len() > 96 {
         return false;
     }
@@ -765,6 +769,7 @@ struct MergedReinforcement {
     proposal_id: String,
     history: Vec<String>,
     recurrence_count: u64,
+    batch_report_count: u64,
     report_count: u64,
     duplicate_report_count: u64,
     reinforced_from: Option<String>,
@@ -775,6 +780,10 @@ fn attach_proposal_lifecycle_fields(mut proposal: Value, merged: &MergedReinforc
         obj.insert("lifecyclePhase".to_string(), json!("hypothesis"));
         obj.insert("autoDeployBlocked".to_string(), json!(true));
         obj.insert("applyBlocked".to_string(), json!(true));
+        obj.insert(
+            "batchReportCount".to_string(),
+            json!(merged.batch_report_count),
+        );
         obj.insert("reportCount".to_string(), json!(merged.report_count));
         obj.insert(
             "duplicateReportCount".to_string(),
@@ -803,6 +812,7 @@ fn merge_reinforcement(
             proposal_id: default_proposal_id,
             history,
             recurrence_count,
+            batch_report_count: reports_added,
             report_count: reports_added,
             duplicate_report_count: reports_added.saturating_sub(1),
             reinforced_from: None,
@@ -832,6 +842,7 @@ fn merge_reinforcement(
         proposal_id: existing_ref.proposal_id.clone(),
         history,
         recurrence_count,
+        batch_report_count: reports_added,
         report_count,
         duplicate_report_count: report_count.saturating_sub(1),
         reinforced_from: Some(existing_ref.proposal_id.clone()),
@@ -1794,13 +1805,7 @@ pub fn evaluate_retro_proposal_review(
         );
     }
 
-    if !matches!(
-        input.proposal.device_class.as_str(),
-        "A" | "J" | "B" | "unknown"
-    ) || !matches!(
-        input.confirmed_device_class.as_str(),
-        "A" | "J" | "B" | "unknown"
-    ) {
+    let Some(proposal_class) = normalize_device_class(&input.proposal.device_class) else {
         return make(
             false,
             "inconclusive",
@@ -1808,9 +1813,18 @@ pub fn evaluate_retro_proposal_review(
             "held_for_evidence",
             "Device class must be one of A, J, B, unknown".to_string(),
         );
-    }
+    };
+    let Some(confirmed_class) = normalize_device_class(&input.confirmed_device_class) else {
+        return make(
+            false,
+            "inconclusive",
+            "invalid_review_input",
+            "held_for_evidence",
+            "Device class must be one of A, J, B, unknown".to_string(),
+        );
+    };
 
-    if input.confirmed_device_class != input.proposal.device_class {
+    if confirmed_class != proposal_class {
         return make(
             false,
             "inconclusive",
@@ -1821,9 +1835,7 @@ pub fn evaluate_retro_proposal_review(
         );
     }
 
-    if matches!(input.proposal.device_class.as_str(), "A" | "unknown")
-        && input.decision == "approve_draft"
-    {
+    if matches!(proposal_class, "A" | "unknown") && input.decision == "approve_draft" {
         return make(
             false,
             "inconclusive",
@@ -1834,7 +1846,7 @@ pub fn evaluate_retro_proposal_review(
         );
     }
 
-    if input.proposal.device_class == "J"
+    if proposal_class == "J"
         && input.decision == "approve_draft"
         && input.intent.as_deref() == Some("apply_candidate")
     {
@@ -1870,6 +1882,16 @@ pub fn evaluate_retro_proposal_review(
         resulting_status,
         "Non-author human review recorded without mutating run inputs or ledger".to_string(),
     )
+}
+
+pub(crate) fn normalize_device_class(raw: &str) -> Option<&'static str> {
+    match sanitize_line(raw).to_ascii_lowercase().as_str() {
+        "a" | "class_a" => Some("A"),
+        "j" | "class_j" => Some("J"),
+        "b" | "class_b" => Some("B"),
+        "unknown" => Some("unknown"),
+        _ => None,
+    }
 }
 
 fn sanitize_safe_identifier(raw: &str, field_name: &str) -> Result<String, RetroProposalError> {
@@ -2009,10 +2031,25 @@ pub fn link_incident_cohort(
         }
     }
 
+    struct CohortBucketStats {
+        run_count: u64,
+        terminal_run_count: u64,
+        done_count: u64,
+        aborted_count: u64,
+        active_count: u64,
+        failed_run_count: u64,
+        incident_run_count: u64,
+        failure_rate: Option<f64>,
+        incident_rate: Option<f64>,
+    }
+
     let compute_bucket = |is_after: bool| {
         let mut run_count = 0u64;
+        let mut terminal_run_count = 0u64;
         let mut done_count = 0u64;
         let mut aborted_count = 0u64;
+        let mut active_count = 0u64;
+        let mut failed_run_count = 0u64;
         let mut incident_run_count = 0u64;
         for run in &input.started_runs {
             let clean_id = run.run_id.trim();
@@ -2020,47 +2057,62 @@ pub fn link_incident_cohort(
                 continue;
             }
             run_count += 1;
+            let is_terminal = matches!(run.status.as_str(), "done" | "aborted");
             if run.status == "done" {
                 done_count += 1;
             } else if run.status == "aborted" {
                 aborted_count += 1;
+            } else if run.status == "active" {
+                active_count += 1;
             }
-            if confirmed_incident_run_ids.contains(clean_id) {
-                incident_run_count += 1;
+            if is_terminal {
+                terminal_run_count += 1;
+                if run.status == "aborted"
+                    || (run.status == "done" && (run.verify_failed > 0 || run.verify_error > 0))
+                {
+                    failed_run_count += 1;
+                }
+                if confirmed_incident_run_ids.contains(clean_id) {
+                    incident_run_count += 1;
+                }
             }
         }
-        let failure_rate = if run_count > 0 {
-            Some(aborted_count as f64 / run_count as f64)
+        let failure_rate = if terminal_run_count > 0 {
+            Some(failed_run_count as f64 / terminal_run_count as f64)
         } else {
             None
         };
-        let incident_rate = if run_count > 0 {
-            Some(incident_run_count as f64 / run_count as f64)
+        let incident_rate = if terminal_run_count > 0 {
+            Some(incident_run_count as f64 / terminal_run_count as f64)
         } else {
             None
         };
-        (
+        CohortBucketStats {
             run_count,
+            terminal_run_count,
             done_count,
             aborted_count,
+            active_count,
+            failed_run_count,
             incident_run_count,
             failure_rate,
             incident_rate,
-        )
+        }
     };
-    let (b_runs, b_done, b_aborted, b_inc, b_fail_rate, b_inc_rate) = compute_bucket(false);
-    let (a_runs, a_done, a_aborted, a_inc, a_fail_rate, a_inc_rate) = compute_bucket(true);
-    let delta_failure_rate = match (b_fail_rate, a_fail_rate) {
-        (Some(before), Some(after)) => Some(after - before),
+    let before = compute_bucket(false);
+    let after = compute_bucket(true);
+    let comparable = before.terminal_run_count > 0 && after.terminal_run_count > 0;
+    let delta_failure_rate = match (before.failure_rate, after.failure_rate) {
+        (Some(b), Some(a)) => Some(a - b),
         _ => None,
     };
-    let delta_incident_rate = match (b_inc_rate, a_inc_rate) {
-        (Some(before), Some(after)) => Some(after - before),
+    let delta_incident_rate = match (before.incident_rate, after.incident_rate) {
+        (Some(b), Some(a)) => Some(a - b),
         _ => None,
     };
 
     let verified_deployed: Vec<String> = verified_deployed_set.into_iter().collect();
-    let effect_status = if verified_deployed.is_empty() {
+    let effect_status = if after.terminal_run_count == 0 {
         "unverified_no_deployed_sample"
     } else {
         "observed_pending_controlled_eval"
@@ -2088,22 +2140,28 @@ pub fn link_incident_cohort(
             "unmatchedRunIncidentCount": unmatched_run_incident_count,
         },
         "failureRateComparison": {
-            "comparable": b_runs > 0 && a_runs > 0,
+            "comparable": comparable,
             "before": {
-                "runCount": b_runs,
-                "doneRunCount": b_done,
-                "abortedRunCount": b_aborted,
-                "confirmedIncidentRunCount": b_inc,
-                "failureRate": b_fail_rate,
-                "incidentRate": b_inc_rate,
+                "runCount": before.run_count,
+                "terminalRunCount": before.terminal_run_count,
+                "doneRunCount": before.done_count,
+                "abortedRunCount": before.aborted_count,
+                "activeRunCount": before.active_count,
+                "failedRunCount": before.failed_run_count,
+                "confirmedIncidentRunCount": before.incident_run_count,
+                "failureRate": before.failure_rate,
+                "incidentRate": before.incident_rate,
             },
             "after": {
-                "runCount": a_runs,
-                "doneRunCount": a_done,
-                "abortedRunCount": a_aborted,
-                "confirmedIncidentRunCount": a_inc,
-                "failureRate": a_fail_rate,
-                "incidentRate": a_inc_rate,
+                "runCount": after.run_count,
+                "terminalRunCount": after.terminal_run_count,
+                "doneRunCount": after.done_count,
+                "abortedRunCount": after.aborted_count,
+                "activeRunCount": after.active_count,
+                "failedRunCount": after.failed_run_count,
+                "confirmedIncidentRunCount": after.incident_run_count,
+                "failureRate": after.failure_rate,
+                "incidentRate": after.incident_rate,
             },
             "deltaFailureRate": delta_failure_rate,
             "deltaIncidentRate": delta_incident_rate,
@@ -2554,6 +2612,124 @@ mod tests {
         assert_eq!(
             clean_proj["proposals"].as_array().expect("proposals").len(),
             1
+        );
+    }
+
+    #[test]
+    fn review_normalizes_class_b_and_cohort_excludes_active_runs_from_comparable_rates() {
+        let ok_b = evaluate_retro_proposal_review(&RetroProposalReviewInput {
+            proposal: RetroProposalReviewProposalRef {
+                proposal_id: "prop_cb1".to_string(),
+                device_class: "class_b".to_string(),
+            },
+            confirmed_device_class: "B".to_string(),
+            author_id: "system:review_cap".to_string(),
+            reviewer_id: "desktop_owner:local-human".to_string(),
+            decision: "approve_draft".to_string(),
+            intent: None,
+            target_stage: Some("proposed".to_string()),
+            model_observed: Some("model-a".to_string()),
+        });
+        assert!(ok_b.allowed);
+        assert_eq!(ok_b.code, "review_recorded");
+
+        let ok_class_b = evaluate_retro_proposal_review(&RetroProposalReviewInput {
+            proposal: RetroProposalReviewProposalRef {
+                proposal_id: "prop_cb2".to_string(),
+                device_class: "class_b".to_string(),
+            },
+            confirmed_device_class: "class_b".to_string(),
+            author_id: "system:review_cap".to_string(),
+            reviewer_id: "desktop_owner:local-human".to_string(),
+            decision: "approve_draft".to_string(),
+            intent: None,
+            target_stage: Some("proposed".to_string()),
+            model_observed: Some("model-a".to_string()),
+        });
+        assert!(ok_class_b.allowed);
+
+        let mismatch = evaluate_retro_proposal_review(&RetroProposalReviewInput {
+            proposal: RetroProposalReviewProposalRef {
+                proposal_id: "prop_cb3".to_string(),
+                device_class: "class_b".to_string(),
+            },
+            confirmed_device_class: "A".to_string(),
+            author_id: "system:review_cap".to_string(),
+            reviewer_id: "desktop_owner:local-human".to_string(),
+            decision: "approve_draft".to_string(),
+            intent: None,
+            target_stage: Some("proposed".to_string()),
+            model_observed: Some("model-a".to_string()),
+        });
+        assert!(!mismatch.allowed);
+        assert_eq!(mismatch.code, "device_class_confirmation_mismatch");
+
+        let active_only_after = link_incident_cohort(&IncidentCohortLinkageInput {
+            project_id: "proj-rate".to_string(),
+            cohort_scope: "all_started_runs".to_string(),
+            total_started_runs: 3,
+            started_runs: vec![
+                StartedRunCohortEntry {
+                    run_id: "r1".to_string(),
+                    status: "done".to_string(),
+                    started_at: "2026-12-01T00:00:00Z".to_string(),
+                    model_observed: None,
+                    composition: None,
+                    verify_failed: 1,
+                    verify_error: 0,
+                },
+                StartedRunCohortEntry {
+                    run_id: "r2".to_string(),
+                    status: "done".to_string(),
+                    started_at: "2026-12-02T00:00:00Z".to_string(),
+                    model_observed: None,
+                    composition: None,
+                    verify_failed: 0,
+                    verify_error: 0,
+                },
+                StartedRunCohortEntry {
+                    run_id: "r3".to_string(),
+                    status: "active".to_string(),
+                    started_at: "2026-12-03T00:00:00Z".to_string(),
+                    model_observed: None,
+                    composition: None,
+                    verify_failed: 0,
+                    verify_error: 0,
+                },
+            ],
+            incidents: vec![],
+            deployed_sample_run_ids: Some(vec!["r3".to_string()]),
+        })
+        .expect("cohort");
+        assert_eq!(
+            active_only_after["failureRateComparison"]["comparable"],
+            false
+        );
+        assert_eq!(
+            active_only_after["failureRateComparison"]["before"]["terminalRunCount"],
+            2
+        );
+        assert_eq!(
+            active_only_after["failureRateComparison"]["before"]["failedRunCount"],
+            1
+        );
+        assert_eq!(
+            active_only_after["failureRateComparison"]["before"]["failureRate"],
+            0.5
+        );
+        assert_eq!(
+            active_only_after["failureRateComparison"]["after"]["terminalRunCount"],
+            0
+        );
+        assert_eq!(
+            active_only_after["failureRateComparison"]["after"]["activeRunCount"],
+            1
+        );
+        assert!(active_only_after["failureRateComparison"]["after"]["failureRate"].is_null());
+        assert!(active_only_after["failureRateComparison"]["deltaFailureRate"].is_null());
+        assert_eq!(
+            active_only_after["effectStatus"],
+            "unverified_no_deployed_sample"
         );
     }
 }
