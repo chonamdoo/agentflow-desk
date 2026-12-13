@@ -3,6 +3,12 @@ package com.agentflow.mobile
 import android.Manifest
 import android.app.NotificationManager
 import android.content.Context
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -10,6 +16,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationCompat
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
@@ -38,6 +45,7 @@ import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.components.NotificationDeepLinkGateOverlay
 import com.agentflow.mobile.viewmodel.HomeViewModel
 import com.agentflow.mobile.viewmodel.NotificationDeepLinkViewModel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -417,5 +425,205 @@ class NotificationDeepLinkFlowAndNotifierTest {
         assertEquals(0, composeRule.onAllNodesWithTag("notif-deeplink-retry-auth-btn").fetchSemanticsNodes().size)
         composeRule.onNodeWithTag("notif-deeplink-dismiss-btn").performClick()
         assertEquals(1, dismissClicks)
+    }
+
+    @Test
+    fun overlayTouchJitterDeliversButtonClickAndBackdropBlocksUnderlyingClick() {
+        var authClicks = 0
+        var dismissClicks = 0
+        var underlyingClicks = 0
+        val req = NotificationDeepLinkRequest(
+            target = NotificationDeepLinkTarget.Approval("apr_touch"),
+            deliveryId = "d-touch",
+            requiresBiometricUnlock = true,
+            fromLockScreen = true,
+        )
+        val gateState = androidx.compose.runtime.mutableStateOf<NotificationDeepLinkGateState>(
+            NotificationDeepLinkGateState.LockedPendingAuth(req, "지문 인증", "알림의 승인 요청 열기"),
+        )
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clickable { underlyingClicks += 1 }
+                            .testTag("underlying-approval-btn"),
+                    )
+                    NotificationDeepLinkGateOverlay(
+                        gate = gateState.value,
+                        onAuthenticate = { authClicks += 1 },
+                        onRetryAuth = {},
+                        onDismiss = { dismissClicks += 1 },
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithTag("notif-deeplink-backdrop").performTouchInput {
+            down(Offset(8f, 8f))
+            moveBy(Offset(1f, 0f))
+            up()
+        }
+        composeRule.waitForIdle()
+        assertEquals(0, underlyingClicks)
+
+        composeRule.onNodeWithTag("notif-deeplink-auth-btn").performTouchInput {
+            down(center)
+            moveBy(Offset(1f, 0f))
+            up()
+        }
+        composeRule.waitForIdle()
+        assertEquals(1, authClicks)
+        assertEquals(0, underlyingClicks)
+
+        composeRule.onNodeWithTag("notif-deeplink-dismiss-btn").performTouchInput {
+            down(center)
+            moveBy(Offset(1f, 0f))
+            up()
+        }
+        composeRule.waitForIdle()
+        assertEquals(1, dismissClicks)
+        assertEquals(0, underlyingClicks)
+
+        gateState.value = NotificationDeepLinkGateState.Blocked(
+            request = req,
+            reason = NotificationDeepLinkBlockReason.CREDENTIAL_MISMATCH,
+            canRetryAuth = false,
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("notif-deeplink-dismiss-btn").performTouchInput {
+            down(center)
+            moveBy(Offset(1f, 0f))
+            up()
+        }
+        composeRule.waitForIdle()
+        assertEquals(2, dismissClicks)
+        assertEquals(0, underlyingClicks)
+    }
+
+    @Test
+    fun delayedDeviceLookupReusesActiveJobAndPreventsStaleFinallyOverwriteOnHostSwitch() = runTest {
+        val hostA = hostProfile(id = "host-A", envId = "env-A", scope = "mobile:standard", pairedAt = 100L)
+        val hostB = hostProfile(id = "host-B", envId = "env-B", scope = "mobile:standard", pairedAt = 200L)
+        val hostRepo = FakeHostRepo(initial = hostA)
+        val sessionExpiry = SessionExpiry()
+        val identityStore = ActiveDeviceIdentityStore()
+        val firstLookup = CompletableDeferred<Result<DeviceOverview>>()
+        val secondLookup = CompletableDeferred<Result<DeviceOverview>>()
+        var loadCalls = 0
+        val delayedDeviceRepo = object : DeviceRepository {
+            override suspend fun load(): Result<DeviceOverview> {
+                loadCalls += 1
+                return if (loadCalls == 1) firstLookup.await() else secondLookup.await()
+            }
+
+            override suspend fun revokeCurrent(): Result<Unit> = Result.success(Unit)
+        }
+        val vm = NotificationDeepLinkViewModel(
+            hostRepository = hostRepo,
+            sessionExpiry = sessionExpiry,
+            deviceIdentityStore = identityStore,
+            deviceRepository = delayedDeviceRepo,
+            hydrationTimeoutMs = 1_500L,
+        )
+        advanceUntilIdle()
+        assertEquals(1, loadCalls)
+
+        val reqA = NotificationDeepLinkRequest(
+            target = NotificationDeepLinkTarget.Approval("apr_delayed_a"),
+            deliveryId = "deliv-delayed-a",
+            expectedHostId = "host-A",
+            expectedEnvironmentId = "env-A",
+            expectedDeviceId = "dev-A",
+            requiresBiometricUnlock = true,
+            fromLockScreen = true,
+        )
+        vm.receiveRequest(reqA)
+        advanceUntilIdle()
+        assertEquals(1, loadCalls)
+        assertTrue(vm.machineState.value.gate is NotificationDeepLinkGateState.AwaitingHostHydration)
+
+        firstLookup.complete(
+            Result.success(
+                DeviceOverview(
+                    devices = listOf(
+                        PairedDevice(
+                            id = "dev-A",
+                            label = "Android A",
+                            scope = "mobile:standard",
+                            lastSeenEpochMs = 1_000L,
+                            isCurrent = true,
+                            biometricKeyRegistered = true,
+                        ),
+                    ),
+                    apnsEnabled = false,
+                    fcmEnabled = false,
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(vm.machineState.value.gate is NotificationDeepLinkGateState.LockedPendingAuth)
+
+        vm.dismiss()
+        val thirdLookup = CompletableDeferred<Result<DeviceOverview>>()
+        val switchHostRepo = FakeHostRepo(initial = hostA)
+        val switchStore = ActiveDeviceIdentityStore()
+        var switchCalls = 0
+        val switchDeviceRepo = object : DeviceRepository {
+            override suspend fun load(): Result<DeviceOverview> {
+                switchCalls += 1
+                return if (switchCalls == 1) secondLookup.await() else thirdLookup.await()
+            }
+
+            override suspend fun revokeCurrent(): Result<Unit> = Result.success(Unit)
+        }
+        val switchVm = NotificationDeepLinkViewModel(
+            hostRepository = switchHostRepo,
+            sessionExpiry = SessionExpiry(),
+            deviceIdentityStore = switchStore,
+            deviceRepository = switchDeviceRepo,
+            hydrationTimeoutMs = 1_500L,
+        )
+        advanceUntilIdle()
+        assertEquals(1, switchCalls)
+
+        switchHostRepo.activeProfile.value = hostB
+        val reqB = NotificationDeepLinkRequest(
+            target = NotificationDeepLinkTarget.Approval("apr_delayed_b"),
+            deliveryId = "deliv-delayed-b",
+            expectedHostId = "host-B",
+            expectedEnvironmentId = "env-B",
+            expectedDeviceId = "dev-B",
+            requiresBiometricUnlock = true,
+            fromLockScreen = true,
+        )
+        switchVm.receiveRequest(reqB)
+        advanceUntilIdle()
+        assertEquals(2, switchCalls)
+        assertTrue(switchVm.machineState.value.gate is NotificationDeepLinkGateState.AwaitingHostHydration)
+
+        thirdLookup.complete(
+            Result.success(
+                DeviceOverview(
+                    devices = listOf(
+                        PairedDevice(
+                            id = "dev-B",
+                            label = "Android B",
+                            scope = "mobile:standard",
+                            lastSeenEpochMs = 2_000L,
+                            isCurrent = true,
+                            biometricKeyRegistered = true,
+                        ),
+                    ),
+                    apnsEnabled = false,
+                    fcmEnabled = false,
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals("dev-B", switchStore.deviceIdFor("host-B"))
+        assertTrue(switchVm.machineState.value.gate is NotificationDeepLinkGateState.LockedPendingAuth)
     }
 }

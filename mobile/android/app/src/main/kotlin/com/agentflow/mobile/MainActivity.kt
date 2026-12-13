@@ -11,6 +11,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -111,7 +112,11 @@ class MainActivity : FragmentActivity() {
             val shellModifier = if (isGateBlocking) {
                 Modifier
                     .fillMaxSize()
-                    .focusProperties { canFocus = false }
+                    .focusGroup()
+                    .focusProperties {
+                        canFocus = false
+                        onEnter = { cancelFocusChange() }
+                    }
                     .onPreviewKeyEvent { true }
                     .clearAndSetSemantics { hideFromAccessibility() }
             } else {

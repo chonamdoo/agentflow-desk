@@ -17,6 +17,7 @@ import com.agentflow.mobile.notification.DeviceRuntimeBinding
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -56,6 +57,7 @@ class NotificationDeepLinkViewModel internal constructor(
     private var attemptedDeviceLookupHostId: String? = null
     private var hydrationTimeoutJob: Job? = null
     private var deviceLookupJob: Job? = null
+    private var deviceLookupSeq: Long = 0L
 
     init {
         viewModelScope.launch {
@@ -152,7 +154,7 @@ class NotificationDeepLinkViewModel internal constructor(
                     )
                 }
             }
-            refreshCurrentDeviceIdentity(activeHost.id, forceReevaluate = true)
+            refreshCurrentDeviceIdentity(activeHost.id)
             return
         }
         val ctx = currentHostContext()
@@ -220,32 +222,39 @@ class NotificationDeepLinkViewModel internal constructor(
         return mutableDeviceLookupInFlightHostId.value == activeHost.id
     }
 
-    private fun refreshCurrentDeviceIdentity(hostId: String, forceReevaluate: Boolean = false) {
+    private fun refreshCurrentDeviceIdentity(hostId: String) {
         val repo = deviceRepository ?: return
-        if (deviceLookupJob?.isActive == true && mutableDeviceLookupInFlightHostId.value == hostId && !forceReevaluate) {
+        if (deviceLookupJob?.isActive == true && mutableDeviceLookupInFlightHostId.value == hostId) {
             return
         }
         deviceLookupJob?.cancel()
+        val token = ++deviceLookupSeq
         mutableDeviceLookupInFlightHostId.value = hostId
         deviceLookupJob = viewModelScope.launch {
+            val selfJob = currentCoroutineContext()[Job]
             try {
                 repo.load().onSuccess { overview ->
+                    if (deviceLookupSeq != token || hostRepository.activeProfile.value?.id != hostId) {
+                        return@onSuccess
+                    }
                     val currentId = overview.devices.firstOrNull { it.isCurrent }?.id
                     deviceIdentityStore.updateDeviceId(hostId, currentId)
                     deviceIdentityStore.updateReachability(hostId, true)
                 }
             } finally {
-                if (mutableDeviceLookupInFlightHostId.value == hostId) {
-                    mutableDeviceLookupInFlightHostId.value = null
-                }
-                val ctx = currentHostContext()
-                mutableMachine.update { current ->
-                    if (current.gate is NotificationDeepLinkGateState.AwaitingHostHydration &&
-                        !shouldDeferForDeviceLookup(current.gate, hostRepository.activeProfile.value, ctx)
-                    ) {
-                        NotificationDeepLinkGateReducer.onHostOrSessionChanged(current, ctx)
-                    } else {
-                        current
+                if (deviceLookupSeq == token && deviceLookupJob === selfJob) {
+                    if (mutableDeviceLookupInFlightHostId.value == hostId) {
+                        mutableDeviceLookupInFlightHostId.value = null
+                    }
+                    val ctx = currentHostContext()
+                    mutableMachine.update { current ->
+                        if (current.gate is NotificationDeepLinkGateState.AwaitingHostHydration &&
+                            !shouldDeferForDeviceLookup(current.gate, hostRepository.activeProfile.value, ctx)
+                        ) {
+                            NotificationDeepLinkGateReducer.onHostOrSessionChanged(current, ctx)
+                        } else {
+                            current
+                        }
                     }
                 }
             }

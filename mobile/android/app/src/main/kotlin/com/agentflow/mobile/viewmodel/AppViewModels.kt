@@ -217,6 +217,7 @@ class HomeViewModel internal constructor(
         pollIntervalMs = POLL_INTERVAL_MS,
         onSyncHostDevice = { host ->
             deviceRepository.load().onSuccess { overview ->
+                if (hostRepository.activeProfile.value?.id != host.id) return@onSuccess
                 val currentDeviceId = overview.devices.firstOrNull { it.isCurrent }?.id
                 deviceIdentityStore.updateDeviceId(host.id, currentDeviceId)
                 deviceIdentityStore.updateReachability(host.id, true)
@@ -256,6 +257,7 @@ class HomeViewModel internal constructor(
 
     private val isForeground = MutableStateFlow(true)
     private var pollJob: Job? = null
+    private var deviceSyncJob: Job? = null
     private var lastSyncedHost: HostProfile? = null
 
     init {
@@ -274,6 +276,8 @@ class HomeViewModel internal constructor(
                 pollJob?.cancel()
                 pollJob = null
                 if (host == null) {
+                    deviceSyncJob?.cancel()
+                    deviceSyncJob = null
                     mutableState.value = mutableState.value.copy(
                         snapshot = null,
                         isLoading = false,
@@ -285,6 +289,8 @@ class HomeViewModel internal constructor(
                     return@collect
                 }
                 if (halted) {
+                    deviceSyncJob?.cancel()
+                    deviceSyncJob = null
                     if (!mutableState.value.authExpired) {
                         onClearAlerts()
                         dispatch(HomeUiIntent.LoadFailed(UnauthorizedSessionException().message.orEmpty(), authExpired = true))
@@ -292,8 +298,9 @@ class HomeViewModel internal constructor(
                     return@collect
                 }
                 if (hostChanged) {
+                    deviceSyncJob?.cancel()
                     viewModelScope.launch { onSyncPush() }
-                    viewModelScope.launch { onSyncHostDevice(host) }
+                    deviceSyncJob = viewModelScope.launch { onSyncHostDevice(host) }
                 }
                 if (!foreground) return@collect
                 pollJob = viewModelScope.launch {
