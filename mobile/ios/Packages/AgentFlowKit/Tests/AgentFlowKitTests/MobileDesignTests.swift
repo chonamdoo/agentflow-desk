@@ -526,5 +526,38 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertEqual(hex(AgentFlowPalette.light.human), "#006885")
         XCTAssertEqual(hex(AgentFlowPalette.light.merged), "#5d389e")
         XCTAssertEqual(hex(AgentFlowPalette.light.taint), "#9b1f6c")
+        XCTAssertEqual(hex(AgentFlowPalette.light.fg4), "#706c80")
+        XCTAssertEqual(hex(AgentFlowPalette.light.stopBg), "#f6e2e4")
+        XCTAssertEqual(hex(AgentFlowPalette.light.hl2), "#ffffff")
+        let darkHl2 = AgentFlowPalette.dark.hl2.resolve(in: EnvironmentValues())
+        XCTAssertEqual(Double(darkHl2.red), 1.0, accuracy: 0.01)
+        XCTAssertEqual(Double(darkHl2.green), 1.0, accuracy: 0.01)
+        XCTAssertEqual(Double(darkHl2.blue), 1.0, accuracy: 0.01)
+        XCTAssertEqual(Double(darkHl2.opacity), 0.09, accuracy: 0.01)
+
+        XCTAssertGreaterThanOrEqual(
+            wcag(srgb(AgentFlowPalette.light.fg4), srgb(AgentFlowPalette.light.bg)),
+            4.5
+        )
+        XCTAssertGreaterThanOrEqual(
+            wcag(srgb(AgentFlowPalette.dark.stopFg), srgb(AgentFlowPalette.dark.stopBg)),
+            4.5
+        )
+        XCTAssertGreaterThanOrEqual(
+            wcag(srgb(AgentFlowPalette.light.stopFg), srgb(AgentFlowPalette.light.stopBg)),
+            4.5
+        )
+        for (index, color) in AgentFlowPalette.dark.agents.enumerated() {
+            let onS1 = wcag(srgb(color), srgb(AgentFlowPalette.dark.s1))
+            let onBg = wcag(srgb(color), srgb(AgentFlowPalette.dark.bg))
+            XCTAssertGreaterThanOrEqual(onS1, 3.0, "dark.agents[\(index)] on s1 contrast \(onS1) < 3.0")
+            XCTAssertGreaterThanOrEqual(onBg, 3.0, "dark.agents[\(index)] on bg contrast \(onBg) < 3.0")
+        }
+        for (index, color) in AgentFlowPalette.light.agents.enumerated() {
+            let onS1 = wcag(srgb(color), srgb(AgentFlowPalette.light.s1))
+            let onBg = wcag(srgb(color), srgb(AgentFlowPalette.light.bg))
+            XCTAssertGreaterThanOrEqual(onS1, 4.5, "light.agents[\(index)] on s1 contrast \(onS1) < 4.5")
+            XCTAssertGreaterThanOrEqual(onBg, 3.0, "light.agents[\(index)] on bg contrast \(onBg) < 3.0")
+        }
     }
 }

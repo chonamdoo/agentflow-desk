@@ -36,11 +36,19 @@ final class E810MobileTokensAndShellTests: XCTestCase {
         XCTAssertEqual(hex(AgentFlowPalette.light.fg), "#231e30")
         XCTAssertEqual(hex(AgentFlowPalette.light.fg2), "#353044")
         XCTAssertEqual(hex(AgentFlowPalette.light.fg3), "#5f5a70")
+        XCTAssertEqual(hex(AgentFlowPalette.light.fg4), "#706c80")
+        XCTAssertEqual(hex(AgentFlowPalette.light.hl2), "#ffffff")
+        XCTAssertEqual(hex(AgentFlowPalette.light.stopBg), "#f6e2e4")
+        XCTAssertEqual(hex(AgentFlowPalette.light.stopFg), "#b91c22")
         XCTAssertEqual(hex(AgentFlowPalette.light.accent), "#6945aa")
         XCTAssertEqual(hex(AgentFlowPalette.light.action), "#6745bf")
         XCTAssertEqual(hex(AgentFlowPalette.light.actionInk), "#ffffff")
         XCTAssertEqual(hex(AgentFlowPalette.light.accentTint), "#e2d6fc")
         XCTAssertEqual(hex(AgentFlowPalette.light.accentTintInk), "#4c2e86")
+        XCTAssertEqual(
+            AgentFlowPalette.light.agents.map { hex($0) },
+            ["#00768f", "#6f49b5", "#9a5a10", "#ad3b67", "#375bb5", "#0d6e3b", "#6945aa"]
+        )
     }
 
     func testE810RadiusAndLayoutShellConstants() {

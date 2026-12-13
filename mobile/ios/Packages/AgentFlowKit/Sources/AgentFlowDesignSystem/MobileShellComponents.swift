@@ -63,6 +63,7 @@ public struct AgentFlowMobileHeader<Leading: View, Trailing: View>: View {
                     .foregroundStyle(palette.fg)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .accessibilityAddTraits(.isHeader)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
                         .font(AgentFlowFont.xxxs.weight(.regular))
@@ -117,5 +118,6 @@ public struct AgentFlowGroupedRowDivider: View {
             .fill(palette.line)
             .frame(height: 1)
             .padding(.leading, leadingInset)
+            .accessibilityHidden(true)
     }
 }

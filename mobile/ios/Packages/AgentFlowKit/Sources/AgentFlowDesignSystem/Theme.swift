@@ -93,7 +93,7 @@ public struct AgentFlowPalette: Sendable {
         fg3: Color(red: 177.0 / 255.0, green: 173.0 / 255.0, blue: 191.0 / 255.0),
         fg4: Color(red: 151.0 / 255.0, green: 147.0 / 255.0, blue: 166.0 / 255.0),
         hl: Color.white.opacity(0.05),
-        hl2: Color(red: 64.0 / 255.0, green: 51.0 / 255.0, blue: 89.0 / 255.0),
+        hl2: Color.white.opacity(0.09),
         line: Color(red: 57.0 / 255.0, green: 55.0 / 255.0, blue: 65.0 / 255.0),
         line2: Color(red: 69.0 / 255.0, green: 65.0 / 255.0, blue: 80.0 / 255.0),
         ember: Color(red: 239.0 / 255.0, green: 188.0 / 255.0, blue: 134.0 / 255.0),
@@ -142,9 +142,9 @@ public struct AgentFlowPalette: Sendable {
         fg: Color(red: 35.0 / 255.0, green: 30.0 / 255.0, blue: 48.0 / 255.0),
         fg2: Color(red: 53.0 / 255.0, green: 48.0 / 255.0, blue: 68.0 / 255.0),
         fg3: Color(red: 95.0 / 255.0, green: 90.0 / 255.0, blue: 112.0 / 255.0),
-        fg4: Color(red: 115.0 / 255.0, green: 112.0 / 255.0, blue: 131.0 / 255.0),
+        fg4: Color(red: 112.0 / 255.0, green: 108.0 / 255.0, blue: 128.0 / 255.0),
         hl: Color.white.opacity(0.90),
-        hl2: Color(red: 226.0 / 255.0, green: 214.0 / 255.0, blue: 252.0 / 255.0),
+        hl2: Color.white,
         line: Color(red: 222.0 / 255.0, green: 219.0 / 255.0, blue: 233.0 / 255.0),
         line2: Color(red: 207.0 / 255.0, green: 203.0 / 255.0, blue: 222.0 / 255.0),
         ember: Color(red: 154.0 / 255.0, green: 83.0 / 255.0, blue: 17.0 / 255.0),
@@ -158,7 +158,7 @@ public struct AgentFlowPalette: Sendable {
         actionInk: Color.white,
         userBubbleBg: Color(red: 72.0 / 255.0, green: 54.0 / 255.0, blue: 101.0 / 255.0),
         userBubbleFg: Color.white,
-        stopBg: Color(red: 185.0 / 255.0, green: 28.0 / 255.0, blue: 34.0 / 255.0).opacity(0.12),
+        stopBg: Color(red: 246.0 / 255.0, green: 226.0 / 255.0, blue: 228.0 / 255.0),
         stopFg: Color(red: 185.0 / 255.0, green: 28.0 / 255.0, blue: 34.0 / 255.0),
         running: Color(red: 0.0 / 255.0, green: 98.0 / 255.0, blue: 168.0 / 255.0),
         needs: Color(red: 129.0 / 255.0, green: 71.0 / 255.0, blue: 18.0 / 255.0),
@@ -174,11 +174,11 @@ public struct AgentFlowPalette: Sendable {
         diffDel: Color(red: 185.0 / 255.0, green: 28.0 / 255.0, blue: 34.0 / 255.0),
         ring: Color(red: 105.0 / 255.0, green: 69.0 / 255.0, blue: 170.0 / 255.0),
         agents: [
-            Color(red: 101.0 / 255.0, green: 204.0 / 255.0, blue: 223.0 / 255.0),
-            Color(red: 197.0 / 255.0, green: 162.0 / 255.0, blue: 255.0 / 255.0),
-            Color(red: 245.0 / 255.0, green: 184.0 / 255.0, blue: 117.0 / 255.0),
-            Color(red: 255.0 / 255.0, green: 159.0 / 255.0, blue: 186.0 / 255.0),
-            Color(red: 148.0 / 255.0, green: 173.0 / 255.0, blue: 255.0 / 255.0),
+            Color(red: 0.0 / 255.0, green: 118.0 / 255.0, blue: 143.0 / 255.0),
+            Color(red: 111.0 / 255.0, green: 73.0 / 255.0, blue: 181.0 / 255.0),
+            Color(red: 154.0 / 255.0, green: 90.0 / 255.0, blue: 16.0 / 255.0),
+            Color(red: 173.0 / 255.0, green: 59.0 / 255.0, blue: 103.0 / 255.0),
+            Color(red: 55.0 / 255.0, green: 91.0 / 255.0, blue: 181.0 / 255.0),
             Color(red: 13.0 / 255.0, green: 110.0 / 255.0, blue: 59.0 / 255.0),
             Color(red: 105.0 / 255.0, green: 69.0 / 255.0, blue: 170.0 / 255.0)
         ]
@@ -415,7 +415,14 @@ public struct DangerButtonStyle: ButtonStyle {
             .padding(.horizontal, 15)
             .padding(.vertical, AgentFlowSpace.u2)
             .frame(maxWidth: .infinity, minHeight: AgentFlowLayout.controlMinHeight)
-            .background(shape.fill(palette.stopBg.opacity(configuration.isPressed ? 0.85 : 1.0)))
+            .background(
+                ZStack {
+                    shape.fill(palette.stopBg)
+                    if configuration.isPressed {
+                        shape.fill(Color.black.opacity(colorScheme == .dark ? 0.16 : 0.06))
+                    }
+                }
+            )
             .overlay(shape.strokeBorder(palette.failed.opacity(0.32), lineWidth: 1))
             .opacity(isEnabled ? 1.0 : 0.36)
             .scaleEffect(configuration.isPressed && !reduceMotion ? AgentFlowMotion.pressScale : 1.0)
