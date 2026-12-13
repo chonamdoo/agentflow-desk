@@ -333,6 +333,7 @@ export function BotsPage({
   const effectiveSelectedBotId = selectedBotId || bots[0]?.botId || "";
   const {
     bundle: activeBundle,
+    loading: pageLoading,
     error: pageError,
     open: openPage,
     close: closePage,
@@ -1605,6 +1606,24 @@ export function BotsPage({
         ) : null}
 
         {pageError ? <p role="alert">{pageError}</p> : null}
+        {pageLoading && !activeBundle && !pageError ? (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="stored-page-loading"
+            className="flex items-center justify-between gap-3 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-4 py-3 text-xs text-muted-foreground"
+          >
+            <span>페이지를 불러오는 중...</span>
+            <button
+              type="button"
+              data-testid="close-page-viewer-btn"
+              onClick={closePage}
+              className="rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent"
+            >
+              Close Page Viewer
+            </button>
+          </div>
+        ) : null}
         {activeBundle ? (
           <div className="flex flex-col gap-2">
             <div className="flex justify-end">

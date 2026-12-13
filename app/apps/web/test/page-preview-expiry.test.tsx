@@ -480,4 +480,81 @@ describe("page preview dual-clock expiry monitor and hook", () => {
     });
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it("exposes loading=true while pending and transitions cleanly to resolved", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    let resolveFetch!: (res: Response) => void;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+
+    const { result, unmount } = renderHook(() => usePagePreview("bot:bot-chief"), { wrapper });
+    expect(result.current.loading).toBe(false);
+    expect(result.current.bundle).toBeNull();
+
+    act(() => {
+      result.current.open("bot-chief", "page-exp-1");
+    });
+    expect(result.current.loading).toBe(true);
+    expect(result.current.bundle).toBeNull();
+    expect(result.current.error).toBeUndefined();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveFetch(makePageResponse(makeBundle(), 1_700_000_000_000, null));
+      await Promise.resolve();
+    });
+
+    expect(result.current.loading).toBe(false);
+    expect(result.current.bundle?.pageId).toBe("page-exp-1");
+    expect(result.current.error).toBeUndefined();
+    unmount();
+  });
+
+  it("clears loading immediately when close() is called while fetch is pending", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    let resolveFetch!: (res: Response) => void;
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+
+    const { result, unmount } = renderHook(() => usePagePreview("bot:bot-chief"), { wrapper });
+
+    act(() => {
+      result.current.open("bot-chief", "page-exp-1");
+    });
+    expect(result.current.loading).toBe(true);
+
+    act(() => {
+      result.current.close();
+    });
+    expect(result.current.loading).toBe(false);
+    expect(result.current.bundle).toBeNull();
+
+    await act(async () => {
+      resolveFetch(makePageResponse(makeBundle(), 1_700_000_000_000, null));
+      await Promise.resolve();
+    });
+    expect(result.current.loading).toBe(false);
+    expect(result.current.bundle).toBeNull();
+    unmount();
+  });
 });
