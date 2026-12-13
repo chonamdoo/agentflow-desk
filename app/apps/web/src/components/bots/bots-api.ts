@@ -386,8 +386,17 @@ export function normalizeBotWriteMode(value: unknown): BotWriteMode {
   return value === "workspace_write" ? "workspace_write" : "read_only";
 }
 
-function mapBotStateToStatus(state: string): BotRosterItem["status"] {
-  if (state === "paused" || state === "archived" || state === "estopped") {
+export function isArchivedBotState(state: string | null | undefined): boolean {
+  return typeof state === "string" && state.trim().toLowerCase() === "archived";
+}
+
+export function filterActiveApiBots(rows: readonly BotApiSummaryRow[]): BotApiSummaryRow[] {
+  return rows.filter((row) => !isArchivedBotState(row.state));
+}
+
+export function mapBotStateToStatus(state: string): BotRosterItem["status"] {
+  const normalized = state.trim().toLowerCase();
+  if (normalized === "paused" || normalized === "estopped") {
     return "paused";
   }
   return "idle";
@@ -438,6 +447,10 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
     vaultCredentialRefs: [],
     usageSummary: { tokens24h: 0, costUsd24h: 0 },
   };
+}
+
+export function mapApiBotsToRosterItems(rows: readonly BotApiSummaryRow[]): BotRosterItem[] {
+  return filterActiveApiBots(rows).map(mapApiBotToRosterItem);
 }
 
 export function mergeBotDetailIntoRosterItem(
@@ -710,7 +723,7 @@ export async function fetchBotsInitialHydration(
 
   return {
     status: statusRaw,
-    bots: Array.isArray(botsRaw?.bots) ? botsRaw.bots : null,
+    bots: Array.isArray(botsRaw?.bots) ? filterActiveApiBots(botsRaw.bots) : null,
     needsYouCards: Array.isArray(approvalsRaw?.cards) ? approvalsRaw.cards : null,
     packs: Array.isArray(packsRaw?.packs) ? packsRaw.packs : null,
     rooms: Array.isArray(roomsRaw?.rooms)
@@ -735,8 +748,13 @@ export async function fetchBotScopedData(
     fetchJsonOptional<{ entries?: BotLibraryEntry[] }>(`/api/bots/${encodedId}/library`, signal),
   ]);
 
+  const activeDetail =
+    detail && typeof detail.bot?.botId === "string" && !isArchivedBotState(detail.bot.state)
+      ? detail
+      : null;
+
   return {
-    detail: detail && typeof detail.bot?.botId === "string" ? detail : null,
+    detail: activeDetail,
     library: Array.isArray(libraryRes?.entries) ? libraryRes.entries : null,
   };
 }

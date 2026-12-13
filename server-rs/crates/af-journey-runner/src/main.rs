@@ -17,6 +17,14 @@ use af_journey_runner::schema::{
     JourneySpec, parse_and_validate_journey, validate_schema_document,
 };
 use af_journey_runner::self_test::run_class_a_self_tests;
+use af_journey_runner::state_model::{
+    EXIT_CODE_DIFFERENT_FAILURE, EXIT_CODE_FAILURE_OR_REPRODUCED, EXIT_CODE_FLAKY_PASS,
+    EXIT_CODE_HARNESS_OR_CONTRACT, EXIT_CODE_SIGNATURE_REJECTED, EXIT_CODE_TRUSTED_PASS,
+    EvidenceAuthority, GeneratorConfig, GuardControl, ModelProvider, ProvenanceSigningKey,
+    ReplayBuildPolicy, ReplayExecutionOptions, ReplayVerdict, RuntimeBuildContext,
+    StateModelRunReport, execute_and_shrink_real_server_with_key, parse_surface,
+    redact_text_with_key, replay_counterexample_with_options,
+};
 use serde_json::json;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -28,11 +36,22 @@ struct CliOpts {
     mig: Option<PathBuf>,
     strict_ui: bool,
     cache_dir: Option<PathBuf>,
+    expected_commit: Option<String>,
     serve_l2: bool,
     exit_stdin: bool,
     expect_fail: bool,
     cold_runs: usize,
     warm_requests: usize,
+    seed: u64,
+    surface: String,
+    provider: String,
+    length: usize,
+    commit_sha: Option<String>,
+    build_id: Option<String>,
+    class_b_off: bool,
+    artifact_dir: Option<PathBuf>,
+    replay: Option<PathBuf>,
+    allow_cross_build_fix_verification: bool,
 }
 
 fn flag_val<'a>(args: &'a [String], i: &mut usize, name: &str) -> Result<&'a str, String> {
@@ -45,11 +64,24 @@ fn flag_val<'a>(args: &'a [String], i: &mut usize, name: &str) -> Result<&'a str
     Ok(v.as_str())
 }
 
+fn parse_seed(raw: &str) -> Result<u64, String> {
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|_| format!("invalid --seed: {raw}"))
+    } else {
+        raw.parse::<u64>()
+            .map_err(|_| format!("invalid --seed: {raw}"))
+    }
+}
+
 fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
     let mut o = CliOpts {
         tier: "fake".into(),
         cold_runs: 5,
         warm_requests: 50,
+        seed: 0x855,
+        surface: "web".into(),
+        provider: "claude".into(),
+        length: 6,
         ..CliOpts::default()
     };
     let (mut pos, mut i) = (Vec::new(), 0);
@@ -61,7 +93,9 @@ fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
             "--migrations-dir" if cmd != "validate" => {
                 o.mig = Some(flag_val(args, &mut i, "--migrations-dir")?.into())
             }
-            "--dir" if cmd != "self-test" => o.dir = Some(flag_val(args, &mut i, "--dir")?.into()),
+            "--dir" if !matches!(cmd, "self-test" | "state-model") => {
+                o.dir = Some(flag_val(args, &mut i, "--dir")?.into())
+            }
             "--tier" if cmd == "run" => o.tier = flag_val(args, &mut i, "--tier")?.into(),
             "--only" if cmd == "run" => o.only = Some(flag_val(args, &mut i, "--only")?.into()),
             "--strict-replay" | "--strict-cache" if cmd == "run" => {
@@ -70,6 +104,9 @@ fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
             }
             "--cache-dir" if cmd == "run" => {
                 o.cache_dir = Some(flag_val(args, &mut i, "--cache-dir")?.into())
+            }
+            "--expected-commit" if cmd == "run" => {
+                o.expected_commit = Some(flag_val(args, &mut i, "--expected-commit")?.into())
             }
             "--serve-for-l2" if cmd == "run" => {
                 o.serve_l2 = true;
@@ -95,6 +132,43 @@ fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --warm-requests: {raw}"))?;
             }
+            "--seed" if cmd == "state-model" => {
+                o.seed = parse_seed(flag_val(args, &mut i, "--seed")?)?;
+            }
+            "--surface" if cmd == "state-model" => {
+                o.surface = flag_val(args, &mut i, "--surface")?.into();
+            }
+            "--provider" if cmd == "state-model" => {
+                o.provider = flag_val(args, &mut i, "--provider")?.into();
+            }
+            "--length" if cmd == "state-model" => {
+                let raw = flag_val(args, &mut i, "--length")?;
+                o.length = raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n > 0 && *n <= 64)
+                    .ok_or_else(|| format!("invalid --length: {raw}"))?;
+            }
+            "--commit-sha" if cmd == "state-model" => {
+                o.commit_sha = Some(flag_val(args, &mut i, "--commit-sha")?.into());
+            }
+            "--build-id" if cmd == "state-model" => {
+                o.build_id = Some(flag_val(args, &mut i, "--build-id")?.into());
+            }
+            "--class-b-off" if cmd == "state-model" => {
+                o.class_b_off = true;
+                i += 1;
+            }
+            "--artifact-dir" if cmd == "state-model" => {
+                o.artifact_dir = Some(flag_val(args, &mut i, "--artifact-dir")?.into());
+            }
+            "--replay" if cmd == "state-model" => {
+                o.replay = Some(flag_val(args, &mut i, "--replay")?.into());
+            }
+            "--allow-cross-build-fix-verification" if cmd == "state-model" => {
+                o.allow_cross_build_fix_verification = true;
+                i += 1;
+            }
             other if other.starts_with('-') => return Err(format!("unexpected argument: {other}")),
             other => {
                 pos.push(PathBuf::from(other));
@@ -110,8 +184,12 @@ fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
     }
     if o.strict_ui && (o.expect_fail || o.serve_l2 || o.exit_stdin)
         || o.cache_dir.is_some() && o.serve_l2
+        || o.expected_commit.is_some() && !o.strict_ui
     {
         return Err("incompatible UI replay flags".into());
+    }
+    if o.allow_cross_build_fix_verification && o.replay.is_none() {
+        return Err("--allow-cross-build-fix-verification requires --replay".into());
     }
     if cmd == "validate" {
         o.dir = pos.into_iter().next().or(o.dir);
@@ -215,9 +293,10 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
                     {
                         continue;
                     }
-                    match af_journey_runner::ui_core::replay::strict_journey(
+                    match af_journey_runner::ui_core::replay::strict_journey_for_build(
                         &spec,
                         &cache_for(&file),
+                        o.expected_commit.as_deref(),
                     )
                     .await
                     {
@@ -348,6 +427,198 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
             );
             Ok(ExitCode::SUCCESS)
         }
+        "state-model" => {
+            let signing_key = match ProvenanceSigningKey::try_from_env() {
+                Ok(key) => key,
+                Err(err) => {
+                    eprintln!("ERROR: {}", redact_text_with_key(&err.to_string(), None));
+                    return Ok(ExitCode::from(err.exit_code()));
+                }
+            };
+            let paths = match resolve_default_paths(o.srv.as_deref(), o.mig.as_deref()) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!(
+                        "ERROR: {}",
+                        redact_text_with_key(&err, signing_key.as_ref())
+                    );
+                    return Ok(ExitCode::from(EXIT_CODE_HARNESS_OR_CONTRACT));
+                }
+            };
+            let build = match RuntimeBuildContext::from_runtime(
+                &paths,
+                o.commit_sha.as_deref(),
+                o.build_id.as_deref(),
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!(
+                        "ERROR: {}",
+                        redact_text_with_key(&err, signing_key.as_ref())
+                    );
+                    return Ok(ExitCode::from(EXIT_CODE_HARNESS_OR_CONTRACT));
+                }
+            };
+            if let Some(replay_path) = o.replay {
+                let policy = if o.allow_cross_build_fix_verification {
+                    ReplayBuildPolicy::AllowCrossBuildFixVerification
+                } else {
+                    ReplayBuildPolicy::SameBuildOnly
+                };
+                let verdict = match replay_counterexample_with_options(
+                    &replay_path,
+                    &build,
+                    &paths,
+                    ReplayExecutionOptions {
+                        policy,
+                        class_b_off: o.class_b_off,
+                        guard: GuardControl::Enforced,
+                        signing_key: signing_key.as_ref(),
+                    },
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        eprintln!(
+                            "ERROR: {}",
+                            redact_text_with_key(&err.to_string(), signing_key.as_ref())
+                        );
+                        return Ok(ExitCode::from(err.exit_code()));
+                    }
+                };
+                let code = match &verdict {
+                    ReplayVerdict::FixedPass {
+                        authority: EvidenceAuthority::ClassARunner,
+                        keyed_hmac_verified: true,
+                        same_server_binary: false,
+                        ..
+                    } => match signing_key
+                        .as_ref()
+                        .map(|k| verdict.verify_current_run_mac(k))
+                    {
+                        Some(Ok(())) => ExitCode::from(EXIT_CODE_TRUSTED_PASS),
+                        Some(Err(err)) => {
+                            eprintln!(
+                                "ERROR: {}",
+                                redact_text_with_key(&err.to_string(), signing_key.as_ref())
+                            );
+                            return Ok(ExitCode::from(err.exit_code()));
+                        }
+                        None => ExitCode::from(EXIT_CODE_SIGNATURE_REJECTED),
+                    },
+                    ReplayVerdict::FixedPass { .. } => ExitCode::from(EXIT_CODE_SIGNATURE_REJECTED),
+                    ReplayVerdict::Reproduced { .. } => {
+                        ExitCode::from(EXIT_CODE_FAILURE_OR_REPRODUCED)
+                    }
+                    ReplayVerdict::HarnessError { error } => {
+                        eprintln!(
+                            "ERROR: {}",
+                            redact_text_with_key(error, signing_key.as_ref())
+                        );
+                        return Ok(ExitCode::from(EXIT_CODE_HARNESS_OR_CONTRACT));
+                    }
+                    ReplayVerdict::DifferentFailure { .. } => {
+                        ExitCode::from(EXIT_CODE_DIFFERENT_FAILURE)
+                    }
+                    ReplayVerdict::FlakyPass { .. } => ExitCode::from(EXIT_CODE_FLAKY_PASS),
+                };
+                let raw = match serde_json::to_string(&verdict) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!(
+                            "ERROR: {}",
+                            redact_text_with_key(&err.to_string(), signing_key.as_ref())
+                        );
+                        return Ok(ExitCode::from(EXIT_CODE_HARNESS_OR_CONTRACT));
+                    }
+                };
+                println!("{}", redact_text_with_key(&raw, signing_key.as_ref()));
+                return Ok(code);
+            }
+            let surface = match parse_surface(&o.surface) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!(
+                        "ERROR: {}",
+                        redact_text_with_key(&err, signing_key.as_ref())
+                    );
+                    return Ok(ExitCode::from(EXIT_CODE_HARNESS_OR_CONTRACT));
+                }
+            };
+            let provider = match ModelProvider::parse(&o.provider) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!(
+                        "ERROR: {}",
+                        redact_text_with_key(&err, signing_key.as_ref())
+                    );
+                    return Ok(ExitCode::from(EXIT_CODE_HARNESS_OR_CONTRACT));
+                }
+            };
+            let cfg = GeneratorConfig {
+                seed: o.seed,
+                surface,
+                provider,
+                length: o.length,
+                build,
+                class_b_off: o.class_b_off,
+            };
+            let report = match execute_and_shrink_real_server_with_key(
+                &cfg,
+                GuardControl::Enforced,
+                &paths,
+                o.artifact_dir.as_deref(),
+                signing_key.as_ref(),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!(
+                        "ERROR: {}",
+                        redact_text_with_key(&err.to_string(), signing_key.as_ref())
+                    );
+                    return Ok(ExitCode::from(err.exit_code()));
+                }
+            };
+            let code = match &report {
+                StateModelRunReport::Passed {
+                    authority: EvidenceAuthority::ClassARunner,
+                    keyed_hmac_verified: true,
+                    ..
+                } => match signing_key
+                    .as_ref()
+                    .map(|k| report.verify_current_run_mac(k))
+                {
+                    Some(Ok(())) => ExitCode::from(EXIT_CODE_TRUSTED_PASS),
+                    Some(Err(err)) => {
+                        eprintln!(
+                            "ERROR: {}",
+                            redact_text_with_key(&err.to_string(), signing_key.as_ref())
+                        );
+                        return Ok(ExitCode::from(err.exit_code()));
+                    }
+                    None => ExitCode::from(EXIT_CODE_SIGNATURE_REJECTED),
+                },
+                StateModelRunReport::Passed { .. } => ExitCode::from(EXIT_CODE_SIGNATURE_REJECTED),
+                StateModelRunReport::Failed { .. } => {
+                    ExitCode::from(EXIT_CODE_FAILURE_OR_REPRODUCED)
+                }
+            };
+            let raw = match serde_json::to_string(&report) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!(
+                        "ERROR: {}",
+                        redact_text_with_key(&err.to_string(), signing_key.as_ref())
+                    );
+                    return Ok(ExitCode::from(EXIT_CODE_HARNESS_OR_CONTRACT));
+                }
+            };
+            println!("{}", redact_text_with_key(&raw, signing_key.as_ref()));
+            Ok(code)
+        }
         _ => Err(format!("unknown command: {cmd}")),
     }
 }
@@ -355,7 +626,9 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
-        eprintln!("Usage: af-journey-runner <run|self-test|validate|bench-server> [args...]");
+        eprintln!(
+            "Usage: af-journey-runner <run|self-test|validate|bench-server|state-model> [args...]"
+        );
         return ExitCode::from(2);
     };
     if cmd == "fake-cli" {
@@ -368,32 +641,46 @@ fn main() -> ExitCode {
         return ExitCode::from(u8::try_from(run_fake_gh_main(rest)).unwrap_or(1));
     }
     if matches!(cmd.as_str(), "-h" | "--help") {
-        println!("Usage: af-journey-runner <run|self-test|validate|bench-server> [args...]");
+        println!(
+            "Usage: af-journey-runner <run|self-test|validate|bench-server|state-model> [args...]"
+        );
         return ExitCode::SUCCESS;
     }
+    let env_key = ProvenanceSigningKey::try_from_env().ok().flatten();
     if !matches!(
         cmd.as_str(),
-        "self-test" | "validate" | "run" | "bench-server"
+        "self-test" | "validate" | "run" | "bench-server" | "state-model"
     ) {
-        eprintln!("ERROR: unknown command: {cmd}");
+        eprintln!(
+            "ERROR: unknown command: {}",
+            redact_text_with_key(cmd, env_key.as_ref())
+        );
         return ExitCode::from(1);
     }
     let opts = match parse_cli(cmd, rest) {
         Ok(v) => v,
         Err(err) => {
-            eprintln!("ERROR: {err}");
+            eprintln!("ERROR: {}", redact_text_with_key(&err, env_key.as_ref()));
             return ExitCode::from(2);
         }
     };
     let expect_fail = opts.expect_fail;
     let Ok(rt) = tokio::runtime::Runtime::new() else {
-        return ExitCode::from(if expect_fail { 2 } else { 1 });
+        return ExitCode::from(if expect_fail || cmd == "state-model" {
+            2
+        } else {
+            1
+        });
     };
     match rt.block_on(execute(cmd, opts)) {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("ERROR: {err}");
-            ExitCode::from(if expect_fail { 2 } else { 1 })
+            eprintln!("ERROR: {}", redact_text_with_key(&err, env_key.as_ref()));
+            ExitCode::from(if expect_fail || cmd == "state-model" {
+                2
+            } else {
+                1
+            })
         }
     }
 }
@@ -454,5 +741,37 @@ mod tests {
             default_dir_for_run(Some(custom.clone()), true).expect("custom"),
             custom
         );
+
+        let sm = parse_cli(
+            "state-model",
+            &v(&[
+                "--seed",
+                "0x855",
+                "--surface",
+                "gpui",
+                "--provider",
+                "codex",
+                "--length",
+                "8",
+                "--class-b-off",
+                "--build-id",
+                "build-855",
+            ]),
+        )
+        .expect("state-model");
+        assert_eq!(sm.seed, 0x855);
+        assert_eq!(sm.surface, "gpui");
+        assert_eq!(sm.provider, "codex");
+        assert_eq!(sm.length, 8);
+        assert!(sm.class_b_off);
+        assert_eq!(sm.build_id.as_deref(), Some("build-855"));
+        assert!(sm.commit_sha.is_none());
+        assert!(parse_cli("run", &v(&["--expected-commit", &"a".repeat(40)])).is_err());
+        let strict_build = parse_cli(
+            "run",
+            &v(&["--strict-replay", "--expected-commit", &"a".repeat(40)]),
+        )
+        .expect("strict build");
+        assert_eq!(strict_build.expected_commit, Some("a".repeat(40)));
     }
 }

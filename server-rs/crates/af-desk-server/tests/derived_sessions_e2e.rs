@@ -1357,3 +1357,509 @@ async fn disabled_class_b_omits_project_learnings_at_provider_entry() {
     );
     harness.shutdown().await;
 }
+
+fn count_derived_branches(repo_dir: &Path) -> usize {
+    let out = run_git_sync(repo_dir, &["branch", "--list", "codeden/*"]);
+    out.lines().filter(|line| !line.trim().is_empty()).count()
+}
+
+fn count_derived_worktrees(data_dir: &Path) -> usize {
+    let derived_dir = data_dir
+        .parent()
+        .expect("data parent")
+        .join(format!(
+            "{}-workspaces",
+            data_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("data dir name")
+        ))
+        .join("derived");
+    fs::read_dir(derived_dir)
+        .map(|entries| entries.flatten().count())
+        .unwrap_or(0)
+}
+
+fn install_fake_agy_acp_cli(harness: &DerivedHarness) {
+    let bin_path = harness
+        .bin_dir
+        .join(SupportedProvider::Agy.descriptor().binary_name);
+    let root_str = harness.root.display();
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" >> "{root_str}/agy-calls"
+if [ "${{1:-}}" = "acp" ]; then
+  while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+        ;;
+      *'"method":"session/new"'*)
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-c56-1","modes":{{"availableModes":[{{"id":"code","name":"Code"}},{{"id":"plan","name":"Plan"}}]}},"configOptions":[{{"id":"mode","type":"select","options":[{{"value":"code"}},{{"value":"plan"}}]}}]}}}}\n' "$id"
+        ;;
+      *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+        ;;
+      *'"method":"session/prompt"'*)
+        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-c56-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"AGY_C56_OK"}}}}}}}}\n'
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+        ;;
+    esac
+  done
+  exit 0
+fi
+printf '{{"type":"result","result":"AGY_C56_OK"}}\n'
+"#
+    );
+    fs::write(&bin_path, script).expect("write fake agy");
+    fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).expect("chmod fake agy");
+}
+
+#[tokio::test]
+async fn c56_derived_handoff_and_review_enforce_permissions_lifecycle_and_zero_side_effects_across_providers()
+ {
+    let harness = DerivedHarness::start("c56-lifecycle").await;
+    harness.install_provider(SupportedProvider::Codex);
+    harness.install_provider(SupportedProvider::Claude);
+    install_fake_agy_acp_cli(&harness);
+    init_git_repo(&harness.repo_dir);
+
+    let (st, proj) = harness
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "c56-demo", "path": harness.repo_dir })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st, ro_resp) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "role": "agent",
+                "provider": "codex",
+                "autonomy": "read_only",
+                "purpose": "Read-only investigation",
+                "cwd": harness.repo_dir,
+                "input": { "text": "Inspect repository read-only" },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{ro_resp}");
+    let ro_sid = ro_resp["sessionId"]
+        .as_str()
+        .expect("ro session id")
+        .to_string();
+    let _ = wait_for_session_idle(&harness, &ro_sid).await;
+
+    for target in ["claude", "codex"] {
+        let (st, ho) = harness
+            .call(
+                Method::POST,
+                &format!("/api/sessions/{ro_sid}/handoff"),
+                Some(json!({ "provider": target, "note": "Continue read-only audit" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{target}: {ho}");
+        let child_id = ho["sessionId"].as_str().expect("child id");
+        let child = wait_for_session_idle(&harness, child_id).await;
+        assert_eq!(child["provider"], target);
+        assert_eq!(child["autonomy"], "read_only");
+    }
+
+    let branches_before = count_derived_branches(&harness.repo_dir);
+    let worktrees_before = count_derived_worktrees(&harness.data_dir);
+    let (_, snap_before) = harness.call(Method::GET, "/api/snapshot", None).await;
+    let sessions_before = snap_before["sessions"].as_array().expect("sessions").len();
+
+    let (st, agy_ro_ho) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{ro_sid}/handoff"),
+            Some(json!({ "provider": "agy", "note": "Must not escalate to supervised" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{agy_ro_ho}");
+    assert_eq!(agy_ro_ho["error"]["code"], "capability_unavailable");
+    assert_eq!(agy_ro_ho["error"]["capability"], "providers.agy_read_only");
+    assert_eq!(count_derived_branches(&harness.repo_dir), branches_before);
+    assert_eq!(count_derived_worktrees(&harness.data_dir), worktrees_before);
+    assert!(!harness.root.join("agy-calls").exists());
+    let (_, snap_after) = harness.call(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(
+        snap_after["sessions"].as_array().expect("sessions").len(),
+        sessions_before
+    );
+
+    let (st, plan_resp) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "role": "agent",
+                "provider": "codex",
+                "autonomy": "supervised",
+                "planMode": true,
+                "purpose": "Plan-only design",
+                "cwd": harness.repo_dir,
+                "input": { "text": "Draft plan without writes" },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{plan_resp}");
+    let plan_sid = plan_resp["sessionId"]
+        .as_str()
+        .expect("plan session id")
+        .to_string();
+    let _ = wait_for_session_idle(&harness, &plan_sid).await;
+
+    let (st, plan_claude_ho) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{plan_sid}/handoff"),
+            Some(json!({ "provider": "claude", "note": "Keep plan read-only" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{plan_claude_ho}");
+    let plan_child = wait_for_session_idle(
+        &harness,
+        plan_claude_ho["sessionId"].as_str().expect("plan child id"),
+    )
+    .await;
+    assert_eq!(plan_child["autonomy"], "read_only");
+
+    let branches_before_plan_agy = count_derived_branches(&harness.repo_dir);
+    let worktrees_before_plan_agy = count_derived_worktrees(&harness.data_dir);
+    let (st, plan_agy_ho) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{plan_sid}/handoff"),
+            Some(json!({ "provider": "agy" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{plan_agy_ho}");
+    assert_eq!(plan_agy_ho["error"]["code"], "capability_unavailable");
+    assert_eq!(
+        count_derived_branches(&harness.repo_dir),
+        branches_before_plan_agy
+    );
+    assert_eq!(
+        count_derived_worktrees(&harness.data_dir),
+        worktrees_before_plan_agy
+    );
+    assert!(!harness.root.join("agy-calls").exists());
+
+    let (st, writable_resp) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "role": "agent",
+                "provider": "codex",
+                "autonomy": "supervised",
+                "purpose": "Writable parent work",
+                "cwd": harness.repo_dir,
+                "input": { "text": "Initial implementation turn" },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{writable_resp}");
+    let parent_sid = writable_resp["sessionId"]
+        .as_str()
+        .expect("parent sid")
+        .to_string();
+    let _ = wait_for_session_idle(&harness, &parent_sid).await;
+
+    let (st, agy_writable_ho) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{parent_sid}/handoff"),
+            Some(json!({ "provider": "agy", "note": "Writable agy control handoff" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{agy_writable_ho}");
+    let agy_child = wait_for_session_idle(
+        &harness,
+        agy_writable_ho["sessionId"].as_str().expect("agy child id"),
+    )
+    .await;
+    assert_eq!(agy_child["provider"], "agy");
+    assert_eq!(agy_child["autonomy"], "supervised");
+    assert!(harness.root.join("agy-calls").exists());
+
+    let db = Arc::clone(harness.server().state().db.as_ref().expect("server db"));
+    db.set_estop(true).expect("enable estop");
+    let branches_before_estop = count_derived_branches(&harness.repo_dir);
+    let worktrees_before_estop = count_derived_worktrees(&harness.data_dir);
+    for target in ["claude", "codex", "agy"] {
+        let (st, estop_err) = harness
+            .call(
+                Method::POST,
+                &format!("/api/sessions/{parent_sid}/handoff"),
+                Some(json!({ "provider": target })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{target}: {estop_err}");
+        assert_eq!(estop_err["error"]["code"], "estop_active");
+    }
+    assert_eq!(
+        count_derived_branches(&harness.repo_dir),
+        branches_before_estop
+    );
+    assert_eq!(
+        count_derived_worktrees(&harness.data_dir),
+        worktrees_before_estop
+    );
+    db.set_estop(false).expect("clear estop");
+
+    let (st, detached_resp) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{parent_sid}/handoff"),
+            Some(json!({ "provider": "claude", "note": "fixture-held-review detached job" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detached_resp}");
+    let detached_id = detached_resp["sessionId"]
+        .as_str()
+        .expect("detached id")
+        .to_string();
+
+    let (st, parent_followup) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{parent_sid}/messages"),
+            Some(json!({ "text": "HOLD_RESTORE_TEST parent follow-up" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{parent_followup}");
+    let hold_flag = harness.root.join("holding");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !hold_flag.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("parent follow-up holding");
+
+    let branches_during_parent = count_derived_branches(&harness.repo_dir);
+    let worktrees_during_parent = count_derived_worktrees(&harness.data_dir);
+    for action in ["handoff", "review"] {
+        let (st, busy_err) = harness
+            .call(
+                Method::POST,
+                &format!("/api/sessions/{parent_sid}/{action}"),
+                Some(json!({ "provider": "claude" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{action}: {busy_err}");
+        assert_eq!(busy_err["error"]["code"], "turn_running");
+    }
+    assert_eq!(
+        count_derived_branches(&harness.repo_dir),
+        branches_during_parent
+    );
+    assert_eq!(
+        count_derived_worktrees(&harness.data_dir),
+        worktrees_during_parent
+    );
+
+    let (st, interrupted) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{parent_sid}/interrupt"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{interrupted}");
+    let _ = wait_for_session_idle(&harness, &parent_sid).await;
+
+    let (st, archived) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{parent_sid}/archive"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{archived}");
+
+    let branches_after_archive = count_derived_branches(&harness.repo_dir);
+    let worktrees_after_archive = count_derived_worktrees(&harness.data_dir);
+    for action in ["handoff", "review"] {
+        let (st, arch_err) = harness
+            .call(
+                Method::POST,
+                &format!("/api/sessions/{parent_sid}/{action}"),
+                Some(json!({ "provider": "claude" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{action}: {arch_err}");
+        assert_eq!(arch_err["error"]["code"], "session_archived");
+    }
+    fs::write(
+        harness.repo_dir.join("src/lib.rs"),
+        "pub fn v() -> i32 { 77 }\n",
+    )
+    .expect("modify parent file");
+    let (st, arch_restore) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{parent_sid}/restore"),
+            Some(json!({ "index": 0 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{arch_restore}");
+    assert_eq!(arch_restore["error"]["code"], "session_archived");
+    assert_eq!(
+        fs::read_to_string(harness.repo_dir.join("src/lib.rs")).expect("read parent file"),
+        "pub fn v() -> i32 { 77 }\n"
+    );
+    assert_eq!(
+        count_derived_branches(&harness.repo_dir),
+        branches_after_archive
+    );
+    assert_eq!(
+        count_derived_worktrees(&harness.data_dir),
+        worktrees_after_archive
+    );
+
+    fs::write(harness.root.join("release-review"), b"go").expect("release detached handoff");
+    let detached_settled = wait_for_session_idle(&harness, &detached_id).await;
+    assert_eq!(detached_settled["status"], "idle");
+    assert_eq!(detached_settled["autonomy"], "supervised");
+    let detached_wt = PathBuf::from(
+        detached_settled["worktreePath"]
+            .as_str()
+            .expect("detached worktree"),
+    );
+    assert!(detached_wt.is_dir());
+    let detached_snap = db
+        .load_derived_source_snapshot(&detached_id)
+        .expect("detached snapshot");
+    assert_eq!(
+        detached_snap.last_turn.as_ref().map(|t| t.status.as_str()),
+        Some("completed")
+    );
+
+    let detached_file = detached_wt.join("src/lib.rs");
+    fs::write(&detached_file, "pub fn v() -> i32 { 88 }\n").expect("edit detached file");
+    db.with_write_tx(|tx| {
+        tx.execute(
+            "UPDATE sessions SET worktree_removed_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+            af_desk_db::rusqlite::params![detached_id],
+        )?;
+        Ok(())
+    })
+    .expect("mark worktree removed");
+    let (st, removed_wt_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{detached_id}/restore"),
+            Some(json!({ "index": 0 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{removed_wt_err}");
+    assert_eq!(removed_wt_err["error"]["code"], "worktree_removed");
+    assert_eq!(
+        fs::read_to_string(&detached_file).expect("read detached file"),
+        "pub fn v() -> i32 { 88 }\n"
+    );
+
+    let _ = fs::remove_file(harness.root.join("release-review"));
+    let (st, rev_src_resp) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "role": "agent",
+                "provider": "codex",
+                "autonomy": "supervised",
+                "purpose": "Review continuity source",
+                "cwd": harness.repo_dir,
+                "input": { "text": "Prepare patch for review" },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{rev_src_resp}");
+    let rev_src_id = rev_src_resp["sessionId"]
+        .as_str()
+        .expect("rev src id")
+        .to_string();
+    let _ = wait_for_session_idle(&harness, &rev_src_id).await;
+
+    let (st, r1_resp) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{rev_src_id}/review"),
+            Some(json!({ "provider": "claude", "focus": "Round 1 check" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{r1_resp}");
+    let r1_id = r1_resp["sessionId"].as_str().expect("r1 id").to_string();
+    let _ = wait_for_session_idle(&harness, &r1_id).await;
+
+    let (st, r1_agy_ho) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{r1_id}/handoff"),
+            Some(json!({ "provider": "agy" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{r1_agy_ho}");
+    assert_eq!(r1_agy_ho["error"]["code"], "capability_unavailable");
+
+    let (st, r1_followup) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{r1_id}/messages"),
+            Some(json!({ "text": "fixture-held-review follow-up to abort" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{r1_followup}");
+    let (st, r1_int) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{r1_id}/interrupt"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{r1_int}");
+    let _ = wait_for_session_idle(&harness, &r1_id).await;
+
+    let (st, r2_resp) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{rev_src_id}/review"),
+            Some(json!({ "provider": "claude", "focus": "Round 2 check" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{r2_resp}");
+    let r2_id = r2_resp["sessionId"].as_str().expect("r2 id").to_string();
+    let _ = wait_for_session_idle(&harness, &r2_id).await;
+    let r2_snap = db.load_derived_source_snapshot(&r2_id).expect("r2 snap");
+    let r2_brief = r2_snap
+        .root_items
+        .iter()
+        .find(|i| i["kind"] == "user_message")
+        .expect("r2 brief")["input"]["text"]
+        .as_str()
+        .expect("r2 brief text");
+    assert!(
+        r2_brief.contains("Round 2 of 3"),
+        "interrupted follow-up on R1 must not reset review round counter: {r2_brief}"
+    );
+
+    harness.shutdown().await;
+}

@@ -1,4 +1,4 @@
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::channel_pairings::ct_eq_hex_64;
@@ -106,6 +106,104 @@ fn insert_intent_row(
     Ok(new_id)
 }
 
+fn live_policy_epoch_on_conn(conn: &rusqlite::Connection) -> Result<i64, DbError> {
+    let bot_epoch_delta: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(CASE WHEN policy_epoch > 1 THEN policy_epoch - 1 ELSE 0 END), 0) FROM bots",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?
+        .max(0);
+    let estop_epoch = crate::write_bots::estop_epoch_on_conn(conn)?.max(0);
+    Ok(1i64
+        .saturating_add(bot_epoch_delta)
+        .saturating_add(estop_epoch))
+}
+
+fn ensure_estop_inactive_on_conn(conn: &rusqlite::Connection) -> Result<(), DbError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = 'estop' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if raw
+        .as_deref()
+        .is_some_and(|v| matches!(v, "1" | "true" | "on"))
+    {
+        return Err(DbError::Forbidden {
+            code: "estop_active",
+            message: "Emergency stop is active; pack install is blocked".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn has_consumed_approval_for_intent(
+    conn: &rusqlite::Connection,
+    intent_id: &str,
+) -> Result<bool, DbError> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM owner_install_approvals \
+             WHERE intent_id = ?1 AND status = 'consumed' LIMIT 1",
+            params![intent_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn provisioned_bot_is_active(
+    conn: &rusqlite::Connection,
+    bot_id: Option<&str>,
+) -> Result<bool, DbError> {
+    let Some(bid) = bot_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    let state: Option<String> = conn
+        .query_row(
+            "SELECT state FROM bots WHERE bot_id = ?1 LIMIT 1",
+            params![bid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(state.is_some_and(|s| !s.eq_ignore_ascii_case("archived")))
+}
+
+fn void_open_approvals_for_intent(
+    conn: &rusqlite::Connection,
+    intent_id: &str,
+    except_approval_id: Option<&str>,
+) -> Result<(), DbError> {
+    match except_approval_id {
+        Some(keep_id) => {
+            conn.execute(
+                "UPDATE owner_install_approvals SET status = 'void' \
+                 WHERE intent_id = ?1 AND approval_id != ?2 AND status IN ('pending', 'approved')",
+                params![intent_id, keep_id],
+            )?;
+        }
+        None => {
+            conn.execute(
+                "UPDATE owner_install_approvals SET status = 'void' \
+                 WHERE intent_id = ?1 AND status IN ('pending', 'approved')",
+                params![intent_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+struct ExistingIntentRow {
+    intent_id: String,
+    state: String,
+    provisioned_bot_id: Option<String>,
+    pack_sha256: Option<String>,
+    expires_at: i64,
+}
+
 struct StoredIntentRow {
     bundle_sha: String,
     preview_sha: String,
@@ -118,14 +216,7 @@ struct StoredIntentRow {
 
 impl DeskDb {
     pub fn current_policy_epoch(&self) -> Result<i64, DbError> {
-        self.with_conn(|conn| {
-            let max_epoch: i64 = conn
-                .query_row("SELECT COALESCE(MAX(policy_epoch), 1) FROM bots", [], |r| {
-                    r.get(0)
-                })
-                .unwrap_or(1);
-            Ok(max_epoch.max(1))
-        })
+        self.with_conn(live_policy_epoch_on_conn)
     }
 
     pub fn upsert_p45_install_intent(
@@ -142,41 +233,89 @@ impl DeskDb {
         let expires_at = now + INSTALL_INTENT_TTL_MS;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let existing: Option<(String, String)> = tx
+                let existing: Option<ExistingIntentRow> = tx
                     .query_row(
-                        "SELECT intent_id, state FROM p45_install_intents \
+                        "SELECT intent_id, state, provisioned_bot_id, pack_sha256, expires_at \
+                         FROM p45_install_intents \
                          WHERE owner_id = ?1 AND bundle_sha256 = ?2 AND preview_sha256 = ?3",
                         params![DEFAULT_OWNER_ID, input.bundle_sha256, input.preview_sha256],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| {
+                            Ok(ExistingIntentRow {
+                                intent_id: r.get(0)?,
+                                state: r.get(1)?,
+                                provisioned_bot_id: r.get(2)?,
+                                pack_sha256: r.get(3)?,
+                                expires_at: r.get(4)?,
+                            })
+                        },
                     )
-                    .ok();
+                    .optional()?;
                 let (intent_id, state) = match existing {
-                    Some((id, st)) if st == "previewed" => {
+                    Some(row) if row.state == "previewed" => {
+                        if has_consumed_approval_for_intent(tx, &row.intent_id)? {
+                            (row.intent_id, "committed".to_string())
+                        } else {
+                            tx.execute(
+                                "UPDATE p45_install_intents SET format = ?1, pack_sha256 = ?2, \
+                                 pack_json = ?3, loss_report_json = ?4, findings_json = ?5, \
+                                 has_blockers = ?6, expires_at = ?7, updated_at = ?8 WHERE intent_id = ?9",
+                                params![
+                                    input.format,
+                                    input.pack_sha256,
+                                    input.pack_json,
+                                    input.loss_report_json,
+                                    input.findings_json,
+                                    i64::from(input.has_blockers),
+                                    expires_at,
+                                    now,
+                                    row.intent_id,
+                                ],
+                            )?;
+                            if input.has_blockers
+                                || row.expires_at <= now
+                                || row.pack_sha256 != input.pack_sha256
+                            {
+                                void_open_approvals_for_intent(tx, &row.intent_id, None)?;
+                            }
+                            (row.intent_id, row.state)
+                        }
+                    }
+                    Some(row) if row.state == "committed" => {
+                        if provisioned_bot_is_active(tx, row.provisioned_bot_id.as_deref())? {
+                            (row.intent_id, row.state)
+                        } else {
+                            tx.execute(
+                                "DELETE FROM owner_install_approvals WHERE intent_id = ?1",
+                                params![row.intent_id],
+                            )?;
+                            tx.execute(
+                                "DELETE FROM p45_install_intents WHERE intent_id = ?1",
+                                params![row.intent_id],
+                            )?;
+                            (
+                                insert_intent_row(tx, input, expires_at, now)?,
+                                "previewed".to_string(),
+                            )
+                        }
+                    }
+                    Some(row) => {
                         tx.execute(
-                            "UPDATE p45_install_intents SET format = ?1, pack_sha256 = ?2, \
-                             pack_json = ?3, loss_report_json = ?4, findings_json = ?5, \
-                             has_blockers = ?6, expires_at = ?7, updated_at = ?8 WHERE intent_id = ?9",
-                            params![
-                                input.format,
-                                input.pack_sha256,
-                                input.pack_json,
-                                input.loss_report_json,
-                                input.findings_json,
-                                i64::from(input.has_blockers),
-                                expires_at,
-                                now,
-                                id,
-                            ],
+                            "DELETE FROM owner_install_approvals WHERE intent_id = ?1",
+                            params![row.intent_id],
                         )?;
-                        (id, st)
+                        tx.execute(
+                            "DELETE FROM p45_install_intents WHERE intent_id = ?1",
+                            params![row.intent_id],
+                        )?;
+                        (
+                            insert_intent_row(tx, input, expires_at, now)?,
+                            "previewed".to_string(),
+                        )
                     }
-                    Some((id, st)) if st == "committed" => (id, st),
-                    Some((old_id, _)) => {
-                        tx.execute("DELETE FROM owner_install_approvals WHERE intent_id = ?1", params![old_id])?;
-                        tx.execute("DELETE FROM p45_install_intents WHERE intent_id = ?1", params![old_id])?;
-                        (insert_intent_row(tx, input, expires_at, now)?, "previewed".to_string())
-                    }
-                    None => (insert_intent_row(tx, input, expires_at, now)?, "previewed".to_string()),
+                    None => (
+                        insert_intent_row(tx, input, expires_at, now)?,
+                        "previewed".to_string(),
+                    ),
                 };
                 Ok(InstallIntentRecord {
                     intent_id,
@@ -210,6 +349,7 @@ impl DeskDb {
         let expires_at = now + INSTALL_APPROVAL_TTL_MS;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                ensure_estop_inactive_on_conn(tx)?;
                 let row: Option<(String, i64, String, i64)> = tx
                     .query_row(
                         "SELECT preview_sha256, has_blockers, state, expires_at \
@@ -217,23 +357,54 @@ impl DeskDb {
                         params![tid],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
-                    .ok();
+                    .optional()?;
                 let Some((stored_sha, has_blockers, state, exp)) = row else {
-                    return Err(not_found("intent_not_found", format!("Install intent '{tid}' not found")));
+                    return Err(not_found(
+                        "intent_not_found",
+                        format!("Install intent '{tid}' not found"),
+                    ));
                 };
                 if state != "previewed" {
-                    return Err(conflict("intent_not_previewed", format!("Install intent is '{state}'")));
+                    return Err(conflict(
+                        "intent_not_previewed",
+                        format!("Install intent is '{state}'"),
+                    ));
                 }
                 if has_blockers != 0 {
-                    return Err(conflict("intent_has_blockers", "Cannot approve install intent with blockers"));
+                    return Err(conflict(
+                        "intent_has_blockers",
+                        "Cannot approve install intent with blockers",
+                    ));
                 }
                 if exp <= now {
-                    return Err(conflict("intent_expired", "Install intent expired; re-run preview"));
+                    return Err(conflict(
+                        "intent_expired",
+                        "Install intent expired; re-run preview",
+                    ));
                 }
                 if !ct_eq_hex_64(&stored_sha, &sha) {
-                    return Err(conflict("payload_sha256_mismatch", "payloadSha256 mismatches previewSha256"));
+                    return Err(conflict(
+                        "payload_sha256_mismatch",
+                        "payloadSha256 mismatches previewSha256",
+                    ));
                 }
-                let epoch = policy_epoch.unwrap_or(1).max(1);
+                if has_consumed_approval_for_intent(tx, tid)? {
+                    return Err(conflict(
+                        "intent_not_previewed",
+                        "Install intent already finalized",
+                    ));
+                }
+                let live_epoch = live_policy_epoch_on_conn(tx)?;
+                let epoch = policy_epoch.unwrap_or(live_epoch);
+                if epoch < 1 || epoch != live_epoch {
+                    return Err(conflict(
+                        "policy_epoch_mismatch",
+                        format!(
+                            "policyEpoch ({epoch}) mismatches live policy epoch ({live_epoch})"
+                        ),
+                    ));
+                }
+                void_open_approvals_for_intent(tx, tid, None)?;
                 let aid = format!("appr-install-{}", new_uuid());
                 tx.execute(
                     "INSERT INTO owner_install_approvals (approval_id, owner_id, intent_id, \
@@ -261,25 +432,68 @@ impl DeskDb {
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let row: Option<(String, i64)> = tx
+                ensure_estop_inactive_on_conn(tx)?;
+                let row: Option<(String, i64, String, i64)> = tx
                     .query_row(
-                        "SELECT status, expires_at FROM owner_install_approvals WHERE approval_id = ?1",
+                        "SELECT intent_id, policy_epoch, status, expires_at \
+                         FROM owner_install_approvals WHERE approval_id = ?1",
                         params![aid],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
-                    .ok();
-                let Some((status, exp)) = row else {
-                    return Err(not_found("approval_not_found", format!("Install approval '{aid}' not found")));
+                    .optional()?;
+                let Some((a_intent, a_epoch, status, exp)) = row else {
+                    return Err(not_found(
+                        "approval_not_found",
+                        format!("Install approval '{aid}' not found"),
+                    ));
                 };
                 if exp <= now {
-                    tx.execute(
-                        "UPDATE owner_install_approvals SET status = 'expired' WHERE approval_id = ?1 AND status = 'pending'",
-                        params![aid],
-                    )?;
                     return Err(conflict("approval_expired", "Install approval has expired"));
                 }
                 if status != "pending" {
-                    return Err(conflict("approval_not_pending", format!("Install approval is '{status}'")));
+                    return Err(conflict(
+                        "approval_not_pending",
+                        format!("Install approval is '{status}'"),
+                    ));
+                }
+                let live_epoch = live_policy_epoch_on_conn(tx)?;
+                if a_epoch != live_epoch {
+                    return Err(conflict(
+                        "policy_epoch_mismatch",
+                        "policyEpoch mismatches live policy epoch",
+                    ));
+                }
+                let intent_row: Option<(i64, String, i64)> = tx
+                    .query_row(
+                        "SELECT has_blockers, state, expires_at \
+                         FROM p45_install_intents WHERE intent_id = ?1",
+                        params![a_intent],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((has_blockers, intent_state, intent_exp)) = intent_row else {
+                    return Err(not_found(
+                        "intent_not_found",
+                        format!("Install intent '{a_intent}' not found"),
+                    ));
+                };
+                if intent_state != "previewed" || has_consumed_approval_for_intent(tx, &a_intent)? {
+                    return Err(conflict(
+                        "intent_already_finalized",
+                        format!("Install intent is '{intent_state}'"),
+                    ));
+                }
+                if has_blockers != 0 {
+                    return Err(conflict(
+                        "intent_has_blockers",
+                        "Cannot approve install intent with blockers",
+                    ));
+                }
+                if intent_exp <= now {
+                    return Err(conflict(
+                        "intent_expired",
+                        "Install intent expired; re-run preview",
+                    ));
                 }
                 let updated = tx.execute(
                     "UPDATE owner_install_approvals SET status = 'approved', approved_at = ?1, approved_by = ?2 \
@@ -287,7 +501,10 @@ impl DeskDb {
                     params![now, approved_by, aid],
                 )?;
                 if updated == 0 {
-                    return Err(conflict("approval_not_pending", "Install approval could not be approved"));
+                    return Err(conflict(
+                        "approval_not_pending",
+                        "Install approval could not be approved",
+                    ));
                 }
                 Ok(json!({ "approved": true, "approvalId": aid }))
             })
@@ -316,8 +533,9 @@ impl DeskDb {
         }
         let now = now_millis();
 
-        let pack_json_opt = self.with_conn(|conn| {
+        let bot_id = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                ensure_estop_inactive_on_conn(tx)?;
                 let appr_row: Option<(String, String, i64, String, i64)> = tx
                     .query_row(
                         "SELECT intent_id, payload_sha256, policy_epoch, status, expires_at \
@@ -325,27 +543,46 @@ impl DeskDb {
                         params![aid],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                     )
-                    .ok();
+                    .optional()?;
                 let Some((a_intent, a_sha, a_epoch, a_status, a_exp)) = appr_row else {
-                    return Err(not_found("approval_not_found", format!("Install approval '{aid}' not found")));
+                    return Err(not_found(
+                        "approval_not_found",
+                        format!("Install approval '{aid}' not found"),
+                    ));
                 };
                 if a_status == "consumed" {
-                    return Err(conflict("approval_already_consumed", "Install approval already consumed"));
+                    return Err(conflict(
+                        "approval_already_consumed",
+                        "Install approval already consumed",
+                    ));
                 }
                 if a_status != "approved" {
-                    return Err(conflict("approval_not_approved", format!("Install approval must be approved (got '{a_status}')")));
+                    return Err(conflict(
+                        "approval_not_approved",
+                        format!("Install approval must be approved (got '{a_status}')"),
+                    ));
                 }
                 if a_exp <= now {
                     return Err(conflict("approval_expired", "Install approval has expired"));
                 }
                 if a_intent != tid {
-                    return Err(conflict("intent_mismatch", "approvalId does not match intentId"));
+                    return Err(conflict(
+                        "intent_mismatch",
+                        "approvalId does not match intentId",
+                    ));
                 }
-                if a_epoch != input.policy_epoch {
-                    return Err(conflict("policy_epoch_mismatch", "policyEpoch mismatches approved epoch"));
+                let live_epoch = live_policy_epoch_on_conn(tx)?;
+                if a_epoch != input.policy_epoch || a_epoch != live_epoch {
+                    return Err(conflict(
+                        "policy_epoch_mismatch",
+                        "policyEpoch mismatches approved or live epoch",
+                    ));
                 }
                 if !ct_eq_hex_64(&a_sha, &prev_sha) {
-                    return Err(conflict("preview_sha256_mismatch", "previewSha256 mismatches approved digest"));
+                    return Err(conflict(
+                        "preview_sha256_mismatch",
+                        "previewSha256 mismatches approved digest",
+                    ));
                 }
 
                 let intent_row: Option<StoredIntentRow> = tx
@@ -353,31 +590,47 @@ impl DeskDb {
                         "SELECT bundle_sha256, preview_sha256, pack_sha256, pack_json, has_blockers, state, expires_at \
                          FROM p45_install_intents WHERE intent_id = ?1",
                         params![tid],
-                        |r| Ok(StoredIntentRow {
-                            bundle_sha: r.get(0)?,
-                            preview_sha: r.get(1)?,
-                            pack_sha: r.get(2)?,
-                            pack_json: r.get(3)?,
-                            has_blockers: r.get(4)?,
-                            state: r.get(5)?,
-                            expires_at: r.get(6)?,
-                        }),
+                        |r| {
+                            Ok(StoredIntentRow {
+                                bundle_sha: r.get(0)?,
+                                preview_sha: r.get(1)?,
+                                pack_sha: r.get(2)?,
+                                pack_json: r.get(3)?,
+                                has_blockers: r.get(4)?,
+                                state: r.get(5)?,
+                                expires_at: r.get(6)?,
+                            })
+                        },
                     )
-                    .ok();
+                    .optional()?;
                 let Some(intent) = intent_row else {
-                    return Err(not_found("intent_not_found", format!("Install intent '{tid}' not found")));
+                    return Err(not_found(
+                        "intent_not_found",
+                        format!("Install intent '{tid}' not found"),
+                    ));
                 };
                 if intent.state != "previewed" {
-                    return Err(conflict("intent_already_finalized", format!("Install intent is '{}'", intent.state)));
+                    return Err(conflict(
+                        "intent_already_finalized",
+                        format!("Install intent is '{}'", intent.state),
+                    ));
                 }
                 if intent.has_blockers != 0 {
-                    return Err(conflict("intent_has_blockers", "Cannot commit install intent with blockers"));
+                    return Err(conflict(
+                        "intent_has_blockers",
+                        "Cannot commit install intent with blockers",
+                    ));
                 }
                 if intent.expires_at <= now {
                     return Err(conflict("intent_expired", "Install intent has expired"));
                 }
-                if !ct_eq_hex_64(&intent.preview_sha, &prev_sha) || !ct_eq_hex_64(&intent.bundle_sha, &bdl_sha) {
-                    return Err(conflict("bundle_tampered", "Submitted bundle files do not match previewed digest"));
+                if !ct_eq_hex_64(&intent.preview_sha, &prev_sha)
+                    || !ct_eq_hex_64(&intent.bundle_sha, &bdl_sha)
+                {
+                    return Err(conflict(
+                        "bundle_tampered",
+                        "Submitted bundle files do not match previewed digest",
+                    ));
                 }
                 let Some(stored_pack_sha) = intent
                     .pack_sha
@@ -397,69 +650,103 @@ impl DeskDb {
                         "Submitted packSha256 does not match previewed pack digest",
                     ));
                 }
+                if has_consumed_approval_for_intent(tx, tid)? {
+                    return Err(conflict(
+                        "intent_already_finalized",
+                        "Install intent already has a consumed approval",
+                    ));
+                }
                 let consumed = tx.execute(
                     "UPDATE owner_install_approvals SET status = 'consumed', consumed_at = ?1 \
                      WHERE approval_id = ?2 AND status = 'approved' AND expires_at > ?1",
                     params![now, aid],
                 )?;
                 if consumed == 0 {
-                    return Err(conflict("approval_already_consumed", "Install approval was already consumed"));
+                    return Err(conflict(
+                        "approval_already_consumed",
+                        "Install approval was already consumed",
+                    ));
                 }
-                Ok(intent.pack_json)
-            })
-        })?;
+                void_open_approvals_for_intent(tx, tid, Some(aid))?;
 
-        let parsed: Value = pack_json_opt
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or(Value::Null);
-        let pick = |key: &str, fallback: &str| {
-            parsed
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(fallback)
-                .to_string()
-        };
-        let mut bot_payload = json!({
-            "slug": input.slug,
-            "displayName": pick("title", &input.display_name),
-            "kind": "specialist",
-            "role": pick("summary", &input.role),
-            "instructionsMd": pick("instructionsMd", &input.instructions_md),
-            "autonomyLevel": 0,
-            "writeMode": "read_only",
-            "approvalMode": "ask_every_time",
-            "execTier": 1,
-        });
-        if let Some(origin) = &input.origin_template_id
-            && let Some(obj) = bot_payload.as_object_mut()
-        {
-            obj.insert("originTemplateId".to_string(), json!(origin));
-        }
+                let parsed: Value = intent
+                    .pack_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or(Value::Null);
+                let pick = |key: &str, fallback: &str| {
+                    parsed
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(fallback)
+                        .to_string()
+                };
+                let mut bot_payload = json!({
+                    "slug": input.slug,
+                    "displayName": pick("title", &input.display_name),
+                    "kind": "specialist",
+                    "role": pick("summary", &input.role),
+                    "instructionsMd": pick("instructionsMd", &input.instructions_md),
+                    "autonomyLevel": 0,
+                    "writeMode": "read_only",
+                    "approvalMode": "ask_every_time",
+                    "execTier": 1,
+                });
+                if let Some(origin) = &input.origin_template_id
+                    && let Some(obj) = bot_payload.as_object_mut()
+                {
+                    obj.insert("originTemplateId".to_string(), json!(origin));
+                }
 
-        let created = self.create_bot(&bot_payload)?;
-        let bot_id = created
-            .get("botId")
-            .or_else(|| created.get("bot").and_then(|b| b.get("botId")))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if bot_id.is_empty() {
-            return Err(invalid(
-                "bot_provision_failed",
-                "Provisioned bot did not return botId",
-            ));
-        }
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                tx.execute(
+                let bot_id =
+                    crate::write_bots::create_bot_on_tx(tx, &bot_payload, "desktop_owner:local")?;
+                if bot_id.is_empty() {
+                    return Err(invalid(
+                        "bot_provision_failed",
+                        "Provisioned bot did not return botId",
+                    ));
+                }
+                if let Some(routines) = parsed.get("routines").and_then(Value::as_array) {
+                    let mut seen_ids = std::collections::HashSet::new();
+                    for routine in routines.iter().take(32) {
+                        let Some(obj) = routine.as_object() else {
+                            continue;
+                        };
+                        let rid_key = obj
+                            .get("routineId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        if let Some(ref key) = rid_key
+                            && !seen_ids.insert(key.clone())
+                        {
+                            continue;
+                        }
+                        let mut sanitized = obj.clone();
+                        sanitized.insert("paused".to_string(), json!(true));
+                        crate::write_bots::create_bot_routine_on_tx(
+                            tx,
+                            &bot_id,
+                            &Value::Object(sanitized),
+                        )?;
+                    }
+                }
+                let committed = tx.execute(
                     "UPDATE p45_install_intents SET state = 'committed', provisioned_bot_id = ?1, \
-                     approval_id = ?2, pack_sha256 = ?3, updated_at = ?4 WHERE intent_id = ?5",
+                     approval_id = ?2, pack_sha256 = ?3, updated_at = ?4 \
+                     WHERE intent_id = ?5 AND state = 'previewed'",
                     params![bot_id, aid, pack_sha, now, tid],
                 )?;
-                Ok(())
+                if committed == 0 {
+                    return Err(conflict(
+                        "intent_already_finalized",
+                        "Install intent could not be finalized",
+                    ));
+                }
+                Ok(bot_id)
             })
         })?;
         Ok(

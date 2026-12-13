@@ -133,6 +133,14 @@ export function byStart(
   return a.rowId !== undefined && b.rowId !== undefined ? a.rowId - b.rowId : 0;
 }
 
+export function isTerminalTurnStatus(status: TurnStatus | undefined): boolean {
+  return status === "completed" || status === "failed" || status === "interrupted";
+}
+
+export function isTerminalItemStatus(status: Item["status"] | undefined): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
 export function hasEarlierTurns(state: TranscriptState): boolean {
   return state.hasMoreTurns ?? state.earlierTurns > 0;
 }
@@ -212,7 +220,20 @@ export function applyAgentEvent(
   };
 
   const upsertItem = (threadId: string, turnId: string, item: Item) => {
+    const ownerTurn = state.turns[turnId];
     const existing = state.items[item.id];
+    if (ownerTurn?.status === "interrupted") {
+      if (!existing || existing.item.status === "cancelled" || item.status !== "cancelled") {
+        return;
+      }
+    }
+    if (isTerminalTurnStatus(ownerTurn?.status) && item.status === "in_progress") {
+      return;
+    }
+    if (existing && isTerminalItemStatus(existing.item.status)) {
+      if (item.status === "in_progress") return;
+      if (existing.item.status === "cancelled" && item.status !== "cancelled") return;
+    }
     const nextItem =
       existing?.item.kind === "assistant_message" &&
       item.kind === "assistant_message" &&
@@ -245,6 +266,9 @@ export function applyAgentEvent(
       break;
     }
     case "turn.started": {
+      if (isTerminalTurnStatus(state.turns[event.turnId]?.status)) {
+        break;
+      }
       const t = touchThread(event.threadId);
       if (!t.turnIds.includes(event.turnId)) t.turnIds.push(event.turnId);
       state.turns[event.turnId] = {
@@ -269,16 +293,34 @@ export function applyAgentEvent(
           : event.type === "turn.failed"
             ? "failed"
             : "interrupted";
+      if (turn?.status === "interrupted" && status !== "interrupted") {
+        break;
+      }
+      if (turn?.status === "failed" && status === "completed") {
+        break;
+      }
+      const t = touchThread(event.threadId);
+      if (!t.turnIds.includes(event.turnId)) t.turnIds.push(event.turnId);
       state.turns[event.turnId] = {
         id: event.turnId,
         threadId: event.threadId,
         startedAt: turn?.startedAt ?? ts,
         status,
-        completedAt: ts,
+        completedAt: turn?.status === status && turn.completedAt ? turn.completedAt : ts,
         error: event.type === "turn.failed" ? event.error : (turn?.error ?? null),
-        forkPoint: event.forkPoint ?? null,
+        forkPoint: event.forkPoint ?? turn?.forkPoint ?? null,
         kind: turn?.kind ?? null,
       };
+      if (status === "interrupted") {
+        for (const [itemId, entry] of Object.entries(state.items)) {
+          if (entry.turnId === event.turnId && entry.item.status === "in_progress") {
+            state.items[itemId] = {
+              ...entry,
+              item: { ...entry.item, status: "cancelled" },
+            };
+          }
+        }
+      }
       break;
     }
     case "item.started":
@@ -288,8 +330,13 @@ export function applyAgentEvent(
       break;
     case "item.delta": {
       const entry = state.items[event.itemId];
-      if (entry)
-        state.items[event.itemId] = { ...entry, item: applyDelta(entry.item, event.delta) };
+      if (!entry) break;
+      if (event.turnId && event.turnId !== entry.turnId) break;
+      const ownerTurn = state.turns[entry.turnId];
+      if (isTerminalTurnStatus(ownerTurn?.status) || isTerminalItemStatus(entry.item.status)) {
+        break;
+      }
+      state.items[event.itemId] = { ...entry, item: applyDelta(entry.item, event.delta) };
       break;
     }
     case "usage.updated":
