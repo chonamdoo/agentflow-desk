@@ -2044,12 +2044,19 @@ pub async fn handle(
                 })
                 .await;
                 return Some(match res {
-                    Ok((session, seq)) => json_response_opts(
-                        StatusCode::CREATED,
-                        &json!({ "session": session, "seq": seq }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ),
+                    Ok((session, seq)) => {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        json_response_opts(
+                            StatusCode::CREATED,
+                            &json!({
+                                "sessionId": session.id,
+                                "session": session,
+                                "seq": seq
+                            }),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        )
+                    }
                     Err(DbError::Conflict { code, .. })
                         if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
                     {
