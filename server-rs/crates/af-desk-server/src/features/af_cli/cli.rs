@@ -4363,10 +4363,14 @@ mod tests {
         assert_eq!(draft["data"]["summary"], "Worker stall during merge");
         assert_eq!(draft["data"]["target"], "desk/repo#77");
         let incidents = store["incidents"].as_array().expect("incidents array");
-        assert_eq!(incidents.len(), 1);
-        assert_eq!(incidents[0]["id"], id);
-        assert_eq!(incidents[0]["action"], "tracking");
-        assert_eq!(incidents[0]["data"]["summary"], "Worker stall during merge");
+        assert_eq!(incidents.len(), 2);
+        let main_inc = incidents
+            .iter()
+            .find(|item| item["id"] == id)
+            .expect("main incident in list");
+        assert_eq!(main_inc["action"], "tracking");
+        assert_eq!(main_inc["data"]["summary"], "Worker stall during merge");
+        assert!(store["drafts"].get(format!("{id}-split")).is_some());
 
         let tracking_raw =
             std::fs::read_to_string(dir.join("af-incidents-tracking.json")).expect("read tracking");

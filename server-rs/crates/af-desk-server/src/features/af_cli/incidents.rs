@@ -28,6 +28,9 @@ const MAX_RECURRENCE_HISTORY: usize = 64;
 const MAX_CROSS_SCREEN_REPLAYS: usize = 64;
 const MAX_STALE_REVIEWS: usize = 32;
 const MAX_DISPATCH_RECORDS: usize = 256;
+const MAX_DELIVERY_KEYS: usize = 512;
+const MAX_APPROVALS: usize = 256;
+const MAX_SIGNALS_LEDGER: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncidentHttpError {
@@ -484,6 +487,11 @@ impl IncidentTrackingRecord {
         let pr_linked = self.pull_request.url.is_some();
         let pr_merged = self.pull_request.merged && self.pull_request.merge_sha.is_some();
         let head_sha = self.effective_head_sha().map(ToString::to_string);
+        let has_reviewer = self
+            .independent_review
+            .reviewer
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty());
         let self_review = matches!(
             (
                 self.pull_request.author.as_deref(),
@@ -492,6 +500,7 @@ impl IncidentTrackingRecord {
             (Some(author), Some(reviewer)) if author.eq_ignore_ascii_case(reviewer)
         );
         let final_sha_review_valid = self.independent_review.verdict == "approved"
+            && has_reviewer
             && !self.independent_review.stale
             && !self_review
             && match (
@@ -1197,16 +1206,6 @@ fn upsert_incident_list_entry(incidents: &mut Vec<Value>, id: &str, record: &Val
     }
 }
 
-fn read_json_object_file(path: &Path) -> Value {
-    if let Ok(raw) = fs::read_to_string(path)
-        && let Ok(val) = serde_json::from_str::<Value>(&raw)
-        && val.is_object()
-    {
-        return val;
-    }
-    json!({})
-}
-
 fn normalize_incidents_store(mut val: Value) -> Value {
     let Some(obj) = val.as_object_mut() else {
         return empty_incidents_store();
@@ -1272,19 +1271,71 @@ fn empty_incidents_store() -> Value {
     })
 }
 
-pub fn read_incidents_store(data_dir: &Path) -> Value {
-    let path = data_dir.join("af-incidents.json");
-    if let Ok(raw) = fs::read_to_string(path)
-        && let Ok(val) = serde_json::from_str::<Value>(&raw)
-        && val.is_object()
-    {
-        return normalize_incidents_store(val);
+fn read_json_object_file_strict(
+    path: &Path,
+    error_code: &'static str,
+) -> Result<Value, IncidentHttpError> {
+    match fs::read_to_string(path) {
+        Ok(raw) => {
+            let val = serde_json::from_str::<Value>(&raw).map_err(|err| {
+                IncidentHttpError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    error_code,
+                    format!("Corrupt JSON in {}: {err}", path.display()),
+                )
+            })?;
+            if !val.is_object() {
+                return Err(IncidentHttpError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    error_code,
+                    format!("Expected JSON object in {}", path.display()),
+                ));
+            }
+            Ok(val)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+        Err(err) => Err(IncidentHttpError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error_code,
+            format!("Failed to read {}: {err}", path.display()),
+        )),
     }
-    empty_incidents_store()
 }
 
-pub fn build_incidents_overview(data_dir: &Path) -> Value {
-    let store = read_incidents_store(data_dir);
+fn load_incidents_store_strict(data_dir: &Path) -> Result<Value, IncidentHttpError> {
+    let path = data_dir.join("af-incidents.json");
+    match fs::read_to_string(&path) {
+        Ok(raw) => {
+            let val = serde_json::from_str::<Value>(&raw).map_err(|err| {
+                IncidentHttpError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "incidents_store_corrupt",
+                    format!("Corrupt incidents store JSON: {err}"),
+                )
+            })?;
+            if !val.is_object() {
+                return Err(IncidentHttpError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "incidents_store_corrupt",
+                    "Incidents store root must be a JSON object",
+                ));
+            }
+            Ok(normalize_incidents_store(val))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(empty_incidents_store()),
+        Err(err) => Err(IncidentHttpError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "incidents_store_read_failed",
+            format!("Failed to read incidents store: {err}"),
+        )),
+    }
+}
+
+pub fn read_incidents_store(data_dir: &Path) -> Value {
+    load_incidents_store_strict(data_dir).unwrap_or_else(|_| empty_incidents_store())
+}
+
+fn build_incidents_overview_from_store(store: &Value) -> Value {
     let tracking_map = store
         .get("tracking")
         .and_then(Value::as_object)
@@ -1391,7 +1442,7 @@ fn persist_tracking_mirror(
     draft_record: &Value,
 ) -> Result<(), IncidentHttpError> {
     let path = data_dir.join("af-incidents-tracking.json");
-    let mut trk = read_json_object_file(&path);
+    let mut trk = read_json_object_file_strict(&path, "incidents_tracking_corrupt")?;
     let mut entry = serde_json::to_value(tracking_record).unwrap_or_else(|_| json!({}));
     if let Some(entry_obj) = entry.as_object_mut() {
         entry_obj.insert("id".to_string(), json!(id));
@@ -1459,6 +1510,25 @@ fn store_approval(store: &mut Value, approval: &IncidentApprovalRecord) {
         && let Ok(val) = serde_json::to_value(approval)
     {
         map.insert(approval.approval_id.clone(), val);
+        while map.len() > MAX_APPROVALS {
+            let evict_key = map
+                .iter()
+                .filter(|(k, _)| k.as_str() != approval.approval_id.as_str())
+                .min_by(|(_, a), (_, b)| {
+                    let a_used = a.get("used").and_then(Value::as_bool).unwrap_or(false);
+                    let b_used = b.get("used").and_then(Value::as_bool).unwrap_or(false);
+                    let a_ts = a.get("approved_at").and_then(Value::as_str).unwrap_or("");
+                    let b_ts = b.get("approved_at").and_then(Value::as_str).unwrap_or("");
+                    (!a_used).cmp(&(!b_used)).then_with(|| a_ts.cmp(b_ts))
+                })
+                .map(|(k, _)| k.clone());
+            match evict_key {
+                Some(key) => {
+                    map.remove(&key);
+                }
+                None => break,
+            }
+        }
     }
 }
 
@@ -1467,6 +1537,40 @@ fn load_dispatch_ledger(store: &Value) -> IncidentDispatchLedger {
         .get("dispatchLedger")
         .and_then(|v| serde_json::from_value::<IncidentDispatchLedger>(v.clone()).ok())
         .unwrap_or_default()
+}
+
+fn prune_delivery_keys(ledger: &mut IncidentDispatchLedger, keep_key: &str) {
+    if ledger.delivery_keys.len() <= MAX_DELIVERY_KEYS {
+        return;
+    }
+    let active_keys: std::collections::HashSet<&str> = ledger
+        .records
+        .iter()
+        .map(|rec| rec.delivery_key.as_str())
+        .collect();
+    let stale_keys: Vec<String> = ledger
+        .delivery_keys
+        .keys()
+        .filter(|k| k.as_str() != keep_key && !active_keys.contains(k.as_str()))
+        .cloned()
+        .collect();
+    for key in stale_keys {
+        if ledger.delivery_keys.len() <= MAX_DELIVERY_KEYS {
+            break;
+        }
+        ledger.delivery_keys.remove(&key);
+    }
+    while ledger.delivery_keys.len() > MAX_DELIVERY_KEYS {
+        let Some(first_key) = ledger
+            .delivery_keys
+            .keys()
+            .find(|k| k.as_str() != keep_key)
+            .cloned()
+        else {
+            break;
+        };
+        ledger.delivery_keys.remove(&first_key);
+    }
 }
 
 fn store_dispatch_ledger(store: &mut Value, ledger: &IncidentDispatchLedger) {
@@ -1496,6 +1600,23 @@ fn store_signal_entry(store: &mut Value, key: &str, entry: &SignalDedupEntry) {
         && let Ok(val) = serde_json::to_value(entry)
     {
         map.insert(key.to_string(), val);
+        while map.len() > MAX_SIGNALS_LEDGER {
+            let evict_key = map
+                .iter()
+                .filter(|(k, _)| k.as_str() != key)
+                .min_by(|(_, a), (_, b)| {
+                    let a_ts = a.get("recordedAt").and_then(Value::as_str).unwrap_or("");
+                    let b_ts = b.get("recordedAt").and_then(Value::as_str).unwrap_or("");
+                    a_ts.cmp(b_ts)
+                })
+                .map(|(k, _)| k.clone());
+            match evict_key {
+                Some(old_key) => {
+                    map.remove(&old_key);
+                }
+                None => break,
+            }
+        }
     }
 }
 
@@ -1524,7 +1645,7 @@ fn canonical_publish_snapshot(draft: &Value, tracking: &IncidentTrackingRecord) 
         "id": incident_entry_id(draft).unwrap_or(&tracking.draft_id),
         "title": draft.get("title").or_else(|| draft.get("data").and_then(|d| d.get("title"))),
         "summary": draft.get("summary").or_else(|| draft.get("data").and_then(|d| d.get("summary"))),
-        "body": draft.get("data").and_then(|d| d.get("body")),
+        "body": draft.get("body").or_else(|| draft.get("data").and_then(|d| d.get("body"))),
         "linkedIssue": draft.get("linked_issue").or(tracking.issue_reference.issue_ref.as_deref().map(Value::from).as_ref()),
         "reproKey": tracking.reproduction.repro_key,
         "minimalInput": tracking.reproduction.minimal_input,
@@ -1659,6 +1780,7 @@ fn merge_extra_fields(base: Value, extra: Value) -> Value {
 fn apply_reproduction_fields(
     data_dir: &Path,
     actor: &str,
+    host_mode: HostMode,
     body: &Value,
     repro_val: &Value,
     tracking: &mut IncidentTrackingRecord,
@@ -1672,29 +1794,6 @@ fn apply_reproduction_fields(
             "reproduction must be a JSON object",
         ));
     };
-
-    if let Some(status_raw) = non_empty_json_str(obj.get("status")) {
-        if !matches!(status_raw, "unreproduced" | "reproduced") {
-            return Err(IncidentHttpError::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "reproduction.status must be 'unreproduced' or 'reproduced'",
-            ));
-        }
-        if status_raw == "reproduced"
-            && obj.get("reproExecuted").and_then(Value::as_bool) != Some(true)
-            && !tracking.reproduction.repro_executed
-            && obj.get("planAuthoredOnly").and_then(Value::as_bool) == Some(true)
-        {
-            return Err(IncidentHttpError::with_extra(
-                StatusCode::FORBIDDEN,
-                "repro_execution_requires_approval",
-                "Plan authoring cannot mark reproduction as reproduced without approved execution.",
-                json!({ "realWorkCreated": false, "sideEffectCount": 0 }),
-            ));
-        }
-        tracking.reproduction.status = status_raw.to_string();
-    }
 
     if let Some(cond) = obj.get("condition").and_then(Value::as_str) {
         tracking.reproduction.condition = redact_string_bounded(cond, 1000);
@@ -1777,6 +1876,14 @@ fn apply_reproduction_fields(
     }
 
     if obj.get("reproExecuted").and_then(Value::as_bool) == Some(true) {
+        if host_mode == HostMode::BootHold {
+            return Err(IncidentHttpError::with_extra(
+                StatusCode::CONFLICT,
+                "host_boot_hold",
+                "Host is in boot-hold mode; reproduction execution is blocked.",
+                json!({ "realWorkCreated": false, "sideEffectCount": 0 }),
+            ));
+        }
         if !is_owner_approval_actor(actor) {
             return Err(IncidentHttpError::with_extra(
                 StatusCode::FORBIDDEN,
@@ -1838,6 +1945,25 @@ fn apply_reproduction_fields(
             .reproduction
             .repro_execution_count
             .saturating_add(1);
+    }
+
+    if let Some(status_raw) = non_empty_json_str(obj.get("status")) {
+        if !matches!(status_raw, "unreproduced" | "reproduced") {
+            return Err(IncidentHttpError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "reproduction.status must be 'unreproduced' or 'reproduced'",
+            ));
+        }
+        if status_raw == "reproduced" && !tracking.reproduction.repro_executed {
+            return Err(IncidentHttpError::with_extra(
+                StatusCode::FORBIDDEN,
+                "repro_execution_requires_approval",
+                "Marking reproduction as reproduced requires approved reproduction execution.",
+                json!({ "realWorkCreated": false, "sideEffectCount": 0 }),
+            ));
+        }
+        tracking.reproduction.status = status_raw.to_string();
     }
 
     if let Some(replay_val) = obj
@@ -1925,24 +2051,261 @@ fn apply_reproduction_fields(
     Ok(())
 }
 
-fn parse_repo_track(val: &Value) -> Result<IncidentRepoTrackRecord, IncidentHttpError> {
-    serde_json::from_value::<IncidentRepoTrackRecord>(val.clone()).map_err(|_| {
-        IncidentHttpError::new(
+fn apply_rollout_fields(
+    rollout_obj: &Map<String, Value>,
+    rollout: &mut IncidentRolloutRecord,
+    now: &str,
+) -> Result<(), IncidentHttpError> {
+    if let Some(deployed) = rollout_obj.get("deployed").and_then(Value::as_bool) {
+        rollout.deployed = deployed;
+    }
+    if let Some(v) = non_empty_json_str(rollout_obj.get("buildVersion")) {
+        rollout.build_version = Some(redact_string_bounded(v, 64));
+    }
+    if let Some(sha) = non_empty_json_str(rollout_obj.get("buildSha256")) {
+        if !is_valid_sha256(sha) {
+            return Err(IncidentHttpError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "rollout.buildSha256 must be a 64-character hex SHA-256",
+            ));
+        }
+        rollout.build_sha256 = Some(sha.to_string());
+    }
+    if let Some(v) = non_empty_json_str(rollout_obj.get("kitVersion")) {
+        rollout.kit_version = Some(redact_string_bounded(v, 64));
+    }
+    if let Some(sha) = non_empty_json_str(rollout_obj.get("kitSha256")) {
+        if !is_valid_sha256(sha) {
+            return Err(IncidentHttpError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "rollout.kitSha256 must be a 64-character hex SHA-256",
+            ));
+        }
+        rollout.kit_sha256 = Some(sha.to_string());
+    }
+    if let Some(v) = non_empty_json_str(rollout_obj.get("deskVersion")) {
+        rollout.desk_version = Some(redact_string_bounded(v, 64));
+    }
+    if let Some(sha) = non_empty_json_str(rollout_obj.get("deskSha256")) {
+        if !is_valid_sha256(sha) {
+            return Err(IncidentHttpError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "rollout.deskSha256 must be a 64-character hex SHA-256",
+            ));
+        }
+        rollout.desk_sha256 = Some(sha.to_string());
+    }
+    if let Some(pv) = rollout_obj
+        .get("provenanceVerified")
+        .and_then(Value::as_bool)
+    {
+        rollout.provenance_verified = pv;
+    }
+    if let Some(sample_id) = non_empty_json_str(rollout_obj.get("sampleId")) {
+        rollout.sample_id = Some(redact_string_bounded(sample_id, 128));
+    }
+    if let Some(obs) = non_empty_json_str(rollout_obj.get("observedBuildRef")) {
+        rollout.observed_build_ref = Some(redact_string_bounded(obs, 128));
+    }
+    if let Some(premise) = rollout_obj
+        .get("contractPremiseObserved")
+        .and_then(Value::as_bool)
+    {
+        rollout.contract_premise_observed = premise;
+    }
+    if let Some(normal) = rollout_obj
+        .get("normalResultConfirmed")
+        .and_then(Value::as_bool)
+    {
+        rollout.normal_result_confirmed = normal;
+    }
+    if has_valid_rollout_evidence(rollout) && rollout.verified_at.is_none() {
+        rollout.verified_at = Some(now.to_string());
+        rollout.deployed = true;
+    }
+    Ok(())
+}
+
+fn apply_pull_request_fields(
+    pr_obj: &Map<String, Value>,
+    pr: &mut IncidentPullRequestRecord,
+) -> Result<(), IncidentHttpError> {
+    let was_merged = pr.merged;
+    let prev_merge_sha = pr.merge_sha.clone();
+    if let Some(policy_ref) = non_empty_json_str(pr_obj.get("approvalPolicyRef"))
+        && policy_ref != DEFAULT_APPROVAL_POLICY_REF
+    {
+        return Err(IncidentHttpError::new(
             StatusCode::BAD_REQUEST,
             "invalid_request",
-            "coreTrack/deskTrack must match repo track schema",
-        )
-    })
+            "pullRequest.approvalPolicyRef must equal chonamdoo/agentflow-core#153",
+        ));
+    }
+    pr.approval_policy_ref = DEFAULT_APPROVAL_POLICY_REF.to_string();
+    if let Some(url) = non_empty_json_str(pr_obj.get("url")) {
+        if !is_valid_pr_url(url) {
+            return Err(IncidentHttpError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "pullRequest.url must be https://github.com/<owner>/<repo>/pull/<number>",
+            ));
+        }
+        pr.url = Some(url.to_string());
+    }
+    if let Some(author) = non_empty_json_str(pr_obj.get("author")) {
+        pr.author = Some(redact_string_bounded(author, 80));
+    }
+    if let Some(head_sha) = non_empty_json_str(pr_obj.get("headSha")) {
+        if !is_valid_hex_sha(head_sha) {
+            return Err(IncidentHttpError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "pullRequest.headSha must be a 7-64 character hex SHA",
+            ));
+        }
+        pr.head_sha = Some(head_sha.to_string());
+    }
+    if let Some(approved) = pr_obj
+        .get("creationApprovedByHuman")
+        .and_then(Value::as_bool)
+    {
+        pr.creation_approved_by_human = approved;
+    }
+    if let Some(merge_sha) = non_empty_json_str(pr_obj.get("mergeSha")) {
+        if !is_valid_hex_sha(merge_sha) {
+            return Err(IncidentHttpError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "pullRequest.mergeSha must be a 7-64 character hex SHA",
+            ));
+        }
+        if was_merged
+            && prev_merge_sha
+                .as_deref()
+                .is_some_and(|prev| !prev.eq_ignore_ascii_case(merge_sha))
+        {
+            return Err(IncidentHttpError::with_extra(
+                StatusCode::CONFLICT,
+                "immutable_merge_history",
+                "Cannot overwrite pullRequest.mergeSha once merged.",
+                json!({ "sideEffectCount": 0 }),
+            ));
+        }
+        pr.merge_sha = Some(merge_sha.to_string());
+    }
+    if let Some(merged) = pr_obj.get("merged").and_then(Value::as_bool) {
+        if was_merged && !merged {
+            return Err(IncidentHttpError::with_extra(
+                StatusCode::CONFLICT,
+                "immutable_merge_history",
+                "Cannot unset pullRequest.merged once merged; record recurrence via evaluate-reopen.",
+                json!({ "sideEffectCount": 0 }),
+            ));
+        }
+        if merged && pr.merge_sha.is_none() {
+            return Err(IncidentHttpError::new(
+                StatusCode::BAD_REQUEST,
+                "merge_sha_required",
+                "pullRequest.mergeSha is required when marking pullRequest.merged=true",
+            ));
+        }
+        pr.merged = merged;
+    }
+    Ok(())
+}
+
+fn parse_and_validate_repo_track(
+    val: &Value,
+    existing: Option<&IncidentRepoTrackRecord>,
+    now: &str,
+) -> Result<IncidentRepoTrackRecord, IncidentHttpError> {
+    let Some(obj) = val.as_object() else {
+        return Err(IncidentHttpError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "coreTrack/deskTrack must be a JSON object",
+        ));
+    };
+    let mut track = existing.cloned().unwrap_or_default();
+    if let Some(issue_val) = obj.get("issueRef") {
+        if issue_val.is_null() {
+            track.issue_ref = None;
+        } else if let Some(issue_ref) = non_empty_json_str(Some(issue_val)) {
+            if !is_valid_issue_ref(issue_ref) {
+                return Err(IncidentHttpError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "coreTrack/deskTrack issueRef must have form <owner>/<repo>#<number>",
+                ));
+            }
+            track.issue_ref = Some(issue_ref.to_string());
+        }
+    }
+    if let Some(pr_val) = obj.get("pullRequest")
+        && !pr_val.is_null()
+    {
+        let Some(pr_obj) = pr_val.as_object() else {
+            return Err(IncidentHttpError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "coreTrack/deskTrack pullRequest must be a JSON object",
+            ));
+        };
+        apply_pull_request_fields(pr_obj, &mut track.pull_request)?;
+    } else {
+        track.pull_request.approval_policy_ref = DEFAULT_APPROVAL_POLICY_REF.to_string();
+    }
+    if let Some(rollout_val) = obj.get("rollout")
+        && !rollout_val.is_null()
+    {
+        let Some(rollout_obj) = rollout_val.as_object() else {
+            return Err(IncidentHttpError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "coreTrack/deskTrack rollout must be a JSON object",
+            ));
+        };
+        apply_rollout_fields(rollout_obj, &mut track.rollout, now)?;
+    }
+    Ok(track)
+}
+
+fn has_privileged_tracking_mutation(body: &Value) -> bool {
+    [
+        "issueClosure",
+        "pullRequest",
+        "independentReview",
+        "rollout",
+        "coreTrack",
+        "deskTrack",
+        "fixVerification",
+        "postMergeReplay",
+    ]
+    .into_iter()
+    .any(|key| body.get(key).is_some_and(|v| !v.is_null()))
 }
 
 fn apply_tracking_update(
     data_dir: &Path,
     actor: &str,
+    host_mode: HostMode,
     body: &Value,
     existing_tracking: &IncidentTrackingRecord,
     approvals: &mut HashMap<String, IncidentApprovalRecord>,
     now: &str,
 ) -> Result<IncidentTrackingRecord, IncidentHttpError> {
+    if !is_owner_approval_actor(actor) && has_privileged_tracking_mutation(body) {
+        return Err(IncidentHttpError::with_extra(
+            StatusCode::FORBIDDEN,
+            "owner_approval_required",
+            "Only an owner session may update privileged C36 incident lifecycle fields.",
+            json!({ "realWorkCreated": false, "sideEffectCount": 0 }),
+        ));
+    }
+
     let mut updated = existing_tracking.clone();
     let prev_head_sha = existing_tracking
         .effective_head_sha()
@@ -1965,14 +2328,22 @@ fn apply_tracking_update(
         if core_val.is_null() {
             updated.core_track = None;
         } else {
-            updated.core_track = Some(parse_repo_track(core_val)?);
+            updated.core_track = Some(parse_and_validate_repo_track(
+                core_val,
+                updated.core_track.as_ref(),
+                now,
+            )?);
         }
     }
     if let Some(desk_val) = body.get("deskTrack") {
         if desk_val.is_null() {
             updated.desk_track = None;
         } else {
-            updated.desk_track = Some(parse_repo_track(desk_val)?);
+            updated.desk_track = Some(parse_and_validate_repo_track(
+                desk_val,
+                updated.desk_track.as_ref(),
+                now,
+            )?);
         }
     }
 
@@ -1982,6 +2353,7 @@ fn apply_tracking_update(
         apply_reproduction_fields(
             data_dir,
             actor,
+            host_mode,
             body,
             repro_val,
             &mut updated,
@@ -2011,6 +2383,7 @@ fn apply_tracking_update(
         apply_reproduction_fields(
             data_dir,
             actor,
+            host_mode,
             body,
             &Value::Object(top_level_repro_patch),
             &mut updated,
@@ -2072,55 +2445,7 @@ fn apply_tracking_update(
                 "pullRequest must be a JSON object",
             ));
         };
-        if let Some(url) = non_empty_json_str(pr_obj.get("url")) {
-            if !is_valid_pr_url(url) {
-                return Err(IncidentHttpError::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "pullRequest.url must be https://github.com/<owner>/<repo>/pull/<number>",
-                ));
-            }
-            updated.pull_request.url = Some(url.to_string());
-        }
-        if let Some(author) = non_empty_json_str(pr_obj.get("author")) {
-            updated.pull_request.author = Some(redact_string_bounded(author, 80));
-        }
-        if let Some(head_sha) = non_empty_json_str(pr_obj.get("headSha")) {
-            if !is_valid_hex_sha(head_sha) {
-                return Err(IncidentHttpError::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "pullRequest.headSha must be a 7-64 character hex SHA",
-                ));
-            }
-            updated.pull_request.head_sha = Some(head_sha.to_string());
-        }
-        if let Some(approved) = pr_obj
-            .get("creationApprovedByHuman")
-            .and_then(Value::as_bool)
-        {
-            updated.pull_request.creation_approved_by_human = approved;
-        }
-        if let Some(merge_sha) = non_empty_json_str(pr_obj.get("mergeSha")) {
-            if !is_valid_hex_sha(merge_sha) {
-                return Err(IncidentHttpError::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "pullRequest.mergeSha must be a 7-64 character hex SHA",
-                ));
-            }
-            updated.pull_request.merge_sha = Some(merge_sha.to_string());
-        }
-        if let Some(merged) = pr_obj.get("merged").and_then(Value::as_bool) {
-            if merged && updated.pull_request.merge_sha.is_none() {
-                return Err(IncidentHttpError::new(
-                    StatusCode::BAD_REQUEST,
-                    "merge_sha_required",
-                    "pullRequest.mergeSha is required when marking pullRequest.merged=true",
-                ));
-            }
-            updated.pull_request.merged = merged;
-        }
+        apply_pull_request_fields(pr_obj, &mut updated.pull_request)?;
     }
 
     if let Some(issue_ref_val) = body.get("issueReference")
@@ -2158,14 +2483,6 @@ fn apply_tracking_update(
         };
         if let Some(closed) = closure_obj.get("closed").and_then(Value::as_bool) {
             if closed {
-                if !is_owner_approval_actor(actor) {
-                    return Err(IncidentHttpError::with_extra(
-                        StatusCode::FORBIDDEN,
-                        "owner_approval_required",
-                        "Only an owner session may record actual issue closure.",
-                        json!({ "sideEffectCount": 0 }),
-                    ));
-                }
                 let closed_by =
                     non_empty_json_str(closure_obj.get("closedBy")).ok_or_else(|| {
                         IncidentHttpError::new(
@@ -2186,9 +2503,13 @@ fn apply_tracking_update(
                 updated.issue_closure.closed_by = Some(redact_string_bounded(closed_by, 80));
                 updated.issue_closure.closure_evidence = Some(redact_string_bounded(evidence, 512));
                 updated.issue_closure.closed_at = Some(now.to_string());
-            } else {
-                updated.issue_closure.closed = false;
-                updated.issue_closure.closed_at = None;
+            } else if existing_tracking.issue_closure.closed {
+                return Err(IncidentHttpError::with_extra(
+                    StatusCode::CONFLICT,
+                    "immutable_closure_history",
+                    "Cannot unset issueClosure.closed once closed; use evaluate-reopen and approved reopen publish.",
+                    json!({ "sideEffectCount": 0 }),
+                ));
             }
         }
     }
@@ -2203,159 +2524,12 @@ fn apply_tracking_update(
                 "rollout must be a JSON object",
             ));
         };
-        if let Some(deployed) = rollout_obj.get("deployed").and_then(Value::as_bool) {
-            updated.rollout.deployed = deployed;
-        }
-        if let Some(v) = non_empty_json_str(rollout_obj.get("buildVersion")) {
-            updated.rollout.build_version = Some(redact_string_bounded(v, 64));
-        }
-        if let Some(sha) = non_empty_json_str(rollout_obj.get("buildSha256")) {
-            if !is_valid_sha256(sha) {
-                return Err(IncidentHttpError::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "rollout.buildSha256 must be a 64-character hex SHA-256",
-                ));
-            }
-            updated.rollout.build_sha256 = Some(sha.to_string());
-        }
-        if let Some(v) = non_empty_json_str(rollout_obj.get("kitVersion")) {
-            updated.rollout.kit_version = Some(redact_string_bounded(v, 64));
-        }
-        if let Some(sha) = non_empty_json_str(rollout_obj.get("kitSha256")) {
-            if !is_valid_sha256(sha) {
-                return Err(IncidentHttpError::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "rollout.kitSha256 must be a 64-character hex SHA-256",
-                ));
-            }
-            updated.rollout.kit_sha256 = Some(sha.to_string());
-        }
-        if let Some(v) = non_empty_json_str(rollout_obj.get("deskVersion")) {
-            updated.rollout.desk_version = Some(redact_string_bounded(v, 64));
-        }
-        if let Some(sha) = non_empty_json_str(rollout_obj.get("deskSha256")) {
-            if !is_valid_sha256(sha) {
-                return Err(IncidentHttpError::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "rollout.deskSha256 must be a 64-character hex SHA-256",
-                ));
-            }
-            updated.rollout.desk_sha256 = Some(sha.to_string());
-        }
-        if let Some(pv) = rollout_obj
-            .get("provenanceVerified")
-            .and_then(Value::as_bool)
-        {
-            updated.rollout.provenance_verified = pv;
-        }
-        if let Some(sample_id) = non_empty_json_str(rollout_obj.get("sampleId")) {
-            updated.rollout.sample_id = Some(redact_string_bounded(sample_id, 128));
-        }
-        if let Some(obs) = non_empty_json_str(rollout_obj.get("observedBuildRef")) {
-            updated.rollout.observed_build_ref = Some(redact_string_bounded(obs, 128));
-        }
-        if let Some(premise) = rollout_obj
-            .get("contractPremiseObserved")
-            .and_then(Value::as_bool)
-        {
-            updated.rollout.contract_premise_observed = premise;
-        }
-        if let Some(normal) = rollout_obj
-            .get("normalResultConfirmed")
-            .and_then(Value::as_bool)
-        {
-            updated.rollout.normal_result_confirmed = normal;
-        }
-        if has_valid_rollout_evidence(&updated.rollout) && updated.rollout.verified_at.is_none() {
-            updated.rollout.verified_at = Some(now.to_string());
-            updated.rollout.deployed = true;
-        }
+        apply_rollout_fields(rollout_obj, &mut updated.rollout, now)?;
     }
 
     let current_head_sha = updated.effective_head_sha().map(ToString::to_string);
-    if let Some(review_val) = body.get("independentReview")
-        && !review_val.is_null()
-    {
-        let Some(review_obj) = review_val.as_object() else {
-            return Err(IncidentHttpError::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "independentReview must be a JSON object",
-            ));
-        };
-        let reviewer = non_empty_json_str(review_obj.get("reviewer"))
-            .map(|s| redact_string_bounded(s, 80))
-            .or_else(|| updated.independent_review.reviewer.clone());
-        let verdict = non_empty_json_str(review_obj.get("verdict"))
-            .unwrap_or(updated.independent_review.verdict.as_str())
-            .to_string();
-        if !matches!(
-            verdict.as_str(),
-            "pending" | "approved" | "changes_requested"
-        ) {
-            return Err(IncidentHttpError::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "independentReview.verdict must be pending, approved, or changes_requested",
-            ));
-        }
-        let reviewed_sha = match non_empty_json_str(review_obj.get("reviewedSha")) {
-            Some(sha) => {
-                if !is_valid_hex_sha(sha) {
-                    return Err(IncidentHttpError::new(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request",
-                        "independentReview.reviewedSha must be a 7-64 character hex SHA",
-                    ));
-                }
-                Some(sha.to_string())
-            }
-            None => None,
-        };
-        if verdict == "approved"
-            && let (Some(author), Some(rev)) =
-                (updated.pull_request.author.as_deref(), reviewer.as_deref())
-            && author.eq_ignore_ascii_case(rev)
-        {
-            return Err(IncidentHttpError::with_extra(
-                StatusCode::CONFLICT,
-                "self_review_forbidden",
-                "PR author cannot approve their own review.",
-                json!({ "sideEffectCount": 0 }),
-            ));
-        }
-        if matches!(verdict.as_str(), "approved" | "changes_requested") {
-            let Some(ref rev_sha) = reviewed_sha else {
-                return Err(IncidentHttpError::with_extra(
-                    StatusCode::BAD_REQUEST,
-                    "review_sha_required",
-                    "independentReview.reviewedSha is required for approved or changes_requested verdicts.",
-                    json!({ "sideEffectCount": 0 }),
-                ));
-            };
-            if let Some(ref head_sha) = current_head_sha
-                && !rev_sha.eq_ignore_ascii_case(head_sha)
-            {
-                return Err(IncidentHttpError::with_extra(
-                    StatusCode::CONFLICT,
-                    "stale_review_head_mismatch",
-                    "Cannot attach review from an older SHA to a new HEAD.",
-                    json!({
-                        "reviewedSha": rev_sha,
-                        "currentHeadSha": head_sha,
-                        "sideEffectCount": 0,
-                    }),
-                ));
-            }
-        }
-        updated.independent_review.reviewer = reviewer;
-        updated.independent_review.verdict = verdict;
-        updated.independent_review.reviewed_sha = reviewed_sha;
-        updated.independent_review.stale = false;
-    } else if let Some(ref new_head) = current_head_sha {
+    let mut head_invalidated_prior_review = false;
+    if let Some(ref new_head) = current_head_sha {
         let head_moved = prev_head_sha
             .as_deref()
             .is_some_and(|old| !old.eq_ignore_ascii_case(new_head));
@@ -2386,7 +2560,104 @@ fn apply_tracking_update(
             updated.independent_review.verdict = "pending".to_string();
             updated.independent_review.stale = true;
             updated.independent_review.final_head_sha_matched = false;
+            head_invalidated_prior_review = true;
         }
+    }
+
+    if let Some(review_val) = body.get("independentReview")
+        && !review_val.is_null()
+    {
+        let Some(review_obj) = review_val.as_object() else {
+            return Err(IncidentHttpError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "independentReview must be a JSON object",
+            ));
+        };
+        let reviewer = match review_obj.get("reviewer") {
+            Some(Value::Null) => None,
+            Some(_) => {
+                non_empty_json_str(review_obj.get("reviewer")).map(|s| redact_string_bounded(s, 80))
+            }
+            None => updated.independent_review.reviewer.clone(),
+        };
+        let verdict = non_empty_json_str(review_obj.get("verdict"))
+            .unwrap_or(updated.independent_review.verdict.as_str())
+            .to_string();
+        if !matches!(
+            verdict.as_str(),
+            "pending" | "approved" | "changes_requested"
+        ) {
+            return Err(IncidentHttpError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "independentReview.verdict must be pending, approved, or changes_requested",
+            ));
+        }
+        let reviewed_sha = match non_empty_json_str(review_obj.get("reviewedSha")) {
+            Some(sha) => {
+                if !is_valid_hex_sha(sha) {
+                    return Err(IncidentHttpError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "independentReview.reviewedSha must be a 7-64 character hex SHA",
+                    ));
+                }
+                Some(sha.to_string())
+            }
+            None => None,
+        };
+        if verdict == "approved" && reviewer.as_deref().is_none_or(|r| r.trim().is_empty()) {
+            return Err(IncidentHttpError::with_extra(
+                StatusCode::BAD_REQUEST,
+                "reviewer_required",
+                "independentReview.reviewer is required when verdict is approved.",
+                json!({ "sideEffectCount": 0 }),
+            ));
+        }
+        if matches!(verdict.as_str(), "approved" | "changes_requested") {
+            let Some(ref rev_sha) = reviewed_sha else {
+                return Err(IncidentHttpError::with_extra(
+                    StatusCode::BAD_REQUEST,
+                    "review_sha_required",
+                    "independentReview.reviewedSha is required for approved or changes_requested verdicts.",
+                    json!({ "sideEffectCount": 0 }),
+                ));
+            };
+            if let Some(ref head_sha) = current_head_sha
+                && !rev_sha.eq_ignore_ascii_case(head_sha)
+            {
+                return Err(IncidentHttpError::with_extra(
+                    StatusCode::CONFLICT,
+                    "stale_review_head_mismatch",
+                    "Cannot attach review from an older SHA to a new HEAD.",
+                    json!({
+                        "reviewedSha": rev_sha,
+                        "currentHeadSha": head_sha,
+                        "sideEffectCount": 0,
+                    }),
+                ));
+            }
+        }
+        updated.independent_review.reviewer = reviewer;
+        updated.independent_review.verdict = verdict.clone();
+        updated.independent_review.reviewed_sha = reviewed_sha;
+        updated.independent_review.stale = verdict == "pending" && head_invalidated_prior_review;
+    }
+
+    if updated.independent_review.verdict == "approved"
+        && let (Some(author), Some(rev)) = (
+            updated.pull_request.author.as_deref(),
+            updated.independent_review.reviewer.as_deref(),
+        )
+        && author.eq_ignore_ascii_case(rev)
+    {
+        return Err(IncidentHttpError::with_extra(
+            StatusCode::CONFLICT,
+            "self_review_forbidden",
+            "PR author cannot approve their own review.",
+            json!({ "sideEffectCount": 0 }),
+        ));
     }
 
     if let Some(replay_val) = body.get("postMergeReplay")
@@ -2739,7 +3010,7 @@ pub fn execute_incident_action(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    let mut store = read_incidents_store(data_dir);
+    let mut store = load_incidents_store_strict(data_dir)?;
     let now = now_iso();
 
     if action == "report" {
@@ -2755,8 +3026,17 @@ pub fn execute_incident_action(
                 }),
             ));
         }
+        let nested_repro = body.get("reproduction");
+        let nested_repro_exec = nested_repro
+            .and_then(|r| r.get("reproExecuted"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let nested_repro_status_reproduced =
+            nested_repro.and_then(|r| non_empty_json_str(r.get("status"))) == Some("reproduced");
         if body.get("executeRepro").and_then(Value::as_bool) == Some(true)
             || body.get("autoExecute").and_then(Value::as_bool) == Some(true)
+            || nested_repro_exec
+            || nested_repro_status_reproduced
         {
             return Err(IncidentHttpError::with_extra(
                 StatusCode::FORBIDDEN,
@@ -2866,9 +3146,19 @@ pub fn execute_incident_action(
         cfg.unattended_updates_enabled = false;
         store_publish_config(&mut store, &cfg);
 
-        let id = incident_entry_id(body)
-            .map(ToString::to_string)
-            .unwrap_or_else(new_uuid);
+        let id = match incident_entry_id(body) {
+            Some(raw) => {
+                if !is_valid_incident_id(raw) {
+                    return Err(IncidentHttpError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "Incident draftId/id is invalid",
+                    ));
+                }
+                raw.to_string()
+            }
+            None => new_uuid(),
+        };
         let existing = store.get("drafts").and_then(|d| d.get(&id)).cloned();
         let existing_trk = store
             .get("tracking")
@@ -2917,9 +3207,21 @@ pub fn execute_incident_action(
             raw.to_string()
         }
         None if action == "report" => new_uuid(),
-        None if action == "forward-diagnostic" => non_empty_json_str(body.get("diagnosticDraftId"))
-            .map(ToString::to_string)
-            .unwrap_or_else(new_uuid),
+        None if action == "forward-diagnostic" => {
+            match non_empty_json_str(body.get("diagnosticDraftId")) {
+                Some(raw) => {
+                    if !is_valid_incident_id(raw) {
+                        return Err(IncidentHttpError::new(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            "diagnosticDraftId is invalid",
+                        ));
+                    }
+                    raw.to_string()
+                }
+                None => new_uuid(),
+            }
+        }
         None => {
             return Err(IncidentHttpError::new(
                 StatusCode::BAD_REQUEST,
@@ -2969,8 +3271,15 @@ pub fn execute_incident_action(
                 || body.get("provider").is_some()
                 || body.get("reproPlanId").is_some()
             {
-                tracking =
-                    apply_tracking_update(data_dir, actor, body, &tracking, &mut approvals, &now)?;
+                tracking = apply_tracking_update(
+                    data_dir,
+                    actor,
+                    host_mode,
+                    body,
+                    &tracking,
+                    &mut approvals,
+                    &now,
+                )?;
                 tracking.reproduction.plan_authored_only = true;
                 tracking.reproduction.repro_executed = false;
                 tracking.refresh_lifecycle_summary();
@@ -3070,8 +3379,15 @@ pub fn execute_incident_action(
         }
         "tracking" => {
             let mut approvals = load_approvals(&store);
-            let updated_tracking =
-                apply_tracking_update(data_dir, actor, body, &tracking, &mut approvals, &now)?;
+            let updated_tracking = apply_tracking_update(
+                data_dir,
+                actor,
+                host_mode,
+                body,
+                &tracking,
+                &mut approvals,
+                &now,
+            )?;
             let record = build_incident_record(
                 &id,
                 action,
@@ -3356,6 +3672,25 @@ pub fn execute_incident_action(
 
             let mut ledger = load_dispatch_ledger(&store);
             if let Some(existing_marker) = ledger.delivery_keys.get(&delivery_key).cloned() {
+                let matching_record = ledger.records.iter().rev().find(|rec| {
+                    rec.delivery_key == delivery_key || rec.request_marker == existing_marker
+                });
+                if let Some(rec) = matching_record
+                    && (rec.draft_id != id
+                        || rec.target_repo != target_repo
+                        || rec.action != publish_action)
+                {
+                    return Err(IncidentHttpError::with_extra(
+                        StatusCode::CONFLICT,
+                        "delivery_key_conflict",
+                        "webhookDeliveryId was already used for a different draft, targetRepo, or action.",
+                        json!({
+                            "realWorkCreated": false,
+                            "sideEffectCount": 0,
+                            "external_requests_sent": 0,
+                        }),
+                    ));
+                }
                 let existing_record = store
                     .get("drafts")
                     .and_then(|d| d.get(&id))
@@ -3449,6 +3784,7 @@ pub fn execute_incident_action(
             ledger
                 .delivery_keys
                 .insert(delivery_key.clone(), request_marker.clone());
+            prune_delivery_keys(&mut ledger, &delivery_key);
             ledger.total_external_requests_sent =
                 ledger.total_external_requests_sent.saturating_add(1);
             store_dispatch_ledger(&mut store, &ledger);
@@ -3485,15 +3821,21 @@ pub fn execute_incident_action(
         "split" => {
             let record =
                 build_incident_record(&id, action, body, existing.as_ref(), Some(&tracking), &now);
-            let split_id = format!("{id}-split");
-            let split_record = build_incident_record(&split_id, action, body, None, None, &now);
+            let split_id = next_valid_split_id(&id, &store);
+            let split_tracking = IncidentTrackingRecord::new(&split_id, &now);
+            let split_record =
+                build_incident_record(&split_id, action, body, None, Some(&split_tracking), &now);
             if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
                 drafts.insert(id.clone(), record.clone());
+                drafts.insert(split_id.clone(), split_record.clone());
             }
             if let Some(incidents) = store.get_mut("incidents").and_then(Value::as_array_mut) {
                 upsert_incident_list_entry(incidents, &id, &record);
+                upsert_incident_list_entry(incidents, &split_id, &split_record);
             }
+            store_tracking_record(&mut store, &split_id, &split_tracking);
             persist_store(data_dir, &store)?;
+            persist_tracking_mirror(data_dir, &split_id, &split_tracking, &split_record)?;
             Ok((
                 StatusCode::OK,
                 json!({
@@ -3506,6 +3848,108 @@ pub fn execute_incident_action(
                     "external_requests_sent": 0,
                 }),
             ))
+        }
+        "merge" => {
+            let explicit_source = non_empty_json_str(body.get("sourceId"))
+                .or_else(|| non_empty_json_str(body.get("source_id")));
+            let legacy_source = non_empty_json_str(body.get("mergedWith"));
+            let source_id_opt = explicit_source.or(legacy_source).map(ToString::to_string);
+            if let Some(ref src_id) = source_id_opt {
+                if !is_valid_incident_id(src_id) || src_id == &id {
+                    return Err(IncidentHttpError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "sourceId must be a valid incident id different from targetId",
+                    ));
+                }
+            }
+            if explicit_source.is_some() && existing.is_none() {
+                return Err(IncidentHttpError::new(
+                    StatusCode::NOT_FOUND,
+                    "draft_not_found",
+                    "Target incident draft not found",
+                ));
+            }
+            let source_draft = source_id_opt
+                .as_deref()
+                .and_then(|src| store.get("drafts").and_then(|d| d.get(src)).cloned());
+            if explicit_source.is_some() && source_draft.is_none() {
+                return Err(IncidentHttpError::new(
+                    StatusCode::NOT_FOUND,
+                    "draft_not_found",
+                    "Source incident draft not found",
+                ));
+            }
+            let mut merged_record =
+                build_incident_record(&id, action, body, existing.as_ref(), Some(&tracking), &now);
+            if let Some(ref src_id) = source_id_opt {
+                let mut aliases: Vec<String> = merged_record
+                    .get("aliases")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !aliases.iter().any(|a| a == src_id) {
+                    aliases.push(src_id.clone());
+                }
+                if let Some(ref src_val) = source_draft {
+                    if let Some(src_aliases) = src_val.get("aliases").and_then(Value::as_array) {
+                        for alias in src_aliases.iter().filter_map(Value::as_str) {
+                            if !aliases.iter().any(|a| a == alias) {
+                                aliases.push(alias.to_string());
+                            }
+                        }
+                    }
+                    let tgt_count = merged_record
+                        .get("unique_occurrence_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1);
+                    let src_count = src_val
+                        .get("unique_occurrence_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1);
+                    if let Some(obj) = merged_record.as_object_mut() {
+                        obj.insert(
+                            "unique_occurrence_count".to_string(),
+                            json!(tgt_count.saturating_add(src_count)),
+                        );
+                    }
+                }
+                if let Some(obj) = merged_record.as_object_mut() {
+                    obj.insert("aliases".to_string(), json!(aliases));
+                }
+                if source_draft.is_some() {
+                    if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
+                        drafts.remove(src_id);
+                    }
+                    if let Some(incidents) =
+                        store.get_mut("incidents").and_then(Value::as_array_mut)
+                    {
+                        incidents.retain(|item| incident_entry_id(item) != Some(src_id.as_str()));
+                    }
+                }
+            }
+            if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
+                drafts.insert(id.clone(), merged_record.clone());
+            }
+            if let Some(incidents) = store.get_mut("incidents").and_then(Value::as_array_mut) {
+                upsert_incident_list_entry(incidents, &id, &merged_record);
+            }
+            persist_store(data_dir, &store)?;
+            let payload = merge_extra_fields(
+                merged_record.clone(),
+                json!({
+                    "ok": true,
+                    "id": id,
+                    "record": merged_record,
+                    "external_requests_sent": 0,
+                }),
+            );
+            Ok((StatusCode::OK, payload))
         }
         _ => {
             let record =
@@ -3531,9 +3975,28 @@ pub fn execute_incident_action(
     }
 }
 
+fn next_valid_split_id(base_id: &str, store: &Value) -> String {
+    let drafts = store.get("drafts").and_then(Value::as_object);
+    let simple = format!("{base_id}-split");
+    if simple.len() <= 128
+        && is_valid_incident_id(&simple)
+        && drafts.is_none_or(|m| !m.contains_key(&simple))
+    {
+        return simple;
+    }
+    let prefix: String = base_id.chars().take(112).collect();
+    let suffix = &sha256_hex(format!("{base_id}|split|{}", new_uuid()).as_bytes())[..8];
+    format!("{prefix}-sp-{suffix}")
+}
+
 pub fn handle_get_incidents(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
-    let overview = build_incidents_overview(ctx.data_dir);
-    json_response_opts(StatusCode::OK, &overview, ctx.csp_host, ctx.skip_csp)
+    match load_incidents_store_strict(ctx.data_dir) {
+        Ok(store) => {
+            let overview = build_incidents_overview_from_store(&store);
+            json_response_opts(StatusCode::OK, &overview, ctx.csp_host, ctx.skip_csp)
+        }
+        Err(err) => err.into_response(ctx),
+    }
 }
 
 pub fn handle_get_draft(ctx: &Batch2Context<'_>, draft_id: &str) -> Response<Full<Bytes>> {
@@ -3546,7 +4009,10 @@ pub fn handle_get_draft(ctx: &Batch2Context<'_>, draft_id: &str) -> Response<Ful
             ctx.skip_csp,
         );
     }
-    let store = read_incidents_store(ctx.data_dir);
+    let store = match load_incidents_store_strict(ctx.data_dir) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(ctx),
+    };
     let found = store.get("drafts").and_then(|d| d.get(draft_id)).cloned();
     match found {
         Some(raw_draft) => {
@@ -5552,6 +6018,582 @@ mod tests {
         );
 
         task.abort();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn r2_security_immutability_review_tracks_split_merge_corrupt_and_caps() {
+        let (root, port, _state, task) = spawn_server("r2-reg", HostMode::Normal).await;
+
+        let (st, nested_exec) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/report",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "summary": "nested reproExecuted bypass attempt",
+                "reproduction": { "reproExecuted": true }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(
+            nested_exec["error"]["code"],
+            "repro_execution_requires_separate_approval"
+        );
+        assert_eq!(nested_exec["realWorkCreated"], false);
+
+        let (st, nested_repro) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/report",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "summary": "nested status reproduced bypass attempt",
+                "reproduction": { "status": "reproduced" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(
+            nested_repro["error"]["code"],
+            "repro_execution_requires_separate_approval"
+        );
+
+        let (st, rep_a) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/report",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "summary": "R2 primary draft A",
+                "reproKey": "r2:primary",
+                "failedSha": "39579b3c2"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let draft_a = rep_a["id"].as_str().expect("draft_a").to_string();
+
+        let (st, bypass_status) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/tracking",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "draftId": draft_a,
+                "reproduction": { "status": "reproduced" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(
+            bypass_status["error"]["code"],
+            "repro_execution_requires_approval"
+        );
+
+        let (st, no_reviewer) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/tracking",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "draftId": draft_a,
+                "pullRequest": { "headSha": "aaaa111" },
+                "independentReview": { "verdict": "approved", "reviewedSha": "aaaa111" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(no_reviewer["error"]["code"], "reviewer_required");
+
+        let (st, approved_before_author) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/tracking",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "draftId": draft_a,
+                "pullRequest": { "headSha": "aaaa111" },
+                "independentReview": {
+                    "reviewer": "alice",
+                    "verdict": "approved",
+                    "reviewedSha": "aaaa111"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            approved_before_author["tracking"]["lifecycleSummary"]["finalShaReviewValid"],
+            true
+        );
+
+        let (st, backfill_self) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/tracking",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "draftId": draft_a,
+                "pullRequest": { "author": "alice" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(backfill_self["error"]["code"], "self_review_forbidden");
+
+        let (st, head_move_with_pending) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/tracking",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "draftId": draft_a,
+                "pullRequest": { "author": "bob", "headSha": "bbbb222" },
+                "independentReview": { "reviewer": null, "verdict": "pending", "reviewedSha": null }
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "head move with pending failed: {head_move_with_pending}"
+        );
+        assert_eq!(
+            head_move_with_pending["tracking"]["independentReview"]["stale"],
+            true
+        );
+        assert_eq!(
+            head_move_with_pending["tracking"]["independentReview"]["staleReviewHistory"]
+                .as_array()
+                .expect("stale history")
+                .len(),
+            1
+        );
+        assert_eq!(
+            head_move_with_pending["tracking"]["lifecycleSummary"]["finalShaReviewValid"],
+            false
+        );
+
+        let (st, _) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/tracking",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "draftId": draft_a,
+                "pullRequest": { "merged": true, "mergeSha": "cccc333" },
+                "issueClosure": {
+                    "closed": true,
+                    "closedBy": "chonamdoo",
+                    "closureEvidence": "verified on cccc333"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, unmerge) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/tracking",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "draftId": draft_a,
+                "pullRequest": { "merged": false }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(unmerge["error"]["code"], "immutable_merge_history");
+
+        let (st, rewrite_merge_sha) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/tracking",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "draftId": draft_a,
+                "pullRequest": { "mergeSha": "dddd444" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(
+            rewrite_merge_sha["error"]["code"],
+            "immutable_merge_history"
+        );
+
+        let (st, unclose) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/tracking",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "draftId": draft_a,
+                "issueClosure": { "closed": false }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(unclose["error"]["code"], "immutable_closure_history");
+
+        let std_token = pair_session(port, "mobile:standard", "StdR2Phone").await;
+        for payload in [
+            json!({ "draftId": draft_a, "issueClosure": { "closed": false } }),
+            json!({ "draftId": draft_a, "pullRequest": { "headSha": "eeee555" } }),
+            json!({ "draftId": draft_a, "independentReview": { "reviewer": "neon", "verdict": "approved", "reviewedSha": "bbbb222" } }),
+            json!({ "draftId": draft_a, "rollout": { "deployed": true } }),
+            json!({ "draftId": draft_a, "coreTrack": { "issueRef": "chonamdoo/agentflow-core#1" } }),
+            json!({ "draftId": draft_a, "fixVerification": { "sameTestPassed": true } }),
+            json!({ "draftId": draft_a, "postMergeReplay": { "mainSha": "eeee555", "reproduced": false } }),
+        ] {
+            let (st, resp) = send_request(
+                port,
+                "POST",
+                "/api/af/incidents/tracking",
+                Some(&std_token),
+                Some(&payload),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::FORBIDDEN,
+                "non-owner must be blocked: {resp}"
+            );
+            assert_eq!(resp["error"]["code"], "owner_approval_required");
+        }
+
+        let (st, bad_policy) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/tracking",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "draftId": draft_a,
+                "coreTrack": {
+                    "issueRef": "chonamdoo/agentflow-core#10",
+                    "pullRequest": { "approvalPolicyRef": "evil/repo#1" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_policy["error"]["code"], "invalid_request");
+
+        let (st, ok_track) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/tracking",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "draftId": draft_a,
+                "coreTrack": {
+                    "issueRef": "chonamdoo/agentflow-core#10",
+                    "pullRequest": {
+                        "url": "https://github.com/chonamdoo/agentflow-core/pull/11",
+                        "author": "worker-core"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            ok_track["tracking"]["coreTrack"]["pullRequest"]["approvalPolicyRef"],
+            super::DEFAULT_APPROVAL_POLICY_REF
+        );
+
+        let long_id = format!("inc-{}", "a".repeat(120));
+        let (st, _) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/report",
+            Some(TEST_TOKEN),
+            Some(&json!({ "id": long_id, "summary": "long id split test" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, split_resp) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/split",
+            Some(TEST_TOKEN),
+            Some(&json!({ "draftId": long_id, "occurrences": ["occ-1"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let split_id = split_resp["split"]["draft_id"]
+            .as_str()
+            .expect("split draft_id")
+            .to_string();
+        assert!(split_id.len() <= 128);
+        assert!(super::is_valid_incident_id(&split_id));
+
+        let (st, fetched_split) = send_request(
+            port,
+            "GET",
+            &format!("/api/af/incidents/drafts/{split_id}"),
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "split draft must be persisted: {fetched_split}"
+        );
+
+        let (st, bad_merge_missing) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/merge",
+            Some(TEST_TOKEN),
+            Some(&json!({ "targetId": long_id, "sourceId": "nonexistent-source" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert_eq!(bad_merge_missing["error"]["code"], "draft_not_found");
+
+        let (st, merged_resp) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/merge",
+            Some(TEST_TOKEN),
+            Some(&json!({ "targetId": long_id, "sourceId": split_id })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "merge failed: {merged_resp}");
+        assert!(
+            merged_resp["aliases"]
+                .as_array()
+                .expect("aliases")
+                .iter()
+                .any(|a| a == &json!(split_id))
+        );
+        assert_eq!(merged_resp["unique_occurrence_count"], 2);
+        let (st, merged_src_gone) = send_request(
+            port,
+            "GET",
+            &format!("/api/af/incidents/drafts/{split_id}"),
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::NOT_FOUND,
+            "merged source must be removed: {merged_src_gone}"
+        );
+
+        let (st, bad_cfg_id) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/publish-config",
+            Some(TEST_TOKEN),
+            Some(&json!({ "id": "-bad..id", "targetRepo": "chonamdoo/agentflow-desk", "enable": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_cfg_id["error"]["code"], "invalid_request");
+
+        let (st, bad_diag_id) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/forward-diagnostic",
+            Some(TEST_TOKEN),
+            Some(&json!({ "diagnosticDraftId": "-bad..id" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_diag_id["error"]["code"], "invalid_request");
+
+        let (st, _) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/publish-config",
+            Some(TEST_TOKEN),
+            Some(&json!({ "targetRepo": "chonamdoo/agentflow-desk", "writerId": "w1", "enable": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, rep_b) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/report",
+            Some(TEST_TOKEN),
+            Some(&json!({ "summary": "R2 second draft B" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let draft_b = rep_b["id"].as_str().expect("draft_b").to_string();
+
+        let (st, appr_a) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/approve",
+            Some(TEST_TOKEN),
+            Some(&json!({ "draftId": draft_a, "targetRepo": "chonamdoo/agentflow-desk", "action": "create" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let aid_a = appr_a["approvalId"].as_str().expect("aid_a").to_string();
+
+        let (st, pub_a) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/publish",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "draftId": draft_a,
+                "targetRepo": "chonamdoo/agentflow-desk",
+                "action": "create",
+                "approvalId": aid_a,
+                "webhookDeliveryId": "wh-cross-draft-collision"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(pub_a["external_requests_sent"], 1);
+
+        let (st, appr_b) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/approve",
+            Some(TEST_TOKEN),
+            Some(&json!({ "draftId": draft_b, "targetRepo": "chonamdoo/agentflow-desk", "action": "create" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let aid_b = appr_b["approvalId"].as_str().expect("aid_b").to_string();
+
+        let (st, collision) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/publish",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "draftId": draft_b,
+                "targetRepo": "chonamdoo/agentflow-desk",
+                "action": "create",
+                "approvalId": aid_b,
+                "webhookDeliveryId": "wh-cross-draft-collision"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(collision["error"]["code"], "delivery_key_conflict");
+        assert_eq!(collision["external_requests_sent"], 0);
+
+        let (hold_root, hold_port, _hold_state, hold_task) =
+            spawn_server("boot-hold-repro", HostMode::BootHold).await;
+        let (st, hold_rep) = send_request(
+            hold_port,
+            "POST",
+            "/api/af/incidents/report",
+            Some(TEST_TOKEN),
+            Some(&json!({ "summary": "boot hold repro exec test" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let hold_id = hold_rep["id"].as_str().expect("hold_id").to_string();
+        let (st, hold_exec) = send_request(
+            hold_port,
+            "POST",
+            "/api/af/incidents/tracking",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "draftId": hold_id,
+                "reproduction": { "reproExecuted": true }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(hold_exec["error"]["code"], "host_boot_hold");
+
+        let corrupt_path = hold_root.join("data").join("af-incidents.json");
+        fs::write(&corrupt_path, "{not-valid-json").expect("write corrupt store");
+        let (st, corrupt_get) = send_request(
+            hold_port,
+            "GET",
+            "/api/af/incidents",
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(corrupt_get["error"]["code"], "incidents_store_corrupt");
+        let (st, corrupt_post) = send_request(
+            hold_port,
+            "POST",
+            "/api/af/incidents/report",
+            Some(TEST_TOKEN),
+            Some(&json!({ "summary": "must not wipe corrupt store" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(corrupt_post["error"]["code"], "incidents_store_corrupt");
+        assert_eq!(
+            fs::read_to_string(&corrupt_path).expect("read corrupt file"),
+            "{not-valid-json"
+        );
+
+        let mut cap_store = super::empty_incidents_store();
+        for idx in 0..(super::MAX_APPROVALS + 10) {
+            let rec = super::IncidentApprovalRecord {
+                schema: 1,
+                approval_id: format!("appr-{idx:016x}"),
+                draft_id: "d1".to_string(),
+                target_repo: "chonamdoo/agentflow-desk".to_string(),
+                action: "create".to_string(),
+                existing_issue_number: None,
+                visibility: "shareable".to_string(),
+                body_sha256: BUILD_SHA256.to_string(),
+                approved_by: "desktop_owner:local".to_string(),
+                approved_at: format!("2026-12-13T00:00:{:02}Z", idx % 60),
+                used: idx % 2 == 0,
+                draft_body_snapshot: None,
+            };
+            super::store_approval(&mut cap_store, &rec);
+        }
+        assert_eq!(
+            cap_store["approvals"].as_object().expect("approvals").len(),
+            super::MAX_APPROVALS
+        );
+        for idx in 0..(super::MAX_SIGNALS_LEDGER + 10) {
+            super::store_signal_entry(
+                &mut cap_store,
+                &format!("sig:{idx}"),
+                &super::SignalDedupEntry {
+                    draft_id: "d1".to_string(),
+                    recorded_at: format!("2026-12-13T00:{:02}:00Z", idx % 60),
+                    seen_count: 1,
+                },
+            );
+        }
+        assert_eq!(
+            cap_store["signalsLedger"]
+                .as_object()
+                .expect("signals")
+                .len(),
+            super::MAX_SIGNALS_LEDGER
+        );
+        let mut cap_ledger = super::IncidentDispatchLedger::default();
+        for idx in 0..(super::MAX_DELIVERY_KEYS + 10) {
+            let k = format!("webhook:k-{idx:04}");
+            cap_ledger
+                .delivery_keys
+                .insert(k.clone(), format!("req-{idx:04}"));
+            super::prune_delivery_keys(&mut cap_ledger, &k);
+        }
+        assert_eq!(cap_ledger.delivery_keys.len(), super::MAX_DELIVERY_KEYS);
+
+        hold_task.abort();
+        task.abort();
+        let _ = fs::remove_dir_all(&hold_root);
         let _ = fs::remove_dir_all(&root);
     }
 }

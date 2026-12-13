@@ -582,13 +582,61 @@ impl IncidentRecordEntry {
     }
 }
 
+fn deserialize_incident_drafts<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, IncidentRecordEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    let mut out = BTreeMap::new();
+    match raw {
+        None | Some(Value::Null) => Ok(out),
+        Some(Value::Object(map)) => {
+            for (key, val) in map {
+                if let Some(mut entry) = entry_from_incident_value(&val) {
+                    if entry.id.trim().is_empty() {
+                        entry.id = key.clone();
+                    }
+                    out.insert(key, entry);
+                } else {
+                    let mut entry: IncidentRecordEntry =
+                        serde_json::from_value(val).map_err(serde::de::Error::custom)?;
+                    if entry.id.trim().is_empty() {
+                        entry.id = key.clone();
+                    }
+                    out.insert(key, entry);
+                }
+            }
+            Ok(out)
+        }
+        Some(Value::Array(items)) => {
+            for val in items {
+                if let Some(entry) = entry_from_incident_value(&val) {
+                    out.insert(entry.id.clone(), entry);
+                } else {
+                    let entry: IncidentRecordEntry =
+                        serde_json::from_value(val).map_err(serde::de::Error::custom)?;
+                    if !entry.id.trim().is_empty() {
+                        out.insert(entry.id.clone(), entry);
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(serde::de::Error::custom(
+            "drafts must be a JSON object, array, or null",
+        )),
+    }
+}
+
 /// Incidents store response returned by `GET /api/af/incidents`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IncidentsStoreResponse {
     #[serde(default, deserialize_with = "null_as_default")]
     pub incidents: Vec<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_incident_drafts")]
     pub drafts: BTreeMap<String, IncidentRecordEntry>,
 }
 
@@ -1976,6 +2024,55 @@ mod tests {
         let inc_client = DeskClient::new(DeskConfig::new(inc_url, "tok").unwrap()).unwrap();
         let store = inc_client.get_incidents_store().await.unwrap();
         assert_eq!(store.drafts.get("d1").unwrap().action, "report");
+
+        let inc_array_body = json!({
+            "drafts": [
+                {
+                    "schema": 1,
+                    "draft_id": "d2",
+                    "id": "d2",
+                    "action": "tracking",
+                    "updatedAt": "2026-12-13T00:00:00Z",
+                    "contract_id": "desk_projection_parity",
+                    "observation_point_id": "desk_surface_parity_check",
+                    "reason_code": "desk_surface_mismatch",
+                    "owner_repo": "desk",
+                    "status": "confirmed",
+                    "visibility": "shareable",
+                    "unique_occurrence_count": 2,
+                    "body": "{}",
+                    "data": { "summary": "Array wire payload" }
+                }
+            ],
+            "privateDrafts": [],
+            "unobserved": [],
+            "envOnly": [],
+            "publishSupported": true,
+            "incidents": []
+        })
+        .to_string();
+        let inc_array_url =
+            serve_once("GET /api/af/incidents HTTP/1.1", "200 OK", inc_array_body).await;
+        let inc_array_client =
+            DeskClient::new(DeskConfig::new(inc_array_url, "tok").unwrap()).unwrap();
+        let array_store = inc_array_client.get_incidents_store().await.unwrap();
+        assert_eq!(array_store.drafts.get("d2").unwrap().action, "tracking");
+        assert_eq!(
+            array_store.drafts.get("d2").unwrap().resolved_summary(),
+            Some("Array wire payload")
+        );
+        assert_eq!(array_store.merged_records().len(), 1);
+
+        let null_store: IncidentsStoreResponse =
+            serde_json::from_value(json!({ "incidents": [], "drafts": null })).unwrap();
+        assert!(null_store.drafts.is_empty());
+
+        assert!(
+            serde_json::from_value::<IncidentsStoreResponse>(
+                json!({ "incidents": [], "drafts": 123 })
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
