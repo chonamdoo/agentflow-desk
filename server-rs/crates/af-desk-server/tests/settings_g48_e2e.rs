@@ -367,8 +367,16 @@ async fn g48_updates_and_notes_read_settings_cache_and_changelog_honestly() {
     assert_eq!(st, StatusCode::OK, "{refreshed}");
     assert_eq!(refreshed["mode"], json!("auto"));
     assert_eq!(refreshed["enabled"], json!(true));
-    assert!(refreshed["checkedAt"].as_str().is_some());
-    assert_eq!(refreshed.get("error"), Some(&Value::Null));
+    assert_eq!(refreshed["latest"], json!("1.3.0"));
+    assert_eq!(refreshed["checkedAt"], json!("2026-12-07T00:00:00Z"));
+    assert_eq!(refreshed["updateAvailable"], json!(false));
+    assert_eq!(refreshed["available"], json!(false));
+    assert!(
+        refreshed["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("AFDESK_UPDATE_CHECK_URL")),
+        "{refreshed}"
+    );
 
     fs::write(
         h.data_dir.join("CHANGELOG.md"),
@@ -431,4 +439,592 @@ async fn g48_updates_and_notes_read_settings_cache_and_changelog_honestly() {
     assert_eq!(install_cap["error"]["capability"], json!("app.self_update"));
 
     h.shutdown().await;
+}
+
+mod updates_boundary_e2e {
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use http::{Method, StatusCode};
+    use http_body_util::{BodyExt, Full};
+    use hyper::Request;
+    use hyper_util::rt::TokioIo;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Notify;
+
+    const TOKEN: &str = "updates-boundary-e2e-token-0123456789abc";
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct ChildServer {
+        child: Child,
+        port: u16,
+        root: PathBuf,
+        data_dir: PathBuf,
+    }
+
+    impl Drop for ChildServer {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn make_temp_root(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "af-upd-e2e-{label}-{}-{}-{nanos}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).expect("mkdir root");
+        root
+    }
+
+    async fn spawn_real_server(
+        label: &str,
+        version: &str,
+        feed_url: Option<&str>,
+        channel: Option<&str>,
+    ) -> ChildServer {
+        let root = make_temp_root(label);
+        let lock_home = root.join("lock");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&lock_home).expect("mkdir lock");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+
+        let token_path = root.join("token.txt");
+        fs::write(&token_path, format!("{TOKEN}\n")).expect("write token");
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+        let bin = env!("CARGO_BIN_EXE_af-desk-server");
+        let mut cmd = af_desk_server::git_env::command_std_without_git_env(bin);
+        cmd.env(
+            "AFDESK_MIGRATIONS_DIR",
+            af_desk_db::test_support::migrations_dir(),
+        )
+        .env_remove("AFDESK_UPDATE_CHECK")
+        .env_remove("CODEDEN_UPDATE_CHECK")
+        .env_remove("AFDESK_UPDATE_CHECK_URL")
+        .env_remove("AFDESK_UPDATE_CHANNEL")
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--version",
+            version,
+            "--token-file",
+            token_path.to_str().expect("token path"),
+            "--lock-home",
+            lock_home.to_str().expect("lock path"),
+            "--data-dir",
+            data_dir.to_str().expect("data path"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        if let Some(url) = feed_url {
+            cmd.env("AFDESK_UPDATE_CHECK_URL", url);
+        }
+        if let Some(ch) = channel {
+            cmd.env("AFDESK_UPDATE_CHANNEL", ch);
+        }
+
+        let mut child = cmd.spawn().expect("spawn af-desk-server");
+        let stdout = child.stdout.take().expect("stdout pipe");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).expect("read ready line");
+        assert!(n > 0, "server exited before printing ready line");
+        let ready: Value = serde_json::from_str(line.trim()).expect("parse ready json");
+        let port = ready["port"].as_u64().expect("ready port") as u16;
+
+        let srv = ChildServer {
+            child,
+            port,
+            root,
+            data_dir,
+        };
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok((st, _)) = api_req_raw(srv.port, Method::GET, "/api/health", None).await
+                && st == StatusCode::OK
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "server did not become healthy on port {}",
+                srv.port
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        srv
+    }
+
+    async fn api_req_with_token_raw(
+        port: u16,
+        token: Option<&str>,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(StatusCode, Value), String> {
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .map_err(|e| e.to_string())?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let payload = body
+            .map(|v| serde_json::to_vec(&v).expect("serialize"))
+            .unwrap_or_default();
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("content-type", "application/json");
+        if let Some(tok) = token {
+            builder = builder.header("authorization", format!("Bearer {tok}"));
+        }
+        let req = builder
+            .body(Full::new(bytes::Bytes::from(payload)))
+            .map_err(|e| e.to_string())?;
+        let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let raw = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| e.to_string())?
+            .to_bytes();
+        Ok((status, serde_json::from_slice(&raw).unwrap_or(Value::Null)))
+    }
+
+    async fn api_req_raw(
+        port: u16,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(StatusCode, Value), String> {
+        api_req_with_token_raw(port, Some(TOKEN), method, path, body).await
+    }
+
+    async fn api_req(
+        port: u16,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        api_req_raw(port, method, path, body)
+            .await
+            .expect("api request")
+    }
+
+    async fn api_req_token(
+        port: u16,
+        token: Option<&str>,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        api_req_with_token_raw(port, token, method, path, body)
+            .await
+            .expect("api request with token")
+    }
+
+    async fn pair_mobile_token(port: u16, scope: &str, device_name: &str) -> String {
+        let (st, issued) = api_req(
+            port,
+            Method::POST,
+            "/api/network/mobile-pair",
+            Some(json!({ "allowLoopback": true, "scope": scope })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "issue pair ({scope}): {issued}");
+        let code = issued["code"].as_str().expect("pair code").to_string();
+        let env_id = issued["environmentId"]
+            .as_str()
+            .expect("environmentId")
+            .to_string();
+        let (st, exchanged) = api_req_token(
+            port,
+            None,
+            Method::POST,
+            "/api/auth/pair/exchange",
+            Some(json!({
+                "code": code,
+                "deviceName": device_name,
+                "platform": "android",
+                "env": env_id,
+                "scope": scope,
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "exchange pair ({scope}): {exchanged}");
+        exchanged["sessionToken"]
+            .as_str()
+            .expect("sessionToken")
+            .to_string()
+    }
+
+    fn read_disk_cache(data_dir: &Path) -> Value {
+        let raw = fs::read_to_string(data_dir.join("update-check.json")).expect("read cache");
+        serde_json::from_str(&raw).expect("parse cache")
+    }
+
+    #[tokio::test]
+    async fn updates_unconfigured_feed_does_not_claim_latest_or_available() {
+        let srv = spawn_real_server("unconfigured", "0.7.14", None, None).await;
+
+        let (st, initial) = api_req(srv.port, Method::GET, "/api/updates", None).await;
+        assert_eq!(st, StatusCode::OK, "{initial}");
+        assert_eq!(initial["current"], json!("0.7.14"));
+        assert_eq!(initial["latest"], Value::Null);
+        assert_eq!(initial["checkedAt"], Value::Null);
+        assert_eq!(initial["updateAvailable"], json!(false));
+        assert_eq!(initial["available"], json!(false));
+        assert_eq!(initial["error"], Value::Null);
+
+        let (st, refreshed) = api_req(srv.port, Method::GET, "/api/updates?refresh=1", None).await;
+        assert_eq!(st, StatusCode::OK, "{refreshed}");
+        assert_eq!(refreshed["latest"], Value::Null);
+        assert_eq!(refreshed["checkedAt"], Value::Null);
+        assert_eq!(refreshed["updateAvailable"], json!(false));
+        assert_eq!(refreshed["available"], json!(false));
+        assert!(
+            refreshed["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("AFDESK_UPDATE_CHECK_URL")),
+            "{refreshed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn updates_fail_closed_for_unknown_current_version_and_preserve_capabilities() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let feed_port = listener.local_addr().expect("addr").port();
+        let feed_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"version":"0.7.15","channel":"stable","notes":["New build"]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let feed_url = format!("http://127.0.0.1:{feed_port}/latest.json");
+        let srv =
+            spawn_real_server("unknown-ver", "unknown", Some(&feed_url), Some("stable")).await;
+
+        let (st, body) = api_req(srv.port, Method::GET, "/api/updates?refresh=1", None).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["current"], json!("unknown"));
+        assert_eq!(body["latest"], json!("0.7.15"));
+        assert_eq!(body["error"], Value::Null);
+        assert_eq!(body["updateAvailable"], json!(false));
+        assert_eq!(body["available"], json!(false));
+
+        for path in [
+            "/api/updates/install",
+            "/api/updates/restart",
+            "/api/updates/rollback",
+        ] {
+            let (st, cap) = api_req(srv.port, Method::POST, path, Some(json!({}))).await;
+            assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{path}: {cap}");
+            assert_eq!(cap["error"]["code"], json!("capability_unavailable"));
+            assert_eq!(cap["error"]["capability"], json!("app.self_update"));
+        }
+
+        feed_task.abort();
+    }
+
+    #[tokio::test]
+    async fn updates_separate_last_success_from_errors_reject_mismatch_and_drop_late_responses() {
+        let mode = Arc::new(AtomicUsize::new(0));
+        let race_calls = Arc::new(AtomicUsize::new(0));
+        let slow_started = Arc::new(Notify::new());
+        let slow_release = Arc::new(Notify::new());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let feed_port = listener.local_addr().expect("addr").port();
+        let mode_srv = Arc::clone(&mode);
+        let race_calls_srv = Arc::clone(&race_calls);
+        let started_srv = Arc::clone(&slow_started);
+        let release_srv = Arc::clone(&slow_release);
+
+        let feed_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode_conn = Arc::clone(&mode_srv);
+                let race_conn = Arc::clone(&race_calls_srv);
+                let started_conn = Arc::clone(&started_srv);
+                let release_conn = Arc::clone(&release_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let current_mode = mode_conn.load(Ordering::SeqCst);
+                    let (status, body) = match current_mode {
+                        0 => (
+                            "200 OK",
+                            r#"{"product":"agentflow-desk","channel":"stable","version":"0.7.15","notes":["Stable 0.7.15"]}"#,
+                        ),
+                        1 => ("503 Service Unavailable", r#"{"error":"offline"}"#),
+                        2 => (
+                            "200 OK",
+                            r#"{"product":"agentflow-desk","channel":"canary","version":"0.7.16","notes":["Canary"]}"#,
+                        ),
+                        3 => (
+                            "200 OK",
+                            r#"{"product":"agentflow-desk","channel":"stable","available":false,"version":"0.7.16","notes":["Staged"]}"#,
+                        ),
+                        4 => {
+                            let call_idx = race_conn.fetch_add(1, Ordering::SeqCst);
+                            if call_idx == 0 {
+                                started_conn.notify_one();
+                                release_conn.notified().await;
+                                (
+                                    "200 OK",
+                                    r#"{"product":"agentflow-desk","channel":"stable","version":"0.7.13","notes":["Late older"]}"#,
+                                )
+                            } else {
+                                (
+                                    "200 OK",
+                                    r#"{"product":"agentflow-desk","channel":"stable","version":"0.7.16","notes":["Fresh 0.7.16"]}"#,
+                                )
+                            }
+                        }
+                        _ => ("500 Internal Server Error", "{}"),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let feed_url = format!("http://127.0.0.1:{feed_port}/feed.json");
+        let srv = spawn_real_server("boundaries", "0.7.14", Some(&feed_url), Some("stable")).await;
+
+        let (st, ok_res) = api_req(srv.port, Method::GET, "/api/updates?refresh=1", None).await;
+        assert_eq!(st, StatusCode::OK, "{ok_res}");
+        assert_eq!(ok_res["latest"], json!("0.7.15"));
+        assert_eq!(ok_res["updateAvailable"], json!(true));
+        assert_eq!(ok_res["available"], json!(true));
+        assert_eq!(ok_res["error"], Value::Null);
+        let first_checked_at = ok_res["checkedAt"]
+            .as_str()
+            .expect("checkedAt string")
+            .to_string();
+
+        mode.store(1, Ordering::SeqCst);
+        let (st, err_res) = api_req(srv.port, Method::GET, "/api/updates?refresh=1", None).await;
+        assert_eq!(st, StatusCode::OK, "{err_res}");
+        assert_eq!(err_res["latest"], json!("0.7.15"));
+        assert_eq!(err_res["checkedAt"], json!(first_checked_at));
+        assert_eq!(err_res["updateAvailable"], json!(false));
+        assert_eq!(err_res["available"], json!(false));
+        assert!(
+            err_res["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("HTTP 503")),
+            "{err_res}"
+        );
+        let disk_after_err = read_disk_cache(&srv.data_dir);
+        assert_eq!(disk_after_err["lastSuccessAt"], json!(first_checked_at));
+        assert!(disk_after_err["lastErrorAt"].as_str().is_some());
+
+        mode.store(2, Ordering::SeqCst);
+        let (st, ch_res) = api_req(srv.port, Method::GET, "/api/updates?refresh=1", None).await;
+        assert_eq!(st, StatusCode::OK, "{ch_res}");
+        assert_eq!(ch_res["latest"], json!("0.7.15"));
+        assert_eq!(ch_res["checkedAt"], json!(first_checked_at));
+        assert_eq!(ch_res["updateAvailable"], json!(false));
+        assert!(
+            ch_res["error"].as_str().is_some_and(|e| e.contains("채널")),
+            "{ch_res}"
+        );
+
+        mode.store(3, Ordering::SeqCst);
+        let (st, rollout_res) =
+            api_req(srv.port, Method::GET, "/api/updates?refresh=1", None).await;
+        assert_eq!(st, StatusCode::OK, "{rollout_res}");
+        assert_eq!(rollout_res["latest"], json!("0.7.15"));
+        assert_eq!(rollout_res["checkedAt"], json!(first_checked_at));
+        assert_eq!(rollout_res["updateAvailable"], json!(false));
+        assert!(
+            rollout_res["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("아직 배포되지 않았습니다")),
+            "{rollout_res}"
+        );
+
+        mode.store(4, Ordering::SeqCst);
+        let port_slow = srv.port;
+        let slow_task = tokio::spawn(async move {
+            api_req(port_slow, Method::GET, "/api/updates?refresh=1", None).await
+        });
+        slow_started.notified().await;
+
+        let (st, fast_res) = api_req(srv.port, Method::GET, "/api/updates?refresh=1", None).await;
+        assert_eq!(st, StatusCode::OK, "{fast_res}");
+        assert_eq!(fast_res["latest"], json!("0.7.16"));
+        assert_eq!(fast_res["error"], Value::Null);
+        assert_eq!(fast_res["updateAvailable"], json!(true));
+
+        slow_release.notify_one();
+        let (st_slow, slow_res) = slow_task.await.expect("slow join");
+        assert_eq!(st_slow, StatusCode::OK, "{slow_res}");
+        assert_eq!(slow_res["latest"], json!("0.7.16"));
+        assert_eq!(slow_res["error"], Value::Null);
+        assert_eq!(slow_res["updateAvailable"], json!(true));
+
+        let (st, final_res) = api_req(srv.port, Method::GET, "/api/updates", None).await;
+        assert_eq!(st, StatusCode::OK, "{final_res}");
+        assert_eq!(final_res["latest"], json!("0.7.16"));
+        assert_eq!(final_res["error"], Value::Null);
+        assert_eq!(final_res["updateAvailable"], json!(true));
+
+        let (st, notes_res) = api_req(
+            srv.port,
+            Method::GET,
+            "/api/updates/notes?version=0.7.16",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{notes_res}");
+        assert_eq!(notes_res["notes"], json!(["Fresh 0.7.16"]));
+
+        let (st, bad_notes) = api_req(
+            srv.port,
+            Method::GET,
+            "/api/updates/notes?version=../etc",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_notes}");
+        assert_eq!(bad_notes["error"]["code"], json!("invalid_version"));
+
+        feed_task.abort();
+    }
+
+    #[tokio::test]
+    async fn updates_mobile_readonly_allows_cache_read_and_forbids_explicit_refresh() {
+        let feed_hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let feed_port = listener.local_addr().expect("addr").port();
+        let hits_srv = Arc::clone(&feed_hits);
+        let feed_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_conn = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    hits_conn.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"product":"agentflow-desk","channel":"stable","version":"0.7.15","notes":["Cached note"]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let feed_url = format!("http://127.0.0.1:{feed_port}/latest.json");
+        let srv = spawn_real_server("ro-refresh", "0.7.14", Some(&feed_url), Some("stable")).await;
+
+        let (st, owner_ok) = api_req(srv.port, Method::GET, "/api/updates?refresh=1", None).await;
+        assert_eq!(st, StatusCode::OK, "{owner_ok}");
+        assert_eq!(owner_ok["latest"], json!("0.7.15"));
+        assert_eq!(feed_hits.load(Ordering::SeqCst), 1);
+
+        let ro_token = pair_mobile_token(srv.port, "mobile:readonly", "Pixel-RO").await;
+
+        let (st, ro_read) =
+            api_req_token(srv.port, Some(&ro_token), Method::GET, "/api/updates", None).await;
+        assert_eq!(st, StatusCode::OK, "{ro_read}");
+        assert_eq!(ro_read["latest"], json!("0.7.15"));
+        assert_eq!(ro_read["updateAvailable"], json!(true));
+        assert_eq!(feed_hits.load(Ordering::SeqCst), 1);
+
+        for refresh_path in ["/api/updates?refresh=1", "/api/updates?refresh=true"] {
+            let (st, denied) =
+                api_req_token(srv.port, Some(&ro_token), Method::GET, refresh_path, None).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{refresh_path}: {denied}");
+            assert_eq!(denied["error"]["code"], json!("forbidden"));
+        }
+        assert_eq!(feed_hits.load(Ordering::SeqCst), 1);
+
+        let (st, ro_notes) = api_req_token(
+            srv.port,
+            Some(&ro_token),
+            Method::GET,
+            "/api/updates/notes?version=0.7.15",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{ro_notes}");
+        assert_eq!(ro_notes["notes"], json!(["Cached note"]));
+
+        let (st, ro_install) = api_req_token(
+            srv.port,
+            Some(&ro_token),
+            Method::POST,
+            "/api/updates/install",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{ro_install}");
+
+        let std_token = pair_mobile_token(srv.port, "mobile:standard", "Pixel-STD").await;
+        let (st, std_refresh) = api_req_token(
+            srv.port,
+            Some(&std_token),
+            Method::GET,
+            "/api/updates?refresh=1",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{std_refresh}");
+        assert_eq!(feed_hits.load(Ordering::SeqCst), 2);
+
+        feed_task.abort();
+    }
 }
