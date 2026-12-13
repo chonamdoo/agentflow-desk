@@ -1627,6 +1627,26 @@ pub async fn spawn_server_without_af_projector(
     .await
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub async fn spawn_server_isolated(
+    config: Config,
+    home: PathBuf,
+    bin_dir: PathBuf,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    spawn_server_inner(
+        config,
+        None,
+        default_trust_anchors(),
+        SpawnServerExtras {
+            isolated_discovery: Some((home, bin_dir, true)),
+            af_attach_config: None,
+            disable_af_projector: true,
+            ..SpawnServerExtras::default()
+        },
+    )
+    .await
+}
+
 #[derive(Default)]
 struct SpawnServerExtras {
     isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
@@ -2445,12 +2465,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for ProxyStr
     }
 }
 
-struct AttachWsWatch {
-    session_id: String,
-    expires_at: Instant,
-    revoke_rx: tokio::sync::broadcast::Receiver<String>,
-}
-
 struct LifecycleCall {
     parts: http::request::Parts,
     body: Incoming,
@@ -2537,7 +2551,7 @@ struct ConnCtx {
     framing_active: Arc<AtomicBool>,
     pre_response_1xx: PreResponse1xx,
     ws_tunnel_tx: mpsc::UnboundedSender<WsTunnel>,
-    native_ws_tx: mpsc::UnboundedSender<(NativeWsFuture, Option<AttachWsWatch>)>,
+    native_ws_tx: mpsc::UnboundedSender<NativeWsFuture>,
     body_drain_tx: mpsc::UnboundedSender<(Incoming, usize)>,
     lifecycle_tx: mpsc::UnboundedSender<LifecycleCall>,
     req_seq: Arc<AtomicU64>,
@@ -2687,43 +2701,12 @@ pub async fn handle_connection_with_mode<S: AsyncRead + AsyncWrite + Unpin + Sen
             _ = tunnel.run() => {}
             _ = wait_for_shutdown_signal(&mut shutdown_rx) => {}
         }
-    } else if let Ok((ws_fut, mut attach_ws_watch)) = native_ws_rx.try_recv()
+    } else if let Ok(ws_fut) = native_ws_rx.try_recv()
         && !*shutdown_rx.borrow()
     {
         tokio::select! {
             _ = ws_fut => {}
             _ = wait_for_shutdown_signal(&mut shutdown_rx) => {}
-            _ = async {
-                match attach_ws_watch.as_mut() {
-                    Some(watch) => {
-                        let deadline = tokio::time::Instant::from_std(watch.expires_at);
-                        tokio::select! {
-                            _ = tokio::time::sleep_until(deadline) => {}
-                            _ = async {
-                                loop {
-                                    match watch.revoke_rx.recv().await {
-                                        Ok(revoked_id)
-                                            if revoked_id == "*" || revoked_id == watch.session_id =>
-                                        {
-                                            break;
-                                        }
-                                        Ok(_) => {}
-                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                            if !state.ssh_attach.is_session_active(&watch.session_id) {
-                                                break;
-                                            }
-                                        }
-                                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                                            break;
-                                        }
-                                    }
-                                }
-                            } => {}
-                        }
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {}
         }
     }
 }
@@ -2960,12 +2943,23 @@ async fn handle_http_request(
 
     let ingress_mode = ctx.ingress_mode;
     let ticket_subscription = std::sync::OnceLock::new();
-    let ticket_check = |ticket: &str| {
-        state.batch2_state.take_ws_ticket(ticket)
-            || state
-                .batch2_state
-                .take_mobile_ws_ticket(ticket)
-                .is_some_and(|subscription| ticket_subscription.set(subscription).is_ok())
+    let ticket_check = |ticket: &str| match &ingress_mode {
+        IngressMode::TailscaleServe { host } => state
+            .batch2_state
+            .take_mobile_ws_ticket_for_host(ticket, host)
+            .is_some_and(|subscription| ticket_subscription.set(subscription).is_ok()),
+        IngressMode::Local => {
+            state.batch2_state.take_ws_ticket(ticket)
+                || raw_host
+                    .as_deref()
+                    .and_then(|host| {
+                        state
+                            .batch2_state
+                            .take_mobile_ws_ticket_for_host(ticket, host)
+                    })
+                    .is_some_and(|subscription| ticket_subscription.set(subscription).is_ok())
+        }
+        IngressMode::SshAttach { .. } => false,
     };
     let cds_check = |token: &str, host: &str| -> Option<String> {
         state.batch2_state.verify_cds_token_for_host(token, host)
@@ -3297,22 +3291,23 @@ async fn handle_http_request(
             return Ok(resp);
         }
         let mobile_bearer = auth_parts.actor.starts_with("mobile:");
-        let mobile = if mobile_bearer {
-            bearer_token(&parts).and_then(|token| state.batch2_state.mobile_subscription(token))
-        } else {
-            ticket_subscription.into_inner()
-        };
-        if (mobile_bearer && mobile.is_none())
-            || mobile.as_ref().is_some_and(|session| !session.is_active())
-        {
-            return Ok(ws_rejected_response(
-                empty_status_response(StatusCode::UNAUTHORIZED),
-                is_head,
-            ));
-        }
-        let pre_ws_watch = if let Some(attach_sess) = auth_parts.attach_session.as_ref() {
-            let revoke_rx = state.ssh_attach.subscribe_revocations();
-            if !state.ssh_attach.is_session_active(&attach_sess.session_id) {
+        let ws_subscription = if mobile_bearer {
+            let Some(session) = bearer_token(&parts)
+                .and_then(|token| state.batch2_state.mobile_subscription(token))
+                .filter(crate::auth::SessionSubscription::is_active)
+            else {
+                return Ok(ws_rejected_response(
+                    empty_status_response(StatusCode::UNAUTHORIZED),
+                    is_head,
+                ));
+            };
+            Some(session)
+        } else if let Some(attach_sess) = auth_parts.attach_session.as_ref() {
+            let Some(session) = state
+                .ssh_attach
+                .session_subscription(&attach_sess.session_id)
+                .filter(crate::auth::SessionSubscription::is_active)
+            else {
                 let resp = boxed_response(json_error_opts(
                     StatusCode::UNAUTHORIZED,
                     "sign_in_required",
@@ -3321,14 +3316,19 @@ async fn handle_http_request(
                     skip_csp,
                 ));
                 return Ok(ws_rejected_response(resp, is_head));
-            }
-            Some(AttachWsWatch {
-                session_id: attach_sess.session_id.clone(),
-                expires_at: attach_sess.expires_at,
-                revoke_rx,
-            })
+            };
+            Some(session)
         } else {
-            None
+            match ticket_subscription.into_inner() {
+                Some(session) if session.is_active() => Some(session),
+                Some(_) => {
+                    return Ok(ws_rejected_response(
+                        empty_status_response(StatusCode::UNAUTHORIZED),
+                        is_head,
+                    ));
+                }
+                None => None,
+            }
         };
         if !auth_parts.proxy_only
             && state.db.is_some()
@@ -3359,7 +3359,7 @@ async fn handle_http_request(
             })
         {
             if let Some(fut) = fut_opt {
-                let fut: NativeWsFuture = match mobile {
+                let fut: NativeWsFuture = match ws_subscription {
                     Some(session) => Box::pin(async move {
                         let guarded = session.guard(fut.into_stream());
                         tokio::pin!(guarded);
@@ -3367,7 +3367,7 @@ async fn handle_http_request(
                     }),
                     None => fut,
                 };
-                let _ = ctx.native_ws_tx.send((fut, pre_ws_watch));
+                let _ = ctx.native_ws_tx.send(fut);
                 return Ok(resp);
             }
             return Ok(ws_capability_rejected_response(resp, is_head));
@@ -3731,17 +3731,31 @@ async fn dispatch_authenticated(
                         ));
                     }
                     Batch4HttpOutcome::Streaming(resp) => {
-                        let resp = if actor.starts_with("mobile:") {
-                            let Some(session) = bearer_token(&parts)
+                        let subscription = if actor.starts_with("mobile:") {
+                            match bearer_token(&parts)
                                 .and_then(|token| state.batch2_state.mobile_subscription(token))
-                            else {
-                                return Ok(empty_status_response(StatusCode::UNAUTHORIZED));
-                            };
-                            resp.map(|body| {
-                                BoxBody::new(StreamBody::new(session.guard(BodyStream::new(body))))
-                            })
+                                .filter(crate::auth::SessionSubscription::is_active)
+                            {
+                                Some(session) => Some(session),
+                                None => return Ok(empty_status_response(StatusCode::UNAUTHORIZED)),
+                            }
+                        } else if let Some(attach_sess) = attach_session.as_ref() {
+                            match state
+                                .ssh_attach
+                                .session_subscription(&attach_sess.session_id)
+                                .filter(crate::auth::SessionSubscription::is_active)
+                            {
+                                Some(session) => Some(session),
+                                None => return Ok(empty_status_response(StatusCode::UNAUTHORIZED)),
+                            }
                         } else {
-                            resp
+                            None
+                        };
+                        let resp = match subscription {
+                            Some(session) => resp.map(|body| {
+                                BoxBody::new(StreamBody::new(session.guard(BodyStream::new(body))))
+                            }),
+                            None => resp,
                         };
                         return Ok(attach_cookie(resp, set_cookie));
                     }
