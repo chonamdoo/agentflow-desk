@@ -24,7 +24,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use uuid::Uuid;
 
@@ -869,9 +869,33 @@ impl TurnReadOnlyCallBudget {
     }
 }
 
+struct RunningTool {
+    name: String,
+    project_id: String,
+    started: Instant,
+    cancel: oneshot::Sender<()>,
+}
+
+impl RunningTool {
+    fn receipt(
+        self,
+        outcome: &str,
+        source_statuses: BTreeMap<String, SourceStatus>,
+    ) -> ReadOnlyMcpCallRecord {
+        drop(self.cancel);
+        ReadOnlyMcpCallRecord {
+            tool_name: self.name,
+            project_id: Some(self.project_id),
+            outcome: outcome.to_string(),
+            duration_ms: self.started.elapsed().as_millis() as u64,
+            source_statuses,
+        }
+    }
+}
+
 enum TurnSlot {
     Pending,
-    Open,
+    Open(Vec<Option<RunningTool>>),
     Closed,
 }
 
@@ -2157,18 +2181,25 @@ impl ReadOnlyShared {
     fn open(&self) {
         let mut slot = self.turn_slot.lock().unwrap_or_else(|err| err.into_inner());
         if matches!(*slot, TurnSlot::Pending) {
-            *slot = TurnSlot::Open;
+            *slot = TurnSlot::Open(Vec::new());
         }
     }
 
     fn close(&self) {
         let mut slot = self.turn_slot.lock().unwrap_or_else(|err| err.into_inner());
-        *slot = TurnSlot::Closed;
+        if let TurnSlot::Open(calls) = std::mem::replace(&mut *slot, TurnSlot::Closed) {
+            for call in calls.into_iter().flatten() {
+                self.record_audit(call.receipt("turn_ended", BTreeMap::new()));
+            }
+        }
     }
 
-    fn reserve_call_slot(&self) -> Result<(), (&'static str, &'static str)> {
-        let slot = self.turn_slot.lock().unwrap_or_else(|err| err.into_inner());
-        match *slot {
+    fn reserve_call_slot<T>(
+        &self,
+        register: impl FnOnce(&mut Vec<Option<RunningTool>>) -> T,
+    ) -> Result<T, (&'static str, &'static str)> {
+        let mut slot = self.turn_slot.lock().unwrap_or_else(|err| err.into_inner());
+        match &mut *slot {
             TurnSlot::Pending => Err((
                 "turn_not_started",
                 "This turn has not started yet. Tool call rejected.",
@@ -2177,7 +2208,10 @@ impl ReadOnlyShared {
                 "turn_ended",
                 "This turn has already ended. Tool call rejected.",
             )),
-            TurnSlot::Open => self.budget.try_reserve(),
+            TurnSlot::Open(calls) => {
+                self.budget.try_reserve()?;
+                Ok(register(calls))
+            }
         }
     }
 
@@ -2212,7 +2246,18 @@ impl ReadOnlyShared {
         match method {
             "initialize" => Ok(self.initialize_result(params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": readonly_brief_tool_definitions() })),
+            "tools/list" => {
+                let closed = matches!(
+                    *self.turn_slot.lock().unwrap_or_else(|err| err.into_inner()),
+                    TurnSlot::Closed
+                );
+                let tools = if closed {
+                    Vec::new()
+                } else {
+                    readonly_brief_tool_definitions()
+                };
+                Ok(json!({ "tools": tools }))
+            }
             "tools/call" => self.call_tool(params).await,
             "resources/list" => Ok(json!({ "resources": readonly_brief_resource_definitions() })),
             "resources/templates/list" => {
@@ -2259,7 +2304,7 @@ impl ReadOnlyShared {
                 "`uri` must be a non-empty string".to_string(),
             ));
         }
-        if let Err((code, message)) = self.reserve_call_slot() {
+        if let Err((code, message)) = self.reserve_call_slot(|_| ()) {
             self.record_audit(ReadOnlyMcpCallRecord {
                 tool_name: "resources/read".to_string(),
                 project_id: None,
@@ -2451,65 +2496,92 @@ impl ReadOnlyShared {
             MAX_INCOMPLETE_ITEMS_LIMIT
         };
 
-        if let Err((code, message)) = self.reserve_call_slot() {
-            let err_payload = json!({
-                "code": code,
-                "message": message,
-                "projectId": project_id,
-            });
-            self.record_audit(ReadOnlyMcpCallRecord {
-                tool_name: name.to_string(),
-                project_id: Some(project_id),
-                outcome: code.to_string(),
-                duration_ms: started.elapsed().as_millis() as u64,
-                source_statuses: BTreeMap::new(),
-            });
-            return Ok(error_tool_result(err_payload, self.budget.budget_meta()));
-        }
-
-        let project = match self
-            .backend
-            .check_project_readable(&self.bot_id, &project_id)
-            .await
-        {
-            Ok(Some(target)) => target,
-            Ok(None) => {
-                let err_payload = json!({
-                    "code": "project_not_readable",
-                    "message": "Project is unregistered, archived, or outside bot project.read scope",
-                    "projectId": project_id,
-                });
+        let error = |code: &str, message: &str| {
+            error_tool_result(
+                json!({"code":code,"message":message,"projectId":project_id}),
+                self.budget.budget_meta(),
+            )
+        };
+        let reserved = self.reserve_call_slot(|calls| {
+            let (cancel, cancelled) = oneshot::channel();
+            let id = calls.len();
+            calls.push(Some(RunningTool {
+                name: name.to_string(),
+                project_id: project_id.clone(),
+                started,
+                cancel,
+            }));
+            (id, cancelled)
+        });
+        let (id, cancelled) = match reserved {
+            Ok(ticket) => ticket,
+            Err((code, message)) => {
                 self.record_audit(ReadOnlyMcpCallRecord {
                     tool_name: name.to_string(),
-                    project_id: Some(project_id),
-                    outcome: "project_not_readable".to_string(),
+                    project_id: Some(project_id.clone()),
+                    outcome: code.to_string(),
                     duration_ms: started.elapsed().as_millis() as u64,
                     source_statuses: BTreeMap::new(),
                 });
-                return Ok(error_tool_result(err_payload, self.budget.budget_meta()));
-            }
-            Err(err) => {
-                let err_payload = json!({
-                    "code": err.code,
-                    "message": err.message,
-                    "projectId": project_id,
-                });
-                self.record_audit(ReadOnlyMcpCallRecord {
-                    tool_name: name.to_string(),
-                    project_id: Some(project_id),
-                    outcome: "backend_error".to_string(),
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    source_statuses: BTreeMap::new(),
-                });
-                return Ok(error_tool_result(err_payload, self.budget.budget_meta()));
+                return Ok(error(code, message));
             }
         };
+        let ended = || {
+            error(
+                "turn_ended",
+                "This turn has already ended. Tool call rejected.",
+            )
+        };
+        let mut statuses = BTreeMap::new();
+        let result = tokio::select! {
+            biased;
+            _ = cancelled => return Ok(ended()),
+            result = self.read_tool(name, &project_id, limit, &mut statuses) => result,
+        };
+        let (response, outcome) = match result {
+            Ok(payload) => (
+                structured_tool_result(payload, self.budget.budget_meta()),
+                "ok",
+            ),
+            Err(err) => {
+                let outcome = if err.code == "project_not_readable" {
+                    "project_not_readable"
+                } else {
+                    "backend_error"
+                };
+                (error(&err.code, &err.message), outcome)
+            }
+        };
+        let mut slot = self.turn_slot.lock().unwrap_or_else(|err| err.into_inner());
+        let TurnSlot::Open(calls) = &mut *slot else {
+            return Ok(ended());
+        };
+        let call = calls[id].take().expect("active tool reservation");
+        self.record_audit(call.receipt(outcome, statuses));
+        Ok(response)
+    }
+
+    async fn read_tool(
+        &self,
+        name: &str,
+        project_id: &str,
+        limit: usize,
+        source_statuses: &mut BTreeMap<String, SourceStatus>,
+    ) -> Result<Value, SourceError> {
+        let project = self
+            .backend
+            .check_project_readable(&self.bot_id, project_id)
+            .await?
+            .ok_or_else(|| {
+                SourceError::new(
+                    "project_not_readable",
+                    "Project is unregistered, archived, or outside bot project.read scope",
+                )
+            })?;
 
         let now = Utc::now();
         let observed_at = now.to_rfc3339();
         let stale_after_secs = self.config.stale_after_secs;
-        let mut source_statuses = BTreeMap::new();
-
         let payload = match name {
             TOOL_GET_PROJECT_BRIEF => {
                 let (qa, qa_all_required_pass) = read_qa_envelope(
@@ -2619,17 +2691,9 @@ impl ReadOnlyShared {
                     "inProgressRuns": af_core_res.in_progress_runs,
                 })
             }
-            other => return Err((JSONRPC_INVALID_PARAMS, format!("Unknown tool: {other}"))),
+            _ => unreachable!("tool name validated before reserving a call"),
         };
-
-        self.record_audit(ReadOnlyMcpCallRecord {
-            tool_name: name.to_string(),
-            project_id: Some(project.id),
-            outcome: "ok".to_string(),
-            duration_ms: started.elapsed().as_millis() as u64,
-            source_statuses,
-        });
-        Ok(structured_tool_result(payload, self.budget.budget_meta()))
+        Ok(payload)
     }
 }
 

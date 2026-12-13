@@ -1093,6 +1093,23 @@ async fn brief_rejects_direct_and_nested_mutations_before_any_source_read() {
         .expect("start server");
     server.open();
 
+    let listed = rpc_call(&server, 9, "tools/list", json!({})).await;
+    let tools = listed["result"]["tools"].as_array().expect("tools");
+    assert_eq!(tools.len(), 4);
+    for name in [
+        TOOL_GET_PROJECT_BRIEF,
+        TOOL_GET_QA_STATUS,
+        TOOL_GET_AF_RUNS,
+        TOOL_LIST_INCOMPLETE_ITEMS,
+    ] {
+        let descriptor = tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .expect("read-only tool");
+        assert_eq!(descriptor["annotations"]["readOnlyHint"], true);
+        assert_eq!(descriptor["annotations"]["destructiveHint"], false);
+        assert_eq!(descriptor["inputSchema"]["additionalProperties"], false);
+    }
     let write = json!({"name":"approve","arguments":{"projectId":fixture.p1_id}});
     let read = json!({"name":TOOL_GET_PROJECT_BRIEF,"arguments":{"projectId":fixture.p1_id}});
     for (id, request) in [
@@ -1126,9 +1143,32 @@ async fn brief_rejects_direct_and_nested_mutations_before_any_source_read() {
     for name in ["qa", "work", "afCore"] {
         assert_eq!(sources[name]["status"], "ok");
     }
+    assert_eq!(
+        reply["result"]["structuredContent"]["projectId"],
+        fixture.p1_id
+    );
+    assert_eq!(
+        reply["result"]["structuredContent"]["derived"]["incompleteCount"],
+        1
+    );
+    assert_eq!(
+        sources["afCore"]["data"]["runs"][0]["cardState"],
+        "READY_TO_MERGE"
+    );
+    assert_eq!(sources["afCore"]["data"]["runs"][0]["verified"], false);
+    assert!(
+        sources["qa"]["data"]["latest"]["platforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["platform"] == "android"
+                && p["evidence"]["resultSha256"] == ANDROID_RESULT_SHA)
+    );
     let calls = read_counter(&fixture.af_counter);
     assert!(calls > 0);
     server.close();
+    let closed = rpc_call(&server, 22, "tools/list", json!({})).await;
+    assert_eq!(closed["result"]["tools"], json!([]));
     let denied = rpc_call(&server, 21, "tools/call", read).await;
     assert_eq!(parse_error_payload(&denied["result"])["code"], "turn_ended");
     assert_eq!(read_counter(&fixture.af_counter), calls);
@@ -1137,42 +1177,105 @@ async fn brief_rejects_direct_and_nested_mutations_before_any_source_read() {
     assert_eq!(backend.af_calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
-async fn slow_af_status_times_out_without_claiming_success_or_retrying_after_turn_close() {
-    let fixture = FixtureEnv::setup("brief-timeout", 0, None);
+fn running(pid: u32) -> bool {
+    let output = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "pid="])
+        .output()
+        .expect("inspect test process");
+    assert!(output.stderr.is_empty(), "ps failed: {:?}", output.stderr);
+    match output.status.code() {
+        Some(0) => {
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                pid.to_string()
+            );
+            true
+        }
+        Some(1) if output.stdout.is_empty() => false,
+        other => panic!("unexpected ps status {other:?}"),
+    }
+}
+
+async fn slow_status(cancel: bool) {
+    let fixture = FixtureEnv::setup("brief-slow", 0, None);
     let af_bin = fixture.root.join("fake-af");
     let started = fixture.root.join("status-started");
     write_executable(
         &af_bin,
         &format!(
-            "#!/bin/sh\nset -eu\n[ \"$1\" = status ] || exit 9\nprintf '1\\n' >> '{}'\nexec sleep 20\n",
+            "#!/bin/sh\nset -eu\nprintf '%s %s\\n' \"$$\" \"$1\" >> '{}'\n[ \"$1\" = status ] || exit 9\nexec sleep 20\n",
             started.display()
         ),
     );
     write_tools_lock(&fixture.data_dir, &af_bin);
     let backend = DeskProjectBriefBackend::new(Arc::clone(&fixture.db), fixture.data_dir.clone())
         .with_af_state_root(fixture.state_root.clone())
-        .with_af_timeout(Duration::from_secs(1));
+        .with_af_timeout(Duration::from_secs(if cancel { 15 } else { 1 }));
     let server = ReadOnlyBriefMcpServer::start(fixture.bot_id.clone(), Arc::new(backend))
         .await
         .expect("start server");
     server.open();
     let read = json!({"name":TOOL_GET_PROJECT_BRIEF,"arguments":{"projectId":fixture.p1_id}});
-    let reply = tokio::time::timeout(
-        Duration::from_secs(8),
-        rpc_call(&server, 1, "tools/call", read.clone()),
-    )
+    let observe = async {
+        let line = loop {
+            if let Ok(line) = fs::read_to_string(&started)
+                && line.ends_with('\n')
+            {
+                break line;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let pid = line
+            .strip_suffix(" status\n")
+            .expect("only status")
+            .parse::<u32>()
+            .expect("pid");
+        assert!(running(pid));
+        if cancel {
+            server.turn_gate().close();
+            let audit = server.pass_audit_snapshot();
+            assert_eq!(audit.len(), 1);
+            assert_eq!(audit[0].outcome, "turn_ended");
+        }
+        pid
+    };
+    let (reply, pid) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(rpc_call(&server, 1, "tools/call", read.clone()), observe)
+    })
     .await
-    .expect("brief should not wait for the sleeping process");
-    let sources = &reply["result"]["structuredContent"]["sources"];
-    assert_eq!(sources["afCore"]["status"], "error");
-    assert_eq!(sources["afCore"]["error"]["code"], "af_timeout");
-    assert_eq!(sources["qa"]["status"], "ok");
-    assert_eq!(sources["work"]["status"], "ok");
+    .expect("must end before either the 15s cancellation control or the 20s process");
+    if cancel {
+        assert_eq!(parse_error_payload(&reply["result"])["code"], "turn_ended");
+        assert!(reply["result"].get("structuredContent").is_none());
+        assert_eq!(server.pass_audit_snapshot().len(), 1);
+    } else {
+        let sources = &reply["result"]["structuredContent"]["sources"];
+        assert_eq!(sources["afCore"]["status"], "error");
+        assert_eq!(sources["afCore"]["error"]["code"], "af_timeout");
+        assert_eq!(sources["qa"]["status"], "ok");
+        assert_eq!(sources["work"]["status"], "ok");
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while running(pid) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("af child must be reaped");
     server.close();
     let denied = rpc_call(&server, 2, "tools/call", read).await;
     assert_eq!(parse_error_payload(&denied["result"])["code"], "turn_ended");
     assert_eq!(read_counter(&started), 1);
+}
+
+#[tokio::test]
+async fn slow_af_status_times_out_and_reaps_without_retry() {
+    slow_status(false).await;
+}
+
+#[tokio::test]
+async fn closing_turn_cancels_an_inflight_brief_and_reaps_the_status_child() {
+    slow_status(true).await;
 }
 
 #[tokio::test]
