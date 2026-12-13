@@ -53,6 +53,7 @@ export function MobileNavDrawer() {
         side="left"
         showCloseButton={false}
         className="gap-0 border-[var(--line)] bg-[var(--rail)] p-0 data-[side=left]:w-[min(20rem,88vw)] data-[side=left]:sm:max-w-none"
+        data-e810-shell="true"
         data-testid="mobile-nav"
       >
         <SheetTitle className="sr-only">{t("nav.navigation")}</SheetTitle>

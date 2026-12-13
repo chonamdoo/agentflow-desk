@@ -1,27 +1,33 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { cleanup, screen } from "@testing-library/react";
+import { act, cleanup, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { AmbientStatusFooter, AmbientTopBar } from "@/components/shell/ambient-bar";
+import { MobileNavDrawer } from "@/components/shell/mobile-nav";
 import { rowActive, rowBase } from "@/components/shell/sidebar/nav-row";
+import { SidebarFooter } from "@/components/shell/sidebar/sidebar-footer";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { createMockClient } from "@/lib/api/mock";
 import { SIDEBAR } from "@/stores/layout";
+import { useUiStore } from "@/stores/ui";
 import { renderWithClient } from "./utils";
 
 const WEB_ROOT = resolve(import.meta.dirname, "..");
 
 afterEach(() => {
   cleanup();
+  useUiStore.setState({ navOpen: false });
 });
 
 describe("e810204d4 web common shell and global palette SSOT alignment", () => {
-  it("defines exact e810204d4 light, dark, and mobile palette, typography, focus, and shell tokens", () => {
+  it("defines exact e810204d4 light, dark, and mobile palette, WCAG AA fg4, @layer base focus, and shell tokens", () => {
     const css = readFileSync(resolve(WEB_ROOT, "src/index.css"), "utf8");
 
     for (const token of [
       "--paper: #fcfbfd;",
       "--rail: #f4f3f8;",
       "--ink: #222031;",
+      "--fg4: #6f6b80;",
       "--e810-accent: #6442ba;",
       "--wash: #ebe5fd;",
       "--on-wash: #4c2e86;",
@@ -50,15 +56,24 @@ describe("e810204d4 web common shell and global palette SSOT alignment", () => {
       "--t-body: 15px;",
       "letter-spacing: -0.022em;",
       "outline: 2px solid var(--ring);",
+      "box-shadow: none;",
     ]) {
       expect(css).toContain(token);
     }
+
+    const baseLayerBlock = css.slice(css.lastIndexOf("@layer base {"));
+    expect(baseLayerBlock).toContain("html body {");
+    expect(baseLayerBlock).toContain("html body::before {");
+    expect(baseLayerBlock).toContain(":focus-visible {");
+    expect(baseLayerBlock.indexOf(":focus-visible {")).toBeLessThan(
+      baseLayerBlock.indexOf('[data-e810-shell="true"] [data-testid="app-sidebar"]'),
+    );
 
     const appShell = readFileSync(resolve(WEB_ROOT, "src/components/shell/app-shell.tsx"), "utf8");
     expect(appShell).toContain('data-e810-shell="true"');
   });
 
-  it("aligns sidebar default width, NavRow active wash, AmbientTopBar 56px height, and AmbientStatusFooter 30px height", async () => {
+  it("aligns sidebar default width, NavRow active wash, AmbientTopBar 56px height, AmbientStatusFooter 30px height, and compact footer settings button", async () => {
     expect(SIDEBAR.default).toBe(236);
     expect(SIDEBAR.min).toBe(220);
     expect(SIDEBAR.max).toBe(420);
@@ -71,10 +86,11 @@ describe("e810204d4 web common shell and global palette SSOT alignment", () => {
     expect(rowActive).toContain("text-[var(--on-wash)]");
 
     renderWithClient(
-      <>
+      <TooltipProvider>
         <AmbientTopBar enableLiveEstopStatus={false} />
         <AmbientStatusFooter />
-      </>,
+        <SidebarFooter compact />
+      </TooltipProvider>,
       createMockClient(),
       { withRouter: true },
     );
@@ -90,5 +106,29 @@ describe("e810204d4 web common shell and global palette SSOT alignment", () => {
 
     const footer = screen.getByTestId("ambient-footer");
     expect(footer.className).toContain("h-[30px]");
+
+    const settingsLink = screen.getByRole("link", { name: /settings|설정/i });
+    expect(settingsLink.className).toContain("size-8");
+    expect(settingsLink.className).toContain("pointer-coarse:size-11");
+    expect(settingsLink.className).toContain("rounded-[10px]");
+  });
+
+  it("marks MobileNavDrawer SheetContent portal with data-e810-shell='true' so sidebar styling applies inside portal", async () => {
+    renderWithClient(
+      <TooltipProvider>
+        <div data-testid="mobile-nav-host" />
+        <MobileNavDrawer />
+      </TooltipProvider>,
+      createMockClient(),
+      { withRouter: true },
+    );
+
+    await screen.findByTestId("mobile-nav-host");
+    act(() => {
+      useUiStore.setState({ navOpen: true });
+    });
+
+    const drawer = await screen.findByTestId("mobile-nav");
+    expect(drawer.getAttribute("data-e810-shell")).toBe("true");
   });
 });

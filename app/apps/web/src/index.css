@@ -3091,7 +3091,7 @@ html[data-theme="light"] {
   --fg: var(--ink);
   --fg2: #3d3a4f;
   --fg3: #625f73;
-  --fg4: #78748a;
+  --fg4: #6f6b80;
 
   --hl: rgba(255, 255, 255, 0.85);
   --hl-2: #ffffff;
@@ -3367,23 +3367,25 @@ html[data-theme="dark"] {
   }
 }
 
-html body {
-  background: var(--bg);
-  color: var(--fg);
-  font-size: var(--t-body);
-  line-height: 1.55;
-  letter-spacing: -0.022em;
-  word-break: keep-all;
-  overflow-wrap: anywhere;
-}
+@layer base {
+  html body {
+    background: var(--bg);
+    color: var(--fg);
+    font-size: var(--t-body);
+    line-height: 1.55;
+    letter-spacing: -0.022em;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+  }
 
-html body::before {
-  display: none;
-}
+  html body::before {
+    display: none;
+  }
 
-:focus-visible {
-  outline: 2px solid var(--ring);
-  outline-offset: 2px;
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
 }
 
 [data-e810-shell="true"] [data-testid="app-sidebar"] {
@@ -3409,6 +3411,7 @@ html body::before {
   padding: 0 16px;
   background: var(--bg);
   border-top: 1px solid var(--line);
+  box-shadow: none;
   color: var(--fg3);
   font-family: var(--font-sans);
   font-size: 12px;

@@ -113,7 +113,7 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
             <Button
               variant="ghost"
               size="icon-sm"
-              className="shrink-0 text-muted-foreground"
+              className="size-8 pointer-coarse:size-11 shrink-0 rounded-[10px] text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]"
               aria-label={t("footer.settings")}
               asChild
             >
