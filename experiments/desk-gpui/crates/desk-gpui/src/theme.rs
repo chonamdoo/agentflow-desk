@@ -762,7 +762,12 @@ impl ThemePalette {
             ThemeMode::Dark => 0x1e,
             ThemeMode::Light => 0x1a,
         };
-        rgba((hex << 8) | alpha)
+        let tint = rgba((hex << 8) | alpha);
+        if self.mode == ThemeMode::Light && hex == self.done {
+            rgb(self.surface_card).blend(tint)
+        } else {
+            tint
+        }
     }
 
     pub fn tint_border(&self, hex: u32) -> Rgba {
@@ -1480,7 +1485,7 @@ mod tests {
                         plain_ratio >= 4.5,
                         "mode={mode:?} tone {tone:?} on {surf_name} contrast {plain_ratio:.2} < 4.5"
                     );
-                    if mode == ThemeMode::Dark {
+                    if mode == ThemeMode::Dark || surf_hex == p.bg || tone == StatusTone::Done {
                         let tinted = composite(tint_bg, rgb(surf_hex));
                         let tinted_ratio = contrast_ratio(fg_rgba, tinted);
                         assert!(
