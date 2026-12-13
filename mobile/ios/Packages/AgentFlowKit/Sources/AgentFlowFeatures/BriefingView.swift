@@ -11,6 +11,7 @@ public struct BriefingView: View {
     private let connection: ConnectionStore
     private let projects: ProjectsStore?
     private let modelRepository: (any ComposerModelRepository)?
+    private let appUpdates: AppUpdateStore?
     private let unreadCount: Int
     private let qaPendingCount: Int
     private let estopActive: Bool
@@ -22,10 +23,13 @@ public struct BriefingView: View {
     private let onOpenNotifications: () -> Void
     private let onOpenHalt: () -> Void
     private let onOpenSettings: () -> Void
+    private let onOpenAppUpdates: () -> Void
     private let onPair: () -> Void
 
     @FocusState private var composerFocused: Bool
     @State private var quickAccessPresented = false
+    @State private var deviceUpdateMenuPresented = false
+    @State private var pendingOpenUpdatesAfterQuickAccess = false
     @State private var choosingTarget = false
     @State private var searching = false
     @State private var needsTarget = false
@@ -40,6 +44,7 @@ public struct BriefingView: View {
         connection: ConnectionStore,
         projects: ProjectsStore? = nil,
         modelRepository: (any ComposerModelRepository)? = nil,
+        appUpdates: AppUpdateStore? = nil,
         unreadCount: Int = 0,
         qaPendingCount: Int = 0,
         estopActive: Bool = false,
@@ -51,6 +56,7 @@ public struct BriefingView: View {
         onOpenNotifications: @escaping () -> Void = {},
         onOpenHalt: @escaping () -> Void = {},
         onOpenSettings: @escaping () -> Void = {},
+        onOpenAppUpdates: @escaping () -> Void = {},
         onPair: @escaping () -> Void = {}
     ) {
         self.board = board
@@ -58,6 +64,7 @@ public struct BriefingView: View {
         self.connection = connection
         self.projects = projects
         self.modelRepository = modelRepository
+        self.appUpdates = appUpdates
         self.unreadCount = unreadCount
         self.qaPendingCount = qaPendingCount
         self.estopActive = estopActive
@@ -69,6 +76,7 @@ public struct BriefingView: View {
         self.onOpenNotifications = onOpenNotifications
         self.onOpenHalt = onOpenHalt
         self.onOpenSettings = onOpenSettings
+        self.onOpenAppUpdates = onOpenAppUpdates
         self.onPair = onPair
     }
 
@@ -220,6 +228,7 @@ public struct BriefingView: View {
         .onChange(of: connection.state.activeProfile?.id) { _, _ in
             needsTarget = false
             quickAccessPresented = false
+            deviceUpdateMenuPresented = false
             choosingTarget = false
             searching = false
         }
@@ -257,12 +266,44 @@ public struct BriefingView: View {
                     target(project)
                     quickAccessPresented = false
                     composerFocused = true
+                },
+                installedVersion: appUpdates?.state.installed.version ?? InstalledAppIdentity.current().version,
+                availableUpdateVersion: appUpdates?.state.availableSnapshot?.latestVersion,
+                onOpenAppUpdates: {
+                    pendingOpenUpdatesAfterQuickAccess = true
+                    quickAccessPresented = false
                 }
             )
             .presentationDetents([.fraction(0.75), .large])
             .presentationContentInteraction(.scrolls)
             .presentationDragIndicator(.visible)
             .presentationCornerRadius(AgentFlowRadius.xl2)
+        }
+        .sheet(isPresented: $deviceUpdateMenuPresented) {
+            DeviceUpdateMenuSheet(
+                installed: appUpdates?.state.installed ?? InstalledAppIdentity.current(),
+                availableVersion: appUpdates?.state.availableSnapshot?.latestVersion,
+                activeHostLabel: connection.state.activeProfile?.label,
+                isConnected: isConnected,
+                onOpenUpdates: {
+                    deviceUpdateMenuPresented = false
+                    onOpenAppUpdates()
+                },
+                onOpenPair: {
+                    deviceUpdateMenuPresented = false
+                    onPair()
+                },
+                onOpenSettings: {
+                    deviceUpdateMenuPresented = false
+                    onOpenSettings()
+                },
+                onClose: {
+                    deviceUpdateMenuPresented = false
+                }
+            )
+            .presentationDetents([.medium])
+            .presentationDragIndicator(.hidden)
+            .presentationCornerRadius(28)
         }
         #if os(iOS)
         .toolbar(.hidden, for: .navigationBar)
@@ -295,6 +336,15 @@ public struct BriefingView: View {
                     .frame(maxWidth: .infinity)
             }
 
+            if let appUpdates,
+               appUpdates.state.showsHomeNotice,
+               let latestVersion = appUpdates.state.availableSnapshot?.latestVersion {
+                AppUpdateNoticeBanner(version: latestVersion) {
+                    composerFocused = false
+                    onOpenAppUpdates()
+                }
+            }
+
             if let error = orchestratorState.errorMessage {
                 RefusalNoticeBanner(title: "지시를 보내지 못했습니다", detail: error)
             }
@@ -323,6 +373,15 @@ public struct BriefingView: View {
         isConnected: Bool
     ) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
+            if let appUpdates,
+               appUpdates.state.showsHomeNotice,
+               let latestVersion = appUpdates.state.availableSnapshot?.latestVersion {
+                AppUpdateNoticeBanner(version: latestVersion) {
+                    composerFocused = false
+                    onOpenAppUpdates()
+                }
+            }
+
             if isConnected && !boardState.attentionCards.isEmpty {
                 HomeAttentionCardsSection(
                     cards: boardState.attentionCards,
@@ -438,11 +497,16 @@ public struct BriefingView: View {
         case .openConfirmations:
             onOpenConfirmations()
         case .openSettings:
-            onOpenSettings()
+            deviceUpdateMenuPresented = true
         }
     }
 
     private func executePendingQuickAccess() {
+        if pendingOpenUpdatesAfterQuickAccess {
+            pendingOpenUpdatesAfterQuickAccess = false
+            onOpenAppUpdates()
+            return
+        }
         guard let action = pendingQuickAccessAction else { return }
         pendingQuickAccessAction = nil
         switch action {

@@ -44,6 +44,7 @@ public final class AppStores {
     public let qa: QaStore
     public let healthStudio: HealthStudioStore
     public let accountFailover: AccountFailoverStore
+    public let appUpdates: AppUpdateStore
 
     public var onQaPushNavigation: ((QaPushNotificationPayload) -> Void)?
 
@@ -143,6 +144,7 @@ public final class AppStores {
         self.evidenceRepo = evidenceRepo
         self.pushRepo = pushRepo
         self.qaRepo = qaRepo
+        self.appUpdates = AppUpdateStoreFactory.make()
         let readStore = ReadNotificationStore()
         let qaAnchorStore = QaResumeAnchorStore()
         let approvalAlerts = ApprovalAlertService()
