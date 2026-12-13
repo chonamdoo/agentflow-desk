@@ -190,15 +190,19 @@ public struct AgentFlowPalette: Sendable {
 }
 
 public enum AgentFlowSpace {
-    public static let u1: CGFloat = 4
-    public static let u2: CGFloat = 8
-    public static let u3: CGFloat = 12
-    public static let u4: CGFloat = 16
-    public static let u5: CGFloat = 20
-    public static let u6: CGFloat = 24
-    public static let u7: CGFloat = 32
-    public static let u8: CGFloat = 48
-    public static let u9: CGFloat = 72
+    public static let u0_5: CGFloat = GeneratedAgentFlowSpace.u0_5
+    public static let u1: CGFloat = GeneratedAgentFlowSpace.u1
+    public static let u1_5: CGFloat = GeneratedAgentFlowSpace.u1_5
+    public static let u2: CGFloat = GeneratedAgentFlowSpace.u2
+    public static let u2_5: CGFloat = GeneratedAgentFlowSpace.u2_5
+    public static let u3: CGFloat = GeneratedAgentFlowSpace.u3
+    public static let u3_5: CGFloat = GeneratedAgentFlowSpace.u3_5
+    public static let u4: CGFloat = GeneratedAgentFlowSpace.u4
+    public static let u5: CGFloat = GeneratedAgentFlowSpace.u5
+    public static let u6: CGFloat = GeneratedAgentFlowSpace.u6
+    public static let u7: CGFloat = GeneratedAgentFlowSpace.u7
+    public static let u8: CGFloat = GeneratedAgentFlowSpace.u8
+    public static let u9: CGFloat = GeneratedAgentFlowSpace.u9
 }
 
 public enum AgentFlowRadius {
