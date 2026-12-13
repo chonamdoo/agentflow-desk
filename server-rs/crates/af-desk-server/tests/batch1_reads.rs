@@ -319,8 +319,101 @@ async fn batch1_serves_standalone_reads_static_web_and_containment_guards() {
     assert_eq!(st, StatusCode::OK);
     assert!(String::from_utf8_lossy(&body).contains("SPA"));
 
+    check_search_scope(port, state.db.as_ref().expect("fixture db")).await;
+
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
+}
+
+async fn check_search_scope(port: u16, db: &af_desk_db::DeskDb) {
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            r#"INSERT INTO threads (session_id, id, created_at) SELECT 's2',id,created_at FROM threads WHERE session_id='s1';
+               INSERT INTO turns (session_id,id,thread_id,status,started_at) SELECT 's2',id,thread_id,status,started_at FROM turns WHERE session_id='s1';"#,
+        )?;
+        for n in 1..=22 {
+            conn.execute(
+                "INSERT INTO items(session_id,id,thread_id,turn_id,position,kind,status,data,created_at,updated_at)
+                 SELECT ?1,?2,thread_id,turn_id,?3,kind,status,data,created_at,updated_at FROM items WHERE session_id='s1' AND id='it1'",
+                (if n % 2 == 0 { "s2" } else { "s1" }, format!("hit{n}"), n),
+            )?;
+        }
+        Ok(())
+    }).expect("seed equal times");
+    let search = |suffix: String| async move {
+        let path = format!("/api/search/transcripts?q=unique-b1-match&projectId=p1{suffix}");
+        let (status, _, body) = send_get(port, &path, true).await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice::<Value>(&body).expect("search response")
+    };
+    let all = search(String::new()).await;
+    assert_eq!(all["hits"].as_array().unwrap().len(), 20);
+    assert_eq!(all["hits"][0]["sessionId"], "s2");
+    let filter = "&role=agent&includeArchived=false&limit=2";
+    let first = search(filter.to_string()).await;
+    assert_eq!(first["hits"][0]["itemId"], "hit21");
+    assert_eq!(first["hits"][1]["itemId"], "hit19");
+    let cursor = first["nextCursor"].as_str().expect("more active rows");
+    let next = format!("{filter}&cursor={cursor}");
+    assert_eq!(search(next.clone()).await["hits"][0]["itemId"], "hit17");
+    assert_eq!(
+        search("&role=pm".into()).await["hits"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        search("&sessionId=s2&includeArchived=false".into()).await["hits"],
+        serde_json::json!([])
+    );
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "UPDATE sessions SET title='renamed', archived_at=updated_at WHERE id='s1';
+                            UPDATE sessions SET archived_at=NULL WHERE id='s2';
+                            UPDATE projects SET pinned=1 WHERE id='p1';",
+        )?;
+        Ok(())
+    })
+    .expect("rename, archive and restore");
+    let mut page = search(next).await;
+    let mut seen = Vec::new();
+    loop {
+        for hit in page["hits"].as_array().unwrap() {
+            assert_eq!(hit["sessionId"], "s2");
+            seen.push(hit["itemId"].as_str().unwrap().to_owned());
+        }
+        let Some(cursor) = page["nextCursor"].as_str() else {
+            break;
+        };
+        assert!(seen.len() <= 9);
+        page = search(format!("{filter}&cursor={cursor}")).await;
+    }
+    assert_eq!(
+        seen,
+        (1..=9)
+            .rev()
+            .map(|n| format!("hit{}", 2 * n))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(search(filter.into()).await["hits"][0]["itemId"], "hit22");
+    for invalid in [
+        "cursor=",
+        "cursor=-1",
+        "cursor=1x",
+        "cursor=11111111111111111",
+        "role=unknown",
+        "includeArchived=0",
+        "limit=0",
+        "limit=101",
+        "projectId=",
+        "role=pm&role=agent",
+    ] {
+        let (status, _, _) = send_get(
+            port,
+            &format!("/api/search/transcripts?q=unique-b1-match&{invalid}"),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    }
 }
 
 #[tokio::test]

@@ -92,31 +92,71 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     if path == "/search/transcripts" {
-        let q = parse_query_map(ctx.raw_query);
-        let Some(query_text) = q.get("q").filter(|s| !s.trim().is_empty()).cloned() else {
-            return Some(json_error_opts(
+        let bad_request = |message| {
+            Some(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
-                "Missing query parameter q",
+                message,
                 ctx.csp_host,
                 ctx.skip_csp,
-            ));
+            ))
         };
-        let project_id = q.get("projectId").cloned();
-        let session_id = q.get("sessionId").cloned();
-        let limit = q
-            .get("limit")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(50);
-        let cursor = q.get("cursor").and_then(|v| v.parse::<i64>().ok());
+        let mut q = std::collections::BTreeMap::new();
+        for (key, value) in
+            url::form_urlencoded::parse(ctx.raw_query.unwrap_or_default().as_bytes())
+        {
+            if q.insert(key.into_owned(), value.into_owned()).is_some() {
+                return bad_request("Duplicate search parameter");
+            }
+        }
+        let Some(query_text) = q
+            .remove("q")
+            .filter(|s| (1..=200).contains(&s.trim().chars().count()))
+        else {
+            return bad_request("Expected 1 to 200 characters in q");
+        };
+        if ["sessionId", "projectId"]
+            .iter()
+            .filter_map(|key| q.get(*key))
+            .any(|id| id.trim().is_empty() || id.chars().count() > 200)
+        {
+            return bad_request("Invalid search scope");
+        }
+        if !matches!(
+            q.get("role").map(String::as_str),
+            None | Some("pm" | "agent" | "orchestrator")
+        ) {
+            return bad_request("Invalid role");
+        }
+        let exclude_archived = match q.get("includeArchived").map(String::as_str) {
+            None | Some("true") => false,
+            Some("false") => true,
+            _ => return bad_request("Invalid includeArchived"),
+        };
+        let limit = match q.get("limit") {
+            None => 20,
+            Some(raw) => match raw.parse::<usize>() {
+                Ok(n @ 1..=100) => n,
+                _ => return bad_request("Invalid limit"),
+            },
+        };
+        let cursor = match q.get("cursor") {
+            None => None,
+            Some(raw)
+                if (1..=16).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                raw.parse::<i64>().ok()
+            }
+            _ => return bad_request("Invalid search cursor"),
+        };
         let res = run_db(ctx.db, move |db| {
-            db.search_transcripts(
-                &query_text,
-                project_id.as_deref(),
-                session_id.as_deref(),
-                limit,
-                cursor,
-            )
+            let scope = af_desk_db::TranscriptSearchScope {
+                project_id: q.get("projectId").map(String::as_str),
+                session_id: q.get("sessionId").map(String::as_str),
+                role: q.get("role").map(String::as_str),
+                exclude_archived,
+            };
+            db.search_transcripts(&query_text, scope, limit, cursor)
         })
         .await;
         return Some(match res {
