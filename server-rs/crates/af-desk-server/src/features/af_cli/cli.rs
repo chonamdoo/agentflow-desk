@@ -3131,10 +3131,16 @@ fn non_empty_json_str(val: Option<&Value>) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+const INCIDENT_ENVELOPE_ID_KEYS: [&str; 5] =
+    ["id", "draftId", "draft_id", "incidentId", "incident_id"];
+
 fn incident_entry_id(val: &Value) -> Option<&str> {
-    non_empty_json_str(val.get("id"))
-        .or_else(|| non_empty_json_str(val.get("draftId")))
-        .or_else(|| non_empty_json_str(val.get("draft_id")))
+    for key in INCIDENT_ENVELOPE_ID_KEYS {
+        if let Some(id) = non_empty_json_str(val.get(key)) {
+            return Some(id);
+        }
+    }
+    None
 }
 
 fn merge_incident_data(existing_record: Option<&Value>, body: &Value) -> Value {
@@ -3365,6 +3371,18 @@ fn parse_canonical_incident_id(raw: &str, install_token: &str) -> Option<String>
     None
 }
 
+fn resolve_canonical_incident_id(body: &Value, install_token: &str) -> Option<String> {
+    let obj = body.as_object()?;
+    for key in INCIDENT_ENVELOPE_ID_KEYS {
+        if let Some(raw) = non_empty_json_str(obj.get(key))
+            && let Some(valid) = parse_canonical_incident_id(raw, install_token)
+        {
+            return Some(valid);
+        }
+    }
+    None
+}
+
 fn sanitize_incident_body_preserving_envelope_id(
     body: &Value,
     canonical_id: &str,
@@ -3372,7 +3390,7 @@ fn sanitize_incident_body_preserving_envelope_id(
 ) -> Value {
     let mut sanitized = sanitize_diagnostic_json(body, install_token);
     if let (Some(raw_obj), Some(san_obj)) = (body.as_object(), sanitized.as_object_mut()) {
-        for key in ["id", "draftId", "draft_id"] {
+        for key in INCIDENT_ENVELOPE_ID_KEYS {
             if let Some(raw_entry) = raw_obj.get(key)
                 && !raw_entry.is_null()
             {
@@ -3525,9 +3543,7 @@ fn record_incident_action_with_token(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut store = read_incidents_store(data_dir);
-    let id = incident_entry_id(body)
-        .and_then(|raw| parse_canonical_incident_id(raw, install_token))
-        .unwrap_or_else(new_uuid);
+    let id = resolve_canonical_incident_id(body, install_token).unwrap_or_else(new_uuid);
     let sanitized_body = sanitize_incident_body_preserving_envelope_id(body, &id, install_token);
     let existing_from_drafts = store.get("drafts").and_then(|d| d.get(&id)).cloned();
     let existing_from_incidents =
@@ -4875,6 +4891,38 @@ mod tests {
         assert_eq!(rec_b["data"]["target"], "desk/repo#99");
         assert!(rec_a["data"].get("target").is_none());
 
+        let (ret_a_draft_unshadowed, rec_a_draft_unshadowed) =
+            super::record_incident_action_with_token(
+                &dir,
+                "approve",
+                &json!({ "id": "[REDACTED]", "draftId": id_a }),
+                "install-secret-token-xyz",
+            );
+        assert_eq!(ret_a_draft_unshadowed, id_a);
+        assert_eq!(rec_a_draft_unshadowed["id"], id_a);
+        assert_eq!(rec_a_draft_unshadowed["data"]["draftId"], id_a);
+        assert_eq!(
+            rec_a_draft_unshadowed["data"]["summary"],
+            "Incident Alpha summary"
+        );
+
+        let secret_shadow = format!("{}{}", "sk-ant-api03-", "shadow_secret_9876543210123456");
+        let (ret_b_incident_id, rec_b_incident_id) = super::record_incident_action_with_token(
+            &dir,
+            "tracking",
+            &json!({ "id": secret_shadow, "incidentId": id_b, "assigned": true }),
+            "install-secret-token-xyz",
+        );
+        assert_eq!(ret_b_incident_id, id_b);
+        assert_eq!(rec_b_incident_id["id"], id_b);
+        assert_eq!(rec_b_incident_id["data"]["incidentId"], id_b);
+        assert_eq!(rec_b_incident_id["data"]["id"], "[REDACTED]");
+        assert!(
+            !serde_json::to_string(&rec_b_incident_id)
+                .expect("serialize")
+                .contains(&secret_shadow)
+        );
+
         let store = super::sanitize_incidents_store_for_output(
             &super::read_incidents_store(&dir),
             "install-secret-token-xyz",
@@ -4883,14 +4931,20 @@ mod tests {
         assert_eq!(drafts.len(), 2);
         assert!(drafts.get("[REDACTED]").is_none());
         assert_eq!(drafts[&id_a]["id"], id_a);
+        assert_eq!(drafts[&id_a]["data"]["draftId"], id_a);
         assert_eq!(drafts[&id_b]["id"], id_b);
+        assert_eq!(drafts[&id_b]["data"]["incidentId"], id_b);
         let incidents = store["incidents"].as_array().expect("incidents list");
         assert_eq!(incidents.len(), 2);
+        assert!(incidents.iter().any(|item| item["id"] == id_a));
+        assert!(incidents.iter().any(|item| item["id"] == id_b));
 
-        let trace_id = super::new_uuid();
-        let trace = super::sanitize_diagnostic_trace_for_output(
+        let trace_id_a = super::new_uuid();
+        let trace_id_b = super::new_uuid();
+        assert_ne!(trace_id_a, trace_id_b);
+        let trace_a = super::sanitize_diagnostic_trace_for_output(
             &json!({
-                "id": trace_id,
+                "id": trace_id_a,
                 "ts": "2026-12-13T19:00:00Z",
                 "payload": {
                     "nested": {
@@ -4901,8 +4955,18 @@ mod tests {
             }),
             "install-secret-token-xyz",
         );
-        assert_eq!(trace["id"], trace_id);
-        let trace_text = serde_json::to_string(&trace).expect("serialize trace");
+        let trace_b = super::sanitize_diagnostic_trace_for_output(
+            &json!({
+                "id": trace_id_b,
+                "ts": "2026-12-13T19:00:01Z",
+                "payload": { "incidentId": id_b }
+            }),
+            "install-secret-token-xyz",
+        );
+        assert_eq!(trace_a["id"], trace_id_a);
+        assert_eq!(trace_b["id"], trace_id_b);
+        assert_ne!(trace_a["id"], trace_b["id"]);
+        let trace_text = serde_json::to_string(&trace_a).expect("serialize trace");
         assert!(!trace_text.contains("nested_secret_value_1234567890"));
         assert!(!trace_text.contains("PRIVATE_NESTED_PROMPT"));
 
