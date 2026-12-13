@@ -31,6 +31,7 @@ data class HealthResponseDto(
 data class EnvironmentInfoDto(
     val schema: Int = 1,
     val environmentId: String = "",
+    val version: String = "",
     val serverVersion: String = "",
     val tailscaleIngress: Boolean = false,
     /** `af` version from the host's tools lock; absent when the host does not know it. */

@@ -54,11 +54,18 @@ object HomeBriefingHelpers {
         return greetingForHour(hour)
     }
 
+    fun isConnectivityError(message: String?): Boolean {
+        val normalized = message?.trim()?.lowercase() ?: return false
+        if (normalized.isEmpty()) return false
+        return CONNECTIVITY_ERROR_MARKERS.any { normalized.contains(it) }
+    }
+
     fun resolveTopStatusPill(
         contentState: HomeContentState,
         estopActive: Boolean,
         pendingConfirmCount: Int,
         hostStatus: HostStatus?,
+        isOffline: Boolean = false,
     ): HomeStatusPill {
         if (estopActive) {
             return HomeStatusPill("정지 중", StatusTone.FAILED, HomeStatusPillAction.OPEN_HALT)
@@ -69,6 +76,8 @@ object HomeBriefingHelpers {
             is HomeContentState.Unreachable -> HomeStatusPill("연결 끊김", StatusTone.FAILED, HomeStatusPillAction.RETRY)
             HomeContentState.Loading -> HomeStatusPill("연결 중", StatusTone.IDLE, HomeStatusPillAction.OPEN_SETTINGS)
             is HomeContentState.Loaded -> when {
+                isOffline ->
+                    HomeStatusPill("오프라인", StatusTone.FAILED, HomeStatusPillAction.RETRY)
                 hostStatus != null && hostStatus.mode != HostMode.NORMAL ->
                     HomeStatusPill(hostStatus.mode.labelKo, hostStatus.mode.tone, HomeStatusPillAction.OPEN_HOST_DETAIL)
                 pendingConfirmCount > 0 ->
@@ -85,6 +94,7 @@ object HomeBriefingHelpers {
         pendingConfirmCount: Int,
         pendingQaCount: Int,
         hostStatus: HostStatus?,
+        isOffline: Boolean = false,
     ): HomeStatusPill? {
         if (estopActive) {
             return HomeStatusPill("전체 봇 정지 중", StatusTone.FAILED, HomeStatusPillAction.OPEN_HALT)
@@ -95,6 +105,8 @@ object HomeBriefingHelpers {
             is HomeContentState.Unreachable -> HomeStatusPill("연결 다시 시도", StatusTone.FAILED, HomeStatusPillAction.RETRY)
             HomeContentState.Loading -> null
             is HomeContentState.Loaded -> when {
+                isOffline ->
+                    HomeStatusPill("연결 다시 시도", StatusTone.FAILED, HomeStatusPillAction.RETRY)
                 hostStatus != null && hostStatus.mode != HostMode.NORMAL ->
                     HomeStatusPill(hostStatus.mode.labelKo, hostStatus.mode.tone, HomeStatusPillAction.OPEN_HOST_DETAIL)
                 pendingConfirmCount > 0 ->
@@ -105,6 +117,28 @@ object HomeBriefingHelpers {
             }
         }
     }
+
+    private val CONNECTIVITY_ERROR_MARKERS = listOf(
+        "failed to connect",
+        "unable to resolve host",
+        "connection refused",
+        "connection reset",
+        "connect timed out",
+        "timed out",
+        "timeout",
+        "econnrefused",
+        "ehostunreach",
+        "enetunreach",
+        "no route to host",
+        "network is unreachable",
+        "socket closed",
+        "broken pipe",
+        "unexpected end of stream",
+        "호스트에 연결할 수 없습니다",
+        "연결할 수 없습니다",
+        "연결 끊김",
+        "응답 없음",
+    )
 
     fun buildAttentionSection(
         contentState: HomeContentState,

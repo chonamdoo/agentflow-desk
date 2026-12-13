@@ -58,6 +58,8 @@ import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.HomeProjectCandidate
 import com.agentflow.mobile.core.model.HomeProjectRequestInput
+import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
+import java.io.IOException
 import com.agentflow.mobile.core.model.HomeProjectRequestResult
 import com.agentflow.mobile.core.model.HomeProjectRequestUiState
 import com.agentflow.mobile.core.model.IncidentOverview
@@ -217,6 +219,7 @@ class HomeViewModel internal constructor(
                         isLoading = false,
                         errorMessage = null,
                         authExpired = false,
+                        connectionLost = false,
                     )
                     onClearAlerts()
                     return@collect
@@ -1513,7 +1516,10 @@ class ConnectionViewModel @Inject constructor(
         mutableState.value = reduction.state
         reduction.effects.forEach { effectChannel.trySend(it) }
         val url = reduction.state.pendingPairingConfirmation?.payload?.primaryBaseUrl
-        if (url != null && url != previousUrl) {
+        val shouldLoadPreview = intent !is ConnectionUiIntent.HostPreviewLoaded &&
+            url != null &&
+            (url != previousUrl || reduction.state.hostPreview == null)
+        if (shouldLoadPreview) {
             viewModelScope.launch {
                 val preview = hostRepository.previewHost(url)
                 dispatch(ConnectionUiIntent.HostPreviewLoaded(preview))
@@ -2152,7 +2158,9 @@ class BriefingViewModel internal constructor(
                     val latest = mutableState.value
                     if (activeSendId != sendId) return@onFailure
                     activeSendId = null
-                    mutableState.value = BriefingReducer.failed(latest, error.message ?: "지시 전송 실패")
+                    val message = error.message ?: "지시 전송 실패"
+                    val isOfflineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
+                    mutableState.value = BriefingReducer.failed(latest, message, connectionLost = isOfflineError)
                 }
         }
     }
@@ -2260,10 +2268,12 @@ class BriefingViewModel internal constructor(
                 .onFailure { error ->
                     if (error is kotlinx.coroutines.CancellationException) throw error
                     if (requestGeneration != loadGeneration || !isVisible || !isConnected) return@onFailure
+                    val isOfflineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
                     mutableState.value = mutableState.value.copy(
                         isLoading = false,
                         resultMessage = error.message ?: "홈 대화를 불러오지 못했습니다",
                         resultIsError = true,
+                        connectionLost = isOfflineError,
                     )
                     ensurePolling(sessionId, forceActive = forcePoll)
                 }

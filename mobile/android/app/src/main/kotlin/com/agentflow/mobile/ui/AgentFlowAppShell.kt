@@ -72,6 +72,7 @@ import com.agentflow.mobile.ui.screens.BoardScreen
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.BriefingScreen
+import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
 import com.agentflow.mobile.ui.screens.CreateRoomSheet
 import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
 import com.agentflow.mobile.ui.screens.EvidenceListScreen
@@ -126,7 +127,7 @@ private val tabIcons = mapOf(
 )
 
 internal fun HomeUiState.actionScope(reported: String): String = when {
-    activeHost == null || authExpired || errorMessage != null -> MobileScope.MOBILE_READONLY.wire
+    activeHost == null || authExpired || connectionLost || errorMessage != null -> MobileScope.MOBILE_READONLY.wire
     MobileScope.isMobileOwner(reported) && !MobileScope.isMobileOwner(activeHost?.scope) -> MobileScope.MOBILE_READONLY.wire
     else -> reported
 }
@@ -499,6 +500,11 @@ fun AgentFlowAppShell(
                     LaunchedEffect(activeProjects) {
                         briefingViewModel.syncAvailableProjects(activeProjects)
                     }
+                    LaunchedEffect(briefingState.connectionLost) {
+                        if (!briefingState.connectionLost && homeState.isHostOffline) {
+                            homeViewModel.refresh()
+                        }
+                    }
                     BriefingScreen(
                         home = homeState,
                         state = briefingState,
@@ -667,11 +673,18 @@ fun AgentFlowAppShell(
                             projectSessionViewModel.closeSession(key.sessionId)
                         }
                     }
+                    val sessionSynced = projectSessionState.sessionId == key.sessionId
+                    val sessionOffline = homeState.isHostOffline ||
+                        projectSessionState.isConnectionLost ||
+                        (!homeState.authExpired && HomeBriefingHelpers.isConnectivityError(projectSessionState.errorMessage))
                     ProjectSessionScreen(
                         state = projectSessionState,
-                        scope = if (allowEdit && projectSessionState.sessionId == key.sessionId) actionScope else MobileScope.MOBILE_READONLY.wire,
+                        scope = if (allowEdit && sessionSynced) actionScope else MobileScope.MOBILE_READONLY.wire,
                         estopActive = snapshot?.estop?.active == true,
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                        authExpired = homeState.authExpired,
+                        isOffline = sessionOffline,
+                        sessionSynced = sessionSynced,
                         onEditInput = projectSessionViewModel::editInput,
                         onAddAttachment = projectSessionViewModel::addAttachment,
                         onRemoveAttachment = projectSessionViewModel::removeAttachment,
