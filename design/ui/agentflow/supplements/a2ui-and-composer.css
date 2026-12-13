@@ -97,6 +97,9 @@ html.mobile{
 --on-wash:#4c2e86;
 --primary:#6745bf;
 --on:#ffffff;
+--halt-bg:#ffefea;
+--halt-ink:#b93124;
+--halt-line:#e7b6b2;
 --composer-bg:#ffffff;
 --composer-line:#dedbe9;
 --r-composer:24px;
@@ -328,10 +331,11 @@ html.mobile .composer-box textarea{min-height:48px;max-height:96px}
 .ctx-chip.accent{background:var(--wash);color:var(--on-wash);border-color:transparent}
 
 .att-strip{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-html.mobile .att-strip{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;gap:6px}
+html.mobile .att-strip{flex-wrap:wrap;gap:6px}
 .att-chip{display:inline-flex;align-items:center;gap:6px;padding-left:12px;border-radius:12px;background:var(--soft);border:1px solid var(--line);min-height:44px;max-width:100%;flex:none}
+html.mobile .att-chip{padding-left:8px;gap:4px}
 .att-name{font-size:13px;font-weight:580;color:var(--ink);max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-html.mobile .att-name{max-width:112px}
+html.mobile .att-name{max-width:74px}
 .att-remove{width:44px;height:44px;min-width:44px;min-height:44px;border-radius:11px;display:grid;place-items:center;color:var(--muted);flex:none}
 .att-remove:hover{background:var(--danger-bg);color:var(--danger-ink)}
 
