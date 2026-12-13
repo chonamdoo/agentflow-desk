@@ -94,12 +94,17 @@ enum class UpdateRemoteBlockReason(
     val isTransient: Boolean,
 ) {
     MOBILE_SESSION_FORBIDDEN(
-        labelKo = "데스크톱 전용 · 403",
-        detailKo = "모바일 세션에서는 원격 설치·재시작을 실행할 수 없습니다 (HTTP 403). 데스크톱에서 직접 진행하세요.",
+        labelKo = "서버 거절 · HTTP 403",
+        detailKo = "서버가 모바일 세션의 원격 설치·재시작을 거절했습니다 (HTTP 403). 데스크톱에서 직접 진행하세요.",
+        isTransient = false,
+    ),
+    MOBILE_POLICY_BLOCKED(
+        labelKo = "모바일 정책 차단 · 데스크톱 전용",
+        detailKo = "모바일 세션 정책상 원격 CLI 업데이트를 실행하지 않습니다. 데스크톱에서 직접 진행하세요.",
         isTransient = false,
     ),
     READ_ONLY_SCOPE(
-        labelKo = "보기만 권한 · 차단",
+        labelKo = "보기만 권한 · 정책 차단",
         detailKo = "보기만 권한에서는 원격 업데이트를 실행할 수 없습니다.",
         isTransient = false,
     ),
@@ -114,12 +119,12 @@ enum class UpdateRemoteBlockReason(
         isTransient = false,
     ),
     ESTOP_ACTIVE(
-        labelKo = "전체 정지 중 · 403",
+        labelKo = "전체 정지 중 · HTTP 403",
         detailKo = "전체 정지가 켜져 있어 업데이트를 시작할 수 없습니다.",
         isTransient = true,
     ),
     HOST_BOOT_HOLD(
-        labelKo = "호스트 보류 · 409",
+        labelKo = "호스트 보류 · HTTP 409",
         detailKo = "호스트가 보류 상태여서 업데이트를 시작할 수 없습니다.",
         isTransient = true,
     ),
@@ -132,10 +137,11 @@ enum class UpdateRemoteBlockReason(
 
 enum class RemoteUpdateAccess(val labelKo: String) {
     AVAILABLE("원격 갱신 가능"),
-    DESKTOP_ONLY_BLOCKED("데스크톱 전용 · 403"),
+    SERVER_FORBIDDEN_403("서버 거절 · HTTP 403"),
+    MOBILE_POLICY_BLOCKED("모바일 정책 차단 · 데스크톱 전용"),
     CAPABILITY_UNAVAILABLE("기능 비활성화"),
     CAPABILITY_UNKNOWN("기능 표지 미확인 · 차단"),
-    READ_ONLY_BLOCKED("보기만 권한 · 차단"),
+    READ_ONLY_BLOCKED("보기만 권한 · 정책 차단"),
     OFFLINE_OR_ERROR("상태 확인 불가"),
 }
 
@@ -149,6 +155,7 @@ data class ServerInstalledVersion(
 @Immutable
 data class ServerDeskUpdateStatus(
     val currentVersion: String,
+    val previousObservedVersion: String? = null,
     val latestVersion: String? = null,
     val updateAvailable: Boolean = false,
     val checkEnabled: Boolean = true,
@@ -255,9 +262,13 @@ data class ProviderCliToolStatus(
     val afReinstallRoots: ImmutableList<String>? = null,
     val remoteUpdateAccess: RemoteUpdateAccess = RemoteUpdateAccess.CAPABILITY_UNKNOWN,
     val remoteBlockMessage: String? = null,
+    val probeError: String? = null,
 ) {
     val isCurrentlyRunnable: Boolean
-        get() = installed && installState != CliInstallState.BROKEN && installState != CliInstallState.MISSING
+        get() = installed &&
+            installState != CliInstallState.BROKEN &&
+            installState != CliInstallState.MISSING &&
+            installState != CliInstallState.UNKNOWN
 
     val preservedVersionAfterFailure: String?
         get() {
@@ -303,7 +314,9 @@ data class HostUpdatesOverview(
         get() = !serverUpdateError.isNullOrBlank() ||
             !setupError.isNullOrBlank() ||
             !capabilitiesError.isNullOrBlank() ||
-            providerCliTools.any { it.remoteUpdateAccess == RemoteUpdateAccess.OFFLINE_OR_ERROR }
+            providerCliTools.any {
+                it.remoteUpdateAccess == RemoteUpdateAccess.OFFLINE_OR_ERROR || !it.probeError.isNullOrBlank()
+            }
 }
 
 @Immutable
@@ -368,8 +381,15 @@ object UpdateAccessPolicy {
         if (isReadOnlyScope(scope)) return UpdateRemoteBlockReason.READ_ONLY_SCOPE
         return when (capability.availability) {
             CapabilityAvailability.UNAVAILABLE -> UpdateRemoteBlockReason.CAPABILITY_DISABLED
-            CapabilityAvailability.UNKNOWN -> UpdateRemoteBlockReason.CAPABILITY_UNKNOWN
+            CapabilityAvailability.UNKNOWN -> when (runtimeBlock) {
+                UpdateRemoteBlockReason.CAPABILITY_DISABLED,
+                UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN,
+                UpdateRemoteBlockReason.READ_ONLY_SCOPE,
+                -> runtimeBlock
+                else -> UpdateRemoteBlockReason.CAPABILITY_UNKNOWN
+            }
             CapabilityAvailability.AVAILABLE -> when {
+                runtimeBlock != null && !runtimeBlock.isTransient -> runtimeBlock
                 hostMode.equals("boot_hold", ignoreCase = true) -> UpdateRemoteBlockReason.HOST_BOOT_HOLD
                 estopActive == true -> UpdateRemoteBlockReason.ESTOP_ACTIVE
                 runtimeBlock != null -> runtimeBlock
@@ -389,16 +409,19 @@ object UpdateAccessPolicy {
         return when (capability.availability) {
             CapabilityAvailability.UNAVAILABLE ->
                 RemoteUpdateAccess.CAPABILITY_UNAVAILABLE to UpdateRemoteBlockReason.CAPABILITY_DISABLED.detailKo
-            CapabilityAvailability.UNKNOWN -> {
-                if (probeAccess == RemoteUpdateAccess.DESKTOP_ONLY_BLOCKED) {
-                    RemoteUpdateAccess.DESKTOP_ONLY_BLOCKED to UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN.detailKo
-                } else {
+            CapabilityAvailability.UNKNOWN -> when (probeAccess) {
+                RemoteUpdateAccess.SERVER_FORBIDDEN_403 ->
+                    RemoteUpdateAccess.SERVER_FORBIDDEN_403 to UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN.detailKo
+                RemoteUpdateAccess.CAPABILITY_UNAVAILABLE ->
+                    RemoteUpdateAccess.CAPABILITY_UNAVAILABLE to UpdateRemoteBlockReason.CAPABILITY_DISABLED.detailKo
+                else ->
                     RemoteUpdateAccess.CAPABILITY_UNKNOWN to UpdateRemoteBlockReason.CAPABILITY_UNKNOWN.detailKo
-                }
             }
             CapabilityAvailability.AVAILABLE -> when (probeAccess) {
-                RemoteUpdateAccess.DESKTOP_ONLY_BLOCKED ->
-                    RemoteUpdateAccess.DESKTOP_ONLY_BLOCKED to UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN.detailKo
+                RemoteUpdateAccess.SERVER_FORBIDDEN_403 ->
+                    RemoteUpdateAccess.SERVER_FORBIDDEN_403 to UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN.detailKo
+                RemoteUpdateAccess.MOBILE_POLICY_BLOCKED ->
+                    RemoteUpdateAccess.MOBILE_POLICY_BLOCKED to UpdateRemoteBlockReason.MOBILE_POLICY_BLOCKED.detailKo
                 RemoteUpdateAccess.CAPABILITY_UNAVAILABLE ->
                     RemoteUpdateAccess.CAPABILITY_UNAVAILABLE to UpdateRemoteBlockReason.CAPABILITY_DISABLED.detailKo
                 RemoteUpdateAccess.READ_ONLY_BLOCKED ->
@@ -409,7 +432,7 @@ object UpdateAccessPolicy {
                     RemoteUpdateAccess.CAPABILITY_UNKNOWN to UpdateRemoteBlockReason.CAPABILITY_UNKNOWN.detailKo
                 RemoteUpdateAccess.AVAILABLE -> {
                     if (isMobileScope(scope)) {
-                        RemoteUpdateAccess.DESKTOP_ONLY_BLOCKED to UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN.detailKo
+                        RemoteUpdateAccess.MOBILE_POLICY_BLOCKED to UpdateRemoteBlockReason.MOBILE_POLICY_BLOCKED.detailKo
                     } else {
                         RemoteUpdateAccess.AVAILABLE to null
                     }
@@ -483,6 +506,7 @@ object UpdateAccessPolicy {
         fallbackServerVersion: String?,
         status: ServerDeskUpdateStatus?,
         error: String?,
+        isCached: Boolean = false,
     ): String {
         val current = status?.currentVersion?.takeIf { it.isNotBlank() }
             ?: fallbackServerVersion?.takeIf { it.isNotBlank() }
@@ -499,7 +523,7 @@ object UpdateAccessPolicy {
             status.preservedVersionAfterFailure != null ->
                 "$base · 설치 실패 (기존 버전 유지)"
             status.phase == ServerUpdatePhase.FAILED || !status.installError.isNullOrBlank() ->
-                "$base · 설치 실패"
+                "$base · 설치 실패 (유지 미확인)"
             status.phase == ServerUpdatePhase.INSTALLING ->
                 "$base · 설치 중${status.targetVersion?.let { " ($it)" }.orEmpty()}"
             status.phase == ServerUpdatePhase.INSTALLED ->
@@ -513,12 +537,17 @@ object UpdateAccessPolicy {
             !status.latestVersion.isNullOrBlank() -> "$base · 최신"
             else -> "$base · 확인 대기"
         }
-        return if (!error.isNullOrBlank()) "$core · 최신 확인 실패 (캐시)" else core
+        return when {
+            error.isNullOrBlank() -> core
+            isCached -> "$core · 최신 확인 실패 (캐시)"
+            else -> "$core · 확인 실패"
+        }
     }
 
     fun cliDiagnosticsSummary(
         tools: List<ProviderCliToolStatus>,
         setupError: String? = null,
+        setupCached: Boolean = false,
     ): String {
         if (tools.isEmpty()) return if (!setupError.isNullOrBlank()) "확인 실패" else "확인 불가"
         val body = tools.joinToString(" · ") { tool ->
@@ -540,7 +569,11 @@ object UpdateAccessPolicy {
             }
             "$shortName $detail"
         }
-        return if (!setupError.isNullOrBlank()) "$body · 최신 진단 실패 (캐시)" else body
+        return when {
+            setupError.isNullOrBlank() -> body
+            setupCached -> "$body · 최신 진단 실패 (캐시)"
+            else -> "$body · 진단 실패"
+        }
     }
 
     fun remoteInstallBoundarySummary(
@@ -555,26 +588,31 @@ object UpdateAccessPolicy {
             runtimeBlock = overview.serverUpdate?.remoteInstallBlockedReason,
         )
         if (serverBlock == UpdateRemoteBlockReason.READ_ONLY_SCOPE) {
-            return "차단됨 (보기만 권한)"
+            return if (overview.providerCliTools.any { !it.probeError.isNullOrBlank() }) {
+                "차단됨 (보기만 권한 · 정책 차단) · CLI 조회 오류"
+            } else {
+                "차단됨 (보기만 권한 · 정책 차단)"
+            }
         }
         val cliSummary = when {
             overview.providersCliUpdateCapability.availability == CapabilityAvailability.UNAVAILABLE ->
                 "CLI 기능 비활성"
             overview.providerCliTools.isNotEmpty() &&
-                overview.providerCliTools.all { it.remoteUpdateAccess == RemoteUpdateAccess.DESKTOP_ONLY_BLOCKED } ->
-                "CLI 403 데스크톱 전용"
+                overview.providerCliTools.all { it.remoteUpdateAccess == RemoteUpdateAccess.SERVER_FORBIDDEN_403 } ->
+                "CLI 서버 거절 (HTTP 403)"
             overview.providerCliTools.any { it.remoteUpdateAccess == RemoteUpdateAccess.CAPABILITY_UNAVAILABLE } ->
                 "CLI 기능 비활성"
             overview.providersCliUpdateCapability.availability == CapabilityAvailability.UNKNOWN ->
                 "CLI 기능 표지 미확인"
             isMobileScope(scope) ->
-                "CLI 데스크톱 전용"
+                "CLI 모바일 정책 차단"
             else -> "CLI 원격 갱신 가능"
         }
         val serverSummary = when (serverBlock) {
             UpdateRemoteBlockReason.CAPABILITY_DISABLED -> "서버 기능 비활성"
             UpdateRemoteBlockReason.CAPABILITY_UNKNOWN -> "서버 기능 표지 미확인"
-            UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN -> "서버 403 데스크톱 전용"
+            UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN -> "서버 거절 (HTTP 403)"
+            UpdateRemoteBlockReason.MOBILE_POLICY_BLOCKED -> "서버 모바일 정책 차단"
             UpdateRemoteBlockReason.HOST_BOOT_HOLD -> "서버 보류 차단"
             UpdateRemoteBlockReason.ESTOP_ACTIVE -> "서버 전체 정지 차단"
             UpdateRemoteBlockReason.OFFLINE -> "오프라인 차단"

@@ -384,6 +384,7 @@ fun SettingsScreen(
                         fallbackServerVersion = serverVersion,
                         status = updatesState.overview.serverUpdate,
                         error = updatesState.overview.serverUpdateError,
+                        isCached = updatesState.overview.serverUpdateCached,
                     ),
                 )
                 KeyValueRow(
@@ -391,6 +392,7 @@ fun SettingsScreen(
                     UpdateAccessPolicy.cliDiagnosticsSummary(
                         tools = updatesState.overview.providerCliTools,
                         setupError = updatesState.overview.setupError,
+                        setupCached = updatesState.overview.setupCached,
                     ),
                 )
                 Text(
@@ -418,6 +420,7 @@ fun SettingsScreen(
                                 fallbackServerVersion = serverVersion?.takeIf { it.matches(Regex("""[0-9]+(?:\.[0-9]+){1,3}""")) },
                                 status = updatesState.overview.serverUpdate,
                                 error = updatesState.overview.serverUpdateError,
+                                isCached = updatesState.overview.serverUpdateCached,
                             ),
                         ),
                     )
@@ -427,6 +430,7 @@ fun SettingsScreen(
                             UpdateAccessPolicy.cliDiagnosticsSummary(
                                 tools = updatesState.overview.providerCliTools,
                                 setupError = updatesState.overview.setupError,
+                                setupCached = updatesState.overview.setupCached,
                             ),
                         ),
                     )

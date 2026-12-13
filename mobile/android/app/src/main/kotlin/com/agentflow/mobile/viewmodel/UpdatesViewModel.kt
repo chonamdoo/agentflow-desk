@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.BuildConfig
 import com.agentflow.mobile.core.model.AndroidAppUpdateInfo
 import com.agentflow.mobile.core.model.CapabilityAvailability
+import com.agentflow.mobile.core.model.CapabilityDecision
 import com.agentflow.mobile.core.model.CliInstallState
 import com.agentflow.mobile.core.model.CliProviderId
 import com.agentflow.mobile.core.model.CliUpdateOutcome
@@ -129,6 +130,12 @@ class UpdatesViewModel internal constructor(
                     val merged = mergeOverview(current.overview, loaded, host.scope)
                     val partialError = summarizePartialError(merged)
                     val resolvedBlock = merged.serverUpdate?.remoteInstallBlockedReason
+                        ?: UpdateAccessPolicy.resolveServerRemoteInstallBlock(
+                            scope = host.scope,
+                            capability = merged.appSelfUpdateCapability,
+                            hostMode = merged.hostMode,
+                            estopActive = merged.estopActive,
+                        )
                     current.copy(
                         overview = merged,
                         isLoading = false,
@@ -160,11 +167,17 @@ class UpdatesViewModel internal constructor(
                 val blockReason = mapBlockReason(error)
                 val errMsg = error.message ?: "업데이트 상태를 불러오지 못했습니다"
                 mutableState.update { current ->
+                    val hasPriorSetup = current.overview.providerCliTools.any {
+                        it.installState != CliInstallState.UNKNOWN
+                    }
                     val cachedOverview = current.overview.copy(
                         serverUpdateError = errMsg,
                         serverUpdateCached = current.overview.serverUpdate != null,
                         setupError = errMsg,
-                        setupCached = current.overview.providerCliTools.isNotEmpty(),
+                        setupCached = hasPriorSetup,
+                        appSelfUpdateCapability = CapabilityDecision(CapabilityAvailability.UNKNOWN),
+                        providersCliUpdateCapability = CapabilityDecision(CapabilityAvailability.UNKNOWN),
+                        capabilitiesError = errMsg,
                     )
                     current.copy(
                         overview = cachedOverview,
@@ -261,12 +274,13 @@ class UpdatesViewModel internal constructor(
             return
         }
         if (UpdateAccessPolicy.isMobileScope(host.scope)) {
-            latchProviderBlock(
-                provider = provider,
-                access = RemoteUpdateAccess.DESKTOP_ONLY_BLOCKED,
-                reason = UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN,
-                message = UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN.detailKo,
-            )
+            val existingTool = mutableState.value.overview.providerCliTools.firstOrNull { it.provider == provider }
+            val (access, reason) = if (existingTool?.remoteUpdateAccess == RemoteUpdateAccess.SERVER_FORBIDDEN_403) {
+                RemoteUpdateAccess.SERVER_FORBIDDEN_403 to UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN
+            } else {
+                RemoteUpdateAccess.MOBILE_POLICY_BLOCKED to UpdateRemoteBlockReason.MOBILE_POLICY_BLOCKED
+            }
+            latchProviderBlock(provider, access, reason, reason.detailKo)
             return
         }
         val cliCap = mutableState.value.overview.providersCliUpdateCapability
@@ -282,7 +296,8 @@ class UpdatesViewModel internal constructor(
         val existingTool = mutableState.value.overview.providerCliTools.firstOrNull { it.provider == provider }
         if (existingTool != null && existingTool.remoteUpdateAccess != RemoteUpdateAccess.AVAILABLE) {
             val reason = when (existingTool.remoteUpdateAccess) {
-                RemoteUpdateAccess.DESKTOP_ONLY_BLOCKED -> UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN
+                RemoteUpdateAccess.SERVER_FORBIDDEN_403 -> UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN
+                RemoteUpdateAccess.MOBILE_POLICY_BLOCKED -> UpdateRemoteBlockReason.MOBILE_POLICY_BLOCKED
                 RemoteUpdateAccess.CAPABILITY_UNAVAILABLE -> UpdateRemoteBlockReason.CAPABILITY_DISABLED
                 RemoteUpdateAccess.CAPABILITY_UNKNOWN -> UpdateRemoteBlockReason.CAPABILITY_UNKNOWN
                 RemoteUpdateAccess.READ_ONLY_BLOCKED -> UpdateRemoteBlockReason.READ_ONLY_SCOPE
@@ -345,7 +360,8 @@ class UpdatesViewModel internal constructor(
                 }
                 val blockReason = mapBlockReason(error)
                 val access = when (blockReason) {
-                    UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN -> RemoteUpdateAccess.DESKTOP_ONLY_BLOCKED
+                    UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN -> RemoteUpdateAccess.SERVER_FORBIDDEN_403
+                    UpdateRemoteBlockReason.MOBILE_POLICY_BLOCKED -> RemoteUpdateAccess.MOBILE_POLICY_BLOCKED
                     UpdateRemoteBlockReason.CAPABILITY_DISABLED -> RemoteUpdateAccess.CAPABILITY_UNAVAILABLE
                     UpdateRemoteBlockReason.CAPABILITY_UNKNOWN -> RemoteUpdateAccess.CAPABILITY_UNKNOWN
                     UpdateRemoteBlockReason.READ_ONLY_SCOPE -> RemoteUpdateAccess.READ_ONLY_BLOCKED
@@ -391,17 +407,25 @@ class UpdatesViewModel internal constructor(
             if (epoch != connectionEpoch) return@launch
             result.onSuccess { updated ->
                 mutableState.update { current ->
-                    val previousCurrent = current.overview.serverUpdate?.currentVersion.orEmpty()
-                    val preserved = if (updated.currentVersion.isNotBlank()) updated else updated.copy(currentVersion = previousCurrent)
-                    val failedMsg = if (preserved.phase == ServerUpdatePhase.FAILED || !preserved.installError.isNullOrBlank()) {
-                        val ver = preserved.preservedVersionAfterFailure
-                        val err = preserved.installError ?: "서버 업데이트에 실패했습니다."
-                        if (ver != null) "$err (기존 버전 $ver 유지)" else err
+                    val prevObserved = current.overview.serverUpdate?.currentVersion?.takeIf { it.isNotBlank() }
+                        ?: current.overview.serverUpdate?.previousObservedVersion
+                    val nextStatus = if (updated.currentVersion.isNotBlank()) {
+                        updated.copy(previousObservedVersion = prevObserved)
+                    } else {
+                        updated.copy(
+                            currentVersion = "",
+                            previousObservedVersion = prevObserved,
+                        )
+                    }
+                    val failedMsg = if (nextStatus.phase == ServerUpdatePhase.FAILED || !nextStatus.installError.isNullOrBlank()) {
+                        val ver = nextStatus.preservedVersionAfterFailure
+                        val err = nextStatus.installError ?: "서버 업데이트에 실패했습니다."
+                        if (ver != null) "$err (기존 버전 $ver 유지)" else "$err (기존 버전 유지 미확인)"
                     } else {
                         null
                     }
                     current.copy(
-                        overview = current.overview.copy(serverUpdate = preserved, serverUpdateCached = false),
+                        overview = current.overview.copy(serverUpdate = nextStatus, serverUpdateCached = false),
                         isMutating = false,
                         lastActionMessage = if (failedMsg == null) "서버 업데이트 요청을 전달했습니다" else null,
                         lastActionError = failedMsg,
@@ -423,7 +447,8 @@ class UpdatesViewModel internal constructor(
                 val blockReason = mapBlockReason(error)
                 val message = error.message ?: "서버 원격 업데이트 요청을 실행하지 못했습니다"
                 if (blockReason != null) {
-                    latchServerBlock(blockReason, message)
+                    val capabilityReason = (error as? UpdateActionException)?.reason
+                    latchServerBlock(blockReason, message, capabilityReason)
                 } else {
                     mutableState.update {
                         it.copy(
@@ -459,11 +484,23 @@ class UpdatesViewModel internal constructor(
         }
     }
 
-    private fun latchServerBlock(reason: UpdateRemoteBlockReason, message: String) {
+    private fun latchServerBlock(
+        reason: UpdateRemoteBlockReason,
+        message: String,
+        capabilityReason: String? = null,
+    ) {
         mutableState.update { current ->
             val updatedServer = current.overview.serverUpdate?.copy(remoteInstallBlockedReason = reason)
+            val updatedAppCap = if (reason == UpdateRemoteBlockReason.CAPABILITY_DISABLED) {
+                CapabilityDecision(CapabilityAvailability.UNAVAILABLE, capabilityReason)
+            } else {
+                current.overview.appSelfUpdateCapability
+            }
             current.copy(
-                overview = current.overview.copy(serverUpdate = updatedServer),
+                overview = current.overview.copy(
+                    serverUpdate = updatedServer,
+                    appSelfUpdateCapability = updatedAppCap,
+                ),
                 isMutating = false,
                 lastActionMessage = null,
                 lastActionError = message,
@@ -489,8 +526,16 @@ class UpdatesViewModel internal constructor(
                     tool
                 }
             }.toImmutableList()
+            val updatedCliCap = if (reason == UpdateRemoteBlockReason.CAPABILITY_DISABLED) {
+                CapabilityDecision(CapabilityAvailability.UNAVAILABLE)
+            } else {
+                current.overview.providersCliUpdateCapability
+            }
             current.copy(
-                overview = current.overview.copy(providerCliTools = updatedTools),
+                overview = current.overview.copy(
+                    providerCliTools = updatedTools,
+                    providersCliUpdateCapability = updatedCliCap,
+                ),
                 isMutating = false,
                 lastActionMessage = null,
                 lastActionError = message,
@@ -504,24 +549,30 @@ class UpdatesViewModel internal constructor(
         incoming: HostUpdatesOverview,
         scope: String?,
     ): HostUpdatesOverview {
+        val snapshotVerified = incoming.capabilitiesError == null
+        val effectiveAppCap = if (snapshotVerified) {
+            incoming.appSelfUpdateCapability
+        } else {
+            CapabilityDecision(CapabilityAvailability.UNKNOWN)
+        }
+        val effectiveCliCap = if (snapshotVerified) {
+            incoming.providersCliUpdateCapability
+        } else {
+            CapabilityDecision(CapabilityAvailability.UNKNOWN)
+        }
         val prevBlock = previous.serverUpdate?.remoteInstallBlockedReason
         val retainedRuntimeBlock = reconcilePreviousServerBlock(
             prevBlock = prevBlock,
+            snapshotVerified = snapshotVerified,
+            freshAppCap = effectiveAppCap,
             hostMode = incoming.hostMode,
             estopActive = incoming.estopActive,
         )
-        val effectiveAppCap = if (incoming.capabilitiesError == null) {
-            incoming.appSelfUpdateCapability
-        } else {
-            previous.appSelfUpdateCapability
-        }
-        val effectiveCliCap = if (incoming.capabilitiesError == null) {
-            incoming.providersCliUpdateCapability
-        } else {
-            previous.providersCliUpdateCapability
-        }
         val incomingServer = incoming.serverUpdate
+        val previousServer = previous.serverUpdate
         val (mergedServer, serverCached) = if (incomingServer != null) {
+            val prevObserved = previousServer?.currentVersion?.takeIf { it.isNotBlank() }
+                ?: previousServer?.previousObservedVersion
             val resolvedBlock = UpdateAccessPolicy.resolveServerRemoteInstallBlock(
                 scope = scope,
                 capability = effectiveAppCap,
@@ -529,28 +580,63 @@ class UpdatesViewModel internal constructor(
                 estopActive = incoming.estopActive,
                 runtimeBlock = retainedRuntimeBlock,
             )
-            incomingServer.copy(remoteInstallBlockedReason = resolvedBlock) to false
-        } else if (previous.serverUpdate != null) {
-            previous.serverUpdate to true
+            incomingServer.copy(
+                previousObservedVersion = prevObserved,
+                remoteInstallBlockedReason = resolvedBlock,
+            ) to false
+        } else if (previousServer != null) {
+            val resolvedBlock = UpdateAccessPolicy.resolveServerRemoteInstallBlock(
+                scope = scope,
+                capability = effectiveAppCap,
+                hostMode = incoming.hostMode,
+                estopActive = incoming.estopActive,
+                runtimeBlock = retainedRuntimeBlock,
+            )
+            previousServer.copy(remoteInstallBlockedReason = resolvedBlock) to true
         } else {
             null to false
         }
 
         val prevByProvider = previous.providerCliTools.associateBy { it.provider }
-        val (mergedProviders, setupCached) = if (incoming.setupError != null && previous.providerCliTools.isNotEmpty()) {
-            previous.providerCliTools to true
+        val hasPriorGoodSetup = previous.providerCliTools.any { it.installState != CliInstallState.UNKNOWN }
+        val (mergedProviders, setupCached) = if (incoming.setupError != null && hasPriorGoodSetup) {
+            previous.providerCliTools.map { prev ->
+                val incomingProbe = incoming.providerCliTools.firstOrNull { it.provider == prev.provider }
+                val (resolvedAccess, policyMsg) = UpdateAccessPolicy.resolveProviderCliRemoteAccess(
+                    scope = scope,
+                    capability = effectiveCliCap,
+                    probeAccess = incomingProbe?.remoteUpdateAccess ?: prev.remoteUpdateAccess,
+                )
+                prev.copy(
+                    remoteUpdateAccess = resolvedAccess,
+                    remoteBlockMessage = policyMsg ?: incomingProbe?.remoteBlockMessage ?: prev.remoteBlockMessage,
+                    probeError = incomingProbe?.probeError,
+                )
+            }.toImmutableList() to true
         } else {
             incoming.providerCliTools.map { tool ->
                 val prev = prevByProvider[tool.provider]
-                val prevObserved = prev?.currentVersion?.takeIf { it.isNotBlank() }
+                val prevObserved = tool.previousObservedVersion?.takeIf { it.isNotBlank() }
+                    ?: prev?.currentVersion?.takeIf { it.isNotBlank() }
                     ?: prev?.previousObservedVersion?.takeIf { it.isNotBlank() }
+                val (resolvedAccess, policyMsg) = UpdateAccessPolicy.resolveProviderCliRemoteAccess(
+                    scope = scope,
+                    capability = effectiveCliCap,
+                    probeAccess = tool.remoteUpdateAccess,
+                )
                 if (!tool.isCurrentlyRunnable && prevObserved != null) {
                     tool.copy(
                         currentVersion = null,
                         previousObservedVersion = prevObserved,
+                        remoteUpdateAccess = resolvedAccess,
+                        remoteBlockMessage = policyMsg ?: tool.remoteBlockMessage,
                     )
                 } else {
-                    tool.copy(previousObservedVersion = prevObserved)
+                    tool.copy(
+                        previousObservedVersion = prevObserved,
+                        remoteUpdateAccess = resolvedAccess,
+                        remoteBlockMessage = policyMsg ?: tool.remoteBlockMessage,
+                    )
                 }
             }.toImmutableList() to false
         }
@@ -574,19 +660,25 @@ class UpdatesViewModel internal constructor(
 
     private fun reconcilePreviousServerBlock(
         prevBlock: UpdateRemoteBlockReason?,
+        snapshotVerified: Boolean,
+        freshAppCap: CapabilityDecision,
         hostMode: String?,
         estopActive: Boolean?,
     ): UpdateRemoteBlockReason? = when (prevBlock) {
         null -> null
-        UpdateRemoteBlockReason.OFFLINE -> null
+        UpdateRemoteBlockReason.OFFLINE ->
+            if (snapshotVerified) null else prevBlock
         UpdateRemoteBlockReason.HOST_BOOT_HOLD ->
-            if (hostMode != null && !hostMode.equals("boot_hold", ignoreCase = true)) null else prevBlock
+            if (snapshotVerified && hostMode != null && !hostMode.equals("boot_hold", ignoreCase = true)) null else prevBlock
         UpdateRemoteBlockReason.ESTOP_ACTIVE ->
             if (estopActive == false) null else prevBlock
         UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN -> prevBlock
+        UpdateRemoteBlockReason.MOBILE_POLICY_BLOCKED -> prevBlock
         UpdateRemoteBlockReason.READ_ONLY_SCOPE -> prevBlock
-        UpdateRemoteBlockReason.CAPABILITY_DISABLED -> null
-        UpdateRemoteBlockReason.CAPABILITY_UNKNOWN -> null
+        UpdateRemoteBlockReason.CAPABILITY_DISABLED ->
+            if (snapshotVerified && freshAppCap.availability == CapabilityAvailability.AVAILABLE) null else prevBlock
+        UpdateRemoteBlockReason.CAPABILITY_UNKNOWN ->
+            if (snapshotVerified && freshAppCap.availability == CapabilityAvailability.AVAILABLE) null else prevBlock
     }
 
     private fun mergeProviderTool(
@@ -620,6 +712,7 @@ class UpdatesViewModel internal constructor(
                     afReinstallRoots = updated.afReinstallRoots,
                     remoteUpdateAccess = updated.remoteUpdateAccess,
                     remoteBlockMessage = updated.remoteBlockMessage,
+                    probeError = updated.probeError,
                 )
             } else {
                 item
@@ -634,11 +727,14 @@ class UpdatesViewModel internal constructor(
             overview.serverUpdateError?.takeIf { it.isNotBlank() }?.let(::add)
             overview.setupError?.takeIf { it.isNotBlank() }?.let(::add)
             overview.capabilitiesError?.takeIf { it.isNotBlank() }?.let(::add)
-            val cliErr = overview.providerCliTools
-                .firstOrNull { it.remoteUpdateAccess == RemoteUpdateAccess.OFFLINE_OR_ERROR }
-                ?.remoteBlockMessage
-                ?.takeIf { it.isNotBlank() }
-            if (cliErr != null && isEmpty()) add(cliErr)
+            overview.providerCliTools.forEach { tool ->
+                tool.probeError?.takeIf { it.isNotBlank() }?.let(::add)
+                    ?: if (tool.remoteUpdateAccess == RemoteUpdateAccess.OFFLINE_OR_ERROR) {
+                        tool.remoteBlockMessage?.takeIf { it.isNotBlank() }?.let(::add)
+                    } else {
+                        null
+                    }
+            }
         }
         return parts.distinct().joinToString(" · ").takeIf { it.isNotBlank() }
     }

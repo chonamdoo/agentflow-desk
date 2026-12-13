@@ -152,7 +152,7 @@ class UpdatesRepositoryImplTest {
         assertEquals(CliInstallState.READY, claude.installState)
         assertTrue(claude.isCurrentlyRunnable)
         assertEquals("1.0.21", claude.currentVersion)
-        assertEquals(RemoteUpdateAccess.DESKTOP_ONLY_BLOCKED, claude.remoteUpdateAccess)
+        assertEquals(RemoteUpdateAccess.SERVER_FORBIDDEN_403, claude.remoteUpdateAccess)
 
         val codex = overview.providerCliTools.first { it.provider == CliProviderId.CODEX }
         assertEquals(CliInstallState.BROKEN, codex.installState)
@@ -160,7 +160,7 @@ class UpdatesRepositoryImplTest {
         assertNull(codex.currentVersion)
         assertEquals(1, codex.brokenExecutables.size)
         assertEquals("future_unknown_code", codex.brokenExecutables.first().code)
-        assertEquals(RemoteUpdateAccess.DESKTOP_ONLY_BLOCKED, codex.remoteUpdateAccess)
+        assertEquals(RemoteUpdateAccess.SERVER_FORBIDDEN_403, codex.remoteUpdateAccess)
 
         val agy = overview.providerCliTools.first { it.provider == CliProviderId.AGY }
         assertEquals(CliInstallState.MISSING, agy.installState)
@@ -172,7 +172,7 @@ class UpdatesRepositoryImplTest {
     }
 
     @Test
-    fun brokenSetupNeverFallsBackToBeforeVersionAndReturnsNullPreserved() = runTest {
+    fun setupInstalledTrueConflictingWithCliInstalledFalseOrBlankVersionSeparatesObservedFromPreserved() = runTest {
         val api = object : StubApiService() {
             override suspend fun getSnapshot(): Response<SnapshotResponseDto> =
                 Response.success(realServerCapabilitiesSnapshot())
@@ -184,18 +184,20 @@ class UpdatesRepositoryImplTest {
                 Response.success(
                     SetupStatusResponseDto(
                         checks = listOf(
+                            SetupCheckDto(id = "claude", label = "Claude Code", state = "ok", installed = true, version = "1.0.21"),
+                            SetupCheckDto(id = "codex", label = "Codex CLI", state = "ok", installed = true, version = "0.44.0"),
                             SetupCheckDto(
-                                id = "claude",
-                                label = "Claude Code",
+                                id = "agy",
+                                label = "Antigravity CLI",
                                 state = "error",
                                 installed = false,
                                 version = null,
                                 broken = listOf(
                                     BrokenExecutableDto(
-                                        path = "/usr/local/bin/claude",
+                                        path = "/usr/local/bin/agy",
                                         code = "dangling_link",
                                         reason = "없는 파일을 가리킵니다",
-                                        target = "/opt/missing/claude",
+                                        target = "/opt/missing/agy",
                                     ),
                                 ),
                             ),
@@ -204,34 +206,159 @@ class UpdatesRepositoryImplTest {
                 )
 
             override suspend fun getProviderCliUpdate(providerId: String): Response<ProviderCliUpdateStatusDto> =
-                Response.success(
-                    ProviderCliUpdateStatusDto(
-                        provider = providerId,
-                        installed = false,
-                        currentVersion = null,
-                        state = "idle",
-                        lastUpdate = ProviderCliUpdateRecordDto(
-                            startedAt = "2026-12-13T00:00:00Z",
-                            finishedAt = "2026-12-13T00:01:00Z",
-                            outcome = "failed",
-                            beforeVersion = "1.0.21",
-                            afterVersion = null,
-                            exitCode = 1,
-                            detail = "broken after failure",
+                when (providerId) {
+                    "claude" -> Response.success(
+                        ProviderCliUpdateStatusDto(
+                            provider = "claude",
+                            installed = false,
+                            currentVersion = null,
+                            state = "idle",
+                            lastUpdate = ProviderCliUpdateRecordDto(
+                                startedAt = "2026-12-13T00:00:00Z",
+                                finishedAt = "2026-12-13T00:01:00Z",
+                                outcome = "failed",
+                                beforeVersion = "1.0.21",
+                                afterVersion = null,
+                                exitCode = 1,
+                                detail = "conflict: installed=false",
+                            ),
                         ),
-                    ),
-                )
+                    )
+                    "codex" -> Response.success(
+                        ProviderCliUpdateStatusDto(
+                            provider = "codex",
+                            installed = true,
+                            currentVersion = "",
+                            state = "idle",
+                            lastUpdate = ProviderCliUpdateRecordDto(
+                                startedAt = "2026-12-13T00:00:00Z",
+                                finishedAt = "2026-12-13T00:01:00Z",
+                                outcome = "failed",
+                                beforeVersion = "0.44.0",
+                                afterVersion = null,
+                                exitCode = 1,
+                                detail = "blank current version",
+                            ),
+                        ),
+                    )
+                    else -> Response.success(
+                        ProviderCliUpdateStatusDto(
+                            provider = "agy",
+                            installed = false,
+                            currentVersion = null,
+                            state = "idle",
+                            lastUpdate = ProviderCliUpdateRecordDto(
+                                startedAt = "2026-12-13T00:00:00Z",
+                                finishedAt = "2026-12-13T00:01:00Z",
+                                outcome = "failed",
+                                beforeVersion = "0.2.0",
+                                afterVersion = null,
+                                exitCode = 1,
+                                detail = "broken after failure",
+                            ),
+                        ),
+                    )
+                }
         }
 
         val repo = UpdatesRepositoryImpl(FakeHostRepository(), api)
         val overview = repo.loadOverview().getOrThrow()
+
         val claude = overview.providerCliTools.first { it.provider == CliProviderId.CLAUDE }
         assertFalse(claude.installed)
         assertFalse(claude.isCurrentlyRunnable)
-        assertEquals(CliInstallState.BROKEN, claude.installState)
+        assertEquals(CliInstallState.UNKNOWN, claude.installState)
         assertNull(claude.currentVersion)
+        assertEquals("1.0.21", claude.previousObservedVersion)
         assertNull(claude.preservedVersionAfterFailure)
-        assertEquals(RemoteUpdateAccess.DESKTOP_ONLY_BLOCKED, claude.remoteUpdateAccess)
+        assertEquals(RemoteUpdateAccess.MOBILE_POLICY_BLOCKED, claude.remoteUpdateAccess)
+
+        val codex = overview.providerCliTools.first { it.provider == CliProviderId.CODEX }
+        assertTrue(codex.installed)
+        assertNull(codex.currentVersion)
+        assertEquals("0.44.0", codex.previousObservedVersion)
+        assertNull(codex.preservedVersionAfterFailure)
+
+        val agy = overview.providerCliTools.first { it.provider == CliProviderId.AGY }
+        assertFalse(agy.installed)
+        assertEquals(CliInstallState.BROKEN, agy.installState)
+        assertNull(agy.currentVersion)
+        assertNull(agy.preservedVersionAfterFailure)
+    }
+
+    @Test
+    fun readOnlyScopePreservesCliProbeErrorAndDistinguishesHttp403FromPolicyBlock() = runTest {
+        val hostRepo = FakeHostRepository()
+        hostRepo.activeProfile.value = hostRepo.activeProfile.value!!.copy(scope = "mobile:readonly")
+
+        val readOnlyApi = object : StubApiService() {
+            override suspend fun getSnapshot(): Response<SnapshotResponseDto> =
+                Response.success(realServerCapabilitiesSnapshot())
+
+            override suspend fun getServerUpdates(refresh: Int?): Response<ServerUpdateStatusDto> =
+                Response.success(ServerUpdateStatusDto(current = "0.7.14"))
+
+            override suspend fun getSetupStatus(refresh: Int?): Response<SetupStatusResponseDto> =
+                Response.success(
+                    SetupStatusResponseDto(
+                        checks = listOf(
+                            SetupCheckDto(id = "claude", label = "Claude Code", state = "ok", installed = true, version = "1.0.21"),
+                        ),
+                    ),
+                )
+
+            override suspend fun getProviderCliUpdate(providerId: String): Response<ProviderCliUpdateStatusDto> =
+                when (providerId) {
+                    "claude" -> throw IOException("cli probe timeout")
+                    "codex" -> Response.error(403, jsonError("""{"error":{"code":"forbidden","message":"denied"}}"""))
+                    else -> Response.error(500, jsonError("""{"error":{"code":"internal","message":"server error"}}"""))
+                }
+        }
+
+        val readOnlyRepo = UpdatesRepositoryImpl(hostRepo, readOnlyApi)
+        val readOnlyOverview = readOnlyRepo.loadOverview().getOrThrow()
+        assertTrue(readOnlyOverview.hasPartialOrLoadError)
+
+        val claudeRo = readOnlyOverview.providerCliTools.first { it.provider == CliProviderId.CLAUDE }
+        assertEquals(RemoteUpdateAccess.READ_ONLY_BLOCKED, claudeRo.remoteUpdateAccess)
+        assertNotNull(claudeRo.probeError)
+
+        val codexRo = readOnlyOverview.providerCliTools.first { it.provider == CliProviderId.CODEX }
+        assertEquals(RemoteUpdateAccess.READ_ONLY_BLOCKED, codexRo.remoteUpdateAccess)
+        assertNull(codexRo.probeError)
+
+        val agyRo = readOnlyOverview.providerCliTools.first { it.provider == CliProviderId.AGY }
+        assertEquals(RemoteUpdateAccess.READ_ONLY_BLOCKED, agyRo.remoteUpdateAccess)
+        assertNotNull(agyRo.probeError)
+
+        hostRepo.activeProfile.value = hostRepo.activeProfile.value!!.copy(scope = "mobile:standard")
+        val stdApi = object : StubApiService() {
+            override suspend fun getSnapshot(): Response<SnapshotResponseDto> =
+                Response.success(realServerCapabilitiesSnapshot())
+
+            override suspend fun getServerUpdates(refresh: Int?): Response<ServerUpdateStatusDto> =
+                Response.success(ServerUpdateStatusDto(current = "0.7.14"))
+
+            override suspend fun getSetupStatus(refresh: Int?): Response<SetupStatusResponseDto> =
+                Response.success(SetupStatusResponseDto())
+
+            override suspend fun getProviderCliUpdate(providerId: String): Response<ProviderCliUpdateStatusDto> =
+                if (providerId == "claude") {
+                    Response.error(403, jsonError("""{"error":{"code":"forbidden","message":"denied"}}"""))
+                } else {
+                    Response.success(ProviderCliUpdateStatusDto(provider = providerId, installed = true, currentVersion = "0.1.0"))
+                }
+        }
+
+        val stdOverview = UpdatesRepositoryImpl(hostRepo, stdApi).loadOverview().getOrThrow()
+        assertEquals(
+            RemoteUpdateAccess.SERVER_FORBIDDEN_403,
+            stdOverview.providerCliTools.first { it.provider == CliProviderId.CLAUDE }.remoteUpdateAccess,
+        )
+        assertEquals(
+            RemoteUpdateAccess.MOBILE_POLICY_BLOCKED,
+            stdOverview.providerCliTools.first { it.provider == CliProviderId.CODEX }.remoteUpdateAccess,
+        )
     }
 
     @Test
@@ -292,6 +419,8 @@ class UpdatesRepositoryImplTest {
         assertEquals(CapabilityAvailability.UNKNOWN, overview.appSelfUpdateCapability.availability)
         assertEquals(UpdateRemoteBlockReason.CAPABILITY_UNKNOWN, overview.serverUpdate?.remoteInstallBlockedReason)
         assertEquals(RemoteUpdateAccess.CAPABILITY_UNKNOWN, overview.providerCliTools.first { it.provider == CliProviderId.CLAUDE }.remoteUpdateAccess)
+        assertNotNull(overview.providerCliTools.first { it.provider == CliProviderId.CLAUDE }.probeError)
+        assertEquals(RemoteUpdateAccess.CAPABILITY_UNAVAILABLE, overview.providerCliTools.first { it.provider == CliProviderId.CODEX }.remoteUpdateAccess)
         assertEquals(RemoteUpdateAccess.CAPABILITY_UNKNOWN, overview.providerCliTools.first { it.provider == CliProviderId.AGY }.remoteUpdateAccess)
 
         val generic503 = repo.installServerUpdate().exceptionOrNull() as UpdateActionException

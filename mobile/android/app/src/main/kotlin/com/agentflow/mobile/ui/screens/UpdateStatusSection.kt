@@ -263,6 +263,10 @@ private fun ServerUpdateCard(
 
         KeyValueRow("실행 버전", runningVersion)
         status?.let { s ->
+            val prevServerVer = s.previousObservedVersion
+            if (s.currentVersion.isBlank() && !prevServerVer.isNullOrBlank()) {
+                KeyValueRow("이전 관측", "$prevServerVer (유지 미확인)")
+            }
             val latestVersion = s.latestVersion
             KeyValueRow(
                 "최신 판 확인",
@@ -288,7 +292,7 @@ private fun ServerUpdateCard(
                 )
             } else if (s.phase == ServerUpdatePhase.FAILED || !s.installError.isNullOrBlank()) {
                 NoticeBox(
-                    title = "서버 업데이트 실패",
+                    title = "서버 업데이트 실패 · 기존 버전 유지 미확인",
                     body = s.installError ?: "설치 또는 검증에 실패했습니다.",
                     tone = NoticeTone.DANGER,
                     modifier = Modifier.testTag("update-server-failed-unpreserved"),
@@ -378,14 +382,23 @@ private fun ProviderCliUpdateCard(
         }
         KeyValueRow("현재 버전", currentVersionText)
         val prevObserved = tool.previousObservedVersion
-        if (!tool.isCurrentlyRunnable && !prevObserved.isNullOrBlank()) {
-            KeyValueRow("이전 관측", "$prevObserved (현재 실행 불가)")
+        if ((!tool.isCurrentlyRunnable || tool.currentVersion.isNullOrBlank()) && !prevObserved.isNullOrBlank()) {
+            val prevSuffix = if (tool.isCurrentlyRunnable) "유지 미확인" else "현재 실행 불가"
+            KeyValueRow("이전 관측", "$prevObserved ($prevSuffix)")
         }
         KeyValueRow(
             "새 판 확인",
             tool.latestVersion?.takeIf { it.isNotBlank() } ?: "새 판 확인 불가",
         )
         KeyValueRow("원격 갱신 경계", resolvedAccess.labelKo)
+        tool.probeError?.let { probeErr ->
+            NoticeBox(
+                title = "CLI 업데이트 상태 조회 실패",
+                body = probeErr,
+                tone = NoticeTone.WARN,
+                modifier = Modifier.testTag("update-cli-probe-error-${tool.provider.wire}"),
+            )
+        }
 
         if (tool.updatePhase == CliUpdatePhase.UPDATING) {
             StatusPill("업데이트 중", StatusTone.NEEDS)
