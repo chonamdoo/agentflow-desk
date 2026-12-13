@@ -4431,6 +4431,7 @@ fn apply_settings_patch_on_conn(
     merge_settings_value(&mut base, patch);
     crate::settings::sync_setup_completion_fields(&mut base, Some(patch), true);
     crate::settings::sync_appearance_fields(&mut base, Some(patch));
+    crate::settings::sync_compaction_fields(&mut base, Some(patch));
     crate::settings::dedup_disabled_providers(&mut base);
     crate::settings::normalize_account_failover_in_place(&mut base);
     crate::settings::normalize_provider_policy_in_place(&mut base);

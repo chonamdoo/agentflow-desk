@@ -798,7 +798,8 @@ impl DeskDb {
                             COALESCE(input_tokens, 0),
                             COALESCE(output_tokens, 0),
                             COALESCE(cache_read_tokens, 0),
-                            COALESCE(cache_write_tokens, 0)
+                            COALESCE(cache_write_tokens, 0),
+                            COALESCE(tokens_observed, 1)
                      FROM usage_ledger
                      WHERE session_id = ?1
                        AND (?2 IS NULL OR turn_id != ?2)
@@ -806,18 +807,49 @@ impl DeskDb {
                      LIMIT 1",
                     params![session_id, exclude_turn_id],
                     |r| {
-                        Ok(crate::models::SessionLatestUsage {
-                            last_context_tokens: r.get::<_, i64>(0)?.max(0),
-                            peak_context_tokens: r.get::<_, i64>(1)?.max(0),
-                            input_tokens: r.get::<_, i64>(2)?.max(0),
-                            output_tokens: r.get::<_, i64>(3)?.max(0),
-                            cache_read_tokens: r.get::<_, i64>(4)?.max(0),
-                            cache_write_tokens: r.get::<_, i64>(5)?.max(0),
-                        })
+                        Ok((
+                            crate::models::SessionLatestUsage {
+                                last_context_tokens: r.get::<_, i64>(0)?.max(0),
+                                peak_context_tokens: r.get::<_, i64>(1)?.max(0),
+                                input_tokens: r.get::<_, i64>(2)?.max(0),
+                                output_tokens: r.get::<_, i64>(3)?.max(0),
+                                cache_read_tokens: r.get::<_, i64>(4)?.max(0),
+                                cache_write_tokens: r.get::<_, i64>(5)?.max(0),
+                            },
+                            r.get::<_, i64>(6)? != 0,
+                        ))
                     },
                 )
                 .optional()?;
-            Ok(row)
+            Ok(row.and_then(|(metrics, observed)| observed.then_some(metrics)))
+        })
+    }
+
+    pub fn latest_session_usage_model(
+        &self,
+        session_id: &str,
+        exclude_turn_id: Option<&str>,
+    ) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            let model: Option<String> = conn
+                .query_row(
+                    "SELECT model
+                     FROM usage_ledger
+                     WHERE session_id = ?1
+                       AND (?2 IS NULL OR turn_id != ?2)
+                       AND TRIM(model) != ''
+                       AND LOWER(TRIM(model)) != 'default'
+                     ORDER BY updated_at DESC, ts DESC, rowid DESC
+                     LIMIT 1",
+                    params![session_id, exclude_turn_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+                .map(ToString::to_string))
         })
     }
 
