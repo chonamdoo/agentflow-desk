@@ -315,10 +315,13 @@ pub async fn handle(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
             let af_signals = read_af_failure_signals(&project_id, ctx);
+            let host_mode = ctx.host_state.current_mode();
             let res = run_db(ctx.db, move |db| {
-                let estop = for_send && crate::policy_shadow::read_estop_fail_closed(db);
-                if estop {
-                    return Ok(None);
+                if for_send
+                    && let Err(reason) =
+                        crate::policy_shadow::enforce_stop_policy(db, host_mode, false, false)
+                {
+                    return Ok(Err(reason));
                 }
                 db.revalidate_starter_issue(
                     &project_id,
@@ -326,18 +329,16 @@ pub async fn handle(
                     expected_repo.as_deref(),
                     &af_signals,
                 )
-                .map(Some)
+                .map(Ok)
             })
             .await;
             Some(match res {
-                Ok(None) => json_error_opts(
-                    StatusCode::FORBIDDEN,
-                    "estop_active",
-                    "Emergency stop is active; sending is blocked.",
+                Ok(Err(reason)) => crate::policy_shadow::stop_deny_http_response(
+                    reason,
                     ctx.csp_host,
                     ctx.skip_csp,
                 ),
-                Ok(Some(payload)) => with_no_store(json_response_opts(
+                Ok(Ok(payload)) => with_no_store(json_response_opts(
                     StatusCode::OK,
                     &payload,
                     ctx.csp_host,
@@ -482,5 +483,99 @@ mod tests {
         assert_eq!(signals.len(), 3);
         assert_eq!(signals[0].run.as_deref(), Some("r-1"));
         assert_eq!(signals[0].card_key.as_deref(), Some("issue:a/b#1"));
+    }
+
+    #[tokio::test]
+    async fn for_send_blocks_quarantine_and_adopting_host_modes_while_readonly_inspect_stays_open()
+    {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "af-starter-hostmode-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("temp dir");
+
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/apps/server/drizzle");
+        let db = Arc::new(DeskDb::open(&root.join("agentflow.db"), Some(&migrations)).expect("db"));
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, is_git_repo, autonomy_mode, vision_path, kill_switch, pinned, sort_order, github, created_at, updated_at)
+                 VALUES ('p-mode', 'github', 'p-mode', 'p-mode', '/tmp/demo', 1, 'assisted', 'VISION.md', 0, 0, 0, '{\"owner\":\"acme\",\"repo\":\"desk\"}', ?1, ?1)",
+                af_desk_db::rusqlite::params![now],
+            )?;
+            Ok(())
+        })
+        .expect("seed project");
+
+        let state = Arc::new(Batch2State::default());
+        let ingress = IngressMode::Local;
+        for mode in [
+            crate::config::HostMode::Quarantine,
+            crate::config::HostMode::Adopting,
+        ] {
+            let host_state = HostRuntimeState::new(mode);
+            let ctx_send = Batch2Context {
+                db: &db,
+                state: &state,
+                server_state: None,
+                tailscale_serve: None,
+                ssh_attach: None,
+                ingress_mode: &ingress,
+                attach_session: None,
+                actor: "desktop_owner:local-human",
+                origin: None,
+                peer_ip: None,
+                bearer_token: Some("install-tok"),
+                tailscale_ingress_host: None,
+                tailscale_authenticated: false,
+                data_dir: &root,
+                host_state: &host_state,
+                model_discovery: None,
+                install_token: "install-tok",
+                version: "0.0.0-test",
+                port: 4317,
+                csp_host: None,
+                skip_csp: true,
+                raw_query: Some("repo=acme/desk&forSend=true"),
+                content_type: None,
+                body: &[],
+            };
+            let send_resp = handle(
+                &Method::GET,
+                "/projects/p-mode/starter-issues/42",
+                &ctx_send,
+            )
+            .await
+            .expect("handled");
+            assert_eq!(send_resp.status(), StatusCode::CONFLICT);
+            let raw = send_resp
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            let body: Value = serde_json::from_slice(&raw).expect("json");
+            assert_eq!(body["error"]["code"], json!("host_boot_hold"));
+
+            let ctx_read = Batch2Context {
+                raw_query: Some("repo=acme/desk"),
+                ..ctx_send
+            };
+            let read_resp = handle(
+                &Method::GET,
+                "/projects/p-mode/starter-issues/42",
+                &ctx_read,
+            )
+            .await
+            .expect("handled");
+            assert_eq!(read_resp.status(), StatusCode::OK);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

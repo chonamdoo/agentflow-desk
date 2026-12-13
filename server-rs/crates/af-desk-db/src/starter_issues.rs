@@ -117,6 +117,14 @@ pub struct StarterAfFailureSignal {
 struct ExplicitRepo {
     display: String,
     canonical: String,
+    host: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedIssueUrl {
+    host: String,
+    repo: String,
+    number: i64,
 }
 
 struct SyncedIssueRow {
@@ -237,7 +245,11 @@ fn parse_explicit_repo_parts(owner: &str, repo: &str) -> Option<ExplicitRepo> {
     }
     let display = format!("{o}/{r}");
     let canonical = display.to_ascii_lowercase();
-    Some(ExplicitRepo { display, canonical })
+    Some(ExplicitRepo {
+        display,
+        canonical,
+        host: None,
+    })
 }
 
 fn parse_explicit_repo_slug(raw: &str) -> Option<ExplicitRepo> {
@@ -249,38 +261,13 @@ fn parse_explicit_repo_slug(raw: &str) -> Option<ExplicitRepo> {
     parse_explicit_repo_parts(owner, repo)
 }
 
-fn resolve_explicit_project_repo(project: &ProjectRecord) -> Option<ExplicitRepo> {
-    if project.archived_at.is_some() {
-        return None;
-    }
-    let gh = project.github.as_ref()?;
-    if let (Some(owner), Some(name)) = (
-        gh.get("owner").and_then(Value::as_str),
-        gh.get("repo")
-            .or_else(|| gh.get("name"))
-            .and_then(Value::as_str),
-    ) && let Some(parsed) = parse_explicit_repo_parts(owner, name)
-    {
-        return Some(parsed);
-    }
-    if let Some(slug) = gh
-        .get("fullName")
-        .or_else(|| gh.get("slug"))
-        .and_then(Value::as_str)
-        && let Some(parsed) = parse_explicit_repo_slug(slug)
-    {
-        return Some(parsed);
-    }
-    None
-}
-
-fn parse_issue_url(raw: &str) -> Option<(String, i64)> {
+fn parse_valid_host(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    let rest = trimmed
+    let without_scheme = trimmed
         .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))?;
-    let without_query_frag = rest.split(['?', '#']).next()?;
-    let (authority, path) = without_query_frag.split_once('/')?;
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split(['/', '?', '#']).next()?;
     if authority.is_empty() || authority.contains('@') {
         return None;
     }
@@ -297,6 +284,53 @@ fn parse_issue_url(raw: &str) -> Option<(String, i64)> {
     {
         return None;
     }
+    Some(host)
+}
+
+fn resolve_explicit_project_repo(project: &ProjectRecord) -> Option<ExplicitRepo> {
+    if project.archived_at.is_some() {
+        return None;
+    }
+    let gh = project.github.as_ref()?;
+    let explicit_host = gh
+        .get("host")
+        .or_else(|| gh.get("url"))
+        .or_else(|| gh.get("htmlUrl"))
+        .and_then(Value::as_str)
+        .and_then(parse_valid_host);
+    if let (Some(owner), Some(name)) = (
+        gh.get("owner").and_then(Value::as_str),
+        gh.get("repo")
+            .or_else(|| gh.get("name"))
+            .and_then(Value::as_str),
+    ) && let Some(mut parsed) = parse_explicit_repo_parts(owner, name)
+    {
+        parsed.host = explicit_host;
+        return Some(parsed);
+    }
+    if let Some(slug) = gh
+        .get("fullName")
+        .or_else(|| gh.get("slug"))
+        .and_then(Value::as_str)
+        && let Some(mut parsed) = parse_explicit_repo_slug(slug)
+    {
+        parsed.host = explicit_host;
+        return Some(parsed);
+    }
+    None
+}
+
+fn parse_issue_url(raw: &str) -> Option<ParsedIssueUrl> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let without_query_frag = rest.split(['?', '#']).next()?;
+    let (authority, path) = without_query_frag.split_once('/')?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = parse_valid_host(authority)?;
     let path_trimmed = path.trim_end_matches('/');
     let mut segs = path_trimmed.split('/');
     let owner = segs.next()?;
@@ -311,7 +345,11 @@ fn parse_issue_url(raw: &str) -> Option<(String, i64)> {
         return None;
     }
     let number = num_str.parse::<i64>().ok().filter(|&n| n > 0)?;
-    Some((parsed_repo.canonical, number))
+    Some(ParsedIssueUrl {
+        host,
+        repo: parsed_repo.canonical,
+        number,
+    })
 }
 
 fn extract_explicit_repo_from_issue_obj(
@@ -352,7 +390,12 @@ fn extract_explicit_repo_from_issue_obj(
     }
 }
 
-fn verify_session_issue_link(raw_issue: &str, expected_canonical_repo: &str) -> Option<i64> {
+fn verify_session_issue_link(
+    raw_issue: &str,
+    expected_canonical_repo: &str,
+    expected_project_host: Option<&str>,
+    synced_issue_hosts: &BTreeMap<i64, String>,
+) -> Option<i64> {
     let parsed: Value = serde_json::from_str(raw_issue).ok()?;
     let obj = parsed.as_object()?;
     let number = obj
@@ -363,8 +406,18 @@ fn verify_session_issue_link(raw_issue: &str, expected_canonical_repo: &str) -> 
     let mut proven = false;
     if let Some(url_val) = obj.get("url").filter(|v| !v.is_null()) {
         let url_str = url_val.as_str()?;
-        let (url_repo, url_num) = parse_issue_url(url_str)?;
-        if url_num != number || url_repo != expected_canonical_repo {
+        let parsed_url = parse_issue_url(url_str)?;
+        if parsed_url.number != number || parsed_url.repo != expected_canonical_repo {
+            return None;
+        }
+        if let Some(proj_host) = expected_project_host
+            && parsed_url.host != proj_host
+        {
+            return None;
+        }
+        if let Some(synced_host) = synced_issue_hosts.get(&number)
+            && parsed_url.host != *synced_host
+        {
             return None;
         }
         proven = true;
@@ -676,18 +729,17 @@ fn load_latest_turn_by_linked_session(
     let mut map = BTreeMap::new();
     let mut stmt = conn.prepare(
         "SELECT t.session_id, t.status, COALESCE(t.completed_at, t.started_at)
-         FROM turns t
-         INNER JOIN sessions s ON s.id = t.session_id
+         FROM sessions s
+         INNER JOIN turns t ON t.rowid = (
+             SELECT latest.rowid FROM turns latest
+             WHERE latest.session_id = s.id
+             ORDER BY latest.started_at DESC, latest.rowid DESC
+             LIMIT 1
+         )
          WHERE s.project_id = ?1
            AND s.archived_at IS NULL
            AND s.issue IS NOT NULL
-           AND TRIM(s.issue) != ''
-           AND t.rowid = (
-               SELECT latest.rowid FROM turns latest
-               WHERE latest.session_id = t.session_id
-               ORDER BY latest.started_at DESC, latest.rowid DESC
-               LIMIT 1
-           )",
+           AND TRIM(s.issue) != ''",
     )?;
     let rows = stmt
         .query_map([project_id], |r| {
@@ -722,6 +774,10 @@ fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
+fn eq_opt_ignore_ascii_case(a: Option<&str>, b: Option<&str>) -> bool {
+    matches!((a, b), (Some(lhs), Some(rhs)) if lhs.eq_ignore_ascii_case(rhs))
+}
+
 fn match_af_signal_for_session<'a>(
     af_signals: &'a [StarterAfFailureSignal],
     af_run: Option<&str>,
@@ -732,7 +788,7 @@ fn match_af_signal_for_session<'a>(
     let mut best: Option<&'a StarterAfFailureSignal> = None;
     for sig in af_signals {
         let run_match = run.is_some() && non_empty_trimmed(sig.run.as_deref()) == run;
-        let card_match = wk.is_some() && non_empty_trimmed(sig.card_key.as_deref()) == wk;
+        let card_match = eq_opt_ignore_ascii_case(non_empty_trimmed(sig.card_key.as_deref()), wk);
         if run_match || card_match {
             best = match best {
                 Some(cur) if !is_newer_timestamp(&sig.updated_at, &cur.updated_at) => Some(cur),
@@ -760,8 +816,8 @@ fn match_af_signal_for_factory_item<'a>(
         let sig_req = non_empty_trimmed(sig.request_id.as_deref());
         let matched = (run.is_some() && sig_run == run)
             || (req.is_some() && sig_req == req)
-            || (wk.is_some() && sig_card == wk)
-            || (iid.is_some() && sig_card == iid);
+            || eq_opt_ignore_ascii_case(sig_card, wk)
+            || eq_opt_ignore_ascii_case(sig_card, iid);
         if matched {
             best = match best {
                 Some(cur) if !is_newer_timestamp(&sig.updated_at, &cur.updated_at) => Some(cur),
@@ -776,6 +832,8 @@ fn load_explicit_links(
     conn: &Connection,
     project_id: &str,
     expected_canonical_repo: &str,
+    expected_project_host: Option<&str>,
+    synced_issue_hosts: &BTreeMap<i64, String>,
     only_number: Option<i64>,
     af_signals: &[StarterAfFailureSignal],
 ) -> Result<BTreeMap<i64, CandidateAccumulator>, DbError> {
@@ -813,8 +871,12 @@ fn load_explicit_links(
     let mut candidates: BTreeMap<i64, CandidateAccumulator> = BTreeMap::new();
 
     for row in session_rows {
-        let Some(number) = verify_session_issue_link(&row.issue_json, expected_canonical_repo)
-        else {
+        let Some(number) = verify_session_issue_link(
+            &row.issue_json,
+            expected_canonical_repo,
+            expected_project_host,
+            synced_issue_hosts,
+        ) else {
             continue;
         };
         if only_number.is_some_and(|target| target != number) {
@@ -1079,7 +1141,29 @@ impl DeskDb {
                     }
                 };
 
-            let links = load_explicit_links(conn, project_id, &repo.canonical, None, af_signals)?;
+            let issues = load_synced_issue_rows(conn, project_id)?;
+            let mut synced_issue_hosts = BTreeMap::new();
+            for (number, issue) in &issues {
+                if let Some(parsed_url) = parse_issue_url(&issue.url)
+                    && parsed_url.repo == repo.canonical
+                    && parsed_url.number == *number
+                    && repo
+                        .host
+                        .as_deref()
+                        .is_none_or(|proj_host| proj_host == parsed_url.host)
+                {
+                    synced_issue_hosts.insert(*number, parsed_url.host);
+                }
+            }
+            let links = load_explicit_links(
+                conn,
+                project_id,
+                &repo.canonical,
+                repo.host.as_deref(),
+                &synced_issue_hosts,
+                None,
+                af_signals,
+            )?;
             if links.is_empty() {
                 return Ok(StarterIssuesListResponse {
                     status: StarterIssuesStatus::Ok,
@@ -1090,7 +1174,6 @@ impl DeskDb {
                 });
             }
 
-            let issues = load_synced_issue_rows(conn, project_id)?;
             let mut items = Vec::new();
             for (number, acc) in &links {
                 let Some(issue) = issues.get(number) else {
@@ -1099,10 +1182,7 @@ impl DeskDb {
                 if !issue.state.trim().eq_ignore_ascii_case("open") {
                     continue;
                 }
-                let Some((url_repo, url_num)) = parse_issue_url(&issue.url) else {
-                    continue;
-                };
-                if url_repo != repo.canonical || url_num != *number {
+                if !synced_issue_hosts.contains_key(number) {
                     continue;
                 }
                 let Some(issue_synced_dt) = parse_rfc3339_utc(&issue.synced_at) else {
@@ -1235,8 +1315,29 @@ impl DeskDb {
                     }
                 };
 
-            let links =
-                load_explicit_links(conn, project_id, &repo.canonical, Some(number), af_signals)?;
+            let single_issue = load_single_synced_issue_row(conn, project_id, number)?;
+            let mut synced_issue_hosts = BTreeMap::new();
+            if let Some(ref issue) = single_issue
+                && let Some(parsed_url) = parse_issue_url(&issue.url)
+                && parsed_url.repo == repo.canonical
+                && parsed_url.number == number
+                && repo
+                    .host
+                    .as_deref()
+                    .is_none_or(|proj_host| proj_host == parsed_url.host)
+            {
+                synced_issue_hosts.insert(number, parsed_url.host);
+            }
+
+            let links = load_explicit_links(
+                conn,
+                project_id,
+                &repo.canonical,
+                repo.host.as_deref(),
+                &synced_issue_hosts,
+                Some(number),
+                af_signals,
+            )?;
             let Some(acc) = links.get(&number) else {
                 return Ok(StarterIssueRevalidationResponse {
                     valid: false,
@@ -1249,7 +1350,7 @@ impl DeskDb {
                 });
             };
 
-            let Some(issue) = load_single_synced_issue_row(conn, project_id, number)? else {
+            let Some(issue) = single_issue else {
                 return Ok(StarterIssueRevalidationResponse {
                     valid: false,
                     status: StarterIssueRevalidationStatus::NotFound,
@@ -1260,7 +1361,7 @@ impl DeskDb {
                     item: None,
                 });
             };
-            let Some((url_repo, url_num)) = parse_issue_url(&issue.url) else {
+            let Some(parsed_url) = parse_issue_url(&issue.url) else {
                 return Ok(StarterIssueRevalidationResponse {
                     valid: false,
                     status: StarterIssueRevalidationStatus::RepoMismatch,
@@ -1271,7 +1372,13 @@ impl DeskDb {
                     item: None,
                 });
             };
-            if url_repo != repo.canonical || url_num != number {
+            if parsed_url.repo != repo.canonical
+                || parsed_url.number != number
+                || repo
+                    .host
+                    .as_deref()
+                    .is_some_and(|proj_host| proj_host != parsed_url.host)
+            {
                 return Ok(StarterIssueRevalidationResponse {
                     valid: false,
                     status: StarterIssueRevalidationStatus::RepoMismatch,
@@ -2204,5 +2311,295 @@ mod tests {
         assert_eq!(res.items[0].last_activity_at, "2026-12-13T03:09:30Z");
         assert_eq!(res.items[1].number, 52);
         assert_eq!(res.items[1].reason_kind, StarterIssueReasonKind::LinkedOpen);
+    }
+
+    #[test]
+    fn latest_turn_query_scales_with_1200_multithread_turns_and_filters_accurately() {
+        let (db, _dir) = open_test_db("starter-issues-1200-turns");
+        let now = DateTime::parse_from_rfc3339("2026-12-13T03:10:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let synced = "2026-12-13T03:09:00Z";
+
+        seed_project(
+            &db,
+            "p1",
+            Some(json!({ "owner": "acme", "repo": "desk" })),
+            None,
+        );
+        seed_project(
+            &db,
+            "p2",
+            Some(json!({ "owner": "acme", "repo": "desk" })),
+            None,
+        );
+        seed_sync_state(&db, "p1", Some(synced), None);
+        seed_issue(
+            &db,
+            "p1",
+            60,
+            "Long conversation recovered",
+            "open",
+            "https://github.com/acme/desk/issues/60",
+            "SECRET 60",
+            synced,
+        );
+        seed_issue(
+            &db,
+            "p1",
+            61,
+            "Tied timestamp latest failed",
+            "open",
+            "https://github.com/acme/desk/issues/61",
+            "SECRET 61",
+            synced,
+        );
+        seed_session(
+            &db,
+            "s-big",
+            "p1",
+            Some("Big linked session"),
+            "idle",
+            Some(json!({ "number": 60, "url": "https://github.com/acme/desk/issues/60" })),
+            "2026-12-13T03:05:00Z",
+            None,
+            None,
+        );
+        seed_session(
+            &db,
+            "s-tied-fail",
+            "p1",
+            Some("Tied fail session"),
+            "idle",
+            Some(json!({ "number": 61, "url": "https://github.com/acme/desk/issues/61" })),
+            "2026-12-13T03:04:00Z",
+            None,
+            None,
+        );
+        seed_session(
+            &db,
+            "s-archived",
+            "p1",
+            Some("Archived session"),
+            "idle",
+            Some(json!({ "number": 60, "url": "https://github.com/acme/desk/issues/60" })),
+            "2026-12-13T03:08:00Z",
+            Some("2026-12-13T03:08:30Z"),
+            None,
+        );
+        seed_session(
+            &db,
+            "s-other-proj",
+            "p2",
+            Some("Other project"),
+            "idle",
+            Some(json!({ "number": 60, "url": "https://github.com/acme/desk/issues/60" })),
+            "2026-12-13T03:08:00Z",
+            None,
+            None,
+        );
+        seed_session(
+            &db,
+            "s-empty-issue",
+            "p1",
+            Some("Blank issue"),
+            "idle",
+            None,
+            "2026-12-13T03:08:00Z",
+            None,
+            None,
+        );
+
+        db.with_conn(|conn| {
+            conn.execute("UPDATE sessions SET issue = '   ' WHERE id = 's-empty-issue'", [])?;
+            for tid in ["t-1", "t-2", "t-3"] {
+                conn.execute(
+                    "INSERT INTO threads (session_id, id, created_at) VALUES ('s-big', ?1, '2026-12-13T00:00:00Z')",
+                    params![tid],
+                )?;
+            }
+            conn.execute_batch("BEGIN")?;
+            let threads = ["t-1", "t-2", "t-3"];
+            for idx in 0..1_200usize {
+                let ts = (DateTime::parse_from_rfc3339("2026-12-13T00:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc)
+                    + Duration::seconds(idx as i64))
+                .to_rfc3339();
+                let status = if idx % 10 == 0 { "failed" } else { "completed" };
+                conn.execute(
+                    "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at)
+                     VALUES ('s-big', ?1, ?2, ?3, ?4, ?4)",
+                    params![format!("turn-{idx}"), threads[idx % threads.len()], status, ts],
+                )?;
+            }
+            let tie_ts = "2026-12-13T03:07:00Z";
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at)
+                 VALUES ('s-big', 'turn-tie-a', 't-2', 'failed', ?1, ?1)",
+                params![tie_ts],
+            )?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at)
+                 VALUES ('s-big', 'turn-tie-b', 't-3', 'completed', ?1, ?1)",
+                params![tie_ts],
+            )?;
+
+            for (sid, status) in [
+                ("s-archived", "failed"),
+                ("s-other-proj", "failed"),
+                ("s-empty-issue", "failed"),
+            ] {
+                conn.execute(
+                    "INSERT INTO threads (session_id, id, created_at) VALUES (?1, 't-main', ?2)",
+                    params![sid, tie_ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at)
+                     VALUES (?1, 'turn-x', 't-main', ?2, ?3, ?3)",
+                    params![sid, status, tie_ts],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO threads (session_id, id, created_at) VALUES ('s-tied-fail', 't-a', ?1)",
+                params![tie_ts],
+            )?;
+            conn.execute(
+                "INSERT INTO threads (session_id, id, created_at) VALUES ('s-tied-fail', 't-b', ?1)",
+                params![tie_ts],
+            )?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at)
+                 VALUES ('s-tied-fail', 'tf-1', 't-a', 'completed', ?1, ?1)",
+                params![tie_ts],
+            )?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at)
+                 VALUES ('s-tied-fail', 'tf-2', 't-b', 'failed', ?1, ?1)",
+                params![tie_ts],
+            )?;
+            conn.execute_batch("COMMIT")?;
+
+            let latest = load_latest_turn_by_linked_session(conn, "p1")?;
+            assert_eq!(latest.len(), 2);
+            assert_eq!(latest.get("s-big").map(|v| v.0.as_str()), Some("completed"));
+            assert_eq!(latest.get("s-tied-fail").map(|v| v.0.as_str()), Some("failed"));
+            assert!(!latest.contains_key("s-archived"));
+            assert!(!latest.contains_key("s-other-proj"));
+            assert!(!latest.contains_key("s-empty-issue"));
+            Ok(())
+        })
+        .expect("verify latest turn query");
+
+        let res = db
+            .list_starter_issues_at("p1", 3, now, DEFAULT_STARTER_ISSUES_STALE_AFTER_SEC, &[])
+            .expect("list 1200-turn project");
+        assert_eq!(res.items.len(), 2);
+        assert_eq!(res.items[0].number, 61);
+        assert_eq!(res.items[0].reason_kind, StarterIssueReasonKind::FailedWork);
+        assert_eq!(res.items[1].number, 60);
+        assert_eq!(res.items[1].reason_kind, StarterIssueReasonKind::LinkedOpen);
+    }
+
+    #[test]
+    fn cross_host_same_slug_url_is_rejected_and_case_insensitive_card_key_matches() {
+        let (db, _dir) = open_test_db("starter-issues-host-cardkey");
+        let now = DateTime::parse_from_rfc3339("2026-12-13T03:10:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let synced = "2026-12-13T03:09:00Z";
+
+        seed_project(
+            &db,
+            "p1",
+            Some(json!({ "owner": "acme", "repo": "desk" })),
+            None,
+        );
+        seed_sync_state(&db, "p1", Some(synced), None);
+        seed_issue(
+            &db,
+            "p1",
+            70,
+            "Wrong host session only",
+            "open",
+            "https://github.com/acme/desk/issues/70",
+            "SECRET 70",
+            synced,
+        );
+        seed_issue(
+            &db,
+            "p1",
+            71,
+            "Same host uppercase URL",
+            "open",
+            "https://github.com/acme/desk/issues/71",
+            "SECRET 71",
+            synced,
+        );
+        seed_session(
+            &db,
+            "s-70-evil-host",
+            "p1",
+            Some("Other host same slug"),
+            "idle",
+            Some(json!({ "number": 70, "url": "https://evil-git.example/acme/desk/issues/70" })),
+            "2026-12-13T03:08:00Z",
+            None,
+            None,
+        );
+        seed_session(
+            &db,
+            "s-71-good-host",
+            "p1",
+            Some("Valid host"),
+            "idle",
+            Some(json!({ "number": 71, "url": "https://GITHUB.COM/acme/desk/issues/71" })),
+            "2026-12-13T03:07:00Z",
+            None,
+            None,
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET work_key = 'issue:acme/desk#71' WHERE id = 's-71-good-host'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("set work_key");
+
+        let af_signals = vec![StarterAfFailureSignal {
+            run: None,
+            card_key: Some("ISSUE:ACME/DESK#71".to_string()),
+            request_id: None,
+            updated_at: "2026-12-13T03:09:30Z".to_string(),
+        }];
+        let res = db
+            .list_starter_issues_at(
+                "p1",
+                3,
+                now,
+                DEFAULT_STARTER_ISSUES_STALE_AFTER_SEC,
+                &af_signals,
+            )
+            .expect("list host filtered");
+        assert_eq!(res.items.len(), 1);
+        assert_eq!(res.items[0].number, 71);
+        assert_eq!(res.items[0].reason_kind, StarterIssueReasonKind::FailedWork);
+
+        let reval_wrong_host = db
+            .revalidate_starter_issue_at(
+                "p1",
+                70,
+                Some("acme/desk"),
+                now,
+                DEFAULT_STARTER_ISSUES_STALE_AFTER_SEC,
+                &af_signals,
+            )
+            .expect("revalidate wrong host");
+        assert!(!reval_wrong_host.valid);
+        assert_eq!(
+            reval_wrong_host.status,
+            StarterIssueRevalidationStatus::NotLinked
+        );
     }
 }
