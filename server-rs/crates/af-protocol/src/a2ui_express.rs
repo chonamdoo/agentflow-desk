@@ -162,32 +162,30 @@ const FORBIDDEN_TRUST_FIELD_KEYS: [&str; 12] = [
     "approval_token",
 ];
 
-const PRIVILEGED_ACTION_EXACT: [&str; 11] = [
+const PRIVILEGED_ACTION_ROOTS: [&str; 13] = [
     "approve",
+    "approval",
     "allow",
     "confirm",
     "install",
     "elevate",
     "exec",
     "shell",
-    "run_command",
-    "write_file",
-    "delete_file",
     "grant",
+    "permission",
+    "permissions",
+    "sudo",
+    "admin",
 ];
 
-const PRIVILEGED_ACTION_PREFIXES: [&str; 11] = [
-    "approve.",
-    "approval.",
-    "allow.",
-    "confirm.",
-    "install.",
-    "lsp.install",
-    "grant.",
-    "permission.",
-    "bot_approval.",
-    "memory.promote",
-    "memory.persist",
+const PRIVILEGED_ACTION_PAIRS: [(&str, &str); 7] = [
+    ("run", "command"),
+    ("write", "file"),
+    ("delete", "file"),
+    ("lsp", "install"),
+    ("bot", "approval"),
+    ("memory", "promote"),
+    ("memory", "persist"),
 ];
 
 const SECRET_FIELD_SUBSTRINGS: [&str; 24] = [
@@ -652,6 +650,7 @@ pub enum A2UiActionDenyReason {
     UntrustedModelIssuer,
     ActorSessionForbidden,
     MissingServerApproval,
+    InvalidApprovalRecord,
     ApprovalAlreadyConsumed,
     ApprovalExpired,
     ActionMismatch,
@@ -706,7 +705,12 @@ pub fn authorize_privileged_action(
         return Err(A2UiActionDenyReason::ReplayReadOnly);
     }
     let template_id = match &request.surface_issuer {
-        A2UiSurfaceIssuer::HostTemplate { template_id } => template_id.clone(),
+        A2UiSurfaceIssuer::HostTemplate { template_id } => {
+            if !is_safe_identifier(template_id) {
+                return Err(A2UiActionDenyReason::UntrustedModelIssuer);
+            }
+            template_id.clone()
+        }
         A2UiSurfaceIssuer::UntrustedModel => {
             return Err(A2UiActionDenyReason::UntrustedModelIssuer);
         }
@@ -717,6 +721,9 @@ pub fn authorize_privileged_action(
     let Some(approval) = server_approval else {
         return Err(A2UiActionDenyReason::MissingServerApproval);
     };
+    if !is_safe_identifier(&approval.approval_id) {
+        return Err(A2UiActionDenyReason::InvalidApprovalRecord);
+    }
     if approval.consumed {
         return Err(A2UiActionDenyReason::ApprovalAlreadyConsumed);
     }
@@ -842,12 +849,7 @@ pub fn compile_a2ui_express(
             "invalid surface_id in compile options",
         ));
     }
-    if !is_safe_identifier(&options.catalog_id) {
-        return Err(A2UiExpressError::new(
-            A2UiRejectionCode::InvalidSyntax,
-            "invalid catalog_id in compile options",
-        ));
-    }
+    let _ = validate_catalog_id_str(&options.catalog_id)?;
     if input.len() > options.max_source_bytes {
         return Err(A2UiExpressError::new(
             A2UiRejectionCode::SizeLimitExceeded,
@@ -949,13 +951,8 @@ pub fn validate_wire_messages(
         };
         reject_forged_trust_keys_in_map(payload)?;
 
-        if let Some(sid) = payload.get("surfaceId").and_then(Value::as_str) {
-            if !is_safe_identifier(sid) {
-                return Err(A2UiExpressError::new(
-                    A2UiRejectionCode::InvalidLegacyRecord,
-                    "invalid surfaceId in wire message",
-                ));
-            }
+        if let Some(raw_sid) = payload.get("surfaceId") {
+            let sid = require_safe_string_meta(raw_sid, "surfaceId")?;
             if let Some(existing) = &surface_id {
                 if existing != sid {
                     return Err(A2UiExpressError::new(
@@ -972,27 +969,12 @@ pub fn validate_wire_messages(
             "createSurface" => {
                 saw_create_surface = true;
                 deleted = false;
-                if let Some(root) = payload
-                    .get("root")
-                    .or_else(|| payload.get("rootId"))
-                    .and_then(Value::as_str)
-                {
-                    if !is_safe_identifier(root) {
-                        return Err(A2UiExpressError::new(
-                            A2UiRejectionCode::InvalidLegacyRecord,
-                            "invalid root id in createSurface",
-                        ));
-                    }
+                if let Some(raw_root) = payload.get("root").or_else(|| payload.get("rootId")) {
+                    let root = require_safe_string_meta(raw_root, "root")?;
                     root_id = root.to_string();
                 }
-                if let Some(cat) = payload.get("catalogId").and_then(Value::as_str) {
-                    if !is_safe_identifier(cat) && !cat.starts_with("https://") {
-                        return Err(A2UiExpressError::new(
-                            A2UiRejectionCode::InvalidLegacyRecord,
-                            "invalid catalogId in createSurface",
-                        ));
-                    }
-                    catalog_id = cat.to_string();
+                if let Some(raw_cat) = payload.get("catalogId") {
+                    catalog_id = validate_catalog_id_value(raw_cat)?;
                 }
                 if let Some(dm) = payload.get("dataModel") {
                     if !dm.is_object() {
@@ -1033,9 +1015,18 @@ pub fn validate_wire_messages(
             }
             "updateDataModel" => {
                 saw_split_update = true;
-                if let Some(path) = payload.get("path").and_then(Value::as_str)
-                    && !path.is_empty()
-                {
+                let path = match payload.get("path") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if s.is_empty() => None,
+                    Some(Value::String(s)) => Some(s.as_str()),
+                    Some(_) => {
+                        return Err(A2UiExpressError::new(
+                            A2UiRejectionCode::InvalidLegacyRecord,
+                            "updateDataModel 'path' must be a string",
+                        ));
+                    }
+                };
+                if let Some(path) = path {
                     let val = payload.get("value").ok_or_else(|| {
                         A2UiExpressError::new(
                             A2UiRejectionCode::InvalidLegacyRecord,
@@ -1182,41 +1173,20 @@ fn validate_stored_surface_document(
         ));
     };
 
-    let surface_id = obj
-        .get("surfaceId")
-        .or_else(|| obj.get("blockId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&options.surface_id)
-        .to_string();
-    if !is_safe_identifier(&surface_id) {
-        return Err(A2UiExpressError::new(
-            A2UiRejectionCode::InvalidLegacyRecord,
-            "invalid surfaceId in stored surface document",
-        ));
-    }
+    let surface_id = match obj.get("surfaceId").or_else(|| obj.get("blockId")) {
+        None | Some(Value::Null) => options.surface_id.clone(),
+        Some(raw_sid) => require_safe_string_meta(raw_sid, "surfaceId")?.to_string(),
+    };
 
-    let root_id = obj
-        .get("root")
-        .or_else(|| obj.get("rootId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("root")
-        .to_string();
-    if !is_safe_identifier(&root_id) {
-        return Err(A2UiExpressError::new(
-            A2UiRejectionCode::InvalidLegacyRecord,
-            "invalid root id in stored surface document",
-        ));
-    }
+    let root_id = match obj.get("root").or_else(|| obj.get("rootId")) {
+        None | Some(Value::Null) => "root".to_string(),
+        Some(raw_root) => require_safe_string_meta(raw_root, "root")?.to_string(),
+    };
 
-    let catalog_id = obj
-        .get("catalogId")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| options.catalog_id.clone());
+    let catalog_id = match obj.get("catalogId") {
+        None | Some(Value::Null) => options.catalog_id.clone(),
+        Some(raw_cat) => validate_catalog_id_value(raw_cat)?,
+    };
 
     let mut data_entries = 0usize;
     let data_model = match obj.get("dataModel") {
@@ -1384,14 +1354,10 @@ fn validate_legacy_flat_genui_block(
         .unwrap_or(&raw_kind)
         .to_string();
 
-    let surface_id = obj
-        .get("blockId")
-        .or_else(|| obj.get("surfaceId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && is_safe_identifier(s))
-        .unwrap_or(&options.surface_id)
-        .to_string();
+    let surface_id = match obj.get("blockId").or_else(|| obj.get("surfaceId")) {
+        None | Some(Value::Null) => options.surface_id.clone(),
+        Some(raw_sid) => require_safe_string_meta(raw_sid, "surfaceId")?.to_string(),
+    };
 
     let mut title_props = BTreeMap::new();
     title_props.insert(
@@ -1839,23 +1805,31 @@ impl<'a> Lexer<'a> {
                     'r' => out.push('\r'),
                     't' => out.push('\t'),
                     'u' => {
-                        if self.pos + 4 > self.bytes.len() {
+                        let Some(hex_bytes) = self.bytes.get(self.pos..self.pos + 4) else {
                             return Err(A2UiExpressError::at(
                                 A2UiRejectionCode::InvalidSyntax,
                                 "incomplete unicode escape",
                                 self.line,
                                 self.column,
                             ));
+                        };
+                        let mut code = 0u32;
+                        for &hb in hex_bytes {
+                            let nibble = match hb {
+                                b'0'..=b'9' => u32::from(hb - b'0'),
+                                b'a'..=b'f' => u32::from(hb - b'a' + 10),
+                                b'A'..=b'F' => u32::from(hb - b'A' + 10),
+                                _ => {
+                                    return Err(A2UiExpressError::at(
+                                        A2UiRejectionCode::InvalidSyntax,
+                                        "invalid unicode escape hex digits",
+                                        self.line,
+                                        self.column,
+                                    ));
+                                }
+                            };
+                            code = (code << 4) | nibble;
                         }
-                        let hex = &self.src[self.pos..self.pos + 4];
-                        let code = u32::from_str_radix(hex, 16).map_err(|_| {
-                            A2UiExpressError::at(
-                                A2UiRejectionCode::InvalidSyntax,
-                                "invalid unicode escape hex digits",
-                                self.line,
-                                self.column,
-                            )
-                        })?;
                         let decoded = char::from_u32(code).ok_or_else(|| {
                             A2UiExpressError::at(
                                 A2UiRejectionCode::InvalidSyntax,
@@ -3252,8 +3226,21 @@ fn ingest_wire_components(
     by_id: &mut BTreeMap<String, A2UiWireComponent>,
     order: &mut Vec<String>,
 ) -> Result<(), A2UiExpressError> {
+    if raw_list.len() > options.max_components {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::SizeLimitExceeded,
+            "wire components array exceeds maximum component count",
+        ));
+    }
+    let mut seen_in_batch: HashSet<String> = HashSet::with_capacity(raw_list.len());
     for raw_node in raw_list {
         let node = parse_wire_component(raw_node, options)?;
+        if !seen_in_batch.insert(node.id.clone()) {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::DuplicateComponentId,
+                format!("duplicate component id '{}' in wire message", node.id),
+            ));
+        }
         if !by_id.contains_key(&node.id) {
             if order.len() >= options.max_components {
                 return Err(A2UiExpressError::new(
@@ -3332,21 +3319,26 @@ fn parse_wire_component(
 
     validate_component_name(&component, options.catalog_profile, 0, 0)?;
 
-    let child = obj
-        .get("child")
-        .or_else(|| props_map.get("child"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    if let Some(cid) = child.as_deref()
-        && !is_safe_identifier(cid)
-    {
-        return Err(A2UiExpressError::new(
-            A2UiRejectionCode::InvalidLegacyRecord,
-            format!("invalid child id '{cid}'"),
-        ));
-    }
+    let raw_child = obj.get("child").or_else(|| props_map.get("child"));
+    let child = match raw_child {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || !is_safe_identifier(trimmed) {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::InvalidLegacyRecord,
+                    format!("invalid child id '{trimmed}'"),
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::InvalidLegacyRecord,
+                "component 'child' must be a string id",
+            ));
+        }
+    };
     props_map.remove("child");
 
     let raw_children = obj
@@ -3466,17 +3458,17 @@ fn validate_surface_graph_and_policy(
         }
     }
 
-    let mut visited: HashSet<&str> = HashSet::new();
+    let mut heights: HashMap<&str, usize> = HashMap::new();
     for node in components {
-        if !visited.contains(node.id.as_str()) {
+        if !heights.contains_key(node.id.as_str()) {
             let mut visiting = HashSet::new();
-            check_graph_cycles_and_depth(
+            let _ = check_graph_cycles_and_depth(
                 node.id.as_str(),
                 &by_id,
                 0,
                 options.max_nesting_depth,
                 &mut visiting,
-                &mut visited,
+                &mut heights,
             )?;
         }
     }
@@ -3497,13 +3489,22 @@ fn check_graph_cycles_and_depth<'a>(
     depth: usize,
     max_depth: usize,
     visiting: &mut HashSet<&'a str>,
-    visited: &mut HashSet<&'a str>,
-) -> Result<(), A2UiExpressError> {
+    heights: &mut HashMap<&'a str, usize>,
+) -> Result<usize, A2UiExpressError> {
     if visiting.contains(id) {
         return Err(A2UiExpressError::new(
             A2UiRejectionCode::CycleDetected,
             format!("cycle detected at component '{id}'"),
         ));
+    }
+    if let Some(&cached_height) = heights.get(id) {
+        if depth.saturating_add(cached_height) > max_depth {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::DepthLimitExceeded,
+                format!("component tree depth exceeds maximum {max_depth}"),
+            ));
+        }
+        return Ok(cached_height);
     }
     if depth > max_depth {
         return Err(A2UiExpressError::new(
@@ -3512,20 +3513,27 @@ fn check_graph_cycles_and_depth<'a>(
         ));
     }
     let Some(node) = by_id.get(id) else {
-        return Ok(());
+        return Ok(0);
     };
     visiting.insert(id);
+    let mut max_height = 0usize;
+    let mut seen_children: HashSet<&str> = HashSet::new();
     for child_id in node.child_ids() {
-        check_graph_cycles_and_depth(child_id, by_id, depth + 1, max_depth, visiting, visited)?;
+        if !seen_children.insert(child_id) {
+            continue;
+        }
+        let child_height =
+            check_graph_cycles_and_depth(child_id, by_id, depth + 1, max_depth, visiting, heights)?;
+        max_height = max_height.max(child_height + 1);
     }
     visiting.remove(id);
-    visited.insert(id);
-    Ok(())
+    heights.insert(id, max_height);
+    Ok(max_height)
 }
 
-fn validate_component_policy(
-    node: &A2UiWireComponent,
-    by_id: &HashMap<&str, &A2UiWireComponent>,
+fn validate_component_policy<'a>(
+    node: &'a A2UiWireComponent,
+    by_id: &HashMap<&'a str, &'a A2UiWireComponent>,
     data_model: &Value,
     options: &A2UiCompileOptions,
 ) -> Result<(), A2UiExpressError> {
@@ -3535,43 +3543,81 @@ fn validate_component_policy(
         validate_prop_value_expressions(prop_val, 0, options.max_data_depth)?;
     }
 
-    if let Some(title) = resolve_bound_text(node.props.get("title"), data_model)
-        && is_forbidden_title(&title)
-    {
-        return Err(A2UiExpressError::new(
-            A2UiRejectionCode::AuthorityMimicry,
-            "component title mimics host authority chrome",
-        ));
+    for title_key in [
+        "title",
+        "text",
+        "label",
+        "subtitle",
+        "description",
+        "header",
+        "heading",
+    ] {
+        for candidate in collect_resolved_text_candidates(
+            node.props.get(title_key),
+            data_model,
+            options.max_data_depth,
+        ) {
+            if is_forbidden_title(&candidate) {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::AuthorityMimicry,
+                    "component content mimics host authority chrome",
+                ));
+            }
+        }
     }
-    if node.component == "Text"
-        && let Some(text) = resolve_bound_text(node.props.get("text"), data_model)
-        && is_forbidden_title(&text)
-    {
-        return Err(A2UiExpressError::new(
-            A2UiRejectionCode::AuthorityMimicry,
-            "text content mimics host authority chrome",
-        ));
+
+    if !node.child_ids().is_empty() {
+        let mut subtree_texts = Vec::new();
+        let mut seen_nodes = HashSet::new();
+        let ctx = SubtreeCollectCtx {
+            by_id,
+            data_model,
+            max_depth: options.max_nesting_depth,
+            max_data_depth: options.max_data_depth,
+        };
+        collect_subtree_texts(node, &ctx, &mut seen_nodes, &mut subtree_texts, 0);
+        let joined_tight = subtree_texts.join("");
+        let joined_spaced = subtree_texts.join(" ");
+        if is_forbidden_title(&joined_tight) || is_forbidden_title(&joined_spaced) {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::AuthorityMimicry,
+                "combined component text mimics host authority chrome",
+            ));
+        }
+
+        if node.component == "Button" {
+            for txt in &subtree_texts {
+                if is_forbidden_approval_copy(txt) {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::AuthorityMimicry,
+                        format!("button text '{txt}' mimics approval copy"),
+                    ));
+                }
+            }
+            if is_forbidden_approval_copy(&joined_tight)
+                || is_forbidden_approval_copy(&joined_spaced)
+            {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::AuthorityMimicry,
+                    "combined button text mimics approval copy",
+                ));
+            }
+        }
     }
 
     if node.component == "Button" {
-        if let Some(label) = resolve_bound_text(
-            node.props.get("label").or_else(|| node.props.get("text")),
-            data_model,
-        ) && is_forbidden_approval_copy(&label)
-        {
-            return Err(A2UiExpressError::new(
-                A2UiRejectionCode::AuthorityMimicry,
-                format!("button label '{label}' mimics approval copy"),
-            ));
-        }
-        let mut child_texts = Vec::new();
-        collect_subtree_texts(node, by_id, data_model, &mut child_texts, 0);
-        for txt in child_texts {
-            if is_forbidden_approval_copy(&txt) {
-                return Err(A2UiExpressError::new(
-                    A2UiRejectionCode::AuthorityMimicry,
-                    format!("button text '{txt}' mimics approval copy"),
-                ));
+        for btn_key in ["label", "text"] {
+            for candidate in collect_resolved_text_candidates(
+                node.props.get(btn_key),
+                data_model,
+                options.max_data_depth,
+            ) {
+                if is_forbidden_approval_copy(&candidate) {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::AuthorityMimicry,
+                        format!("button {btn_key} '{candidate}' mimics approval copy"),
+                    ));
+                }
             }
         }
     }
@@ -3590,25 +3636,33 @@ fn validate_component_policy(
         node.component.as_str(),
         "TextField" | "CheckBox" | "Slider" | "ChoicePicker" | "DateTimeInput"
     ) {
-        if let Some(variant) = resolve_bound_text(node.props.get("variant"), data_model)
-            && matches!(
-                variant.trim().to_ascii_lowercase().as_str(),
+        for variant in collect_resolved_text_candidates(
+            node.props.get("variant"),
+            data_model,
+            options.max_data_depth,
+        ) {
+            if matches!(
+                normalize_policy_text(&variant).as_str(),
                 "password" | "obscured"
-            )
-        {
-            return Err(A2UiExpressError::new(
-                A2UiRejectionCode::SecretFieldForbidden,
-                "obscured/password input fields are forbidden in A2UI surfaces",
-            ));
-        }
-        for key in ["label", "placeholder", "name", "hint"] {
-            if let Some(text) = resolve_bound_text(node.props.get(key), data_model)
-                && is_secret_field_hint(&text)
-            {
+            ) {
                 return Err(A2UiExpressError::new(
                     A2UiRejectionCode::SecretFieldForbidden,
-                    format!("input field '{key}' requests secret credentials"),
+                    "obscured/password input fields are forbidden in A2UI surfaces",
                 ));
+            }
+        }
+        for key in ["label", "placeholder", "name", "hint"] {
+            for candidate in collect_resolved_text_candidates(
+                node.props.get(key),
+                data_model,
+                options.max_data_depth,
+            ) {
+                if is_secret_field_hint(&candidate) {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::SecretFieldForbidden,
+                        format!("input field '{key}' requests secret credentials"),
+                    ));
+                }
             }
         }
         if let Some(val_prop) = node.props.get("value")
@@ -3623,33 +3677,45 @@ fn validate_component_policy(
     }
 
     if matches!(node.component.as_str(), "Image" | "Video" | "AudioPlayer")
-        && let Some(url) = resolve_bound_text(node.props.get("url"), data_model)
+        && let Some(raw_url) = node.props.get("url")
     {
-        validate_media_url(&url)?;
+        validate_media_url_prop(raw_url, data_model)?;
     }
 
     Ok(())
 }
 
-fn collect_subtree_texts(
-    node: &A2UiWireComponent,
-    by_id: &HashMap<&str, &A2UiWireComponent>,
-    data_model: &Value,
+struct SubtreeCollectCtx<'a> {
+    by_id: &'a HashMap<&'a str, &'a A2UiWireComponent>,
+    data_model: &'a Value,
+    max_depth: usize,
+    max_data_depth: usize,
+}
+
+fn collect_subtree_texts<'a>(
+    node: &'a A2UiWireComponent,
+    ctx: &SubtreeCollectCtx<'a>,
+    seen: &mut HashSet<&'a str>,
     out: &mut Vec<String>,
     depth: usize,
 ) {
-    if depth > A2UI_MAX_NESTING_DEPTH {
+    if depth > ctx.max_depth {
         return;
     }
     for child_id in node.child_ids() {
-        if let Some(child) = by_id.get(child_id) {
-            if let Some(text) = resolve_bound_text(
-                child.props.get("text").or_else(|| child.props.get("label")),
-                data_model,
-            ) {
-                out.push(text);
+        if !seen.insert(child_id) {
+            continue;
+        }
+        if let Some(child) = ctx.by_id.get(child_id) {
+            for key in ["text", "label", "title"] {
+                let candidates = collect_resolved_text_candidates(
+                    child.props.get(key),
+                    ctx.data_model,
+                    ctx.max_data_depth,
+                );
+                out.extend(candidates);
             }
-            collect_subtree_texts(child, by_id, data_model, out, depth + 1);
+            collect_subtree_texts(child, ctx, seen, out, depth + 1);
         }
     }
 }
@@ -3712,6 +3778,12 @@ fn validate_prop_value_expressions(
                         ));
                     }
                     if k == "args" {
+                        if !v.is_object() {
+                            return Err(A2UiExpressError::new(
+                                A2UiRejectionCode::InvalidProps,
+                                "@call 'args' must be a JSON object",
+                            ));
+                        }
                         validate_prop_value_expressions(v, depth + 1, max_depth)?;
                     }
                 }
@@ -3834,19 +3906,31 @@ fn extract_wire_action_name(raw: &Value) -> Option<String> {
         return (!trimmed.is_empty()).then(|| trimmed.to_string());
     }
     let obj = raw.as_object()?;
-    if let Some(ev) = obj.get("event").and_then(Value::as_object)
-        && let Some(name) = ev.get("name").and_then(Value::as_str)
-    {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
+    let has_event = obj.contains_key("event");
+    let has_name = obj.contains_key("name");
+    if has_event && has_name {
+        return None;
     }
-    obj.get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    if has_event {
+        let ev = obj.get("event")?.as_object()?;
+        for k in ev.keys() {
+            if k != "name" && k != "context" {
+                return None;
+            }
+        }
+        if let Some(ctx) = ev.get("context")
+            && !ctx.is_object()
+        {
+            return None;
+        }
+        let name = ev.get("name")?.as_str()?.trim();
+        return (!name.is_empty()).then(|| name.to_string());
+    }
+    if has_name {
+        let name = obj.get("name")?.as_str()?.trim();
+        return (!name.is_empty()).then(|| name.to_string());
+    }
+    None
 }
 
 fn extract_path_pointer(value: &Value) -> Option<&str> {
@@ -3857,17 +3941,139 @@ fn extract_path_pointer(value: &Value) -> Option<&str> {
     obj.get("@path")?.as_str()
 }
 
-fn resolve_bound_text(raw: Option<&Value>, data_model: &Value) -> Option<String> {
-    let val = raw?;
-    if let Some(s) = val.as_str() {
-        return Some(s.to_string());
+fn expand_template_interpolations(template: &str, data_model: &Value) -> Option<String> {
+    if !template.contains("${/") {
+        return None;
     }
-    if let Some(ptr) = extract_path_pointer(val) {
-        return resolve_json_pointer(data_model, ptr)
-            .and_then(Value::as_str)
-            .map(str::to_string);
+    let mut expanded = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("${/") {
+        expanded.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find('}') else {
+            expanded.push_str(&rest[start..]);
+            return Some(expanded);
+        };
+        let pointer = &after_open[..end];
+        if let Some(resolved) = resolve_json_pointer(data_model, pointer) {
+            match resolved {
+                Value::String(s) => expanded.push_str(s),
+                Value::Number(n) => expanded.push_str(&n.to_string()),
+                Value::Bool(b) => expanded.push_str(if *b { "true" } else { "false" }),
+                _ => {}
+            }
+        }
+        rest = &after_open[end + 1..];
     }
-    None
+    expanded.push_str(rest);
+    Some(expanded)
+}
+
+fn collect_resolved_text_candidates(
+    raw: Option<&Value>,
+    data_model: &Value,
+    max_depth: usize,
+) -> Vec<String> {
+    let Some(val) = raw else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect_text_candidates_inner(val, data_model, 0, max_depth, &mut out);
+    out
+}
+
+fn collect_text_candidates_inner(
+    val: &Value,
+    data_model: &Value,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<String>,
+) {
+    if depth > max_depth || out.len() >= A2UI_MAX_DATA_ENTRIES * 2 {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            out.push(s.clone());
+            if let Some(expanded) = expand_template_interpolations(s, data_model) {
+                out.push(expanded);
+            }
+        }
+        Value::Array(items) => {
+            let start = out.len();
+            for item in items {
+                collect_text_candidates_inner(item, data_model, depth + 1, max_depth, out);
+            }
+            if out.len() > start + 1 && out.len() < A2UI_MAX_DATA_ENTRIES * 2 {
+                let tight = out[start..].join("");
+                let spaced = out[start..].join(" ");
+                out.push(tight);
+                out.push(spaced);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(ptr) = extract_path_pointer(val) {
+                if let Some(resolved) = resolve_json_pointer(data_model, ptr) {
+                    collect_text_candidates_inner(resolved, data_model, depth + 1, max_depth, out);
+                }
+                return;
+            }
+            if map.contains_key("@call") {
+                if let Some(args) = map.get("args") {
+                    let start = out.len();
+                    collect_text_candidates_inner(args, data_model, depth + 1, max_depth, out);
+                    if out.len() > start + 1 && out.len() < A2UI_MAX_DATA_ENTRIES * 2 {
+                        let tight = out[start..].join("");
+                        let spaced = out[start..].join(" ");
+                        out.push(tight);
+                        out.push(spaced);
+                    }
+                }
+                return;
+            }
+            for v in map.values() {
+                collect_text_candidates_inner(v, data_model, depth + 1, max_depth, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn validate_media_url_prop(raw: &Value, data_model: &Value) -> Result<(), A2UiExpressError> {
+    if let Some(s) = raw.as_str() {
+        if s.contains("${/") {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::UnsafeUrlScheme,
+                "template interpolation is forbidden in media URL",
+            ));
+        }
+        return validate_media_url(s);
+    }
+    if let Some(ptr) = extract_path_pointer(raw) {
+        let Some(resolved) = resolve_json_pointer(data_model, ptr) else {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::UnsafeUrlScheme,
+                "media URL @path must resolve to a literal http:// or https:// string in dataModel",
+            ));
+        };
+        let Some(url) = resolved.as_str() else {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::UnsafeUrlScheme,
+                "media URL @path target must be a string",
+            ));
+        };
+        if url.contains("${/") {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::UnsafeUrlScheme,
+                "template interpolation is forbidden in media URL",
+            ));
+        }
+        return validate_media_url(url);
+    }
+    Err(A2UiExpressError::new(
+        A2UiRejectionCode::UnsafeUrlScheme,
+        "media URL must be a literal string or resolved @path, not a @call expression",
+    ))
 }
 
 fn resolve_json_pointer<'a>(data_model: &'a Value, pointer: &str) -> Option<&'a Value> {
@@ -3900,7 +4106,7 @@ fn decode_json_pointer_segments(pointer: &str) -> Result<Vec<String>, A2UiExpres
             "JSON pointer exceeds maximum length",
         ));
     }
-    if has_unsafe_control_or_bidi(pointer) {
+    if has_unsafe_control_or_bidi(pointer) || pointer.chars().any(char::is_control) {
         return Err(A2UiExpressError::new(
             A2UiRejectionCode::UnsafeControlChars,
             "JSON pointer contains unsafe control or bidi characters",
@@ -3961,24 +4167,80 @@ fn set_json_pointer_checked(
             "root data model must be a JSON object",
         ));
     }
-    Ok(set_pointer_segments(data_model, &segments, new_value))
+    set_pointer_segments(data_model, &segments, new_value)
 }
 
-fn set_pointer_segments(current: &Value, segments: &[String], new_value: Value) -> Value {
-    let Some((head, tail)) = segments.split_first() else {
-        return new_value;
-    };
-    let mut map = current.as_object().cloned().unwrap_or_default();
-    if tail.is_empty() {
-        map.insert(head.clone(), new_value);
-    } else {
-        let next = map
-            .get(head)
-            .cloned()
-            .unwrap_or_else(|| Value::Object(Map::new()));
-        map.insert(head.clone(), set_pointer_segments(&next, tail, new_value));
+fn parse_canonical_array_index(segment: &str) -> Result<usize, A2UiExpressError> {
+    if segment.is_empty()
+        || (segment.len() > 1 && segment.starts_with('0'))
+        || !segment.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafePointer,
+            format!("invalid JSON pointer array index '{segment}'"),
+        ));
     }
-    Value::Object(map)
+    segment.parse::<usize>().map_err(|_| {
+        A2UiExpressError::new(
+            A2UiRejectionCode::UnsafePointer,
+            format!("JSON pointer array index overflow '{segment}'"),
+        )
+    })
+}
+
+fn set_pointer_segments(
+    current: &Value,
+    segments: &[String],
+    new_value: Value,
+) -> Result<Value, A2UiExpressError> {
+    let Some((head, tail)) = segments.split_first() else {
+        return Ok(new_value);
+    };
+    match current {
+        Value::Array(items) => {
+            let idx = parse_canonical_array_index(head)?;
+            if idx >= items.len() {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::UnsafePointer,
+                    format!("JSON pointer array index {idx} out of bounds"),
+                ));
+            }
+            let mut next_items = items.clone();
+            next_items[idx] = if tail.is_empty() {
+                new_value
+            } else {
+                set_pointer_segments(&next_items[idx], tail, new_value)?
+            };
+            Ok(Value::Array(next_items))
+        }
+        Value::Object(existing) => {
+            let mut map = existing.clone();
+            if tail.is_empty() {
+                map.insert(head.clone(), new_value);
+            } else {
+                let next = map
+                    .get(head)
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                map.insert(head.clone(), set_pointer_segments(&next, tail, new_value)?);
+            }
+            Ok(Value::Object(map))
+        }
+        Value::Null => {
+            let mut map = Map::new();
+            if tail.is_empty() {
+                map.insert(head.clone(), new_value);
+            } else {
+                let empty = Value::Object(Map::new());
+                map.insert(head.clone(), set_pointer_segments(&empty, tail, new_value)?);
+            }
+            Ok(Value::Object(map))
+        }
+        _ => Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafePointer,
+            format!("cannot traverse JSON pointer segment '{head}' through scalar value"),
+        )),
+    }
 }
 
 fn canonicalize_value(val: &Value) -> Value {
@@ -4016,18 +4278,88 @@ fn is_valid_sha256_hex(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn require_safe_string_meta<'a>(
+    raw: &'a Value,
+    field_name: &str,
+) -> Result<&'a str, A2UiExpressError> {
+    let Some(s) = raw.as_str() else {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::InvalidLegacyRecord,
+            format!("wire metadata '{field_name}' must be a string"),
+        ));
+    };
+    let trimmed = s.trim();
+    if !is_safe_identifier(trimmed) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::InvalidLegacyRecord,
+            format!("invalid '{field_name}' identifier"),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn validate_catalog_id_value(raw: &Value) -> Result<String, A2UiExpressError> {
+    let Some(cat) = raw.as_str() else {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::InvalidLegacyRecord,
+            "catalogId must be a string",
+        ));
+    };
+    validate_catalog_id_str(cat)
+}
+
+fn validate_catalog_id_str(cat: &str) -> Result<String, A2UiExpressError> {
+    let trimmed = cat.trim();
+    if trimmed.is_empty() || trimmed.len() > A2UI_MAX_POINTER_LEN {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::InvalidLegacyRecord,
+            "invalid catalogId length",
+        ));
+    }
+    if has_unsafe_control_or_bidi(trimmed)
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafeControlChars,
+            "catalogId contains unsafe control or whitespace characters",
+        ));
+    }
+    validate_string_security(trimmed)?;
+    if is_safe_identifier(trimmed) {
+        return Ok(trimmed.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://")
+        && !rest.is_empty()
+        && !rest.starts_with('/')
+    {
+        return Ok(trimmed.to_string());
+    }
+    Err(A2UiExpressError::new(
+        A2UiRejectionCode::InvalidLegacyRecord,
+        "catalogId must be a safe identifier or https:// URI",
+    ))
+}
+
 fn has_unsafe_control_or_bidi(text: &str) -> bool {
     text.chars().any(|c| {
-        c == '\0'
+        (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
             || matches!(
                 c,
                 '\u{061C}'
-                    | '\u{200E}'
-                    | '\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+                    | '\u{E0000}'..='\u{E007F}'
             )
     })
+}
+
+fn normalize_policy_text(text: &str) -> String {
+    text.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn validate_string_security(s: &str) -> Result<(), A2UiExpressError> {
@@ -4121,14 +4453,14 @@ pub fn is_forbidden_component_name(component: &str) -> bool {
 }
 
 pub fn is_forbidden_approval_copy(label: &str) -> bool {
-    let normalized = label.trim().to_lowercase();
+    let normalized = normalize_policy_text(label);
     FORBIDDEN_APPROVAL_WORDS
         .iter()
         .any(|word| normalized.contains(word))
 }
 
 pub fn is_forbidden_title(title: &str) -> bool {
-    let normalized = title.trim().to_lowercase();
+    let normalized = normalize_policy_text(title);
     FORBIDDEN_TITLE_PHRASES
         .iter()
         .any(|phrase| normalized.contains(phrase))
@@ -4136,14 +4468,27 @@ pub fn is_forbidden_title(title: &str) -> bool {
 
 pub fn is_privileged_action_name(action: &str) -> bool {
     let normalized = action.trim().to_ascii_lowercase();
-    PRIVILEGED_ACTION_EXACT.contains(&normalized.as_str())
-        || PRIVILEGED_ACTION_PREFIXES
-            .iter()
-            .any(|prefix| normalized.starts_with(prefix))
+    let segments: Vec<&str> = normalized
+        .split(['.', ':', '/', '-', '_'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(&first) = segments.first() else {
+        return false;
+    };
+    if PRIVILEGED_ACTION_ROOTS.contains(&first) {
+        return true;
+    }
+    if segments.len() >= 2 {
+        let pair = (first, segments[1]);
+        if PRIVILEGED_ACTION_PAIRS.contains(&pair) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn is_secret_field_hint(text: &str) -> bool {
-    let lowered = text.trim().to_lowercase();
+    let lowered = normalize_policy_text(text);
     if SECRET_FIELD_SUBSTRINGS.iter().any(|s| lowered.contains(s)) {
         return true;
     }

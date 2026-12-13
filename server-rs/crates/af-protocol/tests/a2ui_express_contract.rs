@@ -869,3 +869,449 @@ fn rejects_forged_trust_fields_and_invalid_legacy_blocks() {
     let err = validate_stored_record(&legacy_modal, &opts).expect_err("legacy modal");
     assert_eq!(err.code, A2UiRejectionCode::RejectedCatalogComponent);
 }
+
+#[test]
+fn multibyte_unicode_escape_rejects_without_panicking_and_valid_escape_decodes() {
+    let opts = A2UiCompileOptions::default();
+
+    for malformed in [
+        "root = Text(\"\\u한글\")",
+        "root = Text(\"\\u00가\")",
+        "root = Text(\"\\u12\")",
+        "root = Text(\"\\uD800\")",
+    ] {
+        let err = compile_a2ui_express(malformed, &opts).expect_err(malformed);
+        assert_eq!(err.code, A2UiRejectionCode::InvalidSyntax, "{malformed}");
+    }
+
+    let valid = compile_a2ui_express("root = Text(\"\\u0041\\uD55C\")", &opts)
+        .expect("valid unicode escapes decode");
+    assert_eq!(valid.components[0].props.get("text"), Some(&json!("A한")));
+}
+
+#[test]
+fn repeated_dag_component_references_are_bounded_and_cycles_remain_distinct() {
+    let opts = A2UiCompileOptions::default();
+
+    let mut lines = vec!["n15 = Text(\"leaf\")".to_string()];
+    for level in (0..15).rev() {
+        let next = format!("n{}", level + 1);
+        let refs = vec![next; 10].join(", ");
+        lines.push(format!("n{level} = Column([{refs}])"));
+    }
+    lines.push("root = Card(n0)".to_string());
+    let dag_src = lines.join("\n");
+
+    let compiled = compile_a2ui_express(&dag_src, &opts).expect("16-level repeated DAG succeeds");
+    assert_eq!(compiled.components.len(), 17);
+
+    let mut btn_lines = vec!["b14 = Text(\"Continue\")".to_string()];
+    for level in (0..14).rev() {
+        let next = format!("b{}", level + 1);
+        let refs = vec![next; 10].join(", ");
+        btn_lines.push(format!("b{level} = Column([{refs}])"));
+    }
+    btn_lines.push("root = Card(Button(b0, action=Event(\"wizard.next\")))".to_string());
+    let btn_dag_ok = compile_a2ui_express(&btn_lines.join("\n"), &opts)
+        .expect("button with repeated DAG finishes in linear time");
+    assert_eq!(btn_dag_ok.root, "root");
+
+    let mut evil_btn_lines = vec!["e14 = Text(\"Approve\")".to_string()];
+    for level in (0..14).rev() {
+        let next = format!("e{}", level + 1);
+        let refs = vec![next; 10].join(", ");
+        evil_btn_lines.push(format!("e{level} = Column([{refs}])"));
+    }
+    evil_btn_lines.push("root = Card(Button(e0, action=Event(\"wizard.next\")))".to_string());
+    let evil_err = compile_a2ui_express(&evil_btn_lines.join("\n"), &opts)
+        .expect_err("shared approval copy inside button DAG is still caught");
+    assert_eq!(evil_err.code, A2UiRejectionCode::AuthorityMimicry);
+
+    let mut too_deep_lines = vec!["d16 = Text(\"leaf\")".to_string()];
+    for level in (0..16).rev() {
+        let next = format!("d{}", level + 1);
+        let refs = vec![next; 4].join(", ");
+        too_deep_lines.push(format!("d{level} = Column([{refs}])"));
+    }
+    too_deep_lines.push("root = Card(d0)".to_string());
+    let too_deep_err = compile_a2ui_express(&too_deep_lines.join("\n"), &opts)
+        .expect_err("DAG exceeding max_nesting_depth is rejected");
+    assert_eq!(too_deep_err.code, A2UiRejectionCode::DepthLimitExceeded);
+
+    let cycle_with_dup = "a = Column([b, b])\nb = Column([a, a])\nroot = Card(a)";
+    let cycle_err = compile_a2ui_express(cycle_with_dup, &opts)
+        .expect_err("cycle with repeated edges still returns CycleDetected");
+    assert_eq!(cycle_err.code, A2UiRejectionCode::CycleDetected);
+}
+
+#[test]
+fn json_pointer_assignment_preserves_arrays_and_rejects_invalid_array_indices() {
+    let opts = A2UiCompileOptions::default();
+
+    let src = r#"
+$/items = ["a", "b"]
+$/items/0 = "z"
+$/rows = [{ id: "r1", label: "old" }, { id: "r2", label: "keep" }]
+$/rows/0/label = "new"
+$/grid = [[1, 2], [3, 4]]
+$/grid/1/0 = 9
+root = Card(Text($/items/0))
+"#;
+    let compiled = compile_a2ui_express(src, &opts).expect("array index updates compile");
+    assert_eq!(compiled.data_model["items"], json!(["z", "b"]));
+    assert_eq!(
+        compiled.data_model["rows"],
+        json!([{ "id": "r1", "label": "new" }, { "id": "r2", "label": "keep" }])
+    );
+    assert_eq!(compiled.data_model["grid"], json!([[1, 2], [9, 4]]));
+
+    let wire_msgs = vec![
+        json!({
+            "version": "0.9.1",
+            "createSurface": { "surfaceId": "arr-wire", "root": "root" }
+        }),
+        json!({
+            "version": "0.9.1",
+            "updateComponents": {
+                "surfaceId": "arr-wire",
+                "components": [
+                    { "id": "root", "component": "Card", "child": "t" },
+                    { "id": "t", "component": "Text", "text": { "@path": "/items/0" } }
+                ]
+            }
+        }),
+        json!({
+            "version": "0.9.1",
+            "updateDataModel": {
+                "surfaceId": "arr-wire",
+                "path": "/items",
+                "value": ["a", "b"]
+            }
+        }),
+        json!({
+            "version": "0.9.1",
+            "updateDataModel": {
+                "surfaceId": "arr-wire",
+                "path": "/items/0",
+                "value": "z"
+            }
+        }),
+    ];
+    let validated = validate_wire_messages(&wire_msgs, &opts, A2UiReplayMode::ReadOnlyReplay)
+        .expect("v0.9.1 updateDataModel preserves sibling array elements");
+    assert_eq!(validated.surface.data_model["items"], json!(["z", "b"]));
+
+    for invalid in [
+        "$/items = [\"a\", \"b\"]\n$/items/2 = \"z\"\nroot = Card(Text(\"x\"))",
+        "$/items = [\"a\", \"b\"]\n$/items/foo = \"z\"\nroot = Card(Text(\"x\"))",
+        "$/items = [\"a\", \"b\"]\n$/items/01 = \"z\"\nroot = Card(Text(\"x\"))",
+        "$/flag = true\n$/flag/sub = 1\nroot = Card(Text(\"x\"))",
+    ] {
+        let err = compile_a2ui_express(invalid, &opts).expect_err(invalid);
+        assert_eq!(err.code, A2UiRejectionCode::UnsafePointer, "{invalid}");
+    }
+}
+
+#[test]
+fn blocks_call_expressions_and_template_interpolations_for_media_urls_approval_titles_and_secrets()
+{
+    let opts = A2UiCompileOptions::for_untrusted_model("call-bypass-check");
+
+    let media_call = compile_a2ui_express(
+        "$/scheme = \"https://\"\nroot = Card(Image(?formatString(\"${/scheme}example.com/a.png\")))",
+        &opts,
+    )
+    .expect_err("media url @call must fail closed");
+    assert_eq!(media_call.code, A2UiRejectionCode::UnsafeUrlScheme);
+
+    let media_call_js = compile_a2ui_express(
+        "$/proto = \"javascript:\"\nroot = Card(Image(?formatString(\"${/proto}alert(1)\")))",
+        &opts,
+    )
+    .expect_err("javascript: inside dataModel must fail closed");
+    assert_eq!(
+        media_call_js.code,
+        A2UiRejectionCode::ScriptInjectionRejected
+    );
+
+    let media_interp = compile_a2ui_express(
+        "$/host = \"example.com\"\nroot = Card(Image(\"https://${/host}/a.png\"))",
+        &opts,
+    )
+    .expect_err("media url interpolation must fail closed");
+    assert_eq!(media_interp.code, A2UiRejectionCode::UnsafeUrlScheme);
+
+    let media_missing_path = compile_a2ui_express("root = Card(Video($/missing))", &opts)
+        .expect_err("unresolved media url @path must fail closed");
+    assert_eq!(media_missing_path.code, A2UiRejectionCode::UnsafeUrlScheme);
+
+    let btn_if_branch = compile_a2ui_express(
+        "$/flag = false\nroot = Card(Button(Text(?if($/flag, \"Approve\", \"Cancel\")), action=Event(\"choice.submit\")))",
+        &opts,
+    )
+    .expect_err("@call if branch approval copy must be caught");
+    assert_eq!(btn_if_branch.code, A2UiRejectionCode::AuthorityMimicry);
+
+    let btn_interp = compile_a2ui_express(
+        "$/a = \"App\"\n$/b = \"rove\"\nroot = Card(Button(Text(?formatString(\"${/a}${/b}\")), action=Event(\"choice.submit\")))",
+        &opts,
+    )
+    .expect_err("${/...} interpolated approval copy must be caught");
+    assert_eq!(btn_interp.code, A2UiRejectionCode::AuthorityMimicry);
+
+    let title_call = compile_a2ui_express(
+        "$/x = true\nroot = Card(Text(?if($/x, \"AgentFlow 검증 요약\", \"ok\")))",
+        &opts,
+    )
+    .expect_err("@call authority title must be caught");
+    assert_eq!(title_call.code, A2UiRejectionCode::AuthorityMimicry);
+
+    let secret_call = compile_a2ui_express(
+        "$/x = true\nroot = Card(TextField(?if($/x, \"API Key\", \"Name\"), $/val))",
+        &opts,
+    )
+    .expect_err("@call secret field label must be caught");
+    assert_eq!(secret_call.code, A2UiRejectionCode::SecretFieldForbidden);
+
+    let secret_variant_call = compile_a2ui_express(
+        "$/x = true\nroot = Card(TextField(\"Note\", $/val, ?if($/x, \"obscured\", \"short\")))",
+        &opts,
+    )
+    .expect_err("@call obscured variant must be caught");
+    assert_eq!(
+        secret_variant_call.code,
+        A2UiRejectionCode::SecretFieldForbidden
+    );
+}
+
+#[test]
+fn blocks_unicode_controls_zero_width_chars_and_multi_whitespace_policy_bypasses() {
+    let opts = A2UiCompileOptions::default();
+
+    for ctrl in [
+        "root = Card(Text(\"bell\\u0007text\"))",
+        "root = Card(Text(\"esc\\u001B[31m\"))",
+        "root = Card(Text(\"c1\\u0085ctrl\"))",
+        "root = Card(Text(\"zwsp\\u200Bapp\"))",
+        "root = Card(Text(\"bom\\uFEFFapp\"))",
+        "root = Card(Text(\"wj\\u2060app\"))",
+    ] {
+        let err = compile_a2ui_express(ctrl, &opts).expect_err(ctrl);
+        assert_eq!(err.code, A2UiRejectionCode::UnsafeControlChars, "{ctrl}");
+    }
+
+    let spaced_approval = compile_a2ui_express(
+        "root = Card(Button(Text(\"grant   permission\"), action=Event(\"choice.submit\")))",
+        &opts,
+    )
+    .expect_err("multi-space approval copy must be caught");
+    assert_eq!(spaced_approval.code, A2UiRejectionCode::AuthorityMimicry);
+
+    let spaced_title =
+        compile_a2ui_express("root = Card(Text(\"AgentFlow   검증\\t요약\"))", &opts)
+            .expect_err("multi-space authority title must be caught");
+    assert_eq!(spaced_title.code, A2UiRejectionCode::AuthorityMimicry);
+
+    let spaced_secret = compile_a2ui_express("root = Card(TextField(\"비밀   번호\", $/v))", &opts)
+        .expect_err("multi-space secret field must be caught");
+    assert_eq!(spaced_secret.code, A2UiRejectionCode::SecretFieldForbidden);
+}
+
+#[test]
+fn enforces_wire_action_exclusivity_all_privileged_separators_catalog_id_and_batch_duplicates() {
+    let opts = A2UiCompileOptions::for_untrusted_model("major-checks");
+
+    let dual_key_action = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "s1",
+            "root": "root",
+            "components": [{
+                "id": "root",
+                "component": "Button",
+                "label": "진행",
+                "action": {
+                    "name": "safe.action",
+                    "event": { "name": "install.now" }
+                }
+            }]
+        }
+    })];
+    let dual_err = validate_wire_messages(&dual_key_action, &opts, A2UiReplayMode::Live)
+        .expect_err("dual event+name action must fail closed");
+    assert_eq!(dual_err.code, A2UiRejectionCode::InvalidAction);
+
+    for priv_action in [
+        "approve:all",
+        "install/lsp",
+        "install-pkg",
+        "install_tool",
+        "lsp:install",
+        "lsp-install",
+        "lsp/install",
+        "memory:promote",
+        "bot-approval:grant",
+        "exec:sh",
+    ] {
+        let src = format!("root = Card(Button(Text(\"진행\"), action=Event(\"{priv_action}\")))");
+        let err = compile_a2ui_express(&src, &opts).expect_err(priv_action);
+        assert_eq!(
+            err.code,
+            A2UiRejectionCode::PrivilegedActionForbidden,
+            "{priv_action}"
+        );
+    }
+
+    let bad_catalog_wire = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": 123,
+            "root": "root",
+            "components": [{ "id": "root", "component": "Card" }]
+        }
+    })];
+    let cat_err = validate_wire_messages(&bad_catalog_wire, &opts, A2UiReplayMode::Live)
+        .expect_err("non-string catalogId must fail closed");
+    assert_eq!(cat_err.code, A2UiRejectionCode::InvalidLegacyRecord);
+
+    let bad_stored_catalog = json!({
+        "catalogId": "javascript:alert(1)",
+        "root": "root",
+        "components": [{ "id": "root", "component": "Card" }]
+    });
+    let stored_cat_err = validate_stored_record(&bad_stored_catalog, &opts)
+        .expect_err("script catalogId in stored surface must fail closed");
+    assert_eq!(
+        stored_cat_err.code,
+        A2UiRejectionCode::ScriptInjectionRejected
+    );
+
+    let dup_batch = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "s1",
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Card", "child": "t1" },
+                { "id": "t1", "component": "Text", "text": "a" },
+                { "id": "t1", "component": "Text", "text": "b" }
+            ]
+        }
+    })];
+    let dup_err = validate_wire_messages(&dup_batch, &opts, A2UiReplayMode::Live)
+        .expect_err("duplicate component id in same wire message must fail closed");
+    assert_eq!(dup_err.code, A2UiRejectionCode::DuplicateComponentId);
+
+    let over_cap_batch: Vec<Value> = (0..=A2UI_MAX_COMPONENTS)
+        .map(|_| json!({ "id": "root", "component": "Card" }))
+        .collect();
+    let over_cap_wire = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "s1",
+            "root": "root",
+            "components": over_cap_batch
+        }
+    })];
+    let cap_err = validate_wire_messages(&over_cap_wire, &opts, A2UiReplayMode::Live)
+        .expect_err("oversized raw components array must fail upfront");
+    assert_eq!(cap_err.code, A2UiRejectionCode::SizeLimitExceeded);
+}
+
+#[test]
+fn blocks_split_text_authority_mimicry_dual_button_props_and_minor_validation_gaps() {
+    let opts = A2UiCompileOptions::default();
+
+    let split_btn = compile_a2ui_express(
+        "root = Card(Button(Row([Text(\"App\"), Text(\"rove\")]), action=Event(\"choice.submit\")))",
+        &opts,
+    )
+    .expect_err("split approval copy across child Text nodes must be caught");
+    assert_eq!(split_btn.code, A2UiRejectionCode::AuthorityMimicry);
+
+    let dual_btn_wire = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "s1",
+            "root": "root",
+            "components": [{
+                "id": "root",
+                "component": "Button",
+                "label": "Continue",
+                "text": "승인",
+                "action": { "event": { "name": "choice.submit" } }
+            }]
+        }
+    })];
+    let dual_btn_err = validate_wire_messages(&dual_btn_wire, &opts, A2UiReplayMode::Live)
+        .expect_err("Button text prop must be checked independently of label");
+    assert_eq!(dual_btn_err.code, A2UiRejectionCode::AuthorityMimicry);
+
+    let non_text_title =
+        compile_a2ui_express("root = Card(CheckBox(\"AgentFlow 검증 요약\", $/v))", &opts)
+            .expect_err("forbidden title on non-Text component must be caught");
+    assert_eq!(non_text_title.code, A2UiRejectionCode::AuthorityMimicry);
+
+    let split_title = compile_a2ui_express(
+        "root = Card(Row([Text(\"Action\"), Text(\"Descriptor\")]))",
+        &opts,
+    )
+    .expect_err("split forbidden title across siblings must be caught");
+    assert_eq!(split_title.code, A2UiRejectionCode::AuthorityMimicry);
+
+    let bad_call_args = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "s1",
+            "root": "root",
+            "components": [{
+                "id": "root",
+                "component": "Text",
+                "text": { "@call": "upper", "args": ["not_an_object"] }
+            }]
+        }
+    })];
+    let args_err = validate_wire_messages(&bad_call_args, &opts, A2UiReplayMode::Live)
+        .expect_err("@call args must be object");
+    assert_eq!(args_err.code, A2UiRejectionCode::InvalidProps);
+
+    for bad_meta_msg in [
+        json!({ "version": "1.0", "createSurface": { "surfaceId": 42, "root": "root", "components": [{ "id": "root", "component": "Card" }] } }),
+        json!({ "version": "1.0", "createSurface": { "surfaceId": "s1", "root": 99, "components": [{ "id": "root", "component": "Card" }] } }),
+        json!({ "version": "1.0", "createSurface": { "surfaceId": "s1", "root": "root", "components": [{ "id": "root", "component": "Card", "child": 7 }] } }),
+        json!({ "version": "0.9.1", "updateDataModel": { "surfaceId": "s1", "path": 123, "value": "x" } }),
+    ] {
+        let err = validate_wire_messages(&[bad_meta_msg], &opts, A2UiReplayMode::Live)
+            .expect_err("non-string wire metadata must fail closed");
+        assert_eq!(err.code, A2UiRejectionCode::InvalidLegacyRecord);
+    }
+
+    let mut bad_approval = sample_approval();
+    bad_approval.approval_id = "bad id with space".to_string();
+    assert_eq!(
+        authorize_privileged_action(
+            &sample_auth_request(
+                A2UiSurfaceIssuer::host_template("ls3_tpl").expect("tpl"),
+                A2UiReplayMode::Live,
+                A2UiActorSessionKind::DesktopOwner,
+            ),
+            Some(&bad_approval),
+        ),
+        Err(A2UiActionDenyReason::InvalidApprovalRecord)
+    );
+
+    assert_eq!(
+        authorize_privileged_action(
+            &sample_auth_request(
+                A2UiSurfaceIssuer::HostTemplate {
+                    template_id: "   ".to_string(),
+                },
+                A2UiReplayMode::Live,
+                A2UiActorSessionKind::DesktopOwner,
+            ),
+            Some(&sample_approval()),
+        ),
+        Err(A2UiActionDenyReason::UntrustedModelIssuer)
+    );
+}
