@@ -310,7 +310,7 @@ export function NewSessionStarters({
       ref={mountRef}
       data-testid="new-session-starters"
       aria-label={copy.heading}
-      className="mt-[var(--s6u)] w-full text-left"
+      className="mt-[var(--s4u)] w-full text-left sm:mt-[var(--s6u)]"
     >
       {canUndo && (
         <div

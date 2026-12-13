@@ -9,7 +9,7 @@ import {
   pickModel,
   resolveDraftChoice,
 } from "@/lib/new-session";
-import { newSessionDraftKey, persistedDrafts } from "@/stores/composer";
+import { getDraft, newSessionDraftKey, persistedDrafts, useComposerStore } from "@/stores/composer";
 import { useNewSessionStore } from "@/stores/new-session";
 
 const caps = (over: Partial<ProviderCapabilities> = {}): ProviderCapabilities => ({
@@ -375,5 +375,17 @@ describe("New session draft persistence", () => {
     });
     store.reset("p1");
     expect(useNewSessionStore.getState().drafts).toEqual({});
+  });
+
+  it("persists session follow-up draft text in sessionStorage and clears it on send", async () => {
+    sessionStorage.clear();
+    useComposerStore.setState({ drafts: {} });
+    useComposerStore.getState().setText("sess-852", "follow-up draft");
+    expect(sessionStorage.getItem("agentflow.session-drafts")).toContain("follow-up draft");
+    useComposerStore.setState({ drafts: {} });
+    await useComposerStore.persist.rehydrate();
+    expect(getDraft(useComposerStore.getState(), "sess-852").text).toBe("follow-up draft");
+    useComposerStore.getState().clear("sess-852");
+    expect(sessionStorage.getItem("agentflow.session-drafts")).toBeNull();
   });
 });

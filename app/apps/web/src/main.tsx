@@ -15,6 +15,7 @@ import { router } from "@/router";
 import { applyLocale, useLocaleStore } from "@/stores/locale";
 import { applyTheme, useThemeStore } from "@/stores/theme";
 import "./index.css";
+import "./touch-targets.css";
 
 const queryClient = new QueryClient({
   defaultOptions: {

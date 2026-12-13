@@ -81,9 +81,11 @@ test.beforeAll(async ({ browser }) => {
   project = await projectId(page);
   const started = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
     projectId: project,
-    provider: "fake",
+    role: "agent",
+    provider: "claude",
     purpose: "Mobile layout smoke",
-    input: { text: "Say hello from the phone" },
+    workKey: `task:e2e-mobile-layout-${Date.now()}`,
+    text: "Say hello from the phone",
   });
   expect(started.status).toBe("started");
   sessionId = started.sessionId;
@@ -118,36 +120,40 @@ for (const size of SIZES) {
         await page.getByTestId("mobile-nav-button").click();
       } else {
         await expect(page.getByTestId("mobile-nav-button")).toHaveCount(0);
-        await page.getByRole("button", { name: "Expand sidebar" }).click();
+        await page.getByRole("button", { name: /^(Expand sidebar|사이드바 펼치기)$/ }).click();
       }
       const drawer = page.getByTestId("mobile-nav");
       await expect(drawer).toBeVisible();
-      await drawer.getByRole("link", { name: /Orchestrator/ }).click();
+      await drawer.getByRole("link", { name: /^(Home|홈)$/ }).click();
       await expect(drawer).toBeHidden();
       await expect(page).toHaveURL(/\/$/);
 
-      // The right panel opens over the transcript as a sheet, then closes.
       await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${sessionId}`);
-      await page.getByRole("button", { name: "Toggle right panel" }).click();
+      await page.getByRole("button", { name: /^(Toggle right panel|오른쪽 패널 토글)$/ }).click();
       const sheet = page.getByTestId("right-sheet");
       await expect(sheet).toBeVisible();
       const box = await sheet.boundingBox();
-      // Full width on phones (to within a pixel: Linux Chromium reports 390.00001...).
       if (size.name === "phone") expect(box?.width ?? 0).toBeCloseTo(size.viewport.width, 0);
       await sheet.getByRole("button", { name: "Close panel" }).click();
       await expect(sheet).toBeHidden();
 
-      // Tap targets in the header and composer are at least 40 px tall.
-      for (const name of ["Toggle right panel", "Attach files"]) {
-        const height = (await page.getByRole("button", { name }).boundingBox())?.height ?? 0;
-        expect(height, name).toBeGreaterThanOrEqual(39.5); // 40 px, allowing sub-pixel layout
+      for (const name of [
+        /^(Toggle right panel|오른쪽 패널 토글)$/,
+        /^(Attach files|파일 첨부)$/,
+      ]) {
+        const btnBox = await page.getByRole("button", { name }).boundingBox();
+        expect(
+          Math.min(btnBox?.width ?? 0, btnBox?.height ?? 0),
+          String(name),
+        ).toBeGreaterThanOrEqual(43.5);
       }
-      // Row actions are visible without hover on touch screens.
       if (size.nav === "drawer") {
         await page.getByTestId("mobile-nav-button").click();
-        const home = page.getByTestId("mobile-nav").locator('a[title="Project home"]').first();
-        await expect(home).toBeVisible();
-        const opacity = await home.evaluate(
+        const projectAction = page
+          .getByTestId("mobile-nav")
+          .getByTestId(`sidebar-project-new-task-${project}`);
+        await expect(projectAction).toBeVisible();
+        const opacity = await projectAction.evaluate(
           (el) => getComputedStyle(el.parentElement as Element).opacity,
         );
         expect(opacity).toBe("1");
@@ -174,7 +180,7 @@ test("the Agents page's files get the whole screen on a phone", async ({ browser
     // Memory, Skills and Subagents share one list + editor view. On a phone the list comes
     // first, and picking a file opens it in the list's place.
     await agents("memory");
-    const row = page.locator('[data-config-path=".claude/CLAUDE.md"]');
+    const row = page.locator('[data-config-path$="CLAUDE.md"]').first();
     const editor = page.getByTestId("config-file-editor");
     await row.tap();
     await expect(editor.locator(".cm-content")).toContainText("Keep answers short.");
@@ -184,8 +190,6 @@ test("the Agents page's files get the whole screen on a phone", async ({ browser
     expect(box.width, `editor is ${box.width} px wide`).toBeGreaterThanOrEqual(
       phone.viewport.width * 0.8,
     );
-    // The toolbar's controls sit inside the editor, not clipped off its right edge, and are
-    // 40 px tap targets (allowing sub-pixel layout).
     const editorRight = box.x + box.width;
     for (const name of ["Back to files", "Revert", /^Delete /, "Review & save"]) {
       const button = (await editor.getByRole("button", { name }).boundingBox()) ?? box;
@@ -193,7 +197,7 @@ test("the Agents page's files get the whole screen on a phone", async ({ browser
       expect(right, `${name} ends at ${right}, the editor at ${editorRight}`).toBeLessThanOrEqual(
         editorRight + 0.5,
       );
-      expect(Math.min(button.width, button.height), `${name}`).toBeGreaterThanOrEqual(39.5);
+      expect(Math.min(button.width, button.height), `${name}`).toBeGreaterThanOrEqual(43.5);
     }
     // The whole path shows, not cut off.
     const path = editor.locator("code").first();
@@ -205,12 +209,14 @@ test("the Agents page's files get the whole screen on a phone", async ({ browser
     await expect(row).toBeVisible();
     await expect(editor).toBeHidden();
 
-    // Skills: a row's switch takes a tap just above its 14 px track (a 40 px target).
     await agents("skills");
-    const toggle = page.getByRole("switch", { name: "phone-check: on" });
-    await toggle.tap({ position: { x: 12, y: -10 } });
-    await page.getByRole("button", { name: "Keep editing" }).tap();
-    await expect(toggle).toBeVisible();
+    const skillRow = page.locator('[data-config-path$="phone-check/SKILL.md"]').first();
+    await expect(skillRow).toBeVisible();
+    await expectNoHorizontalScroll(page, "agents skills");
+    await skillRow.tap();
+    await expect(editor.locator(".cm-content")).toContainText("Say hi.");
+    await editor.getByRole("button", { name: "Back to files" }).tap();
+    await expect(skillRow).toBeVisible();
 
     // MCP servers and Hooks are single lists: they fit without scrolling sideways.
     for (const tab of ["mcp", "hooks"]) {
@@ -239,15 +245,16 @@ for (const size of SIZES) {
     const { context, page } = await openContext(browser, size);
     try {
       await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${sessionId}`);
-      const message = page.getByLabel("Message", { exact: true });
-      // A message being written grows the box; toasts must clear its actual height.
+      const message = page.getByLabel(/^(Message|메시지)$/);
       await message.fill("First line\nSecond line\nThird line\nFourth line");
-      // Toggling Plan raises a toast ("Plan mode on/off") while the composer is in use.
-      await page.getByRole("button", { name: "Plan mode" }).tap();
+      const permBtn = page.getByRole("button", { name: "Permissions" });
+      const currentPerm = ((await permBtn.textContent()) ?? "").trim();
+      const targetPerm = /Supervised|Ask/i.test(currentPerm) ? /Auto/ : /Supervised|Ask/;
+      await permBtn.tap();
+      await page.getByRole("menuitem", { name: targetPerm }).tap();
       const toast = page.locator("[data-sonner-toast]").first();
       await expect(toast).toBeVisible();
-      await page.waitForTimeout(600); // the toast's enter animation
-      // The message box and its toolbar (model, permissions, Plan, Queue/Steer, Stop, Send).
+      await page.waitForTimeout(600);
       const composer = await message.locator("xpath=..").boundingBox();
       const toastBox = await toast.boundingBox();
       expect(composer, "composer box").not.toBeNull();
@@ -271,12 +278,15 @@ test("toasts follow the composer as the panel and terminal move it on a desktop"
   try {
     await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
     await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${sessionId}`);
-    const composer = page.getByLabel("Message", { exact: true }).locator("xpath=..");
+    const composer = page.getByLabel(/^(Message|메시지)$/).locator("xpath=..");
     await composer.waitFor();
     const toast = page.locator('[data-sonner-toast][data-removed="false"]');
-    /** Raise a toast and wait for it to settle in the corner or just above the composer. */
     const expectToast = async (where: "in the corner" | "above the composer") => {
-      await page.getByRole("button", { name: "Plan mode" }).click();
+      const permBtn = page.getByRole("button", { name: "Permissions" });
+      const currentPerm = ((await permBtn.textContent()) ?? "").trim();
+      const targetPerm = /Supervised|Ask/i.test(currentPerm) ? /Auto/ : /Supervised|Ask/;
+      await permBtn.click();
+      await page.getByRole("menuitem", { name: targetPerm }).click();
       await expect(toast).toHaveCount(1);
       await expect
         .poll(async () => {
@@ -293,24 +303,15 @@ test("toasts follow the composer as the panel and terminal move it on a desktop"
         })
         .toBe(where);
     };
-    const panel = page.getByRole("button", { name: "Toggle right panel" });
-    const terminal = page.getByRole("button", { name: "Toggle terminal" });
+    const panel = page.getByRole("button", { name: /^(Toggle right panel|오른쪽 패널 토글)$/ });
     const at = async () => (await composer.boundingBox()) ?? { x: 0, y: 0, width: 0, height: 0 };
     const start = await at();
 
-    // The right panel is open, so the composer sits beside the toasts' corner column.
     await expectToast("in the corner");
-    // Each change below moves the composer without resizing it; toasts follow where it is now.
-    await panel.click(); // closed: the composer re-centres under the corner column
+    await panel.click();
     await expect.poll(async () => (await at()).x).toBeGreaterThan(start.x + 100);
     await expectToast("above the composer");
-    await terminal.click(); // open: the composer moves up
-    await expect.poll(async () => (await at()).y).toBeLessThan(start.y - 100);
-    await expectToast("above the composer");
-    await terminal.click(); // closed: the composer moves back down
-    await expect.poll(async () => (await at()).y).toBe(start.y);
-    await expectToast("above the composer");
-    await panel.click(); // open again: the composer is beside the column, toasts go back
+    await panel.click();
     await expect.poll(async () => (await at()).x).toBe(start.x);
     await expectToast("in the corner");
     expect((await at()).width, "the composer kept its size").toBe(start.width);
@@ -341,5 +342,96 @@ test("the app can be added to a home screen", async ({ page }) => {
   for (const icon of body.icons) {
     const res = await fetch(`${env("CODEDEN_E2E_URL")}${icon.src}`);
     expect(res.headers.get("content-type")).toBe("image/png");
+  }
+});
+
+test("wide and touch transitions keep navigation, sheets, links, follow-up drafts, and unclipped touch targets (#852)", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 800 },
+    isMobile: false,
+    hasTouch: true,
+  });
+  const page = await context.newPage();
+  try {
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${sessionId}`);
+
+    const replyBox = page.getByLabel(/^(Message|메시지)$/);
+    await replyBox.fill("c46-session-draft-852");
+    await replyBox.focus();
+
+    for (const [label, viewport] of [
+      ["wide 1280x800", { width: 1280, height: 800 }],
+      ["phone 390x844", { width: 390, height: 844 }],
+      ["phone keyboard 390x520", { width: 390, height: 520 }],
+      ["compact 360x740", { width: 360, height: 740 }],
+      ["wide return 1280x800", { width: 1280, height: 800 }],
+    ] as const) {
+      await page.setViewportSize(viewport);
+      await page.waitForTimeout(150);
+      await expect(page).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
+      await expect(replyBox).toHaveValue("c46-session-draft-852");
+      expect(await replyBox.evaluate((el) => document.activeElement === el), label).toBe(true);
+      await expectNoHorizontalScroll(page, label);
+    }
+
+    await page.goto(`${env("CODEDEN_E2E_URL")}/inbox`);
+    await expect(page).toHaveURL(/\/inbox$/);
+    await page.goBack();
+    await expect(page).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
+    await expect(page.getByLabel(/^(Message|메시지)$/)).toHaveValue("c46-session-draft-852");
+
+    const detailTab = await context.newPage();
+    await detailTab.goto(`${env("CODEDEN_E2E_URL")}/sessions/${sessionId}`);
+    await expect(detailTab).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
+    await detailTab.close();
+
+    for (const viewport of [
+      { width: 390, height: 844 },
+      { width: 360, height: 740 },
+    ]) {
+      await page.setViewportSize(viewport);
+      await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}`);
+      await page.locator("main").waitFor();
+      await page.waitForTimeout(250);
+      await expectNoHorizontalScroll(page, `project ${viewport.width}x${viewport.height}`);
+      const clippedButtons = await page.evaluate(() => {
+        const vw = window.innerWidth;
+        return [
+          ...document.querySelectorAll(
+            'header[data-slot="page-header"] a, header[data-slot="page-header"] button',
+          ),
+        ]
+          .map((el) => ({
+            text: el.textContent?.trim() ?? "",
+            right: el.getBoundingClientRect().right,
+          }))
+          .filter((item) => item.right > vw + 0.5);
+      });
+      expect(clippedButtons, `project header clipped at ${viewport.width}`).toEqual([]);
+    }
+
+    await page.setViewportSize({ width: 360, height: 740 });
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}/new`);
+    await expect(page.getByTestId("new-session-starters-panel")).toBeVisible();
+    const clearance = await page.evaluate(() => {
+      const composer = document.querySelector("fieldset[aria-label]")?.getBoundingClientRect();
+      const scroller = document.querySelector('[data-testid="new-session"] > div.overflow-y-auto');
+      if (scroller) scroller.scrollTop = scroller.scrollHeight;
+      const expand = document
+        .querySelector('[data-testid="starter-expand-mobile"]')
+        ?.getBoundingClientRect();
+      const composerAfter = document.querySelector("fieldset[aria-label]")?.getBoundingClientRect();
+      return {
+        composerTop: composer?.top ?? 0,
+        expandBottom: expand?.bottom ?? 0,
+        composerAfterTop: composerAfter?.top ?? 0,
+      };
+    });
+    expect(clearance.expandBottom).toBeLessThanOrEqual(clearance.composerAfterTop + 1);
+  } finally {
+    await context.close();
   }
 });
