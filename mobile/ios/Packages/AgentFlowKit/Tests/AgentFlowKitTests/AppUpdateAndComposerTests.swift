@@ -1,0 +1,718 @@
+import AgentFlowData
+import AgentFlowDesignSystem
+import AgentFlowDomain
+import Foundation
+import Network
+import SwiftUI
+import XCTest
+@testable import AgentFlowFeatures
+#if os(macOS)
+import AppKit
+#endif
+
+private final class EphemeralTokenStore: SecureTokenStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var tokens: [String: String] = [:]
+
+    func saveToken(_ token: String, forKey key: String) throws {
+        lock.lock()
+        tokens[key] = token
+        lock.unlock()
+    }
+
+    func loadToken(forKey key: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return tokens[key]
+    }
+
+    func deleteToken(forKey key: String) {
+        lock.lock()
+        tokens.removeValue(forKey: key)
+        lock.unlock()
+    }
+}
+
+private struct EphemeralBiometricSigner: BiometricSigner {
+    func existingPublicKey() -> String? {
+        nil
+    }
+
+    func createKeyIfNeeded() throws -> String {
+        ""
+    }
+
+    func sign(payload: String, reason: String) async -> Result<String, DomainError> {
+        .success(Data(payload.utf8).base64EncodedString())
+    }
+}
+
+private struct StubComposerModelRepository: ComposerModelRepository {
+    func fetchComposerModels(for target: ComposerModelTarget) async throws -> [ComposerModel] {
+        [
+            ComposerModel(
+                accountId: "acc-1",
+                provider: "claude",
+                model: "claude-sonnet",
+                label: "Claude Sonnet"
+            )
+        ]
+    }
+}
+
+final class AppUpdateAndComposerTests: XCTestCase {
+    func testChannelDetectionPrioritizesDebugOverSandboxReceipt() {
+        XCTAssertEqual(
+            InstalledAppIdentity.detectChannel(
+                isSimulator: false,
+                isIOS: true,
+                isDebug: true,
+                receiptFilename: "sandboxReceipt"
+            ),
+            .development
+        )
+        XCTAssertEqual(
+            InstalledAppIdentity.detectChannel(
+                isSimulator: false,
+                isIOS: true,
+                isDebug: false,
+                receiptFilename: "sandboxReceipt"
+            ),
+            .testFlight
+        )
+        XCTAssertEqual(
+            InstalledAppIdentity.detectChannel(
+                isSimulator: false,
+                isIOS: true,
+                isDebug: false,
+                receiptFilename: "receipt"
+            ),
+            .appStore
+        )
+        XCTAssertEqual(
+            InstalledAppIdentity.detectChannel(
+                isSimulator: true,
+                isIOS: true,
+                isDebug: false,
+                receiptFilename: "receipt"
+            ),
+            .development
+        )
+    }
+
+    func testSemanticVersionComparatorRejectsEmptySegmentsAndOrdersSemVerPrerelease() {
+        XCTAssertEqual(SemanticVersionComparator.isNewer(latest: "1.0.1", current: "1.0.0"), true)
+        XCTAssertEqual(SemanticVersionComparator.isNewer(latest: "1.0.0", current: "1.0.0"), false)
+        XCTAssertEqual(SemanticVersionComparator.isNewer(latest: "0.9.9", current: "1.0.0"), false)
+        XCTAssertEqual(SemanticVersionComparator.isNewer(latest: "v1.2.0", current: "1.1.9"), true)
+        XCTAssertEqual(
+            SemanticVersionComparator.isNewer(latest: "1.0.0", current: "1.0.0", latestBuild: "21", currentBuild: "20"),
+            true
+        )
+        XCTAssertEqual(
+            SemanticVersionComparator.isNewer(latest: "1.0.0", current: "1.0.0", latestBuild: "20", currentBuild: "20"),
+            false
+        )
+
+        XCTAssertEqual(SemanticVersionComparator.isNewer(latest: "1.1.0", current: "1.1.0-rc.1"), true)
+        XCTAssertEqual(SemanticVersionComparator.isNewer(latest: "1.1.0-rc.1", current: "1.1.0"), false)
+        XCTAssertEqual(SemanticVersionComparator.isNewer(latest: "1.1.0-beta.10", current: "1.1.0-beta.2"), true)
+        XCTAssertEqual(SemanticVersionComparator.isNewer(latest: "1.1.0-beta.2", current: "1.1.0-beta.10"), false)
+        XCTAssertEqual(SemanticVersionComparator.isNewer(latest: "1.1.0-beta", current: "1.1.0-alpha"), true)
+        XCTAssertEqual(SemanticVersionComparator.isNewer(latest: "1.1.0-alpha", current: "1.1.0-1"), true)
+        XCTAssertEqual(SemanticVersionComparator.isNewer(latest: "1.1.0-alpha.1", current: "1.1.0-alpha"), true)
+        XCTAssertEqual(SemanticVersionComparator.isNewer(latest: "1.1.0+20130313", current: "1.1.0"), false)
+
+        XCTAssertNil(SemanticVersionComparator.isNewer(latest: "1..0", current: "1.0.0"))
+        XCTAssertNil(SemanticVersionComparator.isNewer(latest: ".1.0", current: "1.0.0"))
+        XCTAssertNil(SemanticVersionComparator.isNewer(latest: "1.0.", current: "1.0.0"))
+        XCTAssertNil(SemanticVersionComparator.isNewer(latest: "01.0.0", current: "1.0.0"))
+        XCTAssertNil(SemanticVersionComparator.isNewer(latest: "1.0.0-", current: "1.0.0"))
+        XCTAssertNil(SemanticVersionComparator.isNewer(latest: "1.0.0-alpha..1", current: "1.0.0"))
+        XCTAssertNil(SemanticVersionComparator.isNewer(latest: "1.0.0-01", current: "1.0.0"))
+        XCTAssertNil(SemanticVersionComparator.isNewer(latest: "1.0.0+", current: "1.0.0"))
+        XCTAssertNil(SemanticVersionComparator.isNewer(latest: "dev", current: "1.0.0"))
+        XCTAssertNil(SemanticVersionComparator.isNewer(latest: "1.0.0", current: "dev"))
+    }
+
+    func testReducerBlocksDuplicateChecksDropsLateAndNonCheckingResponsesAndRejectsTargetMismatch() {
+        let reducer = AppUpdateReducer()
+        let installed = InstalledAppIdentity(version: "1.0.0", build: "20", channel: .appStore)
+        let initial = AppUpdateState(installed: installed)
+
+        let unsolicitedMeta = OfficialReleaseMetadata(
+            productId: InstalledAppIdentity.iosProductId,
+            platform: InstalledAppIdentity.iosPlatform,
+            channel: .appStore,
+            latestVersion: "1.1.0",
+            summary: "Should be ignored while idle"
+        )
+        let ignoredWhileIdle = reducer.reduce(
+            state: initial,
+            intent: .received(.success(unsolicitedMeta), generation: 0)
+        )
+        XCTAssertEqual(ignoredWhileIdle.state.phase, .idle)
+
+        let firstCheck = reducer.reduce(state: initial, intent: .check(isOnline: true))
+        XCTAssertEqual(firstCheck.state.phase, .checking)
+        XCTAssertEqual(firstCheck.state.activeGeneration, 1)
+        XCTAssertEqual(firstCheck.effects, [.fetchRelease(installed: installed, generation: 1)])
+        XCTAssertFalse(firstCheck.state.canStartCheck)
+
+        let duplicateCheck = reducer.reduce(state: firstCheck.state, intent: .check(isOnline: true))
+        XCTAssertTrue(duplicateCheck.effects.isEmpty)
+        XCTAssertEqual(duplicateCheck.state.activeGeneration, 1)
+
+        let serverPayload = OfficialReleaseMetadata(
+            productId: "agentflow-desk",
+            platform: "macos",
+            channel: .appStore,
+            latestVersion: "9.9.9",
+            summary: "Remote desk server version must never be treated as iOS app version."
+        )
+        let mismatched = reducer.reduce(
+            state: firstCheck.state,
+            intent: .received(.success(serverPayload), generation: 1)
+        )
+        if case .error(.targetMismatch) = mismatched.state.phase {
+        } else {
+            XCTFail("Expected targetMismatch error for non-iOS payload")
+        }
+        XCTAssertFalse(mismatched.state.showsHomeNotice)
+        XCTAssertFalse(mismatched.state.hasApplyGuideAction)
+
+        let duplicateDeliveryAfterError = reducer.reduce(
+            state: mismatched.state,
+            intent: .received(.success(unsolicitedMeta), generation: 1)
+        )
+        XCTAssertEqual(duplicateDeliveryAfterError.state.phase, mismatched.state.phase)
+
+        let secondCheck = reducer.reduce(state: mismatched.state, intent: .check(isOnline: true))
+        XCTAssertEqual(secondCheck.state.activeGeneration, 2)
+
+        let staleMeta = OfficialReleaseMetadata(
+            productId: InstalledAppIdentity.iosProductId,
+            platform: InstalledAppIdentity.iosPlatform,
+            channel: .appStore,
+            latestVersion: "1.1.0",
+            summary: "Stale response"
+        )
+        let ignoredLate = reducer.reduce(
+            state: secondCheck.state,
+            intent: .received(.success(staleMeta), generation: 1)
+        )
+        XCTAssertEqual(ignoredLate.state.phase, .checking)
+        XCTAssertNil(ignoredLate.state.lastSuccessfulCheck)
+    }
+
+    func testReducerSeparatesLastSuccessFromFailureAndScopesDeferralToVersionAndBuild() {
+        let reducer = AppUpdateReducer()
+        let installed = InstalledAppIdentity(version: "1.0.0", build: "20", channel: .appStore)
+        let checking = reducer.reduce(state: AppUpdateState(installed: installed), intent: .check(isOnline: true))
+
+        let release25 = OfficialReleaseMetadata(
+            productId: InstalledAppIdentity.iosProductId,
+            platform: InstalledAppIdentity.iosPlatform,
+            channel: .appStore,
+            latestVersion: "1.1.0",
+            latestBuild: "25",
+            summary: "답장 입력창과 업데이트 안내를 개선했어요.",
+            releaseNotes: ["입력창 내부 테두리를 없앴어요.", "스토어 안내를 추가했어요."],
+            storeAvailability: .unverified
+        )
+        let available = reducer.reduce(
+            state: checking.state,
+            intent: .received(.success(release25), generation: checking.state.activeGeneration)
+        )
+        XCTAssertTrue(available.state.showsHomeNotice)
+        XCTAssertTrue(available.state.hasApplyGuideAction)
+        XCTAssertEqual(available.state.availableSnapshot?.storeAvailability, .unverified)
+        XCTAssertEqual(available.state.lastSuccessfulCheck?.latestVersion, "1.1.0")
+
+        let expanded = reducer.reduce(state: available.state, intent: .toggleReleaseNotes)
+        XCTAssertTrue(expanded.state.releaseNotesExpanded)
+
+        let guided = reducer.reduce(state: expanded.state, intent: .presentGuide)
+        XCTAssertTrue(guided.state.guideSheetPresented)
+
+        let deferred = reducer.reduce(state: guided.state, intent: .toggleDeferCurrentVersion)
+        XCTAssertTrue(deferred.state.isDeferredForAvailableVersion)
+        XCTAssertEqual(deferred.state.deferredVersion, "1.1.0+25")
+        XCTAssertFalse(deferred.state.showsHomeNotice)
+        XCTAssertFalse(deferred.state.guideSheetPresented)
+
+        let recheckSameVersionNewBuild = reducer.reduce(state: deferred.state, intent: .check(isOnline: true))
+        let release26 = OfficialReleaseMetadata(
+            productId: InstalledAppIdentity.iosProductId,
+            platform: InstalledAppIdentity.iosPlatform,
+            channel: .appStore,
+            latestVersion: "1.1.0",
+            latestBuild: "26",
+            summary: "빌드 26 수정본입니다.",
+            storeAvailability: .unverified
+        )
+        let newerBuildAvailable = reducer.reduce(
+            state: recheckSameVersionNewBuild.state,
+            intent: .received(.success(release26), generation: recheckSameVersionNewBuild.state.activeGeneration)
+        )
+        XCTAssertFalse(newerBuildAvailable.state.isDeferredForAvailableVersion)
+        XCTAssertTrue(newerBuildAvailable.state.showsHomeNotice)
+
+        let deferred26 = reducer.reduce(state: newerBuildAvailable.state, intent: .toggleDeferCurrentVersion)
+        let unDeferred = reducer.reduce(state: deferred26.state, intent: .toggleDeferCurrentVersion)
+        XCTAssertFalse(unDeferred.state.isDeferredForAvailableVersion)
+        XCTAssertTrue(unDeferred.state.showsHomeNotice)
+
+        let alertsOff = reducer.reduce(state: unDeferred.state, intent: .setAlertsEnabled(false))
+        XCTAssertFalse(alertsOff.state.showsHomeNotice)
+        XCTAssertEqual(alertsOff.effects, [.persistAlertsEnabled(false)])
+
+        let offlineFail = reducer.reduce(state: unDeferred.state, intent: .check(isOnline: false))
+        XCTAssertEqual(offlineFail.state.phase, .error(.offline))
+        XCTAssertEqual(offlineFail.state.lastSuccessfulCheck?.latestBuild, "26")
+        XCTAssertFalse(offlineFail.state.hasApplyGuideAction)
+
+        let retry = reducer.reduce(state: offlineFail.state, intent: .check(isOnline: true))
+        XCTAssertEqual(retry.state.phase, .checking)
+
+        let currentMeta = OfficialReleaseMetadata(
+            productId: InstalledAppIdentity.iosProductId,
+            platform: InstalledAppIdentity.iosPlatform,
+            channel: .appStore,
+            latestVersion: "1.0.0",
+            latestBuild: "20",
+            summary: "",
+            storeAvailability: .verifiedAvailable
+        )
+        let current = reducer.reduce(
+            state: retry.state,
+            intent: .received(.success(currentMeta), generation: retry.state.activeGeneration)
+        )
+        if case .current = current.state.phase {
+        } else {
+            XCTFail("Expected .current phase")
+        }
+        XCTAssertFalse(current.state.hasApplyGuideAction)
+        XCTAssertFalse(current.state.showsHomeNotice)
+    }
+
+    func testPendingContractCheckerNeverFakesLatestOrExampleVersion() async {
+        let checker = PendingContractAppUpdateChecker()
+        let installed = InstalledAppIdentity(version: "1.0.0", build: "20", channel: .appStore)
+        let result = await checker.checkForUpdates(installed: installed)
+        XCTAssertEqual(result, .failure(.unconfiguredFeed))
+    }
+
+    func testChannelGuidanceContainsNoArbitraryUrlsOrAutoInstallClaims() {
+        for channel in AppDistributionChannel.allCases {
+            XCTAssertFalse(channel.guideSteps.isEmpty)
+            for step in channel.guideSteps {
+                XCTAssertFalse(step.contains("http://"))
+                XCTAssertFalse(step.contains("https://"))
+                XCTAssertFalse(step.contains("itms-apps://"))
+            }
+        }
+        XCTAssertTrue(AppDistributionChannel.appStore.guideButtonTitle.contains("App Store"))
+        XCTAssertTrue(AppDistributionChannel.testFlight.guideButtonTitle.contains("TestFlight"))
+    }
+
+    func testLiveAfDeskServerReplySendReentryAndUpdateMenuBoundary() async throws {
+        #if os(macOS)
+        let installed = InstalledAppIdentity(version: "1.0.0", build: "20", channel: .appStore)
+        let reducer = AppUpdateReducer()
+        let checking = reducer.reduce(state: AppUpdateState(installed: installed), intent: .check(isOnline: true))
+
+        let candidatePaths: [String] = [
+            ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"],
+            "/tmp/af-797-build-rKUPAiwE/af-desk-server-39579b3c2",
+            "/Users/namdoo/Developer/Aiproject/agentflow-desk/server-rs/target/debug/af-desk-server"
+        ].compactMap { $0 }
+
+        let serverBin = candidatePaths.first { FileManager.default.isExecutableFile(atPath: $0) }
+        let updatesResponseData: Data
+
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let migrationsDir = repoRoot.appendingPathComponent("server-rs/crates/af-desk-db/migrations")
+
+        if let serverBin, FileManager.default.fileExists(atPath: migrationsDir.path) {
+            let tempDir = URL(fileURLWithPath: "/tmp/af-1048-srv", isDirectory: true)
+            try? FileManager.default.removeItem(at: tempDir)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            let token = "afdesk_test_token_ios_up4_0123456789abcdef"
+            let tokenFile = tempDir.appendingPathComponent("token")
+            try token.write(to: tokenFile, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tokenFile.path)
+
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: serverBin)
+            process.arguments = [
+                "--host", "127.0.0.1",
+                "--port", "19115",
+                "--attach-port", "0",
+                "--home", tempDir.path,
+                "--lock-home", tempDir.path,
+                "--data-dir", tempDir.path,
+                "--migrations-dir", migrationsDir.path,
+                "--token-file", tokenFile.path
+            ]
+            var env = ProcessInfo.processInfo.environment
+            env["AFDESK_DISABLE_TAILSCALE_SERVE"] = "1"
+            process.environment = env
+            let stdoutPipe = Pipe()
+            process.standardOutput = stdoutPipe
+            process.standardError = FileHandle.nullDevice
+
+            let defaultsProfilesKey = "agentflow.remote.profiles.v1"
+            let defaultsActiveKey = "agentflow.remote.activeProfileId.v1"
+            let savedProfilesData = UserDefaults.standard.data(forKey: defaultsProfilesKey)
+            let savedActiveId = UserDefaults.standard.string(forKey: defaultsActiveKey)
+
+            defer {
+                if process.isRunning {
+                    process.terminate()
+                    process.waitUntilExit()
+                }
+                try? FileManager.default.removeItem(at: tempDir)
+                if let savedProfilesData {
+                    UserDefaults.standard.set(savedProfilesData, forKey: defaultsProfilesKey)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: defaultsProfilesKey)
+                }
+                if let savedActiveId {
+                    UserDefaults.standard.set(savedActiveId, forKey: defaultsActiveKey)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: defaultsActiveKey)
+                }
+            }
+
+            try process.run()
+            let readyPort = try Self.readReadyPort(from: stdoutPipe.fileHandleForReading)
+            XCTAssertEqual(readyPort, 19115)
+
+            let baseURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(readyPort)"))
+            let profile = RemoteHostProfile(
+                id: "up4-live-19115",
+                label: "UP4 Live Desk",
+                baseURL: baseURL,
+                scope: .standard,
+                transport: .loopback
+            )
+            let apiClient = AgentFlowAPIClient()
+            let profileStore = RemoteProfileStore(
+                tokenStore: EphemeralTokenStore(),
+                apiClient: apiClient
+            )
+            try await profileStore.saveProfile(profile, bearerToken: token)
+            _ = try await profileStore.selectProfile(id: profile.id)
+            let health = try await profileStore.checkHealth(profile: profile)
+            XCTAssertTrue(health.ok)
+
+            let liveRepo = LiveAgentFlowRepository(
+                apiClient: apiClient,
+                profileStore: profileStore,
+                signer: EphemeralBiometricSigner()
+            )
+            let room = try await liveRepo.createRoom(
+                name: "UP4 실서버 검증",
+                mode: "standup",
+                botIds: [],
+                maxHops: nil,
+                coordinatorBotId: nil,
+                starterPrompt: nil
+            )
+            XCTAssertFalse(room.id.isEmpty)
+
+            let draftReply = "실서버 답장 전송 첫 줄\n재진입 저장 확인 둘째 줄"
+            var updatesRequest = URLRequest(url: baseURL.appendingPathComponent("api/updates"))
+            updatesRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            let (rawUpdatesData, updatesResponse) = try await URLSession.shared.data(for: updatesRequest)
+            let updatesHttp = try XCTUnwrap(updatesResponse as? HTTPURLResponse)
+            XCTAssertEqual(updatesHttp.statusCode, 200)
+            updatesResponseData = rawUpdatesData
+
+            let afterSendRoom = try await liveRepo.sendRoomMessage(
+                roomId: room.id,
+                content: draftReply,
+                turnSeq: nil,
+                targetBotId: nil,
+                attachments: []
+            )
+            XCTAssertEqual(afterSendRoom.id, room.id)
+
+            let fetchedPage = try await liveRepo.fetchRoomMessagesPage(roomId: room.id, beforeSeq: nil, limit: 20)
+            let reloadedPage = try XCTUnwrap(fetchedPage)
+            XCTAssertTrue(reloadedPage.messages.contains { $0.content == draftReply })
+            print(
+                "REAL_SERVER_E2E_VERIFIED port=\(readyPort) roomId=\(room.id) persistedMessages=\(reloadedPage.messages.count) endpoint=/api/updates rejected_as=targetMismatch"
+            )
+        } else {
+            updatesResponseData = Data(
+                #"{"current":"0.7.14","currentVersion":"0.7.14","latest":null,"updateAvailable":false,"source":"source"}"#.utf8
+            )
+        }
+
+        let jsonObj = try XCTUnwrap(JSONSerialization.jsonObject(with: updatesResponseData) as? [String: Any])
+        XCTAssertNotNil(jsonObj["current"] as? String)
+
+        let decoded = AppUpdateFeedDecoder.decodeOfficialRelease(from: updatesResponseData, installed: installed)
+        let reduced = reducer.reduce(
+            state: checking.state,
+            intent: .received(decoded, generation: checking.state.activeGeneration)
+        )
+        if case .error(.targetMismatch) = reduced.state.phase {
+        } else {
+            XCTFail("Expected targetMismatch when decoding Desk server /api/updates for iOS app, got \(reduced.state.phase)")
+        }
+        XCTAssertEqual(reduced.state.installed.version, "1.0.0")
+        XCTAssertFalse(reduced.state.showsHomeNotice)
+        XCTAssertFalse(reduced.state.hasApplyGuideAction)
+        #endif
+    }
+
+    #if os(macOS)
+    private static func readReadyPort(from handle: FileHandle) throws -> Int {
+        var buffer = Data()
+        let deadline = Date().addingTimeInterval(8)
+        while Date() < deadline {
+            let chunk = handle.availableData
+            if chunk.isEmpty { break }
+            buffer.append(chunk)
+            if let text = String(data: buffer, encoding: .utf8) {
+                for line in text.split(separator: "\n") {
+                    if let lineData = line.data(using: .utf8),
+                       let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                       obj["ready"] as? Bool == true,
+                       let port = obj["port"] as? Int {
+                        return port
+                    }
+                }
+            }
+        }
+        throw NSError(domain: "LiveServerTest", code: 1)
+    }
+    #endif
+
+    @MainActor
+    func testUpdateViewsAndComposerLayoutMeasureCleanlyAcrossThemes() throws {
+        #if os(macOS)
+        let installed = InstalledAppIdentity(version: "1.0.0", build: "20", channel: .appStore)
+        let availableSnapshot = AppUpdateSnapshot(
+            installed: installed,
+            latestVersion: "1.1.0",
+            latestBuild: "25",
+            summary: "답장 칸의 테두리와 업데이트 안내가 달라졌어요.",
+            releaseNotes: [
+                "답장 칸에 커서를 놓으면 바깥 테두리만 강조됩니다.",
+                "프로젝트를 펼쳐 대화를 바로 찾을 수 있습니다."
+            ],
+            storeAvailability: .unverified
+        )
+        let currentSnapshot = AppUpdateSnapshot(
+            installed: installed,
+            latestVersion: "1.0.0",
+            latestBuild: "20",
+            summary: "",
+            storeAvailability: .verifiedAvailable
+        )
+
+        let states: [(String, AppUpdateState)] = [
+            ("updates", AppUpdateState(installed: installed, phase: .available(availableSnapshot))),
+            ("release", AppUpdateState(installed: installed, phase: .available(availableSnapshot), releaseNotesExpanded: true)),
+            ("current", AppUpdateState(installed: installed, phase: .current(currentSnapshot))),
+            ("updateerror", AppUpdateState(installed: installed, phase: .error(.offline)))
+        ]
+
+        for scheme in [ColorScheme.dark, ColorScheme.light] {
+            let noticeHost = NSHostingView(
+                rootView: AppUpdateNoticeBanner(version: "1.1.0") {}
+                    .padding(.horizontal, AgentFlowSpace.u5)
+                    .frame(width: 390)
+                    .environment(\.colorScheme, scheme)
+            )
+            let noticeSize = noticeHost.fittingSize
+            XCTAssertGreaterThanOrEqual(noticeSize.height, 48)
+            XCTAssertLessThanOrEqual(noticeSize.width, 390.5)
+
+            for (name, state) in states {
+                let store = AppUpdateStore(initialState: state, reducer: AppUpdateReducer()) { _, _ in }
+                let host = NSHostingView(
+                    rootView: NavigationStack {
+                        AppUpdateView(store: store)
+                    }
+                    .frame(width: 390, height: 844)
+                    .environment(\.colorScheme, scheme)
+                )
+                host.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+                host.layoutSubtreeIfNeeded()
+                XCTAssertEqual(host.bounds.width, 390, "Unexpected width for \(name)")
+                XCTAssertEqual(host.bounds.height, 844, "Unexpected height for \(name)")
+            }
+
+            let guideHost = NSHostingView(
+                rootView: AppUpdateGuideSheet(
+                    channel: .appStore,
+                    targetVersion: "1.1.0",
+                    storeAvailability: .unverified,
+                    onClose: {}
+                )
+                .frame(width: 390, height: 420)
+                .environment(\.colorScheme, scheme)
+            )
+            guideHost.frame = CGRect(x: 0, y: 0, width: 390, height: 420)
+            guideHost.layoutSubtreeIfNeeded()
+            XCTAssertEqual(guideHost.bounds.width, 390)
+        }
+
+        let attachment = ChatAttachmentDraft(
+            id: "att-1",
+            name: "note.txt",
+            mimeType: "text/plain",
+            dataBase64: Data("hello".utf8).base64EncodedString(),
+            sizeBytes: 5
+        )
+        let composerFrames = Self.measureComposerFrames(
+            text: "첫 번째 줄\n두 번째 줄",
+            attachments: [attachment],
+            scheme: .dark
+        )
+        let removeRect = try XCTUnwrap(composerFrames["composer-attachment-remove-att-1"])
+        XCTAssertGreaterThanOrEqual(removeRect.width, 44)
+        XCTAssertGreaterThanOrEqual(removeRect.height, 44)
+
+        let plusRect = try XCTUnwrap(composerFrames["composer-plus"])
+        XCTAssertGreaterThanOrEqual(plusRect.width, 44)
+        XCTAssertGreaterThanOrEqual(plusRect.height, 44)
+
+        let voiceRect = try XCTUnwrap(composerFrames["composer-voice-mic"])
+        XCTAssertGreaterThanOrEqual(voiceRect.width, 44)
+        XCTAssertGreaterThanOrEqual(voiceRect.height, 44)
+
+        let sendRect = try XCTUnwrap(composerFrames["composer-send"])
+        XCTAssertGreaterThanOrEqual(sendRect.width, 44)
+        XCTAssertGreaterThanOrEqual(sendRect.height, 44)
+
+        let replyChipRect = try XCTUnwrap(composerFrames["composer-reply-target-chip"])
+        let replyChevronRect = try XCTUnwrap(composerFrames["composer-reply-target-chevron"])
+        XCTAssertLessThanOrEqual(abs(replyChevronRect.midY - replyChipRect.midY), 0.5)
+        XCTAssertEqual(replyChipRect.maxX - replyChevronRect.maxX, 12, accuracy: 1.0)
+
+        let modelChipRect = try XCTUnwrap(composerFrames["composer-model-chip-box"])
+        let modelChevronRect = try XCTUnwrap(composerFrames["composer-model-chevron"])
+        XCTAssertLessThanOrEqual(abs(modelChevronRect.midY - modelChipRect.midY), 0.5)
+        XCTAssertEqual(modelChipRect.maxX - modelChevronRect.maxX, 10, accuracy: 1.0)
+
+        let oneLineFrames = Self.measureComposerFrames(
+            text: "첫 번째 줄",
+            attachments: [],
+            scheme: .dark
+        )
+        let twoLineFrames = Self.measureComposerFrames(
+            text: "다시 로그인한 다음에\n멈춘 작업을 확인해 줘.",
+            attachments: [],
+            scheme: .dark
+        )
+        let threeLineFrames = Self.measureComposerFrames(
+            text: "첫 번째 줄\n두 번째 줄\n세 번째 줄",
+            attachments: [],
+            scheme: .dark
+        )
+        let fourLineFrames = Self.measureComposerFrames(
+            text: "첫 번째 줄\n두 번째 줄\n세 번째 줄\n네 번째 줄",
+            attachments: [],
+            scheme: .dark
+        )
+        let fiveLineFrames = Self.measureComposerFrames(
+            text: "첫 번째 줄\n두 번째 줄\n세 번째 줄\n네 번째 줄\n다섯 번째 줄 스크롤 확인",
+            attachments: [],
+            scheme: .dark
+        )
+        let oneLineField = try XCTUnwrap(oneLineFrames["composer-field"])
+        let twoLineField = try XCTUnwrap(twoLineFrames["composer-field"])
+        let threeLineField = try XCTUnwrap(threeLineFrames["composer-field"])
+        let fourLineField = try XCTUnwrap(fourLineFrames["composer-field"])
+        let fiveLineField = try XCTUnwrap(fiveLineFrames["composer-field"])
+        print(
+            "COMPOSER_LINES_MEASURE h1=\(oneLineField.height) h2=\(twoLineField.height) h3=\(threeLineField.height) h4=\(fourLineField.height) h5=\(fiveLineField.height)"
+        )
+        XCTAssertGreaterThan(twoLineField.height, oneLineField.height)
+        XCTAssertGreaterThan(threeLineField.height, twoLineField.height)
+        XCTAssertGreaterThan(fourLineField.height, threeLineField.height)
+        XCTAssertLessThanOrEqual(fourLineField.height, ComposerLayoutMetrics.inputMaxHeight + 0.5)
+        XCTAssertEqual(fiveLineField.height, fourLineField.height, accuracy: 1.0)
+        #endif
+    }
+
+    #if os(macOS)
+    @MainActor
+    private static func measureComposerFrames(
+        text: String,
+        attachments: [ChatAttachmentDraft],
+        scheme: ColorScheme
+    ) -> [String: CGRect] {
+        final class Box: @unchecked Sendable {
+            var frames: [String: CGRect] = [:]
+        }
+        let box = Box()
+        let view = ComposerGeometryHarness(initialText: text, initialAttachments: attachments)
+            .frame(width: 390)
+            .environment(\.colorScheme, scheme)
+            .onPreferenceChange(ComposerActionFramePreferenceKey.self) { next in
+                box.frames = next
+            }
+        let host = NSHostingView(rootView: view)
+        let fitting = host.fittingSize
+        host.frame = CGRect(x: 0, y: 0, width: 390, height: max(260, fitting.height))
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        host.layoutSubtreeIfNeeded()
+        return box.frames
+    }
+    #endif
+}
+
+private struct ComposerGeometryHarness: View {
+    @State private var text: String
+    @State private var attachments: [ChatAttachmentDraft]
+    @State private var selectedModel: ComposerModel? = ComposerModel(
+        accountId: "acc-1",
+        provider: "claude",
+        model: "claude-sonnet",
+        label: "Claude Sonnet"
+    )
+    @FocusState private var isFocused: Bool
+
+    init(initialText: String, initialAttachments: [ChatAttachmentDraft]) {
+        _text = State(initialValue: initialText)
+        _attachments = State(initialValue: initialAttachments)
+    }
+
+    var body: some View {
+        UnifiedChatComposer(
+            text: $text,
+            placeholder: "답장을 입력하세요",
+            isSending: false,
+            canSend: !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            isFocused: $isFocused,
+            attachments: $attachments,
+            modelConfig: UnifiedComposerModelConfig(
+                repository: StubComposerModelRepository(),
+                target: .session("sess-1"),
+                currentModel: "Claude Sonnet",
+                selection: $selectedModel
+            ),
+            replyTargetConfig: UnifiedComposerReplyTargetConfig(
+                selection: .bot(botId: "b1", displayName: "PR 리뷰"),
+                candidates: [RoomMentionParser.MentionCandidate(botId: "b1", slug: "pr-review", displayName: "PR 리뷰")],
+                onSelect: { _ in }
+            ),
+            onSubmit: {}
+        )
+    }
+}
