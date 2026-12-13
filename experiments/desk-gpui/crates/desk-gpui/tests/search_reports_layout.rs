@@ -4,7 +4,8 @@ use crate::ui_components;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -15,9 +16,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
     DeskClient, DeskConfig, ServerTranscriptSearchHit, ServerTranscriptSearchQuery, SnippetPart,
-    StartSessionOutcome, StartSessionRequest, TokenCountsSummary, UsageBreakdownDimension,
-    UsageBucket, UsageBudget, UsageBudgetEntry, UsageModelPrice, UsageRateLimitWindowRecord,
-    UsageReportResponse, WhenBusy,
+    StartSessionOutcome, StartSessionRequest, TokenCountsSummary, TranscriptSearchRole,
+    UsageBreakdownDimension, UsageBucket, UsageBudget, UsageBudgetEntry, UsageModelPrice,
+    UsageRateLimitWindowRecord, UsageReportResponse, WhenBusy,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, AvailableSpace, Bounds, Context,
@@ -27,13 +28,14 @@ use gpui::{
 
 use crate::global_search_modal::{
     GlobalSearchCallbacks, GlobalSearchClickProbe, GlobalSearchModal, GlobalSearchRenderSnapshot,
-    SearchProjectOption, SearchSessionMeta, render_global_search_surface,
+    SearchJumpTarget, SearchProjectOption, SearchSessionMeta, render_global_search_surface,
 };
 use crate::reports_pane::{
     ReportChartMetric, ReportProjectOption, ReportRangePreset, ReportsRenderSnapshot,
     render_reports_inner, render_reports_surface,
 };
 use crate::theme::{ThemeMode, ThemePalette};
+use crate::thread_pane::{ThreadItemView, ThreadPane, ThreadRoleKind};
 
 const VIEWPORTS: [(f32, f32); 3] = [(900.0, 640.0), (1024.0, 700.0), (1280.0, 800.0)];
 
@@ -332,6 +334,8 @@ fn measure_search_modal(
         sessions: &sessions,
         project_filter: None,
         provider_filter: None,
+        role_filter: None,
+        include_archived: false,
         kind_filter: None,
         hits: &hits,
         selected_index: 0,
@@ -792,7 +796,7 @@ fn verify_project_picker(
                                 on_search: Arc::new(|_, _, _| {
                                     panic!("project names reached transcript search")
                                 }),
-                                on_jump: Arc::new(|_, _, _| {
+                                on_jump: Arc::new(|_| {
                                     panic!("project selection jumped to a transcript")
                                 }),
                                 on_close: Arc::new(|| {}),
@@ -864,6 +868,43 @@ fn verify_project_picker(
         }
     }
     Ok(())
+}
+
+fn http_patch_json(
+    base_url: &str,
+    token: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let host_port = base_url
+        .strip_prefix("http://")
+        .unwrap_or(base_url)
+        .trim_end_matches('/');
+    let body_bytes = serde_json::to_vec(body).map_err(|e| format!("serialize PATCH: {e}"))?;
+    let mut stream =
+        TcpStream::connect(host_port).map_err(|e| format!("connect PATCH {path}: {e}"))?;
+    let req = format!(
+        "PATCH {path} HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.write_all(&body_bytes))
+        .map_err(|e| format!("write PATCH {path}: {e}"))?;
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("read PATCH {path}: {e}"))?;
+    let (head, resp_body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| format!("malformed PATCH response for {path}"))?;
+    let status_line = head.lines().next().unwrap_or("");
+    if !status_line.contains(" 200 ") && !status_line.contains(" 201 ") {
+        return Err(format!(
+            "PATCH {path} unexpected status={status_line} body={resp_body}"
+        ));
+    }
+    serde_json::from_str(resp_body).map_err(|e| format!("parse PATCH {path}: {e}"))
 }
 
 fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
@@ -1043,6 +1084,7 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
     )
     .map_err(|e| format!("desk client: {e}"))?;
     let mut ids = HashSet::new();
+    let mut first_id = String::new();
     let mut last_id = String::new();
     for index in 1..=100 {
         let folder = root.join("project").join(format!("picker-{index:03}"));
@@ -1060,6 +1102,9 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
             .as_str()
             .ok_or_else(|| format!("missing project ID for {index}"))?
             .to_owned();
+        if first_id.is_empty() {
+            first_id = last_id.clone();
+        }
         ids.insert(last_id.clone());
     }
     let mut snapshot = rt
@@ -1071,6 +1116,7 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
         let outcome = client
             .start_session_with_input(
                 &StartSessionRequest {
+                    project_id: Some(first_id.clone()),
                     provider: Some("claude".to_string()),
                     purpose: Some("Search E2E".to_string()),
                     title: Some("G21 Search Session".to_string()),
@@ -1101,7 +1147,7 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
     let issued: Arc<Mutex<Vec<(u64, ServerTranscriptSearchQuery, bool)>>> =
         Arc::new(Mutex::new(Vec::new()));
     let issued_cb = Arc::clone(&issued);
-    let jumped: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let jumped: Arc<Mutex<Vec<SearchJumpTarget>>> = Arc::new(Mutex::new(Vec::new()));
     let jumped_cb = Arc::clone(&jumped);
     let click_probe: GlobalSearchClickProbe = Rc::new(RefCell::new(HashMap::new()));
     let click_probe_init = Rc::clone(&click_probe);
@@ -1109,6 +1155,7 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
     let modal_holder: Rc<RefCell<Option<gpui::Entity<GlobalSearchModal>>>> =
         Rc::new(RefCell::new(None));
     let modal_holder_init = Rc::clone(&modal_holder);
+    let modal_session_id = session_id.clone();
     let e2e_win: AnyWindowHandle = cx
         .open_window(
             WindowOptions {
@@ -1128,8 +1175,8 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
                                     .expect("lock issued")
                                     .push((gen_id, query, append));
                             }),
-                            on_jump: Arc::new(move |sid, tid, aid| {
-                                jumped_cb.lock().expect("lock jumped").push((sid, tid, aid));
+                            on_jump: Arc::new(move |target| {
+                                jumped_cb.lock().expect("lock jumped").push(target);
                             }),
                             on_close: Arc::new(|| {}),
                         },
@@ -1138,9 +1185,9 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
                     m.set_snapshot_context(
                         Vec::new(),
                         HashMap::from([(
-                            session_id.clone(),
+                            modal_session_id.clone(),
                             SearchSessionMeta {
-                                id: session_id.clone(),
+                                id: modal_session_id.clone(),
                                 title: "G21 Search Session".to_string(),
                                 project_id: None,
                                 provider: "claude".to_string(),
@@ -1164,6 +1211,19 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
         .borrow()
         .clone()
         .ok_or_else(|| "modal entity missing".to_string())?;
+    let zero_resp = rt
+        .block_on(
+            client.search_transcripts_server(&ServerTranscriptSearchQuery {
+                q: "NO-SUCH-TRANSCRIPT-987".to_string(),
+                include_archived: Some(false),
+                ..Default::default()
+            }),
+        )
+        .map_err(|e| format!("zero-hit server search: {e}"))?;
+    if !zero_resp.hits.is_empty() || zero_resp.next_cursor.is_some() {
+        return Err(format!("expected 0 hits, got {:?}", zero_resp));
+    }
+
     let _ = e2e_win.update(cx, |_, window, cx| {
         modal.update(cx, |m, cx| {
             m.open_and_focus(window, cx);
@@ -1186,7 +1246,11 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
         .first()
         .cloned()
         .ok_or_else(|| "page 1 on_search was not triggered".to_string())?;
-    if append1 || q1.cursor.is_some() || q1.q != "G21-E2E-MATCH" {
+    if append1
+        || q1.cursor.is_some()
+        || q1.q != "G21-E2E-MATCH"
+        || q1.include_archived != Some(false)
+    {
         return Err(format!("unexpected page 1 query: append={append1}, {q1:?}"));
     }
 
@@ -1240,11 +1304,25 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
         ));
     }
 
+    let mut page2_target_ix = 52usize;
     let _ = e2e_win.update(cx, |_, window, cx| {
         modal.update(cx, |m, cx| {
             m.apply_search_result(gen2, true, Ok(page2.clone()), cx);
         });
         window.draw(cx).clear();
+        let total = modal.read(cx).visible_hit_count();
+        page2_target_ix = page2_target_ix.min(total.saturating_sub(1));
+        for _ in 0..page2_target_ix {
+            window.dispatch_keystroke(
+                Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: "down".to_string(),
+                    key_char: None,
+                },
+                cx,
+            );
+            window.draw(cx).clear();
+        }
         window.dispatch_keystroke(
             Keystroke {
                 modifiers: Modifiers::default(),
@@ -1260,6 +1338,18 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
         );
     }
 
+    let (selected_ix, scroll_y) = e2e_win
+        .update(cx, |_, _, cx| {
+            let m = modal.read(cx);
+            (m.selected_index(), m.scroll_offset_y())
+        })
+        .map_err(|e| format!("read modal selection/scroll: {e}"))?;
+    if selected_ix != page2_target_ix || scroll_y >= 0.0 {
+        return Err(format!(
+            "expected keyboard move to row {page2_target_ix} with scrolled viewport, got selected={selected_ix}, scroll_y={scroll_y:.1}"
+        ));
+    }
+
     let mut all_ids = HashSet::new();
     for hit in page1.hits.iter().chain(page2.hits.iter()) {
         all_ids.insert(hit.item_id.clone());
@@ -1272,14 +1362,561 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
             expected_total
         ));
     }
-    if jumped.lock().expect("lock jumped").len() != 1 {
-        return Err("expected Enter on loaded results to trigger jump_to_hit".to_string());
+    let expected_hit = page2
+        .hits
+        .get(page2_target_ix.saturating_sub(page1.hits.len()))
+        .ok_or_else(|| "page 2 target hit missing".to_string())?;
+    let jump_events = jumped.lock().expect("lock jumped").clone();
+    if jump_events.len() != 1
+        || jump_events[0].session_id != expected_hit.session_id
+        || jump_events[0].thread_id != expected_hit.thread_id
+        || jump_events[0].item_id != expected_hit.item_id
+        || jump_events[0].anchor_item_id != expected_hit.anchor_item_id
+    {
+        return Err(format!(
+            "expected exact page-2 jump target {:?}, got {:?}",
+            expected_hit, jump_events
+        ));
     }
+
+    let session_snap = rt
+        .block_on(client.get_session_snapshot(&session_id, None))
+        .map_err(|e| format!("get_session_snapshot for page 2 jump: {e}"))?;
+    let real_items = crate::backend::build_thread_items(&session_snap);
+    let mut real_thread_ids = HashMap::new();
+    for rec in &session_snap.items {
+        if let Some(id) = rec.item.id()
+            && !rec.thread_id.is_empty()
+        {
+            real_thread_ids.insert(id.to_string(), rec.thread_id.clone());
+            real_thread_ids.insert(format!("hooks-{id}"), rec.thread_id.clone());
+        }
+    }
+
+    let pane_holder: Rc<RefCell<Option<gpui::Entity<ThreadPane>>>> = Rc::new(RefCell::new(None));
+    let pane_holder_init = Rc::clone(&pane_holder);
+    let pane_win: AnyWindowHandle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(win_bounds)),
+                show: false,
+                focus: false,
+                ..Default::default()
+            },
+            move |_, cx| {
+                let entity = cx.new(|cx| {
+                    ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {}))
+                });
+                *pane_holder_init.borrow_mut() = Some(entity.clone());
+                entity
+            },
+        )
+        .map_err(|e| format!("open thread pane verification window: {e}"))?
+        .into();
+    let pane = pane_holder
+        .borrow()
+        .clone()
+        .ok_or_else(|| "thread pane entity missing".to_string())?;
+    let jump_target = jump_events[0].clone();
+    pane_win
+        .update(cx, |_, window, cx| {
+            pane.update(cx, |p, _| {
+                p.begin_session_load(&jump_target.session_id);
+                p.request_jump_to_item(
+                    jump_target.session_id.clone(),
+                    jump_target.thread_id.clone(),
+                    jump_target.item_id.clone(),
+                    jump_target.anchor_item_id.clone(),
+                );
+                p.set_item_thread_ids(real_thread_ids);
+                p.set_items(jump_target.session_id.clone(), real_items);
+            });
+            window.draw(cx).clear();
+            let selected_real = pane.read(cx).selected_item_id.clone();
+            if selected_real.as_deref() != Some(jump_target.item_id.as_str()) {
+                return Err(format!(
+                    "expected ThreadPane to select real page-2 item {}, got {:?}",
+                    jump_target.item_id, selected_real
+                ));
+            }
+            let delayed_items_stage1 = vec![
+                ThreadItemView {
+                    id: "root-1".to_string(),
+                    badge: "나".to_string(),
+                    role_kind: ThreadRoleKind::User,
+                    body: "delegate task".to_string(),
+                    meta: None,
+                    error_summary: None,
+                    file_evidence: None,
+                    genui_blocks: None,
+                },
+                ThreadItemView {
+                    id: "parent-sub".to_string(),
+                    badge: "하위 작업".to_string(),
+                    role_kind: ThreadRoleKind::Tool,
+                    body: "subagent invocation".to_string(),
+                    meta: None,
+                    error_summary: None,
+                    file_evidence: None,
+                    genui_blocks: None,
+                },
+            ];
+            let mut delayed_items_stage2 = delayed_items_stage1.clone();
+            delayed_items_stage2.push(ThreadItemView {
+                id: "child-a".to_string(),
+                badge: "에이전트".to_string(),
+                role_kind: ThreadRoleKind::Assistant,
+                body: "child result A".to_string(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            });
+            delayed_items_stage2.push(ThreadItemView {
+                id: "child-tool".to_string(),
+                badge: "명령 실행".to_string(),
+                role_kind: ThreadRoleKind::Tool,
+                body: "cargo test hidden row".to_string(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            });
+            delayed_items_stage2.push(ThreadItemView {
+                id: "child-b".to_string(),
+                badge: "에이전트".to_string(),
+                role_kind: ThreadRoleKind::Assistant,
+                body: "child result B".to_string(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            });
+            let sub_threads = HashMap::from([
+                ("root-1".to_string(), "thr-root".to_string()),
+                ("parent-sub".to_string(), "thr-root".to_string()),
+                ("child-a".to_string(), "thr-sub".to_string()),
+                ("child-tool".to_string(), "thr-sub".to_string()),
+                ("child-b".to_string(), "thr-sub".to_string()),
+            ]);
+            pane.update(cx, |p, _| {
+                p.begin_session_load("sess-sub");
+                p.set_item_thread_ids(sub_threads.clone());
+                p.set_items("sess-sub".to_string(), delayed_items_stage1);
+                p.request_jump_to_item(
+                    "sess-sub".to_string(),
+                    "thr-sub".to_string(),
+                    "child-b".to_string(),
+                    "parent-sub".to_string(),
+                );
+            });
+            window.draw(cx).clear();
+            if !pane.read(cx).has_pending_jump() {
+                return Err("expected pending jump to remain active while child item is delayed".to_string());
+            }
+            pane.update(cx, |p, _| {
+                p.set_items("sess-sub".to_string(), delayed_items_stage2.clone());
+            });
+            window.draw(cx).clear();
+            if pane.read(cx).selected_item_id.as_deref() != Some("child-b")
+                || pane.read(cx).has_pending_jump()
+            {
+                return Err(format!(
+                    "expected delayed child-b promotion, got selected={:?}, pending={}",
+                    pane.read(cx).selected_item_id,
+                    pane.read(cx).has_pending_jump()
+                ));
+            }
+            pane.update(cx, |p, _| {
+                p.request_jump_to_item(
+                    "sess-sub".to_string(),
+                    "thr-sub".to_string(),
+                    "child-a".to_string(),
+                    "parent-sub".to_string(),
+                );
+            });
+            window.draw(cx).clear();
+            if pane.read(cx).selected_item_id.as_deref() != Some("child-a") {
+                return Err(format!(
+                    "expected sibling child-a under same parent-sub, got {:?}",
+                    pane.read(cx).selected_item_id
+                ));
+            }
+            pane.update(cx, |p, _| {
+                p.request_jump_to_item(
+                    "sess-sub".to_string(),
+                    "thr-sub".to_string(),
+                    "child-tool".to_string(),
+                    "parent-sub".to_string(),
+                );
+            });
+            window.draw(cx).clear();
+            let visible_rows = pane.read(cx).visible_row_ids();
+            if pane.read(cx).selected_item_id.as_deref() != Some("child-tool")
+                || pane.read(cx).revealed_jump_item_id() != Some("child-tool")
+                || !visible_rows.iter().any(|id| id == "child-tool")
+            {
+                return Err(format!(
+                    "expected hidden tool row to be revealed, got selected={:?}, revealed={:?}, visible={:?}",
+                    pane.read(cx).selected_item_id,
+                    pane.read(cx).revealed_jump_item_id(),
+                    visible_rows
+                ));
+            }
+            window.remove_window();
+            Ok(())
+        })
+        .map_err(|e| format!("drive thread pane window: {e}"))??;
+
+    let role_pm_hits = rt
+        .block_on(
+            client.search_transcripts_server(&ServerTranscriptSearchQuery {
+                q: "G21-E2E-MATCH".to_string(),
+                role: Some(TranscriptSearchRole::Pm),
+                include_archived: Some(false),
+                limit: Some(50),
+                ..Default::default()
+            }),
+        )
+        .map_err(|e| format!("search role=pm: {e}"))?;
+    let role_orch_hits = rt
+        .block_on(
+            client.search_transcripts_server(&ServerTranscriptSearchQuery {
+                q: "G21-E2E-MATCH".to_string(),
+                role: Some(TranscriptSearchRole::Orchestrator),
+                include_archived: Some(false),
+                limit: Some(50),
+                ..Default::default()
+            }),
+        )
+        .map_err(|e| format!("search role=orchestrator: {e}"))?;
+    let project_match_hits = rt
+        .block_on(
+            client.search_transcripts_server(&ServerTranscriptSearchQuery {
+                q: "G21-E2E-MATCH".to_string(),
+                project_id: Some(first_id.clone()),
+                include_archived: Some(false),
+                limit: Some(50),
+                ..Default::default()
+            }),
+        )
+        .map_err(|e| format!("search matching project: {e}"))?;
+    let project_mismatch_hits = rt
+        .block_on(
+            client.search_transcripts_server(&ServerTranscriptSearchQuery {
+                q: "G21-E2E-MATCH".to_string(),
+                project_id: Some(last_id.clone()),
+                include_archived: Some(false),
+                limit: Some(50),
+                ..Default::default()
+            }),
+        )
+        .map_err(|e| format!("search mismatched project: {e}"))?;
+    if role_pm_hits.hits.len() != 50
+        || !role_orch_hits.hits.is_empty()
+        || project_match_hits.hits.len() != 50
+        || !project_mismatch_hits.hits.is_empty()
+    {
+        return Err(format!(
+            "unexpected filter swap results: pm={}, orch={}, match_project={}, other_project={}",
+            role_pm_hits.hits.len(),
+            role_orch_hits.hits.len(),
+            project_match_hits.hits.len(),
+            project_mismatch_hits.hits.len()
+        ));
+    }
+
+    let _ = e2e_win.update(cx, |_, window, cx| {
+        modal.update(cx, |m, cx| {
+            m.set_provider_filter(Some("codex".to_string()), cx);
+        });
+        window.draw(cx).clear();
+    });
+    let codex_filtered = e2e_win
+        .update(cx, |_, _, cx| modal.read(cx).visible_hit_count())
+        .map_err(|e| format!("read codex filter count: {e}"))?;
+    if codex_filtered != 0 {
+        return Err(format!(
+            "expected 0 visible hits under codex provider filter, got {codex_filtered}"
+        ));
+    }
+    let _ = e2e_win.update(cx, |_, window, cx| {
+        modal.update(cx, |m, cx| {
+            m.set_provider_filter(None, cx);
+        });
+        window.draw(cx).clear();
+    });
+
+    http_patch_json(
+        &base_url,
+        token,
+        &format!("/api/sessions/{session_id}"),
+        &serde_json::json!({ "title": "G21 Search Session Renamed" }),
+    )?;
+    http_patch_json(
+        &base_url,
+        token,
+        &format!("/api/projects/{last_id}"),
+        &serde_json::json!({ "name": "고정 검증 프로젝트", "pinned": true }),
+    )?;
+    rt.block_on(client.archive_session(&session_id, false))
+        .map_err(|e| format!("archive_session: {e}"))?;
+    let archived_snap = rt
+        .block_on(client.get_snapshot())
+        .map_err(|e| format!("snapshot after rename/pin/archive: {e}"))?;
+    let archived_meta = archived_snap
+        .sessions
+        .iter()
+        .find(|s| s.id == session_id)
+        .ok_or_else(|| "archived session missing in snapshot".to_string())?;
+    let pinned_ok = archived_snap
+        .projects
+        .iter()
+        .find(|p| p.id == last_id)
+        .is_some_and(|p| p.pinned);
+    if archived_meta.title.as_deref() != Some("G21 Search Session Renamed")
+        || archived_meta.archived_at.is_none()
+        || !pinned_ok
+    {
+        return Err(format!(
+            "expected server rename/pin/archive reflected in snapshot, title={:?}, archived={:?}, pinned={pinned_ok}",
+            archived_meta.title, archived_meta.archived_at
+        ));
+    }
+    let archived_excluded = rt
+        .block_on(
+            client.search_transcripts_server(&ServerTranscriptSearchQuery {
+                q: "G21-E2E-MATCH".to_string(),
+                include_archived: Some(false),
+                limit: Some(50),
+                ..Default::default()
+            }),
+        )
+        .map_err(|e| format!("search archived excluded: {e}"))?;
+    if !archived_excluded.hits.is_empty() {
+        return Err(format!(
+            "expected 0 hits with includeArchived=false after archive, got {}",
+            archived_excluded.hits.len()
+        ));
+    }
+    let archived_included = rt
+        .block_on(
+            client.search_transcripts_server(&ServerTranscriptSearchQuery {
+                q: "G21-E2E-MATCH".to_string(),
+                include_archived: Some(true),
+                limit: Some(50),
+                ..Default::default()
+            }),
+        )
+        .map_err(|e| format!("search archived included: {e}"))?;
+    if archived_included.hits.len() != 50 {
+        return Err(format!(
+            "expected 50 hits with includeArchived=true after archive, got {}",
+            archived_included.hits.len()
+        ));
+    }
+
+    let _ = e2e_win.update(cx, |_, window, cx| {
+        modal.update(cx, |m, cx| {
+            m.set_snapshot_context(
+                Vec::new(),
+                HashMap::from([(
+                    session_id.clone(),
+                    SearchSessionMeta {
+                        id: session_id.clone(),
+                        title: archived_meta.title.clone().unwrap_or_default(),
+                        project_id: archived_meta.project_id.clone(),
+                        provider: archived_meta.provider.clone(),
+                        role: archived_meta.role.clone(),
+                        status: format!("{:?}", archived_meta.status).to_lowercase(),
+                        archived: archived_meta.archived_at.is_some(),
+                    },
+                )]),
+                cx,
+            );
+        });
+        window.draw(cx).clear();
+    });
+    let (after_archive_visible, renamed_title) = e2e_win
+        .update(cx, |_, _, cx| {
+            let m = modal.read(cx);
+            (
+                m.visible_hit_count(),
+                m.hit_session_title(&session_id).map(str::to_string),
+            )
+        })
+        .map_err(|e| format!("read post-archive modal state: {e}"))?;
+    if after_archive_visible != 0 || renamed_title.as_deref() != Some("G21 Search Session Renamed")
+    {
+        return Err(format!(
+            "expected stale hits cleared and renamed title applied, got visible={after_archive_visible}, title={renamed_title:?}"
+        ));
+    }
+
+    let _ = super::composer_real_server_journey::http_post_json(
+        &base_url,
+        token,
+        &format!("/api/sessions/{session_id}/unarchive"),
+        &serde_json::json!({}),
+    );
+    let restored_hits = rt
+        .block_on(
+            client.search_transcripts_server(&ServerTranscriptSearchQuery {
+                q: "G21-E2E-MATCH".to_string(),
+                include_archived: Some(false),
+                limit: Some(50),
+                ..Default::default()
+            }),
+        )
+        .map_err(|e| format!("search after unarchive: {e}"))?;
+    if restored_hits.hits.len() != 50 {
+        return Err(format!(
+            "expected 50 hits after unarchive, got {}",
+            restored_hits.hits.len()
+        ));
+    }
+
+    let revoked_client = DeskClient::new(
+        DeskConfig::new(&base_url, "revoked-token-0123456789abcdef0123456789")
+            .map_err(|e| format!("revoked config: {e}"))?,
+    )
+    .map_err(|e| format!("revoked client: {e}"))?;
+    let revoked_err = rt
+        .block_on(
+            revoked_client.search_transcripts_server(&ServerTranscriptSearchQuery {
+                q: "G21-E2E-MATCH".to_string(),
+                include_archived: Some(false),
+                ..Default::default()
+            }),
+        )
+        .expect_err("expected 401/SessionRevoked for revoked token");
+    let revoked_msg = crate::backend::format_transcript_search_error_ko(&revoked_err);
+    if !revoked_msg.contains("인증") && !revoked_msg.contains("철회") {
+        return Err(format!(
+            "unexpected revoked search error message: {revoked_msg}"
+        ));
+    }
+
+    drop(_child_guard);
+    let offline_err = rt
+        .block_on(
+            client.search_transcripts_server(&ServerTranscriptSearchQuery {
+                q: "G21-E2E-MATCH".to_string(),
+                include_archived: Some(false),
+                ..Default::default()
+            }),
+        )
+        .expect_err("expected transport error after server stop");
+    let offline_msg = crate::backend::format_transcript_search_error_ko(&offline_err);
+    if offline_msg == revoked_msg || !offline_msg.contains("연결") {
+        return Err(format!(
+            "expected distinct offline message, got offline={offline_msg:?} vs revoked={revoked_msg:?}"
+        ));
+    }
+    let _ = e2e_win.update(cx, |_, window, cx| {
+        modal.update(cx, |m, cx| {
+            m.on_transport_disconnected(cx);
+        });
+        window.draw(cx).clear();
+    });
+    let (offline_visible, modal_offline_err) = e2e_win
+        .update(cx, |_, _, cx| {
+            let m = modal.read(cx);
+            (m.visible_hit_count(), m.error_message().map(str::to_string))
+        })
+        .map_err(|e| format!("read offline modal state: {e}"))?;
+    if offline_visible != 0 || modal_offline_err.is_none() {
+        return Err(format!(
+            "expected 0 hits and offline error on disconnect, got visible={offline_visible}, err={modal_offline_err:?}"
+        ));
+    }
+
+    let mut restart_cmd = Command::new(&server_bin);
+    restart_cmd
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--version",
+            "0.1.0-g21-e2e-restart",
+        ])
+        .arg("--token-file")
+        .arg(&token_file)
+        .arg("--lock-home")
+        .arg(root.join("lock"))
+        .arg("--data-dir")
+        .arg(root.join("data"))
+        .arg("--migrations-dir")
+        .arg(&migrations_dir)
+        .env("HOME", root.join("home"))
+        .env("AFDESK_HOME", root.join("afdesk-home"))
+        .env("AFDESK_DATA_DIR", root.join("data"))
+        .env("AFDESK_LOCK_HOME", root.join("lock"))
+        .env("AFDESK_TEST", "1")
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+        .env("AFDESK_DISABLE_STORAGE_MAINTENANCE", "1")
+        .env_remove("AGY_HOME")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut restarted = restart_cmd
+        .spawn()
+        .map_err(|e| format!("respawn af-desk-server: {e}"))?;
+    let r_stdout = restarted
+        .stdout
+        .take()
+        .ok_or_else(|| "missing restarted stdout".to_string())?;
+    let mut r_reader = BufReader::new(r_stdout);
+    let mut r_line = String::new();
+    let r_deadline = Instant::now() + Duration::from_secs(15);
+    let restarted_url = loop {
+        r_line.clear();
+        let n = r_reader
+            .read_line(&mut r_line)
+            .map_err(|e| format!("read restarted ready line: {e}"))?;
+        if n == 0 {
+            return Err("restarted af-desk-server exited before ready".to_string());
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(r_line.trim())
+            && v["ready"] == true
+            && let Some(u) = v["url"].as_str()
+        {
+            break u.to_string();
+        }
+        if Instant::now() >= r_deadline {
+            return Err("timed out waiting for restarted af-desk-server".to_string());
+        }
+    };
+    let _restarted_guard = ChildGuard(Some(restarted));
+    let restarted_client = DeskClient::new(
+        DeskConfig::new(&restarted_url, token).map_err(|e| format!("restarted config: {e}"))?,
+    )
+    .map_err(|e| format!("restarted client: {e}"))?;
+    let after_restart = rt
+        .block_on(
+            restarted_client.search_transcripts_server(&ServerTranscriptSearchQuery {
+                q: "G21-E2E-MATCH".to_string(),
+                include_archived: Some(false),
+                limit: Some(50),
+                ..Default::default()
+            }),
+        )
+        .map_err(|e| format!("search after server restart: {e}"))?;
+    if after_restart.hits.len() != 50 || after_restart.next_cursor.is_none() {
+        return Err(format!(
+            "expected 50 hits + next_cursor after server restart, got len={}, cursor={:?}",
+            after_restart.hits.len(),
+            after_restart.next_cursor
+        ));
+    }
+
     let _ = e2e_win.update(cx, |_, window, _| {
         window.remove_window();
     });
     println!(
-        "search_reports_layout: real-server + GPUI pagination E2E passed ({} + {} = {})",
+        "search_reports_layout: real-server + GPUI pagination, jump, delayed child, hidden tool, archive/restore, revoke/offline/restart E2E passed ({} + {} = {})",
         page1.hits.len(),
         page2.hits.len(),
         expected_total

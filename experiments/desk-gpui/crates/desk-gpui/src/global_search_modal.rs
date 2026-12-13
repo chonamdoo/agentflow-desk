@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use desk_protocol::{
     ProviderRegistry, ServerTranscriptSearchHit, ServerTranscriptSearchQuery,
-    ServerTranscriptSearchResponse, highlight_snippet_parts,
+    ServerTranscriptSearchResponse, TranscriptSearchRole, highlight_snippet_parts,
 };
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, ElementInputHandler, Entity,
@@ -59,11 +59,18 @@ pub struct SearchSessionMeta {
 pub type GlobalSearchClickHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type GlobalSearchClickProbe = Rc<RefCell<HashMap<&'static str, GlobalSearchClickHandler>>>;
 
-/// Callbacks triggered by [`GlobalSearchModal`] into the host application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchJumpTarget {
+    pub session_id: String,
+    pub thread_id: String,
+    pub item_id: String,
+    pub anchor_item_id: String,
+}
+
 #[derive(Clone)]
 pub struct GlobalSearchCallbacks {
     pub on_search: Arc<dyn Fn(u64, ServerTranscriptSearchQuery, bool) + Send + Sync>,
-    pub on_jump: Arc<dyn Fn(String, String, String) + Send + Sync>,
+    pub on_jump: Arc<dyn Fn(SearchJumpTarget) + Send + Sync>,
     pub on_close: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -298,8 +305,11 @@ pub struct GlobalSearchModal {
     sessions: HashMap<String, SearchSessionMeta>,
     project_filter: Option<String>,
     provider_filter: Option<String>,
+    role_filter: Option<TranscriptSearchRole>,
+    include_archived: bool,
     kind_filter: Option<String>,
     hits: Vec<ServerTranscriptSearchHit>,
+    hit_row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     executed_query: String,
     next_cursor: Option<String>,
     loading: bool,
@@ -329,8 +339,11 @@ impl GlobalSearchModal {
             sessions: HashMap::new(),
             project_filter: None,
             provider_filter: None,
+            role_filter: None,
+            include_archived: false,
             kind_filter: None,
             hits: Vec::new(),
+            hit_row_bounds: Rc::new(RefCell::new(Vec::new())),
             executed_query: String::new(),
             next_cursor: None,
             loading: false,
@@ -399,6 +412,78 @@ impl GlobalSearchModal {
         self.directory.as_ref().map(|d| d.matches.len())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn selected_index(&self) -> usize {
+        self.selected_index
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn scroll_offset_y(&self) -> f32 {
+        f32::from(self.scroll_handle.offset().y)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn visible_hit_count(&self) -> usize {
+        self.visible_hits().len()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn error_message(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hit_session_title(&self, session_id: &str) -> Option<&str> {
+        self.sessions.get(session_id).map(|s| s.title.as_str())
+    }
+
+    pub fn set_project_filter(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
+        if self.project_filter != project_id {
+            self.project_filter = project_id;
+            self.trigger_search(None, false, cx);
+        }
+    }
+
+    pub fn set_role_filter(&mut self, role: Option<TranscriptSearchRole>, cx: &mut Context<Self>) {
+        if self.role_filter != role {
+            self.role_filter = role;
+            self.trigger_search(None, false, cx);
+        }
+    }
+
+    pub fn set_include_archived(&mut self, include_archived: bool, cx: &mut Context<Self>) {
+        if self.include_archived != include_archived {
+            self.include_archived = include_archived;
+            self.trigger_search(None, false, cx);
+        }
+    }
+
+    pub fn set_provider_filter(&mut self, provider: Option<String>, cx: &mut Context<Self>) {
+        self.provider_filter = provider;
+        self.prune_unavailable_kind_filter();
+        self.selected_index = 0;
+        self.scroll_handle.set_offset(Point::default());
+        cx.notify();
+    }
+
+    pub fn set_kind_filter(&mut self, kind: Option<String>, cx: &mut Context<Self>) {
+        self.kind_filter = kind;
+        self.selected_index = 0;
+        self.scroll_handle.set_offset(Point::default());
+        cx.notify();
+    }
+
+    fn prune_unavailable_kind_filter(&mut self) {
+        let Some(active_kind) = self.kind_filter.as_deref() else {
+            return;
+        };
+        let available =
+            collect_location_counts(&self.hits, &self.sessions, self.provider_filter.as_deref());
+        if !available.iter().any(|(label, _)| *label == active_kind) {
+            self.kind_filter = None;
+        }
+    }
+
     fn leave_directory(&mut self) -> Option<Directory> {
         let mut directory = self.directory.take()?;
         std::mem::swap(&mut self.query_buffer, &mut directory.previous_query);
@@ -410,6 +495,7 @@ impl GlobalSearchModal {
         self.debounce_task = None;
         self.request_gen = self.request_gen.wrapping_add(1);
         self.hits.clear();
+        self.hit_row_bounds.borrow_mut().clear();
         self.executed_query.clear();
         self.next_cursor = None;
         self.loading = false;
@@ -420,6 +506,28 @@ impl GlobalSearchModal {
         self.scroll_handle.set_offset(Point::default());
     }
 
+    pub fn on_transport_disconnected(&mut self, cx: &mut Context<Self>) {
+        if self.directory.is_some() {
+            return;
+        }
+        self.invalidate_results();
+        self.error =
+            Some("Desk 서버에 연결되지 않았습니다. 연결 복구 후 다시 검색해 주세요.".to_string());
+        cx.notify();
+    }
+
+    pub fn on_transport_reconnected(&mut self, cx: &mut Context<Self>) {
+        if self.directory.is_some() {
+            return;
+        }
+        self.error = None;
+        if can_submit_search_query(self.query_buffer.text()) {
+            self.trigger_search(None, false, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn reset_connection(&mut self, cx: &mut Context<Self>) {
         self.leave_directory();
         self.invalidate_results();
@@ -428,6 +536,8 @@ impl GlobalSearchModal {
         self.sessions.clear();
         self.project_filter = None;
         self.provider_filter = None;
+        self.role_filter = None;
+        self.include_archived = false;
         self.set_registry(Default::default());
         cx.notify();
     }
@@ -504,20 +614,37 @@ impl GlobalSearchModal {
         cx: &mut Context<Self>,
     ) {
         let removed_session = self.sessions.keys().any(|id| !sessions.contains_key(id));
+        let archived_changed = self.sessions.iter().any(|(id, prev)| {
+            sessions
+                .get(id)
+                .is_some_and(|next| next.archived != prev.archived)
+        });
+        let had_active_search = self.directory.is_none()
+            && (self.loading
+                || !self.executed_query.is_empty()
+                || !self.hits.is_empty()
+                || self.error.is_some());
         if self.directory.is_some() && self.projects != projects {
             self.close_search();
             (self.callbacks.on_close)();
         }
         self.projects = projects;
         self.sessions = sessions;
-        if removed_session {
+        let mut invalidated = false;
+        if removed_session || archived_changed {
             self.invalidate_results();
+            invalidated = true;
         }
         if let Some(pid) = self.project_filter.as_deref()
             && !self.projects.iter().any(|p| p.id == pid)
         {
             self.project_filter = None;
             self.invalidate_results();
+            invalidated = true;
+        }
+        if invalidated && had_active_search && can_submit_search_query(self.query_buffer.text()) {
+            self.trigger_search(None, false, cx);
+            return;
         }
         cx.notify();
     }
@@ -567,6 +694,13 @@ impl GlobalSearchModal {
                 }
             }
             Err(err) => {
+                self.hits.clear();
+                self.hit_row_bounds.borrow_mut().clear();
+                self.executed_query.clear();
+                self.next_cursor = None;
+                self.selected_index = 0;
+                self.kind_filter = None;
+                self.scroll_handle.set_offset(Point::default());
                 self.error = Some(err);
             }
         }
@@ -630,6 +764,8 @@ impl GlobalSearchModal {
             q,
             project_id: self.project_filter.clone(),
             session_id: None,
+            role: self.role_filter,
+            include_archived: Some(self.include_archived),
             limit: Some(SEARCH_PAGE_LIMIT),
             cursor: effective_cursor,
         };
@@ -647,11 +783,33 @@ impl GlobalSearchModal {
     }
 
     fn jump_to_hit(&self, hit: &ServerTranscriptSearchHit) {
-        (self.callbacks.on_jump)(
-            hit.session_id.clone(),
-            hit.thread_id.clone(),
-            hit.anchor_item_id.clone(),
-        );
+        (self.callbacks.on_jump)(SearchJumpTarget {
+            session_id: hit.session_id.clone(),
+            thread_id: hit.thread_id.clone(),
+            item_id: hit.item_id.clone(),
+            anchor_item_id: hit.anchor_item_id.clone(),
+        });
+    }
+
+    fn reveal_selected_hit(&self) {
+        let bounds_list = self.hit_row_bounds.borrow();
+        let Some(row) = bounds_list.get(self.selected_index).copied() else {
+            return;
+        };
+        let viewport = self.scroll_handle.bounds();
+        if viewport.size.height <= px(0.0) {
+            return;
+        }
+        let delta = if row.top() < viewport.top() {
+            viewport.top() - row.top()
+        } else if row.bottom() > viewport.bottom() {
+            viewport.bottom() - row.bottom()
+        } else {
+            return;
+        };
+        let max_y = self.scroll_handle.max_offset().height.max(px(0.0));
+        let next_y = (self.scroll_handle.offset().y + delta).clamp(-max_y, px(0.0));
+        self.scroll_handle.set_offset(gpui::point(px(0.0), next_y));
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -673,6 +831,8 @@ impl GlobalSearchModal {
                 directory
                     .scroll
                     .scroll_to_item(next, ScrollStrategy::Center);
+            } else {
+                self.reveal_selected_hit();
             }
             cx.notify();
         }
@@ -768,7 +928,10 @@ impl GlobalSearchModal {
             "enter" => {
                 let current_trimmed = self.query_buffer.text().trim();
                 let visible = self.visible_hits();
-                if !visible.is_empty() && current_trimmed == self.executed_query.trim() {
+                if self.error.is_none()
+                    && !visible.is_empty()
+                    && current_trimmed == self.executed_query.trim()
+                {
                     let idx = self.selected_index.min(visible.len().saturating_sub(1));
                     let hit = visible[idx].clone();
                     self.jump_to_hit(&hit);
@@ -1328,6 +1491,8 @@ pub struct GlobalSearchRenderSnapshot<'a> {
     pub sessions: &'a HashMap<String, SearchSessionMeta>,
     pub project_filter: Option<&'a str>,
     pub provider_filter: Option<&'a str>,
+    pub role_filter: Option<TranscriptSearchRole>,
+    pub include_archived: bool,
     pub kind_filter: Option<&'a str>,
     pub hits: &'a [ServerTranscriptSearchHit],
     pub selected_index: usize,
@@ -1504,8 +1669,7 @@ pub fn render_global_search_surface(
     if let Some(m) = modal_entity.clone() {
         proj_all_pill = proj_all_pill.on_click(move |_, _, app| {
             m.update(app, |this, cx| {
-                this.project_filter = None;
-                this.trigger_search(None, false, cx);
+                this.set_project_filter(None, cx);
             });
         });
     }
@@ -1576,8 +1740,7 @@ pub fn render_global_search_surface(
             pill = pill.on_click(move |_, _, app| {
                 let pid = pid.clone();
                 m.update(app, |this, cx| {
-                    this.project_filter = Some(pid);
-                    this.trigger_search(None, false, cx);
+                    this.set_project_filter(Some(pid), cx);
                 });
             });
         }
@@ -1593,9 +1756,7 @@ pub fn render_global_search_surface(
     if let Some(m) = modal_entity.clone() {
         prov_all_pill = prov_all_pill.on_click(move |_, _, app| {
             m.update(app, |this, cx| {
-                this.provider_filter = None;
-                this.selected_index = 0;
-                cx.notify();
+                this.set_provider_filter(None, cx);
             });
         });
     }
@@ -1627,16 +1788,83 @@ pub fn render_global_search_surface(
             pill = pill.on_click(move |_, _, app| {
                 let prov_owned = prov_owned.clone();
                 m.update(app, |this, cx| {
-                    this.provider_filter = Some(prov_owned);
-                    this.selected_index = 0;
-                    cx.notify();
+                    this.set_provider_filter(Some(prov_owned), cx);
                 });
             });
         }
         provider_row = provider_row.child(pill);
     }
 
-    filter_rows = filter_rows.child(project_row).child(provider_row);
+    let mut role_all_pill = render_filter_pill(
+        "global-search-role-all",
+        "전체",
+        snap.role_filter.is_none(),
+        palette,
+    );
+    if let Some(m) = modal_entity.clone() {
+        role_all_pill = role_all_pill.on_click(move |_, _, app| {
+            m.update(app, |this, cx| {
+                this.set_role_filter(None, cx);
+            });
+        });
+    }
+    let mut scope_row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(space::legacy::PX5))
+        .child(
+            div()
+                .text_size(px(type_scale::legacy::T10_5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .whitespace_nowrap()
+                .child("범위"),
+        )
+        .child(role_all_pill);
+    for (id, role, label) in [
+        (
+            "global-search-role-orchestrator",
+            TranscriptSearchRole::Orchestrator,
+            "홈",
+        ),
+        ("global-search-role-pm", TranscriptSearchRole::Pm, "PM"),
+        (
+            "global-search-role-agent",
+            TranscriptSearchRole::Agent,
+            "에이전트",
+        ),
+    ] {
+        let mut pill = render_filter_pill(id, label, snap.role_filter == Some(role), palette);
+        if let Some(m) = modal_entity.clone() {
+            pill = pill.on_click(move |_, _, app| {
+                m.update(app, |this, cx| {
+                    this.set_role_filter(Some(role), cx);
+                });
+            });
+        }
+        scope_row = scope_row.child(pill);
+    }
+    let mut archived_pill = render_filter_pill(
+        "global-search-include-archived",
+        "보관 포함",
+        snap.include_archived,
+        palette,
+    );
+    if let Some(m) = modal_entity.clone() {
+        archived_pill = archived_pill.on_click(move |_, _, app| {
+            m.update(app, |this, cx| {
+                this.set_include_archived(!this.include_archived, cx);
+            });
+        });
+    }
+    scope_row = scope_row.child(archived_pill);
+
+    filter_rows = filter_rows
+        .child(project_row)
+        .child(provider_row)
+        .child(scope_row);
 
     let location_counts = collect_location_counts(snap.hits, snap.sessions, snap.provider_filter);
     if !location_counts.is_empty() {
@@ -1650,9 +1878,7 @@ pub fn render_global_search_surface(
         if let Some(m) = modal_entity.clone() {
             kind_all = kind_all.on_click(move |_, _, app| {
                 m.update(app, |this, cx| {
-                    this.kind_filter = None;
-                    this.selected_index = 0;
-                    cx.notify();
+                    this.set_kind_filter(None, cx);
                 });
             });
         }
@@ -1675,9 +1901,7 @@ pub fn render_global_search_surface(
                 pill = pill.on_click(move |_, _, app| {
                     let target_label = target_label.clone();
                     m.update(app, |this, cx| {
-                        this.kind_filter = Some(target_label);
-                        this.selected_index = 0;
-                        cx.notify();
+                        this.set_kind_filter(Some(target_label), cx);
                     });
                 });
             }
@@ -1795,6 +2019,13 @@ pub fn render_global_search_surface(
                 ),
         );
     } else {
+        let visible_len = visible.len();
+        if let Some(m) = modal_entity.clone() {
+            results_col = results_col.on_children_prepainted(move |children, _, app| {
+                let bounds_slot = Rc::clone(&m.read(app).hit_row_bounds);
+                *bounds_slot.borrow_mut() = children.into_iter().take(visible_len).collect();
+            });
+        }
         for (ix, hit) in visible.iter().enumerate() {
             let hit_owned = (*hit).clone();
             let mut card = render_hit_card(ix, hit, snap, ix == clamped_selected, palette);
@@ -2066,6 +2297,8 @@ impl Render for GlobalSearchModal {
             sessions: &self.sessions,
             project_filter: self.project_filter.as_deref(),
             provider_filter: self.provider_filter.as_deref(),
+            role_filter: self.role_filter,
+            include_archived: self.include_archived,
             kind_filter: self.kind_filter.as_deref(),
             hits: &self.hits,
             selected_index: self.selected_index,
@@ -2077,6 +2310,15 @@ impl Render for GlobalSearchModal {
 
         if let Some(probe) = &self.click_probe {
             let mut map = probe.borrow_mut();
+            let modal_archived = cx.entity().clone();
+            map.insert(
+                "global-search-include-archived",
+                Rc::new(move |_, app| {
+                    modal_archived.update(app, |this, cx| {
+                        this.set_include_archived(!this.include_archived, cx);
+                    });
+                }),
+            );
             if let Some(cursor) = self.next_cursor.clone() {
                 map.insert(
                     "global-search-load-more",
@@ -2272,6 +2514,8 @@ mod tests {
                 sessions: &sessions,
                 project_filter: None,
                 provider_filter: None,
+                role_filter: None,
+                include_archived: false,
                 kind_filter: None,
                 hits: &hits,
                 selected_index: 0,
@@ -2336,6 +2580,8 @@ mod tests {
                 sessions: &sessions,
                 project_filter: None,
                 provider_filter: None,
+                role_filter: None,
+                include_archived: false,
                 kind_filter: None,
                 hits: &hits,
                 selected_index: 0,

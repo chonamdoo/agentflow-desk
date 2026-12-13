@@ -110,9 +110,102 @@ actions!(
 struct SearchJumpAnchor {
     session_id: String,
     thread_id: String,
+    item_id: String,
     anchor_item_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JumpTargetMatch {
+    pub orig_ix: usize,
+    pub item_id: String,
+    pub exact: bool,
+    pub reveals_hidden: bool,
+}
+
+fn find_item_by_id_and_optional_thread(
+    items: &[ThreadItemView],
+    item_thread_ids: &HashMap<String, String>,
+    tid: &str,
+    target_id: &str,
+) -> Option<usize> {
+    if target_id.is_empty() {
+        return None;
+    }
+    let hook_id = format!("hooks-{target_id}");
+    if !tid.is_empty()
+        && let Some(ix) = items.iter().position(|it| {
+            (it.id == target_id || it.id == hook_id)
+                && item_thread_ids.get(&it.id).map(String::as_str) == Some(tid)
+        })
+    {
+        return Some(ix);
+    }
+    items
+        .iter()
+        .position(|it| it.id == target_id || it.id == hook_id)
+}
+
+pub fn resolve_jump_target_index(
+    items: &[ThreadItemView],
+    item_thread_ids: &HashMap<String, String>,
+    target_thread_id: &str,
+    target_item_id: &str,
+    anchor_item_id: &str,
+) -> Option<JumpTargetMatch> {
+    let tid = target_thread_id.trim();
+    let iid = target_item_id.trim();
+    let aid = anchor_item_id.trim();
+
+    if let Some(orig_ix) = find_item_by_id_and_optional_thread(items, item_thread_ids, tid, iid) {
+        let item = &items[orig_ix];
+        return Some(JumpTargetMatch {
+            orig_ix,
+            item_id: item.id.clone(),
+            exact: true,
+            reveals_hidden: !is_visible_thread_item(item),
+        });
+    }
+
+    if !aid.is_empty()
+        && aid != iid
+        && let Some(orig_ix) = find_item_by_id_and_optional_thread(items, item_thread_ids, tid, aid)
+    {
+        let item = &items[orig_ix];
+        return Some(JumpTargetMatch {
+            orig_ix,
+            item_id: item.id.clone(),
+            exact: iid.is_empty(),
+            reveals_hidden: !is_visible_thread_item(item),
+        });
+    }
+
+    if !tid.is_empty() {
+        let orig_ix = items
+            .iter()
+            .position(|it| {
+                is_visible_thread_item(it)
+                    && item_thread_ids.get(&it.id).map(String::as_str) == Some(tid)
+            })
+            .or_else(|| {
+                items
+                    .iter()
+                    .position(|it| item_thread_ids.get(&it.id).map(String::as_str) == Some(tid))
+            });
+        if let Some(orig_ix) = orig_ix {
+            let item = &items[orig_ix];
+            return Some(JumpTargetMatch {
+                orig_ix,
+                item_id: item.id.clone(),
+                exact: iid.is_empty() && aid.is_empty(),
+                reveals_hidden: !is_visible_thread_item(item),
+            });
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
 pub fn find_jump_anchor_row_index(
     items: &[ThreadItemView],
     item_thread_ids: &HashMap<String, String>,
@@ -1837,6 +1930,7 @@ pub struct ThreadPane {
     pub(crate) archive_project_id: Option<String>,
     pub items: Vec<ThreadItemView>,
     pub selected_item_id: Option<String>,
+    revealed_jump_item_id: Option<String>,
     item_thread_ids: HashMap<String, String>,
     pending_jump_anchor: Option<SearchJumpAnchor>,
     expanded_file_records: HashSet<String>,
@@ -2012,6 +2106,7 @@ impl ThreadPane {
             archive_project_id: None,
             items: Vec::new(),
             selected_item_id: None,
+            revealed_jump_item_id: None,
             item_thread_ids: HashMap::new(),
             pending_jump_anchor: None,
             expanded_file_records: HashSet::new(),
@@ -3682,6 +3777,14 @@ impl ThreadPane {
             self.reset_transcript_search();
             self.list_state.reset(0);
             self.selected_item_id = None;
+            self.revealed_jump_item_id = None;
+            if self
+                .pending_jump_anchor
+                .as_ref()
+                .is_some_and(|a| a.session_id != sid)
+            {
+                self.pending_jump_anchor = None;
+            }
             self.context_menu = None;
             self.model_picker.close();
             self.text_selection.borrow_mut().clear();
@@ -3813,7 +3916,7 @@ impl ThreadPane {
         if let Some(ix) = self
             .items
             .iter()
-            .filter(|item| is_visible_thread_item(item))
+            .filter(|item| self.is_row_visible(item))
             .position(|item| item.id == id)
         {
             self.list_state.splice(ix..ix + 1, 1);
@@ -3834,9 +3937,37 @@ impl ThreadPane {
         (self.active_list_state(), self.unread_message_id.as_deref())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn revealed_jump_item_id(&self) -> Option<&str> {
+        self.revealed_jump_item_id.as_deref()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_pending_jump(&self) -> bool {
+        self.pending_jump_anchor.is_some()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn visible_row_ids(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|item| self.is_row_visible(item))
+            .map(|item| item.id.clone())
+            .collect()
+    }
+
     pub fn set_items(&mut self, sid: String, items: Vec<ThreadItemView>) {
         let was_same_session = self.displayed_session_id.as_deref() == Some(sid.as_str());
         let items_changed = self.items != items;
+        let prev_revealed = self.revealed_jump_item_id.clone();
+        let next_revealed = if was_same_session {
+            prev_revealed
+                .as_ref()
+                .filter(|id| items.iter().any(|item| &item.id == *id))
+                .cloned()
+        } else {
+            None
+        };
         if !was_same_session {
             self.expanded_file_records.clear();
             self.unread_message_id = None;
@@ -3882,17 +4013,20 @@ impl ThreadPane {
                     .or_else(|| first_appended_message(&self.items, &items))
                     .map(|item| item.id.clone());
             }
-            if items_changed {
+            if items_changed || prev_revealed != next_revealed {
                 update_thread_list(
                     &self.list_state,
                     self.items
                         .iter()
-                        .filter(|item| is_visible_thread_item(item)),
-                    items.iter().filter(|item| is_visible_thread_item(item)),
+                        .filter(|item| is_row_visible_for(item, prev_revealed.as_deref())),
+                    items
+                        .iter()
+                        .filter(|item| is_row_visible_for(item, next_revealed.as_deref())),
                 );
             }
         }
         self.displayed_session_id = Some(sid);
+        self.revealed_jump_item_id = next_revealed;
         self.items = items;
         if self.working_last_prompt.is_none()
             && self.working_last_attachments.is_empty()
@@ -3947,11 +4081,13 @@ impl ThreadPane {
         &mut self,
         session_id: String,
         thread_id: String,
+        item_id: String,
         anchor_item_id: String,
     ) -> Option<usize> {
         self.pending_jump_anchor = Some(SearchJumpAnchor {
             session_id: session_id.clone(),
             thread_id,
+            item_id,
             anchor_item_id,
         });
         if self.displayed_session_id.as_deref() == Some(session_id.as_str()) {
@@ -3962,25 +4098,35 @@ impl ThreadPane {
     }
 
     fn apply_pending_jump_anchor(&mut self) -> Option<usize> {
-        let matches_session = self
-            .pending_jump_anchor
-            .as_ref()
-            .is_some_and(|a| self.displayed_session_id.as_deref() == Some(a.session_id.as_str()));
-        if !matches_session {
+        let anchor = self.pending_jump_anchor.as_ref()?.clone();
+        if self.displayed_session_id.as_deref() != Some(anchor.session_id.as_str()) {
             return None;
         }
-        let anchor = self.pending_jump_anchor.take()?;
-        let (visible_ix, matched_id) = find_jump_anchor_row_index(
+        let found = resolve_jump_target_index(
             &self.items,
             &self.item_thread_ids,
             &anchor.thread_id,
+            &anchor.item_id,
             &anchor.anchor_item_id,
         )?;
+        let prev_revealed = self.revealed_jump_item_id.clone();
+        self.revealed_jump_item_id = found.reveals_hidden.then(|| found.item_id.clone());
         if self.search_open {
             self.reset_transcript_search();
         }
-        self.selected_item_id = Some(matched_id);
+        if prev_revealed != self.revealed_jump_item_id {
+            self.list_state.reset(self.visible_item_count());
+        }
+        let visible_ix = self.items[..=found.orig_ix]
+            .iter()
+            .filter(|item| self.is_row_visible(item))
+            .count()
+            .checked_sub(1)?;
+        self.selected_item_id = Some(found.item_id);
         self.list_state.scroll_to_reveal_item(visible_ix);
+        if found.exact {
+            self.pending_jump_anchor = None;
+        }
         Some(visible_ix)
     }
 
@@ -4008,8 +4154,10 @@ impl ThreadPane {
             self.expanded_file_records.insert(id.to_owned());
         }
         if self.is_search_filtering() {
-            // The full transcript shares expansion state, not the search viewport's indices.
-            let ix = visible_thread_item_count(&self.items[..orig_ix]);
+            let ix = self.items[..orig_ix]
+                .iter()
+                .filter(|item| self.is_row_visible(item))
+                .count();
             let anchor = self.list_state.logical_scroll_top();
             self.list_state.splice(ix..ix + 1, 1);
             if anchor.item_ix == ix {
@@ -4038,11 +4186,18 @@ impl ThreadPane {
         self.search_list_state.as_ref().unwrap_or(&self.list_state)
     }
 
+    fn is_row_visible(&self, item: &ThreadItemView) -> bool {
+        is_row_visible_for(item, self.revealed_jump_item_id.as_deref())
+    }
+
     fn visible_item_count(&self) -> usize {
         if self.is_search_filtering() {
             self.search_match_indices.len()
         } else {
-            visible_thread_item_count(&self.items)
+            self.items
+                .iter()
+                .filter(|item| self.is_row_visible(item))
+                .count()
         }
     }
 
@@ -4050,9 +4205,13 @@ impl ThreadPane {
         if self.is_search_filtering() {
             let orig_ix = *self.search_match_indices.get(visible_ix)?;
             let item = self.items.get(orig_ix)?;
-            is_visible_thread_item(item).then_some((orig_ix, item))
+            self.is_row_visible(item).then_some((orig_ix, item))
         } else {
-            visible_thread_item_at(&self.items, visible_ix)
+            self.items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| self.is_row_visible(item))
+                .nth(visible_ix)
         }
     }
 
@@ -6723,6 +6882,11 @@ impl Render for ThreadPane {
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.selected_item_id = None;
+                                                    this.pending_jump_anchor = None;
+                                                    if this.revealed_jump_item_id.take().is_some() {
+                                                        this.list_state
+                                                            .reset(this.visible_item_count());
+                                                    }
                                                     cx.notify();
                                                 }))
                                                 .child("닫기"),
@@ -7658,7 +7822,21 @@ fn render_thread_item(
             streaming_md_cache,
             evidence_row,
         ),
-        ThreadRoleKind::HookSummary => div().into_any_element(),
+        ThreadRoleKind::HookSummary => {
+            if is_selected {
+                render_other_row(
+                    ix,
+                    item,
+                    is_selected,
+                    palette,
+                    selection,
+                    focus_handle,
+                    pane,
+                )
+            } else {
+                div().into_any_element()
+            }
+        }
         ThreadRoleKind::Tool => render_tool_row(
             ix,
             item,
@@ -8282,6 +8460,10 @@ fn is_visible_thread_item(item: &ThreadItemView) -> bool {
     )
 }
 
+fn is_row_visible_for(item: &ThreadItemView, revealed_jump_item_id: Option<&str>) -> bool {
+    is_visible_thread_item(item) || revealed_jump_item_id == Some(item.id.as_str())
+}
+
 fn visible_thread_item_count(items: &[ThreadItemView]) -> usize {
     items
         .iter()
@@ -8289,6 +8471,7 @@ fn visible_thread_item_count(items: &[ThreadItemView]) -> usize {
         .count()
 }
 
+#[cfg(test)]
 fn visible_thread_item_at(
     items: &[ThreadItemView],
     visible_ix: usize,
@@ -8588,6 +8771,7 @@ fn render_tool_row(
         })
         .on_click(move |_, _, cx| {
             pane.update(cx, |this, cx| {
+                this.pending_jump_anchor = None;
                 this.selected_item_id =
                     if this.selected_item_id.as_deref() == Some(item_id.as_str()) {
                         None
@@ -12378,6 +12562,121 @@ mod tests {
             find_jump_anchor_row_index(&items, &thread_ids, "thr-missing", "missing"),
             None
         );
+    }
+
+    #[test]
+    fn resolve_jump_target_distinguishes_sibling_children_and_hidden_tool_rows() {
+        let items = vec![
+            ThreadItemView {
+                id: "root-user".to_string(),
+                badge: "나".to_string(),
+                role_kind: ThreadRoleKind::User,
+                body: "run subagent".to_string(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+            ThreadItemView {
+                id: "parent-subagent".to_string(),
+                badge: "하위 작업".to_string(),
+                role_kind: ThreadRoleKind::Tool,
+                body: "subagent call".to_string(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+            ThreadItemView {
+                id: "child-msg-1".to_string(),
+                badge: "에이전트".to_string(),
+                role_kind: ThreadRoleKind::Assistant,
+                body: "first child hit".to_string(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+            ThreadItemView {
+                id: "child-tool-1".to_string(),
+                badge: "명령 실행".to_string(),
+                role_kind: ThreadRoleKind::Tool,
+                body: "cargo test --locked".to_string(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+            ThreadItemView {
+                id: "child-msg-2".to_string(),
+                badge: "에이전트".to_string(),
+                role_kind: ThreadRoleKind::Assistant,
+                body: "second child hit".to_string(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+        ];
+        let thread_ids = HashMap::from([
+            ("root-user".to_string(), "thr-root".to_string()),
+            ("parent-subagent".to_string(), "thr-root".to_string()),
+            ("child-msg-1".to_string(), "thr-child".to_string()),
+            ("child-tool-1".to_string(), "thr-child".to_string()),
+            ("child-msg-2".to_string(), "thr-child".to_string()),
+        ]);
+
+        let first = resolve_jump_target_index(
+            &items,
+            &thread_ids,
+            "thr-child",
+            "child-msg-1",
+            "parent-subagent",
+        )
+        .expect("first child match");
+        assert_eq!(first.orig_ix, 2);
+        assert_eq!(first.item_id, "child-msg-1");
+        assert!(first.exact);
+        assert!(!first.reveals_hidden);
+
+        let second = resolve_jump_target_index(
+            &items,
+            &thread_ids,
+            "thr-child",
+            "child-msg-2",
+            "parent-subagent",
+        )
+        .expect("second child match");
+        assert_eq!(second.orig_ix, 4);
+        assert_eq!(second.item_id, "child-msg-2");
+        assert!(second.exact);
+        assert!(!second.reveals_hidden);
+
+        let hidden_tool = resolve_jump_target_index(
+            &items,
+            &thread_ids,
+            "thr-child",
+            "child-tool-1",
+            "parent-subagent",
+        )
+        .expect("hidden tool match");
+        assert_eq!(hidden_tool.orig_ix, 3);
+        assert_eq!(hidden_tool.item_id, "child-tool-1");
+        assert!(hidden_tool.exact);
+        assert!(hidden_tool.reveals_hidden);
+
+        let pending_fallback = resolve_jump_target_index(
+            &items[..2],
+            &thread_ids,
+            "thr-child",
+            "child-msg-2",
+            "parent-subagent",
+        )
+        .expect("fallback before child arrives");
+        assert_eq!(pending_fallback.orig_ix, 1);
+        assert_eq!(pending_fallback.item_id, "parent-subagent");
+        assert!(!pending_fallback.exact);
+        assert!(pending_fallback.reveals_hidden);
     }
 
     #[test]

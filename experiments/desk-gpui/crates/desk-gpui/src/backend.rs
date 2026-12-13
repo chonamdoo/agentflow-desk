@@ -255,6 +255,7 @@ pub enum BackendMsg {
     JumpToSearchHit {
         session_id: String,
         thread_id: String,
+        item_id: String,
         anchor_item_id: String,
     },
     SelectProject(String),
@@ -6266,7 +6267,9 @@ impl BackendController {
             let _ = self.ui_tx.try_send(BackendMsg::TranscriptSearchLoaded {
                 request_gen,
                 append,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err(
+                    "Desk 서버에 연결되지 않았습니다. 연결 복구 후 다시 검색해 주세요.".to_string(),
+                ),
             });
             return;
         };
@@ -6275,7 +6278,7 @@ impl BackendController {
             let res = client
                 .search_transcripts_server(&query)
                 .await
-                .map_err(|err| err.to_string());
+                .map_err(|err| format_transcript_search_error_ko(&err));
             let _ = tx
                 .send(BackendMsg::TranscriptSearchLoaded {
                     request_gen,
@@ -9135,6 +9138,23 @@ fn format_archive_session_error(err: &DeskError) -> String {
             format!("대화를 삭제하지 못했습니다 (HTTP {status}).")
         }
         _ => "대화를 삭제하지 못했습니다.".to_string(),
+    }
+}
+
+pub fn format_transcript_search_error_ko(err: &DeskError) -> String {
+    match err {
+        DeskError::SessionRevoked
+        | DeskError::HttpStatus {
+            status: 401 | 403, ..
+        } => "인증이 만료되었거나 기기 권한이 철회되었습니다. 다시 연결해 주세요.".to_string(),
+        DeskError::Transport(_) => {
+            "Desk 서버에 연결되지 않았습니다. 연결 복구 후 다시 검색해 주세요.".to_string()
+        }
+        DeskError::HttpStatus { status, .. } => {
+            format!("대화 검색 요청을 처리하지 못했습니다 (HTTP {status}).")
+        }
+        DeskError::InvalidConfig(_) => "검색 조건을 확인해 주세요.".to_string(),
+        _ => err.to_string(),
     }
 }
 

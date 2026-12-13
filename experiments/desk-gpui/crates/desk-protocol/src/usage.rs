@@ -5,7 +5,7 @@ use url::Url;
 
 use crate::client::{DeskClient, decode_json_response};
 use crate::error::DeskError;
-use crate::search::SnippetPart;
+use crate::search::{SnippetPart, TranscriptSearchRole};
 
 fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -52,6 +52,8 @@ pub struct ServerTranscriptSearchQuery {
     pub q: String,
     pub project_id: Option<String>,
     pub session_id: Option<String>,
+    pub role: Option<TranscriptSearchRole>,
+    pub include_archived: Option<bool>,
     pub limit: Option<u32>,
     pub cursor: Option<String>,
 }
@@ -112,6 +114,15 @@ impl ServerTranscriptSearchQuery {
             .filter(|s| !s.is_empty())
         {
             pairs.append_pair("sessionId", session_id);
+        }
+        if let Some(role) = self.role {
+            pairs.append_pair("role", role.as_str());
+        }
+        if let Some(include_archived) = self.include_archived {
+            pairs.append_pair(
+                "includeArchived",
+                if include_archived { "true" } else { "false" },
+            );
         }
         if let Some(limit) = self.limit {
             pairs.append_pair("limit", &limit.to_string());
@@ -1227,6 +1238,8 @@ mod tests {
                 q: "panic".to_string(),
                 project_id: Some("p-1".to_string()),
                 session_id: None,
+                role: Some(TranscriptSearchRole::Pm),
+                include_archived: Some(false),
                 limit: Some(25),
                 cursor: None,
             })
@@ -1234,12 +1247,9 @@ mod tests {
             .unwrap();
         assert_eq!(found.hits.len(), 1);
         assert!(found.hits[0].snippet_parts[1].is_match);
-        assert!(
-            search_rx
-                .await
-                .unwrap()
-                .starts_with("GET /api/search/transcripts?q=panic&projectId=p-1&limit=25 ")
-        );
+        assert!(search_rx.await.unwrap().starts_with(
+            "GET /api/search/transcripts?q=panic&projectId=p-1&role=pm&includeArchived=false&limit=25 "
+        ));
 
         let (tz_sess_url, tz_sess_rx) = spawn_one_shot_server(
             "application/json",

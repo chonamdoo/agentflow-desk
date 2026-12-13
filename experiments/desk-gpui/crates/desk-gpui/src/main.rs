@@ -4813,12 +4813,13 @@ impl DeskApp {
                     on_search: Arc::new(move |request_gen, query, append| {
                         backend_search.search_transcripts(request_gen, query, append);
                     }),
-                    on_jump: Arc::new(move |session_id, thread_id, anchor_item_id| {
+                    on_jump: Arc::new(move |target| {
                         let _ = search_jump_close_tx.try_send(BackendMsg::CloseGlobalSearchModal);
                         let _ = search_jump_tx.try_send(BackendMsg::JumpToSearchHit {
-                            session_id,
-                            thread_id,
-                            anchor_item_id,
+                            session_id: target.session_id,
+                            thread_id: target.thread_id,
+                            item_id: target.item_id,
+                            anchor_item_id: target.anchor_item_id,
                         });
                     }),
                     on_close: Arc::new(move || {
@@ -7042,6 +7043,10 @@ impl DeskApp {
                             {
                                 self.backend.load_room(active_rid);
                             }
+                            if self.show_global_search_modal {
+                                self.global_search_modal
+                                    .update(cx, |modal, cx| modal.on_transport_reconnected(cx));
+                            }
                         }
                     }
                     ConnectionState::Disconnected => {
@@ -7053,6 +7058,8 @@ impl DeskApp {
                             .update(cx, |control, cx| control.lost_transport(cx));
                         self.bots_pane
                             .update(cx, |pane, _| pane.reset_chat_streams());
+                        self.global_search_modal
+                            .update(cx, |modal, cx| modal.on_transport_disconnected(cx));
                         self.mobile_pairing_view.update(cx, |view, cx| {
                             view.on_connection_generation_changed(cx);
                         });
@@ -7675,10 +7682,16 @@ impl DeskApp {
             BackendMsg::JumpToSearchHit {
                 session_id,
                 thread_id,
+                item_id,
                 anchor_item_id,
             } => {
                 self.thread_pane.update(cx, |pane, _| {
-                    pane.request_jump_to_item(session_id.clone(), thread_id, anchor_item_id);
+                    pane.request_jump_to_item(
+                        session_id.clone(),
+                        thread_id,
+                        item_id,
+                        anchor_item_id,
+                    );
                 });
                 let _ = self
                     .backend

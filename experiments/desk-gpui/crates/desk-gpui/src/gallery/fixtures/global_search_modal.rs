@@ -201,6 +201,8 @@ fn surface_view(fx: &mut FixtureCx, case: SearchCase<'_>) -> GalleryView {
             sessions: &sessions,
             project_filter: None,
             provider_filter: None,
+            role_filter: None,
+            include_archived: false,
             kind_filter: None,
             hits: &hits,
             selected_index: 0,
