@@ -277,7 +277,7 @@ const BOT_SELECT: &str = "SELECT bot_id, slug, display_name, kind, role, soul_sh
         (SELECT value FROM desk_flags WHERE key = 'bot_pref:' || bot_id)
     ) FROM bots";
 
-fn bot_execution_mode(raw: Option<&str>) -> &'static str {
+pub(crate) fn bot_execution_mode(raw: Option<&str>) -> &'static str {
     match raw {
         Some(REWRITE_AND_EXECUTE) => REWRITE_AND_EXECUTE,
         _ => SINGLE_PASS,
@@ -2554,7 +2554,7 @@ fn collect_mcp_entries_from_json(
     }
 }
 
-fn resolve_effective_routine_deep_drill(meta: &Value, bot_exec_mode: &str) -> bool {
+pub(crate) fn resolve_effective_routine_deep_drill(meta: &Value, bot_exec_mode: &str) -> bool {
     if let Some(explicit) = meta.get("deepDrill").and_then(Value::as_bool) {
         return explicit;
     }

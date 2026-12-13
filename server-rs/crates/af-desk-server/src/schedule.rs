@@ -2759,6 +2759,7 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                     "domain": "custom",
                     "routineId": resolved_rid,
                     "prompt": prompt,
+                    "deepDrill": deep_drill,
                     "overlapPolicy": overlap_policy,
                     "workflowId": workflow_id,
                     "triggerSource": source_owned,
@@ -2838,8 +2839,9 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
         .unwrap_or_default()
         .to_string();
     let initially_queued = run.get("state").and_then(Value::as_str) == Some("QUEUED");
-    if !run_id.is_empty() {
-        let active_guard = ActiveRoutineRunGuard::register(&runtime.state, &run_id);
+    if !run_id.is_empty()
+        && let Some(active_guard) = ActiveRoutineRunGuard::try_register(&runtime.state, &run_id)
+    {
         tokio::spawn(execute_dispatched_routine_run(
             DispatchedRoutineRun {
                 runtime,
@@ -3005,16 +3007,16 @@ struct ActiveRoutineRunGuard {
 }
 
 impl ActiveRoutineRunGuard {
-    fn register(state: &Arc<crate::routes_batch3::Batch3State>, run_id: &str) -> Self {
-        state
+    fn try_register(state: &Arc<crate::routes_batch3::Batch3State>, run_id: &str) -> Option<Self> {
+        let inserted = state
             .active_routine_run_ids
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(run_id.to_string());
-        Self {
+        inserted.then(|| Self {
             state: Arc::clone(state),
             run_id: run_id.to_string(),
-        }
+        })
     }
 }
 
@@ -3173,6 +3175,9 @@ pub async fn run_routine_scheduler_tick(
     routine_queue_notify().notify_waiters();
     scheduler_state.host_mode = runtime.state.current_host_mode();
     let initial_epoch = power.current_epoch();
+    if *shutdown_rx.borrow() {
+        return;
+    }
     let live_ids: std::collections::HashSet<String> = runtime
         .state
         .active_routine_run_ids
@@ -3181,34 +3186,85 @@ pub async fn run_routine_scheduler_tick(
         .clone();
     let promo_db = Arc::clone(&runtime.db);
     let promo_host_mode = scheduler_state.host_mode;
-    if let Ok(Ok(promoted_runs)) = tokio::task::spawn_blocking(move || {
+    if let Ok(Ok(ready_runs)) = tokio::task::spawn_blocking(move || {
         if crate::policy_shadow::enforce_stop_policy(&promo_db, promo_host_mode, false, false)
             .is_err()
         {
             return Ok(Vec::new());
         }
-        promo_db.promote_ready_queued_routine_runs_excluding(&live_ids)
+        promo_db.list_ready_queued_routine_runs_excluding(&live_ids)
     })
     .await
     {
-        for promoted in promoted_runs {
-            let Some(run_id) = promoted.get("runId").and_then(Value::as_str) else {
+        for candidate in ready_runs {
+            let Some(run_id) = candidate.get("runId").and_then(Value::as_str) else {
                 continue;
             };
-            let Some(bot_id) = promoted.get("botId").and_then(Value::as_str) else {
+            let Some(bot_id) = candidate.get("botId").and_then(Value::as_str) else {
                 continue;
             };
-            let Some(routine_id) = promoted.get("routineId").and_then(Value::as_str) else {
+            let Some(routine_id) = candidate.get("routineId").and_then(Value::as_str) else {
                 continue;
             };
-            let meta = promoted.get("meta").cloned().unwrap_or_else(|| json!({}));
-            let prompt = resolve_routine_prompt(routine_id, &meta);
-            let deep_drill = meta
+            let meta = candidate.get("meta").cloned().unwrap_or_else(|| json!({}));
+            let critical = extract_routine_critical(&candidate, &meta);
+            let quiet_hours = normalize_quiet_hours(meta.get("quietHours")).ok().flatten();
+            let default_offset =
+                resolve_timezone_offset(meta.get("timezone").and_then(Value::as_str), 0);
+            if !critical
+                && quiet_hours
+                    .as_ref()
+                    .is_some_and(|qh| slot_in_quiet_hours(tick_now, qh, default_offset))
+            {
+                continue;
+            }
+            power_gate.refresh().await;
+            let current_power = power_gate.power();
+            if *shutdown_rx.borrow()
+                || !current_power.check_full_wake()
+                || current_power.current_epoch() != initial_epoch
+            {
+                break;
+            }
+            let reason = format!("routine:{bot_id}:{routine_id}");
+            let Ok(lease) = current_power.begin_run(&reason) else {
+                break;
+            };
+            let Some(active_guard) = ActiveRoutineRunGuard::try_register(&runtime.state, run_id)
+            else {
+                drop(lease);
+                continue;
+            };
+            let p_bid = bot_id.to_string();
+            let p_rid = routine_id.to_string();
+            let p_run_id = run_id.to_string();
+            let promoted_ok = run_db(&runtime.db, move |db| {
+                db.try_promote_queued_bot_run(&p_bid, &p_rid, &p_run_id)
+            })
+            .await;
+            if !matches!(promoted_ok, Ok(true)) {
+                drop(active_guard);
+                drop(lease);
+                continue;
+            }
+            sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+            let prompt = candidate
+                .get("queuedPrompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| resolve_routine_prompt(routine_id, &meta));
+            let deep_drill = candidate
                 .get("deepDrill")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let workflow_id = extract_workflow_id(&meta);
-            let workflow_run_id = promoted
+            let workflow_id = candidate
+                .get("queuedWorkflowId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .or_else(|| extract_workflow_id(&meta));
+            let workflow_run_id = candidate
                 .get("workflowRunId")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
@@ -3218,7 +3274,6 @@ pub async fn run_routine_scheduler_tick(
                 realtime: Arc::clone(&runtime.realtime),
                 data_dir: runtime.data_dir.clone(),
             };
-            let active_guard = ActiveRoutineRunGuard::register(&runtime.state, run_id);
             tokio::spawn(execute_dispatched_routine_run(
                 DispatchedRoutineRun {
                     runtime: rt,
@@ -3230,7 +3285,7 @@ pub async fn run_routine_scheduler_tick(
                     workflow_id,
                     workflow_run_id,
                     initially_queued: false,
-                    gate: None,
+                    gate: Some(BeforeDeliveryGate::new(Arc::clone(power_gate), lease)),
                 },
                 active_guard,
             ));
@@ -3381,11 +3436,6 @@ pub fn spawn_routine_scheduler(
         data_dir,
     };
     tokio::spawn(async move {
-        let boot_db = Arc::clone(&runtime.db);
-        let _ = tokio::task::spawn_blocking(move || {
-            boot_db.reconcile_orphaned_bot_routine_runs_on_boot()
-        })
-        .await;
         let mut sched_state = RoutineSchedulerState::new(now_millis());
         let mut last_worktree_cleanup_ms = now_millis();
         let mut ticker = tokio::time::interval(Duration::from_secs(SCHEDULER_TICK_SECS));
@@ -3411,7 +3461,14 @@ pub fn spawn_routine_scheduler(
                     }
                     match ev_res {
                         Ok(ev) => {
-                            if matches!(ev.event_type.as_str(), "bot.chat.message" | "bot.routine.updated") {
+                            if matches!(
+                                ev.event_type.as_str(),
+                                "bot.chat.message"
+                                    | "bot.routine.updated"
+                                    | "bot.updated"
+                                    | "bots.estop.updated"
+                                    | "estop.cleared"
+                            ) {
                                 run_routine_scheduler_tick(&runtime, &power_gate, &mut sched_state, now_millis(), &shutdown_rx).await;
                             } else if matches!(ev.event_type.as_str(), "bot.run.completed" | "bot.run.failed" | "bot.run.cancelled") {
                                 routine_queue_notify().notify_waiters();
@@ -5021,7 +5078,7 @@ mod tests {
         db.patch_bot_routine(&bot_id, "rt-pause-cancel", &json!({ "paused": true }))
             .expect("pause routine");
 
-        let guard1 = ActiveRoutineRunGuard::register(&state, &r2_id);
+        let guard1 = ActiveRoutineRunGuard::try_register(&state, &r2_id).expect("register guard1");
         execute_dispatched_routine_run(
             DispatchedRoutineRun {
                 runtime: BotChatRuntime {
@@ -5068,7 +5125,7 @@ mod tests {
         assert_eq!(fake.stats().active_holds, 1);
         db.archive_bot(&bot_id).expect("archive bot");
 
-        let guard2 = ActiveRoutineRunGuard::register(&state, &r3_id);
+        let guard2 = ActiveRoutineRunGuard::try_register(&state, &r3_id).expect("register guard2");
         let wait_fut = execute_dispatched_routine_run(
             DispatchedRoutineRun {
                 runtime: BotChatRuntime {

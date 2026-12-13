@@ -469,6 +469,7 @@ impl ServerState {
                     opened.recover_pm_swarm_slices_on_restart()?;
                     let _ = opened.reconcile_orphaned_bot_messages_on_boot()?;
                     let _ = opened.reconcile_orphaned_rooms_on_boot()?;
+                    let _ = opened.reconcile_orphaned_bot_routine_runs_on_boot()?;
                     let _ = opened.revoke_all_session_work_items_tokens()?;
                     crate::policy_shadow::log_provider_policy_seed(
                         "boot",

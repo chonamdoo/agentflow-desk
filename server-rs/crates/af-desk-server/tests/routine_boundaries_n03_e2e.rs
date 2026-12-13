@@ -439,3 +439,379 @@ async fn n03_c19_stop_prevents_restart_bypass_and_explicit_resume_recovers_queue
     srv1.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn n03_r2_boot_reconcile_voids_approvals_trigger_pause_quiet_hours_deep_drill_and_prompt_override_recovery()
+ {
+    let root = temp_dir("r2-recovery-hardening");
+    let captured_prompt = root.join("captured-args.log");
+    let fake_cli = root.join("fake-codex-n03-r2.sh");
+    write_fake_cli(
+        &fake_cli,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf '%s\\n' \"$@\" >> \"{}\"\n\
+             if printf '%s' \"$*\" | grep -q '<rewritten_prompt>'; then\n\
+               printf '%s\\n' '{{\"thread_id\":\"n03-r2-p1\",\"last_agent_message\":\"<rewritten_prompt>OVERRIDE_REWRITTEN_P2</rewritten_prompt>\"}}'\n\
+             else\n\
+               printf '%s\\n' '{{\"thread_id\":\"n03-r2-p2\",\"last_agent_message\":\"n03 r2 done\"}}'\n\
+             fi\n",
+            captured_prompt.display()
+        ),
+    );
+
+    let db_path = root.join("data").join("agentflow.db");
+    fs::create_dir_all(root.join("data")).expect("data dir");
+    let seed_db = DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir()))
+        .expect("open seed db");
+
+    let bot = seed_db
+        .create_bot(&json!({
+            "slug": "n03-r2-bot",
+            "displayName": "N03 R2 Bot",
+            "role": "assistant",
+            "executionMode": "rewrite_and_execute",
+            "agentHarness": "codex"
+        }))
+        .expect("create bot");
+    let bot_id = bot["botId"].as_str().expect("botId").to_string();
+
+    seed_db
+        .create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-r2-override",
+                "title": "재개 입력 보존",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "timezone": "UTC",
+                "overlapPolicy": "queue",
+                "paused": false,
+                "promptMd": "ORIGINAL_TEMPLATE_PROMPT"
+            }),
+        )
+        .expect("create routine");
+
+    let active = seed_db
+        .create_bot_run(
+            &bot_id,
+            &json!({
+                "domain": "custom",
+                "routineId": "rt-r2-override",
+                "overlapPolicy": "queue",
+                "prompt": "active orphan run"
+            }),
+        )
+        .expect("create active");
+    let active_id = active["runId"].as_str().expect("active id").to_string();
+
+    let now = af_desk_db::write::now_millis();
+    seed_db
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE bot_runs SET state = 'WAITING_APPROVAL' WHERE run_id = ?1",
+                af_desk_db::rusqlite::params![active_id],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_approvals (approval_id, bot_id, run_id, action_id, action_class, \
+                 reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at) \
+                 VALUES ('appr-orphan-1', ?1, ?2, 'act-1', 'write_external', 0, 1, \
+                 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 'pending', ?3, ?4)",
+                af_desk_db::rusqlite::params![bot_id, active_id, now, now + 60_000],
+            )?;
+            Ok(())
+        })
+        .expect("seed waiting approval and orphan approval");
+
+    let queued = seed_db
+        .create_bot_run(
+            &bot_id,
+            &json!({
+                "domain": "custom",
+                "routineId": "rt-r2-override",
+                "overlapPolicy": "queue",
+                "prompt": "OVERRIDE_PROMPT_PRESERVED_C19",
+                "triggerSource": "manual"
+            }),
+        )
+        .expect("create queued override run");
+    assert_eq!(queued["state"], "QUEUED");
+    let queued_id = queued["runId"].as_str().expect("queued id").to_string();
+
+    seed_db
+        .patch_bot_routine(
+            &bot_id,
+            "rt-r2-override",
+            &json!({ "promptMd": "MUTATED_TEMPLATE_AFTER_QUEUE" }),
+        )
+        .expect("mutate template while queued");
+
+    seed_db
+        .create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-r2-trigger-paused",
+                "title": "트리거 일시정지 경계",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "timezone": "UTC",
+                "overlapPolicy": "queue",
+                "paused": false,
+                "promptMd": "TRIGGER_PAUSED_TEMPLATE"
+            }),
+        )
+        .expect("create trigger paused routine");
+    let tp_queued = seed_db
+        .create_bot_run(
+            &bot_id,
+            &json!({
+                "domain": "custom",
+                "routineId": "rt-r2-trigger-paused",
+                "state": "QUEUED",
+                "prompt": "TRIGGER_PAUSED_OVERRIDE_PROMPT"
+            }),
+        )
+        .expect("create queued trigger paused run");
+    assert_eq!(tp_queued["state"], "QUEUED");
+    let tp_queued_id = tp_queued["runId"]
+        .as_str()
+        .expect("tp queued id")
+        .to_string();
+
+    let paused_rows = seed_db
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE trigger_routine_state SET state = 'paused' \
+                 WHERE bot_id = ?1 AND routine_id IN (?2, ?3)",
+                af_desk_db::rusqlite::params![
+                    bot_id,
+                    "rt-r2-trigger-paused",
+                    format!("{bot_id}:rt-r2-trigger-paused")
+                ],
+            )
+            .map_err(af_desk_db::DbError::from)
+        })
+        .expect("pause trigger_routine_state directly");
+    assert_eq!(paused_rows, 1);
+
+    let blocked_ready = seed_db
+        .list_ready_queued_routine_runs_excluding(&std::collections::HashSet::new())
+        .expect("list while trigger paused");
+    assert!(
+        blocked_ready.is_empty(),
+        "trigger_routine_state=paused must block queued promotion: {blocked_ready:?}"
+    );
+    assert!(
+        !seed_db
+            .try_promote_queued_bot_run(&bot_id, "rt-r2-trigger-paused", &tp_queued_id)
+            .expect("try_promote while paused")
+    );
+
+    let enabled_rows = seed_db
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE trigger_routine_state SET state = 'enabled' \
+                 WHERE bot_id = ?1 AND routine_id IN (?2, ?3)",
+                af_desk_db::rusqlite::params![
+                    bot_id,
+                    "rt-r2-trigger-paused",
+                    format!("{bot_id}:rt-r2-trigger-paused")
+                ],
+            )
+            .map_err(af_desk_db::DbError::from)
+        })
+        .expect("re-enable trigger_routine_state");
+    assert_eq!(enabled_rows, 1);
+
+    let unblocked_ready = seed_db
+        .list_ready_queued_routine_runs_excluding(&std::collections::HashSet::new())
+        .expect("list after trigger enabled");
+    let ready_entry = unblocked_ready
+        .iter()
+        .find(|r| r["runId"] == tp_queued_id)
+        .expect("expected tp_queued_id ready after trigger enabled");
+    assert_eq!(ready_entry["deepDrill"], true);
+    assert_eq!(
+        ready_entry["queuedPrompt"],
+        "TRIGGER_PAUSED_OVERRIDE_PROMPT"
+    );
+
+    seed_db
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE trigger_routine_state SET state = 'paused' \
+                 WHERE bot_id = ?1 AND routine_id IN (?2, ?3)",
+                af_desk_db::rusqlite::params![
+                    bot_id,
+                    "rt-r2-trigger-paused",
+                    format!("{bot_id}:rt-r2-trigger-paused")
+                ],
+            )
+            .map_err(af_desk_db::DbError::from)
+        })
+        .expect("re-pause trigger_routine_state before server boot");
+
+    let now_utc = chrono::Utc::now();
+    let qh_start = (now_utc - chrono::Duration::hours(1))
+        .format("%H:%M")
+        .to_string();
+    let qh_end = (now_utc + chrono::Duration::hours(1))
+        .format("%H:%M")
+        .to_string();
+    seed_db
+        .create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-r2-qh",
+                "title": "방해금지 대기 테스트",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "timezone": "UTC",
+                "quietHours": { "start": qh_start, "end": qh_end, "timezone": "UTC" },
+                "critical": false,
+                "overlapPolicy": "queue",
+                "paused": false,
+                "promptMd": "QUIET_HOURS_BLOCKED_PROMPT"
+            }),
+        )
+        .expect("create qh routine");
+    let qh_active = seed_db
+        .create_bot_run(
+            &bot_id,
+            &json!({
+                "domain": "custom",
+                "routineId": "rt-r2-qh",
+                "overlapPolicy": "queue",
+                "prompt": "qh active"
+            }),
+        )
+        .expect("qh active");
+    assert_eq!(qh_active["state"], "RUNNING");
+    let qh_queued = seed_db
+        .create_bot_run(
+            &bot_id,
+            &json!({
+                "domain": "custom",
+                "routineId": "rt-r2-qh",
+                "overlapPolicy": "queue",
+                "prompt": "QUIET_HOURS_QUEUED_PROMPT"
+            }),
+        )
+        .expect("qh queued");
+    assert_eq!(qh_queued["state"], "QUEUED");
+    let qh_queued_id = qh_queued["runId"]
+        .as_str()
+        .expect("qh queued id")
+        .to_string();
+    drop(seed_db);
+
+    let srv = spawn_test_server(&root, Some(fake_cli)).await;
+    let port = srv.port();
+
+    let (st_runs0, runs0) =
+        send_request(port, "GET", &format!("/api/bots/{bot_id}/runs"), None).await;
+    assert_eq!(st_runs0, StatusCode::OK);
+    let orphan_now = runs0["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .find(|r| r["runId"] == active_id)
+        .expect("active_id");
+    assert_eq!(
+        orphan_now["state"], "FAILED",
+        "boot reconcile must finish synchronously before HTTP accept"
+    );
+
+    let check_db = DeskDb::open(&db_path, None).expect("open check db");
+    let appr_status: String = check_db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT status FROM bot_approvals WHERE approval_id = 'appr-orphan-1'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(af_desk_db::DbError::from)
+        })
+        .expect("read approval status");
+    assert_eq!(
+        appr_status, "void",
+        "boot reconcile must void orphaned pending bot_approvals"
+    );
+    drop(check_db);
+
+    let (st_wake, _) = send_request(
+        port,
+        "PATCH",
+        &format!("/api/bots/{bot_id}"),
+        Some(&json!({ "displayName": "N03 R2 Bot Resumed" })),
+    )
+    .await;
+    assert_eq!(st_wake, StatusCode::OK);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let (_, runs_now) =
+            send_request(port, "GET", &format!("/api/bots/{bot_id}/runs"), None).await;
+        if let Some(q_now) = runs_now["runs"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|r| r["runId"] == queued_id))
+            && q_now["state"] == "DONE"
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for recovered override run {queued_id}: {runs_now}"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let captured = fs::read_to_string(&captured_prompt).expect("captured cli args");
+    assert!(
+        captured.contains("OVERRIDE_PROMPT_PRESERVED_C19"),
+        "recovered queued run must preserve original prompt_override: {captured}"
+    );
+    assert!(
+        !captured.contains("MUTATED_TEMPLATE_AFTER_QUEUE"),
+        "recovered queued run must not use mutated template prompt: {captured}"
+    );
+    assert!(
+        captured.contains("OVERRIDE_REWRITTEN_P2"),
+        "recovered queued run on rewrite_and_execute bot must preserve deepDrill pass2: {captured}"
+    );
+
+    let (_, runs_final) =
+        send_request(port, "GET", &format!("/api/bots/{bot_id}/runs"), None).await;
+    let qh_now = runs_final["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .find(|r| r["runId"] == qh_queued_id)
+        .expect("qh_queued_id");
+    assert_eq!(
+        qh_now["state"], "QUEUED",
+        "non-critical queued routine must stay QUEUED during quiet hours: {qh_now}"
+    );
+    assert!(
+        !captured.contains("QUIET_HOURS_QUEUED_PROMPT"),
+        "quiet hours queued routine must not invoke provider: {captured}"
+    );
+    let tp_now = runs_final["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .find(|r| r["runId"] == tp_queued_id)
+        .expect("tp_queued_id");
+    assert_eq!(
+        tp_now["state"], "QUEUED",
+        "trigger_routine_state=paused routine must stay QUEUED on server tick: {tp_now}"
+    );
+    assert!(
+        !captured.contains("TRIGGER_PAUSED_OVERRIDE_PROMPT"),
+        "trigger_routine_state=paused routine must not invoke provider: {captured}"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
