@@ -131,6 +131,7 @@ esac
 if [ "${{1:-}}" = "exec" ] || [ "${{2:-}}" = "exec" ]; then
   printf '%s\n' '{{"type":"thread.started","thread_id":"codex-th-1"}}'
   printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"conformance ok"}}}}'
+  printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":120,"output_tokens":30}}}}'
   exit 0
 fi
 reply="conformance ok"
@@ -150,7 +151,7 @@ case "${{2:-}}" in
   *"fixture-approved-review"*) reply='approved fixture\nVERDICT: APPROVE' ;;
   *"Review instructions"*) reply='conformance ok\nVERDICT: REQUEST_CHANGES.' ;;
 esac
-printf '{{"type":"result","result":"%s","session_id":"claude-s-1"}}\n' "$reply"
+printf '{{"type":"result","result":"%s","session_id":"claude-s-1","usage":{{"input_tokens":250,"output_tokens":60}}}}\n' "$reply"
 "#
         );
         fs::write(&bin_path, script).expect("write fake cli");
@@ -1861,5 +1862,474 @@ async fn c56_derived_handoff_and_review_enforce_permissions_lifecycle_and_zero_s
         "interrupted follow-up on R1 must not reset review round counter: {r2_brief}"
     );
 
+    harness.shutdown().await;
+}
+
+fn install_fake_af_for_c56_delegations(harness: &DerivedHarness, head_sha: &str) {
+    let fake_af = harness.bin_dir.join("af");
+    let root_str = harness.root.display();
+    let repo_str = harness.repo_dir.display();
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+ROOT="{root_str}"
+cmd="${{1:-}}"
+case "$cmd" in
+  host)
+    printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000c560'
+    exit 0
+    ;;
+  state-root)
+    exit 1
+    ;;
+  abort)
+    printf '%s\n' "$*" >> "$ROOT/af-abort-calls"
+    exit 0
+    ;;
+  start)
+    seq=0
+    if [ -f "$ROOT/af-start-seq" ]; then
+      seq=$(cat "$ROOT/af-start-seq")
+    fi
+    seq=$((seq + 1))
+    printf '%s' "$seq" > "$ROOT/af-start-seq"
+    run_id="af-run-c56-$seq"
+    printf '{{"requested":"req-c56-%s","origin":"bot:c56","run":"%s"}}\n' "$seq" "$run_id"
+    printf '{{"run":"%s","branch":"af/%s","worktree":"{repo_str}"}}\n' "$run_id" "$run_id"
+    exit 0
+    ;;
+  status)
+    proj=""
+    run_arg=""
+    prev=""
+    mode="board"
+    for a in "$@"; do
+      if [ "$prev" = "--project" ]; then proj="$a"; fi
+      if [ "$prev" = "--run" ]; then run_arg="$a"; fi
+      if [ "$a" = "--summary" ]; then mode="summary"; fi
+      if [ "$a" = "--watch" ]; then mode="watch"; fi
+      prev="$a"
+    done
+    if [ -z "$run_arg" ]; then
+      seq=$(cat "$ROOT/af-start-seq" 2>/dev/null || echo 1)
+      run_arg="af-run-c56-$seq"
+    fi
+    case "$mode" in
+      summary)
+        printf '{{"summary":{{"sha":"{head_sha}","base_oid":"{head_sha}","verify":[]}}}}\n'
+        ;;
+      watch)
+        printf '{{"schema":"af-events/1","trace_id":"0192f3a45b6c70008000000000000001","span_id":"bf31c492df405b0c","parent_span_id":null,"name":"run.created","time":"2026-12-01T00:00:01Z","attributes":{{"agent_flow.run_id":"%s","agent_flow.seq":1,"agent_flow.record.hash":"ad2898a21d861217333ec21ef4e8c074a281534d0f83ee3d8ff7e45ece0ae65b","agent_flow.actor.kind":"controller","agent_flow.span.kind":"run"}}}}\n' "$run_arg"
+        printf '{{"schema":"af-events/1","trace_id":"0192f3a45b6c70008000000000000001","span_id":"bf31c492df405b0c","parent_span_id":null,"name":"run.done","time":"2026-12-01T00:00:06Z","attributes":{{"agent_flow.run_id":"%s","agent_flow.seq":6,"agent_flow.record.hash":"ad2898a21d861217333ec21ef4e8c074a281534d0f83ee3d8ff7e45ece0ae65b","agent_flow.actor.kind":"controller","agent_flow.span.kind":"run"}}}}\n' "$run_arg"
+        ;;
+      *)
+        if [ -f "$ROOT/hold-$run_arg" ]; then
+          printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"%s","desired":"live","card_state":"RUNNING","waiting_on":"none"}}]}}\n' "$proj" "$run_arg"
+        else
+          printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"%s","desired":"done","card_state":"DONE","branch":"af/%s","worktree":"{repo_str}"}}]}}\n' "$proj" "$run_arg" "$run_arg"
+        fi
+        ;;
+    esac
+    exit 0
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#
+    );
+    fs::write(&fake_af, script).expect("write fake af");
+    fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+    fs::write(
+        harness.data_dir.join("tools.lock.json"),
+        serde_json::to_vec_pretty(&json!({ "schema": 1, "af": { "path": fake_af } }))
+            .expect("lock json"),
+    )
+    .expect("write tools.lock.json");
+}
+
+#[tokio::test]
+async fn c56_parent_abort_archive_and_budget_exhaustion_preserve_detached_handoff_and_af_delegation()
+ {
+    let harness = DerivedHarness::start("c56-budget-proof").await;
+    harness.install_provider(SupportedProvider::Codex);
+    harness.install_provider(SupportedProvider::Claude);
+    init_git_repo(&harness.repo_dir);
+    let head_sha = run_git_sync(&harness.repo_dir, &["rev-parse", "HEAD"]);
+    install_fake_af_for_c56_delegations(&harness, &head_sha);
+
+    let (st, proj) = harness
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "c56-budget", "path": harness.repo_dir })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st, parent_resp) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "role": "agent",
+                "provider": "codex",
+                "autonomy": "supervised",
+                "purpose": "Parent session with finite review and usage budget",
+                "cwd": harness.repo_dir,
+                "input": { "text": "Parent initial work" },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{parent_resp}");
+    let parent_sid = parent_resp["sessionId"]
+        .as_str()
+        .expect("parent sid")
+        .to_string();
+    let _ = wait_for_session_idle(&harness, &parent_sid).await;
+
+    let (st, parent_usage_before) = harness
+        .call(
+            Method::GET,
+            &format!("/api/usage/sessions/{parent_sid}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{parent_usage_before}");
+    assert_eq!(parent_usage_before["turns"], 1, "{parent_usage_before}");
+    assert_eq!(
+        parent_usage_before["totals"]["inputTokens"], 120,
+        "{parent_usage_before}"
+    );
+    assert_eq!(
+        parent_usage_before["totals"]["outputTokens"], 30,
+        "{parent_usage_before}"
+    );
+
+    let (st, detached_resp) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{parent_sid}/handoff"),
+            Some(json!({
+                "provider": "claude",
+                "note": "fixture-held-review detached budget proof"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detached_resp}");
+    let detached_id = detached_resp["sessionId"]
+        .as_str()
+        .expect("detached id")
+        .to_string();
+
+    for round in 1..=3 {
+        let (st, rev) = harness
+            .call(
+                Method::POST,
+                &format!("/api/sessions/{parent_sid}/review"),
+                Some(json!({ "provider": "claude", "focus": format!("Parent budget round {round}") })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "round {round}: {rev}");
+        let rid = rev["sessionId"].as_str().expect("rev id");
+        let _ = wait_for_session_idle(&harness, rid).await;
+    }
+    let (st, parent_cap_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{parent_sid}/review"),
+            Some(json!({ "provider": "claude", "focus": "Parent round 4 must fail" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{parent_cap_err}");
+    assert_eq!(parent_cap_err["error"]["code"], "review_round_cap_reached");
+    assert_eq!(parent_cap_err["error"]["roundCap"], 3);
+
+    let (st, parent_followup) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{parent_sid}/messages"),
+            Some(json!({ "text": "HOLD_RESTORE_TEST parent turn to cancel" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{parent_followup}");
+    let hold_flag = harness.root.join("holding");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !hold_flag.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("parent follow-up holding");
+    let (st, int_resp) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{parent_sid}/interrupt"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{int_resp}");
+    let _ = wait_for_session_idle(&harness, &parent_sid).await;
+    let (st, arch_resp) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{parent_sid}/archive"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{arch_resp}");
+
+    fs::write(harness.root.join("release-review"), b"go").expect("release detached handoff");
+    let detached_settled = wait_for_session_idle(&harness, &detached_id).await;
+    assert_eq!(detached_settled["status"], "idle");
+    let (st, detached_usage) = harness
+        .call(
+            Method::GET,
+            &format!("/api/usage/sessions/{detached_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detached_usage}");
+    assert_eq!(detached_usage["turns"], 1, "{detached_usage}");
+    assert_eq!(
+        detached_usage["totals"]["inputTokens"], 250,
+        "{detached_usage}"
+    );
+    assert_eq!(
+        detached_usage["totals"]["outputTokens"], 60,
+        "{detached_usage}"
+    );
+
+    let (st, parent_usage_after) = harness
+        .call(
+            Method::GET,
+            &format!("/api/usage/sessions/{parent_sid}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{parent_usage_after}");
+    assert_eq!(parent_usage_after["turns"], 1, "{parent_usage_after}");
+    assert_eq!(
+        parent_usage_after["totals"]["inputTokens"], 120,
+        "{parent_usage_after}"
+    );
+    assert_eq!(
+        parent_usage_after["totals"]["outputTokens"], 30,
+        "{parent_usage_after}"
+    );
+
+    let (st, detached_review) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{detached_id}/review"),
+            Some(json!({ "provider": "claude", "focus": "Detached independent budget round 1" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detached_review}");
+    let detached_rev_id = detached_review["sessionId"]
+        .as_str()
+        .expect("detached review id");
+    let _ = wait_for_session_idle(&harness, detached_rev_id).await;
+    let db = Arc::clone(harness.server().state().db.as_ref().expect("server db"));
+    let detached_rev_snap = db
+        .load_derived_source_snapshot(detached_rev_id)
+        .expect("detached review snapshot");
+    let detached_rev_brief = detached_rev_snap
+        .root_items
+        .iter()
+        .find(|i| i["kind"] == "user_message")
+        .expect("detached review brief")["input"]["text"]
+        .as_str()
+        .expect("brief text");
+    assert!(
+        detached_rev_brief.contains("Round 1 of 3"),
+        "detached handoff must have its own review budget: {detached_rev_brief}"
+    );
+
+    let _ = fs::remove_file(harness.root.join("release-review"));
+    let (st, bot_resp) = harness
+        .call(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-c56-indep",
+                "slug": "bot-c56-indep",
+                "displayName": "C56 Coder",
+                "kind": "specialist",
+                "role": "coding",
+                "agentHarness": "claude",
+                "autonomyLevel": 3,
+                "projectId": project_id,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_resp}");
+
+    fs::write(harness.root.join("hold-af-run-c56-1"), b"hold").expect("hold af run 1");
+    let (st, bot_msg_1) = harness
+        .call(
+            Method::POST,
+            "/api/bots/bot-c56-indep/messages",
+            Some(json!({
+                "conversationId": "conv-c56-live",
+                "content": "fixture-held-review parent bot turn 1"
+            })),
+        )
+        .await;
+    assert!(
+        st == StatusCode::OK || st == StatusCode::CREATED || st == StatusCode::ACCEPTED,
+        "{st}: {bot_msg_1}"
+    );
+    let (st, del_1_resp) = harness
+        .call(
+            Method::POST,
+            "/api/bots/bot-c56-indep/delegate-af",
+            Some(json!({
+                "conversationId": "conv-c56-live",
+                "projectId": project_id,
+                "title": "Independent coding job 1",
+                "task": "Implement independent job 1",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{del_1_resp}");
+    let del_1_id = del_1_resp["delegationId"]
+        .as_str()
+        .expect("delegationId 1")
+        .to_string();
+    assert_eq!(del_1_resp["afRunId"], "af-run-c56-1");
+
+    let (st, stop_conv) = harness
+        .call(
+            Method::POST,
+            "/api/bots/bot-c56-indep/conversations/conv-c56-live/stop",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{stop_conv}");
+    let del_1_after_stop = db
+        .get_af_delegation(&del_1_id)
+        .expect("read del 1 after parent stop");
+    assert_eq!(del_1_after_stop.status, "RUNNING");
+    assert!(!harness.root.join("af-abort-calls").exists());
+
+    fs::remove_file(harness.root.join("hold-af-run-c56-1")).expect("release af run 1");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let rec = db.get_af_delegation(&del_1_id).expect("poll del 1");
+        if rec.status == "DONE_VERIFIED" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "del_1 did not reach DONE_VERIFIED: {rec:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        db.get_af_run_seal(&del_1_id).expect("seal 1").is_some(),
+        "del_1 must persist af_run_seals"
+    );
+    assert!(!harness.root.join("af-abort-calls").exists());
+    let live_msgs = db
+        .list_bot_chat_messages("bot-c56-indep", Some("conv-c56-live"))
+        .expect("list live msgs");
+    assert!(
+        live_msgs.iter().any(|m| {
+            m["linkedRunId"] == "af-run-c56-1"
+                && m["content"].as_str().unwrap_or("").contains("run.done")
+        }),
+        "expected verified run.done notice in conv-c56-live: {live_msgs:?}"
+    );
+
+    fs::write(harness.root.join("hold-af-run-c56-2"), b"hold").expect("hold af run 2");
+    let (st, bot_msg_2) = harness
+        .call(
+            Method::POST,
+            "/api/bots/bot-c56-indep/messages",
+            Some(json!({
+                "conversationId": "conv-c56-purged",
+                "content": "fixture-held-review parent bot turn 2"
+            })),
+        )
+        .await;
+    assert!(
+        st == StatusCode::OK || st == StatusCode::CREATED || st == StatusCode::ACCEPTED,
+        "{st}: {bot_msg_2}"
+    );
+    let (st, del_2_resp) = harness
+        .call(
+            Method::POST,
+            "/api/bots/bot-c56-indep/delegate-af",
+            Some(json!({
+                "conversationId": "conv-c56-purged",
+                "projectId": project_id,
+                "title": "Independent coding job 2",
+                "task": "Implement independent job 2",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{del_2_resp}");
+    let del_2_id = del_2_resp["delegationId"]
+        .as_str()
+        .expect("delegationId 2")
+        .to_string();
+    assert_eq!(del_2_resp["afRunId"], "af-run-c56-2");
+
+    let (st, purge_resp) = harness
+        .call(
+            Method::DELETE,
+            "/api/bots/bot-c56-indep/conversations/conv-c56-purged",
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{purge_resp}");
+    assert_eq!(purge_resp["purgeQueued"], true);
+    let del_2_after_purge = db
+        .get_af_delegation(&del_2_id)
+        .expect("read del 2 after purge");
+    assert_eq!(del_2_after_purge.status, "RUNNING");
+
+    fs::remove_file(harness.root.join("hold-af-run-c56-2")).expect("release af run 2");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let rec = db.get_af_delegation(&del_2_id).expect("poll del 2");
+        if rec.status == "DONE_VERIFIED" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "del_2 did not reach DONE_VERIFIED: {rec:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        db.get_af_run_seal(&del_2_id).expect("seal 2").is_some(),
+        "del_2 must still seal DONE_VERIFIED after parent conversation purge"
+    );
+    assert!(!harness.root.join("af-abort-calls").exists());
+    let purged_notice_err = db
+        .append_bot_chat_notice_message(
+            "bot-c56-indep",
+            Some("conv-c56-purged"),
+            "late notice after purge",
+            Some("af-run-c56-2"),
+            Some(&project_id),
+        )
+        .expect_err("purged conversation must stay closed to late notices");
+    assert!(matches!(
+        purged_notice_err,
+        af_desk_db::DbError::NotFound {
+            code: "conversation_not_found",
+            ..
+        }
+    ));
+
+    fs::write(harness.root.join("release-review"), b"go").expect("release any trailing hook");
     harness.shutdown().await;
 }
