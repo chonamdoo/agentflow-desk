@@ -972,7 +972,9 @@ fn restore_symlink_lossless(src: &Path, dest: &Path) -> std::io::Result<()> {
         Ok(()) => fs::remove_file(src),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             let dest_meta = fs::symlink_metadata(dest)?;
-            if dest_meta.file_type().is_symlink() && fs::read_link(dest)? == target {
+            if dest_meta.file_type().is_symlink()
+                && fs::read_link(dest)?.as_os_str() == target.as_os_str()
+            {
                 fs::remove_file(src)
             } else {
                 Err(err)
@@ -4161,6 +4163,22 @@ mod tests {
         );
         assert_eq!(fs::read_link(&src_diff).unwrap(), target_a);
         assert_eq!(fs::read_link(&dest_diff).unwrap(), target_b);
+
+        let src_exact = root.join("src-exact");
+        let dest_slash = root.join("dest-slash");
+        std::os::unix::fs::symlink("target-a.txt", &src_exact).unwrap();
+        std::os::unix::fs::symlink("target-a.txt/", &dest_slash).unwrap();
+        assert_eq!(
+            restore_symlink_lossless(&src_exact, &dest_slash)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&src_exact).unwrap(), b"a");
+        assert_eq!(
+            fs::read_link(&dest_slash).unwrap().as_os_str(),
+            "target-a.txt/"
+        );
 
         let src_file = root.join("src-file");
         let dest_file = root.join("dest-file");
