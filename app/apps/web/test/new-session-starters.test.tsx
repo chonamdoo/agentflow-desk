@@ -1,3 +1,4 @@
+import type { UserInputInit } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
@@ -8,6 +9,7 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider } from "@/lib/api";
@@ -25,6 +27,21 @@ import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useNewSessionStore } from "@/stores/new-session";
 import { renderWithClient } from "./utils";
+
+const capturedSendHandlers: Array<
+  (input: UserInputInit, mode: "send" | "queue" | "steer") => void
+> = [];
+
+vi.mock("@/components/composer/composer", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/components/composer/composer")>();
+  return {
+    ...actual,
+    Composer: (props: Parameters<typeof actual.Composer>[0]) => {
+      capturedSendHandlers.push(props.onSend);
+      return actual.Composer(props);
+    },
+  };
+});
 
 const GITHUB_PROJECT = "p-storefront";
 const OTHER_PROJECT = "p-billing";
@@ -98,6 +115,7 @@ async function openInRouter(client: CodeDenClient, initialProjectId = GITHUB_PRO
 }
 
 beforeEach(() => {
+  capturedSendHandlers.length = 0;
   localStorage.clear();
   useLocaleStore.setState({ language: "ko" });
   useComposerStore.setState({ drafts: {}, focusToken: 0 });
@@ -419,20 +437,42 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     cancelSpy.mockRestore();
   });
 
-  it("blocks repeated Enter sends consistently when paused or locked and prevents stale sends across A->B->A", async () => {
+  it("sends normally under React StrictMode without extra re-render and blocks stale send after unmount", async () => {
+    const { client, startSession } = createSpiedClient();
+    useComposerStore.getState().setText(newSessionDraftKey(LOCAL_PROJECT), "StrictMode 전송 초안");
+
+    const rendered = renderWithClient(
+      <StrictMode>
+        <NewSessionPage projectId={LOCAL_PROJECT} />
+      </StrictMode>,
+      client,
+      { withRouter: true },
+    );
+    await screen.findByTestId("new-session");
+    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+    expect(box.value).toBe("StrictMode 전송 초안");
+
+    const activeSend = capturedSendHandlers.at(-1);
+    expect(activeSend).toBeDefined();
+
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(startSession).toHaveBeenCalledTimes(1));
+
+    rendered.unmount();
+    act(() => {
+      activeSend?.({ text: "Unmounted stale send", attachments: [] }, "send");
+    });
+    expect(startSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks stale Visit-1 handleSend after A->B->A roundtrip in normal sendable state and keeps repeated Enter blocked when held", async () => {
     const { client, startSession } = createSpiedClient();
     const { router } = await openInRouter(client, GITHUB_PROJECT);
 
     const boxA = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
     fireEvent.change(boxA, { target: { value: "프로젝트 A 초안" } });
-
-    act(() => {
-      useConnectionStore.setState({ hostMode: "boot-hold" });
-    });
-    fireEvent.keyDown(boxA, { key: "Enter" });
-    fireEvent.keyDown(boxA, { key: "Enter" });
-    fireEvent.keyDown(boxA, { key: "Enter" });
-    expect(startSession).not.toHaveBeenCalled();
+    const visit1Send = capturedSendHandlers.at(-1);
+    expect(visit1Send).toBeDefined();
 
     await act(async () => {
       await router.navigate({
@@ -449,6 +489,17 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
 
     const boxAAgain = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
     expect(boxAAgain.value).toBe("프로젝트 A 초안");
+
+    act(() => {
+      visit1Send?.({ text: "프로젝트 A 초안", attachments: [] }, "send");
+    });
+    expect(startSession).not.toHaveBeenCalled();
+
+    act(() => {
+      useConnectionStore.setState({ hostMode: "boot-hold" });
+    });
+    fireEvent.keyDown(boxAAgain, { key: "Enter" });
+    fireEvent.keyDown(boxAAgain, { key: "Enter" });
     fireEvent.keyDown(boxAAgain, { key: "Enter" });
     expect(startSession).not.toHaveBeenCalled();
 
@@ -457,6 +508,33 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     });
     fireEvent.keyDown(boxAAgain, { key: "Enter" });
     await waitFor(() => expect(startSession).toHaveBeenCalledTimes(1));
+  });
+
+  it("clears pending overwrite confirmation when sending or conflict occurs and never reopens it after recovery", async () => {
+    const pendingStart = Promise.withResolvers<{ status: "started"; sessionId: string }>();
+    const startSession = vi.fn<CodeDenClient["startSession"]>(() => pendingStart.promise);
+    const { client } = createSpiedClient({ startSession });
+    renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
+    await screen.findByTestId("new-session");
+
+    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "전송 직전 초안" } });
+    fireEvent.click(screen.getByTestId("starter-reopen"));
+    fireEvent.click(screen.getByTestId("starter-card-plan_change"));
+    await screen.findByTestId("starter-overwrite-dialog");
+
+    const sendHandler = capturedSendHandlers.at(-1);
+    act(() => {
+      sendHandler?.({ text: "전송 직전 초안", attachments: [] }, "send");
+    });
+    await waitFor(() => expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull());
+
+    await act(async () => {
+      pendingStart.reject(new Error("Temporary send error"));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull());
+    expect(box.value).toBe("전송 직전 초안");
   });
 
   it("distinguishes policy denial copy from offline and SC1 pending notices while keeping guide readable", async () => {

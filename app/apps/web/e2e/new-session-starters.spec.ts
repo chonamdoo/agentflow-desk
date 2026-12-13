@@ -99,7 +99,7 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
         githubIssueCalls.push(`${method} ${url}`);
       }
       if (url.includes("/api/") && ["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
-        if (!url.includes("/api/policy/evaluate") && !url.includes("/api/settings")) {
+        if (!url.includes("/api/policy/evaluate")) {
           mutations.push({ method, url });
         }
         if (method === "POST" && /\/api\/sessions(\b|\/)/.test(url)) {
@@ -114,10 +114,54 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
     await expectSymmetricPadding(page, "starter-card-run_project");
 
     const gridCols = await page
-      .getByTestId("starter-examples-section")
-      .locator("div.grid")
+      .getByTestId("starter-examples-grid")
       .evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(" ").length);
     expect(gridCols).toBe(3);
+
+    const readTokenSpacing = () =>
+      page.evaluate(() => {
+        const panel = document.querySelector('[data-testid="new-session-starters-panel"]');
+        const guideCard = document.querySelector('[data-testid="starter-card-guide"]');
+        const runCardEl = document.querySelector('[data-testid="starter-card-run_project"]');
+        const grid = document.querySelector('[data-testid="starter-examples-grid"]');
+        if (!panel || !guideCard || !runCardEl || !grid) return null;
+        return {
+          panelPadTop: Number.parseFloat(getComputedStyle(panel).paddingTop),
+          guidePadTop: Number.parseFloat(getComputedStyle(guideCard).paddingTop),
+          runPadTop: Number.parseFloat(getComputedStyle(runCardEl).paddingTop),
+          gridRowGap: Number.parseFloat(getComputedStyle(grid).rowGap),
+          gridColGap: Number.parseFloat(getComputedStyle(grid).columnGap),
+        };
+      });
+
+    const baselineSpacing = await readTokenSpacing();
+    expect(baselineSpacing).toEqual({
+      panelPadTop: 16,
+      guidePadTop: 16,
+      runPadTop: 16,
+      gridRowGap: 12,
+      gridColGap: 12,
+    });
+
+    await page.evaluate(() => {
+      document.documentElement.style.setProperty("--s4u", "22px");
+      document.documentElement.style.setProperty("--s3u", "18px");
+    });
+    try {
+      const updatedSpacing = await readTokenSpacing();
+      expect(updatedSpacing).toEqual({
+        panelPadTop: 22,
+        guidePadTop: 22,
+        runPadTop: 22,
+        gridRowGap: 18,
+        gridColGap: 18,
+      });
+    } finally {
+      await page.evaluate(() => {
+        document.documentElement.style.removeProperty("--s4u");
+        document.documentElement.style.removeProperty("--s3u");
+      });
+    }
 
     for (const id of [
       "starter-card-guide",
@@ -244,7 +288,7 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
   }
 });
 
-test("github-kind project on live server: zero unapproved GitHub issue API calls before SC1 (#1008)", async ({
+test("github-kind project with an explicitly issue-linked session: zero unapproved GitHub issue API calls before SC1 (#1008) and clean project teardown", async ({
   browser,
 }, testInfo) => {
   const repoDir = makeTempGithubRemoteRepo(testInfo.outputPath("sc2-gh-repo"));
@@ -254,6 +298,7 @@ test("github-kind project on live server: zero unapproved GitHub issue API calls
   const page = await context.newPage();
   const githubIssueCalls: string[] = [];
   const sessionPosts: string[] = [];
+  let createdProjectId: string | null = null;
 
   try {
     await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
@@ -265,7 +310,36 @@ test("github-kind project on live server: zero unapproved GitHub issue API calls
         source: { type: "local", path: repoDir },
       },
     );
+    createdProjectId = created.project.id;
     expect(created.project.kind).toBe("github");
+
+    const linkedStart = await api<{ status: string; sessionId: string }>(
+      page,
+      "POST",
+      "/sessions",
+      {
+        projectId: createdProjectId,
+        purpose: "SC2 explicitly linked issue check",
+        issue: {
+          number: 42,
+          url: "https://github.com/example/sc2-pending-check/issues/42",
+          title: "Synthetic linked issue for SC1 boundary verification",
+        },
+      },
+    );
+    expect(linkedStart.status).toBe("started");
+
+    const snap = await api<{
+      sessions: { id: string; projectId: string | null; issue: { number: number } | null }[];
+    }>(page, "GET", "/snapshot");
+    expect(
+      snap.sessions.some(
+        (session) =>
+          session.id === linkedStart.sessionId &&
+          session.projectId === createdProjectId &&
+          session.issue?.number === 42,
+      ),
+    ).toBe(true);
 
     page.on("request", (req) => {
       const url = req.url();
@@ -277,7 +351,7 @@ test("github-kind project on live server: zero unapproved GitHub issue API calls
       }
     });
 
-    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${created.project.id}/new`);
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${createdProjectId}/new`);
     await expect(page.getByTestId("new-session")).toBeVisible();
     const status = page.getByTestId("starter-issue-status");
     await expect(status).toBeVisible();
@@ -292,6 +366,18 @@ test("github-kind project on live server: zero unapproved GitHub issue API calls
     expect(githubIssueCalls).toEqual([]);
     expect(sessionPosts).toEqual([]);
   } finally {
+    if (createdProjectId) {
+      const delRes = await page.request.fetch(
+        `${env("CODEDEN_E2E_URL")}/api/projects/${createdProjectId}`,
+        {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
+        },
+      );
+      expect(delRes.ok(), `DELETE /projects/${createdProjectId}: ${delRes.status()}`).toBe(true);
+      const afterSnap = await api<{ projects: { id: string }[] }>(page, "GET", "/snapshot");
+      expect(afterSnap.projects.some((p) => p.id === createdProjectId)).toBe(false);
+    }
     await context.close();
     rmSync(repoDir, { recursive: true, force: true });
   }

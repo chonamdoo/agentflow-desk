@@ -115,6 +115,18 @@ export function NewSessionStarters({
   hasConflictRef.current = hasConflict;
   permissionGenerationRef.current = permissionGeneration;
 
+  if (
+    pendingChoice !== null &&
+    (sending ||
+      hasConflict ||
+      blockKind !== null ||
+      isComposing ||
+      pendingChoice.projectId !== project.id ||
+      pendingChoice.generation !== permissionGeneration)
+  ) {
+    setPendingChoice(null);
+  }
+
   const mountRef = useCallback((node: HTMLElement | null) => {
     mountedRef.current = node !== null;
     return () => {
@@ -298,13 +310,13 @@ export function NewSessionStarters({
       ref={mountRef}
       data-testid="new-session-starters"
       aria-label={copy.heading}
-      className="mt-6 w-full text-left"
+      className="mt-[var(--s6u)] w-full text-left"
     >
       {canUndo && (
         <div
           role="status"
           data-testid="starter-undo-banner"
-          className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s2)] px-4 py-3 text-xs text-[var(--fg2)]"
+          className="mb-[var(--s3u)] flex flex-wrap items-center justify-between gap-[var(--s2u)] rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s2)] px-[var(--s4u)] py-[var(--s3u)] text-xs text-[var(--fg2)]"
         >
           <span>{copy.undoAppliedNotice}</span>
           <Button
@@ -324,12 +336,12 @@ export function NewSessionStarters({
       {!showExpandedSurface ? (
         <div
           data-testid="new-session-starters-collapsed"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] p-4 shadow-[var(--lift-1)]"
+          className="flex flex-wrap items-center justify-between gap-[var(--s2u)] rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s4u)] shadow-[var(--lift-1)]"
         >
           <p className="min-w-0 flex-1 text-xs text-[var(--fg3)]">
             {hidden ? copy.subheading : copy.collapsedHint}
           </p>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-[var(--s2u)]">
             <Button
               ref={guideTriggerRef}
               type="button"
@@ -362,10 +374,10 @@ export function NewSessionStarters({
       ) : (
         <div
           data-testid="new-session-starters-panel"
-          className="rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)] p-4 shadow-[var(--lift-1)]"
+          className="rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s4u)] shadow-[var(--lift-1)]"
         >
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex flex-wrap items-start justify-between gap-[var(--s3u)]">
+            <div className="flex min-w-0 flex-1 flex-col gap-[var(--s1u)]">
               <h3 className="t-title text-[var(--fg)]">{copy.heading}</h3>
               <p className="text-xs text-[var(--fg3)]">{copy.subheading}</p>
             </div>
@@ -391,7 +403,7 @@ export function NewSessionStarters({
               role="status"
               data-testid="starter-blocked-note"
               data-block-kind={blockKind}
-              className="mt-3 flex items-start gap-2 rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--needs)_35%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,var(--s2))] px-4 py-3 text-xs text-[var(--fg)]"
+              className="mt-[var(--s3u)] flex items-start gap-[var(--s2u)] rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--needs)_35%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,var(--s2))] px-[var(--s4u)] py-[var(--s3u)] text-xs text-[var(--fg)]"
             >
               <Lock className="size-4 shrink-0 text-[var(--needs)]" />
               <span className="min-w-0 break-words leading-relaxed">
@@ -405,7 +417,7 @@ export function NewSessionStarters({
               role="status"
               data-testid="starter-issue-status"
               data-issue-status={issueNoticeKind}
-              className="mt-3 flex items-start gap-2 rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s2)] px-4 py-3 text-xs text-[var(--fg3)]"
+              className="mt-[var(--s3u)] flex items-start gap-[var(--s2u)] rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s2)] px-[var(--s4u)] py-[var(--s3u)] text-xs text-[var(--fg3)]"
             >
               {issueNoticeKind === "offline" ? (
                 <WifiOff className="size-4 shrink-0 text-[var(--fg3)]" />
@@ -416,11 +428,14 @@ export function NewSessionStarters({
             </div>
           )}
 
-          <div className="mt-4" data-testid="starter-examples-section">
-            <p className="mb-3 text-2xs font-medium tracking-wide text-[var(--fg3)]">
+          <div className="mt-[var(--s4u)]" data-testid="starter-examples-section">
+            <p className="mb-[var(--s3u)] text-2xs font-medium tracking-wide text-[var(--fg3)]">
               {copy.examplesSectionTitle}
             </p>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <div
+              data-testid="starter-examples-grid"
+              className="grid grid-cols-1 gap-[var(--s3u)] sm:grid-cols-2 lg:grid-cols-3"
+            >
               <button
                 ref={guideTriggerRef}
                 type="button"
@@ -428,14 +443,14 @@ export function NewSessionStarters({
                 aria-expanded={guideOpen}
                 onClick={() => setGuideOpen((open) => !open)}
                 className={cn(
-                  "flex min-h-11 w-full flex-col justify-between gap-3 rounded-[var(--r-lg)] border bg-[var(--s2)] p-4 text-left text-[var(--fg)] shadow-[var(--lift-1)] transition-colors duration-[var(--dur-1)] hover:border-[var(--line-2)] hover:bg-[var(--s3)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]",
+                  "flex min-h-11 w-full flex-col justify-between gap-[var(--s3u)] rounded-[var(--r-lg)] border bg-[var(--s2)] p-[var(--s4u)] text-left text-[var(--fg)] shadow-[var(--lift-1)] transition-colors duration-[var(--dur-1)] hover:border-[var(--line-2)] hover:bg-[var(--s3)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]",
                   guideOpen ? "border-[var(--line-2)] bg-[var(--s3)]" : "border-[var(--line)]",
                 )}
               >
-                <div className="min-w-0 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-col gap-[var(--s2u)]">
+                  <div className="flex items-center justify-between gap-[var(--s2u)]">
                     <BookOpen className="size-4 shrink-0 text-[var(--ember)]" />
-                    <span className="rounded-full border border-[var(--line)] bg-[var(--s1)] px-2 py-1 text-3xs text-[var(--fg3)]">
+                    <span className="rounded-full border border-[var(--line)] bg-[var(--s1)] px-[var(--s2u)] py-[var(--s1u)] text-3xs text-[var(--fg3)]">
                       {copy.actionKindGuide}
                     </span>
                   </div>
@@ -458,18 +473,18 @@ export function NewSessionStarters({
                     disabled={!canFillDraft}
                     onClick={() => requestStarterFill(example.prompt)}
                     className={cn(
-                      "flex min-h-11 w-full flex-col justify-between gap-3 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s2)] p-4 text-left text-[var(--fg)] shadow-[var(--lift-1)] transition-colors duration-[var(--dur-1)] hover:border-[var(--line-2)] hover:bg-[var(--s3)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] disabled:cursor-not-allowed disabled:opacity-50",
+                      "flex min-h-11 w-full flex-col justify-between gap-[var(--s3u)] rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s2)] p-[var(--s4u)] text-left text-[var(--fg)] shadow-[var(--lift-1)] transition-colors duration-[var(--dur-1)] hover:border-[var(--line-2)] hover:bg-[var(--s3)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] disabled:cursor-not-allowed disabled:opacity-50",
                       hiddenOnCompactMobile && "hidden sm:flex",
                     )}
                   >
-                    <div className="min-w-0 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-col gap-[var(--s2u)]">
+                      <div className="flex items-center justify-between gap-[var(--s2u)]">
                         {example.id === "run_project" ? (
                           <Compass className="size-4 shrink-0 text-[var(--ember)]" />
                         ) : (
                           <FileText className="size-4 shrink-0 text-[var(--ember)]" />
                         )}
-                        <span className="rounded-full border border-[var(--line)] bg-[var(--s1)] px-2 py-1 text-3xs text-[var(--fg3)]">
+                        <span className="rounded-full border border-[var(--line)] bg-[var(--s1)] px-[var(--s2u)] py-[var(--s1u)] text-3xs text-[var(--fg3)]">
                           {copy.actionKindDraft}
                         </span>
                       </div>
@@ -486,7 +501,7 @@ export function NewSessionStarters({
             </div>
 
             {remainingMobileCount > 0 && (
-              <div className="mt-3 sm:hidden">
+              <div className="mt-[var(--s3u)] sm:hidden">
                 <Button
                   type="button"
                   variant="outline"
@@ -518,9 +533,9 @@ export function NewSessionStarters({
         <section
           data-testid="new-session-guide"
           aria-label={copy.guideTitle}
-          className="mt-3 rounded-[var(--r-xl)] border border-[var(--line-2)] bg-[var(--s2)] p-4 text-left shadow-[var(--lift-1)]"
+          className="mt-[var(--s3u)] rounded-[var(--r-xl)] border border-[var(--line-2)] bg-[var(--s2)] p-[var(--s4u)] text-left shadow-[var(--lift-1)]"
         >
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center justify-between gap-[var(--s2u)]">
             <h4 className="t-title text-[var(--fg)]">{copy.guideTitle}</h4>
             <Button
               type="button"
@@ -533,12 +548,12 @@ export function NewSessionStarters({
               {copy.guideClose}
             </Button>
           </div>
-          <ol className="mt-3 space-y-2 text-xs leading-relaxed text-[var(--fg2)]">
+          <ol className="mt-[var(--s3u)] flex flex-col gap-[var(--s2u)] text-xs leading-relaxed text-[var(--fg2)]">
             {copy.guideSteps.map((step) => (
               <li key={step}>{step}</li>
             ))}
           </ol>
-          <div className="mt-3 flex flex-col gap-2 border-t border-[var(--line)] pt-3 text-xs text-[var(--fg3)]">
+          <div className="mt-[var(--s3u)] flex flex-col gap-[var(--s2u)] border-t border-[var(--line)] pt-[var(--s3u)] text-xs text-[var(--fg3)]">
             <p data-testid="starter-guide-at">{copy.guideAtHint}</p>
             <p data-testid="starter-guide-slash">
               {supportsSlashCommands ? copy.guideSlashHint : copy.guideSlashUnavailable}
@@ -562,7 +577,7 @@ export function NewSessionStarters({
                 : copy.overwriteDescriptionAttachments}
             </AlertDialogDescription>
           </AlertDialogHeader>
-          <AlertDialogFooter className="flex-col gap-2 sm:flex-col">
+          <AlertDialogFooter className="flex-col gap-[var(--s2u)] sm:flex-col">
             {visiblePendingChoice?.hasText && (
               <AlertDialogAction
                 type="button"

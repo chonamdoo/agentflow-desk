@@ -99,6 +99,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     resolved.model ?? "",
     resolved.accountId ?? "",
     resolved.autonomy,
+    start.sending ? "1" : "0",
+    start.conflict ? "1" : "0",
   ].join("|");
   if (prevPermissionSigRef.current !== permissionSig) {
     prevPermissionSigRef.current = permissionSig;
@@ -113,8 +115,6 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     mountedRef.current = node !== null;
     return () => {
       mountedRef.current = false;
-      pageEpochRef.current += 1;
-      permissionGenerationRef.current += 1;
     };
   }, []);
 
@@ -163,8 +163,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
         workKey={draft.workKey}
         onWorkKey={(key) => setWorkKey(projectId, key)}
       />
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-6 scroll-pb-6 scroll-thin sm:px-6">
-        <div className="mx-auto mt-auto flex w-full max-w-[860px] flex-col items-center py-4 text-center">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-[var(--s4u)] py-[var(--s6u)] scroll-pb-[var(--s6u)] scroll-thin sm:px-[var(--s6u)]">
+        <div className="mx-auto mt-auto flex w-full max-w-[860px] flex-col items-center py-[var(--s4u)] text-center">
           <div className="card mb-4 flex size-12 items-center justify-center text-[var(--fg3)]">
             <MessageSquareDashed className="size-5" />
           </div>
