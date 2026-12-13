@@ -699,6 +699,13 @@ fn should_attach_session_work_items_mcp(
     }
 }
 
+fn should_attach_session_external_mcp(session: &SessionRecord) -> bool {
+    match parse_session_mode_and_lens_from_record(session) {
+        Ok((mode, _)) => !mode.is_some_and(SessionModeKind::is_everyday),
+        Err(_) => false,
+    }
+}
+
 fn everyday_lens_label_and_guidance(lens: EverydayLens) -> (&'static str, &'static str) {
     match lens {
         EverydayLens::FreeBrainstorm => (
@@ -8166,7 +8173,7 @@ pub fn spawn_session_turn_with_provenance(
                 &cli.binary,
             ),
         };
-        let session_external_mcp =
+        let session_external_mcp = if should_attach_session_external_mcp(&session) {
             crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
                 &db,
                 &data_dir,
@@ -8176,7 +8183,10 @@ pub fn spawn_session_turn_with_provenance(
                 permission,
                 None,
             )
-            .await;
+            .await
+        } else {
+            None
+        };
         let model_requested = normalize_optional_model(effective_session_model.as_deref());
         let mut model_executed = model_requested.clone();
         let mut attempted_models: Vec<String> = model_requested.iter().cloned().collect();
@@ -10099,16 +10109,20 @@ async fn execute_session_failover_attempt(
     } else {
         None
     };
-    let backup_external_mcp = crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
-        ctx.db,
-        ctx.data_dir,
-        ctx.state.vault(),
-        ctx.provider,
-        IsolationScope::Session,
-        attempt_permission,
-        None,
-    )
-    .await;
+    let backup_external_mcp = if should_attach_session_external_mcp(&attempt_session) {
+        crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
+            ctx.db,
+            ctx.data_dir,
+            ctx.state.vault(),
+            ctx.provider,
+            IsolationScope::Session,
+            attempt_permission,
+            None,
+        )
+        .await
+    } else {
+        None
+    };
     let mut backup_readonly_mcp = if is_pm_or_orchestrator_role(&attempt_session.role) {
         crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_role_session(
             Arc::clone(ctx.db),
