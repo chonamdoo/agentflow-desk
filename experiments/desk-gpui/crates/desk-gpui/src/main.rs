@@ -2278,8 +2278,8 @@ pub struct DeskApp {
     pub(crate) health_studio_pane: Entity<HealthStudioPane>,
     pub(crate) settings_pane: Entity<SettingsPane>,
     reports_pane: Entity<ReportsPane>,
-    global_search_modal: Entity<GlobalSearchModal>,
-    show_global_search_modal: bool,
+    pub(crate) global_search_modal: Entity<GlobalSearchModal>,
+    pub(crate) show_global_search_modal: bool,
     pending_global_search_focus: bool,
     search_return_focus: Option<FocusHandle>,
     settings_page: SettingsPage,
@@ -7043,10 +7043,10 @@ impl DeskApp {
                             {
                                 self.backend.load_room(active_rid);
                             }
-                            if self.show_global_search_modal {
-                                self.global_search_modal
-                                    .update(cx, |modal, cx| modal.on_transport_reconnected(cx));
-                            }
+                            let search_open = self.show_global_search_modal;
+                            self.global_search_modal.update(cx, |modal, cx| {
+                                modal.on_transport_reconnected(search_open, cx);
+                            });
                         }
                     }
                     ConnectionState::Disconnected => {

@@ -18,6 +18,7 @@ use gpui::{
     prelude::*, px, rgb, rgba, size, uniform_list,
 };
 
+use crate::backend::{TranscriptSearchError, TranscriptSearchErrorKind};
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
@@ -315,8 +316,10 @@ pub struct GlobalSearchModal {
     loading: bool,
     loading_more: bool,
     error: Option<String>,
+    error_kind: Option<TranscriptSearchErrorKind>,
     selected_index: usize,
     request_gen: u64,
+    disconnected_in_flight_gen: Option<u64>,
     debounce_task: Option<Task<()>>,
     directory: Option<Directory>,
     callbacks: GlobalSearchCallbacks,
@@ -349,8 +352,10 @@ impl GlobalSearchModal {
             loading: false,
             loading_more: false,
             error: None,
+            error_kind: None,
             selected_index: 0,
             request_gen: 0,
+            disconnected_in_flight_gen: None,
             debounce_task: None,
             directory: None,
             callbacks,
@@ -433,6 +438,21 @@ impl GlobalSearchModal {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn error_kind(&self) -> Option<TranscriptSearchErrorKind> {
+        self.error_kind
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_loading(&self) -> bool {
+        self.loading || self.loading_more
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hit_at(&self, index: usize) -> Option<ServerTranscriptSearchHit> {
+        self.visible_hits().get(index).copied().cloned()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn hit_session_title(&self, session_id: &str) -> Option<&str> {
         self.sessions.get(session_id).map(|s| s.title.as_str())
     }
@@ -491,7 +511,7 @@ impl GlobalSearchModal {
         Some(directory)
     }
 
-    fn invalidate_results(&mut self) {
+    fn clear_search_state(&mut self, preserve_auth_revoked: bool) {
         self.debounce_task = None;
         self.request_gen = self.request_gen.wrapping_add(1);
         self.hits.clear();
@@ -500,28 +520,52 @@ impl GlobalSearchModal {
         self.next_cursor = None;
         self.loading = false;
         self.loading_more = false;
-        self.error = None;
+        if !(preserve_auth_revoked
+            && self.error_kind == Some(TranscriptSearchErrorKind::AuthRevoked))
+        {
+            self.error = None;
+            self.error_kind = None;
+        }
         self.selected_index = 0;
         self.kind_filter = None;
         self.scroll_handle.set_offset(Point::default());
+    }
+
+    fn invalidate_results(&mut self) {
+        self.clear_search_state(false);
     }
 
     pub fn on_transport_disconnected(&mut self, cx: &mut Context<Self>) {
         if self.directory.is_some() {
             return;
         }
+        if self.error_kind == Some(TranscriptSearchErrorKind::AuthRevoked) {
+            self.clear_search_state(true);
+            cx.notify();
+            return;
+        }
+        let in_flight = (self.loading || self.loading_more).then_some(self.request_gen);
         self.invalidate_results();
-        self.error =
-            Some("Desk 서버에 연결되지 않았습니다. 연결 복구 후 다시 검색해 주세요.".to_string());
+        self.disconnected_in_flight_gen = in_flight;
+        let err = TranscriptSearchError::offline();
+        self.error_kind = Some(err.kind);
+        self.error = Some(err.message);
         cx.notify();
     }
 
-    pub fn on_transport_reconnected(&mut self, cx: &mut Context<Self>) {
+    pub fn on_transport_reconnected(&mut self, is_modal_open: bool, cx: &mut Context<Self>) {
         if self.directory.is_some() {
             return;
         }
-        self.error = None;
-        if can_submit_search_query(self.query_buffer.text()) {
+        self.disconnected_in_flight_gen = None;
+        if self.error_kind == Some(TranscriptSearchErrorKind::AuthRevoked) {
+            return;
+        }
+        if self.error_kind == Some(TranscriptSearchErrorKind::Offline) {
+            self.error = None;
+            self.error_kind = None;
+        }
+        if is_modal_open && can_submit_search_query(self.query_buffer.text()) {
             self.trigger_search(None, false, cx);
         } else {
             cx.notify();
@@ -529,6 +573,7 @@ impl GlobalSearchModal {
     }
 
     pub(crate) fn reset_connection(&mut self, cx: &mut Context<Self>) {
+        self.disconnected_in_flight_gen = None;
         self.leave_directory();
         self.invalidate_results();
         self.query_buffer.clear();
@@ -544,7 +589,7 @@ impl GlobalSearchModal {
 
     pub(crate) fn close_search(&mut self) {
         self.leave_directory();
-        self.invalidate_results();
+        self.clear_search_state(true);
     }
 
     fn choose_entry(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -620,6 +665,7 @@ impl GlobalSearchModal {
                 .is_some_and(|next| next.archived != prev.archived)
         });
         let had_active_search = self.directory.is_none()
+            && self.error_kind != Some(TranscriptSearchErrorKind::AuthRevoked)
             && (self.loading
                 || !self.executed_query.is_empty()
                 || !self.hits.is_empty()
@@ -632,14 +678,14 @@ impl GlobalSearchModal {
         self.sessions = sessions;
         let mut invalidated = false;
         if removed_session || archived_changed {
-            self.invalidate_results();
+            self.clear_search_state(true);
             invalidated = true;
         }
         if let Some(pid) = self.project_filter.as_deref()
             && !self.projects.iter().any(|p| p.id == pid)
         {
             self.project_filter = None;
-            self.invalidate_results();
+            self.clear_search_state(true);
             invalidated = true;
         }
         if invalidated && had_active_search && can_submit_search_query(self.query_buffer.text()) {
@@ -649,34 +695,58 @@ impl GlobalSearchModal {
         cx.notify();
     }
 
-    /// Resets transient selection state and focuses the query input when opening the modal.
     pub fn open_and_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.error = None;
+        if self.error_kind != Some(TranscriptSearchErrorKind::AuthRevoked) {
+            self.error = None;
+            self.error_kind = None;
+        }
         self.selected_index = 0;
         self.focus_handle.focus(window);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
-        if self.directory.is_none() && !self.loading {
+        if self.directory.is_none()
+            && !self.loading
+            && self.error_kind != Some(TranscriptSearchErrorKind::AuthRevoked)
+        {
             self.trigger_search(None, false, cx);
         }
         cx.notify();
     }
 
-    /// Applies an incoming transcript search result when its generation matches the active query.
     pub fn apply_search_result(
         &mut self,
         request_gen: u64,
         append: bool,
-        result: Result<ServerTranscriptSearchResponse, String>,
+        result: Result<ServerTranscriptSearchResponse, TranscriptSearchError>,
         cx: &mut Context<Self>,
     ) {
         if !should_apply_search_response(self.request_gen, request_gen) {
+            if let Err(err) = result
+                && err.kind == TranscriptSearchErrorKind::AuthRevoked
+                && self.disconnected_in_flight_gen == Some(request_gen)
+            {
+                self.disconnected_in_flight_gen = None;
+                self.loading = false;
+                self.loading_more = false;
+                self.hits.clear();
+                self.hit_row_bounds.borrow_mut().clear();
+                self.executed_query.clear();
+                self.next_cursor = None;
+                self.selected_index = 0;
+                self.kind_filter = None;
+                self.scroll_handle.set_offset(Point::default());
+                self.error_kind = Some(err.kind);
+                self.error = Some(err.message);
+                cx.notify();
+            }
             return;
         }
+        self.disconnected_in_flight_gen = None;
         self.loading = false;
         self.loading_more = false;
         match result {
             Ok(resp) => {
                 self.error = None;
+                self.error_kind = None;
                 self.executed_query = resp.query;
                 self.next_cursor = resp.next_cursor;
                 if append {
@@ -701,7 +771,8 @@ impl GlobalSearchModal {
                 self.selected_index = 0;
                 self.kind_filter = None;
                 self.scroll_handle.set_offset(Point::default());
-                self.error = Some(err);
+                self.error_kind = Some(err.kind);
+                self.error = Some(err.message);
             }
         }
         cx.notify();
@@ -747,6 +818,7 @@ impl GlobalSearchModal {
             (None, false)
         };
         self.request_gen = self.request_gen.wrapping_add(1);
+        self.disconnected_in_flight_gen = None;
         let request_gen = self.request_gen;
         if effective_append {
             self.loading_more = true;
@@ -760,6 +832,7 @@ impl GlobalSearchModal {
             self.scroll_handle.set_offset(Point::default());
         }
         self.error = None;
+        self.error_kind = None;
         let query = ServerTranscriptSearchQuery {
             q,
             project_id: self.project_filter.clone(),

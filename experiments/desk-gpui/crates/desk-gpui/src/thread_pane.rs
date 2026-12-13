@@ -112,6 +112,7 @@ struct SearchJumpAnchor {
     thread_id: String,
     item_id: String,
     anchor_item_id: String,
+    fallback_applied: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3956,6 +3957,28 @@ impl ThreadPane {
             .collect()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn select_item_for_test(&mut self, next: Option<String>) {
+        self.set_selected_item_id(next);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_transcript_search_open(&self) -> bool {
+        self.search_open
+    }
+
+    fn set_selected_item_id(&mut self, next: Option<String>) {
+        self.pending_jump_anchor = None;
+        self.selected_item_id = next;
+        let keep_revealed = self
+            .revealed_jump_item_id
+            .as_deref()
+            .is_some_and(|rev| self.selected_item_id.as_deref() == Some(rev));
+        if !keep_revealed && self.revealed_jump_item_id.take().is_some() {
+            self.list_state.reset(self.visible_item_count());
+        }
+    }
+
     pub fn set_items(&mut self, sid: String, items: Vec<ThreadItemView>) {
         let was_same_session = self.displayed_session_id.as_deref() == Some(sid.as_str());
         let items_changed = self.items != items;
@@ -4070,7 +4093,7 @@ impl ThreadPane {
         if !was_same_session {
             self.list_state.reset(self.visible_item_count());
         }
-        self.apply_pending_jump_anchor();
+        self.apply_pending_jump_anchor_for_update(was_same_session && !items_changed);
     }
 
     pub fn set_item_thread_ids(&mut self, map: HashMap<String, String>) {
@@ -4089,26 +4112,38 @@ impl ThreadPane {
             thread_id,
             item_id,
             anchor_item_id,
+            fallback_applied: false,
         });
         if self.displayed_session_id.as_deref() == Some(session_id.as_str()) {
-            self.apply_pending_jump_anchor()
+            self.apply_pending_jump_anchor_for_update(false)
         } else {
             None
         }
     }
 
-    fn apply_pending_jump_anchor(&mut self) -> Option<usize> {
+    fn apply_pending_jump_anchor_for_update(&mut self, unchanged_same_session: bool) -> Option<usize> {
         let anchor = self.pending_jump_anchor.as_ref()?.clone();
         if self.displayed_session_id.as_deref() != Some(anchor.session_id.as_str()) {
             return None;
         }
-        let found = resolve_jump_target_index(
+        let Some(found) = resolve_jump_target_index(
             &self.items,
             &self.item_thread_ids,
             &anchor.thread_id,
             &anchor.item_id,
             &anchor.anchor_item_id,
-        )?;
+        ) else {
+            if unchanged_same_session && !self.is_turn_active() {
+                self.pending_jump_anchor = None;
+            }
+            return None;
+        };
+        if !found.exact && anchor.fallback_applied {
+            if unchanged_same_session && !self.is_turn_active() {
+                self.pending_jump_anchor = None;
+            }
+            return None;
+        }
         let prev_revealed = self.revealed_jump_item_id.clone();
         self.revealed_jump_item_id = found.reveals_hidden.then(|| found.item_id.clone());
         if self.search_open {
@@ -4126,6 +4161,8 @@ impl ThreadPane {
         self.list_state.scroll_to_reveal_item(visible_ix);
         if found.exact {
             self.pending_jump_anchor = None;
+        } else if let Some(pending) = self.pending_jump_anchor.as_mut() {
+            pending.fallback_applied = true;
         }
         Some(visible_ix)
     }
@@ -4353,6 +4390,7 @@ impl ThreadPane {
     }
 
     pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_jump_anchor = None;
         self.context_menu = None;
         self.model_picker.close();
         self.search_open = true;
@@ -6881,12 +6919,7 @@ impl Render for ThreadPane {
                                                 .text_color(rgb(palette.fg3))
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.selected_item_id = None;
-                                                    this.pending_jump_anchor = None;
-                                                    if this.revealed_jump_item_id.take().is_some() {
-                                                        this.list_state
-                                                            .reset(this.visible_item_count());
-                                                    }
+                                                    this.set_selected_item_id(None);
                                                     cx.notify();
                                                 }))
                                                 .child("닫기"),
@@ -8771,13 +8804,12 @@ fn render_tool_row(
         })
         .on_click(move |_, _, cx| {
             pane.update(cx, |this, cx| {
-                this.pending_jump_anchor = None;
-                this.selected_item_id =
-                    if this.selected_item_id.as_deref() == Some(item_id.as_str()) {
-                        None
-                    } else {
-                        Some(item_id.clone())
-                    };
+                let next = if this.selected_item_id.as_deref() == Some(item_id.as_str()) {
+                    None
+                } else {
+                    Some(item_id.clone())
+                };
+                this.set_selected_item_id(next);
                 cx.notify();
             });
         })
@@ -9031,12 +9063,12 @@ fn render_other_row(
                 })
                 .on_click(move |_, _, cx| {
                     pane.update(cx, |this, cx| {
-                        this.selected_item_id =
-                            if this.selected_item_id.as_deref() == Some(item_id.as_str()) {
-                                None
-                            } else {
-                                Some(item_id.clone())
-                            };
+                        let next = if this.selected_item_id.as_deref() == Some(item_id.as_str()) {
+                            None
+                        } else {
+                            Some(item_id.clone())
+                        };
+                        this.set_selected_item_id(next);
                         cx.notify();
                     });
                 })
