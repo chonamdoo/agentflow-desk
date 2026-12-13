@@ -51,6 +51,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.Response
@@ -600,5 +601,192 @@ class ApprovalDispatchCounterexampleTest {
         assertTrue(emptyBodyRepo.fetchSnapshot().isFailure)
         val emptyBodyState = feedStore.state.value?.feedState as ApprovalFeedState.Error
         assertEquals(ApprovalReadFailureKind.MALFORMED_RESPONSE, emptyBodyState.kind)
+    }
+
+    @Test
+    fun hostSwitchResetIsolatesLedgerFromInFlightCompletionAndExceptionOfPreviousHost() = runTest {
+        val hostA = HostProfile(
+            id = "host-a",
+            displayName = "a.tail.ts.net",
+            baseUrl = "https://a.tail.ts.net",
+            transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+            isActive = true,
+            pairedAtEpochMs = 1_000L,
+        )
+        val hostB = HostProfile(
+            id = "host-b",
+            displayName = "b.tail.ts.net",
+            baseUrl = "https://b.tail.ts.net",
+            transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+            isActive = true,
+            pairedAtEpochMs = 2_000L,
+        )
+        val hostRepo = MutableHostRepo()
+        hostRepo.setProfile(hostA)
+        val ledger = ApprovalDispatchLedger()
+
+        val dispatchEntered = CompletableDeferred<Unit>()
+        val releaseDispatch = CompletableDeferred<Unit>()
+        val ticketA = SignedActionTicketDto(
+            ticketId = "tkt_host_a",
+            cardId = "apr:apr-host-a",
+            approvalId = "apr-host-a",
+            action = "approve",
+            payloadSha256 = validSha,
+            botId = "bot-a",
+            policyEpoch = 1,
+            channel = "mobile",
+            deviceBinding = "dev-a",
+            exp = 1_800_000_000_000L,
+            nonce = "0123456789abcdef0123456789abcdef",
+            mac = validSha,
+        )
+        val api = object : StubApiService() {
+            override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
+                Response.success(201, IssueBotTicketResponseDto(ticket = ticketA.copy(approvalId = request.approvalId)))
+
+            override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> {
+                if (request.ticket.approvalId.startsWith("apr-host-a")) {
+                    dispatchEntered.complete(Unit)
+                    releaseDispatch.await()
+                }
+                return Response.success(TicketDispatchResponseDto(dispatched = true, ok = true))
+            }
+        }
+        val repo = ApprovalRepositoryImpl(hostRepo, api, FakeSigner(), ledger)
+
+        val hostAFlight = async {
+            repo.resolveApproval(
+                ApprovalDecision("apr-host-a", ApprovalScopeChoice.ONCE, cardId = "apr:apr-host-a", payloadSha256 = validSha, policyEpoch = 1),
+            )
+        }
+        dispatchEntered.await()
+        assertEquals(1, ledger.snapshot().metrics.totalDispatchAttempts)
+
+        hostRepo.setProfile(hostB)
+        ledger.reset()
+        assertEquals(0, ledger.snapshot().metrics.totalDispatchAttempts)
+        assertEquals(0, ledger.snapshot().metrics.acceptedDispatches)
+
+        releaseDispatch.complete(Unit)
+        hostAFlight.await()
+
+        val afterHostAComplete = ledger.snapshot()
+        assertEquals(0, afterHostAComplete.metrics.totalDispatchAttempts)
+        assertEquals(0, afterHostAComplete.metrics.acceptedDispatches)
+        assertEquals(0, afterHostAComplete.metrics.failedDispatches)
+        assertEquals(0, afterHostAComplete.metrics.ambiguousDispatches)
+        assertTrue(afterHostAComplete.states.isEmpty())
+        assertTrue(afterHostAComplete.records.isEmpty())
+
+        val hostBApprove = repo.resolveApproval(
+            ApprovalDecision("apr-host-b", ApprovalScopeChoice.ONCE, cardId = "apr:apr-host-b", payloadSha256 = validSha, policyEpoch = 1),
+        ).getOrThrow()
+        assertTrue(hostBApprove.accepted)
+        assertEquals(1, ledger.snapshot().metrics.totalDispatchAttempts)
+        assertEquals(1, ledger.snapshot().metrics.acceptedDispatches)
+        assertEquals(ApprovalLifecycleState.ACCEPTED_AWAITING_SNAPSHOT, ledger.stateOf("apr-host-b"))
+
+        val errEntered = CompletableDeferred<Unit>()
+        val releaseErr = CompletableDeferred<Unit>()
+        val errApi = object : StubApiService() {
+            override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
+                Response.success(201, IssueBotTicketResponseDto(ticket = ticketA.copy(approvalId = request.approvalId)))
+
+            override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> {
+                errEntered.complete(Unit)
+                releaseErr.await()
+                throw SocketTimeoutException("host B timed out after switching back to A")
+            }
+        }
+        val errRepo = ApprovalRepositoryImpl(hostRepo, errApi, FakeSigner(), ledger)
+        val errFlight = async {
+            errRepo.resolveApproval(
+                ApprovalDecision("apr-host-b-err", ApprovalScopeChoice.ONCE, cardId = "apr:apr-host-b-err", payloadSha256 = validSha, policyEpoch = 1),
+            )
+        }
+        errEntered.await()
+        hostRepo.setProfile(hostA)
+        ledger.reset()
+        releaseErr.complete(Unit)
+        assertTrue(errFlight.await().isFailure)
+
+        val afterErrOnOldGen = ledger.snapshot()
+        assertEquals(0, afterErrOnOldGen.metrics.totalDispatchAttempts)
+        assertEquals(0, afterErrOnOldGen.metrics.ambiguousDispatches)
+        assertEquals(0, afterErrOnOldGen.metrics.acceptedDispatches)
+        assertTrue(afterErrOnOldGen.states.isEmpty())
+        assertTrue(afterErrOnOldGen.records.isEmpty())
+
+        val issueEntered = CompletableDeferred<Unit>()
+        val releaseIssue = CompletableDeferred<Unit>()
+        var dispatchCallsAfterSwitch = 0
+        val preDispatchSwitchApi = object : StubApiService() {
+            override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> {
+                issueEntered.complete(Unit)
+                releaseIssue.await()
+                return Response.success(201, IssueBotTicketResponseDto(ticket = ticketA.copy(approvalId = request.approvalId)))
+            }
+
+            override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> {
+                dispatchCallsAfterSwitch++
+                return Response.success(TicketDispatchResponseDto(dispatched = true, ok = true))
+            }
+        }
+        val switchRepo = ApprovalRepositoryImpl(hostRepo, preDispatchSwitchApi, FakeSigner(), ledger)
+        val preSwitchFlight = async {
+            switchRepo.resolveApproval(
+                ApprovalDecision("apr-pre-switch", ApprovalScopeChoice.ONCE, cardId = "apr:apr-pre-switch", payloadSha256 = validSha, policyEpoch = 1),
+            ).getOrThrow()
+        }
+        issueEntered.await()
+        hostRepo.setProfile(hostB)
+        ledger.reset()
+        releaseIssue.complete(Unit)
+        val switchedOutcome = preSwitchFlight.await()
+        assertFalse(switchedOutcome.accepted)
+        assertEquals(0, dispatchCallsAfterSwitch)
+        assertEquals(0, ledger.snapshot().metrics.totalDispatchAttempts)
+        assertTrue(ledger.snapshot().states.isEmpty())
+
+        val returnHostBDeny = repo.resolveApproval(
+            ApprovalDecision("apr-host-b-deny", ApprovalScopeChoice.REJECT, cardId = "apr:apr-host-b-deny", payloadSha256 = validSha, policyEpoch = 1),
+        ).getOrThrow()
+        assertTrue(returnHostBDeny.accepted)
+        assertEquals(1, ledger.snapshot().metrics.totalDispatchAttempts)
+        assertEquals(1, ledger.snapshot().metrics.acceptedDispatches)
+        assertEquals(ApprovalLifecycleState.ACCEPTED_AWAITING_SNAPSHOT, ledger.stateOf("apr-host-b-deny"))
+
+        val cancelEntered = CompletableDeferred<Unit>()
+        val cancelHold = CompletableDeferred<Unit>()
+        val cancelApi = object : StubApiService() {
+            override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
+                Response.success(201, IssueBotTicketResponseDto(ticket = ticketA.copy(approvalId = request.approvalId)))
+
+            override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> {
+                cancelEntered.complete(Unit)
+                cancelHold.await()
+                return Response.success(TicketDispatchResponseDto(dispatched = true, ok = true))
+            }
+        }
+        val cancelRepo = ApprovalRepositoryImpl(hostRepo, cancelApi, FakeSigner(), ledger)
+        val cancelJob = launch {
+            cancelRepo.resolveApproval(
+                ApprovalDecision("apr-same-id", ApprovalScopeChoice.ONCE, cardId = "apr:apr-same-id", payloadSha256 = validSha, policyEpoch = 1),
+            )
+        }
+        cancelEntered.await()
+        hostRepo.setProfile(hostA)
+        ledger.reset()
+        val newGen = ledger.tryBeginFlightForGeneration("apr-same-id")
+        assertNotNull(newGen)
+        cancelJob.cancel()
+        cancelJob.join()
+
+        assertTrue(ledger.isInFlight("apr-same-id"))
+        assertEquals(0, ledger.snapshot().metrics.totalDispatchAttempts)
+        assertEquals(0, ledger.snapshot().metrics.ambiguousDispatches)
+        assertEquals(ApprovalLifecycleState.DISPATCHING, ledger.stateOf("apr-same-id"))
+        ledger.releaseFlightOnException("apr-same-id", newGen)
     }
 }

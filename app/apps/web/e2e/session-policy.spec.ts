@@ -132,7 +132,7 @@ fi
       provider: "codex",
       model: allowed,
       accountId: profile,
-      role: "pm",
+      role: "agent",
       projectId: project.id,
     });
     const checked = checks.filter(

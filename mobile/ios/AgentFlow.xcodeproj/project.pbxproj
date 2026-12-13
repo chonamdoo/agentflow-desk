@@ -8,12 +8,13 @@
 
 /* Begin PBXBuildFile section */
 		0DE4F2CC973E34A8794B56F6 /* AgentFlowDomain in Frameworks */ = {isa = PBXBuildFile; productRef = 2030C8B42096531DC14659BE /* AgentFlowDomain */; };
+		2C5EB402E83A2D8E57D7846C /* ApprovalRealServerUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4572EA2BE82E541EFA4D9420 /* ApprovalRealServerUITests.swift */; };
+		440FAE4C4FEB7B0447F6AB20 /* WorkspaceRealServerUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97B5E21554F0F53030FDAD6D /* WorkspaceRealServerUITests.swift */; };
 		6B7933A75F42FCF5BD3724AB /* AgentFlowAGUI in Frameworks */ = {isa = PBXBuildFile; productRef = D145692755DC582539A8C96C /* AgentFlowAGUI */; };
 		87918798547F1C21566B8F33 /* AgentFlowData in Frameworks */ = {isa = PBXBuildFile; productRef = 76724C86DDD8207897CE1B12 /* AgentFlowData */; };
 		8DA732CC5DE1FBFC424381C1 /* AgentFlowApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F95A439A647FD4DC462744BE /* AgentFlowApp.swift */; };
 		9705589282A33EC7C02B53F0 /* McpReadOnlyRealServerUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75BC3B35B75E7321B462ACA6 /* McpReadOnlyRealServerUITests.swift */; };
-		DA5417B9E23040368C3FA014 = {isa = PBXBuildFile; fileRef = 03616732D7904280A470C257; };
-		156406B63EECA550356231BA = {isa = PBXBuildFile; fileRef = EC933DA87C108A412FA147D8; };
+		CFE00F064FACD77BA8CA68B0 /* StateJourneyRealServerUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE142B91BE4620C9B13A3612 /* StateJourneyRealServerUITests.swift */; };
 		DC9B7B87D7298B9A9B26407D /* AgentFlowFeatures in Frameworks */ = {isa = PBXBuildFile; productRef = 8D6E1B311B572C2D67CF8493 /* AgentFlowFeatures */; };
 		F0B137AF87E2ACBC1BFCF3C7 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D56FD297B09256535331A0AE /* Assets.xcassets */; };
 		FB513E898637A8A8EDF2604F /* AgentFlowDesignSystem in Frameworks */ = {isa = PBXBuildFile; productRef = 7CD3333153FEC45DEB219E0F /* AgentFlowDesignSystem */; };
@@ -30,14 +31,15 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		4572EA2BE82E541EFA4D9420 /* ApprovalRealServerUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalRealServerUITests.swift; sourceTree = "<group>"; };
 		5FB9FC63A5577140B446B4AC /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		663B210E4718C00A8CCE36F3 /* AgentFlowUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = AgentFlowUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		6B94C65ABCBF80BB48643985 /* AgentFlow.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AgentFlow.entitlements; sourceTree = "<group>"; };
 		75BC3B35B75E7321B462ACA6 /* McpReadOnlyRealServerUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = McpReadOnlyRealServerUITests.swift; sourceTree = "<group>"; };
-		EC933DA87C108A412FA147D8 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceRealServerUITests.swift; sourceTree = "<group>"; };
-		03616732D7904280A470C257 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalRealServerUITests.swift; sourceTree = "<group>"; };
 		775053CE7D14D16ED31EC4D6 /* AgentFlowKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = AgentFlowKit; path = Packages/AgentFlowKit; sourceTree = SOURCE_ROOT; };
 		7FA87B13A6F00394B6F9534A /* AgentFlow.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = AgentFlow.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		97B5E21554F0F53030FDAD6D /* WorkspaceRealServerUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceRealServerUITests.swift; sourceTree = "<group>"; };
+		AE142B91BE4620C9B13A3612 /* StateJourneyRealServerUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StateJourneyRealServerUITests.swift; sourceTree = "<group>"; };
 		D56FD297B09256535331A0AE /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		F95A439A647FD4DC462744BE /* AgentFlowApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentFlowApp.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -61,9 +63,10 @@
 		02A2ED6D724A67AE90C9471F /* UITests */ = {
 			isa = PBXGroup;
 			children = (
+				4572EA2BE82E541EFA4D9420 /* ApprovalRealServerUITests.swift */,
 				75BC3B35B75E7321B462ACA6 /* McpReadOnlyRealServerUITests.swift */,
-				03616732D7904280A470C257,
-				EC933DA87C108A412FA147D8,
+				AE142B91BE4620C9B13A3612 /* StateJourneyRealServerUITests.swift */,
+				97B5E21554F0F53030FDAD6D /* WorkspaceRealServerUITests.swift */,
 			);
 			path = UITests;
 			sourceTree = "<group>";
@@ -211,9 +214,10 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				2C5EB402E83A2D8E57D7846C /* ApprovalRealServerUITests.swift in Sources */,
 				9705589282A33EC7C02B53F0 /* McpReadOnlyRealServerUITests.swift in Sources */,
-				DA5417B9E23040368C3FA014,
-				156406B63EECA550356231BA,
+				CFE00F064FACD77BA8CA68B0 /* StateJourneyRealServerUITests.swift in Sources */,
+				440FAE4C4FEB7B0447F6AB20 /* WorkspaceRealServerUITests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

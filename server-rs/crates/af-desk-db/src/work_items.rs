@@ -276,27 +276,28 @@ pub(crate) fn ensure_work_items_schema(conn: &Connection) -> Result<(), DbError>
         );",
     )?;
     if table_has_legacy_single_id_pk(conn)? {
-        let existing_cols: HashSet<String> = work_item_table_columns(conn)?
+        let legacy_cols: HashSet<String> = work_item_table_columns(conn)?
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-        let assignee_expr = if existing_cols.contains("assignee") {
+        let assignee_expr = if legacy_cols.contains("assignee") {
             "assignee"
         } else {
             "NULL"
         };
-        let depends_expr = if existing_cols.contains("depends_on_json") {
+        let depends_expr = if legacy_cols.contains("depends_on_json") {
             "COALESCE(depends_on_json, '[]')"
         } else {
             "'[]'"
         };
-        let revision_expr = if existing_cols.contains("revision") {
+        let revision_expr = if legacy_cols.contains("revision") {
             "CASE WHEN revision >= 1 THEN revision ELSE 1 END"
         } else {
             "1"
         };
         let migrate_sql = format!(
-            "CREATE TABLE session_work_items_v2 (
+            "ALTER TABLE session_work_items RENAME TO session_work_items_legacy;
+            CREATE TABLE session_work_items (
                 id TEXT NOT NULL,
                 session_id TEXT NOT NULL,
                 project_id TEXT,
@@ -315,12 +316,11 @@ pub(crate) fn ensure_work_items_schema(conn: &Connection) -> Result<(), DbError>
                 CHECK (status != 'verified_done' OR (evidence_ref IS NOT NULL AND length(trim(evidence_ref)) > 0)),
                 CHECK (revision >= 1)
             );
-            INSERT INTO session_work_items_v2
+            INSERT INTO session_work_items
                 (id, session_id, project_id, origin_turn_seq, title, assignee, depends_on_json, verbatim_constraint, status, evidence_ref, revision, created_at, updated_at)
             SELECT id, session_id, project_id, origin_turn_seq, title, {assignee_expr}, {depends_expr}, verbatim_constraint, status, evidence_ref, {revision_expr}, created_at, updated_at
-            FROM session_work_items;
-            DROP TABLE session_work_items;
-            ALTER TABLE session_work_items_v2 RENAME TO session_work_items;"
+            FROM session_work_items_legacy;
+            DROP TABLE session_work_items_legacy;"
         );
         with_write_tx(conn, |tx| {
             tx.execute_batch(&migrate_sql)?;
@@ -809,19 +809,25 @@ fn lookup_mutation_receipt_on_tx<T: for<'de> Deserialize<'de>>(
     actor: WorkItemActor,
     request_fingerprint: &str,
 ) -> Result<Option<T>, DbError> {
-    let row: Option<(String, String, String, String)> = tx
+    let row: Option<(String, String, String, String, i64)> = tx
         .query_row(
-            "SELECT actor, operation, request_fingerprint, response_json
+            "SELECT actor, operation, request_fingerprint, response_json, seq
              FROM session_work_item_mutations
              WHERE session_id = ?1 AND idempotency_key = ?2
              LIMIT 1",
             params![session_id, idempotency_key],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((stored_actor, stored_op, stored_fp, response_json)) = row else {
+    let Some((stored_actor, stored_op, stored_fp, response_json, stored_seq)) = row else {
         return Ok(None);
     };
+    if stored_seq < 0 {
+        return Err(DbError::Conflict {
+            code: ERR_WORK_ITEM_IDEMPOTENCY_CONFLICT,
+            message: format!("Stored idempotency receipt for '{idempotency_key}' has invalid seq"),
+        });
+    }
     if stored_actor != actor.as_str() || stored_op != operation || stored_fp != request_fingerprint
     {
         return Err(DbError::Conflict {
@@ -874,7 +880,7 @@ fn store_mutation_receipt_on_tx<T: Serialize>(
              SELECT rowid
              FROM session_work_item_mutations
              WHERE session_id = ?1
-             ORDER BY created_at DESC, rowid DESC
+             ORDER BY seq DESC, created_at DESC, rowid DESC
              LIMIT -1 OFFSET ?2
          )",
         params![
@@ -1547,8 +1553,8 @@ impl DeskDb {
         })
     }
 
-    /// Atomically creates or updates a batch of session work items in a single SQLite transaction.
-    pub fn upsert_session_work_items_batch(
+    #[cfg(test)]
+    fn upsert_session_work_items_batch(
         &self,
         session_id: &str,
         inputs: Vec<UpsertSessionWorkItemInput>,
@@ -2658,6 +2664,74 @@ mod tests {
         let a_items = db.list_session_work_items(&sess_a.id).expect("list a");
         assert_eq!(a_items.len(), 1);
         assert_eq!(a_items[0].title, "Legacy A");
+        assert_eq!(a_items[0].assignee, None);
+        assert!(a_items[0].depends_on.is_empty());
+        assert_eq!(a_items[0].revision, 1);
+    }
+
+    #[test]
+    fn legacy_single_pk_work_items_table_preserves_assignee_dependencies_and_revision() {
+        let db = open_test_db();
+        let (sess_a, _) = db
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .expect("create sess a");
+        let (sess_b, _) = db
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .expect("create sess b");
+
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "DROP TABLE session_work_items;
+                 CREATE TABLE session_work_items (
+                     id TEXT PRIMARY KEY,
+                     session_id TEXT NOT NULL,
+                     project_id TEXT,
+                     origin_turn_seq INTEGER NOT NULL,
+                     title TEXT NOT NULL,
+                     assignee TEXT,
+                     depends_on_json TEXT NOT NULL DEFAULT '[]',
+                     verbatim_constraint TEXT,
+                     status TEXT NOT NULL,
+                     evidence_ref TEXT,
+                     revision INTEGER NOT NULL DEFAULT 1,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     CHECK (status IN ('open', 'in_progress', 'blocked', 'verified_done', 'dropped_by_user')),
+                     CHECK (status != 'verified_done' OR (evidence_ref IS NOT NULL AND length(trim(evidence_ref)) > 0))
+                 );",
+            )?;
+            conn.execute(
+                "INSERT INTO session_work_items
+                 (id, session_id, project_id, origin_turn_seq, title, assignee, depends_on_json, verbatim_constraint, status, evidence_ref, revision, created_at, updated_at)
+                 VALUES ('wi-1', ?1, NULL, 1, 'Legacy A', 'agent-7', '[\"wi-0\",\"wi-9\"]', 'Keep me', 'in_progress', NULL, 5, '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
+                [&sess_a.id],
+            )?;
+            super::ensure_work_items_schema(conn)?;
+            super::ensure_work_items_schema(conn)
+        })
+        .expect("migrate legacy table with populated columns");
+
+        let a_items = db.list_session_work_items(&sess_a.id).expect("list a");
+        assert_eq!(a_items.len(), 1);
+        assert_eq!(a_items[0].assignee.as_deref(), Some("agent-7"));
+        assert_eq!(
+            a_items[0].depends_on,
+            vec!["wi-0".to_string(), "wi-9".to_string()]
+        );
+        assert_eq!(a_items[0].revision, 5);
+        assert_eq!(a_items[0].status, "in_progress");
+
+        let b_out = db
+            .upsert_session_work_item(
+                &sess_b.id,
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-1".to_string()),
+                    title: "New B".to_string(),
+                    ..Default::default()
+                },
+            )
+            .expect("insert same id in sess b after migration");
+        assert!(b_out.created);
     }
 
     #[test]
@@ -3022,8 +3096,16 @@ mod tests {
             .session_snapshot(&session.id, None)
             .expect("snapshot before archive");
         assert!(!before.project_archived);
+        let page = || {
+            Some(crate::read::SnapshotQuery {
+                turns: 5,
+                before: None,
+                item: None,
+                count_earlier: true,
+            })
+        };
         let before_limited = db
-            .session_snapshot(&session.id, Some(5))
+            .session_snapshot(&session.id, page())
             .expect("limited snapshot before archive");
         assert!(!before_limited.project_archived);
 
@@ -3035,7 +3117,7 @@ mod tests {
         assert!(after.project_archived);
         assert!(after.session.archived_at.is_none());
         let after_limited = db
-            .session_snapshot(&session.id, Some(5))
+            .session_snapshot(&session.id, page())
             .expect("limited snapshot after archive");
         assert!(after_limited.project_archived);
 

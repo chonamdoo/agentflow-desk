@@ -1,27 +1,34 @@
-import type { SnippetPart } from "@codeden/contracts";
+import { searchMatchRanges } from "@codeden/contracts";
+import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
-export function SnippetText({ parts, className }: { parts: SnippetPart[]; className?: string }) {
+export function SnippetText({
+  text,
+  terms,
+  className,
+}: {
+  text: string;
+  terms: string[];
+  className?: string;
+}) {
+  const parts: ReactNode[] = [];
   let offset = 0;
-  const keyed = parts.map((part) => {
-    const key = `${offset}:${part.match ? "m" : "t"}:${part.text.length}`;
-    offset += part.text.length;
-    return { key, part };
-  });
+  for (const [start, end] of searchMatchRanges(text, terms)) {
+    if (offset < start) parts.push(text.slice(offset, start));
+    parts.push(
+      <mark
+        key={start}
+        className="rounded-[3px] bg-[color-mix(in_oklch,var(--ember,var(--primary))_24%,transparent)] px-0.5 font-medium text-foreground"
+      >
+        {text.slice(start, end)}
+      </mark>,
+    );
+    offset = end;
+  }
   return (
     <span className={cn("min-w-0", className)}>
-      {keyed.map(({ key, part }) =>
-        part.match ? (
-          <mark
-            key={key}
-            className="rounded-[3px] bg-[color-mix(in_oklch,var(--ember,var(--primary))_24%,transparent)] px-0.5 font-medium text-foreground"
-          >
-            {part.text}
-          </mark>
-        ) : (
-          <span key={key}>{part.text}</span>
-        ),
-      )}
+      {parts}
+      {text.slice(offset)}
     </span>
   );
 }
