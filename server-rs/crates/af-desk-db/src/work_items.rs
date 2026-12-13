@@ -3022,8 +3022,16 @@ mod tests {
             .session_snapshot(&session.id, None)
             .expect("snapshot before archive");
         assert!(!before.project_archived);
+        let page = || {
+            Some(crate::read::SnapshotQuery {
+                turns: 5,
+                before: None,
+                item: None,
+                count_earlier: true,
+            })
+        };
         let before_limited = db
-            .session_snapshot(&session.id, Some(5))
+            .session_snapshot(&session.id, page())
             .expect("limited snapshot before archive");
         assert!(!before_limited.project_archived);
 
@@ -3035,7 +3043,7 @@ mod tests {
         assert!(after.project_archived);
         assert!(after.session.archived_at.is_none());
         let after_limited = db
-            .session_snapshot(&session.id, Some(5))
+            .session_snapshot(&session.id, page())
             .expect("limited snapshot after archive");
         assert!(after_limited.project_archived);
 
