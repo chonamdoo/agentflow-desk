@@ -41,15 +41,17 @@ public enum SpeechPlaybackState: Equatable, Sendable {
 @MainActor
 public protocol SpeechSynthesizerDriver: AnyObject {
     var isSpeaking: Bool { get }
-    var onFinished: (@MainActor () -> Void)? { get set }
-    func speak(_ text: String, language: String)
+    var onFinished: (@MainActor (UInt64) -> Void)? { get set }
+    func speak(_ text: String, language: String, token: UInt64)
     func stopImmediate()
 }
 
 @MainActor
 private final class LiveSpeechSynthesizerDriver: NSObject, SpeechSynthesizerDriver, AVSpeechSynthesizerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
-    var onFinished: (@MainActor () -> Void)?
+    private var activeUtteranceId: ObjectIdentifier?
+    private var activeToken: UInt64?
+    var onFinished: (@MainActor (UInt64) -> Void)?
 
     override init() {
         super.init()
@@ -60,28 +62,42 @@ private final class LiveSpeechSynthesizerDriver: NSObject, SpeechSynthesizerDriv
         synthesizer.isSpeaking
     }
 
-    func speak(_ text: String, language: String) {
+    func speak(_ text: String, language: String, token: UInt64) {
         if synthesizer.isSpeaking {
+            activeUtteranceId = nil
+            activeToken = nil
             synthesizer.stopSpeaking(at: .immediate)
         }
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = AVSpeechSynthesisVoice(language: language)
+        activeUtteranceId = ObjectIdentifier(utterance)
+        activeToken = token
         synthesizer.speak(utterance)
     }
 
     func stopImmediate() {
+        activeUtteranceId = nil
+        activeToken = nil
         synthesizer.stopSpeaking(at: .immediate)
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        let finishedId = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
-            self?.onFinished?()
+            guard let self, self.activeUtteranceId == finishedId, let token = self.activeToken else { return }
+            self.activeUtteranceId = nil
+            self.activeToken = nil
+            self.onFinished?(token)
         }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        let cancelledId = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
-            self?.onFinished?()
+            guard let self, self.activeUtteranceId == cancelledId, let token = self.activeToken else { return }
+            self.activeUtteranceId = nil
+            self.activeToken = nil
+            self.onFinished?(token)
         }
     }
 }
@@ -147,6 +163,7 @@ private final class SpeechPlaybackObserverBox: @unchecked Sendable {
 public final class SpeechReader {
     public static let shared = SpeechReader()
     private let driver: any SpeechSynthesizerDriver
+    private var playbackToken: UInt64 = 0
     public private(set) var state: SpeechPlaybackState = .idle
     public private(set) var isRecordingSuppressed: Bool = false
     #if os(iOS)
@@ -163,8 +180,8 @@ public final class SpeechReader {
     public init(driver: (any SpeechSynthesizerDriver)? = nil) {
         let resolvedDriver = driver ?? LiveSpeechSynthesizerDriver()
         self.driver = resolvedDriver
-        resolvedDriver.onFinished = { [weak self] in
-            guard let self else { return }
+        resolvedDriver.onFinished = { [weak self] token in
+            guard let self, token == self.playbackToken else { return }
             if case .speaking = self.state {
                 self.state = .idle
             }
@@ -195,6 +212,7 @@ public final class SpeechReader {
     public func setRecordingActive(_ active: Bool) {
         isRecordingSuppressed = active
         if active && (isSpeaking || driver.isSpeaking) {
+            playbackToken &+= 1
             driver.stopImmediate()
             state = .stopped
         }
@@ -203,15 +221,18 @@ public final class SpeechReader {
     public func speak(_ text: String) {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, !isRecordingSuppressed else { return }
+        playbackToken &+= 1
+        let token = playbackToken
         if isSpeaking || driver.isSpeaking {
             driver.stopImmediate()
         }
         state = .speaking(text: cleaned)
-        driver.speak(cleaned, language: "ko-KR")
+        driver.speak(cleaned, language: "ko-KR", token: token)
     }
 
     public func stop() {
         let wasActive = isSpeaking || driver.isSpeaking
+        playbackToken &+= 1
         driver.stopImmediate()
         if wasActive {
             state = .stopped
@@ -220,18 +241,21 @@ public final class SpeechReader {
 
     public func handleAudioRouteDisconnect() {
         guard isSpeaking || driver.isSpeaking else { return }
+        playbackToken &+= 1
         driver.stopImmediate()
         state = .interrupted
     }
 
     public func handleAudioInterruptionBegan() {
         guard isSpeaking || driver.isSpeaking else { return }
+        playbackToken &+= 1
         driver.stopImmediate()
         state = .interrupted
     }
 
     public func handleDidEnterBackground() {
         guard isSpeaking || driver.isSpeaking else { return }
+        playbackToken &+= 1
         driver.stopImmediate()
         state = .stopped
     }

@@ -146,13 +146,15 @@ private final class StubVoiceAudioPipeline: VoiceAudioPipelineProviding, @unchec
 @MainActor
 private final class StubSpeechSynthesizerDriver: SpeechSynthesizerDriver {
     var isSpeaking: Bool = false
-    var onFinished: (@MainActor () -> Void)?
+    var onFinished: (@MainActor (UInt64) -> Void)?
     var spokenTexts: [String] = []
+    var spokenTokens: [UInt64] = []
     var stopCount: Int = 0
 
-    func speak(_ text: String, language: String) {
+    func speak(_ text: String, language: String, token: UInt64) {
         _ = language
         spokenTexts.append(text)
+        spokenTokens.append(token)
         isSpeaking = true
     }
 
@@ -161,12 +163,75 @@ private final class StubSpeechSynthesizerDriver: SpeechSynthesizerDriver {
         isSpeaking = false
     }
 
-    func completeNaturalPlayback() {
-        isSpeaking = false
-        onFinished?()
+    func completeNaturalPlayback(token: UInt64? = nil) {
+        let target = token ?? spokenTokens.last ?? 0
+        if target == spokenTokens.last {
+            isSpeaking = false
+        }
+        onFinished?(target)
+    }
+
+    func deliverDelayedCancel(for token: UInt64) {
+        onFinished?(token)
     }
 }
 #endif
+
+private final class SuspendedStartVoiceAudioPipeline: VoiceAudioPipelineProviding, @unchecked Sendable {
+    struct State {
+        var pendingStartContinuations: [UInt64: CheckedContinuation<Void, Error>] = [:]
+        var suspendFirstStart: Bool = true
+        var startCount: Int = 0
+        var stopTokens: [UInt64?] = []
+    }
+
+    private let box = LockedVoiceState(State())
+
+    func startAsync(
+        token: UInt64,
+        onTranscript: @escaping @Sendable (String, Bool, UInt64) -> Void,
+        onError: @escaping @Sendable (String, Int) -> Void
+    ) async throws {
+        _ = onTranscript
+        _ = onError
+        let shouldSuspend = box.withLock { state -> Bool in
+            state.startCount += 1
+            if state.suspendFirstStart {
+                state.suspendFirstStart = false
+                return true
+            }
+            return false
+        }
+        if shouldSuspend {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                box.withLock { $0.pendingStartContinuations[token] = continuation }
+            }
+        }
+    }
+
+    func hasSuspendedStart() -> Bool {
+        box.withLock { !$0.pendingStartContinuations.isEmpty }
+    }
+
+    func resumeSuspendedStarts(error: Error? = nil) {
+        let continuations = box.withLock { state -> [CheckedContinuation<Void, Error>] in
+            let list = Array(state.pendingStartContinuations.values)
+            state.pendingStartContinuations.removeAll()
+            return list
+        }
+        for continuation in continuations {
+            if let error {
+                continuation.resume(throwing: error)
+            } else {
+                continuation.resume()
+            }
+        }
+    }
+
+    func stopAsync(expectedToken: UInt64?) {
+        box.withLock { $0.stopTokens.append(expectedToken) }
+    }
+}
 
 final class ComposerVoiceTests: XCTestCase {
     func testTranscriptMergerPreservesPrefixAndSeparatesCleanly() {
@@ -244,6 +309,26 @@ final class ComposerVoiceTests: XCTestCase {
             XCTAssertTrue(message.contains("제한"))
         } else {
             XCTFail("Expected microphoneDenied for restricted microphone status")
+        }
+
+        if case .microphoneDenied(let message, let canOpenSettings) = VoicePermissionDecision.evaluate(
+            speech: .notDetermined,
+            microphone: .denied
+        ) {
+            XCTAssertTrue(canOpenSettings)
+            XCTAssertTrue(message.contains("마이크"))
+        } else {
+            XCTFail("Expected microphoneDenied before requesting speech when microphone is denied")
+        }
+
+        if case .microphoneDenied(let message, let canOpenSettings) = VoicePermissionDecision.evaluate(
+            speech: .notDetermined,
+            microphone: .restricted
+        ) {
+            XCTAssertFalse(canOpenSettings)
+            XCTAssertTrue(message.contains("제한"))
+        } else {
+            XCTFail("Expected microphoneDenied before requesting speech when microphone is restricted")
         }
     }
 
@@ -401,7 +486,7 @@ final class ComposerVoiceTests: XCTestCase {
         XCTAssertEqual(reader.state, .speaking(text: "봇 응답을 읽어줍니다"))
         #endif
 
-        let auth = StubVoiceAuthorizationProvider(speech: .granted, microphone: .denied)
+        let auth = StubVoiceAuthorizationProvider(speech: .notDetermined, microphone: .denied)
         let pipeline = StubVoiceAudioPipeline()
         #if canImport(AVFoundation)
         let controller = ComposerVoiceController(authorizationProvider: auth, pipeline: pipeline, speechReader: reader)
@@ -410,20 +495,24 @@ final class ComposerVoiceTests: XCTestCase {
         #endif
 
         var draft = "기존 초안"
-        var sendCount = 0
+        var editCalls = 0
         controller.toggleListening(currentText: draft) { updated in
+            editCalls += 1
             draft = updated
         }
 
         XCTAssertFalse(controller.state.isActive)
         XCTAssertFalse(controller.state.isListening)
-        if case .permissionDenied(_, let canOpenSettings) = controller.state {
+        if case .permissionDenied(let message, let canOpenSettings) = controller.state {
+            XCTAssertTrue(message.contains("마이크"))
             XCTAssertTrue(canOpenSettings)
         } else {
-            XCTFail("Expected immediate permissionDenied without fake starting state")
+            XCTFail("Expected immediate permissionDenied without fake starting state or speech prompt")
         }
         XCTAssertEqual(draft, "기존 초안")
-        XCTAssertEqual(sendCount, 0)
+        XCTAssertEqual(editCalls, 0)
+        XCTAssertEqual(auth.promptCounts().speech, 0)
+        XCTAssertEqual(auth.promptCounts().microphone, 0)
         XCTAssertEqual(pipeline.snapshot().starts, 0)
 
         #if canImport(AVFoundation)
@@ -433,12 +522,21 @@ final class ComposerVoiceTests: XCTestCase {
         XCTAssertEqual(reader.state, .speaking(text: "거절 뒤에도 읽어주기 동작"))
         #endif
 
+        auth.setStatuses(speech: .notDetermined, microphone: .restricted)
+        controller.refreshPermissionsAfterForeground()
+        if case .permissionDenied(let message, let canOpenSettings) = controller.state {
+            XCTAssertTrue(message.contains("제한"))
+            XCTAssertFalse(canOpenSettings)
+        } else {
+            XCTFail("Expected microphoneDenied for (.notDetermined, .restricted) on foreground return")
+        }
+
         auth.setStatuses(speech: .granted, microphone: .granted)
         controller.refreshPermissionsAfterForeground()
         XCTAssertEqual(controller.state, .idle())
         XCTAssertFalse(controller.state.isActive)
         XCTAssertEqual(pipeline.snapshot().starts, 0)
-        XCTAssertEqual(sendCount, 0)
+        XCTAssertEqual(editCalls, 0)
 
         let promptDeniedAuth = StubVoiceAuthorizationProvider(
             speech: .notDetermined,
@@ -460,7 +558,9 @@ final class ComposerVoiceTests: XCTestCase {
         )
         #endif
         var secondDraft = "유지할 문장"
+        var secondEditCalls = 0
         promptController.toggleListening(currentText: secondDraft) { updated in
+            secondEditCalls += 1
             secondDraft = updated
         }
         for _ in 0..<20 where promptController.state.isActive {
@@ -474,11 +574,10 @@ final class ComposerVoiceTests: XCTestCase {
             XCTFail("Expected permissionDenied after async mic denial")
         }
         XCTAssertEqual(secondDraft, "유지할 문장")
+        XCTAssertEqual(secondEditCalls, 0)
         XCTAssertEqual(promptPipeline.snapshot().starts, 0)
         XCTAssertEqual(promptDeniedAuth.promptCounts().speech, 1)
         XCTAssertEqual(promptDeniedAuth.promptCounts().microphone, 1)
-        sendCount += 0
-        XCTAssertEqual(sendCount, 0)
 
         promptDeniedAuth.setStatuses(speech: .denied, microphone: .denied)
         promptController.refreshPermissionsAfterForeground()
@@ -504,14 +603,17 @@ final class ComposerVoiceTests: XCTestCase {
 
         let events: [(VoiceAudioSessionEvent, String?)] = [
             (.routeOldDeviceUnavailable, "오디오 기기 연결이 해제되어 음성 입력을 멈췄어요."),
+            (.routeInputUnavailable, "오디오 기기 연결이 해제되어 음성 입력을 멈췄어요."),
             (.interruptionBegan, "다른 오디오가 시작되어 음성 입력을 멈췄어요."),
+            (.mediaServicesReset, "오디오 연결이 재설정되어 음성 입력을 멈췄어요."),
             (.didEnterBackground, nil)
         ]
 
-        var autoSendCount = 0
         for (event, expectedNotice) in events {
             var draft = "초안"
+            var editCalls = 0
             controller.toggleListening(currentText: draft) { updated in
+                editCalls += 1
                 draft = updated
             }
             for _ in 0..<20 where !controller.state.isListening {
@@ -523,11 +625,11 @@ final class ComposerVoiceTests: XCTestCase {
             #endif
 
             pipeline.emitTranscript("미확정 전사", isFinal: false, sequence: 1)
-            for _ in 0..<20 where draft == "초안" {
+            for _ in 0..<20 where editCalls == 0 {
                 await Task.yield()
             }
             XCTAssertEqual(draft, "초안 미확정 전사")
-            XCTAssertEqual(autoSendCount, 0)
+            XCTAssertEqual(editCalls, 1)
 
             controller.handleAudioSessionEvent(event)
             XCTAssertEqual(controller.state, .idle(notice: expectedNotice))
@@ -542,11 +644,13 @@ final class ComposerVoiceTests: XCTestCase {
                 await Task.yield()
             }
             XCTAssertEqual(draft, "초안 미확정 전사")
-            XCTAssertEqual(autoSendCount, 0)
+            XCTAssertEqual(editCalls, 1)
         }
 
         var finalDraft = "기존"
+        var finalEditCalls = 0
         controller.toggleListening(currentText: finalDraft) { updated in
+            finalEditCalls += 1
             finalDraft = updated
         }
         for _ in 0..<20 where !controller.state.isListening {
@@ -558,8 +662,7 @@ final class ComposerVoiceTests: XCTestCase {
         }
         XCTAssertEqual(controller.state, .idle())
         XCTAssertEqual(finalDraft, "기존 확정 문장")
-        XCTAssertEqual(autoSendCount, 0)
-        autoSendCount += 0
+        XCTAssertEqual(finalEditCalls, 1)
     }
 
     @MainActor
@@ -572,10 +675,22 @@ final class ComposerVoiceTests: XCTestCase {
         let controller = ComposerVoiceController(authorizationProvider: auth, pipeline: pipeline, speechReader: reader)
 
         reader.speak("먼저 읽는 내용")
+        let firstToken = ttsDriver.spokenTokens.last ?? 0
         XCTAssertEqual(reader.state, .speaking(text: "먼저 읽는 내용"))
 
+        reader.speak("교체된 새 응답")
+        let secondToken = ttsDriver.spokenTokens.last ?? 0
+        XCTAssertNotEqual(firstToken, secondToken)
+        XCTAssertEqual(reader.state, .speaking(text: "교체된 새 응답"))
+
+        ttsDriver.deliverDelayedCancel(for: firstToken)
+        XCTAssertEqual(reader.state, .speaking(text: "교체된 새 응답"))
+        XCTAssertTrue(reader.isSpeaking)
+
         var draft = "입력 보존"
+        var editCalls = 0
         controller.toggleListening(currentText: draft) { updated in
+            editCalls += 1
             draft = updated
         }
         for _ in 0..<20 where !controller.state.isListening {
@@ -583,10 +698,11 @@ final class ComposerVoiceTests: XCTestCase {
         }
         XCTAssertEqual(reader.state, .stopped)
         XCTAssertTrue(reader.isRecordingSuppressed)
+        XCTAssertEqual(editCalls, 0)
 
         reader.speak("녹음 중 도착한 봇 응답")
         XCTAssertEqual(reader.state, .stopped)
-        XCTAssertEqual(ttsDriver.spokenTexts, ["먼저 읽는 내용"])
+        XCTAssertEqual(ttsDriver.spokenTexts, ["먼저 읽는 내용", "교체된 새 응답"])
 
         controller.stopListening()
         XCTAssertFalse(controller.state.isActive)
@@ -616,6 +732,7 @@ final class ComposerVoiceTests: XCTestCase {
 
         pipeline.setFailure(VoicePipelineFailure.noAudioInput)
         controller.toggleListening(currentText: draft) { updated in
+            editCalls += 1
             draft = updated
         }
         for _ in 0..<20 where controller.state.isActive {
@@ -630,6 +747,40 @@ final class ComposerVoiceTests: XCTestCase {
             XCTFail("Expected unavailable on noAudioInput failure")
         }
         XCTAssertEqual(draft, "입력 보존")
+        XCTAssertEqual(editCalls, 0)
+
+        let racingPipeline = SuspendedStartVoiceAudioPipeline()
+        let racingController = ComposerVoiceController(
+            authorizationProvider: auth,
+            pipeline: racingPipeline,
+            speechReader: reader
+        )
+        racingController.toggleListening(currentText: "첫 세션") { _ in }
+        for _ in 0..<20 where !racingPipeline.hasSuspendedStart() {
+            await Task.yield()
+        }
+        XCTAssertTrue(racingPipeline.hasSuspendedStart())
+        XCTAssertTrue(reader.isRecordingSuppressed)
+
+        racingController.stopListening()
+        XCTAssertFalse(reader.isRecordingSuppressed)
+
+        racingController.toggleListening(currentText: "둘째 세션") { _ in }
+        for _ in 0..<20 where !racingController.state.isListening {
+            await Task.yield()
+        }
+        XCTAssertTrue(racingController.state.isListening)
+        XCTAssertTrue(reader.isRecordingSuppressed)
+
+        racingPipeline.resumeSuspendedStarts()
+        for _ in 0..<20 {
+            await Task.yield()
+        }
+        XCTAssertTrue(racingController.state.isListening)
+        XCTAssertTrue(reader.isRecordingSuppressed)
+
+        racingController.stopListening()
+        XCTAssertFalse(reader.isRecordingSuppressed)
         #endif
     }
 }

@@ -39,9 +39,7 @@ public enum VoicePermissionDecision {
                 message: "이 기기에서는 음성 인식 권한이 제한되어 있어요.",
                 canOpenSettings: false
             )
-        case .notDetermined:
-            return .requestSpeechThenMicrophone
-        case .granted:
+        case .notDetermined, .granted:
             break
         }
 
@@ -56,11 +54,17 @@ public enum VoicePermissionDecision {
                 message: "이 기기에서는 마이크 사용이 제한되어 있어요.",
                 canOpenSettings: false
             )
-        case .notDetermined:
-            return .requestMicrophone
-        case .granted:
-            return .authorized
+        case .notDetermined, .granted:
+            break
         }
+
+        if speech == .notDetermined {
+            return .requestSpeechThenMicrophone
+        }
+        if microphone == .notDetermined {
+            return .requestMicrophone
+        }
+        return .authorized
     }
 }
 
@@ -650,7 +654,7 @@ public final class ComposerVoiceController: ObservableObject {
 
     private var sessionGate = VoiceSessionGate()
     private var permissionTask: Task<Void, Never>?
-    private var ownsRecordingSuppression = false
+    private var suppressionGeneration: UInt64?
     private let isVoiceSupported: Bool
     private let authorizationProvider: any VoiceAuthorizationProviding
     private let pipeline: any VoiceAudioPipelineProviding
@@ -709,7 +713,7 @@ public final class ComposerVoiceController: ObservableObject {
     deinit {
         pipeline.stopAsync(expectedToken: nil)
         #if canImport(AVFoundation)
-        if ownsRecordingSuppression, let reader = speechReader {
+        if suppressionGeneration != nil, let reader = speechReader {
             Task { @MainActor in
                 reader.setRecordingActive(false)
             }
@@ -717,15 +721,25 @@ public final class ComposerVoiceController: ObservableObject {
         #endif
     }
 
-    private func setRecordingSuppression(_ active: Bool) {
+    private func acquireRecordingSuppression(generation: UInt64) {
         #if canImport(AVFoundation)
-        if active {
-            ownsRecordingSuppression = true
-            speechReader?.setRecordingActive(true)
-        } else if ownsRecordingSuppression {
-            ownsRecordingSuppression = false
-            speechReader?.setRecordingActive(false)
+        suppressionGeneration = generation
+        speechReader?.setRecordingActive(true)
+        #else
+        _ = generation
+        #endif
+    }
+
+    private func releaseRecordingSuppression(expectedGeneration: UInt64? = nil) {
+        #if canImport(AVFoundation)
+        guard let owned = suppressionGeneration else { return }
+        if let expectedGeneration, owned != expectedGeneration {
+            return
         }
+        suppressionGeneration = nil
+        speechReader?.setRecordingActive(false)
+        #else
+        _ = expectedGeneration
         #endif
     }
 
@@ -773,7 +787,7 @@ public final class ComposerVoiceController: ObservableObject {
         permissionTask = nil
         _ = sessionGate.invalidate()
         pipeline.stopAsync(expectedToken: nil)
-        setRecordingSuppression(false)
+        releaseRecordingSuppression()
         if state.isActive {
             state = .idle()
         }
@@ -820,7 +834,7 @@ public final class ComposerVoiceController: ObservableObject {
         permissionTask = nil
         _ = sessionGate.invalidate()
         pipeline.stopAsync(expectedToken: nil)
-        setRecordingSuppression(false)
+        releaseRecordingSuppression()
         switch event {
         case .interruptionBegan:
             state = .idle(notice: "다른 오디오가 시작되어 음성 입력을 멈췄어요.")
@@ -893,7 +907,7 @@ public final class ComposerVoiceController: ObservableObject {
         generation: UInt64,
         onEdit: @escaping @MainActor (String) -> Void
     ) async {
-        setRecordingSuppression(true)
+        acquireRecordingSuppression(generation: generation)
         do {
             try await pipeline.startAsync(
                 token: generation,
@@ -916,14 +930,17 @@ public final class ComposerVoiceController: ObservableObject {
             )
             guard !Task.isCancelled, sessionGate.isCurrent(generation: generation) else {
                 pipeline.stopAsync(expectedToken: generation)
-                setRecordingSuppression(false)
+                releaseRecordingSuppression(expectedGeneration: generation)
                 return
             }
             state = .listening(partialText: "")
         } catch let failure as VoicePipelineFailure {
-            guard sessionGate.isCurrent(generation: generation) else { return }
+            guard sessionGate.isCurrent(generation: generation) else {
+                releaseRecordingSuppression(expectedGeneration: generation)
+                return
+            }
             _ = sessionGate.invalidate()
-            setRecordingSuppression(false)
+            releaseRecordingSuppression(expectedGeneration: generation)
             switch failure {
             case .recognizerUnavailable:
                 state = .unavailable(message: "이 기기에서는 음성 인식을 사용할 수 없어요.")
@@ -935,9 +952,12 @@ public final class ComposerVoiceController: ObservableObject {
                 state = .unavailable(message: "마이크를 시작하지 못했어요. 잠시 후 다시 시도해 주세요.")
             }
         } catch {
-            guard sessionGate.isCurrent(generation: generation) else { return }
+            guard sessionGate.isCurrent(generation: generation) else {
+                releaseRecordingSuppression(expectedGeneration: generation)
+                return
+            }
             _ = sessionGate.invalidate()
-            setRecordingSuppression(false)
+            releaseRecordingSuppression(expectedGeneration: generation)
             state = .error(message: "음성 인식을 시작하지 못했어요. 다시 시도해 주세요.")
         }
     }
@@ -962,7 +982,7 @@ public final class ComposerVoiceController: ObservableObject {
         }
         if update.isFinal {
             pipeline.stopAsync(expectedToken: generation)
-            setRecordingSuppression(false)
+            releaseRecordingSuppression(expectedGeneration: generation)
             state = .idle()
         } else {
             state = .listening(partialText: update.partialText)
@@ -973,7 +993,7 @@ public final class ComposerVoiceController: ObservableObject {
         guard sessionGate.isCurrent(generation: generation) else { return }
         pipeline.stopAsync(expectedToken: generation)
         _ = sessionGate.invalidate()
-        setRecordingSuppression(false)
+        releaseRecordingSuppression(expectedGeneration: generation)
 
         if domain == "kAFAssistantErrorDomain" && code == 216 {
             state = .idle()
