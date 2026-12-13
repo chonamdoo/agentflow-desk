@@ -1511,24 +1511,6 @@ impl EffectiveInstructions {
         }
     }
 
-    pub fn load_for_project_outside_checkout(
-        data_dir: &Path,
-        project_dir: Option<&Path>,
-        no_comment_policy: bool,
-    ) -> Self {
-        let loaded = crate::agent_instructions::load_effective_instructions_structured_with_options(
-            data_dir,
-            project_dir,
-            None,
-            no_comment_policy,
-            true,
-        );
-        Self {
-            rendered: loaded.rendered,
-            prior_units: loaded.prior_units,
-        }
-    }
-
     pub fn load_for_session(
         data_dir: &Path,
         project_dir: Option<&Path>,

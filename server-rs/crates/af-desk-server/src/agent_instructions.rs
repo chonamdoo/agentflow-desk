@@ -1632,6 +1632,7 @@ pub fn load_effective_instructions_with_options(
     .rendered
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn load_effective_instructions_outside_checkout(
     data_dir: &Path,
     project_dir: Option<&Path>,
@@ -1648,6 +1649,7 @@ pub fn load_effective_instructions_outside_checkout(
     .rendered
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn load_effective_instructions_for_session(
     data_dir: &Path,
     project_dir: Option<&Path>,

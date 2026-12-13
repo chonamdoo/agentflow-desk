@@ -6325,6 +6325,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn append_bot_memory_note(
         &self,
         input: AppendMemoryNoteInput<'_>,
@@ -6588,6 +6589,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_bot_memory_note(
         &self,
         input: UpdateMemoryNoteInput<'_>,
