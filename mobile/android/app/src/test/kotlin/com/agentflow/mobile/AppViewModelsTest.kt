@@ -1,5 +1,15 @@
 package com.agentflow.mobile
 
+import com.agentflow.mobile.core.model.ActionClass
+import com.agentflow.mobile.core.model.ActionDescriptor
+import com.agentflow.mobile.core.model.AfExitCode
+import com.agentflow.mobile.core.model.ApprovalDecision
+import com.agentflow.mobile.core.model.ApprovalFeedState
+import com.agentflow.mobile.core.model.ApprovalOutcome
+import com.agentflow.mobile.core.model.ApprovalReadFailureKind
+import com.agentflow.mobile.core.model.ApprovalScopeChoice
+import com.agentflow.mobile.core.model.ApprovalScreenReadState
+import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ConfirmHomeProjectRequestInput
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
@@ -45,7 +55,12 @@ import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.data.repository.WorkspaceRepository
+import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
+import com.agentflow.mobile.domain.approval.ApprovalFeedStateStore
 import com.agentflow.mobile.domain.mvi.HomeContentState
+import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.mvi.InboxUiIntent
+import com.agentflow.mobile.domain.repository.ApprovalRepository
 import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
@@ -57,9 +72,12 @@ import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.usecase.LoadHomeDashboardUseCase
 import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
 import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
+import com.agentflow.mobile.domain.usecase.ResolveApprovalUseCase
 import com.agentflow.mobile.ui.screens.QrScanDebouncer
+import com.agentflow.mobile.ui.screens.approvalReadState
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.HomeViewModel
+import com.agentflow.mobile.viewmodel.InboxViewModel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -138,6 +156,115 @@ class AppViewModelsTest {
         override suspend fun activeBearerToken(): String? = "tok"
         override suspend fun signOutActiveDevice() = Result.success(Unit)
         override suspend fun previewHost(baseUrl: String) = HostPreview()
+    }
+
+    @Test
+    fun onlyAuthoritativeApprovalFeedReportsAuthoritativeReadState() {
+        val loading = HomeUiState(activeHost = sampleHost())
+        assertEquals(ApprovalScreenReadState.Loading, loading.approvalReadState())
+        val loaded = loading.copy(snapshot = emptySnapshot())
+        assertEquals(ApprovalScreenReadState.Authoritative, loaded.approvalReadState())
+        assertEquals(ApprovalScreenReadState.AuthExpired, loaded.copy(authExpired = true).approvalReadState())
+        assertEquals(ApprovalScreenReadState.Disconnected, loaded.copy(activeHost = null).approvalReadState())
+        val forbidden = loaded.copy(
+            snapshot = emptySnapshot().copy(
+                approvalFeedState = ApprovalFeedState.Error(
+                    kind = ApprovalReadFailureKind.FORBIDDEN,
+                    message = "권한 없음",
+                    httpStatus = 403,
+                ),
+            ),
+        ).approvalReadState() as ApprovalScreenReadState.Error
+        assertEquals(ApprovalReadFailureKind.FORBIDDEN, forbidden.kind)
+        assertEquals(403, forbidden.httpStatus)
+        val offline = loaded.copy(errorMessage = "연결 실패").approvalReadState() as ApprovalScreenReadState.Error
+        assertEquals(ApprovalReadFailureKind.OFFLINE, offline.kind)
+        assertEquals("연결 실패", offline.message)
+    }
+
+    @Test
+    fun inboxViewModelTracksReadStateAndBlocksConcurrentAndReplayDispatches() = runTest(mainDispatcher) {
+        val host = sampleHost()
+        val hostRepo = FakeHostConnectionRepo(host)
+        val sessionExpiry = SessionExpiry()
+        val feedStore = ApprovalFeedStateStore()
+        val ledger = ApprovalDispatchLedger()
+        var resolveCalls = 0
+        val gate = CompletableDeferred<Unit>()
+        val fakeRepo = object : ApprovalRepository {
+            override suspend fun resolveApproval(decision: ApprovalDecision): Result<ApprovalOutcome> {
+                resolveCalls++
+                gate.await()
+                return Result.success(
+                    ApprovalOutcome(
+                        approvalId = decision.approvalId,
+                        accepted = true,
+                        exitCode = AfExitCode.OK,
+                        awaitingSnapshot = true,
+                        detail = "접수됨",
+                    ),
+                )
+            }
+        }
+        val vm = InboxViewModel(
+            resolveApproval = ResolveApprovalUseCase(fakeRepo),
+            approvalFeedStore = feedStore,
+            dispatchLedger = ledger,
+            hostRepository = hostRepo,
+            sessionExpiry = sessionExpiry,
+        )
+        runCurrent()
+        assertEquals(ApprovalScreenReadState.Loading, vm.state.value.readState)
+        assertEquals(0, vm.state.value.dispatchMetrics.totalDispatchAttempts)
+
+        feedStore.record(
+            ApprovalFeedState.Error(
+                kind = ApprovalReadFailureKind.SERVER_ERROR,
+                message = "서버 오류 (HTTP 500)",
+                httpStatus = 500,
+            ),
+        )
+        runCurrent()
+        vm.setApprovals(emptyList())
+        assertTrue(vm.state.value.readState is ApprovalScreenReadState.Error)
+
+        val approvalItem = BotApprovalItem(
+            approvalId = "apr-vm-1",
+            botId = "bot-1",
+            botDisplayName = "Slack Bot",
+            runId = "run-1",
+            actionId = "slack.send",
+            descriptor = ActionDescriptor(
+                toolName = "slack.send",
+                actionClass = ActionClass.SEND,
+                target = "C_TEST",
+                payloadSha256 = "a".repeat(64),
+                policyEpoch = 1,
+                reversible = false,
+                tainted = false,
+            ),
+            botProseNote = "",
+            createdAtEpochMs = 1797077379232L,
+            expiresAtEpochMs = 1797078279232L,
+            cardId = "apr:apr-vm-1",
+        )
+        feedStore.record(ApprovalFeedState.Loaded(listOf(approvalItem)))
+        runCurrent()
+        assertEquals(ApprovalScreenReadState.Authoritative, vm.state.value.readState)
+
+        vm.dispatch(InboxUiIntent.RequestDecision(approvalItem, ApprovalScopeChoice.ONCE))
+        vm.dispatch(InboxUiIntent.RequestDecision(approvalItem, ApprovalScopeChoice.REJECT))
+        runCurrent()
+        assertEquals(1, resolveCalls)
+        gate.complete(Unit)
+        runCurrent()
+        vm.dispatch(InboxUiIntent.RequestDecision(approvalItem, ApprovalScopeChoice.ONCE))
+        runCurrent()
+        assertEquals(1, resolveCalls)
+
+        sessionExpiry.expire(host)
+        runCurrent()
+        assertEquals(ApprovalScreenReadState.AuthExpired, vm.state.value.readState)
     }
 
     @Test

@@ -4,19 +4,26 @@ import com.agentflow.mobile.core.agui.AgUiSseClient
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalDecision
+import com.agentflow.mobile.core.model.ApprovalFeedState
+import com.agentflow.mobile.core.model.ApprovalLifecycleState
 import com.agentflow.mobile.core.model.ApprovalOutcome
+import com.agentflow.mobile.core.model.ApprovalReadFailureKind
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.TextFidelity
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.ApiErrorDetailDto
 import com.agentflow.mobile.core.network.dto.BiometricChallengeRequestDto
+import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
 import com.agentflow.mobile.core.network.dto.EstopRequestDto
 import com.agentflow.mobile.core.network.dto.IssueBotTicketRequestDto
 import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
+import com.agentflow.mobile.domain.approval.ApprovalFeedStateStore
 import com.agentflow.mobile.domain.repository.ApprovalRepository
 import com.agentflow.mobile.domain.repository.BiometricChallenge
 import com.agentflow.mobile.domain.repository.BiometricSignRequest
@@ -27,49 +34,84 @@ import com.agentflow.mobile.domain.repository.EstopRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.serialization.SerializationException
 
 @Singleton
 class DeskSnapshotRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val apiService: AgentFlowApiService,
+    private val approvalFeedStore: ApprovalFeedStateStore,
+    private val dispatchLedger: ApprovalDispatchLedger,
 ) : DeskSnapshotRepository {
+
+    constructor(
+        hostRepository: HostConnectionRepository,
+        apiService: AgentFlowApiService,
+    ) : this(
+        hostRepository = hostRepository,
+        apiService = apiService,
+        approvalFeedStore = ApprovalFeedStateStore(),
+        dispatchLedger = ApprovalDispatchLedger(),
+    )
 
     override suspend fun fetchSnapshot(): Result<DeskSnapshot> {
         if (hostRepository.activeProfile.value == null) {
+            approvalFeedStore.reset()
             return Result.failure(HostNotConnectedException())
         }
         return runCatching {
-            val snapRes = apiService.getSnapshot()
+            val snapRes = try {
+                apiService.getSnapshot()
+            } catch (io: IOException) {
+                approvalFeedStore.record(
+                    ApprovalFeedState.Error(
+                        kind = ApprovalReadFailureKind.OFFLINE,
+                        message = "서버에 연결할 수 없어 승인 요청을 확인하지 못했습니다. 연결을 확인하고 다시 시도하세요.",
+                    ),
+                )
+                throw io
+            }
             if (snapRes.code() == 401) {
+                approvalFeedStore.reset()
                 throw UnauthorizedSessionException()
             }
             if (!snapRes.isSuccessful) {
-                throw IllegalStateException("스냅샷 조회 실패 (HTTP ${snapRes.code()})")
+                val message = "스냅샷 조회 실패 (HTTP ${snapRes.code()})"
+                approvalFeedStore.record(
+                    ApprovalFeedState.Error(
+                        kind = if (snapRes.code() == 403) ApprovalReadFailureKind.FORBIDDEN else ApprovalReadFailureKind.SERVER_ERROR,
+                        message = message,
+                        httpStatus = snapRes.code(),
+                    ),
+                )
+                throw IllegalStateException(message)
             }
             val snapBody = snapRes.body()
                 ?: throw IllegalStateException("스냅샷 본문이 비어 있습니다")
             val botsRes = runCatching { apiService.getBots() }.getOrNull()
-            val approvalsRes = runCatching { apiService.getBotApprovals() }.getOrNull()
+            val (approvalFeedState, approvalsBody) = readApprovalFeed()
+            approvalFeedStore.record(approvalFeedState)
+            val approvals = (approvalFeedState as? ApprovalFeedState.Loaded)?.items.orEmpty()
+            if (approvalFeedState is ApprovalFeedState.Loaded) {
+                dispatchLedger.reconcileAuthoritativePending(approvals.mapTo(mutableSetOf()) { it.approvalId })
+            }
             val statusRes = runCatching { apiService.getBotsStatus() }.getOrNull()
             val roomsRes = runCatching { apiService.getRooms() }.getOrNull()
-            val cardsById = approvalsRes?.body()?.cards.orEmpty().associateBy { it.approvalId }
-            val approvals = approvalsRes?.body()?.approvals.orEmpty()
-                .filter { it.status == "pending" }
-                .map { dto -> DeskMappers.mapApproval(dto, cardsById[dto.approvalId]) }
             val status = statusRes?.body()
-            val estopActive = status?.estop ?: approvalsRes?.body()?.estop ?: false
+            val estopActive = status?.estop ?: approvalsBody?.estop ?: false
             val bots = botsRes?.body()?.bots.orEmpty()
                 .filterNot { it.state.equals("archived", ignoreCase = true) }
                 .map { dto ->
-                DeskMappers.mapBot(dto).let { bot ->
-                    bot.copy(characterState = DeskMappers.mapCharacterState(bot.cardState, estopActive))
+                    DeskMappers.mapBot(dto).let { bot ->
+                        bot.copy(characterState = DeskMappers.mapCharacterState(bot.cardState, estopActive))
+                    }
                 }
-            }
 
             DeskSnapshot(
                 serverVersion = snapBody.serverVersion,
@@ -90,8 +132,67 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                 orchestratorSessionId = snapBody.roleSessions?.orchestrator,
                 hostMode = HostMode.fromWire(snapBody.hostMode),
                 projects = DeskMappers.mapRegisteredProjects(snapBody.projects, snapBody.sessions, snapBody.af),
+                approvalFeedState = approvalFeedState,
             )
         }
+    }
+
+    private suspend fun readApprovalFeed(): Pair<ApprovalFeedState, BotApprovalsResponseDto?> {
+        val response = try {
+            apiService.getBotApprovals()
+        } catch (_: IOException) {
+            return ApprovalFeedState.Error(
+                kind = ApprovalReadFailureKind.OFFLINE,
+                message = "서버에 연결할 수 없어 승인 요청을 확인하지 못했습니다. 연결을 확인하고 다시 시도하세요.",
+            ) to null
+        } catch (_: SerializationException) {
+            return ApprovalFeedState.Error(
+                kind = ApprovalReadFailureKind.MALFORMED_RESPONSE,
+                message = "승인 요청 응답 형식을 해석하지 못했습니다. 잠시 후 다시 시도하세요.",
+            ) to null
+        } catch (_: IllegalArgumentException) {
+            return ApprovalFeedState.Error(
+                kind = ApprovalReadFailureKind.MALFORMED_RESPONSE,
+                message = "승인 요청 응답 형식을 해석하지 못했습니다. 잠시 후 다시 시도하세요.",
+            ) to null
+        }
+        val httpCode = response.code()
+        if (httpCode == 401) {
+            approvalFeedStore.reset()
+            throw UnauthorizedSessionException()
+        }
+        if (httpCode == 403) {
+            return ApprovalFeedState.Error(
+                kind = ApprovalReadFailureKind.FORBIDDEN,
+                message = "승인 요청을 볼 권한이 없습니다. 연결된 기기의 권한을 확인하세요.",
+                httpStatus = 403,
+            ) to null
+        }
+        if (!response.isSuccessful) {
+            return ApprovalFeedState.Error(
+                kind = ApprovalReadFailureKind.SERVER_ERROR,
+                message = "서버 오류로 승인 요청을 불러오지 못했습니다 (HTTP $httpCode). 잠시 후 다시 시도하세요.",
+                httpStatus = httpCode,
+            ) to null
+        }
+        val body = response.body() ?: return ApprovalFeedState.Error(
+            kind = ApprovalReadFailureKind.MALFORMED_RESPONSE,
+            message = "승인 요청 응답 본문이 비어 있습니다. 잠시 후 다시 시도하세요.",
+            httpStatus = httpCode,
+        ) to null
+        val validPending = body.approvals.all { dto ->
+            dto.approvalId.isNotBlank() && dto.status == "pending"
+        }
+        if (!validPending) {
+            return ApprovalFeedState.Error(
+                kind = ApprovalReadFailureKind.MALFORMED_RESPONSE,
+                message = "승인 요청 목록에 해석할 수 없는 항목이 포함되어 있습니다. 잠시 후 다시 시도하세요.",
+                httpStatus = httpCode,
+            ) to null
+        }
+        val cardsById = body.cards.associateBy { it.approvalId }
+        val items = body.approvals.map { dto -> DeskMappers.mapApproval(dto, cardsById[dto.approvalId]) }
+        return ApprovalFeedState.Loaded(items) to body
     }
 }
 
@@ -100,114 +201,225 @@ class ApprovalRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val apiService: AgentFlowApiService,
     private val signer: BiometricSigner,
+    private val dispatchLedger: ApprovalDispatchLedger,
 ) : ApprovalRepository {
 
+    constructor(
+        hostRepository: HostConnectionRepository,
+        apiService: AgentFlowApiService,
+        signer: BiometricSigner,
+    ) : this(
+        hostRepository = hostRepository,
+        apiService = apiService,
+        signer = signer,
+        dispatchLedger = ApprovalDispatchLedger(),
+    )
+
     override suspend fun resolveApproval(decision: ApprovalDecision): Result<ApprovalOutcome> {
-        if (hostRepository.activeProfile.value == null) {
+        val action = if (decision.scope == ApprovalScopeChoice.REJECT) "deny" else "approve"
+        val profile = hostRepository.activeProfile.value
+        if (profile == null) {
+            dispatchLedger.recordBlockedBeforeDispatch(
+                approvalId = decision.approvalId,
+                action = action,
+                nextState = ApprovalLifecycleState.REFUSED,
+                errorCode = "host_not_connected",
+            )
             return Result.success(
-                ApprovalOutcome(
-                    approvalId = decision.approvalId,
-                    accepted = false,
-                    exitCode = AfExitCode.REFUSED,
-                    awaitingSnapshot = false,
-                    detail = "거부 — 연결된 Desk 호스트가 없어 승인 동사를 전송하지 않았습니다",
+                refused(
+                    decision.approvalId,
+                    "거부 — 연결된 Desk 호스트가 없어 승인 동사를 전송하지 않았습니다",
+                ),
+            )
+        }
+        if (!MobileScope.isMobileOwner(profile.scope)) {
+            dispatchLedger.recordBlockedBeforeDispatch(
+                approvalId = decision.approvalId,
+                action = action,
+                nextState = ApprovalLifecycleState.REFUSED,
+                httpStatus = 403,
+                errorCode = "mobile_readonly",
+            )
+            return Result.success(
+                refused(
+                    decision.approvalId,
+                    "거부 (읽기 전용 모바일 세션 · mobile_readonly) — 승인 권한이 있는 모바일 세션이 필요합니다",
                 ),
             )
         }
         val normalizedDigest = decision.payloadSha256.trim().lowercase()
         if (!SHA256_HEX_REGEX.matches(normalizedDigest) || decision.policyEpoch < 1) {
+            dispatchLedger.recordBlockedBeforeDispatch(
+                approvalId = decision.approvalId,
+                action = action,
+                nextState = ApprovalLifecycleState.REFUSED,
+                errorCode = "invalid_digest_or_epoch",
+            )
+            return Result.success(
+                refused(
+                    decision.approvalId,
+                    "거부 — 서명 티켓 발급에 필요한 payloadSha256 또는 policyEpoch가 유효하지 않습니다",
+                ),
+            )
+        }
+        if (!dispatchLedger.tryBeginFlight(decision.approvalId)) {
+            dispatchLedger.recordBlockedBeforeDispatch(
+                approvalId = decision.approvalId,
+                action = action,
+                nextState = null,
+                errorCode = "concurrent_decision_in_flight",
+            )
             return Result.success(
                 ApprovalOutcome(
                     approvalId = decision.approvalId,
                     accepted = false,
-                    exitCode = AfExitCode.REFUSED,
+                    exitCode = AfExitCode.BUSY,
                     awaitingSnapshot = false,
-                    detail = "거부 — 서명 티켓 발급에 필요한 payloadSha256 또는 policyEpoch가 유효하지 않습니다",
+                    detail = "거부 — 이미 처리 중인 승인 요청입니다 (중복 전송 차단)",
                 ),
             )
         }
         return runCatching {
-            val action = if (decision.scope == ApprovalScopeChoice.REJECT) "deny" else "approve"
-            val issueResponse = apiService.issueBotTicket(
-                IssueBotTicketRequestDto(
-                    approvalId = decision.approvalId,
-                    cardId = decision.cardId?.trim()?.takeIf { it.isNotEmpty() },
-                    action = action,
-                    payloadSha256 = normalizedDigest,
-                    policyEpoch = decision.policyEpoch,
-                ),
-            )
-            val signedTicket = issueResponse.body()?.ticket
-            if (!issueResponse.isSuccessful || signedTicket == null) {
-                val errorDetail = parseApiError(issueResponse.errorBody()?.string())
-                return@runCatching mapFailureOutcome(
-                    approvalId = decision.approvalId,
-                    httpCode = issueResponse.code(),
-                    stageLabel = "서명 티켓 발급",
-                    errorDetail = errorDetail,
+            try {
+                val issueResponse = apiService.issueBotTicket(
+                    IssueBotTicketRequestDto(
+                        approvalId = decision.approvalId,
+                        cardId = decision.cardId?.trim()?.takeIf { it.isNotEmpty() },
+                        action = action,
+                        payloadSha256 = normalizedDigest,
+                        policyEpoch = decision.policyEpoch,
+                    ),
                 )
-            }
-
-            // Financial and destructive approvals count only with a signature, made by the biometric-bound key,
-            // over the host's single-use challenge for this ticket. A cancelled prompt sends nothing.
-            var challengeId: String? = null
-            var signature: String? = null
-            if (action == "approve" && decision.needsBiometricChallenge) {
-                val challengeResponse = apiService.requestBiometricChallenge(BiometricChallengeRequestDto(signedTicket.ticketId))
-                val challenge = challengeResponse.body()?.takeIf { challengeResponse.isSuccessful && it.biometricChallengeId.isNotBlank() }
-                if (challenge == null) {
+                val signedTicket = issueResponse.body()?.ticket
+                if (!issueResponse.isSuccessful || signedTicket == null) {
+                    val errorDetail = parseApiError(issueResponse.errorBody()?.string())
+                    val code = errorDetail?.code?.trim()?.takeIf { it.isNotEmpty() }
+                    dispatchLedger.recordBlockedBeforeDispatch(
+                        approvalId = decision.approvalId,
+                        action = action,
+                        nextState = nextFailureState(code),
+                        httpStatus = issueResponse.code(),
+                        errorCode = code,
+                        releaseFlight = true,
+                    )
                     return@runCatching mapFailureOutcome(
                         approvalId = decision.approvalId,
-                        httpCode = challengeResponse.code(),
-                        stageLabel = "생체 인증 확인 요청",
-                        errorDetail = parseApiError(challengeResponse.errorBody()?.string()),
+                        httpCode = issueResponse.code(),
+                        stageLabel = "서명 티켓 발급",
+                        errorDetail = errorDetail,
                     )
                 }
-                if (challenge.signingPayload.isBlank()) {
-                    return@runCatching refused(decision.approvalId, "거부 — 서버가 서명할 내용을 보내지 않아 승인을 보내지 않았습니다")
-                }
-                signature = signer.sign(BiometricSignRequest("지문 인증", decision.biometricPrompt, challenge.signingPayload))
-                    .getOrElse {
-                        return@runCatching refused(
-                            decision.approvalId,
-                            "거부 — ${it.message ?: "지문 인증을 마치지 못했습니다"} · 승인을 보내지 않았습니다",
+
+                var challengeId: String? = null
+                var signature: String? = null
+                if (action == "approve" && decision.needsBiometricChallenge) {
+                    val challengeResponse = apiService.requestBiometricChallenge(BiometricChallengeRequestDto(signedTicket.ticketId))
+                    val challenge = challengeResponse.body()?.takeIf { challengeResponse.isSuccessful && it.biometricChallengeId.isNotBlank() }
+                    if (challenge == null) {
+                        val errorDetail = parseApiError(challengeResponse.errorBody()?.string())
+                        val code = errorDetail?.code?.trim()?.takeIf { it.isNotEmpty() }
+                        dispatchLedger.recordBlockedBeforeDispatch(
+                            approvalId = decision.approvalId,
+                            action = action,
+                            nextState = nextFailureState(code),
+                            httpStatus = challengeResponse.code(),
+                            errorCode = code,
+                            releaseFlight = true,
+                        )
+                        return@runCatching mapFailureOutcome(
+                            approvalId = decision.approvalId,
+                            httpCode = challengeResponse.code(),
+                            stageLabel = "생체 인증 확인 요청",
+                            errorDetail = errorDetail,
                         )
                     }
-                challengeId = challenge.biometricChallengeId
-            }
-            val reason = decision.rejectionReason
-                ?.trim()
-                ?.takeIf { action == "deny" && it.isNotEmpty() }
-                ?.let { TextFidelity.truncateCodepoints(it, MAX_REASON_CHARS) }
+                    if (challenge.signingPayload.isBlank()) {
+                        dispatchLedger.recordBlockedBeforeDispatch(
+                            approvalId = decision.approvalId,
+                            action = action,
+                            nextState = ApprovalLifecycleState.REFUSED,
+                            errorCode = "missing_signing_payload",
+                            releaseFlight = true,
+                        )
+                        return@runCatching refused(decision.approvalId, "거부 — 서버가 서명할 내용을 보내지 않아 승인을 보내지 않았습니다")
+                    }
+                    signature = signer.sign(BiometricSignRequest("지문 인증", decision.biometricPrompt, challenge.signingPayload))
+                        .getOrElse {
+                            dispatchLedger.recordBlockedBeforeDispatch(
+                                approvalId = decision.approvalId,
+                                action = action,
+                                nextState = ApprovalLifecycleState.REFUSED,
+                                errorCode = "biometric_cancelled",
+                                releaseFlight = true,
+                            )
+                            return@runCatching refused(
+                                decision.approvalId,
+                                "거부 — ${it.message ?: "지문 인증을 마치지 못했습니다"} · 승인을 보내지 않았습니다",
+                            )
+                        }
+                    challengeId = challenge.biometricChallengeId
+                }
+                val reason = decision.rejectionReason
+                    ?.trim()
+                    ?.takeIf { action == "deny" && it.isNotEmpty() }
+                    ?.let { TextFidelity.truncateCodepoints(it, MAX_REASON_CHARS) }
 
-            val dispatchResponse = apiService.dispatchBotTicket(
-                SignedTicketDispatchRequestDto(
-                    kind = "ticket",
-                    ticket = signedTicket,
-                    reason = reason,
-                    biometricChallengeId = challengeId,
-                    biometricSignature = signature,
-                ),
-            )
-            if (dispatchResponse.isSuccessful) {
-                ApprovalOutcome(
-                    approvalId = decision.approvalId,
-                    accepted = true,
-                    exitCode = AfExitCode.OK,
-                    awaitingSnapshot = true,
-                    detail = acceptedDetail(reason, dispatchResponse.body()?.reworkInstructionRecorded == true),
+                val dispatchResponse = apiService.dispatchBotTicket(
+                    SignedTicketDispatchRequestDto(
+                        kind = "ticket",
+                        ticket = signedTicket,
+                        reason = reason,
+                        biometricChallengeId = challengeId,
+                        biometricSignature = signature,
+                    ),
                 )
-            } else {
-                val errorDetail = parseApiError(dispatchResponse.errorBody()?.string())
-                mapFailureOutcome(
-                    approvalId = decision.approvalId,
-                    httpCode = dispatchResponse.code(),
-                    stageLabel = "승인 티켓 전달",
-                    errorDetail = errorDetail,
-                )
+                if (dispatchResponse.isSuccessful) {
+                    dispatchLedger.recordNetworkDispatch(
+                        approvalId = decision.approvalId,
+                        action = action,
+                        accepted = true,
+                        httpStatus = dispatchResponse.code(),
+                        errorCode = null,
+                        nextState = ApprovalLifecycleState.ACCEPTED_AWAITING_SNAPSHOT,
+                    )
+                    ApprovalOutcome(
+                        approvalId = decision.approvalId,
+                        accepted = true,
+                        exitCode = AfExitCode.OK,
+                        awaitingSnapshot = true,
+                        detail = acceptedDetail(reason, dispatchResponse.body()?.reworkInstructionRecorded == true),
+                    )
+                } else {
+                    val errorDetail = parseApiError(dispatchResponse.errorBody()?.string())
+                    val code = errorDetail?.code?.trim()?.takeIf { it.isNotEmpty() }
+                    dispatchLedger.recordNetworkDispatch(
+                        approvalId = decision.approvalId,
+                        action = action,
+                        accepted = false,
+                        httpStatus = dispatchResponse.code(),
+                        errorCode = code,
+                        nextState = nextFailureState(code),
+                    )
+                    mapFailureOutcome(
+                        approvalId = decision.approvalId,
+                        httpCode = dispatchResponse.code(),
+                        stageLabel = "승인 티켓 전달",
+                        errorDetail = errorDetail,
+                    )
+                }
+            } catch (t: Throwable) {
+                dispatchLedger.releaseFlightOnException(decision.approvalId)
+                throw t
             }
         }
     }
+
+    private fun nextFailureState(errorCode: String?): ApprovalLifecycleState =
+        if (errorCode in TERMINAL_CONFLICT_CODES) {
+            ApprovalLifecycleState.TERMINAL_CONFLICT
+        } else {
+            ApprovalLifecycleState.REFUSED
+        }
 
     private fun refused(approvalId: String, detail: String) = ApprovalOutcome(
         approvalId = approvalId,
@@ -240,7 +452,7 @@ class ApprovalRepositoryImpl @Inject constructor(
                     "거부 (기기 키 미등록 · biometric_key_missing) — 설정에서 지문 인증을 등록하세요"
                 "biometric_required" ->
                     "거부 (서명 확인 실패 · biometric_required) — 지문 인증을 다시 한 뒤 시도하세요"
-                "mobile_readonly", "mobile_scope_denied" ->
+                "forbidden", "mobile_readonly", "mobile_scope_denied" ->
                     "거부 (읽기 전용 모바일 세션 · $code) — 승인 권한이 있는 모바일 세션이 필요합니다"
                 "desktop_owner_required" ->
                     "거부 (데스크톱 소유자 권한 필요 · desktop_owner_required) — 데스크톱에서 실행해야 합니다"
@@ -278,6 +490,11 @@ class ApprovalRepositoryImpl @Inject constructor(
     companion object {
         private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
         private const val MAX_REASON_CHARS = 2000
+        private val TERMINAL_CONFLICT_CODES = setOf(
+            "approval_not_pending",
+            "approval_already_consumed",
+            "ticket_already_consumed",
+        )
     }
 }
 

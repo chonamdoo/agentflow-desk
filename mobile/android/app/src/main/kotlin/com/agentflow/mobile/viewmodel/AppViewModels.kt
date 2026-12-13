@@ -96,7 +96,12 @@ import com.agentflow.mobile.core.agui.AgUiEventParser
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.model.ApprovalDecision
+import com.agentflow.mobile.core.model.ApprovalFeedState
+import com.agentflow.mobile.core.model.ApprovalLifecycleState
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
+import com.agentflow.mobile.core.model.ApprovalScreenReadState
+import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
+import com.agentflow.mobile.domain.approval.ApprovalFeedStateStore
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.BotSummary
@@ -179,7 +184,9 @@ class HomeViewModel internal constructor(
             val quiet = prefs.isQuietNow(LocalTime.now())
             val allowAlerts = prefs.notificationsEnabled && !quiet
             if (allowAlerts) notifier.update(snapshot.boardCards) else notifier.clear()
-            alertNewApprovals(snapshot.approvals, allowAlerts, devicePrefs, approvalNotifier)
+            if (snapshot.isApprovalFeedAuthoritative) {
+                alertNewApprovals(snapshot.approvals, allowAlerts, devicePrefs, approvalNotifier)
+            }
         },
         onClearAlerts = notifier::clear,
         onSyncPush = { pushRegistrar.sync() },
@@ -328,13 +335,61 @@ class HomeViewModel internal constructor(
 @HiltViewModel
 class InboxViewModel @Inject constructor(
     private val resolveApproval: ResolveApprovalUseCase,
+    private val approvalFeedStore: ApprovalFeedStateStore,
+    private val dispatchLedger: ApprovalDispatchLedger,
+    private val hostRepository: HostConnectionRepository,
+    private val sessionExpiry: SessionExpiry,
 ) : ViewModel() {
 
-    private val mutableState = MutableStateFlow(InboxUiState())
+    private val mutableState = MutableStateFlow(
+        InboxUiState(readState = ApprovalScreenReadState.Loading),
+    )
     val state: StateFlow<InboxUiState> = mutableState.asStateFlow()
 
     private val effectChannel = Channel<InboxUiEffect>(Channel.BUFFERED)
     val effects: Flow<InboxUiEffect> = effectChannel.receiveAsFlow()
+
+    private var lastObservedHost: HostProfile? = null
+
+    init {
+        viewModelScope.launch {
+            combine(
+                hostRepository.activeProfile,
+                sessionExpiry.epochs,
+                approvalFeedStore.state,
+            ) { host, epochs, feedState ->
+                Triple(host, epochs, feedState)
+            }.collect { (host, epochs, feedState) ->
+                val hostChanged = lastObservedHost != null && host != lastObservedHost
+                if (hostChanged) {
+                    approvalFeedStore.reset()
+                    dispatchLedger.reset()
+                }
+                lastObservedHost = host
+                val effectiveFeedState = if (hostChanged) null else feedState
+                val nextReadState = when {
+                    host == null -> ApprovalScreenReadState.Disconnected
+                    epochs[host.id] == host.pairedAtEpochMs -> ApprovalScreenReadState.AuthExpired
+                    effectiveFeedState == null -> ApprovalScreenReadState.Loading
+                    effectiveFeedState is ApprovalFeedState.Error -> ApprovalScreenReadState.Error(
+                        kind = effectiveFeedState.kind,
+                        message = effectiveFeedState.message,
+                        httpStatus = effectiveFeedState.httpStatus,
+                    )
+                    else -> ApprovalScreenReadState.Authoritative
+                }
+                dispatch(InboxUiIntent.FeedReadStateChanged(nextReadState))
+            }
+        }
+        viewModelScope.launch {
+            dispatchLedger.state.collect { snapshot ->
+                val terminalIds = snapshot.states
+                    .filterValues { it == ApprovalLifecycleState.TERMINAL_CONFLICT }
+                    .keys
+                dispatch(InboxUiIntent.DispatchMetricsChanged(snapshot.metrics, terminalIds))
+            }
+        }
+    }
 
     fun dispatch(intent: InboxUiIntent) {
         val reduction = InboxReducer.reduce(mutableState.value, intent)
