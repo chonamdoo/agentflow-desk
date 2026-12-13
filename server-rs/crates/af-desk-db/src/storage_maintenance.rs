@@ -2043,6 +2043,7 @@ impl DeskDb {
     }
 
     /// Registers a temporary managed file (`chat_attachment`, `upload_part`, or `bot_screenshot`) for TTL reclamation.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn register_temp_blob(
         &self,
         id: &str,
@@ -2058,6 +2059,7 @@ impl DeskDb {
     }
 
     /// Pins a managed temporary file (e.g., to a message or `deliverable.sealed`) refusing pins once deletion started.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn pin_temp_blob(
         &self,
         blob_id: &str,

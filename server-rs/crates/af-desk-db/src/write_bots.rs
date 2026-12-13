@@ -8072,6 +8072,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn persist_host_controlled_chat_turn(
         &self,
         input: HostChatTurnInput<'_>,
