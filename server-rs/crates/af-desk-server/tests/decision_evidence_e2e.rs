@@ -513,9 +513,13 @@ async fn s26_s27_s28_room_commit_and_genui_post_evidence_normalization_e2e() {
 mod c18_grounding_and_replay {
 
     use std::fs;
+    use std::io::{BufRead, BufReader, Read};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::process::{Child, Stdio};
     use std::sync::Arc;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use af_desk_db::DeskDb;
     use af_desk_db::rooms::RoomActionProposalInsert;
@@ -1829,5 +1833,392 @@ mod c18_grounding_and_replay {
         assert_eq!(recorded_actor.as_deref(), Some("mobile:standard"));
 
         srv.shutdown().await;
+    }
+
+    struct RealServerProcess {
+        child: Option<Child>,
+        port: u16,
+        pid: u32,
+    }
+
+    impl RealServerProcess {
+        fn spawn(
+            root: &Path,
+            data_dir: &Path,
+            lock_home: &Path,
+            token_path: &Path,
+            label: &str,
+        ) -> Self {
+            let home_dir = root.join("proc-home");
+            let xdg_state = root.join("xdg-state");
+            fs::create_dir_all(&home_dir).expect("proc home");
+            fs::create_dir_all(&xdg_state).expect("xdg state");
+            let migrations_dir = af_desk_db::test_support::migrations_dir();
+            let stderr_path = root.join(format!("server-{label}.stderr"));
+            let stderr_file = fs::File::create(&stderr_path).expect("create stderr file");
+
+            let mut cmd = af_desk_server::git_env::command_std_without_git_env(env!(
+                "CARGO_BIN_EXE_af-desk-server"
+            ));
+            cmd.env("HOME", &home_dir)
+                .env("XDG_STATE_HOME", &xdg_state)
+                .env("AFDESK_MIGRATIONS_DIR", &migrations_dir)
+                .env("PATH", "/usr/bin:/bin")
+                .env_remove("AGENT_FLOW_STATE_ROOT")
+                .env_remove("AF_BIN")
+                .env_remove("AFDESK_TEST_PROVIDER_BIN")
+                .args([
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "0",
+                    "--token-file",
+                    token_path.to_str().expect("token path"),
+                    "--lock-home",
+                    lock_home.to_str().expect("lock path"),
+                    "--data-dir",
+                    data_dir.to_str().expect("data path"),
+                    "--migrations-dir",
+                    migrations_dir.to_str().expect("migrations path"),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::from(stderr_file));
+
+            let mut child = cmd.spawn().expect("spawn real af-desk-server");
+            let pid = child.id();
+            let mut reader = BufReader::new(child.stdout.take().expect("stdout pipe"));
+            let port = loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).expect("read ready line");
+                if n == 0 {
+                    let _ = child.wait();
+                    let err_log = fs::read_to_string(&stderr_path).unwrap_or_default();
+                    panic!("af-desk-server ({label}) exited before ready:\n{err_log}");
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(line.trim())
+                    && v["ready"] == true
+                    && let Some(p) = v["port"].as_u64().and_then(|num| u16::try_from(num).ok())
+                    && p > 0
+                {
+                    break p;
+                }
+            };
+            std::thread::spawn(move || {
+                let mut sink = Vec::new();
+                let _ = reader.read_to_end(&mut sink);
+            });
+            Self {
+                child: Some(child),
+                port,
+                pid,
+            }
+        }
+
+        async fn wait_healthy(&self) {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    if let Ok(stream) = TcpStream::connect(("127.0.0.1", self.port)).await {
+                        drop(stream);
+                        let (st, _) = http_req(
+                            self.port,
+                            Some(OWNER_TOKEN),
+                            Method::GET,
+                            "/api/health",
+                            None,
+                        )
+                        .await;
+                        if st == StatusCode::OK {
+                            return;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .expect("real af-desk-server healthy");
+        }
+
+        fn stop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl Drop for RealServerProcess {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn c18_real_server_process_restart_blocks_same_payload_replay_with_409_and_zero_side_effects()
+     {
+        let root = TempDirGuard::new("real-restart");
+        let data_dir = root.path().join("data");
+        let lock_home = root.path().join("lock");
+        fs::create_dir_all(&data_dir).expect("data_dir");
+        fs::create_dir_all(&lock_home).expect("lock_home");
+        let token_path = root.path().join("owner.token");
+        fs::write(&token_path, format!("{OWNER_TOKEN}\n")).expect("write token");
+        #[cfg(unix)]
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token");
+
+        let mut proc1 =
+            RealServerProcess::spawn(root.path(), &data_dir, &lock_home, &token_path, "run1");
+        proc1.wait_healthy().await;
+        let port1 = proc1.port;
+        let pid1 = proc1.pid;
+
+        let (st, bot_created) = http_req(
+            port1,
+            Some(OWNER_TOKEN),
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "slug": "c18-restart-bot",
+                "displayName": "C18 Restart Bot",
+                "role": "ops"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{bot_created}");
+        let bot_id = bot_created["bot"]["botId"]
+            .as_str()
+            .expect("botId")
+            .to_string();
+
+        let (st, room_created) = http_req(
+            port1,
+            Some(OWNER_TOKEN),
+            Method::POST,
+            "/api/bots/rooms",
+            Some(json!({
+                "roomId": "room-c18-restart",
+                "name": "C18 Restart Room",
+                "mode": "coordinator",
+                "coordinatorBotId": bot_id,
+                "memberBotIds": [bot_id]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{room_created}");
+
+        let db_path = data_dir.join("agentflow.db");
+        let db1 = DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db before restart");
+        let card = db1
+            .create_p4_room_action_proposal_card(
+                "room-c18-restart",
+                None,
+                Some(&bot_id),
+                &RoomActionProposalInsert {
+                    reason: "Real process restart commit test".to_string(),
+                    prompt: Some("Commit once across restart".to_string()),
+                    options_json: serde_json::to_string(&json!([{
+                        "optionId": "opt-restart-artifact",
+                        "actionKind": "save_research_artifact",
+                        "label": "Save once",
+                        "params": {
+                            "title": "Restart Persisted Artifact",
+                            "content": "Written once before process restart."
+                        }
+                    }]))
+                    .expect("options_json"),
+                    evidence_json: Some("{}".to_string()),
+                    expires_at: Some(af_desk_db::write::now_millis() + 60_000),
+                },
+            )
+            .expect("create room card");
+        let card_id = card["cardId"].as_str().expect("cardId").to_string();
+
+        let commit_payload = json!({
+            "actionKind": "save_research_artifact",
+            "optionId": "opt-restart-artifact"
+        });
+        let (st, first_commit) = http_req(
+            port1,
+            Some(OWNER_TOKEN),
+            Method::POST,
+            &format!("/api/bots/rooms/room-c18-restart/cards/{card_id}/commit"),
+            Some(commit_payload.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{first_commit}");
+
+        let artifacts_dir = data_dir.join("rooms/room-c18-restart/artifacts");
+        assert_eq!(count_files_in_dir(&artifacts_dir), 1);
+
+        let (st, genui_created) = http_req(
+            port1,
+            Some(OWNER_TOKEN),
+            Method::POST,
+            &format!("/api/bots/{bot_id}/genui"),
+            Some(json!({
+                "blockId": "blk-c18-restart",
+                "kind": "choice_list",
+                "title": "Restart Persisted Decision",
+                "conversationId": "conv-restart-1",
+                "content": {
+                    "options": [{ "id": "opt-1", "title": "Proceed" }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{genui_created}");
+
+        let submit_payload = json!({ "values": { "selected": "opt-1" } });
+        let (st, genui_submitted) = http_req(
+            port1,
+            Some(OWNER_TOKEN),
+            Method::POST,
+            &format!("/api/bots/{bot_id}/genui/blk-c18-restart/submit"),
+            Some(submit_payload.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{genui_submitted}");
+        let approval_id = genui_submitted["approvalId"]
+            .as_str()
+            .expect("approvalId")
+            .to_string();
+
+        let approve_payload = json!({ "decision": "approve" });
+        let (st, first_exec) = http_req(
+            port1,
+            Some(OWNER_TOKEN),
+            Method::POST,
+            &format!("/api/bots/{bot_id}/approvals/{approval_id}/execute"),
+            Some(approve_payload.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{first_exec}");
+        assert_eq!(first_exec["genuiDelivered"], true, "{first_exec}");
+
+        let delivered_before: i64 = db1
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM bot_chat_messages WHERE bot_id = ?1 AND client_message_id = ?2",
+                    params![bot_id, format!("genui-submit:{approval_id}")],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("count delivered before restart");
+        assert_eq!(delivered_before, 1);
+
+        drop(db1);
+        proc1.stop();
+
+        let mut proc2 =
+            RealServerProcess::spawn(root.path(), &data_dir, &lock_home, &token_path, "run2");
+        assert_ne!(proc2.pid, pid1);
+        proc2.wait_healthy().await;
+        let port2 = proc2.port;
+
+        let (st, block_after) = http_req(
+            port2,
+            Some(OWNER_TOKEN),
+            Method::GET,
+            &format!("/api/bots/{bot_id}/genui/blk-c18-restart"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{block_after}");
+        assert_eq!(block_after["status"], "submitted", "{block_after}");
+        assert_eq!(block_after["approvalId"], approval_id, "{block_after}");
+        assert!(block_after["deliveredAt"].is_i64(), "{block_after}");
+
+        let (st, approvals_after) = http_req(
+            port2,
+            Some(OWNER_TOKEN),
+            Method::GET,
+            &format!("/api/bots/{bot_id}/approvals"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{approvals_after}");
+        let persisted_approval = approvals_after["approvals"]
+            .as_array()
+            .expect("approvals array")
+            .iter()
+            .find(|item| item["approvalId"] == approval_id)
+            .expect("persisted approval after restart");
+        assert_eq!(
+            persisted_approval["status"], "consumed",
+            "{persisted_approval}"
+        );
+        assert!(
+            persisted_approval["consumedAt"].is_i64(),
+            "{persisted_approval}"
+        );
+
+        let (st, replay_commit) = http_req(
+            port2,
+            Some(OWNER_TOKEN),
+            Method::POST,
+            &format!("/api/bots/rooms/room-c18-restart/cards/{card_id}/commit"),
+            Some(commit_payload),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{replay_commit}");
+        assert_eq!(replay_commit["error"]["code"], "card_already_settled");
+
+        let (st, replay_submit) = http_req(
+            port2,
+            Some(OWNER_TOKEN),
+            Method::POST,
+            &format!("/api/bots/{bot_id}/genui/blk-c18-restart/submit"),
+            Some(submit_payload),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{replay_submit}");
+        assert_eq!(replay_submit["error"]["code"], "block_already_submitted");
+
+        let (st, replay_exec) = http_req(
+            port2,
+            Some(OWNER_TOKEN),
+            Method::POST,
+            &format!("/api/bots/{bot_id}/approvals/{approval_id}/execute"),
+            Some(approve_payload),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{replay_exec}");
+
+        assert_eq!(count_files_in_dir(&artifacts_dir), 1);
+
+        let db2 = DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db after restart");
+        let card_after = db2
+            .get_p4_room_owner_card("room-c18-restart", &card_id)
+            .expect("get room card after restart");
+        assert_eq!(card_after["status"], "committed");
+
+        let (approval_rows, approval_status, delivered_after): (i64, String, i64) = db2
+            .with_conn(|conn| {
+                let rows: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM bot_approvals WHERE bot_id = ?1 AND action_id = 'genui:blk-c18-restart'",
+                    params![bot_id],
+                    |r| r.get(0),
+                )?;
+                let status: String = conn.query_row(
+                    "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                    params![approval_id],
+                    |r| r.get(0),
+                )?;
+                let delivered: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM bot_chat_messages WHERE bot_id = ?1 AND client_message_id = ?2",
+                    params![bot_id, format!("genui-submit:{approval_id}")],
+                    |r| r.get(0),
+                )?;
+                Ok((rows, status, delivered))
+            })
+            .expect("verify side effects after restart");
+        assert_eq!(approval_rows, 1);
+        assert_eq!(approval_status, "consumed");
+        assert_eq!(delivered_after, 1);
+
+        drop(db2);
+        proc2.stop();
     }
 }
