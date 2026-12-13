@@ -525,7 +525,9 @@ private struct HomeRequestGuide: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let session = recent
         let failed = session?.statusTone == .failed
-        VStack(alignment: .leading, spacing: 9) {
+        let recentTint = failed ? palette.needs : palette.accent
+        let recentShape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             Text("무엇을 맡길까요?").font(.system(size: titleSize, weight: .bold)).foregroundStyle(palette.fg)
             Label(live ? "\(host) · 연결됨" : host, systemImage: "laptopcomputer")
                 .font(.subheadline).foregroundStyle(palette.fg3)
@@ -545,10 +547,11 @@ private struct HomeRequestGuide: View {
                 Button {
                     onOpenSession(project.id, project.name, session.id)
                 } label: {
-                    HStack(spacing: 10) {
+                    HStack(spacing: AgentFlowSpace.u3) {
                         Image(systemName: failed ? "exclamationmark.triangle" : "clock")
-                            .foregroundStyle(failed ? palette.needs : palette.accent)
-                            .frame(width: 36, height: 36)
+                            .foregroundStyle(recentTint)
+                            .frame(width: 34, height: 34)
+                            .background(recentTint.opacity(0.14), in: RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                             Text(session.title).font(.subheadline.weight(.semibold)).lineLimit(2)
                             Text("\(project.name) · \(session.statusLabelKo) · 이전 대화 열기")
@@ -558,12 +561,14 @@ private struct HomeRequestGuide: View {
                     }
                     .padding(AgentFlowSpace.u3)
                     .frame(minHeight: 70)
-                    .background(palette.s1, in: RoundedRectangle(cornerRadius: AgentFlowRadius.lg))
+                    .background(palette.s1, in: recentShape)
+                    .overlay(recentShape.strokeBorder(palette.line, lineWidth: 1))
+                    .contentShape(recentShape)
                 }.buttonStyle(.plain)
             }
             if showExamples {
-                Text("새 요청 예시").font(.headline).padding(.top, 10)
-                HStack(alignment: .top, spacing: 9) {
+                Text("새 요청 예시").font(.headline).padding(.top, AgentFlowSpace.u3)
+                HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
                     example("주요 폴더와 처음 읽을 파일을 알려 줘", icon: "folder", tint: palette.accent, palette: palette)
                     example("최근 변경에서 주의할 부분을 짚어 줘", icon: "list.bullet", tint: palette.running, palette: palette)
                 }.fixedSize(horizontal: false, vertical: true)
@@ -579,7 +584,7 @@ private struct HomeRequestGuide: View {
         return Button {
             onEdit(prompt)
         } label: {
-            VStack(alignment: .leading, spacing: 11) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 Image(systemName: icon).foregroundStyle(tint)
                     .frame(width: 36, height: 36)
                     .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
@@ -587,7 +592,7 @@ private struct HomeRequestGuide: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(15)
+            .padding(AgentFlowSpace.u4)
             .background(palette.s1, in: shape)
             .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
             .contentShape(shape)
