@@ -10,3 +10,14 @@ pub fn seed_room_bots(db: &crate::DeskDb, ids: &[&str]) {
             .expect("create room member");
     }
 }
+
+pub fn report_qa_attempt_with_evidence_at(
+    db: &crate::DeskDb,
+    request_id: Option<&str>,
+    platform: Option<&str>,
+    attempt: Option<i64>,
+    input: &serde_json::Value,
+    commit_mono_ms: i64,
+) -> Result<serde_json::Value, crate::DbError> {
+    db.report_qa_attempt_with_evidence_at(request_id, platform, attempt, input, commit_mono_ms)
+}
