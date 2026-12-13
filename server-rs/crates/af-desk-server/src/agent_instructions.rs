@@ -1615,7 +1615,7 @@ pub fn load_effective_instructions_with_options(
     project_dir: Option<&Path>,
     no_comment_policy: bool,
 ) -> Option<String> {
-    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, false, None)
+    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, false, true, None)
 }
 
 pub fn load_effective_instructions_outside_checkout(
@@ -1623,7 +1623,23 @@ pub fn load_effective_instructions_outside_checkout(
     project_dir: Option<&Path>,
     no_comment_policy: bool,
 ) -> Option<String> {
-    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, true, None)
+    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, true, true, None)
+}
+
+pub fn load_effective_instructions_for_bot(
+    data_dir: &Path,
+    project_dir: Option<&Path>,
+    outside_checkout: bool,
+    include_response_style: bool,
+) -> Option<String> {
+    load_effective_instructions_inner(
+        data_dir,
+        project_dir,
+        false,
+        outside_checkout,
+        include_response_style,
+        None,
+    )
 }
 
 pub fn load_effective_instructions_for_session(
@@ -1639,6 +1655,7 @@ pub fn load_effective_instructions_for_session(
         project_dir,
         no_comment_policy,
         outside_checkout,
+        true,
         Some((role, project_id)),
     )
 }
@@ -1648,14 +1665,17 @@ fn load_effective_instructions_inner(
     project_dir: Option<&Path>,
     no_comment_policy: bool,
     include_repo_instruction_files: bool,
+    include_response_style: bool,
     token_saver_scope: Option<(&str, Option<&str>)>,
 ) -> Option<String> {
     let mut sections = Vec::new();
-    let (_, style_prompt) = load_active_response_style(data_dir);
-    if let Some(style) = style_prompt {
-        let trimmed = style.trim();
-        if !trimmed.is_empty() {
-            sections.push(format!("{RESPONSE_STYLE_SECTION_HEADER}\n{trimmed}"));
+    if include_response_style {
+        let (_, style_prompt) = load_active_response_style(data_dir);
+        if let Some(style) = style_prompt {
+            let trimmed = style.trim();
+            if !trimmed.is_empty() {
+                sections.push(format!("{RESPONSE_STYLE_SECTION_HEADER}\n{trimmed}"));
+            }
         }
     }
     let global_path = global_instructions_path(data_dir);

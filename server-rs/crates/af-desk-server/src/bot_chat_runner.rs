@@ -2309,6 +2309,7 @@ struct BotCliTurn {
     agy_env: Option<BTreeMap<String, String>>,
     context: Option<String>,
     instructions: Option<String>,
+    has_bot_tone: bool,
     shared_instructions: EffectiveInstructions,
     skill_events: Vec<Value>,
     tool_profile: ToolProfile,
@@ -2665,6 +2666,7 @@ struct BotCliSpec<'a> {
     subscription_only: bool,
     context: Option<String>,
     instructions: Option<String>,
+    has_bot_tone: bool,
     skill_events: Vec<Value>,
     trace: InvocationTrace,
     usage_attribution: BotUsageAttribution,
@@ -2749,6 +2751,7 @@ impl BotCliTurn {
             spec.cwd,
             spec.is_bound_project,
             project_read_dir.as_deref(),
+            !spec.has_bot_tone,
         );
         let bot_id = spec.bot["botId"].as_str().unwrap_or_default().to_string();
         let write_mode = BotWriteMode::from_bot(spec.bot);
@@ -2765,6 +2768,7 @@ impl BotCliTurn {
             agy_env,
             context: spec.context,
             instructions: spec.instructions,
+            has_bot_tone: spec.has_bot_tone,
             shared_instructions,
             skill_events: spec.skill_events,
             tool_profile: tool_profile_for_bot(spec.bot),
@@ -2808,7 +2812,7 @@ impl BotCliTurn {
         let policy_data_dir = runtime.data_dir.clone();
         let policy_host_mode = runtime.state.current_host_mode();
         let policy_provider_update = Arc::clone(&runtime.state.provider_update);
-        let (provider, model, account_id, effort, instructions, skill_events) =
+        let (provider, model, account_id, effort, instructions, has_bot_tone, skill_events) =
             run_db(&runtime.db, move |db| {
                 db.ensure_bot_exec_host_local_ready(&bot_id_for_db)?;
                 let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bot_id_for_db);
@@ -2863,6 +2867,7 @@ impl BotCliTurn {
                 let mut skill_events = Vec::new();
                 collect_pinned_skill_events_from_db(db, &bot_id_for_db, &mut skill_events);
                 let base_instructions = db.get_bot_effective_instructions_md(&bot_id_for_db)?;
+                let has_bot_tone = db.get_bot_tone_file(&bot_id_for_db)?.is_some();
                 let instructions = match pinned_skill {
                     Some((skill_label, skill_body)) => {
                         push_activity_event(
@@ -2885,6 +2890,7 @@ impl BotCliTurn {
                     account_id,
                     effort,
                     instructions,
+                    has_bot_tone,
                     skill_events,
                 ))
             })
@@ -2907,6 +2913,7 @@ impl BotCliTurn {
                 subscription_only: explicit_subscription,
                 context,
                 instructions,
+                has_bot_tone,
                 skill_events,
                 trace,
                 usage_attribution,
@@ -5491,20 +5498,19 @@ fn resolve_bot_shared_instructions(
     cwd: &Path,
     is_bound_project: bool,
     project_read_dir: Option<&Path>,
+    include_response_style: bool,
 ) -> EffectiveInstructions {
     if !is_bound_project {
-        return EffectiveInstructions::load(data_dir, None);
+        return EffectiveInstructions::load_for_bot(data_dir, None, false, include_response_style);
     }
     let effective_project_dir = project_read_dir.unwrap_or(cwd);
-    if is_outside_project_read_dir(cwd, effective_project_dir) {
-        EffectiveInstructions::load_for_project_outside_checkout(
-            data_dir,
-            Some(effective_project_dir),
-            false,
-        )
-    } else {
-        EffectiveInstructions::load(data_dir, Some(effective_project_dir))
-    }
+    let outside_checkout = is_outside_project_read_dir(cwd, effective_project_dir);
+    EffectiveInstructions::load_for_bot(
+        data_dir,
+        Some(effective_project_dir),
+        outside_checkout,
+        include_response_style,
+    )
 }
 
 fn turn_extra_readable_dirs(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Vec<PathBuf> {
@@ -5578,6 +5584,7 @@ fn turn_cwd(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Result<(PathBuf, bo
 struct SlotCliContext {
     context: Option<String>,
     instructions: Option<String>,
+    has_bot_tone: bool,
     skill_events: Vec<Value>,
 }
 
@@ -5608,6 +5615,7 @@ async fn resolve_cli_for_slot(
             subscription_only: false,
             context: shared.context,
             instructions: shared.instructions,
+            has_bot_tone: shared.has_bot_tone,
             skill_events: shared.skill_events,
             trace,
             usage_attribution,
@@ -5895,6 +5903,7 @@ async fn run_pass_with_failover_and_evidence(
             SlotCliContext {
                 context: backup_context.clone(),
                 instructions: primary_cli.instructions.clone(),
+                has_bot_tone: primary_cli.has_bot_tone,
                 skill_events: primary_cli.skill_events.clone(),
             },
             primary_cli.trace.clone(),
@@ -6038,6 +6047,7 @@ struct SingleSubagentTaskRequest {
     task_call: SubagentTaskCall,
     task_seq: usize,
     base_instructions: Option<String>,
+    has_bot_tone: bool,
     skill_events: Vec<Value>,
     pending_registry: SubagentPendingRegistry,
 }
@@ -6053,6 +6063,7 @@ async fn run_single_subagent_task(
         task_call,
         task_seq,
         base_instructions,
+        has_bot_tone,
         skill_events,
         pending_registry,
     } = req;
@@ -6079,6 +6090,7 @@ async fn run_single_subagent_task(
         &cwd,
         is_bound_project,
         turn.origin.project_read_dir(),
+        !has_bot_tone,
     );
     let instructions = base_instructions.as_deref().unwrap_or_default();
     let turn_instructions = TurnInstructions::with_bot_identity(
@@ -6104,6 +6116,7 @@ async fn run_single_subagent_task(
         SlotCliContext {
             context: None,
             instructions: base_instructions.clone(),
+            has_bot_tone,
             skill_events: skill_events.clone(),
         },
         sub_trace.clone(),
@@ -6272,6 +6285,7 @@ async fn run_single_subagent_task(
                         SlotCliContext {
                             context: None,
                             instructions: base_instructions.clone(),
+                            has_bot_tone,
                             skill_events: skill_events.clone(),
                         },
                         sub_trace.clone(),
@@ -6473,6 +6487,7 @@ async fn run_subagent_fanout_and_synthesis(
         let turn_owned = turn.clone_for_subagent();
         let mut pool_owned = pool.clone();
         let base_instructions = primary_cli.instructions.clone();
+        let has_bot_tone = primary_cli.has_bot_tone;
         let skill_events = primary_cli.skill_events.clone();
         let registry = pending_registry.clone();
         let (sub_cancel_tx, mut sub_cancel_rx) = oneshot::channel::<()>();
@@ -6498,6 +6513,7 @@ async fn run_subagent_fanout_and_synthesis(
                     task_call,
                     task_seq: idx,
                     base_instructions,
+                    has_bot_tone,
                     skill_events,
                     pending_registry: registry,
                 },
@@ -6844,6 +6860,7 @@ async fn run_bot_passes(
                 SlotCliContext {
                     context: None,
                     instructions: cli.instructions.clone(),
+                    has_bot_tone: cli.has_bot_tone,
                     skill_events: cli.skill_events.clone(),
                 },
                 cli.trace.clone(),

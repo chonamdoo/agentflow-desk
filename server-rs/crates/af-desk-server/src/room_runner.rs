@@ -2437,6 +2437,7 @@ async fn execute_single_room_bot_cli(
             account_id,
             effort,
             instructions,
+            has_bot_tone,
         },
         skill_events,
     ) = match resolved {
@@ -2573,7 +2574,8 @@ async fn execute_single_room_bot_cli(
         RoutingToolset::Room(spec) => Some(room_tools_guidance(spec.allow_readonly_lookup)),
         _ => None,
     });
-    let shared_instructions = EffectiveInstructions::load(&runtime.data_dir, None);
+    let shared_instructions =
+        EffectiveInstructions::load_for_bot(&runtime.data_dir, None, false, !has_bot_tone);
     let readonly_mcp_budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
     let room_turn_id = format!("room:{}:{}:hop{}", snapshot.room_id, run_id, hop_number);
     let outcome = async {
@@ -3118,6 +3120,7 @@ struct RoomBotDbResolution {
     account_id: Option<String>,
     effort: Option<String>,
     instructions: Option<String>,
+    has_bot_tone: bool,
 }
 
 fn resolve_room_bot_execution_context(
@@ -3127,12 +3130,14 @@ fn resolve_room_bot_execution_context(
     let (provider, model, account_id) = resolve_bot_provider(db, bot_id)?;
     let effort = crate::bot_chat_runner::resolve_account_default_effort(db, account_id.as_deref());
     let instructions = db.get_bot_effective_instructions_md(bot_id)?;
+    let has_bot_tone = db.get_bot_tone_file(bot_id)?.is_some();
     Ok(RoomBotDbResolution {
         provider,
         model,
         account_id,
         effort,
         instructions,
+        has_bot_tone,
     })
 }
 
@@ -3193,6 +3198,7 @@ async fn run_room_deep_drill_entry_pass1(
             account_id,
             effort,
             instructions,
+            has_bot_tone,
         },
         policy_result,
     )) = dd_resolved
@@ -3241,7 +3247,8 @@ async fn run_room_deep_drill_entry_pass1(
     let display_name = sanitize_display_name(bot, &bot_id);
     let role = bot["role"].as_str().unwrap_or("assistant");
     let identity = build_bot_identity_prompt(&display_name, role);
-    let shared_instructions = EffectiveInstructions::load(&runtime.data_dir, None);
+    let shared_instructions =
+        EffectiveInstructions::load_for_bot(&runtime.data_dir, None, false, !has_bot_tone);
     let pass1_instructions = instructions
         .as_deref()
         .map(str::trim)
