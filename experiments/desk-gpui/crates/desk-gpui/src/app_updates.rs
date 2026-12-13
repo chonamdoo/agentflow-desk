@@ -1,0 +1,1361 @@
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use desk_protocol::{UpdateNotesResponse, UpdateStatusResponse};
+use gpui::{
+    AnyElement, Bounds, ClickEvent, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Window, div, prelude::FluentBuilder, px, rgb, rgba,
+};
+
+use crate::icons::{IconName, icon_svg};
+use crate::theme::{ThemeMode, ThemePalette, radius, space, type_scale};
+
+pub type AppUpdateLayoutProbe = Arc<Mutex<BTreeMap<&'static str, Bounds<Pixels>>>>;
+
+const MAX_INFO_PLIST_BYTES: u64 = 65_536;
+const OFFICIAL_RELEASES_PREFIX: &str = "https://github.com/chonamdoo/agentflow-desk/releases";
+const DESKTOP_UPDATE_SOURCE: &str = "desktop";
+
+pub const MAC_INSTALL_STEPS: [&str; 3] = [
+    "공식 배포 페이지에서 이 Mac에 맞는 설치 파일을 받으세요.",
+    "작업이 끝나면 앱을 종료하고 새 버전을 설치하세요.",
+    "앱을 다시 열고 설정에서 버전을 확인하세요.",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstalledBuildSource {
+    MacAppBundle,
+    CargoPackage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledMacAppBuild {
+    pub version: String,
+    pub build_number: Option<String>,
+    pub source: InstalledBuildSource,
+}
+
+impl InstalledMacAppBuild {
+    pub fn display_label(&self) -> String {
+        match self.build_number.as_deref() {
+            Some(build) if !build.is_empty() && build != self.version => {
+                format!("{} ({build})", self.version)
+            }
+            _ => self.version.clone(),
+        }
+    }
+
+    pub fn source_badge(&self) -> &'static str {
+        match self.source {
+            InstalledBuildSource::MacAppBundle => "설치된 Mac 앱",
+            InstalledBuildSource::CargoPackage => "로컬 빌드",
+        }
+    }
+}
+
+pub fn detect_installed_mac_app_build() -> InstalledMacAppBuild {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(bundle_build) = detect_mac_bundle_build_from_exe(&exe)
+    {
+        return bundle_build;
+    }
+    InstalledMacAppBuild {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        build_number: None,
+        source: InstalledBuildSource::CargoPackage,
+    }
+}
+
+pub fn detect_mac_bundle_build_from_exe(exe_path: &Path) -> Option<InstalledMacAppBuild> {
+    let macos_dir = exe_path.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let plist_path: PathBuf = contents_dir.join("Info.plist");
+    parse_info_plist_file(&plist_path)
+}
+
+pub fn parse_info_plist_file(plist_path: &Path) -> Option<InstalledMacAppBuild> {
+    let meta = std::fs::symlink_metadata(plist_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_INFO_PLIST_BYTES {
+        return None;
+    }
+    let xml = std::fs::read_to_string(plist_path).ok()?;
+    parse_info_plist_xml(&xml)
+}
+
+pub fn parse_info_plist_xml(xml: &str) -> Option<InstalledMacAppBuild> {
+    let short_ver = extract_plist_string_value(xml, "CFBundleShortVersionString")?;
+    let build_number = extract_plist_string_value(xml, "CFBundleVersion");
+    Some(InstalledMacAppBuild {
+        version: short_ver,
+        build_number,
+        source: InstalledBuildSource::MacAppBundle,
+    })
+}
+
+fn extract_plist_string_value(xml: &str, key: &str) -> Option<String> {
+    let needle = format!("<key>{key}</key>");
+    let idx = xml.find(&needle)?;
+    let rest = &xml[idx + needle.len()..];
+    let open = rest.find("<string>")?;
+    let after_open = &rest[open + "<string>".len()..];
+    let close = after_open.find("</string>")?;
+    let value = after_open[..close].trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemver {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Option<String>,
+}
+
+fn parse_semver(raw: &str) -> Option<ParsedSemver> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if stripped.is_empty() {
+        return None;
+    }
+    let without_build = stripped.split('+').next().unwrap_or(stripped);
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) if !pre.is_empty() => (c, Some(pre.to_string())),
+        Some((c, _)) => (c, None),
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(ParsedSemver {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+pub fn compare_release_versions(candidate: &str, installed: &str) -> Option<Ordering> {
+    let a = parse_semver(candidate)?;
+    let b = parse_semver(installed)?;
+    let core_ord = (a.major, a.minor, a.patch).cmp(&(b.major, b.minor, b.patch));
+    if core_ord != Ordering::Equal {
+        return Some(core_ord);
+    }
+    match (a.prerelease, b.prerelease) {
+        (None, None) => Some(Ordering::Equal),
+        (Some(_), None) => Some(Ordering::Less),
+        (None, Some(_)) => Some(Ordering::Greater),
+        (Some(pa), Some(pb)) => Some(pa.cmp(&pb)),
+    }
+}
+
+pub fn is_official_release_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains('@')
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+    {
+        return false;
+    }
+    trimmed == OFFICIAL_RELEASES_PREFIX
+        || trimmed
+            .strip_prefix(OFFICIAL_RELEASES_PREFIX)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MacAppUpdatePhase {
+    Available {
+        latest: String,
+        checked_at: Option<String>,
+    },
+    Current {
+        checked_at: Option<String>,
+    },
+    Checking,
+    Error {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacAppUpdateState {
+    pub installed: InstalledMacAppBuild,
+    pub connection_generation: u64,
+    pub checking: bool,
+    pub request_seq: u64,
+    pub active_request_seq: Option<u64>,
+    pub last_success: Option<UpdateStatusResponse>,
+    pub current_error: Option<String>,
+    pub notes_expanded: bool,
+    pub guide_open: bool,
+    pub deferred_notice_version: Option<String>,
+}
+
+impl MacAppUpdateState {
+    pub fn new(installed: InstalledMacAppBuild) -> Self {
+        Self {
+            installed,
+            connection_generation: 0,
+            checking: false,
+            request_seq: 0,
+            active_request_seq: None,
+            last_success: None,
+            current_error: None,
+            notes_expanded: false,
+            guide_open: false,
+            deferred_notice_version: None,
+        }
+    }
+
+    pub fn detect_on_launch() -> Self {
+        Self::new(detect_installed_mac_app_build())
+    }
+
+    pub fn reverify_installed_build(&mut self, fresh: InstalledMacAppBuild) {
+        let changed = self.installed != fresh;
+        self.installed = fresh;
+        if changed {
+            self.deferred_notice_version = None;
+            self.guide_open = false;
+        }
+    }
+
+    pub fn reset_for_connection(&mut self, generation: u64) {
+        self.connection_generation = generation;
+        self.checking = false;
+        self.active_request_seq = None;
+    }
+
+    pub fn begin_check(&mut self, generation: u64) -> Option<u64> {
+        if self.checking {
+            return None;
+        }
+        self.connection_generation = generation;
+        self.request_seq = self.request_seq.saturating_add(1);
+        let seq = self.request_seq;
+        self.active_request_seq = Some(seq);
+        self.checking = true;
+        Some(seq)
+    }
+
+    pub fn apply_status_response(
+        &mut self,
+        generation: u64,
+        seq: Option<u64>,
+        result: Result<UpdateStatusResponse, String>,
+    ) -> bool {
+        if generation != self.connection_generation {
+            return false;
+        }
+        if let (Some(resp_seq), Some(active_seq)) = (seq, self.active_request_seq)
+            && resp_seq < active_seq
+        {
+            return false;
+        }
+        self.checking = false;
+        self.active_request_seq = None;
+
+        match result {
+            Ok(status) => {
+                if let Some(err) = status
+                    .error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.current_error = Some(err.to_string());
+                    return true;
+                }
+                if status.enabled == Some(false) {
+                    self.current_error = Some(
+                        "업데이트 확인이 꺼져 있어 최신 여부를 판정하지 않았습니다.".to_string(),
+                    );
+                    return true;
+                }
+                if status.source.as_deref() != Some(DESKTOP_UPDATE_SOURCE) {
+                    self.current_error = Some(
+                        "공식 Mac 앱 배포 피드가 연결되지 않아 서버 정보로 설치 버전을 판정하지 않습니다."
+                            .to_string(),
+                    );
+                    return true;
+                }
+                let Some(latest) = status
+                    .latest
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    self.current_error =
+                        Some("공식 Mac 앱 최신 버전 정보가 비어 있습니다.".to_string());
+                    return true;
+                };
+                if compare_release_versions(latest, &self.installed.version).is_none() {
+                    self.current_error = Some(format!(
+                        "배포 버전 형식({latest}) 또는 설치된 빌드({})를 비교할 수 없습니다.",
+                        self.installed.version
+                    ));
+                    return true;
+                }
+                self.current_error = None;
+                self.last_success = Some(status);
+                true
+            }
+            Err(err) => {
+                let msg = err.trim();
+                self.current_error = Some(if msg.is_empty() {
+                    "업데이트 확인 요청에 실패했습니다.".to_string()
+                } else {
+                    msg.to_string()
+                });
+                true
+            }
+        }
+    }
+
+    pub fn phase(&self) -> MacAppUpdatePhase {
+        if self.checking {
+            return MacAppUpdatePhase::Checking;
+        }
+        if let Some(reason) = self.current_error.as_deref() {
+            return MacAppUpdatePhase::Error {
+                reason: reason.to_string(),
+            };
+        }
+        if let Some(status) = self.last_success.as_ref()
+            && status.source.as_deref() == Some(DESKTOP_UPDATE_SOURCE)
+            && let Some(latest) = status
+                .latest
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && let Some(ord) = compare_release_versions(latest, &self.installed.version)
+        {
+            let checked_at = status
+                .checked_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            return match ord {
+                Ordering::Greater => MacAppUpdatePhase::Available {
+                    latest: latest.to_string(),
+                    checked_at,
+                },
+                Ordering::Equal | Ordering::Less => MacAppUpdatePhase::Current { checked_at },
+            };
+        }
+        MacAppUpdatePhase::Error {
+            reason: "아직 공식 Mac 앱 배포 정보를 확인하지 못했습니다.".to_string(),
+        }
+    }
+
+    pub fn available_version(&self) -> Option<String> {
+        match self.phase() {
+            MacAppUpdatePhase::Available { latest, .. } => Some(latest),
+            _ => None,
+        }
+    }
+
+    pub fn is_current_available_deferred(&self) -> bool {
+        self.available_version()
+            .as_deref()
+            .is_some_and(|ver| self.deferred_notice_version.as_deref() == Some(ver))
+    }
+
+    pub fn toggle_defer_notice(&mut self) -> bool {
+        let Some(latest) = self.available_version() else {
+            return false;
+        };
+        if self.deferred_notice_version.as_deref() == Some(latest.as_str()) {
+            self.deferred_notice_version = None;
+            false
+        } else {
+            self.deferred_notice_version = Some(latest);
+            true
+        }
+    }
+
+    pub fn sidebar_notice_version(&self, notice_enabled: bool) -> Option<String> {
+        if !notice_enabled {
+            return None;
+        }
+        let latest = self.available_version()?;
+        if self.deferred_notice_version.as_deref() == Some(latest.as_str()) {
+            return None;
+        }
+        Some(latest)
+    }
+
+    pub fn open_install_guide(&mut self) -> bool {
+        if self.available_version().is_some() {
+            self.guide_open = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn close_install_guide(&mut self) {
+        self.guide_open = false;
+    }
+
+    pub fn toggle_notes_expanded(&mut self) -> bool {
+        self.notes_expanded = !self.notes_expanded;
+        self.notes_expanded
+    }
+}
+
+pub fn extract_release_note_items(
+    notes: Option<&UpdateNotesResponse>,
+    target_version: &str,
+) -> Vec<String> {
+    let Some(notes) = notes else {
+        return Vec::new();
+    };
+    if let Some(note_ver) = notes
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let same = note_ver.trim_start_matches(['v', 'V'])
+            == target_version.trim().trim_start_matches(['v', 'V']);
+        if !same {
+            return Vec::new();
+        }
+    }
+    let mut items = Vec::new();
+    if let Some(body) = notes.body.as_deref() {
+        for raw_line in body.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let cleaned = line
+                .strip_prefix("- ")
+                .or_else(|| line.strip_prefix("* "))
+                .or_else(|| line.strip_prefix("• "))
+                .unwrap_or(line)
+                .trim();
+            if !cleaned.is_empty() {
+                items.push(cleaned.to_string());
+            }
+        }
+    }
+    if items.is_empty() {
+        for entry in &notes.notes {
+            if let Some(s) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                items.push(s.to_string());
+            } else if let Some(title) = entry
+                .get("title")
+                .or_else(|| entry.get("summary"))
+                .or_else(|| entry.get("text"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                items.push(title.to_string());
+            }
+        }
+    }
+    items
+}
+
+pub fn validated_official_release_url(notes: Option<&UpdateNotesResponse>) -> Option<String> {
+    let url = notes?.url.as_deref()?.trim();
+    if is_official_release_url(url) {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+fn accent_fg_hex(palette: &'static ThemePalette) -> u32 {
+    match palette.mode {
+        ThemeMode::Dark => palette.bg,
+        ThemeMode::Light => palette.on_danger_fg,
+    }
+}
+
+fn button_min_height() -> f32 {
+    space::S8U - space::S1U
+}
+
+fn mark_size() -> f32 {
+    space::S8U - space::S0_5U
+}
+
+fn modal_width() -> f32 {
+    space::S9U
+        + space::S9U
+        + space::S9U
+        + space::S9U
+        + space::S9U
+        + space::S9U
+        + space::S9U
+        + space::S9U
+        + space::S3_5U
+}
+
+fn render_release_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    primary: bool,
+    palette: &'static ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    let bg = if primary {
+        rgb(palette.merged)
+    } else {
+        rgb(palette.surface_elevated)
+    };
+    let fg = if primary {
+        rgb(accent_fg_hex(palette))
+    } else {
+        rgb(palette.text_primary)
+    };
+    div()
+        .id(id)
+        .min_h(px(button_min_height()))
+        .px(px(space::S4U))
+        .rounded(px(radius::LG))
+        .bg(bg)
+        .hover(|s| {
+            if primary {
+                s.border_1().border_color(rgb(palette.ring))
+            } else {
+                s.bg(rgb(palette.surface_popover))
+            }
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(space::S2_5U))
+        .text_size(px(type_scale::BODY))
+        .line_height(px(type_scale::LH_BODY))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(on_click)
+        .child(label.into())
+}
+
+pub fn render_sidebar_update_notice(
+    version: &str,
+    palette: &'static ThemePalette,
+    probe: Option<AppUpdateLayoutProbe>,
+    on_open: impl Fn() + Send + Sync + 'static,
+) -> Div {
+    let label = format!("새 버전 {version}");
+    let btn = div()
+        .id("sidebar-update-notice")
+        .w_full()
+        .min_h(px(button_min_height()))
+        .px(px(space::S3U))
+        .rounded(px(radius::LG))
+        .bg(palette.tint_bg(palette.merged))
+        .hover(|s| {
+            s.border_1()
+                .border_color(palette.tint_border(palette.merged))
+        })
+        .flex()
+        .items_center()
+        .gap(px(space::S2U))
+        .text_size(px(type_scale::BODY))
+        .line_height(px(type_scale::LH_BODY))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(palette.merged))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(move |_, _, _| on_open())
+        .child(icon_svg(
+            IconName::Download,
+            space::S5U,
+            Hsla::from(rgb(palette.merged)),
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .whitespace_nowrap()
+                .child(label),
+        )
+        .child(icon_svg(
+            IconName::ChevronRight,
+            space::S5U,
+            Hsla::from(rgb(palette.merged)),
+        ));
+
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(space::S3U))
+        .pt(px(space::S1U))
+        .pb(px(space::S2U))
+        .when_some(probe, |el, p| {
+            el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut map) = p.lock()
+                    && let Some(bounds) = children.first().copied()
+                {
+                    map.insert("sidebar-update-notice", bounds);
+                }
+            })
+        })
+        .child(btn)
+}
+
+pub struct MacUpdateCardCallbacks {
+    pub on_check: Arc<dyn Fn(&mut gpui::App) + Send + Sync>,
+    pub on_toggle_notes: Arc<dyn Fn(&mut gpui::App) + Send + Sync>,
+    pub on_open_guide: Arc<dyn Fn(&mut gpui::App) + Send + Sync>,
+    pub on_toggle_defer: Arc<dyn Fn(&mut gpui::App) + Send + Sync>,
+}
+
+pub fn render_mac_app_update_card(
+    state: &MacAppUpdateState,
+    notes: Option<&UpdateNotesResponse>,
+    palette: &'static ThemePalette,
+    probe: Option<AppUpdateLayoutProbe>,
+    callbacks: MacUpdateCardCallbacks,
+) -> Div {
+    let phase = state.phase();
+    let deferred = state.is_current_available_deferred();
+
+    let (title, note_copy, mark_icon, is_error_mark, available_latest) = match &phase {
+        MacAppUpdatePhase::Checking => (
+            "새 버전을 확인하고 있어요",
+            "잠시만 기다려 주세요.".to_string(),
+            IconName::Download,
+            false,
+            None,
+        ),
+        MacAppUpdatePhase::Error { reason } => (
+            "버전을 확인하지 못했어요",
+            format!("현재 버전을 계속 사용할 수 있어요. {reason}"),
+            IconName::Alert,
+            true,
+            None,
+        ),
+        MacAppUpdatePhase::Current { checked_at } => (
+            "최신 버전입니다",
+            match checked_at.as_deref() {
+                Some(ts) => format!("마지막 확인: {ts}"),
+                None => "방금 확인했어요.".to_string(),
+            },
+            IconName::Check,
+            false,
+            None,
+        ),
+        MacAppUpdatePhase::Available { latest, checked_at } => (
+            "새 버전이 있습니다",
+            match checked_at.as_deref() {
+                Some(ts) => format!("설치된 Mac 앱보다 새 배포가 있습니다. (확인: {ts})"),
+                None => "설치된 Mac 앱보다 새 배포가 있습니다.".to_string(),
+            },
+            IconName::Download,
+            false,
+            Some(latest.clone()),
+        ),
+    };
+
+    let mark_bg = if is_error_mark {
+        rgb(palette.surface_elevated)
+    } else {
+        palette.tint_bg(palette.merged)
+    };
+    let mark_fg = if is_error_mark {
+        rgb(palette.text_primary)
+    } else {
+        rgb(palette.merged)
+    };
+
+    let mut version_row = div()
+        .id("mac-update-version")
+        .mt(px(space::S1U))
+        .flex()
+        .items_center()
+        .gap(px(space::S2_5U))
+        .text_size(px(type_scale::BODY))
+        .line_height(px(type_scale::LH_BODY))
+        .text_color(rgb(palette.text_tertiary))
+        .child(format!("현재 {}", state.installed.display_label()));
+
+    if let Some(latest) = available_latest.as_deref() {
+        version_row = version_row.child("→").child(
+            div()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(palette.merged))
+                .child(latest.to_string()),
+        );
+    }
+
+    let mark = div()
+        .flex_shrink_0()
+        .when_some(probe.clone(), |el, p| {
+            el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut map) = p.lock()
+                    && let Some(bounds) = children.first().copied()
+                {
+                    map.insert("mac-update-mark", bounds);
+                }
+            })
+        })
+        .child(
+            div()
+                .id("mac-update-mark")
+                .size(px(mark_size()))
+                .flex_shrink_0()
+                .rounded(px(radius::XL))
+                .bg(mark_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon_svg(mark_icon, space::S5U, Hsla::from(mark_fg))),
+        );
+
+    let top_row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2_5U))
+        .child(
+            div()
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.text_primary))
+                .child("AgentFlow · Mac"),
+        )
+        .child(
+            div()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.text_tertiary))
+                .child(state.installed.source_badge()),
+        );
+
+    let body_row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(space::S3_5U))
+        .child(mark)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("mac-update-title")
+                        .text_size(px(type_scale::H2))
+                        .line_height(px(type_scale::LH_H2))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.text_primary))
+                        .child(title),
+                )
+                .child(version_row),
+        );
+
+    let mut card = div()
+        .id("mac-update-card")
+        .w_full()
+        .p(px(space::S6U))
+        .rounded(px(radius::XXL))
+        .bg(rgb(palette.surface_card))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .gap(px(space::S4U))
+        .child(top_row)
+        .child(body_row)
+        .child(
+            div()
+                .w_full()
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .text_color(rgb(palette.text_tertiary))
+                .child(note_copy),
+        );
+
+    if let Some(latest) = available_latest.as_deref() {
+        let on_toggle_notes = callbacks.on_toggle_notes.clone();
+        let chevron = if state.notes_expanded {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
+        let notes_probe = probe.clone();
+        let mut notes_section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .when_some(notes_probe, |el, p| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = p.lock()
+                        && let Some(bounds) = children.first().copied()
+                    {
+                        map.insert("mac-update-notes-toggle", bounds);
+                    }
+                })
+            })
+            .child(
+                div()
+                    .id("mac-update-notes-toggle")
+                    .w_full()
+                    .min_h(px(mark_size()))
+                    .pr(px(space::S1_5U))
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2_5U))
+                    .text_size(px(type_scale::BODY))
+                    .line_height(px(type_scale::LH_BODY))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.text_primary))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, _, cx| on_toggle_notes(cx))
+                    .child("변경 내용")
+                    .child(icon_svg(
+                        chevron,
+                        space::S5U,
+                        Hsla::from(rgb(palette.text_secondary)),
+                    )),
+            );
+
+        if state.notes_expanded {
+            let note_items = extract_release_note_items(notes, latest);
+            let mut list = div()
+                .id("mac-update-notes-list")
+                .w_full()
+                .pt(px(space::S3U))
+                .pl(px(space::S5U))
+                .flex()
+                .flex_col()
+                .gap(px(space::S2U))
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .text_color(rgb(palette.text_tertiary));
+            if note_items.is_empty() {
+                list =
+                    list.child("• 이 버전의 변경 내용을 불러오지 않았거나 기록된 항목이 없습니다.");
+            } else {
+                for item in note_items {
+                    list = list.child(format!("• {item}"));
+                }
+            }
+            notes_section = notes_section.child(list);
+        }
+        card = card.child(notes_section);
+    }
+
+    let controls_probe = probe.clone();
+    let controls = match phase {
+        MacAppUpdatePhase::Available { .. } => {
+            let on_open_guide = callbacks.on_open_guide.clone();
+            let on_toggle_defer = callbacks.on_toggle_defer.clone();
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S2_5U))
+                .when_some(controls_probe, |el, p| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = p.lock() {
+                            if let Some(primary) = children.first().copied() {
+                                map.insert("mac-update-primary-btn", primary);
+                            }
+                            if let Some(secondary) = children.get(1).copied() {
+                                map.insert("mac-update-secondary-btn", secondary);
+                            }
+                        }
+                    })
+                })
+                .child(render_release_button(
+                    "mac-update-guide-btn",
+                    "설치 방법 보기",
+                    true,
+                    palette,
+                    move |_, _, cx| on_open_guide(cx),
+                ))
+                .child(render_release_button(
+                    "mac-update-later-btn",
+                    if deferred {
+                        "알림 숨기기 취소"
+                    } else {
+                        "나중에"
+                    },
+                    false,
+                    palette,
+                    move |_, _, cx| on_toggle_defer(cx),
+                ))
+        }
+        MacAppUpdatePhase::Checking => div().w_full().child(
+            div()
+                .id("mac-update-checking-label")
+                .w_full()
+                .min_h(px(button_min_height()))
+                .flex()
+                .items_center()
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .text_color(rgb(palette.text_tertiary))
+                .child("확인 중…"),
+        ),
+        MacAppUpdatePhase::Current { .. } => {
+            let on_check = callbacks.on_check.clone();
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S2_5U))
+                .when_some(controls_probe, |el, p| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = p.lock()
+                            && let Some(primary) = children.first().copied()
+                        {
+                            map.insert("mac-update-primary-btn", primary);
+                        }
+                    })
+                })
+                .child(render_release_button(
+                    "mac-update-check-btn",
+                    "업데이트 확인",
+                    true,
+                    palette,
+                    move |_, _, cx| on_check(cx),
+                ))
+        }
+        MacAppUpdatePhase::Error { .. } => {
+            let on_check = callbacks.on_check.clone();
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S2_5U))
+                .when_some(controls_probe, |el, p| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = p.lock()
+                            && let Some(primary) = children.first().copied()
+                        {
+                            map.insert("mac-update-primary-btn", primary);
+                        }
+                    })
+                })
+                .child(render_release_button(
+                    "mac-update-retry-btn",
+                    "다시 시도",
+                    true,
+                    palette,
+                    move |_, _, cx| on_check(cx),
+                ))
+        }
+    };
+
+    card = card.child(controls);
+
+    if deferred && available_latest.is_some() {
+        card = card.child(
+            div()
+                .id("mac-update-deferred-copy")
+                .w_full()
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .text_color(rgb(palette.text_tertiary))
+                .child("이번에 앱을 사용하는 동안 알림을 숨겼어요."),
+        );
+    }
+
+    if let Some(last_ok) = state.last_success.as_ref()
+        && state.current_error.is_some()
+        && let Some(ts) = last_ok
+            .checked_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        card = card.child(
+            div()
+                .id("mac-update-last-success-note")
+                .w_full()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .text_color(rgb(palette.text_tertiary))
+                .child(format!("마지막 성공 확인: {ts}")),
+        );
+    }
+
+    div()
+        .w_full()
+        .when_some(probe, |el, p| {
+            el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut map) = p.lock()
+                    && let Some(bounds) = children.first().copied()
+                {
+                    map.insert("mac-update-card", bounds);
+                }
+            })
+        })
+        .child(card)
+}
+
+pub fn render_mac_manual_install_guide_modal(
+    target_version: &str,
+    official_url: Option<&str>,
+    palette: &'static ThemePalette,
+    probe: Option<AppUpdateLayoutProbe>,
+    on_close: Arc<dyn Fn(&mut gpui::App) + Send + Sync>,
+) -> AnyElement {
+    let close_top = on_close.clone();
+    let close_scrim = on_close.clone();
+    let close_confirm = on_close;
+
+    let mut steps_col = div()
+        .w_full()
+        .pl(px(space::S5U))
+        .pt(px(space::S4U))
+        .pb(px(space::S5U))
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U))
+        .text_size(px(type_scale::BODY))
+        .line_height(px(type_scale::LH_BODY))
+        .text_color(rgb(palette.text_tertiary));
+
+    for (idx, step) in MAC_INSTALL_STEPS.iter().enumerate() {
+        let num = idx + 1;
+        steps_col = steps_col.child(format!("{num}. {step}"));
+    }
+
+    let safe_url = official_url.filter(|u| is_official_release_url(u));
+
+    let modal_card = div()
+        .id("mac-update-guide-modal")
+        .w(px(modal_width()))
+        .max_w_full()
+        .p(px(space::S6U))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.surface_popover))
+        .border_1()
+        .border_color(rgba(palette.border_strong))
+        .shadow(palette.lift_3())
+        .flex()
+        .flex_col()
+        .gap(px(space::S4U))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .w_full()
+                .pb(px(space::S3U))
+                .border_b_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::H2))
+                        .line_height(px(type_scale::LH_H2))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.text_primary))
+                        .child("Mac 앱 설치"),
+                )
+                .child(
+                    div()
+                        .id("mac-update-guide-close")
+                        .size(px(space::S7U))
+                        .rounded(px(radius::MD))
+                        .hover(|s| s.bg(rgb(palette.surface_elevated)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| close_top(cx))
+                        .child(icon_svg(
+                            IconName::Close,
+                            space::S4U,
+                            Hsla::from(rgb(palette.text_secondary)),
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(px(type_scale::BODY))
+                        .line_height(px(type_scale::LH_BODY))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.text_primary))
+                        .child(format!("Mac 앱 · {target_version}")),
+                )
+                .child(steps_col)
+                .when_some(safe_url, |el, url| {
+                    el.child(
+                        div()
+                            .id("mac-update-guide-official-url")
+                            .pb(px(space::S3U))
+                            .text_size(px(type_scale::UI))
+                            .line_height(px(type_scale::LH_UI))
+                            .text_color(rgb(palette.merged))
+                            .child(format!("공식 배포 페이지: {url}")),
+                    )
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .pt(px(space::S3_5U))
+                        .border_t_1()
+                        .border_color(rgba(palette.line))
+                        .text_size(px(type_scale::BODY))
+                        .line_height(px(type_scale::LH_BODY))
+                        .text_color(rgb(palette.text_tertiary))
+                        .child(
+                            "이 안내에서는 자동 다운로드·설치·재시작을 실행하지 않습니다. 새 버전을 설치한 뒤 앱을 다시 실행하면 설치된 빌드를 다시 확인합니다.",
+                        ),
+                ),
+        )
+        .child(
+            render_release_button(
+                "mac-update-guide-confirm",
+                "확인",
+                true,
+                palette,
+                move |_, _, cx| close_confirm(cx),
+            )
+            .w_full(),
+        );
+
+    let modal_wrap = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when_some(probe, |el, p| {
+            el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut map) = p.lock()
+                    && let Some(bounds) = children.first().copied()
+                {
+                    map.insert("mac-update-guide-modal", bounds);
+                }
+            })
+        })
+        .child(modal_card);
+
+    div()
+        .id("mac-update-guide-scrim")
+        .absolute()
+        .inset_0()
+        .bg(rgba(palette.scrim))
+        .p(px(space::S6U))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            cx.stop_propagation();
+            close_scrim(cx);
+        })
+        .child(modal_wrap)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desktop_status(latest: Option<&str>, error: Option<&str>) -> UpdateStatusResponse {
+        UpdateStatusResponse {
+            current: Some("9.9.9".to_string()),
+            latest: latest.map(ToOwned::to_owned),
+            update_available: Some(true),
+            enabled: Some(true),
+            checked_at: Some("2026-12-13T03:00:00Z".to_string()),
+            error: error.map(ToOwned::to_owned),
+            source: Some("desktop".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn installed(ver: &str) -> InstalledMacAppBuild {
+        InstalledMacAppBuild {
+            version: ver.to_string(),
+            build_number: Some("100".to_string()),
+            source: InstalledBuildSource::MacAppBundle,
+        }
+    }
+
+    #[test]
+    fn plist_xml_extracts_installed_mac_app_version_and_build() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleShortVersionString</key>
+  <string>1.2.3</string>
+  <key>CFBundleVersion</key>
+  <string>456</string>
+</dict></plist>"#;
+        let build = parse_info_plist_xml(xml).expect("parse plist");
+        assert_eq!(build.version, "1.2.3");
+        assert_eq!(build.build_number.as_deref(), Some("456"));
+        assert_eq!(build.source, InstalledBuildSource::MacAppBundle);
+    }
+
+    #[test]
+    fn compares_against_installed_mac_build_not_server_version() {
+        let mut st = MacAppUpdateState::new(installed("1.2.3"));
+        let seq = st.begin_check(1).expect("first check");
+        assert!(st.apply_status_response(1, Some(seq), Ok(desktop_status(Some("1.2.4"), None))));
+        assert_eq!(st.available_version().as_deref(), Some("1.2.4"));
+
+        st.reverify_installed_build(installed("1.2.4"));
+        assert!(matches!(st.phase(), MacAppUpdatePhase::Current { .. }));
+        assert_eq!(st.available_version(), None);
+        assert!(!st.guide_open);
+    }
+
+    #[test]
+    fn rejects_non_desktop_source_as_unverified_not_current_or_available() {
+        let mut st = MacAppUpdateState::new(installed("1.2.3"));
+        let seq = st.begin_check(1).expect("check");
+        let server_only = UpdateStatusResponse {
+            current: Some("1.2.3".to_string()),
+            latest: Some("1.2.4".to_string()),
+            update_available: Some(true),
+            enabled: Some(true),
+            source: Some("source".to_string()),
+            ..Default::default()
+        };
+        assert!(st.apply_status_response(1, Some(seq), Ok(server_only)));
+        assert!(matches!(st.phase(), MacAppUpdatePhase::Error { .. }));
+        assert_eq!(st.sidebar_notice_version(true), None);
+    }
+
+    #[test]
+    fn blocks_duplicate_checks_and_drops_stale_responses() {
+        let mut st = MacAppUpdateState::new(installed("1.2.3"));
+        let seq1 = st.begin_check(1).expect("seq1");
+        assert_eq!(st.begin_check(1), None);
+        assert!(matches!(st.phase(), MacAppUpdatePhase::Checking));
+
+        assert!(!st.apply_status_response(2, Some(seq1), Ok(desktop_status(Some("1.2.4"), None))));
+        assert!(st.checking);
+
+        assert!(st.apply_status_response(1, Some(seq1), Ok(desktop_status(Some("1.2.4"), None))));
+        assert!(!st.checking);
+        assert_eq!(st.available_version().as_deref(), Some("1.2.4"));
+
+        let seq2 = st.begin_check(1).expect("seq2");
+        assert!(!st.apply_status_response(1, Some(seq1), Err("late error".to_string())));
+        assert!(st.checking);
+
+        assert!(st.apply_status_response(1, Some(seq2), Err("offline".to_string())));
+        assert!(matches!(st.phase(), MacAppUpdatePhase::Error { .. }));
+        assert!(st.last_success.is_some());
+    }
+
+    #[test]
+    fn defer_hides_only_matching_version_and_cancel_restores() {
+        let mut st = MacAppUpdateState::new(installed("1.2.3"));
+        let seq = st.begin_check(1).expect("check");
+        st.apply_status_response(1, Some(seq), Ok(desktop_status(Some("1.2.4"), None)));
+        assert_eq!(st.sidebar_notice_version(true).as_deref(), Some("1.2.4"));
+        assert_eq!(st.sidebar_notice_version(false), None);
+
+        assert!(st.toggle_defer_notice());
+        assert_eq!(st.sidebar_notice_version(true), None);
+        assert!(st.is_current_available_deferred());
+
+        assert!(!st.toggle_defer_notice());
+        assert_eq!(st.sidebar_notice_version(true).as_deref(), Some("1.2.4"));
+
+        assert!(st.toggle_defer_notice());
+        let seq2 = st.begin_check(1).expect("check2");
+        st.apply_status_response(1, Some(seq2), Ok(desktop_status(Some("1.2.5"), None)));
+        assert_eq!(st.sidebar_notice_version(true).as_deref(), Some("1.2.5"));
+    }
+
+    #[test]
+    fn official_release_url_allowlist_blocks_arbitrary_urls() {
+        assert!(is_official_release_url(
+            "https://github.com/chonamdoo/agentflow-desk/releases"
+        ));
+        assert!(is_official_release_url(
+            "https://github.com/chonamdoo/agentflow-desk/releases/tag/v1.2.4"
+        ));
+        assert!(!is_official_release_url(
+            "http://github.com/chonamdoo/agentflow-desk/releases"
+        ));
+        assert!(!is_official_release_url(
+            "https://evil.example.com/releases"
+        ));
+        assert!(!is_official_release_url(
+            "https://github.com/chonamdoo/agentflow-desk/releases/../evil"
+        ));
+        assert!(!is_official_release_url(
+            "https://user@github.com/chonamdoo/agentflow-desk/releases"
+        ));
+        assert!(!is_official_release_url("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn release_notes_filter_mismatched_version() {
+        let notes = UpdateNotesResponse {
+            version: Some("1.2.4".to_string()),
+            body: Some("- 답장 입력창 정렬 개선\n- 사이드바 업데이트 알림 추가".to_string()),
+            url: Some(
+                "https://github.com/chonamdoo/agentflow-desk/releases/tag/v1.2.4".to_string(),
+            ),
+            notes: Vec::new(),
+        };
+        assert_eq!(extract_release_note_items(Some(&notes), "1.2.4").len(), 2);
+        assert!(extract_release_note_items(Some(&notes), "1.2.5").is_empty());
+        assert!(validated_official_release_url(Some(&notes)).is_some());
+    }
+}
