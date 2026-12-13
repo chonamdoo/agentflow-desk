@@ -774,9 +774,10 @@ impl LiveProgressParser {
 
     fn bump_task_seq_past_id(&mut self, id: &str) {
         if let Ok(parsed) = id.parse::<u64>()
-            && parsed >= self.next_claude_task_seq
+            && let Some(next) = parsed.checked_add(1)
+            && next > self.next_claude_task_seq
         {
-            self.next_claude_task_seq = parsed.saturating_add(1);
+            self.next_claude_task_seq = next;
         }
     }
 
@@ -792,9 +793,9 @@ impl LiveProgressParser {
     }
 
     fn allocate_unique_task_id(&mut self) -> String {
-        loop {
+        for _ in 0..=self.claude_todos.len().min(MAX_TODO_ENTRIES) + 1 {
             let candidate = self.next_claude_task_seq.to_string();
-            self.next_claude_task_seq = self.next_claude_task_seq.saturating_add(1);
+            self.next_claude_task_seq = self.next_claude_task_seq.checked_add(1).unwrap_or(1);
             if !self
                 .claude_todos
                 .iter()
@@ -803,6 +804,7 @@ impl LiveProgressParser {
                 return candidate;
             }
         }
+        format!("task-{}", self.claude_todos.len() + 1)
     }
 
     fn apply_claude_todo_op(
@@ -1477,6 +1479,76 @@ mod tests {
                 assert_eq!(todos[0].text, "Explicit task one");
                 assert_eq!(todos[1].id.as_deref(), Some("2"));
                 assert_eq!(todos[1].text, "Second task without id");
+            }
+            NormalizedProgressEvent::Subagent { .. } => panic!("expected todo list"),
+        }
+    }
+
+    #[test]
+    fn claude_task_create_after_u64_max_explicit_id_terminates_without_collision() {
+        let mut parser = LiveProgressParser::new(StreamDialect::ClaudeStreamJson);
+        let max_minus_one = (u64::MAX - 1).to_string();
+        let max_id = u64::MAX.to_string();
+
+        for (tu_id, explicit_id, subject) in [
+            ("tu-near-max", max_minus_one.as_str(), "Near max task"),
+            ("tu-max", max_id.as_str(), "Max u64 task"),
+        ] {
+            let _ = parser.observe_value(&json!({
+                "type": "assistant",
+                "message": {
+                    "content": [{
+                        "type": "tool_use",
+                        "id": tu_id,
+                        "name": "TaskCreate",
+                        "input": { "subject": subject }
+                    }]
+                }
+            }));
+            let evs = parser.observe_value(&json!({
+                "type": "user",
+                "message": {
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": tu_id,
+                        "is_error": false,
+                        "content": format!("Task #{explicit_id} created")
+                    }]
+                }
+            }));
+            assert_eq!(evs.len(), 1);
+        }
+
+        let _ = parser.observe_value(&json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "id": "tu-after-max",
+                    "name": "TaskCreate",
+                    "input": { "subject": "Follow-up without id" }
+                }]
+            }
+        }));
+        let applied = parser.observe_value(&json!({
+            "type": "user",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "tu-after-max",
+                    "is_error": false,
+                    "content": "created"
+                }]
+            }
+        }));
+        assert_eq!(applied.len(), 1);
+        match &applied[0] {
+            NormalizedProgressEvent::TodoList { todos, .. } => {
+                assert_eq!(todos.len(), 3);
+                assert_eq!(todos[0].id.as_deref(), Some(max_minus_one.as_str()));
+                assert_eq!(todos[1].id.as_deref(), Some(max_id.as_str()));
+                assert_eq!(todos[2].id.as_deref(), Some("1"));
+                assert_eq!(todos[2].text, "Follow-up without id");
             }
             NormalizedProgressEvent::Subagent { .. } => panic!("expected todo list"),
         }
