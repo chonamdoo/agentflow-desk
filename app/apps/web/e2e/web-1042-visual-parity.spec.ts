@@ -125,6 +125,27 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session/transcript 
   const mobileTextarea = page.locator(".message-body").first();
   const mobileBox = await requireBox(mobileTextarea, "mobile home textarea");
   expect(mobileBox.height).toBeGreaterThanOrEqual(44);
+  const mobileComposerStyle = await page.evaluate(() => {
+    const dock = document.querySelector(".message-dock");
+    const box = document.querySelector(".message-box");
+    const body = document.querySelector(".message-body");
+    return {
+      dockPaddingLeft: dock ? getComputedStyle(dock).paddingLeft : null,
+      boxPaddingTop: box ? getComputedStyle(box).paddingTop : null,
+      boxPaddingLeft: box ? getComputedStyle(box).paddingLeft : null,
+      boxRowGap: box ? getComputedStyle(box).rowGap : null,
+      boxBorderRadius: box ? getComputedStyle(box).borderTopLeftRadius : null,
+      bodyMinHeight: body ? getComputedStyle(body).minHeight : null,
+      bodyPaddingTop: body ? getComputedStyle(body).paddingTop : null,
+    };
+  });
+  expect(mobileComposerStyle.dockPaddingLeft).toBe("14px");
+  expect(mobileComposerStyle.boxPaddingTop).toBe("8px");
+  expect(mobileComposerStyle.boxPaddingLeft).toBe("10px");
+  expect(mobileComposerStyle.boxRowGap).toBe("6px");
+  expect(mobileComposerStyle.boxBorderRadius).toBe("24px");
+  expect(mobileComposerStyle.bodyMinHeight).toBe("44px");
+  expect(mobileComposerStyle.bodyPaddingTop).toBe("10px");
   await mobileTextarea.click();
   await mobileTextarea.fill("모바일 초안 보존");
   await page.setViewportSize({ width: 768, height: 800 });

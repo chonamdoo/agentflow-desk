@@ -3538,6 +3538,13 @@ html[data-theme="dark"] {
     margin-left: auto;
     gap: 10px;
   }
+
+  @container writing (width <= 760px) {
+    .message-box {
+      padding: 12px;
+      gap: 8px;
+    }
+  }
 }
 
 @layer utilities {
@@ -3580,22 +3587,7 @@ html[data-theme="dark"] {
     font-weight: 590;
   }
 
-  @container writing (width <= 760px) {
-    .message-box {
-      padding: 12px;
-      gap: 8px;
-    }
-  }
-
   @media (width < 48rem) {
-    .message-dock {
-      padding: 8px 12px max(12px, env(safe-area-inset-bottom));
-    }
-    .message-body {
-      min-height: 48px;
-      max-height: 96px;
-      padding-block: 0;
-    }
     .message-send button:has(.message-submit-label) {
       width: 44px;
       padding-inline: 0;

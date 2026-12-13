@@ -112,6 +112,33 @@ function renderBotsWithRoutes(initialPath: string) {
   return { ...view, router };
 }
 
+function extractLayerBlocks(css: string, layerName: string): string[] {
+  const blocks: string[] = [];
+  const marker = `@layer ${layerName}`;
+  let searchFrom = 0;
+  while (searchFrom < css.length) {
+    const start = css.indexOf(marker, searchFrom);
+    if (start === -1) break;
+    const braceOpen = css.indexOf("{", start);
+    if (braceOpen === -1) break;
+    let depth = 0;
+    let end = braceOpen;
+    for (let i = braceOpen; i < css.length; i++) {
+      if (css[i] === "{") depth++;
+      else if (css[i] === "}") {
+        depth--;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    blocks.push(css.slice(braceOpen + 1, end));
+    searchFrom = end + 1;
+  }
+  return blocks;
+}
+
 describe("web #1042 visual parity tokens & layout alignment", () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -133,6 +160,12 @@ describe("web #1042 visual parity tokens & layout alignment", () => {
     expect(css).toContain("padding: 8px 14px max(12px, env(safe-area-inset-bottom));");
     expect(css).toContain("border-radius: 24px;");
     expect(css).toContain("min-height: 44px;");
+
+    const utilityBlocks = extractLayerBlocks(css, "utilities");
+    expect(utilityBlocks.length).toBeGreaterThan(0);
+    for (const block of utilityBlocks) {
+      expect(block).not.toMatch(/\.message-(dock|box|body)\b/);
+    }
 
     const mobileComposerStart = css.lastIndexOf("@media (width < 48rem)");
     const lastLayerComponents = css.lastIndexOf("@layer components");
