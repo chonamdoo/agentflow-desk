@@ -35,13 +35,16 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
@@ -117,6 +120,7 @@ internal fun UnifiedChatComposer(
         onEdit = onEdit,
     )
     val cardShape = RoundedCornerShape(24.dp)
+    var isInputFocused by remember { mutableStateOf(false) }
     val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.55f) else tokens.fg.copy(alpha = 0.14f)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
@@ -169,10 +173,20 @@ internal fun UnifiedChatComposer(
                 )
                 .clip(cardShape)
                 .background(tokens.s2, cardShape)
-                .innerTopHighlight(
-                    highlightColor = tokens.hl2,
-                    shape = cardShape,
-                    borderColor = tokens.line2,
+                .then(
+                    if (isInputFocused) {
+                        Modifier.border(
+                            width = 1.5.dp,
+                            color = tokens.ring,
+                            shape = cardShape,
+                        )
+                    } else {
+                        Modifier.innerTopHighlight(
+                            highlightColor = tokens.hl2,
+                            shape = cardShape,
+                            borderColor = tokens.line2,
+                        )
+                    },
                 )
                 .padding(start = 14.dp, end = 10.dp, top = 12.dp, bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -222,9 +236,10 @@ internal fun UnifiedChatComposer(
                     },
                     modifier = Modifier
                         .fillMaxWidth()
+                        .onFocusChanged { isInputFocused = it.isFocused }
                         .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = tokens.fg),
-                    cursorBrush = SolidColor(tokens.fg),
+                    cursorBrush = SolidColor(tokens.ring),
                     maxLines = 5,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(onSend = { if (canSend) handleSend() }),
