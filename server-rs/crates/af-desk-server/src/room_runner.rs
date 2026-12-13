@@ -1734,6 +1734,27 @@ pub(crate) fn room_opening_rejection(
             return Ok(Some(err));
         }
     }
+    if mode == "coordinator"
+        && let Some(coord_id) = room
+            .get("coordinatorBotId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        && let Some(coord_bot) = bots.iter().find(|bot| bot["botId"] == coord_id)
+        && let Some(err) = room_target_rejection(
+            db,
+            room_id,
+            coord_bot,
+            &settings,
+            BotTurnContext::Room {
+                targeted_single: false,
+                is_deep_drill: true,
+            },
+            opening.grant,
+        )?
+    {
+        return Ok(Some(err));
+    }
     Ok(None)
 }
 
