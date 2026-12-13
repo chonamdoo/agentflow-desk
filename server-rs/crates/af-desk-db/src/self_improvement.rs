@@ -18,6 +18,18 @@ const MAX_PROPOSAL_PAYLOAD_STRING_CHARS: usize = 1200;
 const MAX_PROPOSAL_PAYLOAD_DEPTH: usize = 8;
 
 const ALLOWED_PROPOSAL_STATUSES: &[&str] = &["draft", "proposed", "dismissed"];
+const ALLOWED_IMPOSSIBLE_REASON_CATEGORIES: &[&str] =
+    &["unclear_request", "verification_gap", "real_model_limit"];
+
+#[derive(Default)]
+pub struct ProposalAuditUpdate<'a> {
+    pub status: Option<&'a str>,
+    pub lesson: Option<&'a str>,
+    pub remove_when: Option<&'a str>,
+    pub actor: Option<&'a str>,
+    pub cancel_reason: Option<&'a str>,
+    pub reason_category: Option<&'a str>,
+}
 const PROMOTION_GATED_STAGES: &[&str] = &[
     "staged",
     "local",
@@ -278,6 +290,22 @@ fn resolve_review_status(
     }
 }
 
+fn resolve_lifecycle_phase(kind: &str, payload: &Value, review_status: &str) -> &'static str {
+    if payload.get("lastReplay").is_some_and(|v| v.is_object())
+        || payload
+            .get("replayCount")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+        || review_status == "reviewed"
+    {
+        return "verification";
+    }
+    if kind == "observation" {
+        return "observation";
+    }
+    "hypothesis"
+}
+
 fn decode_proposal_row(row: &rusqlite::Row<'_>) -> Result<Value, rusqlite::Error> {
     let id: String = row.get(0)?;
     let project_id: String = row.get(1)?;
@@ -310,6 +338,17 @@ fn decode_proposal_row(row: &rusqlite::Row<'_>) -> Result<Value, rusqlite::Error
         Some(&review_status),
         Some(provenance),
     );
+    let lifecycle_phase = resolve_lifecycle_phase(&kind, &payload, &effective_review_status);
+    let report_count = payload
+        .get("reportCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    let approved_by = payload.get("approvedBy").cloned().unwrap_or(Value::Null);
+    let reviewed_by = payload.get("reviewedBy").cloned().unwrap_or(Value::Null);
+    let reviewed_at = payload.get("reviewedAt").cloned().unwrap_or(Value::Null);
+    let dismissed_by = payload.get("dismissedBy").cloned().unwrap_or(Value::Null);
+    let dismissed_at = payload.get("dismissedAt").cloned().unwrap_or(Value::Null);
+    let cancel_reason = payload.get("cancelReason").cloned().unwrap_or(Value::Null);
 
     Ok(json!({
         "id": id,
@@ -317,6 +356,8 @@ fn decode_proposal_row(row: &rusqlite::Row<'_>) -> Result<Value, rusqlite::Error
         "kind": kind,
         "deviceClass": device_class,
         "status": status,
+        "lifecyclePhase": lifecycle_phase,
+        "autoDeployBlocked": true,
         "maxAllowedStage": "proposed",
         "provenance": provenance,
         "cue": cue,
@@ -325,6 +366,13 @@ fn decode_proposal_row(row: &rusqlite::Row<'_>) -> Result<Value, rusqlite::Error
         "removeWhen": remove_when,
         "modelObserved": model_observed,
         "reviewStatus": effective_review_status,
+        "reportCount": report_count,
+        "approvedBy": approved_by,
+        "reviewedBy": reviewed_by,
+        "reviewedAt": reviewed_at,
+        "dismissedBy": dismissed_by,
+        "dismissedAt": dismissed_at,
+        "cancelReason": cancel_reason,
         "targetPath": target_path,
         "suggestedCommand": suggested_command,
         "sourceRunIds": source_run_ids,
@@ -334,46 +382,39 @@ fn decode_proposal_row(row: &rusqlite::Row<'_>) -> Result<Value, rusqlite::Error
     }))
 }
 
+fn push_unique_bounded(items: &mut Vec<String>, candidate: String, limit: usize) {
+    if !candidate.is_empty() && items.len() < limit && !items.contains(&candidate) {
+        items.push(candidate);
+    }
+}
+
 fn extract_sanitized_evidence_array(proposal: &Value) -> Value {
-    let raw_items: Vec<String> =
-        if let Some(arr) = proposal.get("evidenceHistory").and_then(Value::as_array) {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(|s| sanitize_bounded_text(s, MAX_PROPOSAL_EVIDENCE_ENTRY_CHARS))
-                .filter(|s| !s.is_empty())
-                .take(MAX_PROPOSAL_EVIDENCE_ITEMS)
-                .collect()
-        } else if let Some(arr) = proposal.get("evidence").and_then(Value::as_array) {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(|s| sanitize_bounded_text(s, MAX_PROPOSAL_EVIDENCE_ENTRY_CHARS))
-                .filter(|s| !s.is_empty())
-                .take(MAX_PROPOSAL_EVIDENCE_ITEMS)
-                .collect()
-        } else if let Some(text) = proposal.get("evidence").and_then(Value::as_str) {
-            let clean = sanitize_bounded_text(text, MAX_PROPOSAL_EVIDENCE_ENTRY_CHARS);
-            if clean.is_empty() {
-                Vec::new()
-            } else {
-                vec![clean]
-            }
-        } else {
-            Vec::new()
-        };
-    Value::Array(raw_items.into_iter().map(Value::String).collect())
+    let mut deduped: Vec<String> = Vec::new();
+    if let Some(arr) = proposal.get("evidenceHistory").and_then(Value::as_array) {
+        for raw in arr.iter().filter_map(Value::as_str) {
+            let clean = sanitize_bounded_text(raw, MAX_PROPOSAL_EVIDENCE_ENTRY_CHARS);
+            push_unique_bounded(&mut deduped, clean, MAX_PROPOSAL_EVIDENCE_ITEMS);
+        }
+    } else if let Some(arr) = proposal.get("evidence").and_then(Value::as_array) {
+        for raw in arr.iter().filter_map(Value::as_str) {
+            let clean = sanitize_bounded_text(raw, MAX_PROPOSAL_EVIDENCE_ENTRY_CHARS);
+            push_unique_bounded(&mut deduped, clean, MAX_PROPOSAL_EVIDENCE_ITEMS);
+        }
+    } else if let Some(text) = proposal.get("evidence").and_then(Value::as_str) {
+        let clean = sanitize_bounded_text(text, MAX_PROPOSAL_EVIDENCE_ENTRY_CHARS);
+        push_unique_bounded(&mut deduped, clean, MAX_PROPOSAL_EVIDENCE_ITEMS);
+    }
+    Value::Array(deduped.into_iter().map(Value::String).collect())
 }
 
 fn extract_source_run_ids(proposal: &Value) -> Value {
     if let Some(arr) = proposal.get("sourceRunIds").and_then(Value::as_array) {
-        let items: Vec<Value> = arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|s| sanitize_bounded_text(s, 128))
-            .filter(|s| !s.is_empty())
-            .take(64)
-            .map(Value::String)
-            .collect();
-        return Value::Array(items);
+        let mut deduped: Vec<String> = Vec::new();
+        for raw in arr.iter().filter_map(Value::as_str) {
+            let clean = sanitize_bounded_text(raw, 128);
+            push_unique_bounded(&mut deduped, clean, 64);
+        }
+        return Value::Array(deduped.into_iter().map(Value::String).collect());
     }
     json!([])
 }
@@ -386,29 +427,50 @@ fn decode_lesson_row(
     last_seen_at: String,
 ) -> Value {
     let parsed = serde_json::from_str::<Value>(&raw_lesson).ok();
-    let (text, source_ref, created_at) = match parsed.as_ref().and_then(Value::as_object) {
-        Some(obj) => (
-            obj.get("text")
-                .or_else(|| obj.get("lesson"))
-                .and_then(Value::as_str)
-                .unwrap_or(&raw_lesson)
-                .to_string(),
-            obj.get("sourceRef")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            obj.get("createdAt")
-                .and_then(Value::as_str)
-                .unwrap_or(&last_seen_at)
-                .to_string(),
-        ),
-        None => (raw_lesson, None, last_seen_at.clone()),
-    };
+    let (text, source_ref, source_refs, created_at, occurrence_count, kind, rollback) =
+        match parsed.as_ref().and_then(Value::as_object) {
+            Some(obj) => (
+                obj.get("text")
+                    .or_else(|| obj.get("lesson"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&raw_lesson)
+                    .to_string(),
+                obj.get("sourceRef")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                obj.get("sourceRefs").cloned().unwrap_or_else(|| json!([])),
+                obj.get("createdAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&last_seen_at)
+                    .to_string(),
+                obj.get("occurrenceCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1),
+                obj.get("kind")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                obj.get("rollback").cloned().unwrap_or(Value::Null),
+            ),
+            None => (
+                raw_lesson,
+                None,
+                json!([]),
+                last_seen_at.clone(),
+                1,
+                None,
+                Value::Null,
+            ),
+        };
     json!({
         "id": id,
         "projectId": project_id,
         "key": key,
         "text": text,
         "sourceRef": source_ref,
+        "sourceRefs": source_refs,
+        "occurrenceCount": occurrence_count,
+        "kind": kind,
+        "rollback": rollback,
         "createdAt": created_at,
         "lastSeenAt": last_seen_at,
     })
@@ -655,13 +717,173 @@ impl DeskDb {
         self.list_self_improvement_proposals(&pid)
     }
 
+    pub fn record_impossible_task(
+        &self,
+        project_id: &str,
+        proposal_id: &str,
+        dedup_key: Option<&str>,
+        proposal: &Value,
+    ) -> Result<(Value, bool), DbError> {
+        let pid = project_id.trim().to_string();
+        let prop_id = proposal_id.trim().to_string();
+        if pid.is_empty() || prop_id.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_proposal",
+                message: "projectId and proposalId are required".to_string(),
+            });
+        }
+        let device_class = proposal
+            .get("deviceClass")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_string();
+        let cleaned_dedup = dedup_key
+            .map(|k| sanitize_bounded_text(k, 128))
+            .filter(|k| !k.is_empty());
+        let cue = sanitize_bounded_text(
+            proposal
+                .get("cue")
+                .or_else(|| proposal.get("asked"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            MAX_PROPOSAL_CUE_CHARS,
+        );
+        let lesson = sanitize_bounded_text(
+            proposal
+                .get("lesson")
+                .or_else(|| proposal.get("wentWrong"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            MAX_PROPOSAL_LESSON_CHARS,
+        );
+        let mut evidence_items: Vec<String> = Vec::new();
+        if let Some(arr) = extract_sanitized_evidence_array(proposal).as_array() {
+            for item in arr.iter().filter_map(Value::as_str) {
+                push_unique_bounded(
+                    &mut evidence_items,
+                    item.to_string(),
+                    MAX_PROPOSAL_EVIDENCE_ITEMS,
+                );
+            }
+        }
+        if !lesson.is_empty() {
+            push_unique_bounded(
+                &mut evidence_items,
+                lesson.clone(),
+                MAX_PROPOSAL_EVIDENCE_ITEMS,
+            );
+        }
+        let evidence_json = serde_json::to_string(&Value::Array(
+            evidence_items.into_iter().map(Value::String).collect(),
+        ))?;
+        let source_run_ids_json = serde_json::to_string(&extract_source_run_ids(proposal))?;
+        let mut sanitized_payload = sanitize_json_payload(proposal, 0);
+        let now = now_iso();
+        if let Some(obj) = sanitized_payload.as_object_mut() {
+            if let Some(ref k) = cleaned_dedup {
+                obj.insert("dedupKey".to_string(), json!(k));
+            }
+            obj.insert("reportCount".to_string(), json!(1));
+            obj.insert("duplicateReportCount".to_string(), json!(0));
+            obj.insert("firstReportedAt".to_string(), json!(now));
+            obj.insert("lastReportedAt".to_string(), json!(now));
+            obj.insert("lifecyclePhase".to_string(), json!("hypothesis"));
+            obj.insert("autoDeployBlocked".to_string(), json!(true));
+        }
+
+        let (resolved_id, deduplicated) = self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let existing_id: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM self_improvement_proposals
+                         WHERE project_id = ?1 AND kind = 'impossible_task'
+                           AND (id = ?2 OR (?3 IS NOT NULL AND json_extract(payload_json, '$.dedupKey') = ?3))
+                         LIMIT 1",
+                        params![pid, prop_id, cleaned_dedup],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(found_id) = existing_id {
+                    tx.execute(
+                        "UPDATE self_improvement_proposals
+                         SET payload_json = json_set(
+                                 payload_json,
+                                 '$.reportCount', COALESCE(json_extract(payload_json, '$.reportCount'), 1) + 1,
+                                 '$.duplicateReportCount', COALESCE(json_extract(payload_json, '$.duplicateReportCount'), 0) + 1,
+                                 '$.lastReportedAt', ?3
+                             ),
+                             updated_at = ?3
+                         WHERE project_id = ?1 AND id = ?2 AND kind = 'impossible_task'",
+                        params![pid, found_id, now],
+                    )?;
+                    let report_count: i64 = tx.query_row(
+                        "SELECT COALESCE(json_extract(payload_json, '$.reportCount'), 1)
+                         FROM self_improvement_proposals WHERE project_id = ?1 AND id = ?2",
+                        params![pid, found_id],
+                        |r| r.get(0),
+                    )?;
+                    append_event_on_conn(
+                        tx,
+                        None,
+                        "self_improvement.impossible.duplicate_reported",
+                        &json!({
+                            "projectId": pid,
+                            "proposalId": found_id,
+                            "reportCount": report_count,
+                            "dedupKey": cleaned_dedup,
+                        }),
+                    )?;
+                    return Ok((found_id, true));
+                }
+
+                let payload_json = serde_json::to_string(&sanitized_payload)?;
+                tx.execute(
+                    "INSERT INTO self_improvement_proposals (
+                        id, project_id, kind, device_class, status, cue, lesson, evidence_json,
+                        remove_when, model_observed, review_status, target_path,
+                        suggested_command, source_run_ids_json, payload_json, created_at, updated_at
+                     ) VALUES (
+                        ?1, ?2, 'impossible_task', ?3, 'proposed', ?4, ?5, ?6,
+                        '', NULL, 'inconclusive', NULL,
+                        NULL, ?7, ?8, ?9, ?9
+                     )",
+                    params![
+                        prop_id,
+                        pid,
+                        device_class,
+                        cue,
+                        lesson,
+                        evidence_json,
+                        source_run_ids_json,
+                        payload_json,
+                        now,
+                    ],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "self_improvement.impossible.recorded",
+                    &json!({
+                        "projectId": pid,
+                        "proposalId": prop_id,
+                        "reasonCategory": sanitized_payload.get("reasonCategory"),
+                        "dedupKey": cleaned_dedup,
+                    }),
+                )?;
+                Ok((prop_id, false))
+            })
+        })?;
+        let saved = self.get_self_improvement_proposal(&pid, &resolved_id)?;
+        Ok((saved, deduplicated))
+    }
+
     pub fn update_self_improvement_proposal(
         &self,
         project_id: &str,
         proposal_id: &str,
-        status: Option<&str>,
-        lesson: Option<&str>,
-        remove_when: Option<&str>,
+        update: &ProposalAuditUpdate<'_>,
     ) -> Result<Value, DbError> {
         let pid = project_id.trim().to_string();
         let prop_id = proposal_id.trim().to_string();
@@ -671,39 +893,116 @@ impl DeskDb {
                 message: "projectId and proposalId are required".to_string(),
             });
         }
-        let validated_status = match status {
+        let validated_status = match update.status {
             Some(raw) => Some(validate_proposal_status_or_stage(raw)?),
             None => None,
         };
-        let redacted_lesson = match lesson {
+        let redacted_lesson = match update.lesson {
             Some(raw) => Some(sanitize_and_cap_lesson(raw)?),
             None => None,
         };
-        let cleaned_remove_when =
-            remove_when.map(|raw| sanitize_bounded_text(raw, MAX_PROPOSAL_REMOVE_WHEN_CHARS));
+        let cleaned_remove_when = update
+            .remove_when
+            .map(|raw| sanitize_bounded_text(raw, MAX_PROPOSAL_REMOVE_WHEN_CHARS));
+        let cleaned_actor = update
+            .actor
+            .map(|raw| sanitize_bounded_text(raw, 128))
+            .filter(|s| !s.is_empty());
+        let cleaned_cancel_reason = update
+            .cancel_reason
+            .map(|raw| sanitize_bounded_text(raw, MAX_PROPOSAL_CUE_CHARS))
+            .filter(|s| !s.is_empty());
+        let validated_reason_category = match update.reason_category {
+            Some(raw) => {
+                let norm = raw.trim();
+                if ALLOWED_IMPOSSIBLE_REASON_CATEGORIES.contains(&norm) {
+                    Some(norm.to_string())
+                } else {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_reason_category",
+                        message: "Choose unclear_request, verification_gap or real_model_limit"
+                            .to_string(),
+                    });
+                }
+            }
+            None => None,
+        };
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let existing: Option<(String, String, String)> = tx
+                let existing: Option<(String, String, String, String, String)> = tx
                     .query_row(
-                        "SELECT status, lesson, remove_when FROM self_improvement_proposals
+                        "SELECT kind, status, lesson, remove_when, payload_json
+                         FROM self_improvement_proposals
                          WHERE project_id = ?1 AND id = ?2",
                         params![pid, prop_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                     )
                     .optional()?;
-                let Some((cur_status, cur_lesson, cur_remove_when)) = existing else {
+                let Some((cur_kind, cur_status, cur_lesson, cur_remove_when, cur_payload_raw)) =
+                    existing
+                else {
                     return Err(DbError::NotFound {
                         code: "proposal_not_found",
                         message: format!("Self-improvement proposal '{prop_id}' not found"),
                     });
                 };
+                if validated_reason_category.is_some() && cur_kind != "impossible_task" {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_reason_category",
+                        message: "reasonCategory is only valid for impossible_task proposals"
+                            .to_string(),
+                    });
+                }
                 let next_status = validated_status.unwrap_or(cur_status.as_str());
                 let next_lesson = redacted_lesson.unwrap_or(cur_lesson);
                 let next_remove_when = cleaned_remove_when.unwrap_or(cur_remove_when);
+                let mut payload_val: Value =
+                    serde_json::from_str(&cur_payload_raw).unwrap_or_else(|_| json!({}));
+                if !payload_val.is_object() {
+                    payload_val = json!({});
+                }
+                if let Some(obj) = payload_val.as_object_mut() {
+                    if let Some(ref rc) = validated_reason_category {
+                        obj.insert("reasonCategory".to_string(), json!(rc));
+                    }
+                    if next_status == "dismissed" {
+                        let actor_label = cleaned_actor
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_string());
+                        obj.insert("dismissedBy".to_string(), json!(actor_label));
+                        obj.insert("cancelledBy".to_string(), json!(actor_label));
+                        obj.insert("dismissedAt".to_string(), json!(now));
+                        if let Some(ref reason) = cleaned_cancel_reason {
+                            obj.insert("cancelReason".to_string(), json!(reason));
+                        }
+                        let mut history = obj
+                            .get("cancellationHistory")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        if history.len() >= 16 {
+                            let drain_len = history.len() - 15;
+                            history.drain(0..drain_len);
+                        }
+                        history.push(json!({
+                            "actor": actor_label,
+                            "reason": cleaned_cancel_reason,
+                            "at": now,
+                        }));
+                        obj.insert("cancellationHistory".to_string(), Value::Array(history));
+                    } else if cur_status == "dismissed" {
+                        let actor_label = cleaned_actor
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_string());
+                        obj.insert("reopenedBy".to_string(), json!(actor_label));
+                        obj.insert("reopenedAt".to_string(), json!(now));
+                    }
+                }
+                let next_payload_json = serde_json::to_string(&payload_val)?;
                 tx.execute(
                     "UPDATE self_improvement_proposals
-                     SET status = ?3, lesson = ?4, remove_when = ?5, updated_at = ?6
+                     SET status = ?3, lesson = ?4, remove_when = ?5, payload_json = ?6, updated_at = ?7
                      WHERE project_id = ?1 AND id = ?2",
                     params![
                         pid,
@@ -711,6 +1010,7 @@ impl DeskDb {
                         next_status,
                         next_lesson,
                         next_remove_when,
+                        next_payload_json,
                         now
                     ],
                 )?;
@@ -718,7 +1018,131 @@ impl DeskDb {
                     tx,
                     None,
                     "self_improvement.proposal.updated",
-                    &json!({ "projectId": pid, "proposalId": prop_id, "status": next_status }),
+                    &json!({
+                        "projectId": pid,
+                        "proposalId": prop_id,
+                        "status": next_status,
+                        "actor": cleaned_actor,
+                        "cancelReason": cleaned_cancel_reason,
+                    }),
+                )?;
+                Ok(())
+            })
+        })?;
+        self.get_self_improvement_proposal(&pid, &prop_id)
+    }
+
+    pub fn record_proposal_review(
+        &self,
+        project_id: &str,
+        proposal_id: &str,
+        review_record: &Value,
+        next_review_status: &str,
+        next_status: Option<&str>,
+    ) -> Result<Value, DbError> {
+        let pid = project_id.trim().to_string();
+        let prop_id = proposal_id.trim().to_string();
+        if pid.is_empty() || prop_id.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_request",
+                message: "projectId and proposalId are required".to_string(),
+            });
+        }
+        let validated_status = match next_status {
+            Some(raw) => Some(validate_proposal_status_or_stage(raw)?),
+            None => None,
+        };
+        let sanitized_review = sanitize_json_payload(review_record, 0);
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let existing: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT status, payload_json
+                         FROM self_improvement_proposals
+                         WHERE project_id = ?1 AND id = ?2",
+                        params![pid, prop_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((cur_status, cur_payload_raw)) = existing else {
+                    return Err(DbError::NotFound {
+                        code: "proposal_not_found",
+                        message: format!("Self-improvement proposal '{prop_id}' not found"),
+                    });
+                };
+                let effective_status = validated_status.unwrap_or(cur_status.as_str());
+                let mut payload_val: Value =
+                    serde_json::from_str(&cur_payload_raw).unwrap_or_else(|_| json!({}));
+                if !payload_val.is_object() {
+                    payload_val = json!({});
+                }
+                let reviewer_id = sanitized_review
+                    .get("reviewerId")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let decision = sanitized_review
+                    .get("decision")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                if let Some(obj) = payload_val.as_object_mut() {
+                    let mut entry = sanitized_review.clone();
+                    if let Some(eobj) = entry.as_object_mut() {
+                        eobj.insert("reviewedAt".to_string(), json!(now));
+                    }
+                    obj.insert("lastReview".to_string(), entry.clone());
+                    obj.insert("reviewedBy".to_string(), json!(reviewer_id));
+                    obj.insert("reviewedAt".to_string(), json!(now));
+                    obj.insert("reviewDecision".to_string(), json!(decision));
+                    if decision.as_deref() == Some("approve_draft") {
+                        obj.insert("approvedBy".to_string(), json!(reviewer_id));
+                        obj.insert("approvedAt".to_string(), json!(now));
+                    } else if decision.as_deref() == Some("reject") {
+                        obj.insert("dismissedBy".to_string(), json!(reviewer_id));
+                        obj.insert("cancelledBy".to_string(), json!(reviewer_id));
+                        obj.insert("dismissedAt".to_string(), json!(now));
+                        if let Some(reason) = sanitized_review.get("reason").and_then(Value::as_str)
+                        {
+                            obj.insert("cancelReason".to_string(), json!(reason));
+                        }
+                    }
+                    let mut history = obj
+                        .get("reviewHistory")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    if history.len() >= 16 {
+                        let drain_len = history.len() - 15;
+                        history.drain(0..drain_len);
+                    }
+                    history.push(entry);
+                    obj.insert("reviewHistory".to_string(), Value::Array(history));
+                }
+                let next_payload_json = serde_json::to_string(&payload_val)?;
+                tx.execute(
+                    "UPDATE self_improvement_proposals
+                     SET status = ?3, review_status = ?4, payload_json = ?5, updated_at = ?6
+                     WHERE project_id = ?1 AND id = ?2",
+                    params![
+                        pid,
+                        prop_id,
+                        effective_status,
+                        next_review_status,
+                        next_payload_json,
+                        now
+                    ],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "self_improvement.proposal.reviewed",
+                    &json!({
+                        "projectId": pid,
+                        "proposalId": prop_id,
+                        "reviewerId": reviewer_id,
+                        "decision": decision,
+                        "status": effective_status,
+                    }),
                 )?;
                 Ok(())
             })
@@ -742,14 +1166,63 @@ impl DeskDb {
         let now = now_iso();
         sanitized["preparedAt"] = json!(now);
         self.with_write_tx(|tx| {
-            let count = tx.execute("UPDATE self_improvement_proposals SET
-                payload_json = json_set(payload_json, '$.lastReplay', json(?3), '$.replayCount', COALESCE(json_extract(payload_json, '$.replayCount'), 0) + 1),
-                updated_at = ?4 WHERE project_id = ?1 AND id = ?2 AND kind = 'impossible_task'",
-                params![project_id, proposal_id, sanitized.to_string(), now])?;
-            if count == 0 {
-                return Err(DbError::NotFound { code: "proposal_not_found", message: "Impossible task not found".into() });
+            let row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT status, payload_json FROM self_improvement_proposals
+                     WHERE project_id = ?1 AND id = ?2 AND kind = 'impossible_task'",
+                    params![project_id, proposal_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((status, payload_raw)) = row else {
+                return Err(DbError::NotFound {
+                    code: "proposal_not_found",
+                    message: "Impossible task not found".into(),
+                });
+            };
+            if status == "dismissed" {
+                return Err(DbError::Conflict {
+                    code: "proposal_dismissed",
+                    message: "Dismissed impossible task cannot be replayed".into(),
+                });
             }
-            append_event_on_conn(tx, None, "self_improvement.replay.prepared", &json!({"projectId":project_id,"proposalId":proposal_id}))?;
+            let mut payload_val: Value =
+                serde_json::from_str(&payload_raw).unwrap_or_else(|_| json!({}));
+            if !payload_val.is_object() {
+                payload_val = json!({});
+            }
+            if let Some(obj) = payload_val.as_object_mut() {
+                let next_count = obj.get("replayCount").and_then(Value::as_u64).unwrap_or(0) + 1;
+                obj.insert("replayCount".to_string(), json!(next_count));
+                obj.insert("lastReplay".to_string(), sanitized.clone());
+                obj.insert("lifecyclePhase".to_string(), json!("verification"));
+                if let Some(pr_id) = sanitized.get("prId").and_then(Value::as_str)
+                    && !pr_id.is_empty()
+                {
+                    let mut pr_counts = obj
+                        .get("samePrReplayCounts")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    let next_pr_count =
+                        pr_counts.get(pr_id).and_then(Value::as_u64).unwrap_or(0) + 1;
+                    pr_counts.insert(pr_id.to_string(), json!(next_pr_count));
+                    obj.insert("samePrReplayCounts".to_string(), Value::Object(pr_counts));
+                }
+            }
+            let next_payload_json = serde_json::to_string(&payload_val)?;
+            tx.execute(
+                "UPDATE self_improvement_proposals
+                 SET payload_json = ?3, updated_at = ?4
+                 WHERE project_id = ?1 AND id = ?2 AND kind = 'impossible_task'",
+                params![project_id, proposal_id, next_payload_json, now],
+            )?;
+            append_event_on_conn(
+                tx,
+                None,
+                "self_improvement.replay.prepared",
+                &json!({"projectId": project_id, "proposalId": proposal_id}),
+            )?;
             Ok(sanitized)
         })
     }
@@ -759,9 +1232,114 @@ impl DeskDb {
             let (active, recent): (i64, i64) = conn.query_row(
                 "SELECT COUNT(*), COUNT(*) FILTER (WHERE julianday(last_seen_at) >= julianday('now', '-7 days'))
                  FROM self_improvement_lessons WHERE project_id = ?1 AND removed_at IS NULL",
-                [project_id], |row| Ok((row.get(0)?,row.get(1)?)))?;
+                [project_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let mut stmt = conn.prepare(
+                "SELECT id, lesson, last_seen_at,
+                        CASE WHEN julianday(last_seen_at) >= julianday('now', '-7 days') THEN 1 ELSE 0 END
+                 FROM self_improvement_lessons
+                 WHERE project_id = ?1 AND removed_at IS NULL
+                 ORDER BY last_seen_at DESC, id ASC
+                 LIMIT 200",
+            )?;
+            let rows = stmt
+                .query_map([project_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)? == 1,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let mut total_rollback_events = 0u64;
+            let mut distinct_rollback_lessons = 0u64;
+            let mut recent_7d_rollback_events = 0u64;
+            let mut rollback_incidents: Vec<Value> = Vec::new();
+            for (lesson_id, raw_lesson, last_seen_at, is_recent) in rows {
+                let parsed = serde_json::from_str::<Value>(&raw_lesson).ok();
+                let Some(obj) = parsed.as_ref().and_then(Value::as_object) else {
+                    continue;
+                };
+                let text = obj
+                    .get("text")
+                    .or_else(|| obj.get("lesson"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let is_rollback = obj.get("kind").and_then(Value::as_str) == Some("rollback")
+                    || obj.get("rollback").is_some_and(Value::is_object)
+                    || text.starts_with("[rollback]");
+                if !is_rollback {
+                    continue;
+                }
+                let occurrences = obj
+                    .get("occurrenceCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1);
+                distinct_rollback_lessons += 1;
+                total_rollback_events += occurrences;
+                if is_recent {
+                    recent_7d_rollback_events += occurrences;
+                }
+                let rb = obj.get("rollback").and_then(Value::as_object);
+                let source_ref = obj
+                    .get("sourceRef")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let (fallback_session, fallback_cp) = source_ref
+                    .as_deref()
+                    .and_then(|s| s.rsplit_once(':'))
+                    .map(|(sid, cp)| (Some(sid.to_string()), cp.parse::<i64>().ok()))
+                    .unwrap_or((None, None));
+                let origin_session_id = rb
+                    .and_then(|m| m.get("originSessionId").and_then(Value::as_str))
+                    .map(ToString::to_string)
+                    .or(fallback_session);
+                let checkpoint = rb
+                    .and_then(|m| m.get("checkpoint").and_then(Value::as_i64))
+                    .or(fallback_cp);
+                let cause = rb
+                    .and_then(|m| m.get("cause").and_then(Value::as_str))
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| text.to_string());
+                let affected_files = rb
+                    .and_then(|m| m.get("affectedFiles"))
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                let source_refs = obj
+                    .get("sourceRefs")
+                    .cloned()
+                    .unwrap_or_else(|| match &source_ref {
+                        Some(sr) => json!([sr]),
+                        None => json!([]),
+                    });
+                rollback_incidents.push(json!({
+                    "lessonId": lesson_id,
+                    "originSessionId": origin_session_id,
+                    "checkpoint": checkpoint,
+                    "cause": cause,
+                    "occurrenceCount": occurrences,
+                    "sourceRef": source_ref,
+                    "sourceRefs": source_refs,
+                    "affectedFiles": affected_files,
+                    "lastSeenAt": last_seen_at,
+                }));
+            }
             let threshold = 5;
-            Ok(json!({"activeLessonCount":active,"recent7dLessonCount":recent,"weeklyThreshold":threshold,"tightenVerificationRecommended":recent >= threshold}))
+            Ok(json!({
+                "activeLessonCount": active,
+                "recent7dLessonCount": recent,
+                "weeklyThreshold": threshold,
+                "tightenVerificationRecommended": recent >= threshold,
+                "rollbackFrequency": {
+                    "totalRollbackEvents": total_rollback_events,
+                    "distinctRollbackLessons": distinct_rollback_lessons,
+                    "recent7dRollbackEvents": recent_7d_rollback_events,
+                    "incidents": rollback_incidents,
+                }
+            }))
         })
     }
 
@@ -802,6 +1380,16 @@ impl DeskDb {
         text: &str,
         source_ref: Option<&str>,
     ) -> Result<Value, DbError> {
+        self.upsert_self_improvement_lesson_with_metadata(project_id, text, source_ref, None)
+    }
+
+    pub fn upsert_self_improvement_lesson_with_metadata(
+        &self,
+        project_id: &str,
+        text: &str,
+        source_ref: Option<&str>,
+        rollback_metadata: Option<&Value>,
+    ) -> Result<Value, DbError> {
         let pid = project_id.trim().to_string();
         if pid.is_empty() {
             return Err(DbError::InvalidInput {
@@ -813,6 +1401,7 @@ impl DeskDb {
         let cleaned_source = source_ref
             .map(|s| sanitize_bounded_text(s, 200))
             .filter(|s| !s.is_empty());
+        let cleaned_rollback = rollback_metadata.map(|v| sanitize_json_payload(v, 0));
         let dedup_key = normalize_lesson_dedup_key(&cleaned_text);
         let now = now_iso();
 
@@ -848,19 +1437,56 @@ impl DeskDb {
                     .optional()?;
 
                 if let Some((existing_id, existing_raw)) = existing {
-                    let existing_created = serde_json::from_str::<Value>(&existing_raw)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("createdAt")
-                                .and_then(Value::as_str)
-                                .map(ToString::to_string)
-                        })
+                    let existing_val = serde_json::from_str::<Value>(&existing_raw).ok();
+                    let existing_obj = existing_val.as_ref().and_then(Value::as_object);
+                    let existing_created = existing_obj
+                        .and_then(|v| v.get("createdAt").and_then(Value::as_str))
+                        .map(ToString::to_string)
                         .unwrap_or_else(|| now.clone());
-                    let payload = json!({
+                    let next_occurrences = existing_obj
+                        .and_then(|v| v.get("occurrenceCount").and_then(Value::as_u64))
+                        .unwrap_or(1)
+                        + 1;
+                    let mut source_refs: Vec<String> = existing_obj
+                        .and_then(|v| v.get("sourceRefs").and_then(Value::as_array))
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if let Some(prev_src) =
+                        existing_obj.and_then(|v| v.get("sourceRef").and_then(Value::as_str))
+                    {
+                        push_unique_bounded(&mut source_refs, prev_src.to_string(), 16);
+                    }
+                    if let Some(ref next_src) = cleaned_source {
+                        push_unique_bounded(&mut source_refs, next_src.clone(), 16);
+                    }
+                    let effective_rollback = cleaned_rollback
+                        .clone()
+                        .or_else(|| existing_obj.and_then(|v| v.get("rollback")).cloned());
+                    let kind = if effective_rollback.is_some()
+                        || cleaned_text.starts_with("[rollback]")
+                    {
+                        Some("rollback")
+                    } else {
+                        existing_obj.and_then(|v| v.get("kind").and_then(Value::as_str))
+                    };
+                    let mut payload = json!({
                         "text": cleaned_text,
                         "sourceRef": cleaned_source,
+                        "sourceRefs": source_refs,
+                        "occurrenceCount": next_occurrences,
                         "createdAt": existing_created,
                     });
+                    if let Some(k) = kind {
+                        payload["kind"] = json!(k);
+                    }
+                    if let Some(ref rb) = effective_rollback {
+                        payload["rollback"] = rb.clone();
+                    }
                     let encoded = serde_json::to_string(&payload)?;
                     tx.execute(
                         "UPDATE self_improvement_lessons SET lesson = ?3, last_seen_at = ?4
@@ -873,6 +1499,10 @@ impl DeskDb {
                         "key": dedup_key,
                         "text": cleaned_text,
                         "sourceRef": cleaned_source,
+                        "sourceRefs": payload["sourceRefs"],
+                        "occurrenceCount": next_occurrences,
+                        "kind": kind,
+                        "rollback": effective_rollback.unwrap_or(Value::Null),
                         "createdAt": existing_created,
                         "lastSeenAt": now,
                         "deduplicated": true,
@@ -881,11 +1511,28 @@ impl DeskDb {
                 }
 
                 let id = new_uuid();
-                let payload = json!({
+                let mut source_refs: Vec<String> = Vec::new();
+                if let Some(ref src) = cleaned_source {
+                    source_refs.push(src.clone());
+                }
+                let kind = if cleaned_rollback.is_some() || cleaned_text.starts_with("[rollback]") {
+                    Some("rollback")
+                } else {
+                    None
+                };
+                let mut payload = json!({
                     "text": cleaned_text,
                     "sourceRef": cleaned_source,
+                    "sourceRefs": source_refs,
+                    "occurrenceCount": 1,
                     "createdAt": now,
                 });
+                if let Some(k) = kind {
+                    payload["kind"] = json!(k);
+                }
+                if let Some(ref rb) = cleaned_rollback {
+                    payload["rollback"] = rb.clone();
+                }
                 let encoded = serde_json::to_string(&payload)?;
                 tx.execute(
                     "INSERT INTO self_improvement_lessons (id, project_id, key, lesson, last_seen_at, removed_at)
@@ -896,7 +1543,7 @@ impl DeskDb {
                     tx,
                     None,
                     "self_improvement.lesson.created",
-                    &json!({ "projectId": pid, "lessonId": id }),
+                    &json!({ "projectId": pid, "lessonId": id, "kind": kind }),
                 )?;
                 Ok(json!({
                     "id": id,
@@ -904,11 +1551,49 @@ impl DeskDb {
                     "key": dedup_key,
                     "text": cleaned_text,
                     "sourceRef": cleaned_source,
+                    "sourceRefs": payload["sourceRefs"],
+                    "occurrenceCount": 1,
+                    "kind": kind,
+                    "rollback": cleaned_rollback.unwrap_or(Value::Null),
                     "createdAt": now,
                     "lastSeenAt": now,
                     "deduplicated": false,
                     "forgotten": false,
                 }))
+            })
+        })
+    }
+
+    pub fn append_harness_issue_dedup(
+        &self,
+        session_id: Option<&str>,
+        payload: &Value,
+    ) -> Result<(i64, bool), DbError> {
+        let payload_str = serde_json::to_string(payload)?;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let existing_seq: Option<i64> = tx
+                    .query_row(
+                        "SELECT seq FROM events
+                         WHERE type = 'self_improvement.harness_issue'
+                           AND session_id IS ?1
+                           AND payload = ?2
+                         ORDER BY seq ASC
+                         LIMIT 1",
+                        params![session_id, payload_str],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(seq) = existing_seq {
+                    return Ok((seq, true));
+                }
+                let seq = append_event_on_conn(
+                    tx,
+                    session_id,
+                    "self_improvement.harness_issue",
+                    payload,
+                )?;
+                Ok((seq, false))
             })
         })
     }
@@ -988,9 +1673,10 @@ mod tests {
             .update_self_improvement_proposal(
                 "proj-1",
                 "prop_abc123",
-                Some("dismissed"),
-                None,
-                None,
+                &ProposalAuditUpdate {
+                    status: Some("dismissed"),
+                    ..Default::default()
+                },
             )
             .expect("dismiss proposal");
         assert_eq!(dismissed["status"], "dismissed");
@@ -1016,7 +1702,14 @@ mod tests {
 
         for stage in ["staged", "local", "team", "promote", "auto_promote"] {
             let err = db
-                .update_self_improvement_proposal("proj-1", "prop_abc123", Some(stage), None, None)
+                .update_self_improvement_proposal(
+                    "proj-1",
+                    "prop_abc123",
+                    &ProposalAuditUpdate {
+                        status: Some(stage),
+                        ..Default::default()
+                    },
+                )
                 .expect_err("promotion stage must fail closed");
             assert!(matches!(
                 err,
@@ -1209,5 +1902,159 @@ mod tests {
 
         let listed = db.list_self_improvement_lessons("proj-1").expect("list");
         assert!(!listed.iter().any(|item| item["id"] == lesson_id));
+    }
+
+    #[test]
+    fn impossible_task_dedup_audit_review_rollback_frequency_and_harness_issue_dedup() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+
+        let payload = json!({
+            "asked": "Rebuild ledger cache cleanly",
+            "wentWrong": "Stale index survived restart",
+            "reasonCategory": "verification_gap",
+            "failedModel": "model-old",
+            "failedProvider": "codex",
+            "sourceSessionId": "sess-1",
+            "roundsAttempted": 3,
+            "evidence": ["Stale index survived restart", "Stale index survived restart"],
+        });
+        let (first, dup1) = db
+            .record_impossible_task("proj-c27", "imp-1", Some("imp_key_1"), &payload)
+            .expect("first impossible");
+        assert!(!dup1);
+        assert_eq!(first["reportCount"], 1);
+        assert_eq!(first["evidence"].as_array().expect("evidence").len(), 1);
+        assert_eq!(first["lifecyclePhase"], "hypothesis");
+        assert_eq!(first["autoDeployBlocked"], true);
+
+        let (second, dup2) = db
+            .record_impossible_task("proj-c27", "imp-2", Some("imp_key_1"), &payload)
+            .expect("duplicate impossible");
+        assert!(dup2);
+        assert_eq!(second["id"], first["id"]);
+        assert_eq!(second["reportCount"], 2);
+        assert_eq!(second["payload"]["duplicateReportCount"], 1);
+        assert_eq!(second["evidence"].as_array().expect("evidence").len(), 1);
+        assert_eq!(
+            db.list_self_improvement_proposals("proj-c27")
+                .expect("list")
+                .len(),
+            1
+        );
+
+        let reclassified = db
+            .update_self_improvement_proposal(
+                "proj-c27",
+                "imp-1",
+                &ProposalAuditUpdate {
+                    status: None,
+                    lesson: None,
+                    remove_when: None,
+                    actor: Some("owner-1"),
+                    cancel_reason: None,
+                    reason_category: Some("real_model_limit"),
+                },
+            )
+            .expect("reclassify");
+        assert_eq!(
+            reclassified["payload"]["reasonCategory"],
+            "real_model_limit"
+        );
+        assert_eq!(reclassified["evidence"].as_array().expect("ev").len(), 1);
+
+        let dismissed = db
+            .update_self_improvement_proposal(
+                "proj-c27",
+                "imp-1",
+                &ProposalAuditUpdate {
+                    status: Some("dismissed"),
+                    lesson: None,
+                    remove_when: None,
+                    actor: Some("owner-2"),
+                    cancel_reason: Some("Duplicate of resolved issue"),
+                    reason_category: None,
+                },
+            )
+            .expect("dismiss");
+        assert_eq!(dismissed["status"], "dismissed");
+        assert_eq!(dismissed["dismissedBy"], "owner-2");
+        assert_eq!(dismissed["cancelReason"], "Duplicate of resolved issue");
+        assert!(dismissed["dismissedAt"].is_string());
+
+        let replay_err = db
+            .record_impossible_replay(
+                "proj-c27",
+                "imp-1",
+                &json!({"model": "model-new", "acceptanceCriteria": ["Cache clean"], "verifyCommand": "cargo test"}),
+            )
+            .expect_err("dismissed impossible task must block replay");
+        assert!(matches!(
+            replay_err,
+            DbError::Conflict {
+                code: "proposal_dismissed",
+                ..
+            }
+        ));
+
+        let rb_meta = json!({
+            "originSessionId": "sess-rb-1",
+            "checkpoint": 2,
+            "cause": "Revert broken migration",
+            "changedFiles": ["src/lib.rs"],
+            "deletedFiles": [],
+            "affectedFiles": ["src/lib.rs"],
+        });
+        let rb1 = db
+            .upsert_self_improvement_lesson_with_metadata(
+                "proj-c27",
+                "[rollback] Restored checkpoint 2 for Revert broken migration. Verify changes to src/lib.rs before retrying.",
+                Some("sess-rb-1:2"),
+                Some(&rb_meta),
+            )
+            .expect("rollback 1");
+        assert_eq!(rb1["occurrenceCount"], 1);
+        let rb2 = db
+            .upsert_self_improvement_lesson_with_metadata(
+                "proj-c27",
+                "[rollback] Restored checkpoint 2 for Revert broken migration. Verify changes to src/lib.rs before retrying.",
+                Some("sess-rb-1:2"),
+                Some(&rb_meta),
+            )
+            .expect("rollback 2");
+        assert_eq!(rb2["deduplicated"], true);
+        assert_eq!(rb2["occurrenceCount"], 2);
+
+        let meter = db
+            .self_improvement_slop_meter("proj-c27")
+            .expect("slop meter");
+        assert_eq!(meter["rollbackFrequency"]["totalRollbackEvents"], 2);
+        assert_eq!(meter["rollbackFrequency"]["distinctRollbackLessons"], 1);
+        assert_eq!(meter["rollbackFrequency"]["recent7dRollbackEvents"], 2);
+        let incident = &meter["rollbackFrequency"]["incidents"][0];
+        assert_eq!(incident["originSessionId"], "sess-rb-1");
+        assert_eq!(incident["checkpoint"], 2);
+        assert_eq!(incident["cause"], "Revert broken migration");
+        assert_eq!(incident["occurrenceCount"], 2);
+
+        let issue_payload = json!({
+            "category": "environment",
+            "summary": "CLI unavailable",
+            "evidence": "missing binary",
+            "tool_name": "provider_probe",
+        });
+        let (seq1, dedup1) = db
+            .append_harness_issue_dedup(Some("sess-h-1"), &issue_payload)
+            .expect("issue 1");
+        assert!(!dedup1);
+        let (seq2, dedup2) = db
+            .append_harness_issue_dedup(Some("sess-h-1"), &issue_payload)
+            .expect("issue 2");
+        assert!(dedup2);
+        assert_eq!(seq1, seq2);
+        let (seq3, dedup3) = db
+            .append_harness_issue_dedup(Some("sess-h-2"), &issue_payload)
+            .expect("issue 3");
+        assert!(!dedup3);
+        assert_ne!(seq1, seq3);
     }
 }

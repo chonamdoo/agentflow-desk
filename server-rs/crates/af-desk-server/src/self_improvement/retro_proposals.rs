@@ -259,6 +259,8 @@ pub struct ExistingRetroProposalRef {
     pub prior_evidence: Vec<String>,
     #[serde(default)]
     pub recurrence_count: Option<u64>,
+    #[serde(default)]
+    pub report_count: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -480,7 +482,8 @@ fn is_valid_code(raw: &str) -> bool {
         return false;
     };
     (first.is_ascii_lowercase() || first.is_ascii_digit())
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'))
+        && chars
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'))
 }
 
 fn is_valid_lesson_id(raw: &str) -> bool {
@@ -547,8 +550,9 @@ pub fn parse_af_retro_json(raw_json: &str) -> Result<AfRetroReport, RetroProposa
             "af retro JSON output exceeds byte limit or contains null bytes",
         ));
     }
-    let raw_val: Value = serde_json::from_str(raw_json)
-        .map_err(|_| RetroProposalError::new("invalid_retro_json", "Failed to parse af retro JSON output"))?;
+    let raw_val: Value = serde_json::from_str(raw_json).map_err(|_| {
+        RetroProposalError::new("invalid_retro_json", "Failed to parse af retro JSON output")
+    })?;
     check_forbidden_keys(&raw_val)?;
     parse_af_retro_value(&raw_val)
 }
@@ -556,7 +560,10 @@ pub fn parse_af_retro_json(raw_json: &str) -> Result<AfRetroReport, RetroProposa
 pub fn parse_af_retro_value(val: &Value) -> Result<AfRetroReport, RetroProposalError> {
     check_forbidden_keys(val)?;
     let report: AfRetroReport = serde_json::from_value(val.clone()).map_err(|err| {
-        RetroProposalError::new("invalid_retro_schema", format!("Invalid af-retro/1 schema: {err}"))
+        RetroProposalError::new(
+            "invalid_retro_schema",
+            format!("Invalid af-retro/1 schema: {err}"),
+        )
     })?;
     if report.format != "af-retro/1" {
         return Err(RetroProposalError::new(
@@ -754,43 +761,81 @@ fn build_counter_evidence(report: &AfRetroReport) -> String {
     )
 }
 
+struct MergedReinforcement {
+    proposal_id: String,
+    history: Vec<String>,
+    recurrence_count: u64,
+    report_count: u64,
+    duplicate_report_count: u64,
+    reinforced_from: Option<String>,
+}
+
+fn attach_proposal_lifecycle_fields(mut proposal: Value, merged: &MergedReinforcement) -> Value {
+    if let Some(obj) = proposal.as_object_mut() {
+        obj.insert("lifecyclePhase".to_string(), json!("hypothesis"));
+        obj.insert("autoDeployBlocked".to_string(), json!(true));
+        obj.insert("applyBlocked".to_string(), json!(true));
+        obj.insert("reportCount".to_string(), json!(merged.report_count));
+        obj.insert(
+            "duplicateReportCount".to_string(),
+            json!(merged.duplicate_report_count),
+        );
+    }
+    proposal
+}
+
 fn merge_reinforcement(
     default_proposal_id: String,
-    clean_evidence: &str,
+    evidences: &[String],
+    in_batch_reports: u64,
     existing: Option<&ExistingRetroProposalRef>,
-) -> (String, Vec<String>, u64, Option<String>) {
+) -> MergedReinforcement {
+    let reports_added = in_batch_reports.max(1);
     let Some(existing_ref) = existing else {
-        return (
-            default_proposal_id,
-            vec![clean_evidence.to_string()],
-            1,
-            None,
-        );
+        let mut history = Vec::new();
+        for ev in evidences {
+            if !ev.is_empty() && !history.iter().any(|entry| entry == ev) {
+                history.push(ev.clone());
+            }
+        }
+        let recurrence_count = (history.len() as u64).max(1);
+        return MergedReinforcement {
+            proposal_id: default_proposal_id,
+            history,
+            recurrence_count,
+            report_count: reports_added,
+            duplicate_report_count: reports_added.saturating_sub(1),
+            reinforced_from: None,
+        };
     };
-    let mut history: Vec<String> = existing_ref
-        .prior_evidence
-        .iter()
-        .map(|s| sanitize_line(s))
-        .filter(|s| !s.is_empty())
-        .collect();
-    let is_new_evidence = !history.iter().any(|entry| entry == clean_evidence);
-    if is_new_evidence {
-        history.push(clean_evidence.to_string());
+    let mut history: Vec<String> = Vec::new();
+    for raw in &existing_ref.prior_evidence {
+        let clean = sanitize_line(raw);
+        if !clean.is_empty() && !history.iter().any(|entry| entry == &clean) {
+            history.push(clean);
+        }
+    }
+    let mut new_evidence_count = 0u64;
+    for ev in evidences {
+        if !ev.is_empty() && !history.iter().any(|entry| entry == ev) {
+            history.push(ev.clone());
+            new_evidence_count += 1;
+        }
     }
     let prior_count = existing_ref
         .recurrence_count
         .unwrap_or_else(|| (existing_ref.prior_evidence.len() as u64).max(1));
-    let recurrence_count = if is_new_evidence {
-        prior_count + 1
-    } else {
-        prior_count
-    };
-    (
-        existing_ref.proposal_id.clone(),
+    let recurrence_count = prior_count + new_evidence_count;
+    let prior_reports = existing_ref.report_count.unwrap_or(prior_count).max(1);
+    let report_count = prior_reports + reports_added;
+    MergedReinforcement {
+        proposal_id: existing_ref.proposal_id.clone(),
         history,
         recurrence_count,
-        Some(existing_ref.proposal_id.clone()),
-    )
+        report_count,
+        duplicate_report_count: report_count.saturating_sub(1),
+        reinforced_from: Some(existing_ref.proposal_id.clone()),
+    }
 }
 
 fn is_sandbox_failure_status(raw: &str) -> bool {
@@ -975,10 +1020,15 @@ pub fn project_retro_proposals(
     if !is_valid_project_id(project_id) {
         return Err(RetroProposalError::new(
             "invalid_project_id",
-            format!("Invalid projectId for retro proposal projection: {}", ctx.project_id),
+            format!(
+                "Invalid projectId for retro proposal projection: {}",
+                ctx.project_id
+            ),
         ));
     }
-    let min_comparable = ctx.min_comparable_runs.unwrap_or(DEFAULT_MIN_COMPARABLE_RUNS);
+    let min_comparable = ctx
+        .min_comparable_runs
+        .unwrap_or(DEFAULT_MIN_COMPARABLE_RUNS);
     if min_comparable < 1 {
         return Err(RetroProposalError::new(
             "invalid_projection_options",
@@ -1062,6 +1112,7 @@ pub fn project_retro_proposals(
                 recommendation_code: code,
                 prior_evidence: raw_ref.prior_evidence.clone(),
                 recurrence_count: raw_ref.recurrence_count,
+                report_count: raw_ref.report_count,
             },
         );
     }
@@ -1109,11 +1160,27 @@ pub fn project_retro_proposals(
         .iter()
         .filter(|r| matches!(r.status.as_str(), "done" | "aborted") && !run_has_sandbox_failure(r))
         .count() as u64;
+    let failed_comparable_runs = report
+        .runs
+        .iter()
+        .filter(|r| {
+            !run_has_sandbox_failure(r)
+                && (r.status == "aborted"
+                    || (r.status == "done" && (r.verify_failed > 0 || r.verify_error > 0)))
+        })
+        .count() as u64;
+    let failure_rate = if comparable_runs > 0 {
+        Some(failed_comparable_runs as f64 / comparable_runs as f64)
+    } else {
+        None
+    };
     let human_interventions = report.outcomes.blocked_events + report.review.limit_reached;
     let cost_complete = report.cost.usd_missing == 0 && report.cost.usd.is_some();
 
     let metrics_summary = json!({
         "comparableRuns": comparable_runs,
+        "failedComparableRuns": failed_comparable_runs,
+        "failureRate": failure_rate,
         "disqualifiedSandboxFailureRuns": sandbox_failure_runs.len(),
         "doneRuns": report.outcomes.done,
         "abortedRuns": report.outcomes.aborted,
@@ -1192,6 +1259,9 @@ pub fn project_retro_proposals(
             "modelObserved": model_observed,
             "metricsSummary": metrics_summary,
             "observationsSummary": observations_summary,
+            "lifecycleStages": ["observation", "hypothesis", "verification", "apply"],
+            "currentPhase": "observation",
+            "autoDeployBlocked": true,
             "judgmentHeld": true,
             "holdReasons": hold_reasons,
             "maxAllowedStage": "proposed",
@@ -1209,9 +1279,19 @@ pub fn project_retro_proposals(
         "inconclusive"
     };
 
-    let mut proposals: Vec<Value> = Vec::new();
-    let mut seen_keys: HashSet<String> = HashSet::new();
+    struct GroupedRec<'a> {
+        dedup_key: String,
+        clean_cat: String,
+        clean_code: String,
+        clean_surface: Option<String>,
+        rec: &'a AfRetroRecommendation,
+        clean_evidence: String,
+        evidences: Vec<String>,
+        report_count: u64,
+    }
 
+    let mut grouped_recs: Vec<GroupedRec<'_>> = Vec::new();
+    let mut group_indices: HashMap<String, usize> = HashMap::new();
     for rec in &report.recommendations {
         let clean_cat = sanitize_line(&rec.category).to_ascii_lowercase();
         let clean_code = sanitize_line(&rec.code);
@@ -1221,14 +1301,45 @@ pub fn project_retro_proposals(
             .map(sanitize_line)
             .map(|s| s.to_ascii_lowercase())
             .filter(|s| !s.is_empty());
+        let clean_evidence = sanitize_line(&rec.evidence);
         let dedup_key = format!("{clean_cat}:{clean_code}");
-        if !seen_keys.insert(dedup_key.clone()) {
-            continue;
+        if let Some(&idx) = group_indices.get(&dedup_key) {
+            let group = &mut grouped_recs[idx];
+            group.report_count += 1;
+            if !clean_evidence.is_empty() && !group.evidences.iter().any(|e| e == &clean_evidence) {
+                group.evidences.push(clean_evidence);
+            }
+        } else {
+            let idx = grouped_recs.len();
+            group_indices.insert(dedup_key.clone(), idx);
+            let mut evidences = Vec::new();
+            if !clean_evidence.is_empty() {
+                evidences.push(clean_evidence.clone());
+            }
+            grouped_recs.push(GroupedRec {
+                dedup_key,
+                clean_cat,
+                clean_code,
+                clean_surface,
+                rec,
+                clean_evidence,
+                evidences,
+                report_count: 1,
+            });
         }
-        let existing_ref = existing_by_key.get(&dedup_key);
+    }
+
+    let mut proposals: Vec<Value> = Vec::new();
+
+    for group in grouped_recs {
+        let rec = group.rec;
+        let clean_cat = group.clean_cat;
+        let clean_code = group.clean_code;
+        let clean_surface = group.clean_surface;
+        let existing_ref = existing_by_key.get(&group.dedup_key);
         let device_class =
             classify_proposal_surface(clean_surface.as_deref(), &clean_cat, &clean_code);
-        let clean_evidence = sanitize_line(&rec.evidence);
+        let clean_evidence = group.clean_evidence;
         let clean_action = sanitize_line(&rec.action);
 
         let proposal = match device_class {
@@ -1239,8 +1350,12 @@ pub fn project_retro_proposals(
                         "defect|{project_id}|{device_class}|{clean_code}|{clean_evidence}"
                     ))
                 );
-                let (proposal_id, history, recurrence_count, reinforced_from) =
-                    merge_reinforcement(default_id, &clean_evidence, existing_ref);
+                let merged = merge_reinforcement(
+                    default_id,
+                    &group.evidences,
+                    group.report_count,
+                    existing_ref,
+                );
                 let trigger_condition = format!(
                     "When {clean_cat} signal {clean_code} fires on surface {} in {project_id}",
                     clean_surface.as_deref().unwrap_or("unclassified")
@@ -1253,49 +1368,56 @@ pub fn project_retro_proposals(
                 } else {
                     format!("Defect/Design-Change Review (Unclassified Surface): {clean_code}")
                 };
-                json!({
-                    "proposalId": proposal_id,
-                    "kind": "defect_or_design_change",
-                    "deviceClass": device_class,
-                    "routingTarget": "defect_or_design_change",
-                    "applyCandidate": false,
-                    "textOnly": true,
-                    "proposalStatus": "proposed",
-                    "reviewStatus": review_status,
-                    "effectVerified": false,
-                    "severity": rec.severity,
-                    "category": clean_cat,
-                    "recommendationCode": clean_code,
-                    "targetSurface": clean_surface,
-                    "title": title,
-                    "triggerCondition": trigger_condition,
-                    "summarySentence": format!("Route to defect or design-change review (never capability skill): {clean_action}"),
-                    "evidence": clean_evidence,
-                    "counterEvidence": counter_evidence,
-                    "evidenceHistory": history,
-                    "recurrenceCount": recurrence_count,
-                    "reinforcedFromProposalId": reinforced_from,
-                    "scope": scope,
-                    "sourceRunIds": source_run_ids,
-                    "removeWhen": remove_when,
-                    "modelObserved": model_observed,
-                    "requiresHumanApproval": true,
-                    "requiresNonAuthorReviewer": true,
-                    "autoApplied": false,
-                    "mutatesLedger": false,
-                    "mutatesRunInput": false,
-                    "mutatesTreatmentDigest": false,
-                    "maxAllowedStage": "proposed",
-                    "provenance": provenance_label,
-                })
+                attach_proposal_lifecycle_fields(
+                    json!({
+                        "proposalId": merged.proposal_id,
+                        "kind": "defect_or_design_change",
+                        "deviceClass": device_class,
+                        "routingTarget": "defect_or_design_change",
+                        "applyCandidate": false,
+                        "textOnly": true,
+                        "proposalStatus": "proposed",
+                        "reviewStatus": review_status,
+                        "effectVerified": false,
+                        "severity": rec.severity,
+                        "category": clean_cat,
+                        "recommendationCode": clean_code,
+                        "targetSurface": clean_surface,
+                        "title": title,
+                        "triggerCondition": trigger_condition,
+                        "summarySentence": format!("Route to defect or design-change review (never capability skill): {clean_action}"),
+                        "evidence": clean_evidence,
+                        "counterEvidence": counter_evidence,
+                        "evidenceHistory": merged.history,
+                        "recurrenceCount": merged.recurrence_count,
+                        "reinforcedFromProposalId": merged.reinforced_from,
+                        "scope": scope,
+                        "sourceRunIds": source_run_ids,
+                        "removeWhen": remove_when,
+                        "modelObserved": model_observed,
+                        "requiresHumanApproval": true,
+                        "requiresNonAuthorReviewer": true,
+                        "autoApplied": false,
+                        "mutatesLedger": false,
+                        "mutatesRunInput": false,
+                        "mutatesTreatmentDigest": false,
+                        "maxAllowedStage": "proposed",
+                        "provenance": provenance_label,
+                    }),
+                    &merged,
+                )
             }
             "J" => {
                 let default_id = format!(
                     "prop_{}",
                     short_hash(&format!("gate|{project_id}|{clean_code}|{clean_evidence}"))
                 );
-                let (proposal_id, history, recurrence_count, reinforced_from) =
-                    merge_reinforcement(default_id, &clean_evidence, existing_ref);
+                let merged = merge_reinforcement(
+                    default_id,
+                    &group.evidences,
+                    group.report_count,
+                    existing_ref,
+                );
                 let gate_suggestion = format!(
                     "Prefer deterministic lint/verify/profile gate before adding prompt guidance: {clean_action}"
                 );
@@ -1305,45 +1427,49 @@ pub fn project_retro_proposals(
                 let remove_when = format!(
                     "Retire text note after deterministic gate or reviewer check achieves >= {min_sustained} clean runs with 0 {clean_code} signals"
                 );
-                json!({
-                    "proposalId": proposal_id,
-                    "kind": "gate_first_note",
-                    "deviceClass": "J",
-                    "routingTarget": "text_proposal_only",
-                    "applyCandidate": false,
-                    "textOnly": true,
-                    "proposalStatus": "proposed",
-                    "reviewStatus": review_status,
-                    "effectVerified": false,
-                    "severity": rec.severity,
-                    "category": clean_cat,
-                    "recommendationCode": clean_code,
-                    "targetSurface": clean_surface,
-                    "title": format!("Gate-First (Class J): {clean_code}"),
-                    "triggerCondition": trigger_condition,
-                    "summarySentence": gate_suggestion,
-                    "gateSuggestion": gate_suggestion,
-                    "evidence": clean_evidence,
-                    "counterEvidence": counter_evidence,
-                    "evidenceHistory": history,
-                    "recurrenceCount": recurrence_count,
-                    "reinforcedFromProposalId": reinforced_from,
-                    "scope": scope,
-                    "sourceRunIds": source_run_ids,
-                    "removeWhen": remove_when,
-                    "modelObserved": model_observed,
-                    "requiresHumanApproval": true,
-                    "requiresNonAuthorReviewer": true,
-                    "autoApplied": false,
-                    "mutatesLedger": false,
-                    "mutatesRunInput": false,
-                    "mutatesTreatmentDigest": false,
-                    "maxAllowedStage": "proposed",
-                    "provenance": provenance_label,
-                })
+                attach_proposal_lifecycle_fields(
+                    json!({
+                        "proposalId": merged.proposal_id,
+                        "kind": "gate_first_note",
+                        "deviceClass": "J",
+                        "routingTarget": "text_proposal_only",
+                        "applyCandidate": false,
+                        "textOnly": true,
+                        "proposalStatus": "proposed",
+                        "reviewStatus": review_status,
+                        "effectVerified": false,
+                        "severity": rec.severity,
+                        "category": clean_cat,
+                        "recommendationCode": clean_code,
+                        "targetSurface": clean_surface,
+                        "title": format!("Gate-First (Class J): {clean_code}"),
+                        "triggerCondition": trigger_condition,
+                        "summarySentence": gate_suggestion,
+                        "gateSuggestion": gate_suggestion,
+                        "evidence": clean_evidence,
+                        "counterEvidence": counter_evidence,
+                        "evidenceHistory": merged.history,
+                        "recurrenceCount": merged.recurrence_count,
+                        "reinforcedFromProposalId": merged.reinforced_from,
+                        "scope": scope,
+                        "sourceRunIds": source_run_ids,
+                        "removeWhen": remove_when,
+                        "modelObserved": model_observed,
+                        "requiresHumanApproval": true,
+                        "requiresNonAuthorReviewer": true,
+                        "autoApplied": false,
+                        "mutatesLedger": false,
+                        "mutatesRunInput": false,
+                        "mutatesTreatmentDigest": false,
+                        "maxAllowedStage": "proposed",
+                        "provenance": provenance_label,
+                    }),
+                    &merged,
+                )
             }
             _ => {
-                let id_digest = &short_hash(&format!("lx|{project_id}|{clean_cat}|{clean_code}"))[..8];
+                let id_digest =
+                    &short_hash(&format!("lx|{project_id}|{clean_cat}|{clean_code}"))[..8];
                 let lesson_id = format!(
                     "lx-{}-{}-{id_digest}",
                     slugify_segment(&clean_cat, 16),
@@ -1377,47 +1503,54 @@ pub fn project_retro_proposals(
                         "lx_draft|{project_id}|{lesson_id}|{clean_evidence}"
                     ))
                 );
-                let (proposal_id, history, recurrence_count, reinforced_from) =
-                    merge_reinforcement(default_id, &clean_evidence, existing_ref);
-                json!({
-                    "proposalId": proposal_id,
-                    "kind": "lx_experience_draft",
-                    "deviceClass": "B",
-                    "routingTarget": "human_review_candidate",
-                    "applyCandidate": true,
-                    "proposalStatus": "proposed",
-                    "reviewStatus": review_status,
-                    "effectVerified": false,
-                    "severity": rec.severity,
-                    "category": clean_cat,
-                    "recommendationCode": clean_code,
-                    "targetSurface": clean_surface,
-                    "lessonId": lesson_id,
-                    "targetLessonPath": target_lesson_path,
-                    "cue": cue,
-                    "triggerCondition": cue,
-                    "lesson": clean_action,
-                    "summarySentence": clean_action,
-                    "evidence": clean_evidence,
-                    "counterEvidence": counter_evidence,
-                    "evidenceHistory": history,
-                    "recurrenceCount": recurrence_count,
-                    "reinforcedFromProposalId": reinforced_from,
-                    "scope": scope,
-                    "sourceRunIds": source_run_ids,
-                    "removeWhen": remove_when,
-                    "modelObserved": model_observed,
-                    "modelObservedUnknown": model_observed.is_none(),
-                    "experienceMarkdown": experience_markdown,
-                    "requiresHumanApproval": true,
-                    "requiresNonAuthorReviewer": true,
-                    "autoApplied": false,
-                    "mutatesLedger": false,
-                    "mutatesRunInput": false,
-                    "mutatesTreatmentDigest": false,
-                    "maxAllowedStage": "proposed",
-                    "provenance": provenance_label,
-                })
+                let merged = merge_reinforcement(
+                    default_id,
+                    &group.evidences,
+                    group.report_count,
+                    existing_ref,
+                );
+                attach_proposal_lifecycle_fields(
+                    json!({
+                        "proposalId": merged.proposal_id,
+                        "kind": "lx_experience_draft",
+                        "deviceClass": "B",
+                        "routingTarget": "human_review_candidate",
+                        "applyCandidate": true,
+                        "proposalStatus": "proposed",
+                        "reviewStatus": review_status,
+                        "effectVerified": false,
+                        "severity": rec.severity,
+                        "category": clean_cat,
+                        "recommendationCode": clean_code,
+                        "targetSurface": clean_surface,
+                        "lessonId": lesson_id,
+                        "targetLessonPath": target_lesson_path,
+                        "cue": cue,
+                        "triggerCondition": cue,
+                        "lesson": clean_action,
+                        "summarySentence": clean_action,
+                        "evidence": clean_evidence,
+                        "counterEvidence": counter_evidence,
+                        "evidenceHistory": merged.history,
+                        "recurrenceCount": merged.recurrence_count,
+                        "reinforcedFromProposalId": merged.reinforced_from,
+                        "scope": scope,
+                        "sourceRunIds": source_run_ids,
+                        "removeWhen": remove_when,
+                        "modelObserved": model_observed,
+                        "modelObservedUnknown": model_observed.is_none(),
+                        "experienceMarkdown": experience_markdown,
+                        "requiresHumanApproval": true,
+                        "requiresNonAuthorReviewer": true,
+                        "autoApplied": false,
+                        "mutatesLedger": false,
+                        "mutatesRunInput": false,
+                        "mutatesTreatmentDigest": false,
+                        "maxAllowedStage": "proposed",
+                        "provenance": provenance_label,
+                    }),
+                    &merged,
+                )
             }
         };
         proposals.push(proposal);
@@ -1447,7 +1580,10 @@ pub fn project_retro_proposals(
         for lesson in &validated_lessons {
             if lesson.attached_at_model.to_ascii_lowercase() == current_lower
                 || active_categories.contains(&lesson.category)
-                || lesson.related_codes.iter().any(|c| active_codes.contains(c))
+                || lesson
+                    .related_codes
+                    .iter()
+                    .any(|c| active_codes.contains(c))
             {
                 continue;
             }
@@ -1520,8 +1656,14 @@ pub fn project_retro_proposals(
         kind_rank(lk)
             .cmp(&kind_rank(rk))
             .then_with(|| {
-                let ls = left.get("severity").and_then(Value::as_str).unwrap_or("low");
-                let rs = right.get("severity").and_then(Value::as_str).unwrap_or("low");
+                let ls = left
+                    .get("severity")
+                    .and_then(Value::as_str)
+                    .unwrap_or("low");
+                let rs = right
+                    .get("severity")
+                    .and_then(Value::as_str)
+                    .unwrap_or("low");
                 severity_rank(ls).cmp(&severity_rank(rs))
             })
             .then_with(|| {
@@ -1531,7 +1673,10 @@ pub fn project_retro_proposals(
             })
             .then_with(|| {
                 let lid = left.get("proposalId").and_then(Value::as_str).unwrap_or("");
-                let rid = right.get("proposalId").and_then(Value::as_str).unwrap_or("");
+                let rid = right
+                    .get("proposalId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 lid.cmp(rid)
             })
     });
@@ -1548,6 +1693,9 @@ pub fn project_retro_proposals(
         "modelObserved": model_observed,
         "metricsSummary": metrics_summary,
         "observationsSummary": observations_summary,
+        "lifecycleStages": ["observation", "hypothesis", "verification", "apply"],
+        "currentPhase": "hypothesis",
+        "autoDeployBlocked": true,
         "judgmentHeld": false,
         "holdReasons": [],
         "maxAllowedStage": "proposed",
@@ -1571,11 +1719,16 @@ fn sort_key(proposal: &Value) -> String {
         .get("recommendationCode")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let cat = proposal.get("category").and_then(Value::as_str).unwrap_or("");
+    let cat = proposal
+        .get("category")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     format!("{code}:{cat}")
 }
 
-pub fn evaluate_retro_proposal_review(input: &RetroProposalReviewInput) -> RetroProposalReviewResult {
+pub fn evaluate_retro_proposal_review(
+    input: &RetroProposalReviewInput,
+) -> RetroProposalReviewResult {
     let proposal_id = sanitize_line(&input.proposal.proposal_id);
     let author_id = sanitize_line(&input.author_id);
     let reviewer_id = sanitize_line(&input.reviewer_id);
@@ -1641,9 +1794,13 @@ pub fn evaluate_retro_proposal_review(input: &RetroProposalReviewInput) -> Retro
         );
     }
 
-    if !matches!(input.proposal.device_class.as_str(), "A" | "J" | "B" | "unknown")
-        || !matches!(input.confirmed_device_class.as_str(), "A" | "J" | "B" | "unknown")
-    {
+    if !matches!(
+        input.proposal.device_class.as_str(),
+        "A" | "J" | "B" | "unknown"
+    ) || !matches!(
+        input.confirmed_device_class.as_str(),
+        "A" | "J" | "B" | "unknown"
+    ) {
         return make(
             false,
             "inconclusive",
@@ -1733,7 +1890,10 @@ pub fn link_incident_cohort(
     if !is_valid_project_id(project_id) {
         return Err(RetroProposalError::new(
             "invalid_project_id",
-            format!("Invalid projectId for incident cohort linkage: {}", input.project_id),
+            format!(
+                "Invalid projectId for incident cohort linkage: {}",
+                input.project_id
+            ),
         ));
     }
     if input.cohort_scope != "all_started_runs" {
@@ -1780,6 +1940,7 @@ pub fn link_incident_cohort(
 
     let mut seen_incidents: HashSet<String> = HashSet::new();
     let mut linked_run_ids: HashSet<String> = HashSet::new();
+    let mut confirmed_incident_run_ids: HashSet<String> = HashSet::new();
     let mut confirmed_issues: HashSet<String> = HashSet::new();
     let mut regression_tests: HashSet<String> = HashSet::new();
     let mut linked_prs: HashSet<String> = HashSet::new();
@@ -1807,10 +1968,11 @@ pub fn link_incident_cohort(
             unconfirmed_count += 1;
             continue;
         }
-        linked_run_ids.insert(clean_run_id);
+        linked_run_ids.insert(clean_run_id.clone());
         match incident.classification.as_str() {
             "confirmed_recurrence" => {
                 confirmed_recurrence_count += 1;
+                confirmed_incident_run_ids.insert(clean_run_id);
                 if let Some(issue) = &incident.linked_issue_id {
                     confirmed_issues.insert(sanitize_safe_identifier(issue, "linkedIssueId")?);
                 }
@@ -1846,6 +2008,57 @@ pub fn link_incident_cohort(
             }
         }
     }
+
+    let compute_bucket = |is_after: bool| {
+        let mut run_count = 0u64;
+        let mut done_count = 0u64;
+        let mut aborted_count = 0u64;
+        let mut incident_run_count = 0u64;
+        for run in &input.started_runs {
+            let clean_id = run.run_id.trim();
+            if verified_deployed_set.contains(clean_id) != is_after {
+                continue;
+            }
+            run_count += 1;
+            if run.status == "done" {
+                done_count += 1;
+            } else if run.status == "aborted" {
+                aborted_count += 1;
+            }
+            if confirmed_incident_run_ids.contains(clean_id) {
+                incident_run_count += 1;
+            }
+        }
+        let failure_rate = if run_count > 0 {
+            Some(aborted_count as f64 / run_count as f64)
+        } else {
+            None
+        };
+        let incident_rate = if run_count > 0 {
+            Some(incident_run_count as f64 / run_count as f64)
+        } else {
+            None
+        };
+        (
+            run_count,
+            done_count,
+            aborted_count,
+            incident_run_count,
+            failure_rate,
+            incident_rate,
+        )
+    };
+    let (b_runs, b_done, b_aborted, b_inc, b_fail_rate, b_inc_rate) = compute_bucket(false);
+    let (a_runs, a_done, a_aborted, a_inc, a_fail_rate, a_inc_rate) = compute_bucket(true);
+    let delta_failure_rate = match (b_fail_rate, a_fail_rate) {
+        (Some(before), Some(after)) => Some(after - before),
+        _ => None,
+    };
+    let delta_incident_rate = match (b_inc_rate, a_inc_rate) {
+        (Some(before), Some(after)) => Some(after - before),
+        _ => None,
+    };
+
     let verified_deployed: Vec<String> = verified_deployed_set.into_iter().collect();
     let effect_status = if verified_deployed.is_empty() {
         "unverified_no_deployed_sample"
@@ -1857,6 +2070,8 @@ pub fn link_incident_cohort(
         "format": "af-retro-incident-cohort/1",
         "projectId": project_id,
         "readOnly": true,
+        "lifecyclePhase": "verification",
+        "autoDeployBlocked": true,
         "startedRunCohort": {
             "totalStarted": input.started_runs.len(),
             "done": done,
@@ -1871,6 +2086,27 @@ pub fn link_incident_cohort(
             "unobservedCount": unobserved_count,
             "unconfirmedCount": unconfirmed_count,
             "unmatchedRunIncidentCount": unmatched_run_incident_count,
+        },
+        "failureRateComparison": {
+            "comparable": b_runs > 0 && a_runs > 0,
+            "before": {
+                "runCount": b_runs,
+                "doneRunCount": b_done,
+                "abortedRunCount": b_aborted,
+                "confirmedIncidentRunCount": b_inc,
+                "failureRate": b_fail_rate,
+                "incidentRate": b_inc_rate,
+            },
+            "after": {
+                "runCount": a_runs,
+                "doneRunCount": a_done,
+                "abortedRunCount": a_aborted,
+                "confirmedIncidentRunCount": a_inc,
+                "failureRate": a_fail_rate,
+                "incidentRate": a_inc_rate,
+            },
+            "deltaFailureRate": delta_failure_rate,
+            "deltaIncidentRate": delta_incident_rate,
         },
         "linkedArtifacts": {
             "confirmedIssueCount": confirmed_issues.len(),
