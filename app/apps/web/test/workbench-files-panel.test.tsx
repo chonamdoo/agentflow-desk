@@ -9,6 +9,7 @@ import { RightPanel, useRightPanelAutoOpen } from "@/components/workbench/right-
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
+import { getDraft, useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
@@ -205,6 +206,50 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
     expect(await screen.findByText("worktree 없이 저장소에서 바로 작업 중")).toBeTruthy();
     expect(await screen.findByText("99+")).toBeTruthy();
     expect(screen.getByRole("button", { name: "+100개 더 · 변경 탭에서 보기" })).toBeTruthy();
+  });
+
+  it("finds content on distinct lines and attaches the open text only once to its session", async () => {
+    const id = IN_PLACE_SESSION.id;
+    const content = "first\nneedle needle\n\nneedle";
+    const client = makeClient([IN_PLACE_SESSION], { files: { "README.md": content } });
+    const store = useComposerStore.getState();
+    store.setText(id, "pending");
+    try {
+      renderWithClient(<FilesPanel sessionId={id} />, client);
+      fireEvent.click(within(await screen.findByTestId("files-tree")).getByText("README.md"));
+      const attach = await screen.findByRole("button", { name: "README.md 첨부" });
+      fireEvent.change(screen.getByLabelText("파일 찾기"), { target: { value: "needle" } });
+      expect(screen.getByText("열린 파일 내용 · 2줄 일치")).toBeTruthy();
+      expect(screen.getByText("2행")).toBeTruthy();
+      expect(screen.getByText("4행")).toBeTruthy();
+      fireEvent.click(attach);
+      await waitFor(() =>
+        expect(getDraft(useComposerStore.getState(), id).attachments).toHaveLength(1),
+      );
+      fireEvent.click(attach);
+      await waitFor(() => expect(attach.hasAttribute("disabled")).toBe(false));
+      expect(getDraft(useComposerStore.getState(), id)).toMatchObject({
+        text: "pending",
+        attachments: [{ name: "README.md", data: btoa(content) }],
+      });
+    } finally {
+      store.clear(id);
+    }
+  });
+
+  it("never offers a partial text preview as a complete attachment", async () => {
+    const client = makeClient([IN_PLACE_SESSION]);
+    client.readFile = async (_, path) => ({
+      path,
+      content: "partial",
+      sizeBytes: 100,
+      binary: false,
+      truncated: true,
+    });
+    renderWithClient(<FilesPanel sessionId={IN_PLACE_SESSION.id} />, client);
+    fireEvent.click(within(await screen.findByTestId("files-tree")).getByText("README.md"));
+    await screen.findByTestId("files-markdown-preview");
+    expect(screen.queryByRole("button", { name: "README.md 첨부" })).toBeNull();
   });
 
   it("propagates warm amber indicator dots to ancestor directories with modified descendants", async () => {

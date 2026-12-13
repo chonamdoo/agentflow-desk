@@ -8,11 +8,14 @@ import {
   FolderGit2,
   FolderOpen,
   GitBranch,
+  Paperclip,
   Search,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
+import { filesToAttachments } from "@/components/composer/attachments";
 import { Markdown } from "@/components/thread/markdown";
 import { Badge, Button, Card, Chip, FilterChip } from "@/components/ui/design-system";
 import { Input } from "@/components/ui/input";
@@ -23,6 +26,7 @@ import { buildFileTree } from "@/lib/file-tree";
 import { useProject, useSession } from "@/lib/queries";
 import { isNotGitRepo } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
+import { getDraft, useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
 import { useResolvedTheme } from "@/stores/theme";
 
@@ -215,6 +219,26 @@ function TreeNode({
   );
 }
 
+function matchingLines(content: string, query: string) {
+  const lines: { number: number; excerpt: string }[] = [];
+  if (!query) return lines;
+  let number = 1;
+  let start = 0;
+  for (let index = content.indexOf(query); index !== -1; index = content.indexOf(query, start)) {
+    for (let cursor = start; cursor < index; cursor++) {
+      if (content[cursor] === "\n") number++;
+    }
+    const end = content.indexOf("\n", index);
+    const left = Math.max(content.lastIndexOf("\n", index) + 1, index - 24);
+    const right = Math.min(end < 0 ? content.length : end, index + query.length + 40);
+    lines.push({ number, excerpt: content.slice(left, right) });
+    if (end === -1 || lines.length > 10) break;
+    start = end + 1;
+    number++;
+  }
+  return lines;
+}
+
 export function FilesPanel({ sessionId }: { sessionId: string }) {
   const client = useClient();
   const theme = useResolvedTheme();
@@ -223,6 +247,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const [selected, setSelected] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [changedOnly, setChangedOnly] = useState(false);
+  const [attaching, setAttaching] = useState(false);
   const [followChanges, setFollowChanges] = useState(true);
   const [mdMode, setMdMode] = useState<"preview" | "code">("preview");
 
@@ -298,6 +323,44 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     retry: false,
   });
 
+  const preview =
+    !file.error && file.data?.path === selected && !file.data.binary ? file.data : null;
+  const needle = searchQuery.trim();
+  const matches = useMemo(
+    () => (preview && needle ? matchingLines(preview.content, needle) : null),
+    [preview, needle],
+  );
+  const attachPreview = async () => {
+    if (!preview || attaching || preview.truncated) return;
+    const { name } = splitFilePath(preview.path);
+    const source = new window.File([preview.content], name, { type: "text/plain" });
+    if (source.size !== preview.sizeBytes || preview.content.includes("\uFFFD")) {
+      toast.error("원본 텍스트를 확인할 수 없어 첨부하지 않았습니다.");
+      return;
+    }
+    const existing = getDraft(useComposerStore.getState(), sessionId).attachments;
+    setAttaching(true);
+    try {
+      const { attachments, errors } = await filesToAttachments([source], existing);
+      if (errors.length) {
+        toast.error(errors[0]);
+        return;
+      }
+      const store = useComposerStore.getState();
+      if (getDraft(store, sessionId).attachments !== existing) {
+        toast.error("첨부 목록이 바뀌었습니다. 다시 시도해 주세요.");
+        return;
+      }
+      if (existing.some((item) => item.name === name && item.data === attachments[0]?.data)) {
+        toast.info("같은 파일이 이미 첨부되어 있습니다.");
+        return;
+      }
+      store.addAttachments(sessionId, attachments);
+    } finally {
+      setAttaching(false);
+    }
+  };
+
   const selectFile = (path: string) => {
     setSelected(path);
     setMdMode("preview");
@@ -347,8 +410,9 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
           <Input
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="파일 찾기"
+            placeholder={preview ? "이름 · 열린 파일 내용" : "파일 찾기"}
             aria-label="파일 찾기"
+            title="파일 이름과 열린 파일의 표시된 내용에서 찾기"
             className="h-7 bg-[var(--sunk,var(--muted))] pr-6 pl-7 text-xs"
           />
           {searchQuery && (
@@ -451,7 +515,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
           </div>
         ) : filteredTree.length === 0 ? (
           <div className="px-2 py-4 text-center text-2xs text-[var(--fg3,var(--muted-foreground))]">
-            {changedOnly ? "변경된 파일이 없습니다" : "일치하는 파일이 없습니다"}
+            {needle ? "일치하는 파일 이름이 없습니다" : "변경된 파일이 없습니다"}
           </div>
         ) : (
           <div data-testid="files-tree">
@@ -480,6 +544,23 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
             >
               {selected}
             </span>
+            {session?.role === "agent" &&
+              preview &&
+              !preview.truncated &&
+              preview.sizeBytes > 0 && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  className="shrink-0"
+                  disabled={attaching}
+                  onClick={attachPreview}
+                  aria-label={`${selected} 첨부`}
+                >
+                  <Paperclip className="size-3.5" />
+                  첨부
+                </Button>
+              )}
             {isMarkdownPath(selected) && (
               <fieldset
                 aria-label="마크다운 보기 전환"
@@ -517,6 +598,20 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
         )}
 
         <div className="min-h-0 flex-1 overflow-auto pb-8 scroll-pb-8 scroll-thin">
+          {matches && (
+            <div className="border-b border-border px-3 py-2 text-xs">
+              <div role="status" className="text-muted-foreground">
+                {preview?.truncated ? "열린 파일 미리보기" : "열린 파일 내용"} ·{" "}
+                {matches.length > 10 ? "처음 10줄 표시" : `${matches.length}줄 일치`}
+              </div>
+              {matches.slice(0, 10).map(({ number, excerpt }) => (
+                <div key={number} className="mt-1 break-all font-mono">
+                  <span className="mr-2 text-muted-foreground">{number}행</span>
+                  {excerpt}
+                </div>
+              ))}
+            </div>
+          )}
           {!selected ? (
             <EmptyState icon={<Files />} title="파일을 선택하세요" className="h-full">
               작업 폴더의 파일을 탐색하거나 검색하세요.
