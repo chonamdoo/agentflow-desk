@@ -1,6 +1,5 @@
 import { z } from "zod";
 import { Id, Role, Timestamp } from "./common";
-import { ToolKind } from "./items";
 
 /**
  * Full-text search over transcripts (§6, §13): what was asked, answered and run in any session,
@@ -12,8 +11,6 @@ import { ToolKind } from "./items";
 export const TRANSCRIPT_SEARCH_DEFAULT_LIMIT = 20;
 /** Most hits one request returns; page with `cursor` for more. */
 export const TRANSCRIPT_SEARCH_MAX_LIMIT = 100;
-/** Search terms shorter than this can't use the index on their own (trigram index, §6). */
-export const TRANSCRIPT_SEARCH_MIN_TERM = 3;
 
 /** A boolean from a query string (`true`/`false`) or from code. */
 const QueryBoolean = z.union([
@@ -52,13 +49,6 @@ export const TranscriptSearchQuery = z.object({
 });
 export type TranscriptSearchQuery = z.infer<typeof TranscriptSearchQuery>;
 
-/** A piece of a snippet: `match` marks text that matched the query (render it highlighted). */
-export const SnippetPart = z.object({
-  text: z.string(),
-  match: z.boolean(),
-});
-export type SnippetPart = z.infer<typeof SnippetPart>;
-
 /**
  * One transcript item that matched. Session details come from the app snapshot, or for an older
  * archived session from `GET /api/sessions/:id`.
@@ -77,11 +67,11 @@ export const TranscriptSearchHit = z.object({
   /** Item kind, e.g. `user_message`, `assistant_message`, `tool_call`. */
   kind: z.string(),
   /** For tool calls, what kind of work it was (`command`, `file_edit`, ...). */
-  toolKind: ToolKind.optional(),
+  toolKind: z.string().optional(),
   /** Text around the first match, in order; never HTML. */
-  snippet: z.array(SnippetPart),
+  snippet: z.string(),
   /** When the item was created. */
-  ts: Timestamp,
+  createdAt: Timestamp,
 });
 export type TranscriptSearchHit = z.infer<typeof TranscriptSearchHit>;
 

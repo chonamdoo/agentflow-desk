@@ -3943,8 +3943,15 @@ pub async fn handle(
 
     if sub.is_empty() || sub == "/" {
         if *method == Method::GET {
-            let res = run_db(ctx.db, |db| {
-                crate::bot_write_scope::with_effective_write_scopes(db, db.list_bots()?)
+            let include_archived = q
+                .get("includeArchived")
+                .or_else(|| q.get("include_archived"))
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let res = run_db(ctx.db, move |db| {
+                crate::bot_write_scope::with_effective_write_scopes(
+                    db,
+                    db.list_bots_with_archived(include_archived)?,
+                )
             })
             .await;
             return Some(match res {
@@ -4530,12 +4537,15 @@ pub async fn handle(
             })
             .await;
             return Some(match res {
-                Ok(bot) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "bot": bot }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(bot) => {
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "bot": bot }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -4545,12 +4555,15 @@ pub async fn handle(
             })
             .await;
             return Some(match res {
-                Ok(bot) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "ok": true, "bot": bot }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(bot) => {
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "ok": true, "bot": bot }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -6949,6 +6962,7 @@ async fn handle_bot_subroute(
             }
         }
 
+        let _exclusive = ctx.state.storage_gate.lock_exclusive().await;
         let res = run_db(ctx.db, move |db| {
             db.materialize_bot_home_views(
                 &bot_id,

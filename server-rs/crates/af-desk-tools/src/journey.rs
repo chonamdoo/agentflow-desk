@@ -45,16 +45,7 @@ pub fn resolve_runner_invocation(
     Err("af-journey-runner not found; set AFDESK_JOURNEY_RUNNER_BIN".into())
 }
 
-pub fn run_cli(args: &[String], stderr: &mut dyn Write) -> i32 {
-    let env_bin = env::var(JOURNEY_RUNNER_BIN_ENV).ok();
-    let (exe, cwd) = (env::current_exe().ok(), env::current_dir().ok());
-    let inv = match resolve_runner_invocation(env_bin.as_deref(), exe.as_deref(), cwd.as_deref()) {
-        Ok(v) => v,
-        Err(err) => {
-            let _ = writeln!(stderr, "ERROR: {err}");
-            return 2;
-        }
-    };
+pub fn build_runner_command(inv: RunnerInvocation, args: &[String]) -> Command {
     let mut cmd = match inv {
         RunnerInvocation::Binary(bin) => Command::new(bin),
         RunnerInvocation::CargoManifest(manifest) => {
@@ -65,7 +56,22 @@ pub fn run_cli(args: &[String], stderr: &mut dyn Write) -> i32 {
             c
         }
     };
-    match cmd.args(args).status() {
+    cmd.args(args);
+    cmd
+}
+
+pub fn run_cli(args: &[String], stderr: &mut dyn Write) -> i32 {
+    let env_bin = env::var(JOURNEY_RUNNER_BIN_ENV).ok();
+    let (exe, cwd) = (env::current_exe().ok(), env::current_dir().ok());
+    let inv = match resolve_runner_invocation(env_bin.as_deref(), exe.as_deref(), cwd.as_deref()) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = writeln!(stderr, "ERROR: {err}");
+            return 2;
+        }
+    };
+    let mut cmd = build_runner_command(inv, args);
+    match cmd.status() {
         Ok(st) => st.code().unwrap_or(1),
         Err(err) => {
             let _ = writeln!(stderr, "ERROR: launch af-journey-runner: {err}");
@@ -95,6 +101,50 @@ mod tests {
         fs::write(&sib, "stub").expect("stub");
         let got_s = resolve_runner_invocation(None, Some(&dir.join("af-desk-tools")), Some(&dir));
         assert_eq!(got_s.expect("s"), RunnerInvocation::Binary(sib));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cli_forwards_state_model_and_build_replay_args_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = env::temp_dir().join(format!("af-tools-j-fwd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let log_path = dir.join("argv.log");
+        let stub = dir.join("fake-runner");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+            log_path.display()
+        );
+        fs::write(&stub, script).expect("write stub");
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let inv = resolve_runner_invocation(Some(&stub.display().to_string()), None, Some(&dir))
+            .expect("resolve");
+        assert_eq!(inv, RunnerInvocation::Binary(stub.clone()));
+
+        let forwarded: Vec<String> = [
+            "state-model",
+            "--seed",
+            "0x855",
+            "--surface",
+            "android",
+            "--provider",
+            "agy",
+            "--class-b-off",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let status = build_runner_command(inv, &forwarded)
+            .status()
+            .expect("spawn stub");
+        assert!(status.success());
+        let recorded = fs::read_to_string(&log_path).expect("read log");
+        let lines: Vec<String> = recorded.lines().map(str::to_owned).collect();
+        assert_eq!(lines, forwarded);
         let _ = fs::remove_dir_all(&dir);
     }
 }

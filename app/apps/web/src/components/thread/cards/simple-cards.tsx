@@ -12,12 +12,17 @@ import {
   OctagonX,
   RotateCcw,
 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { copyWithFeedback } from "@/lib/copy";
 import { useI18n } from "@/lib/i18n";
+import {
+  createOfflineApiError,
+  isClientDisconnected,
+  offlineActionErrorMessage,
+} from "@/lib/offline-guard";
 import { useSession, useSetupStatus } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useSetupFixStore } from "@/stores/setup-fix";
@@ -158,10 +163,31 @@ function SignInButton({ sessionId }: { sessionId: string }) {
 /** Inline error with a retry when the provider says it may succeed. */
 export function ErrorCard({ item, sessionId }: { item: ItemOf<"error">; sessionId: string }) {
   const client = useClient();
+  const { lang, t } = useI18n();
+  const retryInFlightRef = useRef(false);
   const retry = useMutation({
-    mutationFn: () =>
-      client.sendMessage(sessionId, { text: "Please retry the last step." }, "send"),
+    networkMode: "always",
+    retry: false,
+    mutationFn: () => {
+      if (isClientDisconnected()) {
+        return Promise.reject(createOfflineApiError(lang));
+      }
+      return client.sendMessage(sessionId, { text: "Please retry the last step." }, "send");
+    },
+    onError: (e) => toast.error(t("role.sendError"), { description: e.message }),
+    onSettled: () => {
+      retryInFlightRef.current = false;
+    },
   });
+  const handleRetry = () => {
+    if (retryInFlightRef.current || retry.isPending) return;
+    if (isClientDisconnected()) {
+      toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
+      return;
+    }
+    retryInFlightRef.current = true;
+    retry.mutate();
+  };
   return (
     <div className="rounded-xl border border-status-failed/30 bg-status-failed/[0.06] px-3.5 py-3">
       <div className="flex items-start gap-2.5">
@@ -176,12 +202,7 @@ export function ErrorCard({ item, sessionId }: { item: ItemOf<"error">; sessionI
         </div>
         {item.error.code === "auth_required" && <SignInButton sessionId={sessionId} />}
         {item.error.retryable && (
-          <Button
-            size="xs"
-            variant="outline"
-            onClick={() => retry.mutate()}
-            disabled={retry.isPending}
-          >
+          <Button size="xs" variant="outline" onClick={handleRetry} disabled={retry.isPending}>
             <RotateCcw /> Retry
           </Button>
         )}

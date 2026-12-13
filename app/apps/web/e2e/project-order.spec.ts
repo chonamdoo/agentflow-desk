@@ -68,8 +68,8 @@ test("pin a project, reorder by drag, and keep the order after a reload", async 
   await page.goto(new URL("/", server.url).href);
 
   const sidebar = page.locator("aside").first();
-  const projects = sidebar.getByRole("region", { name: "Projects", exact: true });
-  const pinned = sidebar.getByRole("region", { name: "Pinned projects" });
+  const projects = sidebar.getByRole("region", { name: /^(Projects|프로젝트)$/ });
+  const pinned = sidebar.getByRole("region", { name: /^(Pinned projects|고정된 프로젝트)$/ });
   const head = (id: string) => sidebar.locator(`[data-project-id="${id}"] > div`).first();
   const ours = async (group: Locator) =>
     (await rowIds(group)).filter((id) => [alpha, beta, gamma].includes(id));
@@ -140,7 +140,7 @@ test("AF registration defines the project order and an empty registry hides SQLi
 
   await page.goto(server.url);
   const sidebar = page.locator("aside").first();
-  const projects = sidebar.getByRole("region", { name: "Projects", exact: true });
+  const projects = sidebar.getByRole("region", { name: /^(Projects|프로젝트)$/ });
   await expect.poll(() => rowIds(projects)).toEqual(registered);
   await expect(sidebar.locator(`[data-project-id="${legacy.id}"]`)).toHaveCount(0);
   const listIds = async () =>

@@ -18,6 +18,7 @@ export interface E2eServer {
   userHome: string;
   /** A fresh git repo the tests add as a project. */
   repo: string;
+  restart(): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -69,9 +70,7 @@ export interface E2eServerOptions {
  * Start a real server + runner on a free port with an isolated `CODEDEN_HOME`, the Fake
  * provider on and the real adapters off (unless `builtin`). Resolves once it is listening.
  */
-export async function startE2eServer(
-  opts: E2eServerOptions = {},
-): Promise<E2eServer & { restart(): Promise<void> }> {
+export async function startE2eServer(opts: E2eServerOptions = {}): Promise<E2eServer> {
   const seamBin = opts.useAfStub === false ? process.env.AF_SEAM_BIN : undefined;
   if (opts.useAfStub === false && (!seamBin || !isAbsolute(seamBin))) {
     throw new Error("Real AF E2E requires an absolute AF_SEAM_BIN");
@@ -123,7 +122,7 @@ exec ${script} "$@"
   };
   const env = opts.env ? opts.env(base, baseEnv) : baseEnv;
   const repo = makeTempRepo(base, seamBin ? env : undefined);
-  async function boot() {
+  async function boot(port: string) {
     const child: ChildProcess = spawn(
       process.execPath,
       [
@@ -135,7 +134,7 @@ exec ${script} "$@"
         "--user-home",
         userHome,
         "--port",
-        "0",
+        port,
         "--exit-with-stdin",
         ...(opts.builtin ? ["--builtin"] : []),
         ...(opts.pinPath ? ["--no-path-refresh"] : []),
@@ -196,8 +195,8 @@ exec ${script} "$@"
       },
     };
   }
-  let current = await boot();
-  const server = {
+  let current = await boot("0");
+  const server: E2eServer = {
     ...current.ready,
     home,
     userHome,
@@ -205,8 +204,9 @@ exec ${script} "$@"
     afStateDir,
     afBin,
     async restart() {
+      const port = new URL(current.ready.url).port;
       await current.shutdown();
-      current = await boot();
+      current = await boot(port);
       Object.assign(server, current.ready);
     },
     async stop() {

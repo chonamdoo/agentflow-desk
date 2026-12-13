@@ -289,9 +289,26 @@ class HostConnectionRepositoryImpl internal constructor(
         val health = runCatching { unauthenticatedApiService.probeHealth("$cleanBase/api/health").body() }.getOrNull()
         return HostPreview(
             environmentId = env?.environmentId?.takeIf { it.isNotBlank() },
-            serverVersion = (env?.serverVersion?.takeIf { it.isNotBlank() } ?: health?.version?.takeIf { it.isNotBlank() }),
+            serverVersion = resolvePreviewServerVersion(
+                healthVersion = health?.version,
+                envVersion = env?.version,
+                envServerVersion = env?.serverVersion,
+            ),
             afVersion = env?.afVersion?.takeIf { it.isNotBlank() },
         )
+    }
+
+    internal companion object {
+        private const val PLACEHOLDER_CRATE_VERSION = "0.1.0"
+
+        internal fun resolvePreviewServerVersion(
+            healthVersion: String?,
+            envVersion: String?,
+            envServerVersion: String?,
+        ): String? =
+            healthVersion?.trim()?.takeIf { it.isNotEmpty() }
+                ?: envVersion?.trim()?.takeIf { it.isNotEmpty() }
+                ?: envServerVersion?.trim()?.takeIf { it.isNotEmpty() && it != PLACEHOLDER_CRATE_VERSION }
     }
 
     override suspend fun activeBearerToken(): String? {

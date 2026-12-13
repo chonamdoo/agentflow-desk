@@ -158,6 +158,8 @@ SERVER_TEST_TARGETS=(
   "af_start_model_selection"
   "usage_af_run_breakdown_e2e"
   "provider_cli_update_e2e"
+  "c51_todo_subagent_lifecycle"
+  "fork_started_by_contract_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(

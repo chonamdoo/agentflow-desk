@@ -24,7 +24,8 @@ use crate::config::{
 };
 use crate::host_adopt::{
     AdoptGlobalHold, AdoptRestoredHostOptions, AdoptRestoredHostResult, HostAdoptError,
-    QaAdoptSanitizationReport, adopt_restored_host, resolve_adopt_lock_home,
+    OfflineBackupRestoreOptions, QaAdoptSanitizationReport, adopt_restored_host,
+    resolve_adopt_lock_home, restore_backup_offline,
 };
 use crate::lock::is_pid_alive;
 use crate::routes_batch2::af_cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
@@ -43,7 +44,7 @@ const HOSTCTL_TIMEOUT: Duration = Duration::from_secs(30);
 
 const ROOT_HELP: &str = "\
 Usage:
-  af-desk-host host <status|resume|adopt> [options]
+  af-desk-host host <status|resume|adopt|restore> [options]
   af-desk-host session issue [options]
 
 Run \"af-desk-host host help\" or \"af-desk-host session help\" for details.
@@ -55,11 +56,13 @@ Usage:
   af-desk-host host resume [--json] [--home <dir>] [--mode-file <path>]
   af-desk-host host adopt --original-retired <instanceId> [--json] [--home <dir>] [--lock-home <dir>]
   af-desk-host host adopt --commit [--json] [--home <dir>] [--lock-home <dir>]
+  af-desk-host host restore --backup <fileName|path> [--json] [--home <dir>] [--lock-home <dir>]
 
 Options:
   --json                         Print JSON output
   --commit                       Finalize adoption (sanitize DB, reissue tokens, transition to boot-hold)
   --original-retired <id>        Record retired original instance ID before entering adopting mode
+  --backup <fileName|path>       Backup file name under <home>/backups or explicit SQLite backup path
   --mode-file <path>             Override host mode file path (default /run/afdesk/mode)
   --hostctl <path>               Override afdesk-hostctl binary path
   --url <baseUrl>                Override local loopback AgentFlow server URL
@@ -198,6 +201,7 @@ struct ParsedArgs {
     json: bool,
     commit: bool,
     original_retired: Option<String>,
+    backup: Option<String>,
     mode_file: Option<PathBuf>,
     hostctl_bin: Option<String>,
     url: Option<String>,
@@ -267,6 +271,13 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             "--commit" => parsed.commit = true,
             "--original-retired" => {
                 parsed.original_retired = Some(next_flag_value(args, &mut idx, arg)?);
+            }
+            "--backup" => {
+                let raw = next_flag_value(args, &mut idx, arg)?;
+                if raw.trim().is_empty() {
+                    return Err("Missing value for --backup.".to_string());
+                }
+                parsed.backup = Some(raw);
             }
             "--mode-file" => {
                 parsed.mode_file = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?));
@@ -729,6 +740,7 @@ async fn handle_host_command(
         "status" => host_status_command(home, parsed, deps).await,
         "resume" => host_resume_command(home, parsed, deps).await,
         "adopt" => host_adopt_command(home, parsed, deps).await,
+        "restore" => host_restore_command(home, parsed, deps).await,
         other => CliOutput::err(
             2,
             format!("Unknown host subcommand \"{other}\".\n\n{HOST_HELP}"),
@@ -1387,6 +1399,71 @@ async fn host_adopt_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) ->
             "Run \"af-desk-host host resume\" when ready to start normal operation."
         );
         s
+    };
+    CliOutput::ok(out)
+}
+
+async fn host_restore_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) -> CliOutput {
+    let Some(raw_backup) = parsed
+        .backup
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return CliOutput::err(
+            2,
+            format!("Missing required --backup <fileName|path> option.\n\n{HOST_HELP}"),
+        );
+    };
+    let lock_home = resolve_adopt_lock_home(parsed.lock_home.as_deref(), home);
+    if let Some(reason) = find_active_server_for_adopt(home, &lock_home, deps).await {
+        return CliOutput::err(
+            1,
+            format!("Cannot restore backup while Desk server is active: {reason}"),
+        );
+    }
+
+    let backup_path = if !raw_backup.contains('/')
+        && !raw_backup.contains('\\')
+        && Path::new(raw_backup).components().count() == 1
+    {
+        home.join("backups").join(raw_backup)
+    } else {
+        PathBuf::from(raw_backup)
+    };
+
+    let mut opts = OfflineBackupRestoreOptions::new(home.to_path_buf(), backup_path);
+    opts.lock_home = Some(lock_home);
+
+    let result = match restore_backup_offline(opts) {
+        Ok(res) => res,
+        Err(err) => {
+            return CliOutput::err(
+                1,
+                format!(
+                    "Host restore failed ({}): {}",
+                    err.code.as_str(),
+                    err.message
+                ),
+            );
+        }
+    };
+
+    let out = if parsed.json {
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string())
+        )
+    } else {
+        format!(
+            "Offline backup restore committed to \"{}\"; preserved {} tombstone(s), purged {} revoked note(s), cleared {} projected MEMORY.md file(s).\n",
+            result.db_path.display(),
+            result.memory_tombstone_sanitization.preserved_tombstones,
+            result.memory_tombstone_sanitization.purged_memory_notes,
+            result
+                .memory_tombstone_sanitization
+                .cleared_projected_memory_files
+        )
     };
     CliOutput::ok(out)
 }

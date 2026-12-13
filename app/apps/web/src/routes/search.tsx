@@ -1,4 +1,4 @@
-import type { Role, TranscriptSearchHit } from "@codeden/contracts";
+import { type Role, searchTerms, type TranscriptSearchHit } from "@codeden/contracts";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Loader2, SearchX, TextSearch } from "lucide-react";
 import type * as React from "react";
@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import { EmptyState, Hotkey } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { SnippetText } from "@/components/search/snippet-text";
+import { UnauthorizedScreen } from "@/components/shell/unauthorized";
 import { FilterChip } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -22,7 +23,6 @@ import { ago } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useProject, useSession, useSnapshotData } from "@/lib/queries";
 import {
-  canSearchTranscripts,
   hitKindLabel,
   hitLinkSearch,
   roleBadge,
@@ -63,7 +63,7 @@ function HitBadge({ children }: { children: string }) {
   );
 }
 
-function HitRow({ hit }: { hit: TranscriptSearchHit }) {
+function HitRow({ hit, terms }: { hit: TranscriptSearchHit; terms: string[] }) {
   const session = useSession(hit.sessionId);
   const project = useProject(session?.projectId);
   const { t } = useI18n();
@@ -89,15 +89,16 @@ function HitRow({ hit }: { hit: TranscriptSearchHit }) {
         {session?.archivedAt && <HitBadge>{t("search.archived")}</HitBadge>}
         <span
           className="ml-auto shrink-0 pl-2 font-mono text-3xs text-muted-foreground tabular-nums"
-          title={hit.ts}
+          title={hit.createdAt}
         >
-          {ago(hit.ts)}
+          {ago(hit.createdAt)}
         </span>
       </div>
       <div className="mt-2 flex min-w-0 items-center gap-2.5 text-2xs leading-relaxed">
         <span className="chip shrink-0 font-mono text-3xs uppercase">{locationLabel}</span>
         <SnippetText
-          parts={hit.snippet}
+          text={hit.snippet}
+          terms={terms}
           className="line-clamp-2 font-mono text-2xs text-muted-foreground"
         />
       </div>
@@ -107,14 +108,15 @@ function HitRow({ hit }: { hit: TranscriptSearchHit }) {
 
 function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }) {
   const { t } = useI18n();
-  const { hits, query, error, searching, hasMore, loadingMore, loadMore } =
+  const { hits, query, error, offline, unauthorized, searching, hasMore, loadingMore, loadMore } =
     useTranscriptSearchPages(q, { ...filters, limit: PAGE });
-  const [locationState, setLocationState] = useState<{ q: string; value: string }>({
-    q,
+  const scopeKey = `${q}\0${filters.projectId ?? ""}\0${filters.role ?? ""}\0${filters.includeArchived === false ? "0" : "1"}`;
+  const [locationState, setLocationState] = useState<{ scopeKey: string; value: string }>({
+    scopeKey,
     value: ALL,
   });
-  const locationFilter = locationState.q === q ? locationState.value : ALL;
-  const setLocationFilter = (value: string) => setLocationState({ q, value });
+  const locationFilter = locationState.scopeKey === scopeKey ? locationState.value : ALL;
+  const setLocationFilter = (value: string) => setLocationState({ scopeKey, value });
 
   if (!q.trim()) {
     return (
@@ -135,12 +137,9 @@ function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }
       </div>
     );
   }
-  if (!canSearchTranscripts(q)) {
-    return (
-      <EmptyState icon={<TextSearch />} title={t("search.keepTypingTitle")} className="py-16">
-        {t("search.keepTypingBody")}
-      </EmptyState>
-    );
+  if (unauthorized) return <UnauthorizedScreen />;
+  if (offline) {
+    return <EmptyState icon={<SearchX />} title={t("ambient.offline")} className="py-16" />;
   }
   if (error) {
     return (
@@ -179,6 +178,7 @@ function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }
   }
   const activeLocation =
     locationFilter !== ALL && locationCounts.has(locationFilter) ? locationFilter : ALL;
+  const terms = searchTerms(query);
   const visibleHits =
     activeLocation === ALL ? hits : hits.filter((hit) => hitKindLabel(hit) === activeLocation);
 
@@ -205,12 +205,17 @@ function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }
       )}
       <div data-testid="search-results-list" className="lst">
         {visibleHits.map((hit) => (
-          <HitRow key={`${hit.sessionId}:${hit.itemId}`} hit={hit} />
+          <HitRow key={`${hit.sessionId}:${hit.itemId}`} hit={hit} terms={terms} />
         ))}
       </div>
       {hasMore && (
         <div className="flex justify-center pt-4">
-          <Button variant="outline" size="sm" onClick={loadMore} disabled={loadingMore}>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={loadMore}
+            disabled={loadingMore || searching}
+          >
             {loadingMore && <Loader2 className="animate-spin" />}
             {hits.length === 0 ? t("search.olderTranscripts") : t("search.loadMore")}
           </Button>
@@ -332,7 +337,7 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
               navigate({ to: "/search", search: toSearch(q, next), replace: true })
             }
           />
-          <Results q={q} filters={filters} />
+          {q === text.trim() && <Results q={q} filters={filters} />}
         </div>
       </div>
     </>

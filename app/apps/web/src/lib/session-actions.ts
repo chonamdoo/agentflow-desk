@@ -8,11 +8,17 @@ import {
 } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useRouter } from "@tanstack/react-router";
+import { useRef } from "react";
 import { toast } from "sonner";
 import { useUiStore } from "@/stores/ui";
 import { useClient } from "./api";
 import { copyWithFeedback, notifyCopyFailed } from "./copy";
 import { saveJson, saveMarkdown } from "./download";
+import {
+  createOfflineApiError,
+  isClientDisconnected,
+  offlineActionErrorMessage,
+} from "./offline-guard";
 import { platform } from "./platform";
 import { snapshotKey, useProject, useSnapshotData } from "./queries";
 import {
@@ -212,8 +218,16 @@ export function useSessionActions(session: Session) {
   const router = useRouter({ warn: false });
   const onError = (error: unknown) => toast.error(message(error));
 
+  const stopInFlightRef = useRef(false);
   const stop = useMutation({
-    mutationFn: () => client.stopSession(session.id),
+    networkMode: "always",
+    retry: false,
+    mutationFn: () => {
+      if (isClientDisconnected()) {
+        return Promise.reject(createOfflineApiError());
+      }
+      return client.stopSession(session.id);
+    },
     onSuccess: (result) => {
       if (result === "pending") {
         void queryClient.refetchQueries({ queryKey: snapshotKey });
@@ -223,6 +237,9 @@ export function useSessionActions(session: Session) {
       toast("Session stopped");
     },
     onError,
+    onSettled: () => {
+      stopInFlightRef.current = false;
+    },
   });
   const unarchive = useMutation({
     mutationFn: () => client.unarchiveSession(session.id),
@@ -355,7 +372,15 @@ export function useSessionActions(session: Session) {
       });
     },
     canStop: canStop(session),
-    stop: () => stop.mutate(),
+    stop: () => {
+      if (stopInFlightRef.current || stop.isPending) return;
+      if (isClientDisconnected()) {
+        toast.error(offlineActionErrorMessage());
+        return;
+      }
+      stopInFlightRef.current = true;
+      stop.mutate();
+    },
     archived: Boolean(session.archivedAt),
     archive: () => archive.mutate(false),
     unarchive: () => unarchive.mutate(),

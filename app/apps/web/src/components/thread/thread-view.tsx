@@ -2,7 +2,8 @@ import type { FollowupSuggestion, ItemOf, UserInputInit } from "@codeden/contrac
 import { useMutation } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { MessageCircleQuestion, Sparkles, X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
 import { SessionComposer } from "@/components/composer/composer";
 import type { HomeProjectInterceptDecision } from "@/components/orchestration/home-project-request-controller";
@@ -10,6 +11,12 @@ import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/s
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
+import {
+  createOfflineApiError,
+  isClientDisconnected,
+  offlineActionErrorMessage,
+} from "@/lib/offline-guard";
 import {
   useEarlierTurns,
   useProjectArchived,
@@ -41,11 +48,24 @@ function FollowupChips({
   onSent?: () => void;
 }) {
   const client = useClient();
+  const { lang, t } = useI18n();
   const sendOnClick = useSnapshotData((s) => s.settings.followups.sendOnClick, false);
   const setText = useComposerStore((s) => s.setText);
   const focus = useComposerStore((s) => s.focus);
+  const sendInFlightRef = useRef(false);
   const send = useMutation({
-    mutationFn: (prompt: string) => client.sendMessage(sessionId, { text: prompt }, "send"),
+    networkMode: "always",
+    retry: false,
+    mutationFn: (prompt: string) => {
+      if (isClientDisconnected()) {
+        return Promise.reject(createOfflineApiError(lang));
+      }
+      return client.sendMessage(sessionId, { text: prompt }, "send");
+    },
+    onError: (e) => toast.error(t("role.sendError"), { description: e.message }),
+    onSettled: () => {
+      sendInFlightRef.current = false;
+    },
   });
   return (
     <div className="mx-auto flex w-full max-w-[46rem] flex-wrap items-center gap-1.5 px-6 pb-2">
@@ -55,8 +75,15 @@ function FollowupChips({
           key={s.prompt}
           type="button"
           title={s.prompt}
+          disabled={sendOnClick && send.isPending}
           onClick={() => {
             if (sendOnClick) {
+              if (sendInFlightRef.current || send.isPending) return;
+              if (isClientDisconnected()) {
+                toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
+                return;
+              }
+              sendInFlightRef.current = true;
               onSent?.();
               send.mutate(s.prompt);
             } else {
