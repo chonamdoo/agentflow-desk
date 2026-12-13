@@ -142,7 +142,10 @@ fun BriefingScreen(
     val sessionId = state.sessionId
         ?: (contentState as? HomeContentState.Loaded)?.snapshot?.orchestratorSessionId
     val isConnected = contentState != HomeContentState.Unpaired && contentState !is HomeContentState.AuthExpired
-    val writable = contentState is HomeContentState.Loaded && home.errorMessage == null &&
+    val hostOffline = home.isHostOffline ||
+        state.connectionLost ||
+        (state.resultIsError && HomeBriefingHelpers.isConnectivityError(state.resultMessage))
+    val writable = contentState is HomeContentState.Loaded && !hostOffline &&
         MobileScope.isMobileOwner(activeScope) && MobileScope.isMobileOwner(home.activeHost?.scope)
     val targetAvailable = state.selectedProjectId == null || projects.any { it.projectId == state.selectedProjectId }
     val canSend = writable && targetAvailable && BriefingReducer.canSend(state, sessionId)
@@ -151,6 +154,7 @@ fun BriefingScreen(
         estopActive = estopActive,
         pendingConfirmCount = pendingConfirmCount,
         hostStatus = hostStatus,
+        isOffline = hostOffline,
     )
     val heroStatusPill = HomeBriefingHelpers.resolveHeroStatusPill(
         contentState = contentState,
@@ -158,6 +162,7 @@ fun BriefingScreen(
         pendingConfirmCount = pendingConfirmCount,
         pendingQaCount = pendingQaCount,
         hostStatus = hostStatus,
+        isOffline = hostOffline,
     )
     val attentionSection = HomeBriefingHelpers.buildAttentionSection(
         contentState = contentState,

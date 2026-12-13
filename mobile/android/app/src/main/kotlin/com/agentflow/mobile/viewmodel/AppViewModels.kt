@@ -58,6 +58,8 @@ import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.HomeProjectCandidate
 import com.agentflow.mobile.core.model.HomeProjectRequestInput
+import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
+import java.io.IOException
 import com.agentflow.mobile.core.model.HomeProjectRequestResult
 import com.agentflow.mobile.core.model.HomeProjectRequestUiState
 import com.agentflow.mobile.core.model.IncidentOverview
@@ -96,7 +98,12 @@ import com.agentflow.mobile.core.agui.AgUiEventParser
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.model.ApprovalDecision
+import com.agentflow.mobile.core.model.ApprovalFeedState
+import com.agentflow.mobile.core.model.ApprovalLifecycleState
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
+import com.agentflow.mobile.core.model.ApprovalScreenReadState
+import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
+import com.agentflow.mobile.domain.approval.ApprovalFeedStateStore
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.BotSummary
@@ -130,6 +137,8 @@ import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.HostSessionKey
+import com.agentflow.mobile.core.model.toSessionKey
 import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
@@ -179,7 +188,9 @@ class HomeViewModel internal constructor(
             val quiet = prefs.isQuietNow(LocalTime.now())
             val allowAlerts = prefs.notificationsEnabled && !quiet
             if (allowAlerts) notifier.update(snapshot.boardCards) else notifier.clear()
-            alertNewApprovals(snapshot.approvals, allowAlerts, devicePrefs, approvalNotifier)
+            if (snapshot.isApprovalFeedAuthoritative) {
+                alertNewApprovals(snapshot.approvals, allowAlerts, devicePrefs, approvalNotifier)
+            }
         },
         onClearAlerts = notifier::clear,
         onSyncPush = { pushRegistrar.sync() },
@@ -217,6 +228,7 @@ class HomeViewModel internal constructor(
                         isLoading = false,
                         errorMessage = null,
                         authExpired = false,
+                        connectionLost = false,
                     )
                     onClearAlerts()
                     return@collect
@@ -328,13 +340,65 @@ class HomeViewModel internal constructor(
 @HiltViewModel
 class InboxViewModel @Inject constructor(
     private val resolveApproval: ResolveApprovalUseCase,
+    private val approvalFeedStore: ApprovalFeedStateStore,
+    private val dispatchLedger: ApprovalDispatchLedger,
+    private val hostRepository: HostConnectionRepository,
+    private val sessionExpiry: SessionExpiry,
 ) : ViewModel() {
 
-    private val mutableState = MutableStateFlow(InboxUiState())
+    private val mutableState = MutableStateFlow(
+        InboxUiState(readState = ApprovalScreenReadState.Loading),
+    )
     val state: StateFlow<InboxUiState> = mutableState.asStateFlow()
 
     private val effectChannel = Channel<InboxUiEffect>(Channel.BUFFERED)
     val effects: Flow<InboxUiEffect> = effectChannel.receiveAsFlow()
+
+    private var lastSessionKey: HostSessionKey? = null
+
+    init {
+        viewModelScope.launch {
+            combine(
+                hostRepository.activeProfile,
+                sessionExpiry.epochs,
+                approvalFeedStore.state,
+            ) { host, epochs, storedEntry ->
+                Triple(host, epochs, storedEntry)
+            }.collect { (host, epochs, storedEntry) ->
+                val currentKey = host?.toSessionKey()
+                val sessionChanged = lastSessionKey != null && currentKey != lastSessionKey
+                lastSessionKey = currentKey
+                val matchedFeed = storedEntry
+                    ?.takeIf { currentKey != null && it.sessionKey == currentKey }
+                    ?.feedState
+                val nextReadState = when {
+                    host == null -> ApprovalScreenReadState.Disconnected
+                    epochs[host.id] == host.pairedAtEpochMs -> ApprovalScreenReadState.AuthExpired
+                    matchedFeed == null -> ApprovalScreenReadState.Loading
+                    matchedFeed is ApprovalFeedState.Error -> ApprovalScreenReadState.Error(
+                        kind = matchedFeed.kind,
+                        message = matchedFeed.message,
+                        httpStatus = matchedFeed.httpStatus,
+                    )
+                    else -> ApprovalScreenReadState.Authoritative
+                }
+                if (sessionChanged) {
+                    dispatchLedger.reset()
+                    dispatch(InboxUiIntent.HostSessionReset(nextReadState))
+                } else {
+                    dispatch(InboxUiIntent.FeedReadStateChanged(nextReadState))
+                }
+            }
+        }
+        viewModelScope.launch {
+            dispatchLedger.state.collect { snapshot ->
+                val terminalIds = snapshot.states
+                    .filterValues { it == ApprovalLifecycleState.TERMINAL_CONFLICT }
+                    .keys
+                dispatch(InboxUiIntent.DispatchMetricsChanged(snapshot.metrics, terminalIds))
+            }
+        }
+    }
 
     fun dispatch(intent: InboxUiIntent) {
         val reduction = InboxReducer.reduce(mutableState.value, intent)
@@ -1485,6 +1549,7 @@ class ConnectionViewModel @Inject constructor(
     val effects: Flow<ConnectionUiEffect> = effectChannel.receiveAsFlow()
 
     private var lastAutoProbedHostUrl: String? = null
+    private var previewJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -1513,10 +1578,20 @@ class ConnectionViewModel @Inject constructor(
         mutableState.value = reduction.state
         reduction.effects.forEach { effectChannel.trySend(it) }
         val url = reduction.state.pendingPairingConfirmation?.payload?.primaryBaseUrl
-        if (url != null && url != previousUrl) {
-            viewModelScope.launch {
+        if (url == null) {
+            previewJob?.cancel()
+            previewJob = null
+            return
+        }
+        val shouldLoadPreview = intent !is ConnectionUiIntent.HostPreviewLoaded &&
+            (url != previousUrl || intent is ConnectionUiIntent.IncomingPairingDeepLink)
+        if (shouldLoadPreview) {
+            previewJob?.cancel()
+            previewJob = viewModelScope.launch {
                 val preview = hostRepository.previewHost(url)
-                dispatch(ConnectionUiIntent.HostPreviewLoaded(preview))
+                if (mutableState.value.pendingPairingConfirmation?.payload?.primaryBaseUrl == url) {
+                    dispatch(ConnectionUiIntent.HostPreviewLoaded(preview))
+                }
             }
         }
     }
@@ -2152,7 +2227,9 @@ class BriefingViewModel internal constructor(
                     val latest = mutableState.value
                     if (activeSendId != sendId) return@onFailure
                     activeSendId = null
-                    mutableState.value = BriefingReducer.failed(latest, error.message ?: "지시 전송 실패")
+                    val message = error.message ?: "지시 전송 실패"
+                    val isOfflineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
+                    mutableState.value = BriefingReducer.failed(latest, message, connectionLost = isOfflineError)
                 }
         }
     }
@@ -2229,10 +2306,13 @@ class BriefingViewModel internal constructor(
                     loadSessionInternal(session.sessionId, forcePoll = session.isActiveTurn)
                 }
                 .onFailure { error ->
+                    if (error is kotlinx.coroutines.CancellationException) throw error
                     if (!isVisible || !isConnected) return@onFailure
+                    val isOfflineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
                     mutableState.value = BriefingReducer.failed(
                         mutableState.value,
                         error.message ?: "홈 대화를 불러오지 못했습니다",
+                        connectionLost = isOfflineError,
                     )
                 }
         }
@@ -2260,10 +2340,12 @@ class BriefingViewModel internal constructor(
                 .onFailure { error ->
                     if (error is kotlinx.coroutines.CancellationException) throw error
                     if (requestGeneration != loadGeneration || !isVisible || !isConnected) return@onFailure
+                    val isOfflineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
                     mutableState.value = mutableState.value.copy(
                         isLoading = false,
                         resultMessage = error.message ?: "홈 대화를 불러오지 못했습니다",
                         resultIsError = true,
+                        connectionLost = isOfflineError,
                     )
                     ensurePolling(sessionId, forceActive = forcePoll)
                 }

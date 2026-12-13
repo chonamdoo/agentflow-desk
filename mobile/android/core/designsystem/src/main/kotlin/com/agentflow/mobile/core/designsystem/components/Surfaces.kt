@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -25,7 +26,9 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -106,12 +109,7 @@ fun ScreenTitle(text: String, modifier: Modifier = Modifier, subtitle: String? =
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
         Text(
             text = text,
-            style = MaterialTheme.typography.displaySmall.copy(
-                fontSize = 27.sp,
-                lineHeight = 33.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.75).sp,
-            ),
+            style = MaterialTheme.typography.displaySmall,
             color = tokens.fg,
         )
         if (subtitle != null) {
@@ -127,10 +125,14 @@ fun BackHeader(
     modifier: Modifier = Modifier,
     label: String = "뒤로",
     trailing: (@Composable () -> Unit)? = null,
+    title: String? = null,
+    subtitle: String? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     Row(
-        modifier = modifier.fillMaxWidth().heightIn(min = 48.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 62.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -138,14 +140,58 @@ fun BackHeader(
             modifier = Modifier
                 .heightIn(min = 48.dp)
                 .clickable(role = Role.Button, onClick = onBack)
-                .padding(end = AgentFlowSpacing.s4u),
+                .padding(end = AgentFlowSpacing.s3u),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Icon(DsIcons.Back, contentDescription = null, tint = tokens.fg2, modifier = Modifier.size(22.dp))
-            Text(label, style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(tokens.s1, CircleShape)
+                    .border(1.dp, tokens.line, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    DsIcons.Back,
+                    contentDescription = if (title != null) label else null,
+                    tint = tokens.fg2,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+            if (title == null) {
+                Text(label, style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
+            }
         }
-        trailing?.invoke()
+        if (title != null) {
+            Column(
+                modifier = Modifier.weight(1f),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = tokens.fg,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+        if (trailing != null) {
+            trailing()
+        } else if (title != null) {
+            Spacer(modifier = Modifier.width(56.dp))
+        }
     }
 }
 
@@ -158,18 +204,15 @@ fun TextAction(label: String, onClick: () -> Unit, modifier: Modifier = Modifier
             .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = AgentFlowSpacing.s2u),
         contentAlignment = Alignment.Center,
-    ) { Text(label, style = MaterialTheme.typography.titleMedium, color = AgentFlowTokens.colors.fg) }
+    ) { Text(label, style = MaterialTheme.typography.labelLarge, color = AgentFlowTokens.colors.accent) }
 }
 
 @Composable
 fun SectionLabel(text: String, modifier: Modifier = Modifier) {
     Text(
         text = text,
-        style = MaterialTheme.typography.labelMedium.copy(
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 0.8.sp,
-        ),
-        color = AgentFlowTokens.colors.fg4,
+        style = MaterialTheme.typography.labelLarge,
+        color = AgentFlowTokens.colors.fg3,
         modifier = modifier.padding(top = AgentFlowSpacing.s2u),
     )
 }
@@ -184,7 +227,7 @@ fun DsCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
-    val shape = RoundedCornerShape(AgentFlowRadius.lg)
+    val shape = RoundedCornerShape(AgentFlowRadius.xl)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val scaleState = animateFloatAsState(
@@ -195,16 +238,16 @@ fun DsCard(
     val elevationState = animateDpAsState(
         targetValue = when {
             onClick != null && pressed -> 1.dp
-            selected -> 6.dp
-            else -> 2.dp
+            selected -> 4.dp
+            else -> 1.dp
         },
         animationSpec = AgentFlowMotion.springSpec(),
         label = "card-elevation",
     )
     val bgColor = if (selected) tokens.s2 else tokens.s1
     val highlight = if (selected) tokens.hl2 else tokens.hl
-    val borderColor = borderColorOverride ?: if (selected) tokens.fg.copy(alpha = 0.30f) else tokens.line
-    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.55f) else Color(0xFF12151B).copy(alpha = 0.14f)
+    val borderColor = borderColorOverride ?: if (selected) tokens.accent.copy(alpha = 0.55f) else tokens.line
+    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.45f) else tokens.fg.copy(alpha = 0.08f)
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -287,7 +330,7 @@ fun NoticeBox(
         NoticeTone.WARN -> tokens.needs
         NoticeTone.INFO -> tokens.fg2
     }
-    val shape = RoundedCornerShape(AgentFlowRadius.lg)
+    val shape = RoundedCornerShape(AgentFlowRadius.xl)
     val fillAlpha = when (tone) {
         NoticeTone.DANGER -> 0.11f
         NoticeTone.WARN -> 0.10f
@@ -301,7 +344,7 @@ fun NoticeBox(
         Modifier.drawBehind {
             drawRoundRect(
                 color = tokens.fg.copy(alpha = 0.26f),
-                cornerRadius = CornerRadius(AgentFlowRadius.lg.toPx(), AgentFlowRadius.lg.toPx()),
+                cornerRadius = CornerRadius(AgentFlowRadius.xl.toPx(), AgentFlowRadius.xl.toPx()),
                 style = Stroke(width = 1.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)),
             )
         }
@@ -456,9 +499,9 @@ fun DsSwitch(
         modifier = modifier,
         enabled = enabled,
         colors = SwitchDefaults.colors(
-            checkedThumbColor = tokens.emberInk,
-            checkedTrackColor = tokens.ember,
-            checkedBorderColor = tokens.ember,
+            checkedThumbColor = tokens.actionInk,
+            checkedTrackColor = tokens.action,
+            checkedBorderColor = tokens.action,
             uncheckedThumbColor = tokens.fg,
             uncheckedTrackColor = tokens.s3,
             uncheckedBorderColor = tokens.line2,
@@ -592,27 +635,27 @@ fun AgentFlowTabBar(
         exit = fadeOut(tween(100)) + shrinkVertically(shrinkTowards = Alignment.Bottom),
         modifier = modifier.fillMaxWidth(),
     ) {
-        val capsuleShape = RoundedCornerShape(AgentFlowRadius.pill)
-        val containerColor = if (tokens.isDark) tokens.s2 else tokens.s1
-        val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.65f) else Color(0xFF12151B).copy(alpha = 0.16f)
+        val capsuleShape = RoundedCornerShape(AgentFlowRadius.dock)
+        val containerColor = tokens.s1
+        val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.45f) else tokens.fg.copy(alpha = 0.08f)
 
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = AgentFlowSpacing.s5u, vertical = AgentFlowSpacing.s2u),
+                .padding(start = 14.dp, end = 14.dp, top = 0.dp, bottom = 14.dp),
             contentAlignment = Alignment.Center,
         ) {
             Row(
                 modifier = Modifier
                     .widthIn(max = 420.dp)
                     .fillMaxWidth()
-                    .shadow(elevation = 12.dp, shape = capsuleShape, ambientColor = shadowColor, spotColor = shadowColor)
+                    .shadow(elevation = 4.dp, shape = capsuleShape, ambientColor = shadowColor, spotColor = shadowColor)
                     .clip(capsuleShape)
                     .background(containerColor, capsuleShape)
-                    .innerTopHighlight(highlightColor = tokens.hl2, shape = capsuleShape, borderColor = tokens.line2)
-                    .padding(horizontal = 6.dp, vertical = 5.dp),
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    .border(1.dp, tokens.line, capsuleShape)
+                    .padding(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(0.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 tabs.forEachIndexed { index, tab ->
@@ -636,7 +679,7 @@ private fun FloatingDockTabItem(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    val itemShape = RoundedCornerShape(AgentFlowRadius.pill)
+    val itemShape = RoundedCornerShape(AgentFlowRadius.dockTab)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
@@ -644,8 +687,8 @@ private fun FloatingDockTabItem(
         animationSpec = AgentFlowMotion.springSpec(),
         label = "dock-tab-scale",
     )
-    val contentColor = if (selected) tokens.fg else tokens.fg3
-    val indicatorColor = if (selected) tokens.fg.copy(alpha = if (tokens.isDark) 0.14f else 0.09f) else Color.Transparent
+    val contentColor = if (selected) tokens.accentTintInk else tokens.fg3
+    val indicatorColor = if (selected) tokens.accentTint else Color.Transparent
 
     Column(
         modifier = modifier
@@ -653,7 +696,7 @@ private fun FloatingDockTabItem(
                 scaleX = scale
                 scaleY = scale
             }
-            .heightIn(min = 50.dp)
+            .heightIn(min = 54.dp)
             .clip(itemShape)
             .background(indicatorColor, itemShape)
             .semantics { this.selected = selected }
@@ -663,7 +706,7 @@ private fun FloatingDockTabItem(
                 role = Role.Tab,
                 onClick = onClick,
             )
-            .padding(horizontal = 6.dp, vertical = 6.dp),
+            .padding(horizontal = 4.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
     ) {
@@ -683,15 +726,15 @@ private fun FloatingDockTabItem(
                     }
                 },
             ) {
-                Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(21.dp))
+                Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(20.dp))
             }
         } else {
-            Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(21.dp))
+            Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(20.dp))
         }
         Text(
             text = tab.label,
             style = MaterialTheme.typography.labelMedium.copy(
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             ),
             color = contentColor,
             maxLines = 1,
@@ -796,7 +839,7 @@ fun SnackbarSurface(
         SnackbarTone.ERROR -> tokens.failed.copy(alpha = 0.48f)
         SnackbarTone.INFO -> tokens.line2
     }
-    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.65f) else Color(0xFF12151B).copy(alpha = 0.18f)
+    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.50f) else tokens.fg.copy(alpha = 0.12f)
     Row(
         modifier = modifier
             .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u)

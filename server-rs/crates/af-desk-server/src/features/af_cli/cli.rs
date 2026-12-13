@@ -18,7 +18,7 @@ use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use super::grade_d_model_preset::{
@@ -1896,14 +1896,25 @@ fn read_effective_af_env(
 pub async fn invoke_af_with_options(
     opts: AfInvokeOptions<'_>,
 ) -> Result<AfInvokeResult, AfInvokeError> {
+    invoke_af_with_options_and_stdin(opts, None).await
+}
+
+pub async fn invoke_af_with_options_and_stdin(
+    opts: AfInvokeOptions<'_>,
+    stdin_bytes: Option<&[u8]>,
+) -> Result<AfInvokeResult, AfInvokeError> {
     let (af_bin_env, effective_state_root_env) =
         read_effective_af_env(opts.home_dir, opts.state_root_override)?;
-    invoke_af_with_env(
-        opts,
+    let launch = resolve_af_launch(
+        opts.home_dir,
+        opts.cwd,
+        opts.state_root_override,
         af_bin_env.as_deref(),
         effective_state_root_env.as_deref(),
+        opts.publish_credential.is_some(),
     )
-    .await
+    .await?;
+    run_af_with_launch(opts, launch, stdin_bytes).await
 }
 
 struct AfLaunch {
@@ -1961,12 +1972,13 @@ pub async fn invoke_af_with_env(
         opts.publish_credential.is_some(),
     )
     .await?;
-    run_af_with_launch(opts, launch).await
+    run_af_with_launch(opts, launch, None).await
 }
 
 async fn run_af_with_launch(
     opts: AfInvokeOptions<'_>,
     launch: AfLaunch,
+    stdin_bytes: Option<&[u8]>,
 ) -> Result<AfInvokeResult, AfInvokeError> {
     let publish_credential = opts.publish_credential;
     let AfLaunch {
@@ -1978,7 +1990,11 @@ async fn run_af_with_launch(
     let mut cmd = Command::new(&exe_path);
     cmd.args(opts.argv)
         .current_dir(opts.cwd)
-        .stdin(Stdio::null())
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -2004,6 +2020,19 @@ async fn run_af_with_launch(
             publish_credential,
         ),
     })?;
+
+    let stdin_task = if let Some(payload) = stdin_bytes {
+        let mut stdin_pipe = child.stdin.take();
+        let owned = payload.to_vec();
+        Some(tokio::spawn(async move {
+            if let Some(ref mut pipe) = stdin_pipe {
+                let _ = pipe.write_all(&owned).await;
+                let _ = pipe.shutdown().await;
+            }
+        }))
+    } else {
+        None
+    };
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -2059,6 +2088,9 @@ async fn run_af_with_launch(
         }
     };
 
+    if let Some(task) = stdin_task {
+        let _ = task.await;
+    }
     let raw_stdout = stdout_task.await.unwrap_or_default();
     let raw_stderr = if timed_out {
         let collected = stderr_task.await.unwrap_or_default();
@@ -2451,6 +2483,7 @@ pub async fn desk_host_id_with_state_root(
             publish_credential,
         },
         launch,
+        None,
     )
     .await
     .ok()?;

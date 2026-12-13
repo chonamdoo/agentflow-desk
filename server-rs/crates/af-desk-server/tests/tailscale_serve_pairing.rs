@@ -706,6 +706,67 @@ async fn tailscale_serve_preflight_ingress_pairing_isolation_and_teardown() {
     assert_eq!(hello_json["type"], "hello");
     let _ = ws.close(None).await;
 
+    let (st, owner_ticket_resp) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/auth/ws-ticket",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let owner_ticket = owner_ticket_resp["ticket"].as_str().expect("owner ticket");
+    let mut owner_on_ts_ws = format!("ws://127.0.0.1:{ingress_port}/ws?ticket={owner_ticket}")
+        .into_client_request()
+        .expect("owner ts ws req");
+    owner_on_ts_ws
+        .headers_mut()
+        .insert(HOST, "desk-mac.tailnet.ts.net".parse().expect("host"));
+    match tokio_tungstenite::connect_async(owner_on_ts_ws).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("owner local ws ticket must fail on tailscale ingress: {other:?}"),
+    }
+
+    let (st, ts_ticket_resp) = send_http_with_headers(
+        ingress_port,
+        "POST",
+        "/api/auth/ws-ticket",
+        Some("desk-mac.tailnet.ts.net"),
+        Some(&cds_token),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ts_ticket = ts_ticket_resp["ticket"].as_str().expect("ts ticket");
+    let ts_ticket_on_local = format!("ws://127.0.0.1:{main_port}/ws?ticket={ts_ticket}")
+        .into_client_request()
+        .expect("ts ticket local ws req");
+    match tokio_tungstenite::connect_async(ts_ticket_on_local).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("tailscale mobile ws ticket must fail on local ingress: {other:?}"),
+    }
+    let mut ts_ticket_on_ts = format!("ws://127.0.0.1:{ingress_port}/ws?ticket={ts_ticket}")
+        .into_client_request()
+        .expect("ts ticket ts ws req");
+    ts_ticket_on_ts
+        .headers_mut()
+        .insert(HOST, "desk-mac.tailnet.ts.net".parse().expect("host"));
+    let (mut ws_ts_ok, _) = tokio_tungstenite::connect_async(ts_ticket_on_ts)
+        .await
+        .expect("wrong-host probe must not burn valid tailscale ticket");
+    let hello_ok = ws_ts_ok.next().await.expect("hello").expect("hello ok");
+    let hello_ok_json: Value =
+        serde_json::from_str(hello_ok.to_text().expect("text")).expect("json");
+    assert_eq!(hello_ok_json["type"], "hello");
+    let _ = ws_ts_ok.close(None).await;
+
     let (st, _) = send_http_with_headers(
         ingress_port,
         "GET",

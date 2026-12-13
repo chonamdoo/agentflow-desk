@@ -26,6 +26,11 @@ import { HomeProjectRequestCard, HomeProjectTargetPicker } from "@/components/ui
 import { useClient } from "@/lib/api";
 import type { OrchestrationRole } from "@/lib/api/feature-apis";
 import { useI18n } from "@/lib/i18n";
+import {
+  createOfflineApiError,
+  isClientDisconnected,
+  offlineActionErrorMessage,
+} from "@/lib/offline-guard";
 import { useProject, useSnapshotData } from "@/lib/queries";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import {
@@ -86,7 +91,7 @@ export function StartComposer({
     const roleProvider = s.settings.providers[role].provider;
     return (roleProvider !== "auto" ? roleProvider : null) ?? s.runner.providers[0]?.id ?? null;
   }, null);
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const fallbackHomeController = useHomeProjectRequestController();
   const activeHomeController =
     role === "orchestrator" ? (homeController ?? fallbackHomeController) : null;
@@ -94,6 +99,8 @@ export function StartComposer({
   const draft = useComposerStore((s) => getDraft(s, key));
   const { setText, addAttachments, clear } = useComposerStore.getState();
   const ref = useRef<HTMLTextAreaElement>(null);
+  const sendTokenRef = useRef(0);
+  const sendInFlightRef = useRef(0);
   const [caret, setCaret] = useState(0);
   const listId = useId();
   const provider = project?.defaultProvider ?? defaultProvider;
@@ -105,36 +112,68 @@ export function StartComposer({
   );
   const activeItem = suggestions.items[suggestions.active];
   const [startedAt, setStartedAt] = useState<number | null>(null);
+  const restoreFailedDraft = (
+    targetDraftKey: string,
+    fallbackText: string,
+    snapshot: ReturnType<typeof getDraft> | undefined,
+  ) => {
+    const live = getDraft(useComposerStore.getState(), targetDraftKey);
+    if (!live.text) {
+      setText(targetDraftKey, snapshot?.text ?? fallbackText);
+    }
+    if (live.attachments.length === 0 && snapshot?.attachments.length) {
+      addAttachments(targetDraftKey, snapshot.attachments);
+    }
+  };
   const send = useMutation({
-    mutationFn: (input: UserInputInit) => client.orchestration.send(role, projectId, input),
-    onMutate: () => {
-      const snapshot = getDraft(useComposerStore.getState(), key);
-      setStartedAt(Date.now());
-      clear(key);
-      return { snapshot };
-    },
-    onSettled: () => setStartedAt(null),
-    onError: (e, input, context) => {
-      setText(key, context?.snapshot.text ?? input.text);
-      if (context?.snapshot.attachments.length) {
-        addAttachments(key, context.snapshot.attachments);
+    networkMode: "always",
+    retry: false,
+    mutationFn: ({ input }: { input: UserInputInit; token: number; draftKey: string }) => {
+      if (isClientDisconnected()) {
+        return Promise.reject(createOfflineApiError(lang));
       }
+      return client.orchestration.send(role, projectId, input);
+    },
+    onMutate: ({ draftKey: targetDraftKey }) => {
+      const snapshot = getDraft(useComposerStore.getState(), targetDraftKey);
+      setStartedAt(Date.now());
+      clear(targetDraftKey);
+      return { snapshot, draftKey: targetDraftKey };
+    },
+    onSettled: (_d, _e, { token }) => {
+      if (sendInFlightRef.current === token) {
+        sendInFlightRef.current = 0;
+      }
+      setStartedAt(null);
+    },
+    onError: (e, { input, draftKey: targetDraftKey }, context) => {
+      restoreFailedDraft(context?.draftKey ?? targetDraftKey, input.text, context?.snapshot);
       toast.error(t("role.sendError"), { description: e.message });
     },
   });
   const sendHomeProject = useMutation({
-    mutationFn: (input: UserInputInit) =>
-      activeHomeController ? activeHomeController.sendTargeted(input) : Promise.resolve(null),
-    onMutate: () => {
-      const snapshot = getDraft(useComposerStore.getState(), key);
-      clear(key);
-      return { snapshot };
-    },
-    onError: (e, input, context) => {
-      setText(key, context?.snapshot.text ?? input.text);
-      if (context?.snapshot.attachments.length) {
-        addAttachments(key, context.snapshot.attachments);
+    networkMode: "always",
+    retry: false,
+    mutationFn: ({ input }: { input: UserInputInit; token: number; draftKey: string }) => {
+      if (isClientDisconnected()) {
+        return Promise.reject(createOfflineApiError(lang));
       }
+      return activeHomeController
+        ? activeHomeController.sendTargeted(input)
+        : Promise.resolve(null);
+    },
+    onMutate: ({ draftKey: targetDraftKey }) => {
+      const snapshot = getDraft(useComposerStore.getState(), targetDraftKey);
+      clear(targetDraftKey);
+      return { snapshot, draftKey: targetDraftKey };
+    },
+    onSettled: (_d, _e, { token }) => {
+      if (sendInFlightRef.current === token) {
+        sendInFlightRef.current = 0;
+      }
+    },
+    onError: (e, { input, draftKey: targetDraftKey }, context) => {
+      restoreFailedDraft(context?.draftKey ?? targetDraftKey, input.text, context?.snapshot);
       toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
     },
   });
@@ -142,7 +181,7 @@ export function StartComposer({
     send.isPending || sendHomeProject.isPending || Boolean(activeHomeController?.isBusy);
   const canSend = canSendDraft(draft);
   const submit = () => {
-    if (!canSend || isBusy) return;
+    if (!canSend || isBusy || sendInFlightRef.current !== 0) return;
     if (parseSideChatDraft(draft.text)) {
       toast.error(sideChatDisabledReason);
       return;
@@ -157,11 +196,18 @@ export function StartComposer({
       toast.error(decision.message);
       return;
     }
-    if (decision?.kind === "send") {
-      sendHomeProject.mutate(input);
+    if (isClientDisconnected()) {
+      toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
       return;
     }
-    send.mutate(input);
+    const targetDraftKey = key;
+    const token = ++sendTokenRef.current;
+    sendInFlightRef.current = token;
+    if (decision?.kind === "send") {
+      sendHomeProject.mutate({ input, token, draftKey: targetDraftKey });
+      return;
+    }
+    send.mutate({ input, token, draftKey: targetDraftKey });
   };
   const pick = (insert: string) => {
     if (!suggestions.trigger) return;

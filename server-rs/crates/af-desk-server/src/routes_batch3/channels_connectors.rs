@@ -417,6 +417,17 @@ async fn handle_channels(
         ) {
             return Some(ctx.err(st, code, &msg));
         }
+        let pid_lookup = pid.to_string();
+        let lock_id = match run_db(ctx.db, move |db| {
+            db.resolve_channel_pairing_lock_id(&pid_lookup)
+        })
+        .await
+        {
+            Ok(id) => id,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        let pair_lock = ctx.state.card_commit_lock("pairing_lifecycle", &lock_id);
+        let _pair_guard = pair_lock.lock().await;
         let pid_owned = pid.to_string();
         let res = run_db(ctx.db, move |db| db.revoke_channel_pairing(&pid_owned)).await;
         return Some(match res {
@@ -455,15 +466,32 @@ async fn handle_channels(
             return Some(upsert_connector_with_vault(body, StatusCode::OK, ctx).await);
         }
         if action.is_none() && *method == Method::DELETE {
+            if let Err((st, code, msg)) = require_local_pairing_ingress(
+                ctx.ingress_mode,
+                ctx.actor,
+                "Channel connector removal requires a local Desk owner session",
+            ) {
+                return Some(ctx.err(st, code, &msg));
+            }
+            if let Err(resp) = require_connector_gate_open(ctx).await {
+                return Some(resp);
+            }
+            let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &provider);
+            let _conn_guard = conn_lock.lock().await;
             if let Err(resp) = require_connector_gate_open(ctx).await {
                 return Some(resp);
             }
             let vault = resolve_vault(ctx);
             let prov_del = provider.clone();
-            let res = run_db(ctx.db, move |db| db.delete_connector(&prov_del)).await;
+            let res = run_db(ctx.db, move |db| {
+                db.delete_connector_atomic(&prov_del, Some(&prov_del))
+            })
+            .await;
             return Some(match res {
                 Ok(deleted) => {
-                    delete_connector_secrets(&vault, &provider);
+                    if deleted {
+                        delete_connector_secrets(&vault, &provider);
+                    }
                     json_response_opts(
                         StatusCode::OK,
                         &json!({ "ok": deleted }),
@@ -724,8 +752,13 @@ async fn handle_connectors(
                 }
             };
             let owner_only = explicit_owner_only.or(allowlist_owner_only).unwrap_or(true);
+            let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &cid);
+            let _conn_guard = conn_lock.lock().await;
+            if let Err(resp) = require_connector_gate_open(ctx).await {
+                return Some(resp);
+            }
             let res = run_db(ctx.db, move |db| {
-                db.upsert_bot_channel_binding_rich(&bid, &cid, &mode, owner_only, &allowlist)
+                db.upsert_bot_channel_binding_atomic(&bid, &cid, &mode, owner_only, &allowlist)
             })
             .await;
             return Some(match res {
@@ -745,7 +778,15 @@ async fn handle_connectors(
             }
             let bid = segs[0].to_string();
             let cid = segs[2].to_string();
-            let res = run_db(ctx.db, move |db| db.delete_bot_channel_binding(&bid, &cid)).await;
+            let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &cid);
+            let _conn_guard = conn_lock.lock().await;
+            if let Err(resp) = require_connector_gate_open(ctx).await {
+                return Some(resp);
+            }
+            let res = run_db(ctx.db, move |db| {
+                db.delete_bot_channel_binding_atomic(&bid, &cid)
+            })
+            .await;
             return Some(match res {
                 Ok(true) => json_response_opts(
                     StatusCode::OK,
@@ -771,15 +812,29 @@ async fn handle_connectors(
         }
         let action = parts.next();
         if action.is_none() && *method == Method::DELETE {
+            if let Err((st, code, msg)) = require_local_pairing_ingress(
+                ctx.ingress_mode,
+                ctx.actor,
+                "Connector deletion requires a local Desk owner session",
+            ) {
+                return Some(ctx.err(st, code, &msg));
+            }
+            if let Err(resp) = require_connector_gate_open(ctx).await {
+                return Some(resp);
+            }
+            let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &cid);
+            let _conn_guard = conn_lock.lock().await;
             if let Err(resp) = require_connector_gate_open(ctx).await {
                 return Some(resp);
             }
             let vault = resolve_vault(ctx);
             let cid_del = cid.clone();
-            let res = run_db(ctx.db, move |db| db.delete_connector(&cid_del)).await;
+            let res = run_db(ctx.db, move |db| db.delete_connector_atomic(&cid_del, None)).await;
             return Some(match res {
                 Ok(deleted) => {
-                    delete_connector_secrets(&vault, &cid);
+                    if deleted {
+                        delete_connector_secrets(&vault, &cid);
+                    }
                     json_response_opts(
                         StatusCode::OK,
                         &json!({ "ok": deleted }),
@@ -812,6 +867,44 @@ async fn handle_connectors(
                     );
                 }
                 Some("send-execute") => {
+                    let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &cid);
+                    let _conn_guard = conn_lock.lock().await;
+                    if let Err(resp) = require_connector_gate_open(ctx).await {
+                        return Some(resp);
+                    }
+                    if let Ok(parsed) = serde_json::from_slice::<Value>(ctx.body) {
+                        let has_approval = parsed
+                            .get("approvalId")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty());
+                        let bot_id = parsed
+                            .get("botId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let has_run = parsed
+                            .get("runId")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty());
+                        let has_epoch = parsed.get("policyEpoch").and_then(Value::as_i64).is_some();
+                        let has_preview = parsed.get("preview").is_some();
+                        if has_approval
+                            && has_run
+                            && has_epoch
+                            && has_preview
+                            && let Some(bid) = bot_id
+                        {
+                            let cid_chk = cid.clone();
+                            if let Err(err) = run_db(ctx.db, move |db| {
+                                db.verify_bot_connector_send_binding(&bid, &cid_chk)
+                            })
+                            .await
+                            {
+                                return Some(db_error_response(err, &b1));
+                            }
+                        }
+                    }
                     return Some(
                         connectors_runtime::handle_connector_send_execute(&cid, ctx).await,
                     );

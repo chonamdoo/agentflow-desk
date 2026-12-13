@@ -12,7 +12,9 @@ import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
+import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
 import dagger.hilt.android.lifecycle.HiltViewModel
+import java.io.IOException
 import javax.inject.Inject
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
@@ -46,6 +48,7 @@ data class ProjectSessionUiState(
     val turnStartedAtEpochMs: Long? = null,
     val scrollToLatestSignal: Int = 0,
     val errorMessage: String? = null,
+    val isConnectionLost: Boolean = false,
     val submittedChoiceMessageId: String? = null,
 ) {
     val canSubmitChoice: Boolean
@@ -118,6 +121,7 @@ class ProjectSessionViewModel internal constructor(
                 projectName = projectName.ifBlank { current.projectName },
                 session = current.session ?: cachedSession,
                 errorMessage = null,
+                isConnectionLost = false,
             )
         } else {
             activeSendId = null
@@ -393,6 +397,7 @@ class ProjectSessionViewModel internal constructor(
                             turnStartedAtEpochMs = clockMs(),
                             scrollToLatestSignal = latest.scrollToLatestSignal + 1,
                             errorMessage = null,
+                            isConnectionLost = false,
                         )
                         if (visibleSessionId == sentSessionId) {
                             expectActivePollsRemaining = POST_SEND_EXPECT_ACTIVE_POLLS
@@ -410,10 +415,12 @@ class ProjectSessionViewModel internal constructor(
                     if (latest.sessionId == sentSessionId && activeSendId == sendId) {
                         activeSendId = null
                         val msg = error.message ?: "메시지를 보내지 못했습니다"
+                        val offlineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
                         mutableState.value = latest.copy(
                             isSending = false,
                             sendingAttachmentCount = 0,
                             errorMessage = msg,
+                            isConnectionLost = offlineError,
                         )
                         effectChannel.trySend(msg)
                     }
@@ -462,13 +469,18 @@ class ProjectSessionViewModel internal constructor(
             outcome = LoadOutcome.APPLIED
         }.onFailure { error ->
             if (error is CancellationException) throw error
+            val offlineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
             if (!suppressFailureUi || mutableState.value.messages.isEmpty()) {
                 mutableState.value = mutableState.value.copy(
                     isLoading = false,
                     errorMessage = error.message ?: "대화를 불러오지 못했습니다",
+                    isConnectionLost = offlineError,
                 )
-            } else if (mutableState.value.isLoading) {
-                mutableState.value = mutableState.value.copy(isLoading = false)
+            } else if (mutableState.value.isLoading || offlineError) {
+                mutableState.value = mutableState.value.copy(
+                    isLoading = false,
+                    isConnectionLost = offlineError || mutableState.value.isConnectionLost,
+                )
             }
         }
         return outcome
@@ -515,6 +527,7 @@ class ProjectSessionViewModel internal constructor(
             liveProgressLabel = if (turnActive) current.liveProgressLabel else null,
             turnStartedAtEpochMs = resolvedTurnStart,
             errorMessage = null,
+            isConnectionLost = false,
         )
     }
 

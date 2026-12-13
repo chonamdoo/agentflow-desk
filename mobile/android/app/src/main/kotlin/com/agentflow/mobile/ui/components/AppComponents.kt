@@ -66,7 +66,7 @@ fun ScreenList(
         contentPadding = PaddingValues(
             start = AgentFlowSpacing.s4u,
             end = AgentFlowSpacing.s4u,
-            top = AgentFlowSpacing.s3u,
+            top = AgentFlowSpacing.s1u,
             bottom = bottomPadding,
         ),
         verticalArrangement = Arrangement.spacedBy(spacing),

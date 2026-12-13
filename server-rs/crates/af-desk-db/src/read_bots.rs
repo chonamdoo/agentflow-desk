@@ -746,8 +746,17 @@ pub(crate) fn bot_subagent_config_on_conn(
 
 impl DeskDb {
     pub fn list_bots(&self) -> Result<Vec<Value>, DbError> {
+        self.list_bots_with_archived(false)
+    }
+
+    pub fn list_bots_with_archived(&self, include_archived: bool) -> Result<Vec<Value>, DbError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(&format!("{BOT_SELECT} ORDER BY created_at DESC"))?;
+            let sql = if include_archived {
+                format!("{BOT_SELECT} ORDER BY created_at DESC")
+            } else {
+                format!("{BOT_SELECT} WHERE state != 'archived' ORDER BY created_at DESC")
+            };
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
                 .query_map([], bot_row)?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -2717,4 +2726,73 @@ pub(crate) fn list_bot_chat_messages_on_conn(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+#[cfg(test)]
+mod bot_archive_tests {
+    use serde_json::json;
+
+    use crate::DeskDb;
+
+    #[test]
+    fn list_bots_excludes_archived_by_default_and_preserves_archived_lookups() {
+        let db =
+            DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+        db.create_bot(&json!({
+            "botId": "bot-active",
+            "slug": "bot-active",
+            "displayName": "Active Bot",
+            "role": "assistant"
+        }))
+        .expect("create active bot");
+        db.create_bot(&json!({
+            "botId": "bot-archive-me",
+            "slug": "bot-archive-me",
+            "displayName": "Archive Target",
+            "role": "assistant"
+        }))
+        .expect("create target bot");
+
+        assert_eq!(db.list_bots().expect("initial list").len(), 2);
+
+        let archived = db.archive_bot("bot-archive-me").expect("archive bot");
+        assert_eq!(archived["state"], "archived");
+
+        let default_list = db.list_bots().expect("list after archive");
+        let default_ids: Vec<&str> = default_list
+            .iter()
+            .filter_map(|bot| bot["botId"].as_str())
+            .collect();
+        assert_eq!(default_ids, vec!["bot-active"]);
+
+        let excluded_list = db
+            .list_bots_with_archived(false)
+            .expect("list excluding archived");
+        assert_eq!(excluded_list.len(), 1);
+        assert_eq!(excluded_list[0]["botId"], "bot-active");
+
+        let all_list = db
+            .list_bots_with_archived(true)
+            .expect("list including archived");
+        assert_eq!(all_list.len(), 2);
+        let archived_entry = all_list
+            .iter()
+            .find(|bot| bot["botId"] == "bot-archive-me")
+            .expect("archived entry present when requested");
+        assert_eq!(archived_entry["state"], "archived");
+
+        let direct = db.get_bot("bot-archive-me").expect("direct get_bot");
+        assert_eq!(direct["state"], "archived");
+
+        let detail = db
+            .get_bot_detail_payload("bot-archive-me")
+            .expect("direct detail payload");
+        assert_eq!(detail["bot"]["state"], "archived");
+
+        let restored = db
+            .update_bot("bot-archive-me", &json!({ "state": "active" }))
+            .expect("unarchive bot");
+        assert_eq!(restored["state"], "active");
+        assert_eq!(db.list_bots().expect("list after unarchive").len(), 2);
+    }
 }

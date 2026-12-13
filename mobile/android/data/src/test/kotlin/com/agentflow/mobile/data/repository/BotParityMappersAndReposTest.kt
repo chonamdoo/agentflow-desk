@@ -61,6 +61,7 @@ class BotParityMappersAndReposTest {
         val approval = DeskMappers.mapApproval(
             dto = BotApprovalDto(
                 approvalId = "apr-send-1",
+                status = "pending",
                 botId = "bot-mail",
                 botName = "메일 비서",
                 runId = "run-send-1",
