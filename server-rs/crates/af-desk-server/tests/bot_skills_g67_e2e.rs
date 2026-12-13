@@ -333,12 +333,18 @@ async fn g67_pinned_releases_run_qa_summary_via_host_executor_and_other_skills_v
         .await;
     assert_eq!(st, StatusCode::OK, "{cap}");
 
+    let upload =
+        json!([{"name":"evidence.txt","mimeType":"text/plain","dataBase64":"ZmlsZS10ZXh0"}]);
+    let folder = fx
+        .data_dir
+        .join("chat-attachments/bots/bot-g67/conv-bot-g67");
     let (st, fixed_rej) = fx
         .api(
             Method::POST,
             "/api/bots/bot-g67/messages",
             Some(json!({
                 "content": "/skill:qa-summary req-g67-live",
+                "attachments": upload,
                 "modelSelection": {
                     "provider": "claude",
                     "model": "claude-sonnet-4-6"
@@ -351,6 +357,7 @@ async fn g67_pinned_releases_run_qa_summary_via_host_executor_and_other_skills_v
         fixed_rej["error"]["code"], "skill_model_fixed",
         "{fixed_rej}"
     );
+    assert!(!folder.exists());
 
     let (st, mode_rej) = fx
         .api(
@@ -369,7 +376,11 @@ async fn g67_pinned_releases_run_qa_summary_via_host_executor_and_other_skills_v
         .api(
             Method::POST,
             "/api/bots/bot-g67/messages",
-            Some(json!({ "content": "/skill:qa-summary req-g67-live" })),
+            Some(json!({
+                "content": "/skill:qa-summary req-g67-live",
+                "clientMessageId": "qa-1",
+                "attachments": upload
+            })),
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{qa_turn}");
@@ -381,11 +392,32 @@ async fn g67_pinned_releases_run_qa_summary_via_host_executor_and_other_skills_v
     );
     assert_eq!(qa_turn["toolEvents"][0]["ok"], true, "{qa_turn}");
 
+    let (st, replay) = fx
+        .api(
+            Method::POST,
+            "/api/bots/bot-g67/messages",
+            Some(json!({
+                "content": "/skill:qa-summary req-g67-live",
+                "clientMessageId": "qa-1",
+                "attachments": upload
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{replay}");
+    assert_eq!(
+        replay["assistantMessage"]["messageId"],
+        qa_turn["assistantMessage"]["messageId"]
+    );
+    assert_eq!(fs::read_dir(&folder).expect("read folder").count(), 1);
+
     let (st, write_turn) = fx
         .api(
             Method::POST,
             "/api/bots/bot-g67/messages",
-            Some(json!({ "content": "/skill:write-for-work 이 문장을 다듬어 주세요" })),
+            Some(json!({
+                "content": "/skill:write-for-work 이 문장을 다듬어 주세요",
+                "attachments": upload
+            })),
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{write_turn}");
@@ -409,4 +441,6 @@ async fn g67_pinned_releases_run_qa_summary_via_host_executor_and_other_skills_v
     let captured = fs::read_to_string(&prompt_log).expect("prompt log");
     assert!(captured.contains("write-for-work"), "{captured}");
     assert!(captured.contains("이 문장을 다듬어 주세요"), "{captured}");
+    assert!(captured.contains("evidence.txt"), "{captured}");
+    assert_eq!(fs::read_dir(&folder).expect("read folder").count(), 2);
 }
