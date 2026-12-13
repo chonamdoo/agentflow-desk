@@ -57,13 +57,22 @@ export function getDraft(state: { drafts: Record<string, Draft> }, sessionId: st
 const NEW_SESSION_PREFIX = "new:";
 const SESSION_DRAFTS_KEY = "agentflow.session-drafts";
 
-function readSessionDrafts(): Record<string, Draft> {
-  if (typeof sessionStorage === "undefined") return {};
+function getSessionStorage(): Storage | null {
   try {
-    const raw = sessionStorage.getItem(SESSION_DRAFTS_KEY);
+    return typeof globalThis.sessionStorage === "undefined" ? null : globalThis.sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+function readSessionDrafts(): Record<string, Draft> {
+  const storage = getSessionStorage();
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(SESSION_DRAFTS_KEY);
     if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object") return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
     const out: Record<string, Draft> = {};
     for (const [key, value] of Object.entries(parsed)) {
       if (typeof value === "string" && value.length > 0 && !key.startsWith(NEW_SESSION_PREFIX)) {
@@ -77,7 +86,9 @@ function readSessionDrafts(): Record<string, Draft> {
 }
 
 function writeSessionDraft(sessionId: string, text: string): void {
-  if (typeof sessionStorage === "undefined" || sessionId.startsWith(NEW_SESSION_PREFIX)) return;
+  if (sessionId.startsWith(NEW_SESSION_PREFIX)) return;
+  const storage = getSessionStorage();
+  if (!storage) return;
   try {
     const current = readSessionDrafts();
     const next: Record<string, string> = {};
@@ -90,10 +101,10 @@ function writeSessionDraft(sessionId: string, text: string): void {
       next[sessionId] = text;
     }
     if (Object.keys(next).length === 0) {
-      sessionStorage.removeItem(SESSION_DRAFTS_KEY);
+      storage.removeItem(SESSION_DRAFTS_KEY);
       return;
     }
-    sessionStorage.setItem(SESSION_DRAFTS_KEY, JSON.stringify(next));
+    storage.setItem(SESSION_DRAFTS_KEY, JSON.stringify(next));
   } catch {
     return;
   }

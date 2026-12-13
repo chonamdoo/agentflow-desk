@@ -386,38 +386,72 @@ test("wide and touch transitions keep navigation, sheets, links, follow-up draft
     const detailTab = await context.newPage();
     await detailTab.goto(`${env("CODEDEN_E2E_URL")}/sessions/${sessionId}`);
     await expect(detailTab).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
+    await expect(detailTab.getByLabel(/^(Message|메시지)$/)).toHaveValue("");
     await detailTab.close();
+  } finally {
+    await context.close();
+  }
+
+  const touchContext = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+  });
+  const touchPage = await touchContext.newPage();
+  try {
+    await touchPage.goto(env("CODEDEN_E2E_LAUNCH_URL"));
 
     for (const viewport of [
       { width: 390, height: 844 },
       { width: 360, height: 740 },
     ]) {
-      await page.setViewportSize(viewport);
-      await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}`);
-      await page.locator("main").waitFor();
-      await page.waitForTimeout(250);
-      await expectNoHorizontalScroll(page, `project ${viewport.width}x${viewport.height}`);
-      const clippedButtons = await page.evaluate(() => {
+      await touchPage.setViewportSize(viewport);
+      await touchPage.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}`);
+      await touchPage.locator("main").waitFor();
+      await touchPage.waitForTimeout(250);
+      await expectNoHorizontalScroll(touchPage, `project ${viewport.width}x${viewport.height}`);
+      const headerAudit = await touchPage.evaluate(() => {
         const vw = window.innerWidth;
-        return [
+        const buttons = [
           ...document.querySelectorAll(
             'header[data-slot="page-header"] a, header[data-slot="page-header"] button',
           ),
         ]
-          .map((el) => ({
-            text: el.textContent?.trim() ?? "",
-            right: el.getBoundingClientRect().right,
-          }))
-          .filter((item) => item.right > vw + 0.5);
+          .map((el) => {
+            const r = el.getBoundingClientRect();
+            return {
+              text: el.textContent?.trim() ?? "",
+              width: r.width,
+              height: r.height,
+              right: r.right,
+            };
+          })
+          .filter((item) => item.width > 0 && item.height > 0);
+        return {
+          count: buttons.length,
+          clipped: buttons.filter((item) => item.right > vw + 0.5),
+          under44: buttons.filter((item) => Math.min(item.width, item.height) < 43.5),
+        };
       });
-      expect(clippedButtons, `project header clipped at ${viewport.width}`).toEqual([]);
+      expect(headerAudit.count, `project header controls at ${viewport.width}`).toBeGreaterThan(0);
+      expect(headerAudit.clipped, `project header clipped at ${viewport.width}`).toEqual([]);
+      expect(headerAudit.under44, `project header under 44px at ${viewport.width}`).toEqual([]);
     }
 
-    await page.setViewportSize({ width: 360, height: 740 });
-    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}/new`);
-    await expect(page.getByTestId("new-session-starters-panel")).toBeVisible();
-    const clearance = await page.evaluate(() => {
+    await touchPage.setViewportSize({ width: 360, height: 740 });
+    await touchPage.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}/new`);
+    await expect(touchPage.getByTestId("new-session-starters-panel")).toBeVisible();
+    await expect(touchPage.getByTestId("starter-card-guide")).toBeVisible();
+    await expect(touchPage.getByTestId("starter-expand-mobile")).toBeVisible();
+
+    const clearance = await touchPage.evaluate(() => {
       const composer = document.querySelector("fieldset[aria-label]")?.getBoundingClientRect();
+      const textarea = document
+        .querySelector('[data-testid="new-session"] textarea')
+        ?.getBoundingClientRect();
+      const guide = document
+        .querySelector('[data-testid="starter-card-guide"]')
+        ?.getBoundingClientRect();
       const scroller = document.querySelector('[data-testid="new-session"] > div.overflow-y-auto');
       if (scroller) scroller.scrollTop = scroller.scrollHeight;
       const expand = document
@@ -426,12 +460,44 @@ test("wide and touch transitions keep navigation, sheets, links, follow-up draft
       const composerAfter = document.querySelector("fieldset[aria-label]")?.getBoundingClientRect();
       return {
         composerTop: composer?.top ?? 0,
+        textareaHeight: textarea?.height ?? 0,
+        guideBottom: guide?.bottom ?? 0,
         expandBottom: expand?.bottom ?? 0,
         composerAfterTop: composerAfter?.top ?? 0,
       };
     });
+    expect(clearance.composerTop).toBeGreaterThan(0);
+    expect(clearance.textareaHeight).toBeGreaterThanOrEqual(55.5);
+    expect(clearance.guideBottom).toBeGreaterThan(0);
+    expect(clearance.guideBottom).toBeLessThanOrEqual(clearance.composerTop + 1);
+    expect(clearance.expandBottom).toBeGreaterThan(0);
+    expect(clearance.composerAfterTop).toBeGreaterThan(0);
     expect(clearance.expandBottom).toBeLessThanOrEqual(clearance.composerAfterTop + 1);
+
+    const utilityPreservation = await touchPage.evaluate(() => {
+      const host = document.createElement("div");
+      host.style.position = "fixed";
+      host.style.left = "-9999px";
+      const wideBtn = document.createElement("button");
+      wideBtn.type = "button";
+      wideBtn.setAttribute("data-slot", "button");
+      wideBtn.className = "min-w-36";
+      wideBtn.textContent = "Ok";
+      const hintBtn = document.createElement("button");
+      hintBtn.type = "button";
+      hintBtn.setAttribute("data-testid", "info-hint");
+      hintBtn.className = "inline-flex size-4 items-center justify-center";
+      host.append(wideBtn, hintBtn);
+      document.body.append(host);
+      const wideMinWidth = Number.parseFloat(getComputedStyle(wideBtn).minWidth);
+      const hintRect = hintBtn.getBoundingClientRect();
+      host.remove();
+      return { wideMinWidth, hintWidth: hintRect.width, hintHeight: hintRect.height };
+    });
+    expect(utilityPreservation.wideMinWidth).toBeGreaterThanOrEqual(143.5);
+    expect(utilityPreservation.hintWidth).toBeLessThanOrEqual(20);
+    expect(utilityPreservation.hintHeight).toBeLessThanOrEqual(20);
   } finally {
-    await context.close();
+    await touchContext.close();
   }
 });

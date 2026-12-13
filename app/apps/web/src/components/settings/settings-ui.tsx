@@ -75,7 +75,7 @@ export function SettingRow({
   return (
     <div
       className={cn(
-        "gap-[var(--s3u)] px-[17px] py-3.5 sm:gap-5",
+        "gap-[var(--s3u)] px-[var(--s4u)] py-3.5 sm:gap-5",
         stacked ? "space-y-3" : "flex flex-wrap items-center justify-between sm:flex-nowrap",
       )}
     >

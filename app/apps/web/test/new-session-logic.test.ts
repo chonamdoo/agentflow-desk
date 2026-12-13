@@ -388,4 +388,32 @@ describe("New session draft persistence", () => {
     useComposerStore.getState().clear("sess-852");
     expect(sessionStorage.getItem("agentflow.session-drafts")).toBeNull();
   });
+
+  it("ignores non-object JSON arrays in sessionStorage and falls back in-memory when sessionStorage getter throws SecurityError", async () => {
+    sessionStorage.setItem("agentflow.session-drafts", '["not-a-record"]');
+    useComposerStore.setState({ drafts: {} });
+    await useComposerStore.persist.rehydrate();
+    expect(useComposerStore.getState().drafts).toEqual({});
+
+    const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+    Object.defineProperty(globalThis, "sessionStorage", {
+      configurable: true,
+      get() {
+        throw new DOMException("The operation is insecure.", "SecurityError");
+      },
+    });
+    try {
+      expect(() =>
+        useComposerStore.getState().setText("sess-restricted", "in-memory only"),
+      ).not.toThrow();
+      expect(getDraft(useComposerStore.getState(), "sess-restricted").text).toBe("in-memory only");
+      await expect(useComposerStore.persist.rehydrate()).resolves.toBeUndefined();
+      expect(() => useComposerStore.getState().clear("sess-restricted")).not.toThrow();
+      expect(getDraft(useComposerStore.getState(), "sess-restricted").text).toBe("");
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(globalThis, "sessionStorage", originalDescriptor);
+      }
+    }
+  });
 });

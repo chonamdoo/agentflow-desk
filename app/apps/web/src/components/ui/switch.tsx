@@ -14,14 +14,14 @@ function Switch({
       data-slot="switch"
       data-size={size}
       className={cn(
-        "peer group/switch relative inline-flex shrink-0 items-center justify-center rounded-full border border-transparent outline-none focus-visible:ring-2 focus-visible:ring-ring/50 aria-invalid:ring-2 aria-invalid:ring-failed/25 data-disabled:cursor-not-allowed data-disabled:opacity-45 pointer-coarse:min-h-[calc(var(--s8u)-var(--s1u))] pointer-coarse:min-w-[calc(var(--s8u)-var(--s1u))]",
+        "peer group/switch relative inline-flex shrink-0 items-center justify-center rounded-full border-0 outline-none data-disabled:cursor-not-allowed data-disabled:opacity-45 pointer-coarse:min-h-[calc(var(--s8u)-var(--s1u))] pointer-coarse:min-w-[calc(var(--s8u)-var(--s1u))]",
         className,
       )}
       {...props}
     >
       <span
         data-slot="switch-track"
-        className="inline-flex shrink-0 items-center rounded-full border border-transparent transition-[background-color,box-shadow] duration-[var(--dur-1)] ease-[var(--e-out)] group-data-[size=default]/switch:h-[20px] group-data-[size=default]/switch:w-[36px] group-data-[size=sm]/switch:h-[15px] group-data-[size=sm]/switch:w-[26px] group-data-[state=checked]/switch:bg-ember group-data-[state=unchecked]/switch:bg-s3 group-data-[state=unchecked]/switch:shadow-[inset_0_0_0_1px_var(--line-2)]"
+        className="inline-flex shrink-0 items-center rounded-full border border-transparent transition-[background-color,box-shadow] duration-[var(--dur-1)] ease-[var(--e-out)] group-focus-visible/switch:border-ring group-focus-visible/switch:ring-2 group-focus-visible/switch:ring-ring/50 group-aria-invalid/switch:border-failed group-aria-invalid/switch:ring-2 group-aria-invalid/switch:ring-failed/25 group-data-[size=default]/switch:h-[20px] group-data-[size=default]/switch:w-[36px] group-data-[size=sm]/switch:h-[15px] group-data-[size=sm]/switch:w-[26px] group-data-[state=checked]/switch:bg-ember group-data-[state=unchecked]/switch:bg-s3 group-data-[state=unchecked]/switch:shadow-[inset_0_0_0_1px_var(--line-2)]"
       >
         <SwitchPrimitive.Thumb
           data-slot="switch-thumb"
