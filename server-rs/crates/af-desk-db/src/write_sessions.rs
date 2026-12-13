@@ -2512,12 +2512,24 @@ impl DeskDb {
                 if let Some(quote_refs) = payload.get("quoteRefs").and_then(Value::as_array)
                     && !quote_refs.is_empty()
                 {
-                    item_json["quoteRefs"] = Value::Array(quote_refs.clone());
-                }
-                if let Some(applied_quotes) = payload.get("appliedQuotes").and_then(Value::as_array)
-                    && !applied_quotes.is_empty()
-                {
-                    item_json["appliedQuotes"] = Value::Array(applied_quotes.clone());
+                    let validated_refs =
+                        crate::conversation_recall::parse_and_validate_quote_refs(
+                            &Value::Array(quote_refs.clone()),
+                        )?;
+                    let canonical_refs =
+                        crate::conversation_recall::canonicalize_quote_refs(validated_refs);
+                    let applied_quotes: Vec<crate::conversation_recall::AppliedQuoteRecord> =
+                        canonical_refs
+                            .iter()
+                            .map(|r| crate::conversation_recall::AppliedQuoteRecord {
+                                session_id: r.session_id.clone(),
+                                item_id: r.item_id.clone(),
+                                content_revision: r.content_revision,
+                                promoted_to_memory: false,
+                            })
+                            .collect();
+                    item_json["quoteRefs"] = serde_json::to_value(&canonical_refs)?;
+                    item_json["appliedQuotes"] = serde_json::to_value(&applied_quotes)?;
                 }
                 if let Some(selected) = selection {
                     item_json["subscriptionModel"] = serde_json::to_value(selected)?;
@@ -2616,7 +2628,7 @@ impl DeskDb {
                 if let Some(cmid) = client_message_id {
                     response["clientMessageId"] = Value::String(cmid);
                 }
-                if let Some(applied_quotes) = payload.get("appliedQuotes").and_then(Value::as_array)
+                if let Some(applied_quotes) = item_json.get("appliedQuotes").and_then(Value::as_array)
                     && !applied_quotes.is_empty()
                 {
                     response["appliedQuotes"] = Value::Array(applied_quotes.clone());

@@ -251,16 +251,14 @@ pub fn canonicalize_quote_refs(refs: Vec<QuoteRef>) -> Vec<QuoteRef> {
     out
 }
 
-pub fn parse_stored_quote_refs(item_json: &Value) -> Vec<QuoteRef> {
+pub fn parse_stored_quote_refs(item_json: &Value) -> Result<Vec<QuoteRef>, DbError> {
     let Some(raw) = item_json.get("quoteRefs") else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     if raw.is_null() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    parse_and_validate_quote_refs(raw)
-        .map(canonicalize_quote_refs)
-        .unwrap_or_default()
+    parse_and_validate_quote_refs(raw).map(canonicalize_quote_refs)
 }
 
 pub fn check_client_message_idempotency(
@@ -273,7 +271,7 @@ pub fn check_client_message_idempotency(
         .pointer("/input/text")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let existing_quotes = parse_stored_quote_refs(&existing);
+    let existing_quotes = parse_stored_quote_refs(&existing)?;
     let incoming_quotes = match incoming_payload.get("quoteRefs") {
         None | Some(Value::Null) => Vec::new(),
         Some(raw) => canonicalize_quote_refs(parse_and_validate_quote_refs(raw)?),
@@ -422,9 +420,10 @@ pub fn get_owner_item_source_on_conn(
     })
 }
 
-pub fn resolve_one_shot_quotes_for_session_on_conn(
+pub fn resolve_one_shot_quotes_for_scope_on_conn(
     conn: &Connection,
-    target_session_id: &str,
+    target_session_id: Option<&str>,
+    target_project_id: Option<&str>,
     refs: &[QuoteRef],
 ) -> Result<Vec<ResolvedOneShotQuote>, DbError> {
     if refs.len() > MAX_ONE_SHOT_QUOTE_REFS {
@@ -435,25 +434,6 @@ pub fn resolve_one_shot_quotes_for_session_on_conn(
             ),
         });
     }
-    if session_purge_queued_on_conn(conn, target_session_id)? {
-        return Err(DbError::NotFound {
-            code: "session_not_found",
-            message: format!("Session {target_session_id} not found"),
-        });
-    }
-    let target_row: Option<Option<String>> = conn
-        .query_row(
-            "SELECT project_id FROM sessions WHERE id = ?1 LIMIT 1",
-            params![target_session_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(target_project_id) = target_row else {
-        return Err(DbError::NotFound {
-            code: "session_not_found",
-            message: format!("Session {target_session_id} not found"),
-        });
-    };
 
     let mut seen = BTreeSet::new();
     let mut resolved = Vec::new();
@@ -461,9 +441,12 @@ pub fn resolve_one_shot_quotes_for_session_on_conn(
 
     for qref in refs {
         let source = get_owner_item_source_on_conn(conn, &qref.session_id, &qref.item_id)?;
-        if source.visibility_scope != VISIBILITY_SCOPE_PRIVATE_SESSION
-            || source.project_id != target_project_id
-        {
+        let same_scope = match (source.project_id.as_deref(), target_project_id) {
+            (Some(src_pid), Some(tgt_pid)) => src_pid == tgt_pid,
+            (None, None) => target_session_id.is_some_and(|tgt_sid| source.session_id == tgt_sid),
+            _ => false,
+        };
+        if source.visibility_scope != VISIBILITY_SCOPE_PRIVATE_SESSION || !same_scope {
             return Err(DbError::Forbidden {
                 code: ERR_CROSS_SCOPE_RECALL_FORBIDDEN,
                 message: "Referenced message belongs to a different project or visibility scope."
@@ -502,6 +485,38 @@ pub fn resolve_one_shot_quotes_for_session_on_conn(
     }
 
     Ok(resolved)
+}
+
+pub fn resolve_one_shot_quotes_for_session_on_conn(
+    conn: &Connection,
+    target_session_id: &str,
+    refs: &[QuoteRef],
+) -> Result<Vec<ResolvedOneShotQuote>, DbError> {
+    if session_purge_queued_on_conn(conn, target_session_id)? {
+        return Err(DbError::NotFound {
+            code: "session_not_found",
+            message: format!("Session {target_session_id} not found"),
+        });
+    }
+    let target_row: Option<Option<String>> = conn
+        .query_row(
+            "SELECT project_id FROM sessions WHERE id = ?1 LIMIT 1",
+            params![target_session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(target_project_id) = target_row else {
+        return Err(DbError::NotFound {
+            code: "session_not_found",
+            message: format!("Session {target_session_id} not found"),
+        });
+    };
+    resolve_one_shot_quotes_for_scope_on_conn(
+        conn,
+        Some(target_session_id),
+        target_project_id.as_deref(),
+        refs,
+    )
 }
 
 impl DeskDb {
@@ -629,6 +644,22 @@ impl DeskDb {
         self.with_conn(|conn| get_owner_item_source_on_conn(conn, session_id, item_id))
     }
 
+    pub fn resolve_one_shot_quotes_for_scope(
+        &self,
+        target_session_id: Option<&str>,
+        target_project_id: Option<&str>,
+        refs: &[QuoteRef],
+    ) -> Result<Vec<ResolvedOneShotQuote>, DbError> {
+        self.with_conn(|conn| {
+            resolve_one_shot_quotes_for_scope_on_conn(
+                conn,
+                target_session_id,
+                target_project_id,
+                refs,
+            )
+        })
+    }
+
     pub fn resolve_one_shot_quotes_for_session(
         &self,
         target_session_id: &str,
@@ -636,6 +667,27 @@ impl DeskDb {
     ) -> Result<Vec<ResolvedOneShotQuote>, DbError> {
         self.with_conn(|conn| {
             resolve_one_shot_quotes_for_session_on_conn(conn, target_session_id, refs)
+        })
+    }
+
+    pub fn find_existing_client_message_data(
+        &self,
+        session_id: &str,
+        client_message_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT data FROM items \
+                 WHERE session_id = ?1 \
+                   AND kind = 'user_message' \
+                   AND json_extract(data, '$.clientMessageId') = ?2 \
+                 ORDER BY position ASC, rowid ASC \
+                 LIMIT 1",
+                params![session_id, client_message_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(DbError::from)
         })
     }
 
@@ -658,7 +710,7 @@ impl DeskDb {
                 return Ok(Vec::new());
             };
             let parsed: Value = serde_json::from_str(&raw_data)?;
-            Ok(parse_stored_quote_refs(&parsed))
+            parse_stored_quote_refs(&parsed)
         })
     }
 
@@ -974,6 +1026,130 @@ mod tests {
             budget_err,
             DbError::InvalidInput {
                 code: ERR_RECALL_BUDGET_EXCEEDED,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parse_stored_quote_refs_and_callers_fail_closed_on_corrupted_or_oversized_rows() {
+        let db = open_db();
+        let (_proj, sid) = seed_project_and_session(&db, "corrupt");
+
+        let corrupted = json!({
+            "id": "i-corrupt",
+            "kind": "user_message",
+            "input": { "text": "hello", "origin": "owner" },
+            "quoteRefs": "not-an-array"
+        });
+        assert!(parse_stored_quote_refs(&corrupted).is_err());
+        assert!(
+            check_client_message_idempotency(&corrupted.to_string(), "hello", &json!({})).is_err()
+        );
+
+        let oversized_refs: Vec<Value> = (0..=MAX_ONE_SHOT_QUOTE_REFS)
+            .map(|i| {
+                json!({
+                    "sessionId": sid,
+                    "itemId": format!("item-{i}"),
+                    "contentRevision": 1,
+                    "contentSha256": "a".repeat(64)
+                })
+            })
+            .collect();
+        let oversized = json!({
+            "id": "i-oversized",
+            "kind": "user_message",
+            "input": { "text": "hello", "origin": "owner" },
+            "quoteRefs": oversized_refs
+        });
+        assert!(matches!(
+            parse_stored_quote_refs(&oversized),
+            Err(DbError::InvalidInput {
+                code: ERR_RECALL_BUDGET_EXCEEDED,
+                ..
+            })
+        ));
+        assert!(matches!(
+            check_client_message_idempotency(&oversized.to_string(), "hello", &json!({})),
+            Err(DbError::InvalidInput {
+                code: ERR_RECALL_BUDGET_EXCEEDED,
+                ..
+            })
+        ));
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+                 VALUES (?1, 'i-corrupt', ?1, 'turn-corrupt', 1, 'user_message', 'completed', ?2, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                params![sid, corrupted.to_string()],
+            )?;
+            Ok(())
+        })
+        .expect("insert corrupted item");
+
+        assert!(db.load_turn_quote_refs(&sid, "turn-corrupt").is_err());
+    }
+
+    #[test]
+    fn projectless_sessions_allow_same_session_but_deny_cross_session_quotes() {
+        let db = open_db();
+        let (sess_1, _) = db
+            .create_session(&json!({
+                "role": "orchestrator",
+                "provider": "claude",
+                "cwd": "/tmp/recall-unit-projless-1"
+            }))
+            .expect("projless 1");
+        let (sess_2, _) = db
+            .create_session(&json!({
+                "role": "agent",
+                "sessionMode": "general",
+                "provider": "claude",
+                "cwd": "/tmp/recall-unit-projless-2"
+            }))
+            .expect("projless 2");
+
+        let created = db
+            .append_session_turn_message(
+                &sess_1.id,
+                "messages",
+                &json!({ "text": "Private projectless instruction." }),
+                TurnOrigin::Owner,
+            )
+            .expect("owner msg");
+        let item_id = created["itemId"].as_str().expect("itemId").to_string();
+        let src = db.get_owner_item_source(&sess_1.id, &item_id).expect("src");
+        let qref = QuoteRef {
+            session_id: sess_1.id.clone(),
+            item_id,
+            content_revision: src.content_revision,
+            content_sha256: src.content_sha256,
+        };
+
+        let same = db
+            .resolve_one_shot_quotes_for_session(&sess_1.id, std::slice::from_ref(&qref))
+            .expect("same projectless session allowed");
+        assert_eq!(same.len(), 1);
+
+        let cross = db
+            .resolve_one_shot_quotes_for_session(&sess_2.id, std::slice::from_ref(&qref))
+            .expect_err("different projectless session forbidden");
+        assert!(matches!(
+            cross,
+            DbError::Forbidden {
+                code: ERR_CROSS_SCOPE_RECALL_FORBIDDEN,
+                ..
+            }
+        ));
+
+        let new_projless = db
+            .resolve_one_shot_quotes_for_scope(None, None, &[qref])
+            .expect_err("new projectless session cannot quote another session");
+        assert!(matches!(
+            new_projless,
+            DbError::Forbidden {
+                code: ERR_CROSS_SCOPE_RECALL_FORBIDDEN,
                 ..
             }
         ));

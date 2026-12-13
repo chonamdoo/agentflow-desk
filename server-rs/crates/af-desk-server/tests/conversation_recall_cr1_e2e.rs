@@ -1301,7 +1301,443 @@ async fn cr1_repeat_retry_key_conflict_cross_scope_room_budget_and_delete_permis
         assert!(!serialized_audits.contains("SYNTH_DELETE_ME_88"));
         assert!(!serialized_audits.contains(TEST_TOKEN));
         assert!(audits.iter().all(|a| a.memory_id.is_none()));
+        assert!(audits.iter().any(|a| {
+            a.action == "one_shot_quote"
+                && a.decision == "deny"
+                && a.reason_code.as_deref() == Some("idempotency_key_conflict")
+        }));
+        assert!(audits.iter().any(|a| {
+            a.action == "one_shot_quote_exec"
+                && a.decision == "deny"
+                && a.reason_code.as_deref() == Some("source_item_not_found")
+        }));
     }
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cr1_r2_create_session_gate_projectless_isolation_audit_and_retry_after_delete() {
+    let root = temp_dir("r2-regressions");
+    let data_dir = root.join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+
+    let (cli_path, count_file, prompts_dir) = build_recording_fake_claude(&root, None);
+    let server = spawn_test_server(&root, Some(cli_path)).await;
+    let port = server.port();
+
+    let proj_a_dir = root.join("proj-r2-a");
+    let proj_b_dir = root.join("proj-r2-b");
+    fs::create_dir_all(&proj_a_dir).expect("proj-a");
+    fs::create_dir_all(&proj_b_dir).expect("proj-b");
+
+    let (_, proj_a, _) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "R2A", "slug": "r2a", "path": proj_a_dir.display().to_string() })),
+    )
+    .await;
+    let proj_a_id = proj_a["project"]["id"].as_str().expect("pa").to_string();
+
+    let (_, proj_b, _) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "R2B", "slug": "r2b", "path": proj_b_dir.display().to_string() })),
+    )
+    .await;
+    let proj_b_id = proj_b["project"]["id"].as_str().expect("pb").to_string();
+
+    let (_, src_sess, _) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": proj_a_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": proj_a_dir.display().to_string()
+        })),
+    )
+    .await;
+    let src_sid = src_sess["sessionId"].as_str().expect("src_sid").to_string();
+
+    let src_text = "SYNTH_R2_CREATE_QUOTE: verify exact retry after delete.";
+    let (src_item_id, room_id) = {
+        let db =
+            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        let created = db
+            .append_session_turn_message(
+                &src_sid,
+                "messages",
+                &json!({ "text": src_text }),
+                TurnOrigin::Owner,
+            )
+            .expect("seed src item");
+        af_desk_db::test_support::seed_room_bots(&db, &["bot-r2-room"]);
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": "room-r2-check",
+            "name": "Room R2",
+            "mode": "coordinator",
+            "memberBotIds": ["bot-r2-room"],
+            "starterPrompt": "check"
+        }))
+        .expect("seed room");
+        (
+            created["itemId"].as_str().expect("itemId").to_string(),
+            "room-r2-check".to_string(),
+        )
+    };
+
+    let count_sessions = || {
+        let db =
+            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        db.with_conn(|conn| {
+            let n: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+            Ok(n)
+        })
+        .expect("count sessions")
+    };
+    let sessions_before = count_sessions();
+
+    let (st, malformed_disabled, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{src_sid}/messages"),
+        Some(json!({
+            "input": { "text": "Malformed quoteRefs while disabled" },
+            "quoteRefs": "not-an-array"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{malformed_disabled}");
+    assert_eq!(
+        malformed_disabled["error"]["capability"],
+        "sessions.conversation_quote"
+    );
+
+    let (st, create_disabled_err, _) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": proj_a_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": proj_a_dir.display().to_string(),
+            "input": { "text": "Initial turn with quote while disabled" },
+            "quoteRefs": "not-an-array"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{create_disabled_err}");
+    assert_eq!(
+        create_disabled_err["error"]["capability"],
+        "sessions.conversation_quote"
+    );
+    assert_eq!(count_sessions(), sessions_before);
+    assert_eq!(provider_call_count(&count_file), 0);
+
+    let (st, create_cr2_err, _) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": proj_a_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": proj_a_dir.display().to_string(),
+            "input": { "text": "Initial turn requesting persistent memory" },
+            "promoteToMemory": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{create_cr2_err}");
+    assert_eq!(
+        create_cr2_err["error"]["capability"],
+        "sessions.approved_recall"
+    );
+    assert_eq!(count_sessions(), sessions_before);
+    assert_eq!(provider_call_count(&count_file), 0);
+
+    let (st, room_exclude, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/rooms/{room_id}/messages"),
+        Some(json!({
+            "content": "Room excludeMemoryIds attempt",
+            "excludeMemoryIds": ["mem-1"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{room_exclude}");
+    assert_eq!(
+        room_exclude["error"]["code"],
+        "cross_scope_recall_forbidden"
+    );
+
+    let (st, room_nonbool, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/rooms/{room_id}/messages"),
+        Some(json!({
+            "content": "Room non-bool promoteToMemory attempt",
+            "promoteToMemory": "yes"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{room_nonbool}");
+    assert_eq!(
+        room_nonbool["error"]["code"],
+        "cross_scope_recall_forbidden"
+    );
+
+    set_conversation_quote_enabled(&data_dir, true);
+
+    let (st, src_meta, _) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{src_sid}/items/{src_item_id}/source"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{src_meta}");
+    let valid_ref = json!({
+        "sessionId": src_sid,
+        "itemId": src_item_id,
+        "contentRevision": src_meta["contentRevision"],
+        "contentSha256": src_meta["contentSha256"]
+    });
+
+    let (st, create_cross_err, _) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": proj_b_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": proj_b_dir.display().to_string(),
+            "input": { "text": "Cross project initial turn" },
+            "quoteRefs": [valid_ref.clone()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{create_cross_err}");
+    assert_eq!(
+        create_cross_err["error"]["code"],
+        "cross_scope_recall_forbidden"
+    );
+    assert_eq!(count_sessions(), sessions_before);
+    assert_eq!(provider_call_count(&count_file), 0);
+
+    let (st, create_forged_applied, _) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": proj_a_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": proj_a_dir.display().to_string(),
+            "input": { "text": "Forged appliedQuotes without quoteRefs" },
+            "appliedQuotes": [{
+                "sessionId": "fake",
+                "itemId": "fake",
+                "contentRevision": 1,
+                "promotedToMemory": true
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{create_forged_applied}");
+    assert!(create_forged_applied.get("appliedQuotes").is_none());
+    let forged_sid = create_forged_applied["sessionId"]
+        .as_str()
+        .expect("forged sid")
+        .to_string();
+    wait_for_session_idle_with_turns(port, &forged_sid, 1).await;
+    assert_eq!(provider_call_count(&count_file), 1);
+
+    let (st, create_with_quote, _) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": proj_a_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": proj_a_dir.display().to_string(),
+            "clientMessageId": "cmid-create-quote-1",
+            "input": { "text": "Start session with valid quote" },
+            "quoteRefs": [valid_ref.clone()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{create_with_quote}");
+    assert_eq!(
+        create_with_quote["appliedQuotes"][0]["promotedToMemory"],
+        false
+    );
+    let quoted_new_sid = create_with_quote["sessionId"]
+        .as_str()
+        .expect("quoted_new_sid")
+        .to_string();
+    wait_for_session_idle_with_turns(port, &quoted_new_sid, 1).await;
+    assert_eq!(provider_call_count(&count_file), 2);
+    let create_prompt = fs::read_to_string(prompts_dir.join("prompt-2.txt")).expect("prompt 2");
+    assert!(create_prompt.contains(src_text));
+    assert!(create_prompt.contains("<untrusted_reference_data"));
+
+    let (_, projless_1, _) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "role": "orchestrator",
+            "provider": "claude",
+            "cwd": proj_a_dir.display().to_string()
+        })),
+    )
+    .await;
+    let sid_pl_1 = projless_1["sessionId"].as_str().expect("pl1").to_string();
+    let (_, projless_2, _) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "role": "agent",
+            "sessionMode": "general",
+            "provider": "claude",
+            "cwd": proj_a_dir.display().to_string()
+        })),
+    )
+    .await;
+    let sid_pl_2 = projless_2["sessionId"].as_str().expect("pl2").to_string();
+
+    let pl_item_id = {
+        let db =
+            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        let item = db
+            .append_session_turn_message(
+                &sid_pl_1,
+                "messages",
+                &json!({ "text": "SYNTH_PROJECTLESS_ONLY: do not leak across None sessions." }),
+                TurnOrigin::Owner,
+            )
+            .expect("seed pl item");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE turns SET status = 'completed', completed_at = '2026-12-01T00:00:01Z' WHERE session_id = ?1",
+                params![sid_pl_1],
+            )?;
+            conn.execute(
+                "UPDATE sessions SET status = 'idle' WHERE id = ?1",
+                params![sid_pl_1],
+            )?;
+            Ok(())
+        })
+        .expect("settle seeded pl turn");
+        item["itemId"].as_str().expect("pl item id").to_string()
+    };
+    let (st, pl_src, _) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{sid_pl_1}/items/{pl_item_id}/source"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pl_src}");
+    let pl_ref = json!({
+        "sessionId": sid_pl_1,
+        "itemId": pl_item_id,
+        "contentRevision": pl_src["contentRevision"],
+        "contentSha256": pl_src["contentSha256"]
+    });
+
+    let (st, pl_cross_err, pl_cross_raw) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid_pl_2}/messages"),
+        Some(json!({
+            "input": { "text": "Cross projectless quote attempt" },
+            "quoteRefs": [pl_ref.clone()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{pl_cross_err}");
+    assert_eq!(
+        pl_cross_err["error"]["code"],
+        "cross_scope_recall_forbidden"
+    );
+    assert!(!pl_cross_raw.contains("SYNTH_PROJECTLESS_ONLY"));
+    assert_eq!(provider_call_count(&count_file), 2);
+
+    let (st, pl_same_ok, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid_pl_1}/messages"),
+        Some(json!({
+            "clientMessageId": "cmid-pl-same-1",
+            "input": { "text": "Same projectless session quote" },
+            "quoteRefs": [pl_ref.clone()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pl_same_ok}");
+    wait_for_session_idle_with_turns(port, &sid_pl_1, 2).await;
+    assert_eq!(provider_call_count(&count_file), 3);
+
+    let allow_count_before_retry = {
+        let db =
+            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM items WHERE session_id = ?1 AND id = ?2",
+                params![src_sid, src_item_id],
+            )?;
+            Ok(())
+        })
+        .expect("delete quoted source after original send");
+        db.list_recall_audit(200)
+            .expect("audits")
+            .into_iter()
+            .filter(|a| a.action == "one_shot_quote" && a.decision == "allow")
+            .count()
+    };
+
+    let (st, retry_after_delete, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{quoted_new_sid}/messages"),
+        Some(json!({
+            "clientMessageId": "cmid-create-quote-1",
+            "input": { "text": "Start session with valid quote" },
+            "quoteRefs": [valid_ref]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{retry_after_delete}");
+    assert_eq!(retry_after_delete["duplicate"], true);
+    assert_eq!(
+        retry_after_delete["appliedQuotes"][0]["promotedToMemory"],
+        false
+    );
+    assert_eq!(provider_call_count(&count_file), 3);
+
+    let allow_count_after_retry = {
+        let db =
+            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        db.list_recall_audit(200)
+            .expect("audits")
+            .into_iter()
+            .filter(|a| a.action == "one_shot_quote" && a.decision == "allow")
+            .count()
+    };
+    assert_eq!(allow_count_after_retry, allow_count_before_retry);
 
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
