@@ -658,12 +658,22 @@ private fun HomeRequestGuide(
     val failed = recent?.statusTone == StatusTone.FAILED
     val heading = MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp, lineHeight = 25.sp, fontWeight = FontWeight.SemiBold)
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-        Text("무엇을 맡길까요?", color = tokens.fg, style = MaterialTheme.typography.headlineSmall, fontSize = 25.sp, lineHeight = 31.sp, fontWeight = FontWeight.Bold)
-        if (hostName.isNotBlank()) Text("$hostName · 연결됨", color = tokens.fg3, fontSize = 15.sp)
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
+            Text("무엇을 맡길까요?", color = tokens.fg, style = MaterialTheme.typography.headlineSmall, fontSize = 25.sp, lineHeight = 31.sp, fontWeight = FontWeight.Bold)
+            if (hostName.isNotBlank()) Text("$hostName · 연결됨", color = tokens.fg3, fontSize = 15.sp)
+        }
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Text(if (failed) "이어서 확인할 일" else "최근 대화", color = tokens.fg, style = heading, modifier = Modifier.weight(1f))
-            TextButton(onClick = onOpenSearch) {
-                Text("전체 대화", color = tokens.accent)
+            Row(
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                    .clip(RoundedCornerShape(AgentFlowRadius.md))
+                    .clickable(role = Role.Button, onClick = onOpenSearch)
+                    .padding(horizontal = AgentFlowSpacing.s1u),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+            ) {
+                Text("전체 대화", color = tokens.accent, style = MaterialTheme.typography.labelLarge)
                 Icon(DsIcons.Chevron, null, Modifier.size(15.dp), tint = tokens.accent)
             }
         }
@@ -672,7 +682,7 @@ private fun HomeRequestGuide(
             Row(
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(tokens.s1)
                     .clickable(role = Role.Button) { onOpenSession(project.projectId, project.name, recent.sessionId) }
-                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s3u),
+                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
@@ -685,7 +695,7 @@ private fun HomeRequestGuide(
             }
         }
         if (showExamples) {
-            Text("새 요청 예시", style = heading, color = tokens.fg, modifier = Modifier.padding(top = AgentFlowSpacing.s1u))
+            Text("새 요청 예시", style = heading, color = tokens.fg)
             Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                 RequestExample("주요 폴더와 처음 읽을 파일을 알려 줘", DsIcons.Folder, tokens.accent, onEdit, Modifier.weight(1f))
                 RequestExample("최근 변경에서 주의할 부분을 짚어 줘", DsIcons.TabBoard, tokens.running, onEdit, Modifier.weight(1f))

@@ -201,6 +201,12 @@ class BriefingHomeGuideRealServerE2eTest {
             composeRule.onAllNodesWithText("보관된 대화").assertCountEquals(0)
             composeRule.onAllNodesWithText("다른 프로젝트 최신 대화").assertCountEquals(0)
 
+            val allConversationsBounds = composeRule.onNodeWithText("전체 대화")
+                .assertIsDisplayed()
+                .getUnclippedBoundsInRoot()
+            assertTrue("All conversations width >= 44dp", (allConversationsBounds.right - allConversationsBounds.left).value >= 44f)
+            assertTrue("All conversations height >= 44dp", (allConversationsBounds.bottom - allConversationsBounds.top).value >= 44f)
+
             val recentBounds = composeRule.onNodeWithText("로그인 오류 확인")
                 .assertIsDisplayed()
                 .getUnclippedBoundsInRoot()
@@ -209,11 +215,25 @@ class BriefingHomeGuideRealServerE2eTest {
 
             val ex1Bounds = composeRule.onNodeWithText(example1).assertIsDisplayed().getUnclippedBoundsInRoot()
             val ex2Bounds = composeRule.onNodeWithText(example2).assertIsDisplayed().getUnclippedBoundsInRoot()
+            val hintBounds = composeRule.onNodeWithText("누르면 입력창에서 수정할 수 있어요.")
+                .assertIsDisplayed()
+                .getUnclippedBoundsInRoot()
+            val pickerBounds = composeRule.onNodeWithTag("home-project-target-picker")
+                .assertIsDisplayed()
+                .getUnclippedBoundsInRoot()
             assertTrue("Examples must not overlap horizontally", ex1Bounds.right.value <= ex2Bounds.left.value)
             assertTrue("Example 1 width >= 44dp", (ex1Bounds.right - ex1Bounds.left).value >= 44f)
             assertTrue("Example 1 height >= 44dp", (ex1Bounds.bottom - ex1Bounds.top).value >= 44f)
             assertTrue("Example 2 width >= 44dp", (ex2Bounds.right - ex2Bounds.left).value >= 44f)
             assertTrue("Example 2 height >= 44dp", (ex2Bounds.bottom - ex2Bounds.top).value >= 44f)
+            Log.i(
+                "BriefingHomeGuideE2E",
+                "VIEWPORT_BOUNDS hintBottom=${hintBounds.bottom.value} pickerTop=${pickerBounds.top.value}",
+            )
+            assertTrue(
+                "Helper hint must remain unclipped above picker bar (hintBottom=${hintBounds.bottom.value}, pickerTop=${pickerBounds.top.value})",
+                hintBounds.bottom.value <= pickerBounds.top.value,
+            )
 
             beforeExamples = readServerLedgerState(serverUrl, token)
             Log.i(
@@ -234,17 +254,38 @@ class BriefingHomeGuideRealServerE2eTest {
             composeRule.waitForIdle()
             composeRule.onNode(hasSetTextAction()).assertTextEquals(example2).assertIsFocused()
             composeRule.onAllNodesWithText(example1).assertCountEquals(0)
+
+            val afterExamples = readServerLedgerState(serverUrl, token)
+            Log.i(
+                "BriefingHomeGuideE2E",
+                "AFTER_EXAMPLES serverUrl=$serverUrl projects=${afterExamples.projectCount} activeSessions=${afterExamples.activeSessionCount} archivedSessions=${afterExamples.archivedSessionCount} messageCounts=${afterExamples.sessionMessageCounts}",
+            )
+            assertEquals("Server project count must remain unchanged", beforeExamples.projectCount, afterExamples.projectCount)
+            assertEquals("Server active session count must remain unchanged", beforeExamples.activeSessionCount, afterExamples.activeSessionCount)
+            assertEquals("Server archived session count must remain unchanged", beforeExamples.archivedSessionCount, afterExamples.archivedSessionCount)
+            assertEquals("Server session message counts must remain unchanged", beforeExamples.sessionMessageCounts, afterExamples.sessionMessageCounts)
+
+            composeRule.onNode(hasSetTextAction()).performTextClearance()
+            composeRule.waitForIdle()
+            waitForText("로그인 오류 확인", timeoutMs = 10_000L)
+            composeRule.onNodeWithText("로그인 오류 확인").assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+
+            waitForText("아직 대화 내용이 없습니다", timeoutMs = 15_000L)
+            composeRule.onAllNodesWithText("무엇을 맡길까요?").assertCountEquals(0)
+            composeRule.onAllNodesWithText("로그인 오류 확인").onFirst().assertIsDisplayed()
+            composeRule.onAllNodesWithText("agentflow-desk").onFirst().assertIsDisplayed()
         }
 
-        val afterExamples = readServerLedgerState(serverUrl, token)
+        val afterOpenSession = readServerLedgerState(serverUrl, token)
         Log.i(
             "BriefingHomeGuideE2E",
-            "AFTER_EXAMPLES serverUrl=$serverUrl projects=${afterExamples.projectCount} activeSessions=${afterExamples.activeSessionCount} archivedSessions=${afterExamples.archivedSessionCount} messageCounts=${afterExamples.sessionMessageCounts}",
+            "AFTER_OPEN_SESSION serverUrl=$serverUrl projects=${afterOpenSession.projectCount} activeSessions=${afterOpenSession.activeSessionCount} archivedSessions=${afterOpenSession.archivedSessionCount} messageCounts=${afterOpenSession.sessionMessageCounts}",
         )
-        assertEquals("Server project count must remain unchanged", beforeExamples.projectCount, afterExamples.projectCount)
-        assertEquals("Server active session count must remain unchanged", beforeExamples.activeSessionCount, afterExamples.activeSessionCount)
-        assertEquals("Server archived session count must remain unchanged", beforeExamples.archivedSessionCount, afterExamples.archivedSessionCount)
-        assertEquals("Server session message counts must remain unchanged", beforeExamples.sessionMessageCounts, afterExamples.sessionMessageCounts)
+        assertEquals("Server project count must remain unchanged after opening session", beforeExamples.projectCount, afterOpenSession.projectCount)
+        assertEquals("Server active session count must remain unchanged after opening session", beforeExamples.activeSessionCount, afterOpenSession.activeSessionCount)
+        assertEquals("Server archived session count must remain unchanged after opening session", beforeExamples.archivedSessionCount, afterOpenSession.archivedSessionCount)
+        assertEquals("Server session message counts must remain unchanged after opening session", beforeExamples.sessionMessageCounts, afterOpenSession.sessionMessageCounts)
     }
 
     private fun hasAnyNodeWithText(text: String): Boolean =
