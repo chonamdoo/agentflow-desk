@@ -101,11 +101,28 @@ public final class LiveStarterIssuesRepository: StarterIssuesRepository, Sendabl
         expectedRepo: String?,
         forSend: Bool
     ) async throws -> StarterIssueRevalidationResult {
+        let context = try await profileStore.activeRequestContext()
+        return try await revalidateStarterIssue(
+            projectId: projectId,
+            number: number,
+            expectedRepo: expectedRepo,
+            forSend: forSend,
+            context: context
+        )
+    }
+
+    func revalidateStarterIssue(
+        projectId: String,
+        number: Int,
+        expectedRepo: String?,
+        forSend: Bool,
+        context: HostRequestContext
+    ) async throws -> StarterIssueRevalidationResult {
         let encodedProjectId = try Self.encodeProjectSegment(projectId)
         guard number > 0 else {
             throw DomainError.invalidInput("이슈 번호는 양의 정수여야 합니다.")
         }
-        let context = try await profileStore.activeRequestContext()
+        try await profileStore.verifyContextActive(context)
         if forSend && context.profile.scope != .standard {
             throw DomainError.serverRefused(
                 code: "readonly_scope",
@@ -151,7 +168,8 @@ public final class LiveStarterIssuesRepository: StarterIssuesRepository, Sendabl
                 projectId: ref.projectId,
                 number: ref.number,
                 expectedRepo: ref.repo,
-                forSend: true
+                forSend: true,
+                context: context
             )
             return StarterIssuesDraftPolicy.evaluatePreSendRevalidation(
                 result: result,

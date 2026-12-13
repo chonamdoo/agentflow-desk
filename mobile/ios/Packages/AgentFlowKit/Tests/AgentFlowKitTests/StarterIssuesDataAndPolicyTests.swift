@@ -615,6 +615,40 @@ final class StarterIssuesDataAndPolicyTests: XCTestCase {
         XCTAssertFalse(StarterIssuesDraftPolicy.applyIssueSelection(item, projectId: "proj-1", hostId: "host-1", to: composing, instantSendEnabled: false).didFill)
     }
 
+    func testHostSwitchAfterPreSendCheckDoesNotQueryAnotherHost() async throws {
+        let hostA = makeProfile(id: "host-a")
+        let hostB = makeProfile(id: "host-b", port: 4318)
+        let api = makeClient()
+        let store = try await makeStore(profile: hostA, apiClient: api, token: "cds_token_a")
+        let repo = LiveStarterIssuesRepository(api: api, profileStore: store)
+        let ref = StarterIssueRef(projectId: "proj-1", repo: "owner/repo", number: 42, hostId: hostA.id)
+        let checked = try await store.activeRequestContext()
+        XCTAssertEqual(checked.profile.id, ref.hostId)
+        try await store.saveProfile(hostB, bearerToken: "cds_token_b")
+        _ = try await store.selectProfile(id: hostB.id)
+        StarterIssuesStubURLProtocol.configure { request in
+            Self.jsonResponse(request, status: 200, body: "{}")
+        }
+        do {
+            _ = try await repo.revalidateStarterIssue(
+                projectId: ref.projectId,
+                number: ref.number,
+                expectedRepo: ref.repo,
+                forSend: true,
+                context: checked
+            )
+            XCTFail("Stale context must be rejected before HTTP")
+        } catch DomainError.noActiveProfile {}
+        let decision = await repo.revalidateForSend(ref: ref, draftText: "초안", attachmentCount: 2)
+        XCTAssertEqual(decision, .blocked(
+            reason: .hostContextChanged,
+            preservedDraft: "초안",
+            preservedAttachmentCount: 2,
+            clearedIssueRef: true
+        ))
+        XCTAssertTrue(StarterIssuesStubURLProtocol.recorded().isEmpty)
+    }
+
     func testHostSwitchMidFlightDiscardsLateResponseAndReducerIsolatesGenerations() async throws {
         let hostA = makeProfile(id: "host-a", port: 4317)
         let hostB = makeProfile(id: "host-b", port: 4318)
