@@ -4226,6 +4226,46 @@ async fn channels_connectors_messenger_adapter_contract_e2e() {
         assert_eq!(other["enabled"], false, "{other}");
     }
 
+    let (st, _, bad_kind) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({ "kind": "gmail", "botToken": "123:bad-kind" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_kind}");
+    assert_eq!(bad_kind["error"]["code"], "connector_provider_mismatch");
+
+    let (st, _, bad_id) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({ "id": "slack", "kind": "slack", "botToken": "123:bad-id" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_id}");
+    assert_eq!(bad_id["error"]["code"], "connector_provider_mismatch");
+
+    let (st, _, blank_secret) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({ "botToken": "   ", "mode": "polling" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{blank_secret}");
+    assert_eq!(blank_secret["error"]["code"], "empty_secrets");
+
+    let (st, _, non_str_secret) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({ "botToken": 42 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{non_str_secret}");
+    assert_eq!(non_str_secret["error"]["code"], "empty_secrets");
+
     let (st, _, paused_tg) = req_json(
         p,
         "PUT",
@@ -4238,6 +4278,22 @@ async fn channels_connectors_messenger_adapter_contract_e2e() {
     assert_eq!(paused_tg["connector"]["configured"], true);
     assert_eq!(paused_tg["connector"]["enabled"], false);
     assert_eq!(paused_tg["connector"]["hasCredentials"], true);
+
+    let (st, _, resumed_tg) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({
+            "botToken": "123456789:synthetic-resumed-telegram-token",
+            "mode": "polling",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resumed_tg}");
+    assert_eq!(resumed_tg["connector"]["provider"], "telegram");
+    assert_eq!(resumed_tg["connector"]["configured"], true);
+    assert_eq!(resumed_tg["connector"]["enabled"], true);
+    assert_eq!(resumed_tg["connector"]["state"], "disconnected");
 
     let (st, _, gmail_created) = req_json(
         p,
@@ -4255,6 +4311,7 @@ async fn channels_connectors_messenger_adapter_contract_e2e() {
     .await;
     assert_eq!(st, StatusCode::CREATED, "{gmail_created}");
 
+    let slack_team_secret = "whsec-slack-team-ops-synthetic-001";
     let (st, _, slack_custom) = req_json(
         p,
         "POST",
@@ -4264,7 +4321,10 @@ async fn channels_connectors_messenger_adapter_contract_e2e() {
             "kind": "slack",
             "label": "Slack Team Ops",
             "transportMode": "webhook",
-            "secrets": { "botToken": "xoxb-synthetic-team" },
+            "secrets": {
+                "botToken": "xoxb-synthetic-team",
+                "webhookSecret": slack_team_secret,
+            },
             "persistenceMode": "memory_only",
         })),
     )
@@ -4288,6 +4348,215 @@ async fn channels_connectors_messenger_adapter_contract_e2e() {
             .all(|entry| entry["provider"] != "gmail"),
         "{with_unified}"
     );
+
+    let wh_now_s = (now_millis() / 1_000).to_string();
+    let team_wh_body = br#"{"event":"ping","id":"team-ops-evt-1"}"#.to_vec();
+    let team_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            slack_team_secret.as_bytes(),
+            format!("{wh_now_s}.{}", String::from_utf8_lossy(&team_wh_body)).as_bytes(),
+        )
+    );
+    let (st, _, team_wh_ok) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &team_sig),
+        ],
+        Some(team_wh_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{team_wh_ok}");
+    assert_eq!(team_wh_ok["connectorId"], "slack-team-ops");
+
+    let (st, _, del_slack_custom) =
+        req_json(p, "DELETE", "/api/channels/connectors/slack", None).await;
+    assert_eq!(st, StatusCode::OK, "{del_slack_custom}");
+    assert_eq!(del_slack_custom["ok"], true);
+    assert_eq!(del_slack_custom["connector"]["provider"], "slack");
+    assert_eq!(del_slack_custom["connector"]["configured"], false);
+    assert_eq!(del_slack_custom["connector"]["enabled"], false);
+    assert_eq!(del_slack_custom["connector"]["hasCredentials"], false);
+
+    let (st, _, after_del_slack) = req_json(p, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{after_del_slack}");
+    assert_eq!(after_del_slack["connectors"][1]["provider"], "slack");
+    assert_eq!(after_del_slack["connectors"][1]["configured"], false);
+    assert_eq!(after_del_slack["connectors"][1]["hasCredentials"], false);
+
+    let post_del_body = br#"{"event":"ping","id":"team-ops-evt-after-del"}"#.to_vec();
+    let post_del_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            slack_team_secret.as_bytes(),
+            format!("{wh_now_s}.{}", String::from_utf8_lossy(&post_del_body)).as_bytes(),
+        )
+    );
+    let (st, _, team_wh_denied) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &post_del_sig),
+        ],
+        Some(post_del_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{team_wh_denied}");
+    assert_eq!(team_wh_denied["error"]["code"], "webhook_not_configured");
+
+    let slack_old_secret = "whsec-slack-primary-old-001";
+    let (st, _, slack_primary) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-primary",
+            "kind": "slack",
+            "label": "Slack Primary",
+            "transportMode": "webhook",
+            "secrets": {
+                "botToken": "xoxb-primary-old",
+                "webhookSecret": slack_old_secret,
+            },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{slack_primary}");
+
+    let slack_new_secret = "whsec-slack-reconfigured-002";
+    let (st, _, slack_reconf) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "botToken": "xoxb-reconfigured-new",
+            "mode": "webhook",
+            "signingSecret": slack_new_secret,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{slack_reconf}");
+    assert_eq!(slack_reconf["connector"]["provider"], "slack");
+    assert_eq!(slack_reconf["connector"]["id"], "slack");
+    assert_eq!(slack_reconf["connector"]["configured"], true);
+    assert_eq!(slack_reconf["connector"]["enabled"], true);
+
+    let reconf_body = br#"{"event":"ping","id":"slack-reconf-check-1"}"#.to_vec();
+    let old_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            slack_old_secret.as_bytes(),
+            format!("{wh_now_s}.{}", String::from_utf8_lossy(&reconf_body)).as_bytes(),
+        )
+    );
+    let new_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            slack_new_secret.as_bytes(),
+            format!("{wh_now_s}.{}", String::from_utf8_lossy(&reconf_body)).as_bytes(),
+        )
+    );
+    let (st, _, old_sig_resp) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &old_sig),
+        ],
+        Some(reconf_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{old_sig_resp}");
+
+    let (st, _, new_sig_resp) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &new_sig),
+        ],
+        Some(reconf_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{new_sig_resp}");
+    assert_eq!(new_sig_resp["connectorId"], "slack");
+
+    let (st, _, ro_pair) = req_json(
+        p,
+        "POST",
+        "/api/network/mobile-pair",
+        Some(json!({ "scope": "mobile:readonly", "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ro_pair}");
+    let ro_code = ro_pair["code"].as_str().expect("mobile pair code");
+    let (st, _, ro_ex) = send_raw(
+        p,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        &[("content-type", "application/json")],
+        Some(
+            serde_json::to_vec(&json!({
+                "code": ro_code,
+                "deviceName": "Readonly Mobile",
+                "host": format!("127.0.0.1:{p}"),
+            }))
+            .expect("json"),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ro_ex}");
+    let ro_tok = ro_ex["sessionToken"]
+        .as_str()
+        .expect("readonly session token");
+    assert_eq!(ro_ex["scope"], "mobile:readonly");
+
+    let (st, _, ro_get) = send_raw(
+        p,
+        "GET",
+        "/api/channels/connectors",
+        Some(ro_tok),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ro_get}");
+    assert_eq!(ro_get["connectors"].as_array().map(Vec::len), Some(4));
+
+    let (st, _, ro_put) = send_raw(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(ro_tok),
+        &[("content-type", "application/json")],
+        Some(serde_json::to_vec(&json!({ "botToken": "123:ro-blocked" })).expect("json")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{ro_put}");
+
+    let (st, _, ro_del) = send_raw(
+        p,
+        "DELETE",
+        "/api/channels/connectors/telegram",
+        Some(ro_tok),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{ro_del}");
 
     let (st, _, del_tg) = req_json(p, "DELETE", "/api/channels/connectors/telegram", None).await;
     assert_eq!(st, StatusCode::OK, "{del_tg}");

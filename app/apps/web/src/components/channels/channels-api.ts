@@ -1,6 +1,20 @@
+import {
+  MESSENGER_PROVIDERS,
+  type MessengerAdapterStatus,
+  MessengerAdapterStatusSchema,
+  type MessengerProvider,
+  MessengerProviderSchema,
+} from "@codeden/contracts";
 import { serverOrigin } from "@/lib/api";
 
-export type MessengerProvider = "telegram" | "slack" | "discord" | "whatsapp";
+export {
+  MESSENGER_PROVIDERS,
+  type MessengerAdapterStatus,
+  MessengerAdapterStatusSchema,
+  type MessengerProvider,
+  MessengerProviderSchema,
+};
+
 export type ChannelProvider = MessengerProvider | "matrix" | "webhook";
 export type ChannelScope = "board:read" | "request:start" | "action:approve" | "run:abort";
 
@@ -11,13 +25,6 @@ export const CHANNEL_SCOPES: readonly ChannelScope[] = [
   "run:abort",
 ];
 
-export const MESSENGER_PROVIDERS: readonly MessengerProvider[] = [
-  "telegram",
-  "slack",
-  "discord",
-  "whatsapp",
-];
-
 export const MESSENGER_PROVIDER_LABELS: Readonly<Record<MessengerProvider, string>> = {
   telegram: "Telegram",
   slack: "Slack",
@@ -26,38 +33,11 @@ export const MESSENGER_PROVIDER_LABELS: Readonly<Record<MessengerProvider, strin
 };
 
 export function isMessengerProvider(value: unknown): value is MessengerProvider {
-  return typeof value === "string" && (MESSENGER_PROVIDERS as readonly string[]).includes(value);
+  return MessengerProviderSchema.safeParse(value).success;
 }
 
 export function isMessengerAdapterStatus(value: unknown): value is MessengerAdapterStatus {
-  if (!value || typeof value !== "object") return false;
-  const rec = value as Record<string, unknown>;
-  return (
-    isMessengerProvider(rec.provider) &&
-    typeof rec.configured === "boolean" &&
-    typeof rec.enabled === "boolean" &&
-    (rec.mode === "webhook" || rec.mode === "polling" || rec.mode === "socket") &&
-    typeof rec.webhookPath === "string" &&
-    typeof rec.signatureAlgorithm === "string" &&
-    typeof rec.signatureHeader === "string"
-  );
-}
-
-export interface MessengerAdapterStatus {
-  readonly provider: MessengerProvider;
-  readonly configured: boolean;
-  readonly enabled: boolean;
-  readonly mode: "webhook" | "polling" | "socket";
-  readonly webhookPath: string;
-  readonly signatureAlgorithm: string;
-  readonly signatureHeader: string;
-  readonly signatureVerified: boolean;
-  readonly hasCredentials: boolean;
-  readonly credentialFingerprint: string | null;
-  readonly lastInboundAt: string | null;
-  readonly lastOutboundAt: string | null;
-  readonly lastError: string | null;
-  readonly pollingActive: boolean;
+  return MessengerAdapterStatusSchema.safeParse(value).success;
 }
 
 export interface ChannelConnectorEvent {

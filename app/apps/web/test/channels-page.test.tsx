@@ -371,6 +371,9 @@ describe("ChannelsPage Web UI", () => {
               pollingActive: false,
             },
             {
+              id: "slack-team-ops",
+              kind: "slack",
+              state: "paused",
               provider: "slack",
               configured: true,
               enabled: false,
@@ -385,6 +388,15 @@ describe("ChannelsPage Web UI", () => {
               lastOutboundAt: null,
               lastError: null,
               pollingActive: false,
+            },
+            {
+              provider: "discord",
+              configured: false,
+              enabled: false,
+              mode: "socket",
+              webhookPath: "/api/channels/connectors/discord/webhook",
+              signatureAlgorithm: "HMAC-SHA256 (timestamp + rawBody)",
+              signatureHeader: "x-agentflow-signature",
             },
             {
               id: "legacy-row-without-provider",

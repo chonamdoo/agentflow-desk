@@ -17,6 +17,34 @@ export const EXTERNAL_CONNECTOR_KINDS = [
 export const ExternalConnectorKindSchema = z.enum(EXTERNAL_CONNECTOR_KINDS);
 export type ExternalConnectorKind = z.infer<typeof ExternalConnectorKindSchema>;
 
+export const MESSENGER_PROVIDERS = ["telegram", "slack", "discord", "whatsapp"] as const;
+
+export const MessengerProviderSchema = z.enum(MESSENGER_PROVIDERS);
+export type MessengerProvider = z.infer<typeof MessengerProviderSchema>;
+
+export const MESSENGER_ADAPTER_MODES = ["webhook", "polling", "socket"] as const;
+
+export const MessengerAdapterModeSchema = z.enum(MESSENGER_ADAPTER_MODES);
+export type MessengerAdapterMode = z.infer<typeof MessengerAdapterModeSchema>;
+
+export const MessengerAdapterStatusSchema = z.object({
+  provider: MessengerProviderSchema,
+  configured: z.boolean(),
+  enabled: z.boolean(),
+  mode: MessengerAdapterModeSchema,
+  webhookPath: z.string().min(1),
+  signatureAlgorithm: z.string().min(1),
+  signatureHeader: z.string().min(1),
+  signatureVerified: z.boolean(),
+  hasCredentials: z.boolean(),
+  credentialFingerprint: z.string().nullable(),
+  lastInboundAt: z.string().nullable(),
+  lastOutboundAt: z.string().nullable(),
+  lastError: z.string().nullable(),
+  pollingActive: z.boolean(),
+});
+export type MessengerAdapterStatus = z.infer<typeof MessengerAdapterStatusSchema>;
+
 export const CONNECTOR_TRANSPORT_MODES = [
   "socket",
   "polling",
