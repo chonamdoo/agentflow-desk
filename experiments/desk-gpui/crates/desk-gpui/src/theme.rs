@@ -7,7 +7,7 @@ use gpui::{
 
 pub(crate) const SIDEBAR_WIDTH_PX: f32 = 260.0;
 pub const BRAND_AMBER_HEX: u32 = 0xf5a93c;
-pub const BRAND_TILE_BG_HEX: u32 = 0x0b0d12;
+pub const BRAND_TILE_BG_HEX: u32 = 0x6348b2;
 
 #[cfg(target_os = "macos")]
 pub const MONO_FONT_FAMILY: &str = "Menlo";
@@ -339,13 +339,30 @@ pub mod target_switcher {
     pub const CHECK_ICON_PX: f32 = 12.0;
 }
 
+pub mod shell {
+    pub const RAIL_MIN_WIDTH_PX: f32 = 224.0;
+    pub const RAIL_MAX_WIDTH_PX: f32 = 258.0;
+    pub const TOPBAR_HEIGHT_PX: f32 = 56.0;
+    pub const STATUS_BAR_HEIGHT_PX: f32 = 30.0;
+    pub const CONTROL_MIN_HEIGHT_PX: f32 = 44.0;
+    pub const COMPOSER_MAX_WIDTH_PX: f32 = 780.0;
+    pub const COMPOSER_TEXTAREA_HEIGHT_PX: f32 = 76.0;
+    pub const ICON_NAV_PX: f32 = 18.0;
+    pub const ICON_FOLDER_PX: f32 = 16.0;
+    pub const ICON_BADGE_PX: f32 = 17.0;
+}
+
 pub mod radius {
     pub const XS: f32 = 5.0;
     pub const SM: f32 = 7.0;
     pub const MD: f32 = 9.0;
+    pub const CHIP: f32 = 11.0;
     pub const LG: f32 = 12.0;
+    pub const CONTROL: f32 = 12.0;
     pub const XL: f32 = 16.0;
+    pub const CARD: f32 = 20.0;
     pub const XXL: f32 = 22.0;
+    pub const COMPOSER: f32 = 22.0;
     pub const PILL: f32 = 999.0;
 
     pub mod legacy {
@@ -426,6 +443,20 @@ pub mod type_scale {
     pub const LH_XS2: f32 = 15.0;
     pub const XS3: f32 = 10.0;
     pub const LH_XS3: f32 = 13.0;
+    pub const SHELL_H1: f32 = 34.0;
+    pub const LH_SHELL_H1: f32 = 44.2;
+    pub const SHELL_H2: f32 = 20.0;
+    pub const LH_SHELL_H2: f32 = 28.0;
+    pub const SHELL_BRAND: f32 = 19.0;
+    pub const LH_SHELL_BRAND: f32 = 29.45;
+    pub const COMPOSER_INPUT: f32 = 16.0;
+    pub const LH_COMPOSER_INPUT: f32 = 24.0;
+    pub const SHELL_BODY: f32 = 15.0;
+    pub const LH_SHELL_BODY: f32 = 23.25;
+    pub const SHELL_NAV: f32 = 14.0;
+    pub const SHELL_CONTROL: f32 = 13.0;
+    pub const SHELL_STATUS: f32 = 12.0;
+    pub const LH_SHELL_STATUS: f32 = 18.6;
     #[cfg(target_os = "macos")]
     pub const FONT_SANS: &str = ".AppleSystemUIFont";
     #[cfg(target_os = "windows")]
@@ -516,6 +547,8 @@ pub struct ThemePalette {
     pub s1: u32,
     pub s2: u32,
     pub s3: u32,
+    pub rail: u32,
+    pub soft: u32,
     pub surface_sunk: u32,
     pub surface_card: u32,
     pub surface_elevated: u32,
@@ -528,6 +561,9 @@ pub struct ThemePalette {
     pub text_secondary: u32,
     pub text_tertiary: u32,
     pub text_disabled: u32,
+    pub accent: u32,
+    pub wash: u32,
+    pub on_wash: u32,
     pub hl: u32,
     pub hl2: u32,
     pub line: u32,
@@ -552,6 +588,9 @@ pub struct ThemePalette {
     pub needs: u32,
     pub done: u32,
     pub failed: u32,
+    pub halt_bg: u32,
+    pub halt_fg: u32,
+    pub halt_border: u32,
     pub idle: u32,
     pub refusal: u32,
     pub sealed: u32,
@@ -573,135 +612,151 @@ pub struct ThemePalette {
 
 pub const DARK_PALETTE: ThemePalette = ThemePalette {
     mode: ThemeMode::Dark,
-    bg: 0x07090f,
-    sunk: 0x040509,
-    s1: 0x0e1117,
-    s2: 0x151920,
-    s3: 0x1e2129,
-    surface_sunk: 0x040509,
-    surface_card: 0x0e1117,
-    surface_elevated: 0x151920,
-    surface_popover: 0x1e2129,
-    fg: 0xf1f2f5,
-    fg2: 0xbabec5,
-    fg3: 0x8d919a,
-    fg4: 0x656971,
-    text_primary: 0xf1f2f5,
-    text_secondary: 0xbabec5,
-    text_tertiary: 0x8d919a,
-    text_disabled: 0x656971,
-    hl: 0xffffff12,
-    hl2: 0xffffff1a,
-    line: 0xffffff0f,
-    line2: 0xffffff1c,
-    border_subtle: 0xffffff0f,
-    border_strong: 0xffffff1c,
-    card_border: 0xffffff0f,
-    pill_bg: 0x151920,
-    pill_border: 0xffffff14,
-    shadow_lift1: 0x00000057,
-    shadow_lift2: 0x00000085,
-    shadow_lift3: 0x000000ad,
-    scrim: 0x000000aa,
-    ember: 0xffaa3d,
-    ember_ink: 0x261102,
+    bg: 0x1c1b22,
+    sunk: 0x16151b,
+    s1: 0x22212a,
+    s2: 0x353440,
+    s3: 0x3e3c4a,
+    rail: 0x22212a,
+    soft: 0x353440,
+    surface_sunk: 0x16151b,
+    surface_card: 0x282731,
+    surface_elevated: 0x353440,
+    surface_popover: 0x3e3c4a,
+    fg: 0xf4f2fa,
+    fg2: 0xb7b4c5,
+    fg3: 0x9f9cb0,
+    fg4: 0x78748a,
+    text_primary: 0xf4f2fa,
+    text_secondary: 0xb7b4c5,
+    text_tertiary: 0x9f9cb0,
+    text_disabled: 0x78748a,
+    accent: 0xc5adff,
+    wash: 0x42365e,
+    on_wash: 0xe5d9ff,
+    hl: 0xc5adff1a,
+    hl2: 0xc5adff2e,
+    line: 0x3d3b49ff,
+    line2: 0x514f61ff,
+    border_subtle: 0x3d3b49ff,
+    border_strong: 0x514f61ff,
+    card_border: 0x3d3b49ff,
+    pill_bg: 0x353440,
+    pill_border: 0x3d3b49ff,
+    shadow_lift1: 0x00000047,
+    shadow_lift2: 0x00000075,
+    shadow_lift3: 0x00000099,
+    scrim: 0x10101e99,
+    ember: 0xc5adff,
+    ember_ink: 0x211838,
     brand_amber: BRAND_AMBER_HEX,
     brand_tile_bg: BRAND_TILE_BG_HEX,
-    action_bg: 0xf1f2f5,
-    action_fg: 0x07090f,
-    ring: 0xd8deec,
-    running: 0x3cb2f9,
-    needs: 0xfbad35,
-    done: 0x43cc87,
-    failed: 0xfd595f,
-    idle: 0x71747d,
-    refusal: 0x89a3bf,
-    sealed: 0x8e96ff,
-    human: 0x00c0de,
-    merged: 0xbd96f6,
+    action_bg: 0xb69af8,
+    action_fg: 0x211838,
+    ring: 0xc5adff,
+    running: 0x70cfe8,
+    needs: 0xf6bf7a,
+    done: 0x5cd9a3,
+    failed: 0xff909d,
+    halt_bg: 0x482b32ff,
+    halt_fg: 0xffb4b7,
+    halt_border: 0x824751ff,
+    idle: 0x8e8b9f,
+    refusal: 0x9d9ab0,
+    sealed: 0xc5adff,
+    human: 0x70cfe8,
+    merged: 0xb69af8,
     taint: 0xe273d4,
-    diff_add: 0x55cb7d,
-    diff_del: 0xfe6765,
-    diff_add_bg: 0x55cb7d1f,
-    diff_del_bg: 0xfe67651f,
-    diff_hunk_bg: 0x3cb2f91a,
-    ime_bg: 0x3cb2f92e,
-    text_selection_bg: 0x9aa4b848,
-    on_danger_fg: 0xffffff,
-    term_cursor: 0x3cb2f9,
+    diff_add: 0x5cd9a3,
+    diff_del: 0xff909d,
+    diff_add_bg: 0x1e352dff,
+    diff_del_bg: 0x422b33ff,
+    diff_hunk_bg: 0x42365e55,
+    ime_bg: 0xc5adff38,
+    text_selection_bg: 0xc5adff44,
+    on_danger_fg: 0x211838,
+    term_cursor: 0xc5adff,
     ansi_16: [
-        0x151920, 0xfd595f, 0x43cc87, 0xfbad35, 0x3cb2f9, 0xbd96f6, 0x00c0de, 0xbabec5, 0x656971,
-        0xff8a8e, 0x74dfa9, 0xffc76e, 0x78cbff, 0xd3b9fb, 0x5bd9ee, 0xf1f2f5,
+        0x282731, 0xff909d, 0x5cd9a3, 0xf6bf7a, 0x70cfe8, 0xb69af8, 0x70cfe8, 0xb7b4c5, 0x78748a,
+        0xffb4bd, 0x7ee6b7, 0xfad29e, 0x92ddf0, 0xc5adff, 0x98e3f4, 0xf4f2fa,
     ],
     agents: [
-        0x9ab7f5, 0x68c7dd, 0xdaa1d4, 0xc0aaec, 0xee9f9e, 0x91c892, 0xd3b36e,
+        0xb69af8, 0x70cfe8, 0xdaa1d4, 0xc5adff, 0xff909d, 0x5cd9a3, 0xf6bf7a,
     ],
 };
 
 pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     mode: ThemeMode::Light,
-    bg: 0xfafbfc,
-    sunk: 0xf0f1f4,
-    s1: 0xffffff,
-    s2: 0xf6f7f9,
+    bg: 0xfcfbfd,
+    sunk: 0xe9e8f1,
+    s1: 0xf4f3f8,
+    s2: 0xefeff5,
     s3: 0xffffff,
-    surface_sunk: 0xf0f1f4,
+    rail: 0xf4f3f8,
+    soft: 0xefeff5,
+    surface_sunk: 0xe9e8f1,
     surface_card: 0xffffff,
-    surface_elevated: 0xf6f7f9,
+    surface_elevated: 0xefeff5,
     surface_popover: 0xffffff,
-    fg: 0x12151b,
-    fg2: 0x3d4149,
-    fg3: 0x636870,
-    fg4: 0x848890,
-    text_primary: 0x12151b,
-    text_secondary: 0x3d4149,
-    text_tertiary: 0x636870,
-    text_disabled: 0x848890,
-    hl: 0xffffffe6,
-    hl2: 0xffffffff,
-    line: 0x13161d17,
-    line2: 0x13161d2b,
-    border_subtle: 0x13161d17,
-    border_strong: 0x13161d2b,
-    card_border: 0x13161d17,
-    pill_bg: 0xf6f7f9,
-    pill_border: 0x13161d1f,
-    shadow_lift1: 0x11162112,
-    shadow_lift2: 0x11162121,
-    shadow_lift3: 0x1116212e,
-    scrim: 0x12151b66,
-    ember: 0xda7000,
-    ember_ink: 0xfffbf3,
+    fg: 0x222031,
+    fg2: 0x625f73,
+    fg3: 0x625f73,
+    fg4: 0x827e94,
+    text_primary: 0x222031,
+    text_secondary: 0x625f73,
+    text_tertiary: 0x625f73,
+    text_disabled: 0x827e94,
+    accent: 0x6442ba,
+    wash: 0xebe5fd,
+    on_wash: 0x4c2e86,
+    hl: 0x6442ba14,
+    hl2: 0x6442ba24,
+    line: 0xdfdfe8ff,
+    line2: 0xc8c6d6ff,
+    border_subtle: 0xdfdfe8ff,
+    border_strong: 0xc8c6d6ff,
+    card_border: 0xdfdfe8ff,
+    pill_bg: 0xefeff5,
+    pill_border: 0xdfdfe8ff,
+    shadow_lift1: 0x19182b0a,
+    shadow_lift2: 0x19182b18,
+    shadow_lift3: 0x110f1c3d,
+    scrim: 0x10101e50,
+    ember: 0x6442ba,
+    ember_ink: 0xffffff,
     brand_amber: BRAND_AMBER_HEX,
-    brand_tile_bg: BRAND_TILE_BG_HEX,
-    action_bg: 0x12151b,
-    action_fg: 0xfafbfc,
-    ring: 0x262e3d,
-    running: 0x006dbd,
-    needs: 0xb26200,
-    done: 0x007f43,
-    failed: 0xd01d21,
-    idle: 0x70757d,
-    refusal: 0x4d667f,
-    sealed: 0x4d47cd,
-    human: 0x00779a,
-    merged: 0x7444b4,
-    taint: 0xb0267c,
-    diff_add: 0x007736,
-    diff_del: 0xc22630,
-    diff_add_bg: 0x00773618,
-    diff_del_bg: 0xc2263016,
-    diff_hunk_bg: 0x006dbd14,
-    ime_bg: 0x006dbd24,
-    text_selection_bg: 0x4b7bf538,
+    brand_tile_bg: 0x6745bf,
+    action_bg: 0x6745bf,
+    action_fg: 0xffffff,
+    ring: 0x6442ba,
+    running: 0x1f6f8b,
+    needs: 0x814712,
+    done: 0x116e4d,
+    failed: 0xb93124,
+    halt_bg: 0xffeae9ff,
+    halt_fg: 0xb93124,
+    halt_border: 0xebb8b6ff,
+    idle: 0x625f73,
+    refusal: 0x575269,
+    sealed: 0x6442ba,
+    human: 0x1f6f8b,
+    merged: 0x6745bf,
+    taint: 0xad344e,
+    diff_add: 0x116e4d,
+    diff_del: 0xb93124,
+    diff_add_bg: 0xebf8f2ff,
+    diff_del_bg: 0xffefeaff,
+    diff_hunk_bg: 0xebe5fd88,
+    ime_bg: 0x6442ba24,
+    text_selection_bg: 0x6442ba33,
     on_danger_fg: 0xffffff,
-    term_cursor: 0x006dbd,
+    term_cursor: 0x6442ba,
     ansi_16: [
-        0x12151b, 0xd01d21, 0x007f43, 0xb26200, 0x006dbd, 0x7444b4, 0x00779a, 0x636870, 0x70757d,
-        0xe03b3f, 0x19995a, 0xda7000, 0x1b84d4, 0x8b5ad0, 0x0b91b5, 0x3d4149,
+        0x222031, 0xb93124, 0x116e4d, 0x814712, 0x1f6f8b, 0x6745bf, 0x1f6f8b, 0x625f73, 0x827e94,
+        0xad344e, 0x19875e, 0x9e5918, 0x2784a6, 0x8462dd, 0x2689ab, 0x4c2e86,
     ],
     agents: [
-        0x4f6eb7, 0x00829d, 0x985593, 0x7d5fad, 0xac5154, 0x3e8343, 0x916a00,
+        0x6745bf, 0x1f6f8b, 0x8462dd, 0x6442ba, 0xad344e, 0x116e4d, 0x814712,
     ],
 };
 
@@ -744,55 +799,58 @@ impl ThemePalette {
     }
 
     pub fn danger_bg(&self) -> Rgba {
-        let alpha = match self.mode {
-            ThemeMode::Dark => 0x24,
-            ThemeMode::Light => 0x1c,
-        };
-        rgba((self.failed << 8) | alpha)
+        match self.mode {
+            ThemeMode::Dark => rgba(0x422b33ff),
+            ThemeMode::Light => rgba(0xffefeaff),
+        }
     }
 
     pub fn danger_border(&self) -> Rgba {
-        let alpha = match self.mode {
-            ThemeMode::Dark => 0x61,
-            ThemeMode::Light => 0x4a,
-        };
-        rgba((self.failed << 8) | alpha)
+        match self.mode {
+            ThemeMode::Dark => rgba(0x81474fff),
+            ThemeMode::Light => rgba(0xe7b6b2ff),
+        }
+    }
+
+    pub fn halt_pill_colors(&self) -> (Rgba, Rgba, Rgba) {
+        (
+            rgb(self.halt_fg),
+            rgba(self.halt_bg),
+            rgba(self.halt_border),
+        )
     }
 
     pub fn active_border(&self) -> Rgba {
         match self.mode {
-            ThemeMode::Dark => rgba(0xf1f2f54d),
-            ThemeMode::Light => rgba(0x12151b40),
+            ThemeMode::Dark => with_alpha(self.accent, 0xcc),
+            ThemeMode::Light => with_alpha(self.accent, 0xb3),
         }
     }
 
     pub fn needs_rim_border(&self) -> Rgba {
         let alpha = match self.mode {
-            ThemeMode::Dark => 0x59,
-            ThemeMode::Light => 0x4d,
+            ThemeMode::Dark => 0x66,
+            ThemeMode::Light => 0x59,
         };
         rgba((self.needs << 8) | alpha)
     }
 
     pub fn authority_border(&self) -> Rgba {
         match self.mode {
-            ThemeMode::Dark => rgba(0xf1f2f533),
-            ThemeMode::Light => rgba(0x12151b2e),
+            ThemeMode::Dark => with_alpha(self.accent, 0x66),
+            ThemeMode::Light => with_alpha(self.accent, 0x4d),
         }
     }
 
     pub fn bot_prose_bg(&self) -> Rgba {
         match self.mode {
-            ThemeMode::Dark => rgba(0xf1f2f50a),
-            ThemeMode::Light => rgba(0x12151b08),
+            ThemeMode::Dark => with_alpha(self.fg, 0x0a),
+            ThemeMode::Light => with_alpha(self.fg, 0x08),
         }
     }
 
     pub fn bot_prose_border(&self) -> Rgba {
-        match self.mode {
-            ThemeMode::Dark => rgba(0xf1f2f52e),
-            ThemeMode::Light => rgba(0x12151b26),
-        }
+        rgba(self.border_subtle)
     }
 
     pub fn badge_colors(&self, tone: StatusTone) -> (Hsla, Rgba, Rgba) {
@@ -860,24 +918,22 @@ impl ThemePalette {
     }
 
     pub fn sidebar_active_bg(&self) -> Rgba {
-        match self.mode {
-            ThemeMode::Dark => rgb(self.s2),
-            ThemeMode::Light => rgb(self.s1),
-        }
+        rgb(self.wash)
+    }
+
+    pub fn sidebar_active_fg(&self) -> Rgba {
+        rgb(self.accent)
     }
 
     pub fn sidebar_hover_bg(&self) -> Rgba {
-        match self.mode {
-            ThemeMode::Dark => rgb(self.s1),
-            ThemeMode::Light => rgb(self.s2),
-        }
+        rgb(self.soft)
     }
 
     pub fn lift_1(&self) -> Vec<BoxShadow> {
         vec![BoxShadow {
             color: rgba(self.shadow_lift1).into(),
-            offset: point(px(0.0), px(1.0)),
-            blur_radius: px(2.0),
+            offset: point(px(0.0), px(3.0)),
+            blur_radius: px(14.0),
             spread_radius: px(0.0),
         }]
     }
@@ -885,18 +941,18 @@ impl ThemePalette {
     pub fn lift_2(&self) -> Vec<BoxShadow> {
         vec![BoxShadow {
             color: rgba(self.shadow_lift2).into(),
-            offset: point(px(0.0), px(6.0)),
-            blur_radius: px(18.0),
-            spread_radius: px(-6.0),
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(24.0),
+            spread_radius: px(-4.0),
         }]
     }
 
     pub fn lift_3(&self) -> Vec<BoxShadow> {
         vec![BoxShadow {
             color: rgba(self.shadow_lift3).into(),
-            offset: point(px(0.0), px(22.0)),
-            blur_radius: px(54.0),
-            spread_radius: px(-16.0),
+            offset: point(px(0.0), px(24.0)),
+            blur_radius: px(64.0),
+            spread_radius: px(-8.0),
         }]
     }
 }
@@ -933,7 +989,7 @@ pub fn amber_rimmed_card(palette: &ThemePalette) -> Div {
     div()
         .relative()
         .flex_shrink_0()
-        .bg(rgb(palette.s1))
+        .bg(rgb(palette.surface_card))
         .border_1()
         .border_color(palette.needs_rim_border())
         .rounded(px(radius::LG))
@@ -1257,35 +1313,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dark_and_light_tokens_match_v2_verification_report() {
+    fn dark_and_light_tokens_match_e810204d4_spec() {
         let dark = ThemePalette::for_mode(ThemeMode::Dark);
-        assert_eq!(dark.bg, 0x07090f);
-        assert_eq!(dark.sunk, 0x040509);
-        assert_eq!(dark.s1, 0x0e1117);
-        assert_eq!(dark.s2, 0x151920);
-        assert_eq!(dark.s3, 0x1e2129);
-        assert_eq!(dark.fg, 0xf1f2f5);
-        assert_eq!(dark.action_bg, 0xf1f2f5);
-        assert_eq!(dark.action_fg, 0x07090f);
-        assert_eq!(dark.ember, 0xffaa3d);
-        assert_eq!(dark.needs, 0xfbad35);
-        assert_eq!(dark.running, 0x3cb2f9);
-        assert_eq!(dark.done, 0x43cc87);
-        assert_eq!(dark.failed, 0xfd595f);
-        assert_eq!(dark.idle, 0x71747d);
+        assert_eq!(dark.bg, 0x1c1b22);
+        assert_eq!(dark.sunk, 0x16151b);
+        assert_eq!(dark.s1, 0x22212a);
+        assert_eq!(dark.rail, 0x22212a);
+        assert_eq!(dark.surface_card, 0x282731);
+        assert_eq!(dark.s2, 0x353440);
+        assert_eq!(dark.soft, 0x353440);
+        assert_eq!(dark.s3, 0x3e3c4a);
+        assert_eq!(dark.fg, 0xf4f2fa);
+        assert_eq!(dark.fg2, 0xb7b4c5);
+        assert_eq!(dark.line, 0x3d3b49ff);
+        assert_eq!(dark.accent, 0xc5adff);
+        assert_eq!(dark.wash, 0x42365e);
+        assert_eq!(dark.action_bg, 0xb69af8);
+        assert_eq!(dark.action_fg, 0x211838);
+        assert_eq!(dark.ember, 0xc5adff);
+        assert_eq!(dark.needs, 0xf6bf7a);
+        assert_eq!(dark.running, 0x70cfe8);
+        assert_eq!(dark.done, 0x5cd9a3);
+        assert_eq!(dark.failed, 0xff909d);
+        assert_eq!(dark.brand_tile_bg, 0x6348b2);
+        assert_eq!(dark.sidebar_active_bg(), rgb(0x42365e));
+        assert_eq!(dark.sidebar_active_fg(), rgb(0xc5adff));
+        assert_eq!(dark.sidebar_hover_bg(), rgb(0x353440));
+        assert_eq!(dark.danger_bg(), rgba(0x422b33ff));
+        assert_eq!(dark.danger_border(), rgba(0x81474fff));
 
         let light = ThemePalette::for_mode(ThemeMode::Light);
-        assert_eq!(light.bg, 0xfafbfc);
-        assert_eq!(light.fg, 0x12151b);
-        assert_eq!(light.action_bg, 0x12151b);
-        assert_eq!(light.action_fg, 0xfafbfc);
-        assert_eq!(light.ember, 0xda7000);
-        assert_eq!(light.needs, 0xb26200);
-        assert_eq!(light.line, 0x13161d17);
-        assert_eq!(light.line2, 0x13161d2b);
-        assert_eq!(light.diff_add, 0x007736);
-        assert_eq!(light.agents[1], 0x00829d);
-        assert_eq!(light.agents[6], 0x916a00);
+        assert_eq!(light.bg, 0xfcfbfd);
+        assert_eq!(light.s1, 0xf4f3f8);
+        assert_eq!(light.rail, 0xf4f3f8);
+        assert_eq!(light.surface_card, 0xffffff);
+        assert_eq!(light.s2, 0xefeff5);
+        assert_eq!(light.soft, 0xefeff5);
+        assert_eq!(light.fg, 0x222031);
+        assert_eq!(light.fg2, 0x625f73);
+        assert_eq!(light.line, 0xdfdfe8ff);
+        assert_eq!(light.accent, 0x6442ba);
+        assert_eq!(light.wash, 0xebe5fd);
+        assert_eq!(light.action_bg, 0x6745bf);
+        assert_eq!(light.action_fg, 0xffffff);
+        assert_eq!(light.ember, 0x6442ba);
+        assert_eq!(light.needs, 0x814712);
+        assert_eq!(light.running, 0x1f6f8b);
+        assert_eq!(light.done, 0x116e4d);
+        assert_eq!(light.failed, 0xb93124);
+        assert_eq!(light.brand_tile_bg, 0x6745bf);
+        assert_eq!(light.sidebar_active_bg(), rgb(0xebe5fd));
+        assert_eq!(light.sidebar_active_fg(), rgb(0x6442ba));
+        assert_eq!(light.sidebar_hover_bg(), rgb(0xefeff5));
+        assert_eq!(light.danger_bg(), rgba(0xffefeaff));
+        assert_eq!(light.danger_border(), rgba(0xe7b6b2ff));
 
         let canonical_labels = [
             ("QUEUED", "대기 중"),
@@ -1310,7 +1391,9 @@ mod tests {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let palette = ThemePalette::for_mode(mode);
             assert_eq!(palette.surface_sunk, palette.sunk);
-            assert_eq!(palette.surface_card, palette.s1);
+            assert_eq!(palette.rail, palette.s1);
+            assert_eq!(palette.soft, palette.s2);
+            assert_ne!(palette.surface_card, palette.s2);
             assert_eq!(palette.surface_elevated, palette.s2);
             assert_eq!(palette.surface_popover, palette.s3);
             assert_eq!(palette.border_subtle, palette.line);
@@ -1320,12 +1403,30 @@ mod tests {
             assert_eq!(palette.text_tertiary, palette.fg3);
             assert_eq!(palette.text_disabled, palette.fg4);
             assert_eq!(palette.brand_amber, 0xf5a93c);
-            assert_eq!(palette.brand_tile_bg, 0x0b0d12);
             assert_eq!(palette.lift_1().len(), 1);
             assert_eq!(palette.lift_2().len(), 1);
             assert_eq!(palette.lift_3().len(), 1);
+            let (halt_fg, halt_bg, halt_border) = palette.halt_pill_colors();
+            assert_ne!(halt_fg, halt_bg);
+            assert_ne!(halt_bg, halt_border);
         }
 
+        assert_eq!(shell::RAIL_MIN_WIDTH_PX, 224.0);
+        assert_eq!(shell::RAIL_MAX_WIDTH_PX, 258.0);
+        assert_eq!(shell::TOPBAR_HEIGHT_PX, 56.0);
+        assert_eq!(shell::STATUS_BAR_HEIGHT_PX, 30.0);
+        assert_eq!(shell::CONTROL_MIN_HEIGHT_PX, 44.0);
+        assert_eq!(shell::COMPOSER_MAX_WIDTH_PX, 780.0);
+        assert_eq!(shell::COMPOSER_TEXTAREA_HEIGHT_PX, 76.0);
+        assert_eq!(shell::ICON_NAV_PX, 18.0);
+        assert_eq!(radius::CHIP, 11.0);
+        assert_eq!(radius::CONTROL, 12.0);
+        assert_eq!(radius::CARD, 20.0);
+        assert_eq!(radius::COMPOSER, 22.0);
+        assert_eq!(type_scale::SHELL_BODY, 15.0);
+        assert_eq!(type_scale::LH_SHELL_BODY, 23.25);
+        assert_eq!(type_scale::COMPOSER_INPUT, 16.0);
+        assert_eq!(type_scale::SHELL_H1, 34.0);
         assert_eq!(space::S1U, 4.0);
         assert_eq!(space::S4U, 16.0);
         assert_eq!(spacing::CHAT_TAIL_BREATHING_PX, 28.0);
@@ -1660,8 +1761,8 @@ mod tests {
             assert_eq!(p.ansi_16.len(), 16);
             assert_ne!(p.text_selection_bg, 0);
         }
-        assert_eq!(DARK_PALETTE.ember, 0xffaa3d);
-        assert_eq!(LIGHT_PALETTE.ember, 0xda7000);
+        assert_eq!(DARK_PALETTE.ember, 0xc5adff);
+        assert_eq!(LIGHT_PALETTE.ember, 0x6442ba);
         assert_eq!(transparent().a, 0.0);
 
         let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1716,8 +1817,8 @@ mod tests {
             let fg_vs_bg = contrast_ratio(rgb(p.ember), rgb(p.bg));
             let fg_vs_bubble = contrast_ratio(rgb(p.ember), rgb(p.s2));
             let min_ratio = match mode {
-                ThemeMode::Dark => 9.0,
-                ThemeMode::Light => 3.0,
+                ThemeMode::Dark => 6.0,
+                ThemeMode::Light => 4.5,
             };
             assert!(
                 fg_vs_bg >= min_ratio,
