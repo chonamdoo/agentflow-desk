@@ -594,9 +594,62 @@ class AndroidStateJourneyContractTest {
                 replayFailure = null,
                 mode = AndroidJourneyReplayMode.ALLOW_CROSS_BUILD_FIX_VERIFICATION,
                 signingKey = signingKey,
+                repeatedPassConsistent = true,
             ),
         )
         assertEquals(2, AndroidJourneyReplayVerdict.HARNESS_ERROR.exitCode)
+
+        val futureV3 = recorded.copy(contractVersion = 3).signedWith(signingKey)
+        assertEquals(
+            AndroidJourneyReplayVerdict.HARNESS_ERROR,
+            AndroidJourneyReplayJudge.judge(
+                recorded = futureV3,
+                currentServerBinSha256 = "2".repeat(64),
+                replayFailure = null,
+                mode = AndroidJourneyReplayMode.ALLOW_CROSS_BUILD_FIX_VERIFICATION,
+                signingKey = signingKey,
+                repeatedPassConsistent = true,
+            ),
+        )
+
+        val wrongDriver = recorded.copy(clientExecutionKind = "mock_driver").signedWith(signingKey)
+        assertEquals(
+            AndroidJourneyReplayVerdict.HARNESS_ERROR,
+            AndroidJourneyReplayJudge.judge(
+                recorded = wrongDriver,
+                currentServerBinSha256 = "2".repeat(64),
+                replayFailure = null,
+                mode = AndroidJourneyReplayMode.ALLOW_CROSS_BUILD_FIX_VERIFICATION,
+                signingKey = signingKey,
+                repeatedPassConsistent = true,
+            ),
+        )
+
+        val emptyMinimal = recorded.copy(minimalCommands = emptyList(), minimalCommandCount = 0).signedWith(signingKey)
+        assertEquals(
+            AndroidJourneyReplayVerdict.HARNESS_ERROR,
+            AndroidJourneyReplayJudge.judge(
+                recorded = emptyMinimal,
+                currentServerBinSha256 = "2".repeat(64),
+                replayFailure = null,
+                mode = AndroidJourneyReplayMode.ALLOW_CROSS_BUILD_FIX_VERIFICATION,
+                signingKey = signingKey,
+                repeatedPassConsistent = true,
+            ),
+        )
+
+        val mismatchedCount = recorded.copy(minimalCommandCount = 99).signedWith(signingKey)
+        assertEquals(
+            AndroidJourneyReplayVerdict.HARNESS_ERROR,
+            AndroidJourneyReplayJudge.judge(
+                recorded = mismatchedCount,
+                currentServerBinSha256 = "2".repeat(64),
+                replayFailure = null,
+                mode = AndroidJourneyReplayMode.ALLOW_CROSS_BUILD_FIX_VERIFICATION,
+                signingKey = signingKey,
+                repeatedPassConsistent = true,
+            ),
+        )
 
         assertEquals(
             AndroidJourneyReplayVerdict.HARNESS_ERROR,
@@ -609,6 +662,19 @@ class AndroidStateJourneyContractTest {
             ),
         )
 
+        val hexArtifact = recorded.copy(serverBinSha256 = "a".repeat(64)).signedWith(signingKey)
+        assertEquals(
+            AndroidJourneyReplayVerdict.FLAKY_PASS,
+            AndroidJourneyReplayJudge.judge(
+                recorded = hexArtifact,
+                currentServerBinSha256 = "A".repeat(64),
+                replayFailure = null,
+                mode = AndroidJourneyReplayMode.ALLOW_CROSS_BUILD_FIX_VERIFICATION,
+                signingKey = signingKey,
+                repeatedPassConsistent = true,
+            ),
+        )
+
         val sameFailure = AndroidJourneyFailure(
             stepIndex = 0,
             failureCode = recorded.failureCode,
@@ -618,8 +684,8 @@ class AndroidStateJourneyContractTest {
         assertEquals(
             AndroidJourneyReplayVerdict.REPRODUCED,
             AndroidJourneyReplayJudge.judge(
-                recorded = recorded,
-                currentServerBinSha256 = "1".repeat(64),
+                recorded = hexArtifact,
+                currentServerBinSha256 = "A".repeat(64),
                 replayFailure = sameFailure,
                 mode = AndroidJourneyReplayMode.SAME_BUILD_ONLY,
                 signingKey = signingKey,
@@ -648,9 +714,21 @@ class AndroidStateJourneyContractTest {
                 replayFailure = null,
                 mode = AndroidJourneyReplayMode.ALLOW_CROSS_BUILD_FIX_VERIFICATION,
                 signingKey = signingKey,
+                repeatedPassConsistent = true,
             ),
         )
         assertEquals(4, AndroidJourneyReplayVerdict.FLAKY_PASS.exitCode)
+
+        assertEquals(
+            AndroidJourneyReplayVerdict.FLAKY_PASS,
+            AndroidJourneyReplayJudge.judge(
+                recorded = recorded,
+                currentServerBinSha256 = "2".repeat(64),
+                replayFailure = null,
+                mode = AndroidJourneyReplayMode.ALLOW_CROSS_BUILD_FIX_VERIFICATION,
+                signingKey = signingKey,
+            ),
+        )
 
         assertEquals(
             AndroidJourneyReplayVerdict.FIXED_PASS,
@@ -664,5 +742,26 @@ class AndroidStateJourneyContractTest {
             ),
         )
         assertEquals(0, AndroidJourneyReplayVerdict.FIXED_PASS.exitCode)
+
+        val orderA = recorded.copy(
+            sideEffects = AndroidJourneySideEffects(
+                providerInvocations = linkedMapOf("codex" to 2, "agy" to 1, "claude" to 3),
+                deniedSideEffects = 1,
+            ),
+        ).signedWith(signingKey)
+        val orderB = recorded.copy(
+            sideEffects = AndroidJourneySideEffects(
+                providerInvocations = linkedMapOf("claude" to 3, "agy" to 1, "codex" to 2),
+                deniedSideEffects = 1,
+            ),
+        ).signedWith(signingKey)
+        assertEquals(orderA.provenanceMac, orderB.provenanceMac)
+
+        val sameSecretDifferentKeyId = AndroidJourneySigningKey("k2", "hmac-secret-material-1".toByteArray())
+        val spoofedKeyId = orderA.copy(keyId = "k2")
+        assertEquals(
+            AndroidJourneyReplayVerdict.SIGNATURE_REJECTED,
+            spoofedKeyId.verifyProvenance(sameSecretDifferentKeyId),
+        )
     }
 }

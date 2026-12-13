@@ -19,4 +19,17 @@ class DelayedRunIsolationTest {
     @Test fun lateOtherName() = verify("""{"type":"STEP_FINISHED","threadId":"t","runId":"a","stepName":"other","timestamp":12}""")
     @Test fun duplicateFinish() = verify("""{"type":"RUN_FINISHED","threadId":"t","runId":"a","outcome":"success","timestamp":13}""")
     @Test fun lateError() = verify("""{"type":"RUN_ERROR","threadId":"t","runId":"a","message":"late","timestamp":13}""")
+    @Test fun latePaddedRunId() = verify("""{"type":"RUN_ERROR","threadId":"t","runId":" a ","message":"late","timestamp":13}""")
+    @Test fun runErrorClearsActiveStepsOnNonInterruptedRun() {
+        val failed = AgUiStateReducer.reduce(
+            runningB,
+            AgUiEventParser.parse("""{"type":"RUN_ERROR","threadId":"t","runId":"b","code":"cancelled","message":"stopped","timestamp":16}"""),
+        )
+        assertEquals(emptyList<String>(), failed.activeSteps)
+        val afterLateError = AgUiStateReducer.reduce(
+            failed,
+            AgUiEventParser.parse("""{"type":"RUN_ERROR","threadId":"t","runId":" b ","code":"late","message":"override","timestamp":17}"""),
+        )
+        assertEquals(failed, afterLateError)
+    }
 }

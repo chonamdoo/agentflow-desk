@@ -235,18 +235,24 @@ data class AndroidCounterexampleArtifact(
     val keyId: String? = null,
     val provenanceMac: String? = null,
 ) {
-    fun canonicalUnsignedPayload(): String {
-        val unsigned = copy(keyId = null, provenanceMac = null)
-        return CANONICAL_JSON.encodeToString(unsigned)
+    fun canonicalPayloadForSigning(signingKeyId: String): String {
+        val normalized = copy(
+            sideEffects = sideEffects.copy(
+                providerInvocations = sideEffects.providerInvocations.toSortedMap(),
+            ),
+            keyId = signingKeyId,
+            provenanceMac = null,
+        )
+        return CANONICAL_JSON.encodeToString(normalized)
     }
 
     fun signedWith(signingKey: AndroidJourneySigningKey): AndroidCounterexampleArtifact = copy(
         keyId = signingKey.keyId,
-        provenanceMac = signingKey.signHex(canonicalUnsignedPayload()),
+        provenanceMac = signingKey.signHex(canonicalPayloadForSigning(signingKey.keyId)),
     )
 
     fun verifyProvenance(signingKey: AndroidJourneySigningKey?): AndroidJourneyReplayVerdict? {
-        if (contractVersion < AndroidStateJourneyContract.CONTRACT_VERSION) {
+        if (contractVersion != AndroidStateJourneyContract.CONTRACT_VERSION) {
             return AndroidJourneyReplayVerdict.HARNESS_ERROR
         }
         if (signingKey == null) {
@@ -257,7 +263,7 @@ data class AndroidCounterexampleArtifact(
         if (expectedKeyId != signingKey.keyId) {
             return AndroidJourneyReplayVerdict.SIGNATURE_REJECTED
         }
-        if (!signingKey.verifyHex(canonicalUnsignedPayload(), mac)) {
+        if (!signingKey.verifyHex(canonicalPayloadForSigning(expectedKeyId), mac)) {
             return AndroidJourneyReplayVerdict.SIGNATURE_REJECTED
         }
         return null
@@ -336,19 +342,24 @@ object AndroidJourneyReplayJudge {
         replayFailure: AndroidJourneyFailure?,
         mode: AndroidJourneyReplayMode,
         signingKey: AndroidJourneySigningKey?,
-        repeatedPassConsistent: Boolean = true,
+        repeatedPassConsistent: Boolean = false,
     ): AndroidJourneyReplayVerdict {
         val authError = recorded.verifyProvenance(signingKey)
         if (authError != null) return authError
         if (
             recorded.surface != AndroidStateJourneyContract.SURFACE ||
+            recorded.clientExecutionKind != AndroidStateJourneyContract.CLIENT_EXECUTION_KIND ||
             !recorded.commandsRedacted ||
+            recorded.failureCode.isBlank() ||
+            recorded.minimalCommands.isEmpty() ||
+            recorded.minimalCommandCount != recorded.minimalCommands.size ||
+            recorded.originalCommandCount != recorded.originalCommands.size ||
             !isSha256Hex(recorded.serverBinSha256) ||
             !isSha256Hex(currentServerBinSha256)
         ) {
             return AndroidJourneyReplayVerdict.HARNESS_ERROR
         }
-        val sameBinary = recorded.serverBinSha256 == currentServerBinSha256
+        val sameBinary = recorded.serverBinSha256.equals(currentServerBinSha256, ignoreCase = true)
         if (mode == AndroidJourneyReplayMode.SAME_BUILD_ONLY && !sameBinary) {
             return AndroidJourneyReplayVerdict.HARNESS_ERROR
         }
