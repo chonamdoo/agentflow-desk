@@ -5,10 +5,14 @@ use serde_json::{Value, json};
 
 use crate::channel_pairings::{CHANNEL_PROVIDERS, PairedChannelRecord, ct_eq_hex_64};
 use crate::migrate::{DbError, DeskDb};
-use crate::write::{append_event_on_conn, new_uuid, now_millis, with_write_tx};
+use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 
 pub const DEFAULT_CHANNEL_TICKET_TTL_MS: i64 = 15 * 60_000;
 pub const DEFAULT_BOT_TICKET_TTL_MS: i64 = 5 * 60_000;
+const WEBHOOK_DEDUP_PREFIX: &str = "webhook_dedup:";
+const WEBHOOK_DEDUP_UPPER: &str = "webhook_dedup;";
+const MAX_WEBHOOK_DEDUP_ENTRIES: i64 = 4_096;
+const CHANNEL_TICKET_DELIVERY_PREFIX: &str = "channel_ticket_delivery:";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +97,40 @@ fn format_iso(dt: DateTime<Utc>) -> String {
 
 fn is_lower_hex_64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn ensure_pairing_record_active_on_tx(
+    tx: &rusqlite::Connection,
+    record_id: &str,
+    now_dt: DateTime<Utc>,
+) -> Result<(), DbError> {
+    let row: Option<(Option<String>, String)> = tx
+        .query_row(
+            "SELECT revoked_at, expires_at FROM channel_pairings \
+             WHERE id = ?1 OR pairing_id = ?1 LIMIT 1",
+            [record_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((revoked_at, expires_at)) = row else {
+        return Ok(());
+    };
+    if revoked_at.is_some() {
+        return Err(DbError::Conflict {
+            code: "pairing_revoked",
+            message: "Channel pairing has been revoked".to_string(),
+        });
+    }
+    let expired = DateTime::parse_from_rfc3339(&expires_at)
+        .map(|dt| dt.with_timezone(&Utc) <= now_dt)
+        .unwrap_or(true);
+    if expired {
+        return Err(DbError::Conflict {
+            code: "pairing_expired",
+            message: "Channel pairing has expired".to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn map_channel_ticket_row(r: &Row<'_>) -> rusqlite::Result<ChannelActionTicketRecord> {
@@ -245,6 +283,7 @@ impl DeskDb {
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                ensure_pairing_record_active_on_tx(tx, record_id, now_dt)?;
                 tx.execute(
                     "INSERT INTO channel_action_tickets \
                      (action_id, record_id, provider, channel_id, project, run, action_key, \
@@ -293,19 +332,25 @@ impl DeskDb {
         let now_iso = format_iso(now_dt);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let existing: Option<(String, String)> = tx
+                let existing: Option<(String, String, String)> = tx
                     .query_row(
-                        "SELECT status, expires_at FROM channel_action_tickets WHERE action_id = ?1",
+                        "SELECT record_id, status, expires_at FROM channel_action_tickets WHERE action_id = ?1",
                         [action_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
-                let Some((status, expires_at)) = existing else {
+                let Some((record_id, status, expires_at)) = existing else {
                     return Err(DbError::NotFound {
                         code: "ticket_not_found",
                         message: "Channel action ticket not found".to_string(),
                     });
                 };
+                if status == "revoked" {
+                    return Err(DbError::Conflict {
+                        code: "ticket_revoked",
+                        message: "Channel action ticket has been revoked".to_string(),
+                    });
+                }
                 if status != "pending" {
                     return Err(DbError::Conflict {
                         code: "ticket_already_consumed",
@@ -313,7 +358,7 @@ impl DeskDb {
                     });
                 }
                 if DateTime::parse_from_rfc3339(&expires_at)
-                    .map(|dt| dt.with_timezone(&Utc) < now_dt)
+                    .map(|dt| dt.with_timezone(&Utc) <= now_dt)
                     .unwrap_or(true)
                 {
                     return Err(DbError::Conflict {
@@ -321,6 +366,7 @@ impl DeskDb {
                         message: "Channel action ticket has expired".to_string(),
                     });
                 }
+                ensure_pairing_record_active_on_tx(tx, &record_id, now_dt)?;
                 tx.execute(
                     "UPDATE channel_action_tickets \
                      SET status = 'consumed', consumed_at = ?2 \
@@ -386,6 +432,327 @@ impl DeskDb {
                     .unwrap_or(false)
         });
         Ok(matched)
+    }
+
+    pub fn claim_channel_ticket_delivery(
+        &self,
+        action_id: &str,
+        provider: &str,
+    ) -> Result<ChannelActionTicketRecord, DbError> {
+        let now_dt = Utc::now();
+        let now_ms = now_millis();
+        let flag_key = format!("{CHANNEL_TICKET_DELIVERY_PREFIX}{action_id}");
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let row: Option<(ChannelActionTicketRecord, String)> = tx
+                    .query_row(
+                        "SELECT action_id, record_id, provider, channel_id, project, run, action_key, \
+                                op, choice_index, choice_key, created_at, expires_at, consumed_at, status \
+                         FROM channel_action_tickets WHERE action_id = ?1",
+                        [action_id],
+                        |r| {
+                            let rec = map_channel_ticket_row(r)?;
+                            let status: String = r.get(13)?;
+                            Ok((rec, status))
+                        },
+                    )
+                    .optional()?;
+                let Some((ticket, status)) = row else {
+                    return Err(DbError::NotFound {
+                        code: "ticket_not_found",
+                        message: "Channel action ticket not found".to_string(),
+                    });
+                };
+                if status == "revoked" {
+                    return Err(DbError::Conflict {
+                        code: "ticket_revoked",
+                        message: "Channel action ticket has been revoked".to_string(),
+                    });
+                }
+                if status == "consumed" || ticket.consumed_at.is_some() {
+                    return Err(DbError::Conflict {
+                        code: "ticket_already_consumed",
+                        message: "Channel action ticket has already been consumed".to_string(),
+                    });
+                }
+                let expired = DateTime::parse_from_rfc3339(&ticket.expires_at)
+                    .map(|dt| dt.with_timezone(&Utc) <= now_dt)
+                    .unwrap_or(true);
+                if expired {
+                    return Err(DbError::Conflict {
+                        code: "ticket_expired",
+                        message: "Channel action ticket has expired".to_string(),
+                    });
+                }
+                if !ticket.provider.eq_ignore_ascii_case(provider) {
+                    return Err(DbError::Conflict {
+                        code: "ticket_provider_mismatch",
+                        message: "Channel action ticket provider does not match delivery provider"
+                            .to_string(),
+                    });
+                }
+                ensure_pairing_record_active_on_tx(tx, &ticket.record_id, now_dt)?;
+
+                let existing_claim: Option<String> = tx
+                    .query_row(
+                        "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+                        [&flag_key],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(claim_state) = existing_claim {
+                    if claim_state == "failed" {
+                        return Err(DbError::Conflict {
+                            code: "ticket_delivery_failed",
+                            message: "Channel action ticket delivery previously failed; issue a new ticket to retry"
+                                .to_string(),
+                        });
+                    }
+                    return Err(DbError::Conflict {
+                        code: "ticket_already_delivered",
+                        message: "Channel action ticket has already been delivered".to_string(),
+                    });
+                }
+                let inserted = tx.execute(
+                    "INSERT OR IGNORE INTO desk_flags (key, value, updated_at) VALUES (?1, 'claimed', ?2)",
+                    params![&flag_key, now_ms],
+                )?;
+                if inserted != 1 {
+                    return Err(DbError::Conflict {
+                        code: "ticket_already_delivered",
+                        message: "Channel action ticket has already been delivered".to_string(),
+                    });
+                }
+                Ok(ticket)
+            })
+        })
+    }
+
+    pub fn finalize_channel_ticket_delivery(
+        &self,
+        action_id: &str,
+        succeeded: bool,
+        external_message_id: Option<&str>,
+    ) -> Result<(), DbError> {
+        let now_ms = now_millis();
+        let flag_key = format!("{CHANNEL_TICKET_DELIVERY_PREFIX}{action_id}");
+        let state = if succeeded { "delivered" } else { "failed" };
+        let event_type = if succeeded {
+            "channel_ticket.delivered"
+        } else {
+            "channel_ticket.delivery_failed"
+        };
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![&flag_key, state, now_ms],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    event_type,
+                    &json!({
+                        "actionId": action_id,
+                        "externalMessageId": external_message_id,
+                    }),
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    pub fn record_signed_webhook_delivery(
+        &self,
+        provider: &str,
+        delivery_id: &str,
+        ttl_ms: i64,
+    ) -> Result<bool, DbError> {
+        let now_ms = now_millis();
+        let expires_at = now_ms + ttl_ms.max(60_000);
+        let digest = sha256_lower_hex(delivery_id.as_bytes());
+        let flag_key = format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{digest}");
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "DELETE FROM desk_flags \
+                     WHERE key >= ?1 AND key < ?2 AND CAST(value AS INTEGER) <= ?3",
+                    params![WEBHOOK_DEDUP_PREFIX, WEBHOOK_DEDUP_UPPER, now_ms],
+                )?;
+                let existing: Option<String> = tx
+                    .query_row(
+                        "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+                        [&flag_key],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if existing.is_some() {
+                    return Ok(false);
+                }
+                let active_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM desk_flags WHERE key >= ?1 AND key < ?2",
+                    params![WEBHOOK_DEDUP_PREFIX, WEBHOOK_DEDUP_UPPER],
+                    |r| r.get(0),
+                )?;
+                if active_count >= MAX_WEBHOOK_DEDUP_ENTRIES {
+                    return Err(DbError::Conflict {
+                        code: "webhook_dedup_capacity_exceeded",
+                        message: "Signed webhook deduplication window is at capacity".to_string(),
+                    });
+                }
+                let inserted = tx.execute(
+                    "INSERT OR IGNORE INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)",
+                    params![&flag_key, expires_at.to_string(), now_ms],
+                )?;
+                if inserted != 1 {
+                    return Ok(false);
+                }
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "webhook.verified",
+                    &json!({
+                        "provider": provider,
+                        "deliveryId": delivery_id,
+                    }),
+                )?;
+                Ok(true)
+            })
+        })
+    }
+
+    pub fn revoke_pending_state_for_deleted_connector(
+        &self,
+        connector_id: &str,
+        provider_hint: Option<&str>,
+    ) -> Result<(), DbError> {
+        let now_iso = format_iso(Utc::now());
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let stored_kind: Option<String> = tx
+                    .query_row(
+                        "SELECT kind FROM external_connectors WHERE id = ?1 LIMIT 1",
+                        [connector_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let resolved_provider = stored_kind.or_else(|| provider_hint.map(str::to_string));
+
+                tx.execute(
+                    "UPDATE action_tickets SET status = 'void' \
+                     WHERE status = 'pending' AND approval_id IN ( \
+                         SELECT approval_id FROM outbound_send_approvals \
+                         WHERE connector_id = ?1 AND status = 'pending' \
+                     )",
+                    [connector_id],
+                )?;
+                tx.execute(
+                    "UPDATE bot_approvals SET status = 'void' \
+                     WHERE status IN ('pending', 'approved') AND consumed_at IS NULL \
+                       AND approval_id IN ( \
+                           SELECT approval_id FROM outbound_send_approvals \
+                           WHERE connector_id = ?1 AND status = 'pending' \
+                       )",
+                    [connector_id],
+                )?;
+                tx.execute(
+                    "UPDATE outbound_send_approvals SET status = 'void' \
+                     WHERE connector_id = ?1 AND status = 'pending'",
+                    [connector_id],
+                )?;
+
+                if let Some(prov) = resolved_provider {
+                    let remaining_same_kind: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM external_connectors WHERE LOWER(kind) = LOWER(?1) AND id != ?2",
+                        params![&prov, connector_id],
+                        |r| r.get(0),
+                    )?;
+                    if remaining_same_kind == 0 {
+                        tx.execute(
+                            "UPDATE channel_action_tickets \
+                             SET status = 'revoked', revoked_at = ?1 \
+                             WHERE LOWER(provider) = LOWER(?2) AND status = 'pending'",
+                            params![&now_iso, &prov],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+        })
+    }
+
+    pub fn void_pending_outbound_sends_for_bot_connector(
+        &self,
+        bot_id: &str,
+        connector_id: &str,
+    ) -> Result<(), DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let canonical_bot_id: String = tx
+                    .query_row(
+                        "SELECT bot_id FROM bots WHERE bot_id = ?1 OR slug = ?1 LIMIT 1",
+                        [bot_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or_else(|| bot_id.to_string());
+                tx.execute(
+                    "UPDATE action_tickets SET status = 'void' \
+                     WHERE status = 'pending' AND approval_id IN ( \
+                         SELECT o.approval_id FROM outbound_send_approvals o \
+                         JOIN bot_approvals b ON b.approval_id = o.approval_id \
+                         WHERE o.connector_id = ?1 AND b.bot_id = ?2 AND o.status = 'pending' \
+                     )",
+                    params![connector_id, &canonical_bot_id],
+                )?;
+                tx.execute(
+                    "UPDATE bot_approvals SET status = 'void' \
+                     WHERE bot_id = ?2 AND status IN ('pending', 'approved') AND consumed_at IS NULL \
+                       AND approval_id IN ( \
+                           SELECT approval_id FROM outbound_send_approvals \
+                           WHERE connector_id = ?1 AND status = 'pending' \
+                       )",
+                    params![connector_id, &canonical_bot_id],
+                )?;
+                tx.execute(
+                    "UPDATE outbound_send_approvals SET status = 'void' \
+                     WHERE connector_id = ?1 AND status = 'pending' \
+                       AND approval_id IN (SELECT approval_id FROM bot_approvals WHERE bot_id = ?2)",
+                    params![connector_id, &canonical_bot_id],
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    pub fn verify_bot_connector_send_binding(
+        &self,
+        bot_id: &str,
+        connector_id: &str,
+    ) -> Result<(), DbError> {
+        self.with_conn(|conn| {
+            let mode: Option<String> = conn
+                .query_row(
+                    "SELECT mode FROM bot_channel_bindings WHERE bot_id = ?1 AND connector_id = ?2 LIMIT 1",
+                    params![bot_id, connector_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match mode.as_deref() {
+                Some("send_with_approval" | "owner_chat") => Ok(()),
+                Some(other) => Err(DbError::Forbidden {
+                    code: "binding_send_forbidden",
+                    message: format!(
+                        "Bot channel binding mode '{other}' does not allow outbound sends"
+                    ),
+                }),
+                None => Err(DbError::Forbidden {
+                    code: "binding_not_found",
+                    message: "Bot is not bound to this connector".to_string(),
+                }),
+            }
+        })
     }
 
     pub fn issue_bot_action_ticket(

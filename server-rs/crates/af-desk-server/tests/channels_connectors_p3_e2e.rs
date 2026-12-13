@@ -1543,3 +1543,408 @@ async fn g07_g08_negative_rejection_codes_fail_closed() {
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn c16_revocation_readonly_disconnect_and_offline_retry_zero_side_effects() {
+    let root = temp_root("c16-send-gates");
+    let ks = Arc::new(InMemoryKeyStore::new());
+    let upstream = spawn_mock_upstream().await;
+    let (srv, _, data_dir) = spawn_test_server(&root, Arc::clone(&ks)).await;
+    srv.set_connector_egress_override("connector.test.example:80", upstream.addr);
+
+    let offline_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind offline port");
+    let offline_addr = offline_listener.local_addr().expect("offline addr");
+    drop(offline_listener);
+    srv.set_connector_egress_override("offline.test.example:80", offline_addr);
+
+    let (st, _, _) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": "bot-c16-send",
+            "slug": "bot-c16-send",
+            "displayName": "Bot C16 Send",
+            "agentHarness": "codex",
+            "subagentConfig": { "mode": "off" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let create_slack = |port: u16, id: &'static str, base_url: &'static str| async move {
+        let (st, _, resp) = http_req(
+            port,
+            Method::POST,
+            "/api/connectors",
+            Some(json!({
+                "id": id,
+                "kind": "slack",
+                "label": id,
+                "accountLabel": "AcmeOps",
+                "apiBaseUrl": base_url,
+                "secrets": { "botToken": "xoxb-valid-slack-token-001" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create {id}: {resp}");
+    };
+
+    create_slack(srv.port(), "slack-c16", "http://connector.test.example/api").await;
+
+    let (st_probe, _, probe_res) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-c16/test",
+        None,
+    )
+    .await;
+    assert_eq!(st_probe, StatusCode::OK, "probe={probe_res}");
+    assert_eq!(probe_res["ok"], true);
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
+
+    let (st_bind, _, _) = http_req(
+        srv.port(),
+        Method::PUT,
+        "/api/connectors/bots/bot-c16-send/bindings/slack-c16",
+        Some(json!({ "mode": "send_with_approval", "ownerOnlyChat": true })),
+    )
+    .await;
+    assert_eq!(st_bind, StatusCode::OK);
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+    let make_preview = |conn_id: &str, text: &str| {
+        json!({
+            "connectorId": conn_id,
+            "kind": "slack",
+            "accountLabel": "AcmeOps",
+            "recipientsOrTarget": ["C_ALLOWED"],
+            "bodyPreview": text,
+            "attachmentCount": 0,
+            "attachmentSha256s": []
+        })
+    };
+
+    let p_ro = make_preview("slack-c16", "Publish before downgrade to read_only");
+    let (st, _, req_ro) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-c16/send-request",
+        Some(json!({
+            "botId": "bot-c16-send",
+            "runId": "run-c16-ro",
+            "preview": p_ro
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{req_ro}");
+    let aid_ro = req_ro["approvalId"].as_str().expect("aid_ro").to_string();
+    let ep_ro = req_ro["policyEpoch"].as_i64().expect("ep_ro");
+
+    let (st_unappr, _, unappr_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-c16/send-execute",
+        Some(json!({
+            "approvalId": aid_ro,
+            "botId": "bot-c16-send",
+            "runId": "run-c16-ro",
+            "policyEpoch": ep_ro,
+            "preview": p_ro
+        })),
+    )
+    .await;
+    assert_eq!(st_unappr, StatusCode::FORBIDDEN);
+    assert_eq!(unappr_err["error"]["code"], "approval_not_approved");
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_approvals SET status = 'approved', approved_at = 1733600000000, approved_by = 'owner' \
+             WHERE approval_id = ?1",
+            [&aid_ro],
+        )?;
+        Ok(())
+    })
+    .expect("approve ro");
+
+    let (st_down, _, _) = http_req(
+        srv.port(),
+        Method::PUT,
+        "/api/connectors/bots/bot-c16-send/bindings/slack-c16",
+        Some(json!({ "mode": "read_only", "ownerOnlyChat": true })),
+    )
+    .await;
+    assert_eq!(st_down, StatusCode::OK);
+
+    let (st_ro_blk, _, ro_blk_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-c16/send-execute",
+        Some(json!({
+            "approvalId": aid_ro,
+            "botId": "bot-c16-send",
+            "runId": "run-c16-ro",
+            "policyEpoch": ep_ro,
+            "preview": p_ro
+        })),
+    )
+    .await;
+    assert_eq!(st_ro_blk, StatusCode::FORBIDDEN, "{ro_blk_err}");
+    assert_eq!(ro_blk_err["error"]["code"], "binding_send_forbidden");
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
+
+    let (st_regrant, _, _) = http_req(
+        srv.port(),
+        Method::PUT,
+        "/api/connectors/bots/bot-c16-send/bindings/slack-c16",
+        Some(json!({ "mode": "send_with_approval", "ownerOnlyChat": true })),
+    )
+    .await;
+    assert_eq!(st_regrant, StatusCode::OK);
+
+    let (st_ro_stale, _, ro_stale_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-c16/send-execute",
+        Some(json!({
+            "approvalId": aid_ro,
+            "botId": "bot-c16-send",
+            "runId": "run-c16-ro",
+            "policyEpoch": ep_ro,
+            "preview": p_ro
+        })),
+    )
+    .await;
+    assert_eq!(st_ro_stale, StatusCode::CONFLICT, "{ro_stale_err}");
+    assert_eq!(ro_stale_err["error"]["code"], "approval_already_consumed");
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
+
+    let p_unbind = make_preview("slack-c16", "Publish before unbinding");
+    let (st, _, req_unbind) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-c16/send-request",
+        Some(json!({
+            "botId": "bot-c16-send",
+            "runId": "run-c16-unbind",
+            "preview": p_unbind
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let aid_unbind = req_unbind["approvalId"]
+        .as_str()
+        .expect("aid_unbind")
+        .to_string();
+    let ep_unbind = req_unbind["policyEpoch"].as_i64().expect("ep_unbind");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_approvals SET status = 'approved', approved_at = 1733600000000, approved_by = 'owner' \
+             WHERE approval_id = ?1",
+            [&aid_unbind],
+        )?;
+        Ok(())
+    })
+    .expect("approve unbind");
+
+    let (st_del_bind, _, _) = http_req(
+        srv.port(),
+        Method::DELETE,
+        "/api/connectors/bots/bot-c16-send/bindings/slack-c16",
+        None,
+    )
+    .await;
+    assert_eq!(st_del_bind, StatusCode::OK);
+
+    let (st_ub_blk, _, ub_blk_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-c16/send-execute",
+        Some(json!({
+            "approvalId": aid_unbind,
+            "botId": "bot-c16-send",
+            "runId": "run-c16-unbind",
+            "policyEpoch": ep_unbind,
+            "preview": p_unbind
+        })),
+    )
+    .await;
+    assert_eq!(st_ub_blk, StatusCode::FORBIDDEN, "{ub_blk_err}");
+    assert_eq!(ub_blk_err["error"]["code"], "binding_not_found");
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
+
+    let (st_rebind, _, _) = http_req(
+        srv.port(),
+        Method::PUT,
+        "/api/connectors/bots/bot-c16-send/bindings/slack-c16",
+        Some(json!({ "mode": "send_with_approval", "ownerOnlyChat": true })),
+    )
+    .await;
+    assert_eq!(st_rebind, StatusCode::OK);
+
+    let (st_ub_stale, _, ub_stale_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-c16/send-execute",
+        Some(json!({
+            "approvalId": aid_unbind,
+            "botId": "bot-c16-send",
+            "runId": "run-c16-unbind",
+            "policyEpoch": ep_unbind,
+            "preview": p_unbind
+        })),
+    )
+    .await;
+    assert_eq!(st_ub_stale, StatusCode::CONFLICT, "{ub_stale_err}");
+    assert_eq!(ub_stale_err["error"]["code"], "approval_already_consumed");
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
+
+    let p_disc = make_preview("slack-c16", "Publish before connector disconnect");
+    let (st, _, req_disc) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-c16/send-request",
+        Some(json!({
+            "botId": "bot-c16-send",
+            "runId": "run-c16-disc",
+            "preview": p_disc
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let aid_disc = req_disc["approvalId"]
+        .as_str()
+        .expect("aid_disc")
+        .to_string();
+    let ep_disc = req_disc["policyEpoch"].as_i64().expect("ep_disc");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_approvals SET status = 'approved', approved_at = 1733600000000, approved_by = 'owner' \
+             WHERE approval_id = ?1",
+            [&aid_disc],
+        )?;
+        Ok(())
+    })
+    .expect("approve disc");
+
+    let (st_del_conn, _, _) = http_req(
+        srv.port(),
+        Method::DELETE,
+        "/api/connectors/slack-c16",
+        None,
+    )
+    .await;
+    assert_eq!(st_del_conn, StatusCode::OK);
+
+    create_slack(srv.port(), "slack-c16", "http://connector.test.example/api").await;
+    let (st_rebind2, _, _) = http_req(
+        srv.port(),
+        Method::PUT,
+        "/api/connectors/bots/bot-c16-send/bindings/slack-c16",
+        Some(json!({ "mode": "send_with_approval", "ownerOnlyChat": true })),
+    )
+    .await;
+    assert_eq!(st_rebind2, StatusCode::OK);
+
+    let (st_disc_stale, _, disc_stale_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-c16/send-execute",
+        Some(json!({
+            "approvalId": aid_disc,
+            "botId": "bot-c16-send",
+            "runId": "run-c16-disc",
+            "policyEpoch": ep_disc,
+            "preview": p_disc
+        })),
+    )
+    .await;
+    assert_eq!(st_disc_stale, StatusCode::CONFLICT, "{disc_stale_err}");
+    assert_eq!(disc_stale_err["error"]["code"], "approval_already_consumed");
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
+
+    create_slack(
+        srv.port(),
+        "slack-offline",
+        "http://offline.test.example/api",
+    )
+    .await;
+    let (st_off_bind, _, _) = http_req(
+        srv.port(),
+        Method::PUT,
+        "/api/connectors/bots/bot-c16-send/bindings/slack-offline",
+        Some(json!({ "mode": "send_with_approval", "ownerOnlyChat": true })),
+    )
+    .await;
+    assert_eq!(st_off_bind, StatusCode::OK);
+
+    let p_off = make_preview("slack-offline", "Offline publish attempt");
+    let (st, _, req_off) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-offline/send-request",
+        Some(json!({
+            "botId": "bot-c16-send",
+            "runId": "run-c16-off",
+            "preview": p_off
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let aid_off = req_off["approvalId"].as_str().expect("aid_off").to_string();
+    let ep_off = req_off["policyEpoch"].as_i64().expect("ep_off");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_approvals SET status = 'approved', approved_at = 1733600000000, approved_by = 'owner' \
+             WHERE approval_id = ?1",
+            [&aid_off],
+        )?;
+        Ok(())
+    })
+    .expect("approve off");
+
+    let (st_off_exec, _, off_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-offline/send-execute",
+        Some(json!({
+            "approvalId": aid_off,
+            "botId": "bot-c16-send",
+            "runId": "run-c16-off",
+            "policyEpoch": ep_off,
+            "preview": p_off
+        })),
+    )
+    .await;
+    assert_eq!(st_off_exec, StatusCode::BAD_GATEWAY, "{off_err}");
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
+
+    create_slack(
+        srv.port(),
+        "slack-offline",
+        "http://connector.test.example/api",
+    )
+    .await;
+    let (st_off_retry, _, off_retry_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-offline/send-execute",
+        Some(json!({
+            "approvalId": aid_off,
+            "botId": "bot-c16-send",
+            "runId": "run-c16-off",
+            "policyEpoch": ep_off,
+            "preview": p_off
+        })),
+    )
+    .await;
+    assert_eq!(st_off_retry, StatusCode::CONFLICT, "{off_retry_err}");
+    assert_eq!(off_retry_err["error"]["code"], "approval_already_consumed");
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

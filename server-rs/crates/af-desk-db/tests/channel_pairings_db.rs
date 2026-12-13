@@ -255,3 +255,114 @@ fn project_escalation_is_forbidden_and_expired_token_hash_fails_verification() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn revoking_pairing_revokes_pending_tickets_and_webhook_dedup_persists_across_reopen() {
+    let mig_dir = af_desk_db::test_support::migrations_dir();
+    let dir = unique_temp_dir("c16-db");
+    let db_path = dir.join("agentflow.db");
+    let code_hash = sha256_lower_hex(b"C16REVOK");
+    let token_hash = sha256_lower_hex(b"cdc_c16_revoke_test_token_0123456789abcdef");
+
+    let (record_id, ticket_by_rec, ticket_by_pid) = {
+        let db = DeskDb::open(&db_path, Some(&mig_dir)).expect("open db");
+        let pending = db
+            .create_channel_pairing_request(&CreateChannelPairingRequestInput {
+                provider: "slack".to_string(),
+                sender_id: "U_C16_REV".to_string(),
+                display_name: "C16 Revoke".to_string(),
+                requested_scopes: vec!["board:read".to_string(), "action:approve".to_string()],
+                allowed_projects: Some(vec!["proj-c16".to_string()]),
+                confirmation_code_hash: code_hash.clone(),
+                ttl_ms: None,
+            })
+            .expect("create pending");
+        let confirmed = db
+            .confirm_channel_pairing(&confirm_input(&pending.pairing_id, &code_hash, &token_hash))
+            .expect("confirm");
+        let t1 = db
+            .create_channel_ticket(&af_desk_db::CreateChannelTicketInput {
+                record_id: confirmed.id.clone(),
+                provider: "slack".to_string(),
+                channel_id: "C_OPS".to_string(),
+                project: "proj-c16".to_string(),
+                run: "run-1".to_string(),
+                action_key: "approve-1".to_string(),
+                op: "approve".to_string(),
+                choice_index: None,
+                choice_key: None,
+                ttl_ms: None,
+            })
+            .expect("ticket by record id");
+        let t2 = db
+            .create_channel_ticket(&af_desk_db::CreateChannelTicketInput {
+                record_id: pending.pairing_id.clone(),
+                provider: "slack".to_string(),
+                channel_id: "C_OPS".to_string(),
+                project: "proj-c16".to_string(),
+                run: "run-2".to_string(),
+                action_key: "approve-2".to_string(),
+                op: "approve".to_string(),
+                choice_index: None,
+                choice_key: None,
+                ttl_ms: None,
+            })
+            .expect("ticket by pairing id");
+
+        assert!(
+            db.record_signed_webhook_delivery("slack", "deliv-persist-1", 660_000)
+                .expect("first delivery")
+        );
+        assert!(
+            !db.record_signed_webhook_delivery("slack", "deliv-persist-1", 660_000)
+                .expect("duplicate delivery")
+        );
+
+        assert!(db.revoke_channel_pairing(&confirmed.id).expect("revoke"));
+        db.close().expect("close");
+        (confirmed.id, t1.action_id, t2.action_id)
+    };
+
+    let db = DeskDb::open(&db_path, Some(&mig_dir)).expect("reopen db");
+    assert!(
+        !db.record_signed_webhook_delivery("slack", "deliv-persist-1", 660_000)
+            .expect("duplicate persists across reopen")
+    );
+    for tid in [&ticket_by_rec, &ticket_by_pid] {
+        let err = db
+            .consume_channel_ticket(tid)
+            .expect_err("revoked pairing ticket must not consume");
+        assert!(
+            matches!(
+                err,
+                DbError::Conflict {
+                    code: "ticket_revoked",
+                    ..
+                }
+            ),
+            "unexpected err: {err:?}"
+        );
+    }
+    let new_err = db
+        .create_channel_ticket(&af_desk_db::CreateChannelTicketInput {
+            record_id,
+            provider: "slack".to_string(),
+            channel_id: "C_OPS".to_string(),
+            project: "proj-c16".to_string(),
+            run: "run-3".to_string(),
+            action_key: "approve-3".to_string(),
+            op: "approve".to_string(),
+            choice_index: None,
+            choice_key: None,
+            ttl_ms: None,
+        })
+        .expect_err("cannot issue ticket for revoked pairing");
+    assert!(matches!(
+        new_err,
+        DbError::Conflict {
+            code: "pairing_revoked",
+            ..
+        }
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
