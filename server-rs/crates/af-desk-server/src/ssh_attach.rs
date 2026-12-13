@@ -98,12 +98,19 @@ struct ActiveAttachGrant {
 
 struct AttachSessionRecord {
     token_digest: [u8; 32],
+    active: watch::Sender<bool>,
     label: String,
     bound_origin: String,
     bound_host: String,
     created_at: String,
     expires_at_iso: String,
     expires_at: Instant,
+}
+
+impl Drop for AttachSessionRecord {
+    fn drop(&mut self) {
+        self.active.send_replace(false);
+    }
 }
 
 struct ActiveListenerHandle {
@@ -474,6 +481,7 @@ impl SshAttachManager {
             session_id.clone(),
             AttachSessionRecord {
                 token_digest,
+                active: watch::channel(true).0,
                 label,
                 bound_origin: origin.to_string(),
                 bound_host,
@@ -535,6 +543,23 @@ impl SshAttachManager {
         };
         rt.sessions.retain(|_, s| s.expires_at > now);
         rt.sessions.contains_key(session_id)
+    }
+
+    pub(crate) fn session_subscription(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::auth::SessionSubscription> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let now = Instant::now();
+        let mut rt = self.runtime.lock().ok()?;
+        rt.sessions.retain(|_, s| s.expires_at > now);
+        let record = rt.sessions.get(session_id)?;
+        Some(crate::auth::SessionSubscription::new(
+            record.active.subscribe(),
+            record.expires_at,
+        ))
     }
 
     pub fn revoke_session(&self, session_id: &str) -> bool {
