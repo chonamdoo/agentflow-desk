@@ -173,7 +173,7 @@ class E810AndroidTokensAndShellMeasurementTest {
                     "dock=[${dock.left.value},${dock.top.value},${dock.right.value},${dock.bottom.value}] h=$dockH tabH=$tabHomeH",
             )
 
-            assertTrue("header height >= 62dp (actual=$headerH)", headerH >= 61.5f)
+            assertTrue("header height == 62dp (actual=$headerH)", abs(headerH - 62f) <= 0.5f)
             assertTrue("text action height >= 48dp", (textAction.bottom - textAction.top).value >= 48f)
             assertEquals(16f, card.left.value, 0.5f)
             assertEquals(344f, card.right.value, 0.5f)
@@ -184,6 +184,8 @@ class E810AndroidTokensAndShellMeasurementTest {
             assertEquals(0f, dock.left.value, 0.5f)
             assertEquals(360f, dock.right.value, 0.5f)
             assertEquals(740f, dock.bottom.value, 0.5f)
+            assertEquals(80f, dockH, 0.5f)
+            assertEquals(80f, (tabHome.right - tabHome.left).value, 0.5f)
             assertTrue("dock tab height >= 54dp (actual=$tabHomeH)", tabHomeH >= 53.5f)
             assertTrue("no horizontal clipping", primaryBtn.right.value <= 360.5f && secondaryBtn.right.value <= 360.5f)
         }
@@ -241,6 +243,67 @@ class E810AndroidTokensAndShellMeasurementTest {
                 "Expected submitting button height >= 50dp",
                 (submittingBtn.bottom - submittingBtn.top).value >= 49.5f,
             )
+        }
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w390dp-h844dp-xhdpi")
+    fun backHeaderAndDockMatchE810GeometryAt390x844InDarkAndLight() {
+        var darkTheme by mutableStateOf(true)
+        val tabs = listOf(
+            TabSpec("홈", DsIcons.TabHome),
+            TabSpec("확인", DsIcons.TabApprovals),
+            TabSpec("프로젝트", DsIcons.TabProjects),
+            TabSpec("봇", DsIcons.TabBots),
+        )
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                val tokens = AgentFlowTokens.colors
+                Box(modifier = Modifier.width(390.dp).height(844.dp).background(tokens.bg)) {
+                    Scaffold(
+                        modifier = Modifier.fillMaxSize(),
+                        containerColor = tokens.bg,
+                        bottomBar = {
+                            AgentFlowTabBar(
+                                tabs = tabs,
+                                selectedIndex = 0,
+                                onSelect = {},
+                                modifier = Modifier.testTag("e810-dock-390"),
+                            )
+                        },
+                    ) { innerPadding ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding)
+                                .padding(horizontal = AgentFlowSpacing.s4u),
+                        ) {
+                            BackHeader(
+                                onBack = {},
+                                title = "연결 설정",
+                                modifier = Modifier.testTag("e810-header-390"),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        for (isDark in listOf(true, false)) {
+            darkTheme = isDark
+            composeRule.waitForIdle()
+
+            val header = composeRule.onNodeWithTag("e810-header-390").assertIsDisplayed().getUnclippedBoundsInRoot()
+            val dock = composeRule.onNodeWithTag("e810-dock-390").assertIsDisplayed().getUnclippedBoundsInRoot()
+            val tabHome = composeRule.onNodeWithText("홈").assertIsDisplayed().getUnclippedBoundsInRoot()
+
+            assertEquals(74f, (header.bottom - header.top).value, 0.5f)
+            assertEquals(390f, dock.right.value, 0.5f)
+            assertEquals(844f, dock.bottom.value, 0.5f)
+            assertEquals(80f, (dock.bottom - dock.top).value, 0.5f)
+            assertEquals(87.5f, (tabHome.right - tabHome.left).value, 0.5f)
+            assertEquals(54f, (tabHome.bottom - tabHome.top).value, 0.5f)
         }
     }
 }

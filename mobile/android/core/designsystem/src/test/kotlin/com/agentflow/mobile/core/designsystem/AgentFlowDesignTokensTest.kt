@@ -3,10 +3,13 @@ package com.agentflow.mobile.core.designsystem
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.SnackbarTone
+import com.agentflow.mobile.core.designsystem.components.backHeaderMinHeight
 import com.agentflow.mobile.core.designsystem.components.bottomSheetDragHandleColor
+import com.agentflow.mobile.core.designsystem.components.dockBottomPadding
 import com.agentflow.mobile.core.designsystem.components.inferSnackbarTone
 import com.agentflow.mobile.core.designsystem.components.primaryDisabledContainerColor
 import com.agentflow.mobile.core.designsystem.components.primaryDisabledContentColor
+import com.agentflow.mobile.core.designsystem.components.secondaryActionContainerColor
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDarkColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDuration
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
@@ -146,6 +149,28 @@ class AgentFlowDesignTokensTest {
                 handleRatio >= 3.0,
             )
         }
+    }
+
+    @Test
+    fun enforcesSecondaryActionTokenAndResponsiveShellMetrics() {
+        assertEquals(Color(0xFF34323F), AgentFlowDarkColors.secondaryAction)
+        assertEquals(Color(0xFFFFFFFF), AgentFlowLightColors.secondaryAction)
+        assertEquals(Color(0xFF34323F), secondaryActionContainerColor(AgentFlowDarkColors))
+        assertEquals(Color(0xFFFFFFFF), secondaryActionContainerColor(AgentFlowLightColors))
+
+        for (palette in listOf(AgentFlowDarkColors, AgentFlowLightColors)) {
+            val secondaryRatio = wcagContrast(palette.fg, secondaryActionContainerColor(palette))
+            assertTrue(
+                "Expected >= 4.5:1 secondary button contrast (isDark=${palette.isDark}), got $secondaryRatio",
+                secondaryRatio >= 4.5,
+            )
+        }
+
+        assertEquals(62.dp, backHeaderMinHeight(360))
+        assertEquals(74.dp, backHeaderMinHeight(390))
+        assertEquals(14.dp, dockBottomPadding(0.dp))
+        assertEquals(14.dp, dockBottomPadding(10.dp))
+        assertEquals(24.dp, dockBottomPadding(24.dp))
     }
 
     @Test
