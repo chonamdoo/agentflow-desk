@@ -86,7 +86,7 @@ test("Home 1280-dark/light-general canonical geometry, draft protection, and tou
 
       await expect(page.getByRole("heading", { name: "무엇을 맡길까요?" })).toBeVisible();
       await expect(
-        page.getByText("예시를 누르면 입력창에서 내용을 수정할 수 있어요"),
+        page.getByText("예시를 누르면 입력창에서 내용을 수정할 수 있어요."),
       ).toBeVisible();
       const textarea = page.locator("textarea").first();
       await expect(textarea).toHaveAttribute("placeholder", "홈 에이전트에게 요청하세요");

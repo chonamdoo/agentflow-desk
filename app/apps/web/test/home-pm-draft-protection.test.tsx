@@ -45,7 +45,9 @@ describe("Home canonical starters and draft protection (#1170)", () => {
     renderWithClient(<HomePage />, client, { withRouter: true });
 
     expect(await screen.findByText("무엇을 맡길까요?")).toBeTruthy();
-    expect(screen.getByText("예시를 누르면 입력창에서 내용을 수정할 수 있어요")).toBeTruthy();
+    expect(
+      await screen.findByText("예시를 누르면 입력창에서 내용을 수정할 수 있어요."),
+    ).toBeTruthy();
 
     const box = screen.getByRole("textbox", {
       name: MESSAGES.ko["composer.messageAria"],
@@ -82,10 +84,11 @@ describe("Home canonical starters and draft protection (#1170)", () => {
     const box = (await screen.findByRole("textbox", {
       name: MESSAGES.ko["composer.messageAria"],
     })) as HTMLTextAreaElement;
+    const botStarter = await screen.findByTestId("home-starter-bot");
     const rawDraft = "  기존 초안 앞뒤 공백 유지  ";
     fireEvent.change(box, { target: { value: rawDraft } });
 
-    fireEvent.click(screen.getByTestId("home-starter-bot"));
+    fireEvent.click(botStarter);
     const dialog = await screen.findByTestId("starter-overwrite-dialog");
     expect(within(dialog).getByTestId("starter-overwrite-attachments").textContent).toContain("1");
     expect(box.value).toBe(rawDraft);
