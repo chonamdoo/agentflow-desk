@@ -1,12 +1,16 @@
 import type { AfCard, AfRun } from "@codeden/contracts";
 
-const COMPLETION_CARD_STATES = new Set(["DONE", "READY_TO_MERGE", "MERGED"]);
+const COMPLETION_CARD_STATES = new Set(["DONE", "READY_TO_MERGE", "PR_OPEN", "MERGED"]);
 
 export interface AuthoritativeBoardState {
   readonly displayState: string;
   readonly runDoneConfirmed: boolean;
   readonly unverifiedCompletionClaim: boolean;
   readonly claimedState: string | null;
+}
+
+function isRunDoneConfirmed(matchingRun?: Pick<AfRun, "desired">): boolean {
+  return matchingRun?.desired === "done";
 }
 
 function fallbackNonDoneState(matchingRun?: AfRun): string {
@@ -27,29 +31,12 @@ export function resolveAuthoritativeCardState(
   matchingRun?: AfRun,
 ): AuthoritativeBoardState {
   const rawState = card.card_state.toUpperCase();
+  const runDoneConfirmed = isRunDoneConfirmed(matchingRun);
   const isCompletionClaim = COMPLETION_CARD_STATES.has(rawState);
 
-  if (matchingRun) {
-    const runDoneConfirmed = matchingRun.desired === "done";
-    if (isCompletionClaim && !runDoneConfirmed) {
-      return {
-        displayState: fallbackNonDoneState(matchingRun),
-        runDoneConfirmed: false,
-        unverifiedCompletionClaim: true,
-        claimedState: rawState,
-      };
-    }
+  if (isCompletionClaim && !runDoneConfirmed) {
     return {
-      displayState: card.card_state,
-      runDoneConfirmed,
-      unverifiedCompletionClaim: false,
-      claimedState: null,
-    };
-  }
-
-  if (rawState === "DONE") {
-    return {
-      displayState: "WORKING",
+      displayState: fallbackNonDoneState(matchingRun),
       runDoneConfirmed: false,
       unverifiedCompletionClaim: true,
       claimedState: rawState,
@@ -58,7 +45,7 @@ export function resolveAuthoritativeCardState(
 
   return {
     displayState: card.card_state,
-    runDoneConfirmed: false,
+    runDoneConfirmed,
     unverifiedCompletionClaim: false,
     claimedState: null,
   };

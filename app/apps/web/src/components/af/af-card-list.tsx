@@ -80,14 +80,15 @@ export function AfCardList({
   clientKindRef.current = client.kind;
 
   const scheduleProjectionSync = () => {
-    if (client.kind !== "http") return;
+    if (clientKindRef.current !== "http") return;
     if (postOpSyncTimerRef.current !== null) {
       clearTimeout(postOpSyncTimerRef.current);
     }
     postOpSyncTimerRef.current = setTimeout(() => {
       postOpSyncTimerRef.current = null;
       if (!reachableRef.current) return;
-      void queryClient.refetchQueries({ queryKey: snapshotKey });
+      if (queryClient.isFetching({ queryKey: snapshotKey }) > 0) return;
+      void queryClient.refetchQueries({ queryKey: snapshotKey }, { cancelRefetch: false });
     }, POST_OP_SYNC_DELAY_MS);
   };
 
@@ -104,13 +105,36 @@ export function AfCardList({
 
   useEffect(() => {
     const timers = deadlineTimersRef.current;
-    const interval = setInterval(() => {
-      if (clientKindRef.current !== "http" || !reachableRef.current) return;
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      void queryClient.refetchQueries({ queryKey: snapshotKey });
-    }, BOARD_LIVE_SYNC_INTERVAL_MS);
+    let disposed = false;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleNextPoll = () => {
+      if (disposed) return;
+      pollTimer = setTimeout(() => {
+        pollTimer = null;
+        if (disposed) return;
+        if (
+          clientKindRef.current !== "http" ||
+          !reachableRef.current ||
+          (typeof document !== "undefined" && document.visibilityState === "hidden") ||
+          queryClient.isFetching({ queryKey: snapshotKey }) > 0
+        ) {
+          scheduleNextPoll();
+          return;
+        }
+        void queryClient
+          .refetchQueries({ queryKey: snapshotKey }, { cancelRefetch: false })
+          .finally(() => {
+            scheduleNextPoll();
+          });
+      }, BOARD_LIVE_SYNC_INTERVAL_MS);
+    };
+    scheduleNextPoll();
     return () => {
-      clearInterval(interval);
+      disposed = true;
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
       for (const entry of timers.values()) {
         clearTimeout(entry.timer);
       }

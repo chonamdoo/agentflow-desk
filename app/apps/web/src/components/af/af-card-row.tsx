@@ -196,7 +196,7 @@ export function AfCardRow({
   const cardKey = card.key;
   const authState = resolveAuthoritativeCardState(card, matchingRun);
   const effectiveState = authState.displayState;
-  const completionAuthorized = !matchingRun || authState.runDoneConfirmed;
+  const completionAuthorized = authState.runDoneConfirmed;
   const isSelected = Boolean(card.run && card.run === selectedRunId);
   const cleanupPending = matchingRun?.cleanup?.pending?.length
     ? matchingRun.cleanup.pending

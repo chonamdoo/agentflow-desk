@@ -331,7 +331,6 @@ function classifyRunRow(run: AfRun): BoardTargetTruth {
     const pending = run.cleanup?.pending ?? [];
     return pending.length > 0 ? "aborting" : "cancelled";
   }
-  if (run.desired === undefined && state === "MERGED") return "done";
   return "live";
 }
 
@@ -339,7 +338,6 @@ function classifyCardRow(card: AfCard): BoardTargetTruth {
   const state = card.card_state.toUpperCase();
   if (state === "CANCELLED") return "cancelled";
   if (state === "ABORTING") return "aborting";
-  if (state === "MERGED") return "done";
   return "live";
 }
 

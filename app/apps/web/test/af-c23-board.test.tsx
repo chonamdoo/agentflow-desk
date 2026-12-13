@@ -340,9 +340,227 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
       }),
     ).toBe("agy");
 
-    expect(evaluateAfStartProviderBlock("agy", [])?.code).toBe("unsupported_af_coding_provider");
-    expect(evaluateAfStartProviderBlock("claude", ["claude"])?.code).toBe("provider_disabled");
-    expect(evaluateAfStartProviderBlock("codex", [])).toBeNull();
+    expect(evaluateAfStartProviderBlock({ providerId: "agy", disabledProviders: [] })?.code).toBe(
+      "unsupported_af_coding_provider",
+    );
+    expect(
+      evaluateAfStartProviderBlock({ providerId: "claude", disabledProviders: ["claude"] })?.code,
+    ).toBe("provider_disabled");
+    expect(evaluateAfStartProviderBlock({ providerId: "codex", disabledProviders: [] })).toBeNull();
+    expect(
+      evaluateAfStartProviderBlock({
+        providerId: "claude",
+        disabledProviders: [],
+        providerDescriptors: [
+          { id: "claude", enabled: true, capabilities: { af_coding_delegation: false } },
+        ],
+      })?.code,
+    ).toBe("unsupported_af_coding_provider");
+    expect(
+      evaluateAfStartProviderBlock({
+        providerId: "agy",
+        disabledProviders: [],
+        providerDescriptors: [
+          { id: "agy", enabled: true, capabilities: { af_coding_delegation: true } },
+        ],
+      }),
+    ).toBeNull();
+  });
+
+  it("matches inheritance and block codes between AfStartDialog and AfWorkflowDialog for auto+agy, project=auto+agent, and all-disabled", async () => {
+    const scenarios = [
+      {
+        projectDefault: "auto",
+        agentDefault: "auto",
+        disabled: ["claude", "codex"],
+        expectedProvider: "agy",
+        expectedCode: "unsupported_af_coding_provider",
+        wfTestId: "af-wf-provider-agy-warning",
+      },
+      {
+        projectDefault: "auto",
+        agentDefault: "agy",
+        disabled: [],
+        expectedProvider: "agy",
+        expectedCode: "unsupported_af_coding_provider",
+        wfTestId: "af-wf-provider-agy-warning",
+      },
+      {
+        projectDefault: "auto",
+        agentDefault: "codex",
+        disabled: [],
+        expectedProvider: "codex",
+        expectedCode: null,
+        wfTestId: null,
+      },
+      {
+        projectDefault: "auto",
+        agentDefault: "auto",
+        disabled: ["claude", "codex", "agy"],
+        expectedProvider: "",
+        expectedCode: "no_eligible_af_coding_provider",
+        wfTestId: "af-wf-provider-blocked",
+      },
+    ] as const;
+
+    for (const scenario of scenarios) {
+      const client = createMockClient();
+      const snapshot = await buildSnapshot((base) => {
+        const templateProject = base.projects[0];
+        if (!templateProject) throw new Error("missing project fixture");
+        return {
+          ...base,
+          projects: [
+            {
+              ...templateProject,
+              id: "proj-parity",
+              defaultProvider: scenario.projectDefault,
+            },
+          ],
+          settings: {
+            ...base.settings,
+            providers: {
+              ...base.settings.providers,
+              agent: {
+                ...base.settings.providers.agent,
+                provider: scenario.agentDefault,
+              },
+              disabled: [...scenario.disabled],
+            },
+          },
+        };
+      });
+      vi.spyOn(client, "getSnapshot").mockResolvedValue(snapshot);
+      vi.spyOn(client, "listAfCompositions").mockResolvedValue(
+        makeCompositionsResponse("proj-parity"),
+      );
+
+      const startView = renderWithClient(
+        <AfStartDialog
+          projectId="proj-parity"
+          card={null}
+          busy={false}
+          onOpenChange={() => {}}
+          executeAf={vi.fn(async () => true)}
+        />,
+        client,
+      );
+
+      const providerSelect =
+        await screen.findByTestId<HTMLSelectElement>("af-task-provider-select");
+      await waitFor(() => {
+        expect(providerSelect.value).toBe(scenario.expectedProvider);
+      });
+      if (scenario.expectedCode) {
+        const blocked = screen.getByTestId("af-start-provider-blocked");
+        expect(blocked.getAttribute("data-block-code")).toBe(scenario.expectedCode);
+        expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(true);
+      } else {
+        expect(screen.queryByTestId("af-start-provider-blocked")).toBeNull();
+      }
+      startView.unmount();
+
+      const wfView = renderWithClient(
+        <AfWorkflowDialog open projectId="proj-parity" onOpenChange={() => {}} />,
+        client,
+      );
+      if (scenario.wfTestId) {
+        const wfNotice = await screen.findByTestId(scenario.wfTestId);
+        expect(wfNotice.getAttribute("data-block-code")).toBe(scenario.expectedCode);
+        expect(wfNotice.getAttribute("data-provider")).toBe(scenario.expectedProvider);
+      } else {
+        const followBtn = await screen.findByTestId("af-wf-default-provider-follow");
+        expect(followBtn.getAttribute("data-inherited-provider")).toBe(scenario.expectedProvider);
+        expect(screen.queryByTestId("af-wf-provider-agy-warning")).toBeNull();
+        expect(screen.queryByTestId("af-wf-provider-blocked")).toBeNull();
+      }
+      wfView.unmount();
+    }
+  });
+
+  it("blocks start with zero side effects when server returns empty compositions, errors, or omits default core-stage1", async () => {
+    const emptyClient = createMockClient();
+    const emptyList = makeCompositionsResponse("proj-1");
+    emptyList.builtins = [];
+    emptyList.customs = [];
+    vi.spyOn(emptyClient, "listAfCompositions").mockResolvedValue(emptyList);
+    const executeEmpty = vi.fn(async () => true);
+
+    const emptyView = renderWithClient(
+      <AfStartDialog
+        projectId="proj-1"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        executeAf={executeEmpty}
+      />,
+      emptyClient,
+    );
+    expect(await screen.findByTestId("af-start-no-compositions")).toBeTruthy();
+    expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(true);
+    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+    expect(executeEmpty).not.toHaveBeenCalled();
+    emptyView.unmount();
+
+    const errorClient = createMockClient();
+    vi.spyOn(errorClient, "listAfCompositions").mockRejectedValue(
+      new Error("compositions offline"),
+    );
+    const executeErr = vi.fn(async () => true);
+
+    const errView = renderWithClient(
+      <AfStartDialog
+        projectId="proj-1"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        executeAf={executeErr}
+      />,
+      errorClient,
+    );
+    expect(await screen.findByTestId("af-start-compositions-error")).toBeTruthy();
+    expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(true);
+    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+    expect(executeErr).not.toHaveBeenCalled();
+    errView.unmount();
+
+    const restrictedClient = createMockClient();
+    const restrictedList = makeCompositionsResponse("proj-1");
+    restrictedList.builtins = restrictedList.builtins.filter((item) => item.id === "bugfix");
+    vi.spyOn(restrictedClient, "listAfCompositions").mockResolvedValue(restrictedList);
+    const executeRestricted = vi.fn(async () => true);
+
+    renderWithClient(
+      <AfStartDialog
+        projectId="proj-1"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        executeAf={executeRestricted}
+      />,
+      restrictedClient,
+    );
+    const bugfixChip = await screen.findByTestId("af-start-flow-chip-bugfix");
+    expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(true);
+    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+    expect(executeRestricted).not.toHaveBeenCalled();
+
+    fireEvent.click(bugfixChip);
+    fireEvent.change(screen.getByTestId("af-task-title-input"), {
+      target: { value: "Allowed bugfix" },
+    });
+    fireEvent.change(screen.getByTestId("af-task-desc-input"), {
+      target: { value: "Use server permitted workflow" },
+    });
+    expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(false);
+    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+    await waitFor(() => {
+      expect(executeRestricted).toHaveBeenCalledWith(
+        "start",
+        expect.objectContaining({ composition: "bugfix" }),
+        "작업을 시작했습니다.",
+      );
+    });
   });
 
   it("warns in AfWorkflowDialog when follow inherits Antigravity instead of silently defaulting to claude", async () => {
@@ -365,7 +583,7 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
 
     const warning = await screen.findByTestId("af-wf-provider-agy-warning");
     expect(warning.textContent).toContain("Antigravity (agy)");
-    expect(warning.textContent).toContain("자동 대체되지 않고");
+    expect(warning.textContent).toContain("자동 대체하지 않습니다");
   });
 });
 
@@ -485,6 +703,221 @@ describe("C23 run.done authority vs worker self-report and failure/offline side 
       2000,
     );
     expect(reconciled.kind).toBe("unknown");
+  });
+
+  it("never promotes completion when runs=[] or desired is omitted, and aligns PR_OPEN + desired=live badge with blocked PR/merge actions", async () => {
+    const project = "proj-unverified-missing";
+    const missingRunsState: AfProjectState = {
+      id: project,
+      path: "/repos/missing-runs",
+      prs: [
+        {
+          run: "run-pr-live",
+          sha: "0123456789abcdef0123456789abcdef01234567",
+          url: "https://github.com/org/repo/pull/77",
+          merged: false,
+        },
+        {
+          run: "run-merged-missing",
+          sha: "fedcba9876543210fedcba9876543210fedcba98",
+          url: "https://github.com/org/repo/pull/78",
+          merged: true,
+        },
+      ],
+      cards: [
+        {
+          key: "card:ready-no-run",
+          origin: "card:ready-no-run",
+          run: "run-ready-missing",
+          title: "READY_TO_MERGE with empty runs",
+          card_state: "READY_TO_MERGE",
+        },
+        {
+          key: "card:merged-no-run",
+          origin: "card:merged-no-run",
+          run: "run-merged-missing",
+          title: "MERGED with empty runs",
+          card_state: "MERGED",
+        },
+        {
+          key: "card:merged-no-desired",
+          origin: "card:merged-no-desired",
+          run: "run-merged-no-desired",
+          title: "MERGED with omitted desired",
+          card_state: "MERGED",
+        },
+        {
+          key: "card:pr-open-live",
+          origin: "card:pr-open-live",
+          run: "run-pr-live",
+          title: "PR_OPEN with desired live",
+          card_state: "PR_OPEN",
+        },
+      ],
+      runs: [
+        { run: "run-merged-no-desired", project, card_state: "MERGED" },
+        { run: "run-pr-live", project, desired: "live", card_state: "PR_OPEN" },
+      ],
+    };
+
+    const snapshot = await buildSnapshot((base) => ({
+      ...base,
+      af: {
+        projects: [missingRunsState],
+        cards: missingRunsState.cards,
+        runs: missingRunsState.runs,
+      },
+    }));
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json(snapshot)),
+    );
+
+    renderWithClient(<AfCardList projectId={project} />, createHttpClient("http://desk"));
+
+    const readyNoRun = await screen.findByTestId("af-card-card:ready-no-run");
+    expect(readyNoRun.getAttribute("data-state")).toBe("WORKING");
+    expect(readyNoRun.getAttribute("data-run-done")).toBe("false");
+    expect(within(readyNoRun).getByTestId("af-card-state").textContent).toBe("WORKING");
+    expect(within(readyNoRun).getByTestId("af-card-run-done-missing").textContent).toContain(
+      "READY_TO_MERGE",
+    );
+    expect(within(readyNoRun).queryByTestId("af-action-publish")).toBeNull();
+
+    const mergedNoRun = screen.getByTestId("af-card-card:merged-no-run");
+    expect(mergedNoRun.getAttribute("data-state")).toBe("WORKING");
+    expect(mergedNoRun.getAttribute("data-run-done")).toBe("false");
+    expect(within(mergedNoRun).queryByTestId("af-card-pr-link")).toBeNull();
+    expect(within(mergedNoRun).queryByTestId("af-action-restart")).toBeNull();
+
+    const mergedNoDesired = screen.getByTestId("af-card-card:merged-no-desired");
+    expect(mergedNoDesired.getAttribute("data-state")).toBe("WORKING");
+    expect(mergedNoDesired.getAttribute("data-run-done")).toBe("false");
+    expect(within(mergedNoDesired).queryByTestId("af-action-restart")).toBeNull();
+
+    const prOpenLive = screen.getByTestId("af-card-card:pr-open-live");
+    expect(prOpenLive.getAttribute("data-state")).toBe("WORKING");
+    expect(prOpenLive.getAttribute("data-run-done")).toBe("false");
+    expect(within(prOpenLive).getByTestId("af-card-state").textContent).toBe("WORKING");
+    expect(within(prOpenLive).getByTestId("af-card-run-done-missing").textContent).toContain(
+      "PR_OPEN",
+    );
+    expect(within(prOpenLive).queryByTestId("af-card-pr-link")).toBeNull();
+    expect(within(prOpenLive).queryByTestId("af-action-merge")).toBeNull();
+    expect(within(prOpenLive).getByTestId("af-action-pause")).toBeTruthy();
+    expect(within(prOpenLive).getByTestId("af-action-abort")).toBeTruthy();
+
+    for (const cardKey of ["card:merged-no-run", "card:merged-no-desired"] as const) {
+      const card = missingRunsState.cards.find((c) => c.key === cardKey);
+      if (!card) throw new Error(`missing card ${cardKey}`);
+      const target = resolvePinnedAbortTarget(project, card);
+      if (!target) throw new Error(`missing target ${cardKey}`);
+      const banner = {
+        ...createRequestingBanner(target, 1, 1000),
+        kind: "unknown" as const,
+        reason: "network" as const,
+        boardShowsNoIntent: false,
+      };
+      expect(reconcileBannerWithBoard(banner, missingRunsState, snapshot.af, true, 2000).kind).toBe(
+        "unknown",
+      );
+    }
+  });
+
+  it("does not cancel slow (>1.5s) snapshot fetches during live sync and eventually reflects run.done and permission changes", async () => {
+    const project = "proj-slow-poll";
+    const initialState: AfProjectState = {
+      id: project,
+      path: "/repos/slow-poll",
+      cards: [
+        {
+          key: "card:slow-1",
+          origin: "card:slow-1",
+          run: "run-slow-1",
+          title: "Slow poll task",
+          card_state: "WORKING",
+        },
+      ],
+      runs: [{ run: "run-slow-1", project, desired: "live", card_state: "WORKING" }],
+    };
+    const finalState: AfProjectState = {
+      id: project,
+      path: "/repos/slow-poll",
+      cards: [
+        {
+          key: "card:slow-1",
+          origin: "card:slow-1",
+          run: "run-slow-1",
+          title: "Slow poll task",
+          card_state: "READY_TO_MERGE",
+        },
+      ],
+      runs: [{ run: "run-slow-1", project, desired: "done", card_state: "READY_TO_MERGE" }],
+    };
+
+    const initialSnapshot = await buildSnapshot((base) => ({
+      ...base,
+      af: { projects: [initialState], cards: initialState.cards, runs: initialState.runs },
+    }));
+    const finalSnapshot = await buildSnapshot((base) => ({
+      ...base,
+      af: { projects: [finalState], cards: finalState.cards, runs: finalState.runs },
+    }));
+
+    let fetchCount = 0;
+    let slowAborted = false;
+    const slowHolder: { resolve: ((res: Response) => void) | null } = { resolve: null };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (!url.endsWith("/api/snapshot")) return Promise.resolve(Response.json({}));
+        fetchCount += 1;
+        if (fetchCount === 1) {
+          return Promise.resolve(Response.json(initialSnapshot));
+        }
+        return new Promise<Response>((resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            slowAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+          slowHolder.resolve = resolve;
+        });
+      }),
+    );
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      renderWithClient(<AfCardList projectId={project} />, createHttpClient("http://desk"));
+
+      const card = await screen.findByTestId("af-card-card:slow-1");
+      expect(within(card).getByTestId("af-card-state").textContent).toBe("WORKING");
+      expect(fetchCount).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(1_600);
+      expect(fetchCount).toBe(2);
+
+      await vi.advanceTimersByTimeAsync(3_500);
+      expect(slowAborted).toBe(false);
+      expect(fetchCount).toBe(2);
+
+      useConnectionStore.setState({ hostMode: "quarantine" });
+      slowHolder.resolve?.(Response.json(finalSnapshot));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("af-card-card:slow-1").getAttribute("data-run-done")).toBe(
+          "true",
+        );
+        expect(
+          within(screen.getByTestId("af-card-card:slow-1")).getByTestId("af-card-state")
+            .textContent,
+        ).toBe("READY_TO_MERGE");
+        expect(screen.getByTestId<HTMLButtonElement>("af-action-new-task").disabled).toBe(true);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("shows run.done missing notice in AfRunPanel when run.desired is live despite card_state DONE", () => {

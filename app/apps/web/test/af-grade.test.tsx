@@ -3,6 +3,7 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
+import { buildBuiltinCompositionItems } from "@/components/af/af-composition-helpers";
 import { AfInboxCard } from "@/components/af/af-inbox-card";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
@@ -25,6 +26,22 @@ const BEST_EFFORT_TEXT =
   "이 환경에서는 취소 뒤에 남는 프로세스가 없다는 것을 보증하지 않습니다. 취소는 접수되고, 새 실행은 막히고, 알려진 프로세스는 끝냅니다.";
 const ABORTING_SLOW_TEXT = "남은 프로세스가 있을 수 있다. 확인하는 법";
 const CLI_OK = { code: 0, stdout: "", stderr: "", timedOut: false };
+
+function makeCompositionsJson(project: string) {
+  return {
+    project,
+    kit: {
+      version: "2.0.0-alpha.2",
+      capabilities: ["afdesk/5"],
+      supportsCustomWorkflows: true,
+      differsFromMachine: false,
+    },
+    hasLiveRuns: false,
+    activeRunCount: 0,
+    builtins: buildBuiltinCompositionItems(),
+    customs: [],
+  };
+}
 
 async function buildSnapshot(
   projectId: string,
@@ -198,6 +215,9 @@ describe("M4 C23 screen grade and best-effort notices", () => {
       "fetch",
       vi.fn(async (url: string) => {
         if (url.endsWith("/api/snapshot")) return Response.json(gradeDSnapshot);
+        if (url.includes("/api/af/compositions")) {
+          return Response.json(makeCompositionsJson("proj-d"));
+        }
         if (url.endsWith("/api/af/start")) {
           return Response.json({
             code: 0,
@@ -223,6 +243,9 @@ describe("M4 C23 screen grade and best-effort notices", () => {
       target: { value: "First task" },
     });
     fireEvent.change(screen.getByTestId("af-task-desc-input"), { target: { value: "Do work" } });
+    await waitFor(() =>
+      expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(false),
+    );
     fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
 
     const startNotice = await screen.findByTestId("af-best-effort-notice");
@@ -239,6 +262,9 @@ describe("M4 C23 screen grade and best-effort notices", () => {
       target: { value: "Second task" },
     });
     fireEvent.change(screen.getByTestId("af-task-desc-input"), { target: { value: "Do more" } });
+    await waitFor(() =>
+      expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(false),
+    );
     fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
 
     await waitFor(() => expect(screen.queryByTestId("af-start-dialog")).toBeNull());
@@ -260,6 +286,9 @@ describe("M4 C23 screen grade and best-effort notices", () => {
       "fetch",
       vi.fn(async (url: string) => {
         if (url.endsWith("/api/snapshot")) return Response.json(gradeASnapshot);
+        if (url.includes("/api/af/compositions")) {
+          return Response.json(makeCompositionsJson("proj-a"));
+        }
         if (url.endsWith("/api/af/start")) {
           return Response.json({
             code: 0,
@@ -292,6 +321,9 @@ describe("M4 C23 screen grade and best-effort notices", () => {
       target: { value: "Grade A task" },
     });
     fireEvent.change(screen.getByTestId("af-task-desc-input"), { target: { value: "Run safely" } });
+    await waitFor(() =>
+      expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(false),
+    );
     fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
     await waitFor(() => expect(screen.queryByTestId("af-start-dialog")).toBeNull());
     expect(screen.queryByText(BEST_EFFORT_TEXT)).toBeNull();

@@ -58,6 +58,13 @@ import { isCapabilityAvailable } from "@/lib/capabilities";
 import { snapshotKey, useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { buildBuiltinCompositionItems, useAfKitUpgrade } from "./af-composition-helpers";
+import {
+  evaluateAfStartProviderBlock,
+  isAfCodingProviderId,
+  lookupProjectDefaultProvider,
+  readSnapshotProviderDescriptors,
+  resolveInheritedAfProvider,
+} from "./af-provider-policy";
 import { AfReviewPanel, formatAfReviewStageSummary } from "./af-review-panel";
 import {
   clampAfEffortForModel,
@@ -150,20 +157,21 @@ export function AfWorkflowDialog({
   const effortMaxAvailable = isCapabilityAvailable(capabilities, "af.effort_max");
   const runnerProviders = useSnapshotData((s) => s.runner.providers, []);
   const roleDefaults = useSnapshotData((s) => s.settings.providers, FALLBACK_SETTINGS.providers);
+  const disabledProviders = roleDefaults.disabled;
+  const agentDefaultProvider = roleDefaults.agent.provider;
+  const executionMatrix = useOptionalSnapshotData((s) => s.executionMatrix, undefined);
+  const providerDescriptors = useOptionalSnapshotData(
+    (s) => readSnapshotProviderDescriptors(s),
+    undefined,
+  );
   const workflowDefaults = useSnapshotData(
     (s) => s.settings?.af?.workflowDefaults ?? EMPTY_WORKFLOW_DEFAULTS,
     EMPTY_WORKFLOW_DEFAULTS,
   );
-  const projectDefaultProvider = useSnapshotData((s) => {
-    const direct = s.projects.find((p) => p.id === projectId);
-    if (direct) return direct.defaultProvider;
-    const afProj = s.af?.projects.find((p) => p.id === projectId);
-    if (!afProj) return undefined;
-    const norm = (value?: string | null) => (value || "").replace(/\\/g, "/").replace(/\/+$/, "");
-    const afPath = norm(afProj.path);
-    return s.projects.find((p) => norm(p.path) === afPath)?.defaultProvider;
-  }, undefined);
-  const agentDefaultProvider = useSnapshotData((s) => s.settings.providers.agent.provider, "auto");
+  const projectDefaultProvider = useSnapshotData(
+    (s) => lookupProjectDefaultProvider(s, projectId),
+    undefined,
+  );
   const presets = useSnapshotData((s) => s.af?.presets, []);
   const projectDisplayName = useSnapshotData(
     (s) => s.projects.find((p) => p.id === projectId)?.name,
@@ -310,20 +318,46 @@ export function AfWorkflowDialog({
     }
   }, [selectedFlowKey, trackedModelFlowKey, savedFlowDefault, modelDefaultDirty]);
 
-  const inheritedFollowProvider =
-    projectDefaultProvider === "agy" || (!projectDefaultProvider && agentDefaultProvider === "agy")
-      ? "agy"
-      : projectDefaultProvider === "codex" ||
-          (!projectDefaultProvider && agentDefaultProvider === "codex")
-        ? "codex"
-        : "claude";
+  const inheritedFollowProvider = useMemo(
+    () =>
+      resolveInheritedAfProvider({
+        presets,
+        projectDefaultProvider,
+        agentDefaultProvider,
+        runnerProviders,
+        disabledProviders,
+        executionMatrix,
+        providerDescriptors,
+      }),
+    [
+      presets,
+      projectDefaultProvider,
+      agentDefaultProvider,
+      runnerProviders,
+      disabledProviders,
+      executionMatrix,
+      providerDescriptors,
+    ],
+  );
+
+  const selectedWorkflowProvider =
+    defaultProviderChoice === "follow" ? inheritedFollowProvider : defaultProviderChoice;
+
+  const workflowProviderBlock = useMemo(
+    () =>
+      evaluateAfStartProviderBlock({
+        providerId: selectedWorkflowProvider,
+        disabledProviders,
+        executionMatrix,
+        providerDescriptors,
+      }),
+    [selectedWorkflowProvider, disabledProviders, executionMatrix, providerDescriptors],
+  );
 
   const effectiveDefaultProviderId = useMemo<"claude" | "codex" | null>(() => {
-    if (defaultProviderChoice === "codex") return "codex";
-    if (defaultProviderChoice === "claude") return "claude";
-    if (inheritedFollowProvider === "agy") return null;
-    return inheritedFollowProvider;
-  }, [defaultProviderChoice, inheritedFollowProvider]);
+    if (isAfCodingProviderId(selectedWorkflowProvider)) return selectedWorkflowProvider;
+    return null;
+  }, [selectedWorkflowProvider]);
 
   const defaultModelOptions = useMemo(
     () =>
@@ -1611,15 +1645,18 @@ export function AfWorkflowDialog({
                                     key={opt.id}
                                     type="button"
                                     data-testid={`af-wf-default-provider-${opt.id}`}
+                                    data-inherited-provider={
+                                      opt.id === "follow" ? inheritedFollowProvider : undefined
+                                    }
                                     onClick={() => {
                                       const nextEffective =
                                         opt.id === "codex"
                                           ? "codex"
                                           : opt.id === "claude"
                                             ? "claude"
-                                            : inheritedFollowProvider === "agy"
-                                              ? null
-                                              : inheritedFollowProvider;
+                                            : isAfCodingProviderId(inheritedFollowProvider)
+                                              ? inheritedFollowProvider
+                                              : null;
                                       setDefaultProviderChoice(opt.id);
                                       if (nextEffective !== effectiveDefaultProviderId) {
                                         setDefaultModelId("");
@@ -1646,18 +1683,22 @@ export function AfWorkflowDialog({
                               코딩 작업 흐름(af)은 격리 실행이 검증된 Claude·Codex만 지원합니다.
                               (Antigravity는 홈·봇 대화에서 사용)
                             </p>
-                            {defaultProviderChoice === "follow" &&
-                              inheritedFollowProvider === "agy" && (
-                                <p
-                                  role="alert"
-                                  data-testid="af-wf-provider-agy-warning"
-                                  className="text-[11px] text-[var(--refusal)]"
-                                >
-                                  현재 프로젝트·호스트 기본값이 Antigravity (agy)로 설정되어 있어
-                                  코딩 작업판에서 자동 대체되지 않고 시작이 차단됩니다. 이 흐름에
-                                  Claude 또는 Codex를 직접 지정하세요.
-                                </p>
-                              )}
+                            {workflowProviderBlock && (
+                              <p
+                                role="alert"
+                                data-testid={
+                                  defaultProviderChoice === "follow" &&
+                                  workflowProviderBlock.provider === "agy"
+                                    ? "af-wf-provider-agy-warning"
+                                    : "af-wf-provider-blocked"
+                                }
+                                data-block-code={workflowProviderBlock.code}
+                                data-provider={workflowProviderBlock.provider}
+                                className="text-[11px] text-[var(--refusal)]"
+                              >
+                                {workflowProviderBlock.title}: {workflowProviderBlock.reason}
+                              </p>
+                            )}
                           </div>
 
                           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
