@@ -876,6 +876,22 @@ fn web_syntax_class_extraction_handles_r2_edge_cases_without_panics_or_false_pos
             "generic-jsx-with-braced-type-arg",
             "export const C = () => <List<{ id: string }> className=\"p-7\" />;",
         ),
+        (
+            "generic-jsx-multi-type-args",
+            "export const C = () => <Table<string, number> className=\"p-7\" />;",
+        ),
+        (
+            "generic-jsx-nested-multi-type-args",
+            "export const C = () => <Table<Map<string, number>, Array<string>> className=\"p-7\" />;",
+        ),
+        (
+            "generic-jsx-fn-type-arg",
+            "export const C = () => <Table<(a: string) => void, number> className=\"p-100\" />;",
+        ),
+        (
+            "generic-jsx-multi-type-args-multiline",
+            "export const C = () => (\n  <Table<string, number>\n    rows={[]}\n    className=\"p-7\"\n  />\n);",
+        ),
     ];
 
     for (label, body) in blocked_cases {
@@ -910,6 +926,7 @@ fn web_syntax_class_extraction_handles_r2_edge_cases_without_panics_or_false_pos
             "  return <div />;\n",
             "}\n",
             "export const typedObj: { className: typeof name } = { className: \"p-4\" };\n",
+            "export const GenericMultiClean = () => <Table<string, number> className=\"p-4\" />;\n",
             "const emptyObj = ;\n",
             "const arr = [1];\n",
             "export const MalformedSafe = () => <div className={emptyObj.card}>{arr}</div>;\n",
