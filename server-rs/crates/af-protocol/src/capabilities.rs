@@ -86,6 +86,7 @@ define_capability_ids!(
     ProvidersCliUpdate => "providers.cli_update",
     SessionsConversationQuote => "sessions.conversation_quote",
     SessionsApprovedRecall => "sessions.approved_recall",
+    SessionsStarterIssues => "sessions.starter_issues",
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

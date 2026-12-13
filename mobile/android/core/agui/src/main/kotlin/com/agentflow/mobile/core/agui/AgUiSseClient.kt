@@ -8,12 +8,15 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -59,6 +62,8 @@ class AgUiSseClient(
         runId: String? = null,
         once: Boolean = false,
         template: String = TailscaleHostValidator.DEFAULT_AG_UI_TEMPLATE,
+        configureRequest: (Request.Builder) -> Unit = {},
+        onUnauthorized: () -> Unit = {},
     ): Flow<AgUiStreamSignal> = channelFlow {
         val streamUrl = runCatching {
             buildStreamUrl(baseUrl, botId, runId, once, template)
@@ -112,8 +117,16 @@ class AgUiSseClient(
             if (!currentLastEventId.isNullOrEmpty()) {
                 requestBuilder.header("Last-Event-ID", currentLastEventId)
             }
+            configureRequest(requestBuilder)
 
             val call = sseClient.newCall(requestBuilder.build())
+            val cancelWatcher = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    call.cancel()
+                }
+            }
             var streamStartedAtMs = 0L
             var receivedEventCount = 0
             val outcome = try {
@@ -121,6 +134,9 @@ class AgUiSseClient(
                     call.execute().use { response ->
                         if (!response.isSuccessful) {
                             val status = response.code
+                            if (status == 401) {
+                                onUnauthorized()
+                            }
                             val fatal = status in 400..499 && status != 429
                             val retryAfterMs = if (status == 429 || status == 503) {
                                 parseRetryAfterMs(response.header("Retry-After"), clockMs())
@@ -164,8 +180,13 @@ class AgUiSseClient(
                 call.cancel()
                 throw cancel
             } catch (ioError: IOException) {
-                StreamTermination.Failed(ioError.message ?: "SSE stream failed", fatal = false)
+                if (!currentCoroutineContext().isActive) {
+                    throw CancellationException("SSE stream cancelled", ioError)
+                }
+                val isBindingChanged = ioError.message == HOST_BINDING_CHANGED_MESSAGE
+                StreamTermination.Failed(ioError.message ?: "SSE stream failed", fatal = isBindingChanged)
             } finally {
+                cancelWatcher.cancel()
                 call.cancel()
             }
 
@@ -401,5 +422,6 @@ class AgUiSseClient(
     companion object {
         const val MAX_SSE_FRAME_BYTES: Int = 4 * 1024 * 1024
         const val MAX_RETRY_AFTER_MS: Long = 120_000L
+        private const val HOST_BINDING_CHANGED_MESSAGE = "호스트 연결이 바뀌었습니다"
     }
 }

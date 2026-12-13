@@ -230,12 +230,12 @@ final class Adr0005AlignmentTests: XCTestCase {
         )
     }
 
-    func testVisualSystemAchromaticPrimaryCtaAndAmberReservedForNeedsYou() {
+    func testVisualSystemPurpleAccentPrimaryCtaAndAmberReservedForNeedsYou() {
         for palette in [AgentFlowPalette.dark, AgentFlowPalette.light] {
-            XCTAssertEqual(palette.action, palette.fg)
-            XCTAssertEqual(palette.actionInk, palette.bg)
+            XCTAssertNotEqual(palette.action, palette.actionInk)
             XCTAssertNotEqual(palette.action, palette.needs)
             XCTAssertNotEqual(palette.action, palette.ember)
+            XCTAssertNotEqual(palette.accentTint, palette.accentTintInk)
         }
     }
 

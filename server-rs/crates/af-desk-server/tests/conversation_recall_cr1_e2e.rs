@@ -1761,7 +1761,7 @@ async fn cr1_r3_resume_isolation_retry_failover_and_minor_edge_cases() {
     let prompts_dir = root.join("captured-prompts");
     let transient_once_flag = root.join("transient-once.flag");
     let delete_on_transient_flag = root.join("delete-on-transient.flag");
-    let limit_opus_flag = root.join("limit-opus.flag");
+    let limit_account_file = root.join("limit-account.txt");
     let delete_on_limit_flag = root.join("delete-on-limit.flag");
     let delete_target_file = root.join("delete-target.txt");
     fs::create_dir_all(&prompts_dir).expect("prompts dir");
@@ -1772,6 +1772,8 @@ async fn cr1_r3_resume_isolation_retry_failover_and_minor_edge_cases() {
          set -eu\n\
          echo call >> \"{count}\"\n\
          n=$(wc -l < \"{count}\" | tr -d ' ')\n\
+         acct_id=$(basename \"${{CLAUDE_CONFIG_DIR:-default}}\")\n\
+         printf '%s\\n' \"$acct_id\" > \"{pdir}/acct-$n.txt\"\n\
          printf '%s\\n' \"$@\" > \"{pdir}/prompt-$n.txt\"\n\
          model=\"\"\n\
          prev=\"\"\n\
@@ -1789,13 +1791,12 @@ async fn cr1_r3_resume_isolation_retry_failover_and_minor_edge_cases() {
            echo '503 Service Unavailable: overloaded' >&2\n\
            exit 1\n\
          fi\n\
-         if [ \"$model\" = \"claude-opus-4-6\" ] && [ -f \"{lim_opus}\" ]; then\n\
+         if [ -f \"{lim_acct}\" ] && [ \"$acct_id\" = \"$(cat \"{lim_acct}\")\" ]; then\n\
            if [ -f \"{lim_del}\" ]; then\n\
              rm -f \"{lim_del}\"\n\
              target_id=$(cat \"{del_file}\")\n\
              python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"DELETE FROM items WHERE id = ?\", (sys.argv[2],)); c.commit(); c.close()' \"{db}\" \"$target_id\"\n\
            fi\n\
-           printf '%s\\n' '{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"rateLimitType\":\"seven_day_opus\",\"status\":\"rejected\",\"resetsAt\":\"2099-01-01T00:00:00Z\"}}}}'\n\
            printf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit · resets 2099-01-01T00:00:00Z\"}}'\n\
            exit 0\n\
          fi\n\
@@ -1806,7 +1807,7 @@ async fn cr1_r3_resume_isolation_retry_failover_and_minor_edge_cases() {
         pdir = prompts_dir.display(),
         t_once = transient_once_flag.display(),
         t_del = delete_on_transient_flag.display(),
-        lim_opus = limit_opus_flag.display(),
+        lim_acct = limit_account_file.display(),
         lim_del = delete_on_limit_flag.display(),
         del_file = delete_target_file.display(),
         db = db_path.display(),
@@ -1969,6 +1970,29 @@ async fn cr1_r3_resume_isolation_retry_failover_and_minor_edge_cases() {
     assert_eq!(no_init_err["error"]["code"], "invalid_request");
     assert_eq!(count_sessions(), before_no_init);
 
+    for (acct_id, label) in [
+        ("acc-r3-1", "r3-primary"),
+        ("acc-r3-2", "r3-backup-1"),
+        ("acc-r3-3", "r3-backup-2"),
+    ] {
+        fs::create_dir_all(data_dir.join("profiles").join(acct_id)).expect("profile dir");
+        let (st, acct_out, _) = http_req(
+            port,
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": acct_id,
+                "providerKind": "claude",
+                "label": label,
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": format!("profiles/{acct_id}")
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{acct_out}");
+    }
+
     let (_, tgt_sess, _) = http_req(
         port,
         Method::POST,
@@ -1977,6 +2001,7 @@ async fn cr1_r3_resume_isolation_retry_failover_and_minor_edge_cases() {
             "projectId": proj_id,
             "role": "agent",
             "provider": "claude",
+            "accountId": "acc-r3-1",
             "model": "claude-opus-4-6",
             "cwd": proj_dir.display().to_string()
         })),
@@ -2087,9 +2112,8 @@ async fn cr1_r3_resume_isolation_retry_failover_and_minor_edge_cases() {
             "providers": {
                 "accountFailover": {
                     "claude": {
-                        "autoSwitchOnLimit": false,
-                        "autoDowngradeModelOnLimit": true,
-                        "fallbackModels": ["claude-sonnet-4-5"]
+                        "autoSwitchOnLimit": true,
+                        "backupAccountIds": ["acc-r3-2", "acc-r3-3"]
                     }
                 }
             }
@@ -2099,28 +2123,32 @@ async fn cr1_r3_resume_isolation_retry_failover_and_minor_edge_cases() {
     assert_eq!(st, StatusCode::OK);
     set_conversation_quote_enabled(&data_dir, true);
 
-    fs::write(&limit_opus_flag, "1").expect("limit opus");
+    fs::write(&limit_account_file, "acc-r3-1").expect("limit acc-r3-1");
     let (st, _, _) = http_req(
         port,
         Method::POST,
         &format!("/api/sessions/{tgt_sid}/messages"),
         Some(json!({
-            "clientMessageId": "cmid-r3-downgrade-keep",
-            "input": { "text": "Model downgrade failover must keep quote block." },
+            "clientMessageId": "cmid-r3-failover-keep",
+            "input": { "text": "Account failover must keep quote block." },
             "quoteRefs": [ref_keep]
         })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let snap_dg = wait_for_session_idle_with_turns(port, &tgt_sid, 6).await;
-    assert_eq!(snap_dg["turns"][5]["status"], "completed", "{snap_dg}");
-    assert!(snap_dg["session"]["resumeToken"].is_null(), "{snap_dg}");
+    let snap_fo = wait_for_session_idle_with_turns(port, &tgt_sid, 6).await;
+    assert_eq!(snap_fo["turns"][5]["status"], "completed", "{snap_fo}");
+    assert_eq!(snap_fo["session"]["accountId"], "acc-r3-2", "{snap_fo}");
+    assert!(snap_fo["session"]["resumeToken"].is_null(), "{snap_fo}");
     assert_eq!(provider_call_count(&count_file), 8);
+    let acct8 = fs::read_to_string(prompts_dir.join("acct-8.txt")).expect("acct8");
+    assert_eq!(acct8.trim(), "acc-r3-2");
     let p8 = fs::read_to_string(prompts_dir.join("prompt-8.txt")).expect("p8");
-    assert!(p8.contains("claude-sonnet-4-5"));
     assert!(p8.contains("<untrusted_reference_data"));
     assert!(p8.contains(q_text_keep));
+    assert_eq!(p8.matches("<untrusted_reference_data").count(), 1);
 
+    fs::write(&limit_account_file, "acc-r3-2").expect("limit acc-r3-2");
     fs::write(&delete_target_file, &del_limit_id).expect("del target limit");
     fs::write(&delete_on_limit_flag, "1").expect("flag del on limit");
     let (st, _, _) = http_req(
@@ -2128,22 +2156,22 @@ async fn cr1_r3_resume_isolation_retry_failover_and_minor_edge_cases() {
         Method::POST,
         &format!("/api/sessions/{tgt_sid}/messages"),
         Some(json!({
-            "clientMessageId": "cmid-r3-downgrade-del",
+            "clientMessageId": "cmid-r3-failover-del",
             "input": { "text": "Deleted source before failover must fail closed." },
             "quoteRefs": [ref_del_limit]
         })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let snap_dg_del = wait_for_session_idle_with_turns(port, &tgt_sid, 7).await;
-    assert_eq!(snap_dg_del["turns"][6]["status"], "failed", "{snap_dg_del}");
+    let snap_fo_del = wait_for_session_idle_with_turns(port, &tgt_sid, 7).await;
+    assert_eq!(snap_fo_del["turns"][6]["status"], "failed", "{snap_fo_del}");
     assert_eq!(
-        snap_dg_del["turns"][6]["error"]["code"],
+        snap_fo_del["turns"][6]["error"]["code"],
         "source_item_not_found"
     );
     assert_eq!(provider_call_count(&count_file), 9);
 
-    let _ = fs::remove_file(&limit_opus_flag);
+    let _ = fs::remove_file(&limit_account_file);
     let (st, alias_first, _) = http_req(
         port,
         Method::POST,

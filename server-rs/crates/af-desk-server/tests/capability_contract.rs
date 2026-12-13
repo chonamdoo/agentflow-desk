@@ -81,6 +81,7 @@ const EXPECTED_IDS: &[&str] = &[
     "providers.cli_update",
     "sessions.conversation_quote",
     "sessions.approved_recall",
+    "sessions.starter_issues",
 ];
 
 const RUNTIME_PROBED_IDS: &[&str] = &[
@@ -137,6 +138,16 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
     ("POST", "/api/sessions/s-1/handoff", "sessions.handoff"),
     ("POST", "/api/sessions/s-1/promote", "sessions.promote"),
     ("POST", "/api/sessions/s-1/side-chat", "sessions.side_chat"),
+    (
+        "GET",
+        "/api/projects/p-1/starter-issues",
+        "sessions.starter_issues",
+    ),
+    (
+        "GET",
+        "/api/projects/p-1/starter-issues/1",
+        "sessions.starter_issues",
+    ),
     (
         "POST",
         "/api/bots/estop/release-challenge",

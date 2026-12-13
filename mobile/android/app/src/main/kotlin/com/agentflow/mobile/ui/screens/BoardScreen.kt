@@ -43,7 +43,10 @@ import com.agentflow.mobile.core.designsystem.components.WaitingKindChip
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.components.waitingKindIcon
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.ApprovalFeedState
+import com.agentflow.mobile.core.model.ApprovalScreenReadState
 import com.agentflow.mobile.core.model.BoardCard
 import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.BoardProjection
@@ -146,12 +149,14 @@ fun BoardScreen(
     val tokens = AgentFlowTokens.colors
     val snapshot = state.snapshot
     val view = snapshot?.let { BoardProjection.project(it.boardCards, state.filter) }
+    val approvalReadState = state.approvalReadState()
+    val countsAvailable = approvalReadState is ApprovalScreenReadState.Authoritative
 
     ScreenList(modifier = modifier) {
         item {
             BoardHeader(unreadCount, estopActive, onOpenSettings, onOpenNotifications, onOpenHalt)
         }
-        item { ScreenTitle(text = "확인 ${view?.titleCount ?: 0}") }
+        item { ScreenTitle(text = if (countsAvailable && view != null) "확인 ${view.titleCount}" else "확인") }
         item {
             HostModeBanner(
                 status = hostStatus,
@@ -232,23 +237,36 @@ fun BoardScreen(
             item { NoticeBox("최신 상태를 받지 못했습니다", state.errorMessage.orEmpty(), tone = NoticeTone.WARN, emphasized = false) }
         }
 
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                view.chips.forEach { chip ->
-                    FilterPill(
-                        label = "${chip.filter.labelKo} ${chip.count}",
-                        selected = chip.filter == state.filter || (state.filter !in view.chips.map { it.filter } && chip.filter == BoardFilter.ALL),
-                        onClick = { onSelectFilter(chip.filter) },
-                        icon = chip.filter.kind?.let { waitingKindIcon(it) },
-                    )
+        (snapshot.approvalFeedState as? ApprovalFeedState.Error)?.let { feedError ->
+            item {
+                EmptyStateCard(
+                    title = feedError.kind.titleKo(),
+                    body = feedError.message,
+                    actionLabel = "다시 시도",
+                    onAction = onRetry,
+                )
+            }
+        }
+
+        if (countsAvailable || snapshot.boardCards.isNotEmpty()) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                ) {
+                    view.chips.forEach { chip ->
+                        FilterPill(
+                            label = if (countsAvailable) "${chip.filter.labelKo} ${chip.count}" else chip.filter.labelKo,
+                            selected = chip.filter == state.filter || (state.filter !in view.chips.map { it.filter } && chip.filter == BoardFilter.ALL),
+                            onClick = { onSelectFilter(chip.filter) },
+                            icon = chip.filter.kind?.let { waitingKindIcon(it) },
+                        )
+                    }
                 }
             }
         }
 
-        if (view.attention.isEmpty() && view.notFailures.isEmpty()) {
+        if (countsAvailable && view.attention.isEmpty() && view.notFailures.isEmpty()) {
             item {
                 EmptyStateCard(
                     title = "처리할 항목이 없습니다",

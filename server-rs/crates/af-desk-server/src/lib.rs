@@ -73,6 +73,7 @@ pub mod skill_mcp;
 pub mod skills_sync;
 pub mod ssh_attach;
 pub mod ssh_config;
+pub mod starter_issues;
 pub mod static_web;
 pub mod storage_maintenance_task;
 pub mod swarm_scope_core;

@@ -64,6 +64,7 @@ export const CapabilityId = z.enum([
   "providers.cli_update",
   "sessions.conversation_quote",
   "sessions.approved_recall",
+  "sessions.starter_issues",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 

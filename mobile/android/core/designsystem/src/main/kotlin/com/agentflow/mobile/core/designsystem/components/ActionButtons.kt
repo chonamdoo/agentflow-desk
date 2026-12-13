@@ -34,14 +34,15 @@ import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.svg.SvgDecoder
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
 enum class ButtonPhase { IDLE, SUBMITTING, WAITING_SNAPSHOT }
 
-private val ButtonShape = RoundedCornerShape(AgentFlowRadius.pill)
-private val ButtonPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
+private val ButtonShape = RoundedCornerShape(AgentFlowRadius.lg)
+private val ButtonPadding = PaddingValues(horizontal = 15.dp, vertical = 8.dp)
 
 @Composable
 private fun ButtonLabel(label: String, icon: ImageVector?, tint: Color) {
@@ -57,6 +58,12 @@ private fun ButtonLabel(label: String, icon: ImageVector?, tint: Color) {
     }
 }
 
+internal fun primaryDisabledContainerColor(tokens: AgentFlowColors): Color =
+    if (tokens.isDark) tokens.s2 else tokens.sunk
+
+internal fun primaryDisabledContentColor(tokens: AgentFlowColors): Color =
+    if (tokens.isDark) tokens.fg4 else tokens.fg3
+
 @Composable
 fun PrimaryActionButton(
     label: String,
@@ -66,6 +73,8 @@ fun PrimaryActionButton(
     icon: ImageVector? = null,
 ) {
     val tokens = AgentFlowTokens.colors
+    val disabledContainer = primaryDisabledContainerColor(tokens)
+    val disabledContent = primaryDisabledContentColor(tokens)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val scaleState = animateFloatAsState(
@@ -83,16 +92,16 @@ fun PrimaryActionButton(
                 scaleX = scale
                 scaleY = scale
             }
-            .heightIn(min = 52.dp),
+            .heightIn(min = 50.dp),
         shape = ButtonShape,
         colors = ButtonDefaults.buttonColors(
             containerColor = tokens.action,
             contentColor = tokens.actionInk,
-            disabledContainerColor = tokens.s2,
-            disabledContentColor = tokens.fg4,
+            disabledContainerColor = disabledContainer,
+            disabledContentColor = disabledContent,
         ),
         contentPadding = ButtonPadding,
-    ) { ButtonLabel(label, icon, if (enabled) tokens.actionInk else tokens.fg4) }
+    ) { ButtonLabel(label, icon, if (enabled) tokens.actionInk else disabledContent) }
 }
 
 @Composable
@@ -121,10 +130,10 @@ fun SecondaryActionButton(
                 scaleX = scale
                 scaleY = scale
             }
-            .heightIn(min = 52.dp)
+            .heightIn(min = 50.dp)
             .innerTopHighlight(highlightColor = tokens.hl, shape = ButtonShape),
         shape = ButtonShape,
-        border = BorderStroke(1.dp, tokens.line2),
+        border = BorderStroke(1.dp, tokens.line),
         colors = ButtonDefaults.outlinedButtonColors(
             containerColor = tokens.s2,
             contentColor = tokens.fg,
@@ -160,7 +169,7 @@ fun DangerActionButton(
                 scaleX = scale
                 scaleY = scale
             }
-            .heightIn(min = 52.dp),
+            .heightIn(min = 50.dp),
         shape = ButtonShape,
         border = BorderStroke(1.dp, tokens.failed.copy(alpha = if (enabled) 0.38f else 0.18f)),
         colors = ButtonDefaults.outlinedButtonColors(
@@ -191,7 +200,7 @@ fun PhasedActionButton(
         ButtonPhase.WAITING_SNAPSHOT -> OutlinedButton(
             onClick = {},
             enabled = false,
-            modifier = modifier.heightIn(min = 52.dp),
+            modifier = modifier.heightIn(min = 50.dp),
             shape = ButtonShape,
             border = BorderStroke(1.dp, tokens.line),
             colors = ButtonDefaults.outlinedButtonColors(containerColor = tokens.s1, disabledContentColor = tokens.fg3),
