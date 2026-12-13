@@ -3468,3 +3468,118 @@ html[data-theme="dark"] {
     }
   }
 }
+
+@layer components {
+  .request-guide {
+    width: min(100%, 780px);
+    margin: auto;
+    text-align: center;
+    container-type: inline-size;
+  }
+
+  .request-heading {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+  }
+  .request-heading > span {
+    margin: 0 auto 15px;
+    border-radius: var(--r-md);
+  }
+
+  .request-heading h2 {
+    color: var(--fg);
+    font-size: clamp(26px, 4.4cqi, 34px);
+    font-weight: 665;
+    line-height: 1.3;
+    letter-spacing: -0.055em;
+    text-align: center;
+  }
+
+  .request-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--s3u);
+    margin-top: var(--s7u);
+  }
+
+  .request-example {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 15px;
+    min-height: 130px;
+    padding: 17px 18px;
+    color: var(--fg);
+    border: 1px solid var(--line);
+    border-radius: var(--r-xl);
+    background: var(--s1);
+    font-size: 15px;
+    font-weight: 515;
+    line-height: 1.5;
+    letter-spacing: -0.025em;
+    text-align: left;
+    white-space: normal;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+    text-wrap: balance;
+  }
+
+  .request-example:hover:not(:disabled) {
+    border-color: var(--e810-accent);
+  }
+  .request-example:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+  .request-example:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  .request-example > span:last-child {
+    max-width: min(20ch, 100%);
+  }
+
+  .request-example > span:first-child {
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    border-radius: 11px;
+    color: var(--e810-accent);
+    background: color-mix(in srgb, currentColor 12%, transparent);
+  }
+  .request-example:nth-child(2) > span:first-child {
+    color: var(--running);
+  }
+  .request-example:nth-child(3) > span:first-child {
+    color: var(--good);
+  }
+
+  .request-hint {
+    margin-top: 18px;
+    text-align: center;
+    font-size: 13px;
+    line-height: 1.55;
+    color: var(--fg3);
+  }
+
+  @container (width < 570px) {
+    .request-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 9px;
+      margin-top: var(--s4u);
+    }
+    .request-example {
+      padding: 14px;
+      gap: 11px;
+      min-height: 0;
+      line-height: 1.45;
+    }
+    .request-example > span:first-child {
+      width: 36px;
+      height: 36px;
+    }
+  }
+}

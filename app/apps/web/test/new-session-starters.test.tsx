@@ -277,7 +277,10 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
-    expect(screen.getByText("무엇을 도와드릴까요?")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "무엇을 맡길까요?" })).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "배포 전 꼭 확인할 테스트와 예상 결과를 알려 줘" }),
+    ).toBeTruthy();
     expect(screen.queryByTestId("starter-issue-status")).toBeNull();
 
     const guideBtn = screen.getByTestId("starter-card-guide");
@@ -404,9 +407,9 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     });
     const note = await screen.findByTestId("starter-blocked-note");
     expect(note.getAttribute("data-block-kind")).toBe("stopped_or_paused");
-    expect((screen.getByTestId("starter-card-run_project") as HTMLButtonElement).disabled).toBe(
-      true,
-    );
+    expect(
+      (screen.getByTestId("starter-card-project_structure") as HTMLButtonElement).disabled,
+    ).toBe(true);
     expect((screen.getByTestId("starter-card-guide") as HTMLButtonElement).disabled).toBe(false);
   });
 
@@ -559,9 +562,9 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     expect(blocked.getAttribute("data-block-kind")).toBe("policy_blocked");
     expect(blocked.textContent).toContain("권한 또는 실행 정책");
     expect(screen.queryByTestId("starter-issue-status")).toBeNull();
-    expect((screen.getByTestId("starter-card-run_project") as HTMLButtonElement).disabled).toBe(
-      true,
-    );
+    expect(
+      (screen.getByTestId("starter-card-project_structure") as HTMLButtonElement).disabled,
+    ).toBe(true);
     expect((screen.getByTestId("starter-card-guide") as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(screen.getByTestId("starter-card-guide"));
     expect(await screen.findByTestId("new-session-guide")).toBeTruthy();

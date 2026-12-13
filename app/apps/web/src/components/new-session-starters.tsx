@@ -15,6 +15,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { RequestExample, RequestHeading } from "@/components/request-example";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -88,6 +89,15 @@ export function NewSessionStarters({
   permissionGeneration: number;
 }) {
   const copy = useMemo(() => getStarterCopy(lang), [lang]);
+  const lastFailure = useSnapshotData((snapshot) => {
+    let latest: Session | undefined;
+    for (const session of snapshot.sessions) {
+      if (session.projectId !== project.id || session.archivedAt || session.role !== "agent")
+        continue;
+      if (!latest || session.updatedAt > latest.updatedAt) latest = session;
+    }
+    return latest?.status === "failed" ? latest : undefined;
+  }, undefined);
   const draftKey = newSessionDraftKey(project.id);
   const draft = useComposerStore((s) => getDraft(s, draftKey));
   const disconnected = useConnectionStore((s) => s.disconnected);
@@ -383,11 +393,13 @@ export function NewSessionStarters({
               params={{ sessionId: lastFailure.id }}
               className="mt-4 flex min-h-11 items-center gap-3 rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)] px-4 py-3"
             >
-              <EyeOff className="size-3.5" />
-              {copy.hideStarters}
-            </Button>
-          </div>
-
+              <AlertCircle className="size-5 shrink-0 text-[var(--needs)]" />
+              <span className="min-w-0 flex-1 truncate">
+                {lastFailure.title || lastFailure.purpose}
+              </span>
+              <span className="text-sm text-[var(--fg3)]">{copy.previousFailure}</span>
+            </Link>
+          )}
           {blockKind && (
             <div
               role="status"
@@ -418,78 +430,32 @@ export function NewSessionStarters({
             </div>
           )}
 
-          <div className="mt-[var(--s4u)]" data-testid="starter-examples-section">
-            <p className="mb-[var(--s3u)] text-2xs font-medium tracking-wide text-[var(--fg3)]">
-              {copy.examplesSectionTitle}
-            </p>
-            <div
+          <div data-testid="starter-examples-section">
+            <fieldset
+              className="request-grid min-w-0"
               data-testid="starter-examples-grid"
-              className="grid grid-cols-1 gap-[var(--s3u)] sm:grid-cols-2 lg:grid-cols-3"
+              aria-label={copy.examplesSectionTitle}
             >
-              <button
-                ref={guideTriggerRef}
-                type="button"
-                data-testid="starter-card-guide"
-                aria-expanded={guideOpen}
-                onClick={() => setGuideOpen((open) => !open)}
-                className={cn(
-                  "flex min-h-11 w-full flex-col justify-between gap-[var(--s3u)] rounded-[var(--r-lg)] border bg-[var(--s2)] p-[var(--s4u)] text-left text-[var(--fg)] shadow-[var(--lift-1)] transition-colors duration-[var(--dur-1)] hover:border-[var(--line-2)] hover:bg-[var(--s3)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]",
-                  guideOpen ? "border-[var(--line-2)] bg-[var(--s3)]" : "border-[var(--line)]",
-                )}
-              >
-                <div className="flex min-w-0 flex-col gap-[var(--s2u)]">
-                  <div className="flex items-center justify-between gap-[var(--s2u)]">
-                    <BookOpen className="size-4 shrink-0 text-[var(--ember)]" />
-                    <span className="rounded-full border border-[var(--line)] bg-[var(--s1)] px-[var(--s2u)] py-[var(--s1u)] text-3xs text-[var(--fg3)]">
-                      {copy.actionKindGuide}
-                    </span>
-                  </div>
-                  <p className="break-words text-sm font-medium leading-snug text-[var(--fg)]">
-                    {copy.guideCardTitle}
-                  </p>
-                  <p className="break-words text-xs leading-relaxed text-[var(--fg3)]">
-                    {copy.guideCardSummary}
-                  </p>
-                </div>
-              </button>
-
-              {copy.examples.map((example, index) => {
-                const hiddenOnCompactMobile = !mobileExpanded && index > 0;
-                return (
-                  <button
-                    key={example.id}
-                    type="button"
-                    data-testid={`starter-card-${example.id}`}
-                    disabled={!canFillDraft}
-                    onClick={() => requestStarterFill(example.prompt)}
-                    className={cn(
-                      "flex min-h-11 w-full flex-col justify-between gap-[var(--s3u)] rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s2)] p-[var(--s4u)] text-left text-[var(--fg)] shadow-[var(--lift-1)] transition-colors duration-[var(--dur-1)] hover:border-[var(--line-2)] hover:bg-[var(--s3)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] disabled:cursor-not-allowed disabled:opacity-50",
-                      hiddenOnCompactMobile && "hidden sm:flex",
-                    )}
-                  >
-                    <div className="flex min-w-0 flex-col gap-[var(--s2u)]">
-                      <div className="flex items-center justify-between gap-[var(--s2u)]">
-                        {example.id === "run_project" ? (
-                          <Compass className="size-4 shrink-0 text-[var(--ember)]" />
-                        ) : (
-                          <FileText className="size-4 shrink-0 text-[var(--ember)]" />
-                        )}
-                        <span className="rounded-full border border-[var(--line)] bg-[var(--s1)] px-[var(--s2u)] py-[var(--s1u)] text-3xs text-[var(--fg3)]">
-                          {copy.actionKindDraft}
-                        </span>
-                      </div>
-                      <p className="break-words text-sm font-medium leading-snug text-[var(--fg)]">
-                        {example.title}
-                      </p>
-                      <p className="break-words text-xs leading-relaxed text-[var(--fg3)]">
-                        {example.summary}
-                      </p>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-
+              {copy.examples.map((example, index) => (
+                <RequestExample
+                  key={example.id}
+                  data-testid={`starter-card-${example.id}`}
+                  icon={
+                    example.id === "project_structure"
+                      ? Folder
+                      : example.id === "recent_changes"
+                        ? FileDiff
+                        : ClipboardCheck
+                  }
+                  disabled={!canFillDraft}
+                  onClick={() => requestStarterFill(example.prompt)}
+                  className={cn(!mobileExpanded && index >= 2 && "hidden sm:flex")}
+                >
+                  {example.prompt}
+                </RequestExample>
+              ))}
+            </fieldset>
+            <p className="request-hint">{copy.subheading}</p>
             {remainingMobileCount > 0 && (
               <div className="mt-[var(--s3u)] sm:hidden">
                 <Button

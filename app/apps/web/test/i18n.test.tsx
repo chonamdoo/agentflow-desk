@@ -2,6 +2,8 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest";
 import { SuggestionMenu } from "@/components/composer/suggestion-menu";
 import { GeneralSettings } from "@/components/settings/sections-core";
+import { NotificationSettings } from "@/components/settings/sections-media";
+import { UpdateModeSetting } from "@/components/settings/update-mode";
 import { SetupChecklist } from "@/components/setup/checklist";
 import { AmbientTopBar } from "@/components/shell/ambient-bar";
 import { CommandPalette } from "@/components/shell/command-palette";
@@ -9,8 +11,6 @@ import { LiveEffects } from "@/components/shell/live-effects";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
 import { SideChatPanel } from "@/components/workbench/side-chat-panel";
 import { createMockClient } from "@/lib/api/mock";
-import { NotificationSettings } from "@/components/settings/sections-media";
-import { UpdateModeSetting } from "@/components/settings/update-mode";
 import { MESSAGES, type MessageKey, t, translate } from "@/lib/i18n";
 import { HomePage } from "@/routes/home";
 import { InboxPage } from "@/routes/inbox";
