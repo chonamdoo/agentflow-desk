@@ -1,11 +1,3 @@
-import type {
-  GithubIssue,
-  GithubIssueDetails,
-  GithubIssuesResponse,
-  InboxItem,
-  Project,
-  Session,
-} from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
@@ -21,7 +13,12 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider } from "@/lib/api";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
-import { getStarterCopy, selectLinkedIssueStarters } from "@/lib/new-session-starters";
+import {
+  canApplyUndoDraft,
+  getStarterCopy,
+  resolveStarterBlockKind,
+  resolveStarterIssueNoticeKind,
+} from "@/lib/new-session-starters";
 import { NewSessionPage } from "@/routes/new-session";
 import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
@@ -29,10 +26,9 @@ import { useLocaleStore } from "@/stores/locale";
 import { useNewSessionStore } from "@/stores/new-session";
 import { renderWithClient } from "./utils";
 
-const PROJECT = "p-storefront";
+const GITHUB_PROJECT = "p-storefront";
 const OTHER_PROJECT = "p-billing";
 const LOCAL_PROJECT = "p-notes";
-const KEY = newSessionDraftKey(PROJECT);
 const PNG_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
@@ -42,93 +38,30 @@ function pasteImage(target: HTMLElement) {
   fireEvent.paste(target, { clipboardData: { files: [file] } });
 }
 
-function makeIssue(overrides: Partial<GithubIssue> & { number: number }): GithubIssue {
-  const now = new Date().toISOString();
-  return {
-    projectId: PROJECT,
-    title: `Issue ${overrides.number}`,
-    state: "open",
-    url: `https://github.com/hearth-co/storefront/issues/${overrides.number}`,
-    labels: [],
-    author: "dev",
-    body: "SENSITIVE_ISSUE_BODY_MUST_NOT_APPEAR",
-    comments: 2,
-    createdAt: now,
-    updatedAt: now,
-    closedAt: null,
-    stateReason: null,
-    sessionIds: [],
-    ...overrides,
-  };
-}
-
-function makeVerifiedGithubResponse(
-  issues: GithubIssue[],
-  overrides?: Partial<GithubIssuesResponse>,
-): GithubIssuesResponse {
-  const now = new Date().toISOString();
-  return {
-    connection: { connected: true, source: "gh", login: "octocat", message: null },
-    sync: {
-      projectId: PROJECT,
-      lastSyncAt: now,
-      lastError: null,
-      intervalMs: 60_000,
-      nextSyncAt: now,
-    },
-    issues,
-    ...overrides,
-  };
-}
-
-function createVerifiedIssueClient(opts?: {
-  issues?: GithubIssue[];
-  responseOverrides?: Partial<GithubIssuesResponse>;
-  issueDetailFn?: (projectId: string, number: number) => Promise<GithubIssueDetails>;
-  startSession?: CodeDenClient["startSession"];
-  extraSessions?: Session[];
-  extraInbox?: InboxItem[];
-}) {
+function createSpiedClient(overrides?: Partial<CodeDenClient>) {
   const base = createMockClient();
-  const issues = opts?.issues ?? [
-    makeIssue({ number: 142, title: "Checkout flaky test; rm -rf / && <script>alert(1)</script>" }),
-    makeIssue({ number: 139, title: "Product search filters" }),
-    makeIssue({ number: 999, title: "Unrelated open issue" }),
-  ];
-  const startSession =
-    opts?.startSession ??
-    vi.fn<CodeDenClient["startSession"]>(async () => ({ status: "started", sessionId: "s-new" }));
-  const syncSpy = vi.fn(base.github.sync);
-  const issueSpy = vi.fn(
-    opts?.issueDetailFn ??
-      (async (projectId: string, number: number): Promise<GithubIssueDetails> => {
-        const found = issues.find((item) => item.projectId === projectId && item.number === number);
-        if (!found) throw new Error("Issue not found");
-        return { ...found, recentComments: [] };
-      }),
-  );
+  const startSession = vi.fn<CodeDenClient["startSession"]>(async () => ({
+    status: "started",
+    sessionId: "s-new",
+  }));
+  const githubIssues = vi.fn(base.github.issues);
+  const githubIssue = vi.fn(base.github.issue);
+  const githubSync = vi.fn(base.github.sync);
   const client: CodeDenClient = {
     ...base,
     startSession,
-    getSnapshot: async () => {
-      const snap = await base.getSnapshot();
-      return {
-        ...snap,
-        sessions: opts?.extraSessions ? [...snap.sessions, ...opts.extraSessions] : snap.sessions,
-        inbox: opts?.extraInbox ? [...snap.inbox, ...opts.extraInbox] : snap.inbox,
-      };
-    },
     github: {
       ...base.github,
-      issues: vi.fn(async () => makeVerifiedGithubResponse(issues, opts?.responseOverrides)),
-      issue: issueSpy,
-      sync: syncSpy,
+      issues: githubIssues,
+      issue: githubIssue,
+      sync: githubSync,
     },
+    ...overrides,
   };
-  return { client, startSession, syncSpy, issueSpy };
+  return { client, startSession, githubIssues, githubIssue, githubSync };
 }
 
-async function openInRouter(client: CodeDenClient, initialProjectId = PROJECT) {
+async function openInRouter(client: CodeDenClient, initialProjectId = GITHUB_PROJECT) {
   const root = createRootRoute({ component: Outlet });
   const projectRoute = createRoute({
     getParentRoute: () => root,
@@ -138,21 +71,18 @@ async function openInRouter(client: CodeDenClient, initialProjectId = PROJECT) {
       return <NewSessionPage projectId={projectId} />;
     },
   });
-  const sessionRoute = createRoute({
+  const homeRoute = createRoute({
     getParentRoute: () => root,
-    path: "/sessions/$sessionId",
-    component: function SessionView() {
-      const { sessionId } = sessionRoute.useParams();
-      return <p data-testid="opened-session-view">{sessionId}</p>;
-    },
+    path: "/",
+    component: () => <p data-testid="home-route">Home</p>,
   });
   const router = createRouter({
-    routeTree: root.addChildren([projectRoute, sessionRoute]),
+    routeTree: root.addChildren([projectRoute, homeRoute]),
     history: createMemoryHistory({
       initialEntries: [`/projects/${initialProjectId}/new`],
     }),
   });
-  render(
+  const rendered = render(
     <ClientProvider client={client}>
       <QueryClientProvider
         client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
@@ -164,7 +94,7 @@ async function openInRouter(client: CodeDenClient, initialProjectId = PROJECT) {
     </ClientProvider>,
   );
   await screen.findByTestId("new-session");
-  return { router };
+  return { router, ...rendered };
 }
 
 beforeEach(() => {
@@ -183,203 +113,154 @@ beforeEach(() => {
   });
 });
 
-describe("selectLinkedIssueStarters pure filtering, deduplication and ranking", () => {
-  it("filters to verified open explicitly linked issues, deduplicates, ranks and caps at 3", async () => {
-    const base = createMockClient();
-    const snap = await base.getSnapshot();
-    const project = snap.projects.find((p) => p.id === PROJECT) as Project;
-    const baseSession = snap.sessions.find((s) => s.id === "s-checkout") as Session;
-    const nowMs = Date.parse("2026-12-13T10:00:00.000Z");
-    const syncAt = "2026-12-13T09:55:00.000Z";
-
-    const sessions: Session[] = [
-      {
-        ...baseSession,
-        id: "s-open-low",
-        status: "idle",
-        updatedAt: "2026-12-13T09:10:00.000Z",
-        issue: { number: 11, url: "https://github.com/hearth-co/storefront/issues/11" },
-      },
-      {
-        ...baseSession,
-        id: "s-failed-1",
-        status: "failed",
-        updatedAt: "2026-12-13T09:20:00.000Z",
-        issue: { number: 22, url: "https://github.com/hearth-co/storefront/issues/22" },
-      },
-      {
-        ...baseSession,
-        id: "s-waiting-old",
-        status: "idle",
-        updatedAt: "2026-12-13T09:05:00.000Z",
-        issue: { number: 33, url: "https://github.com/hearth-co/storefront/issues/33" },
-      },
-      {
-        ...baseSession,
-        id: "s-waiting-new",
-        status: "waiting",
-        updatedAt: "2026-12-13T09:50:00.000Z",
-        issue: { number: 33, url: "https://github.com/hearth-co/storefront/issues/33" },
-      },
-      {
-        ...baseSession,
-        id: "s-open-newer",
-        status: "completed",
-        updatedAt: "2026-12-13T09:40:00.000Z",
-        issue: { number: 44, url: "https://github.com/hearth-co/storefront/issues/44" },
-      },
-      {
-        ...baseSession,
-        id: "s-closed-link",
-        status: "waiting",
-        updatedAt: "2026-12-13T09:54:00.000Z",
-        issue: { number: 55, url: "https://github.com/hearth-co/storefront/issues/55" },
-      },
-      {
-        ...baseSession,
-        id: "s-wrong-repo",
-        status: "waiting",
-        updatedAt: "2026-12-13T09:54:00.000Z",
-        issue: { number: 66, url: "https://github.com/other-org/other-repo/issues/66" },
-      },
-      {
-        ...baseSession,
-        id: "s-title-mention-only",
-        status: "waiting",
-        title: "Fix #77 from branch",
-        branch: "fix/issue-77",
-        workKey: "issue:77",
-        issue: null,
-      },
-      {
-        ...baseSession,
-        id: "s-archived",
-        status: "waiting",
-        archivedAt: syncAt,
-        issue: { number: 88, url: "https://github.com/hearth-co/storefront/issues/88" },
-      },
-    ];
-
-    const issues: GithubIssue[] = [
-      makeIssue({ number: 11, title: "Open issue 11" }),
-      makeIssue({ number: 22, title: "Failed issue 22" }),
-      makeIssue({ number: 33, title: "Waiting\n\tissue 33" }),
-      makeIssue({ number: 44, title: "Open newer 44" }),
-      makeIssue({ number: 55, title: "Closed issue 55", state: "closed", closedAt: syncAt }),
-      makeIssue({ number: 66, title: "Same number in storefront 66" }),
-      makeIssue({ number: 77, title: "Mentioned only in title 77" }),
-      makeIssue({ number: 88, title: "Archived session issue 88" }),
-      makeIssue({ number: 99, title: "Unlinked open issue 99" }),
-    ];
-
-    const result = selectLinkedIssueStarters({
-      project,
-      sessions,
-      inbox: [],
-      githubResponse: makeVerifiedGithubResponse(issues, {
-        sync: {
-          projectId: PROJECT,
-          lastSyncAt: syncAt,
-          lastError: null,
-          intervalMs: 60_000,
-          nextSyncAt: syncAt,
-        },
+describe("new-session-starters pure helpers", () => {
+  it("distinguishes block kinds cleanly by precedence", () => {
+    expect(
+      resolveStarterBlockKind({
+        policyMessage: "Policy denied",
+        authLocked: true,
+        killSwitch: true,
+        archived: false,
+        hostHeld: false,
+        hasProvider: true,
       }),
-      githubError: false,
-      offline: false,
-      nowMs,
-    });
-
-    expect(result.status).toBe("ready");
-    expect(result.items.map((item) => item.number)).toEqual([33, 22, 44]);
-    expect(result.items[0]?.reason).toBe("needs_confirmation");
-    expect(result.items[0]?.title).toBe("Waiting issue 33");
-    expect(result.items[0]?.sessions.map((s) => s.sessionId)).toEqual([
-      "s-waiting-new",
-      "s-waiting-old",
-    ]);
-    expect(result.items[1]?.reason).toBe("confirmed_failure");
-    expect(result.items[2]?.reason).toBe("open_linked");
+    ).toBe("auth_locked");
+    expect(
+      resolveStarterBlockKind({
+        policyMessage: "Policy denied",
+        authLocked: false,
+        killSwitch: true,
+        archived: false,
+        hostHeld: false,
+        hasProvider: true,
+      }),
+    ).toBe("stopped_or_paused");
+    expect(
+      resolveStarterBlockKind({
+        policyMessage: "Policy denied",
+        authLocked: false,
+        killSwitch: false,
+        archived: false,
+        hostHeld: false,
+        hasProvider: true,
+      }),
+    ).toBe("policy_blocked");
+    expect(
+      resolveStarterBlockKind({
+        policyMessage: null,
+        authLocked: false,
+        killSwitch: false,
+        archived: false,
+        hostHeld: false,
+        hasProvider: false,
+      }),
+    ).toBe("no_provider");
+    expect(
+      resolveStarterBlockKind({
+        policyMessage: null,
+        authLocked: false,
+        killSwitch: false,
+        archived: false,
+        hostHeld: false,
+        hasProvider: true,
+      }),
+    ).toBeNull();
   });
 
-  it("fails closed when sync is missing, stale, errored, disconnected, or offline", async () => {
-    const base = createMockClient();
-    const snap = await base.getSnapshot();
-    const project = snap.projects.find((p) => p.id === PROJECT) as Project;
-    const nowMs = Date.parse("2026-12-13T10:00:00.000Z");
-
-    const stale = selectLinkedIssueStarters({
-      project,
-      sessions: snap.sessions,
-      inbox: snap.inbox,
-      githubResponse: makeVerifiedGithubResponse([makeIssue({ number: 142 })], {
-        sync: {
-          projectId: PROJECT,
-          lastSyncAt: "2026-12-13T09:00:00.000Z",
-          lastError: null,
-          intervalMs: 60_000,
-          nextSyncAt: null,
+  it("allows undo only when live draft matches applied snapshot and IME is inactive", () => {
+    const undo = {
+      projectId: LOCAL_PROJECT,
+      previousText: "old",
+      appliedText: "old\n\nnew",
+      appliedAttachmentIds: ["a1"],
+      generation: 3,
+    };
+    const matchingDraft = {
+      text: "old\n\nnew",
+      attachments: [
+        {
+          id: "a1",
+          type: "file" as const,
+          name: "a.txt",
+          path: "/tmp/a.txt",
         },
+      ],
+    };
+    expect(
+      canApplyUndoDraft({
+        undo,
+        liveDraft: matchingDraft,
+        isComposing: false,
+        projectId: LOCAL_PROJECT,
+        currentGeneration: 3,
       }),
-      githubError: false,
-      offline: false,
-      nowMs,
-    });
-    expect(stale.status).toBe("unverified");
-    expect(stale.items).toEqual([]);
-
-    const missingSync = selectLinkedIssueStarters({
-      project,
-      sessions: snap.sessions,
-      inbox: snap.inbox,
-      githubResponse: makeVerifiedGithubResponse([makeIssue({ number: 142 })], { sync: null }),
-      githubError: false,
-      offline: false,
-      nowMs,
-    });
-    expect(missingSync.status).toBe("unverified");
-    expect(missingSync.items).toEqual([]);
-
-    const disconnected = selectLinkedIssueStarters({
-      project,
-      sessions: snap.sessions,
-      inbox: snap.inbox,
-      githubResponse: makeVerifiedGithubResponse([makeIssue({ number: 142 })], {
-        connection: { connected: false, source: null, login: null, message: "Not logged in" },
+    ).toBe(true);
+    expect(
+      canApplyUndoDraft({
+        undo,
+        liveDraft: { ...matchingDraft, text: "old\n\nnew edited" },
+        isComposing: false,
+        projectId: LOCAL_PROJECT,
+        currentGeneration: 3,
       }),
-      githubError: false,
-      offline: false,
-      nowMs,
-    });
-    expect(disconnected.status).toBe("disconnected");
-    expect(disconnected.items).toEqual([]);
+    ).toBe(false);
+    expect(
+      canApplyUndoDraft({
+        undo,
+        liveDraft: matchingDraft,
+        isComposing: true,
+        projectId: LOCAL_PROJECT,
+        currentGeneration: 3,
+      }),
+    ).toBe(false);
+    expect(
+      canApplyUndoDraft({
+        undo,
+        liveDraft: matchingDraft,
+        isComposing: false,
+        projectId: LOCAL_PROJECT,
+        currentGeneration: 4,
+      }),
+    ).toBe(false);
+  });
 
-    const offline = selectLinkedIssueStarters({
-      project,
-      sessions: snap.sessions,
-      inbox: snap.inbox,
-      githubResponse: makeVerifiedGithubResponse([makeIssue({ number: 142 })]),
-      githubError: false,
-      offline: true,
-      nowMs,
-    });
-    expect(offline.status).toBe("offline");
-    expect(offline.items).toEqual([]);
+  it("separates SC1 pending notice from offline and permission block notices", async () => {
+    const snap = await createMockClient().getSnapshot();
+    const ghProject = snap.projects.find((p) => p.id === GITHUB_PROJECT);
+    const localProject = snap.projects.find((p) => p.id === LOCAL_PROJECT);
+    expect(ghProject).toBeTruthy();
+    expect(localProject).toBeTruthy();
+    if (!ghProject || !localProject) return;
+
+    expect(resolveStarterIssueNoticeKind(ghProject, false, null)).toBe("sc1_pending");
+    expect(resolveStarterIssueNoticeKind(ghProject, true, null)).toBe("offline");
+    expect(resolveStarterIssueNoticeKind(ghProject, false, "policy_blocked")).toBe("none");
+    expect(resolveStarterIssueNoticeKind(localProject, false, null)).toBe("none");
   });
 });
 
-describe("NewSessionPage starters, guide, draft protection, and issue separation", () => {
-  it("shows guide and starter cards on a local project, fills draft only, and never sends on click", async () => {
-    const startSession = vi.fn<CodeDenClient["startSession"]>(async () => ({
-      status: "started",
-      sessionId: "s-new",
-    }));
-    const client: CodeDenClient = { ...createMockClient(), startSession };
+describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle guards", () => {
+  it("never calls GitHub issues/issue/sync APIs before SC1 (#1008) is wired and shows pending notice", async () => {
+    const { client, startSession, githubIssues, githubIssue, githubSync } = createSpiedClient();
+    renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
+    await screen.findByTestId("new-session");
+
+    const status = await screen.findByTestId("starter-issue-status");
+    expect(status.getAttribute("data-issue-status")).toBe("sc1_pending");
+    expect(status.textContent).toContain("서버 최소 조회 기능");
+    expect(githubIssues).not.toHaveBeenCalled();
+    expect(githubIssue).not.toHaveBeenCalled();
+    expect(githubSync).not.toHaveBeenCalled();
+    expect(startSession).not.toHaveBeenCalled();
+  });
+
+  it("fills draft only with caret at end on starter click, is idempotent on double-click, and never sends", async () => {
+    const { client, startSession } = createSpiedClient();
     renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
     expect(screen.getByText("무엇을 도와드릴까요?")).toBeTruthy();
-    expect(screen.queryByTestId("starter-issues-section")).toBeNull();
+    expect(screen.queryByTestId("starter-issue-status")).toBeNull();
 
     const guideBtn = screen.getByTestId("starter-card-guide");
     fireEvent.click(guideBtn);
@@ -394,8 +275,7 @@ describe("NewSessionPage starters, guide, draft protection, and issue separation
     fireEvent.click(runCard);
     fireEvent.click(runCard);
 
-    const copy = getStarterCopy("ko");
-    const expectedPrompt = copy.examples[0]?.prompt ?? "";
+    const expectedPrompt = getStarterCopy("ko").examples[0]?.prompt ?? "";
     const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
     expect(box.value).toBe(expectedPrompt);
     expect(box.selectionStart).toBe(expectedPrompt.length);
@@ -404,12 +284,8 @@ describe("NewSessionPage starters, guide, draft protection, and issue separation
     expect(screen.getByTestId("new-session-starters-collapsed")).toBeTruthy();
   });
 
-  it("protects existing draft text and attachments with confirmation and undo", async () => {
-    const startSession = vi.fn<CodeDenClient["startSession"]>(async () => ({
-      status: "started",
-      sessionId: "s-new",
-    }));
-    const client: CodeDenClient = { ...createMockClient(), startSession };
+  it("protects existing draft text and attachments with confirmation, append/replace, and safe undo", async () => {
+    const { client, startSession } = createSpiedClient();
     renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
@@ -418,7 +294,6 @@ describe("NewSessionPage starters, guide, draft protection, and issue separation
     pasteImage(box);
     await screen.findByRole("button", { name: "Remove image.png" });
 
-    expect(screen.getByTestId("new-session-starters-collapsed")).toBeTruthy();
     fireEvent.click(screen.getByTestId("starter-reopen"));
     fireEvent.click(screen.getByTestId("starter-card-plan_change"));
 
@@ -449,236 +324,211 @@ describe("NewSessionPage starters, guide, draft protection, and issue separation
     expect(startSession).not.toHaveBeenCalled();
   });
 
-  it("collapses during IME composition and preserves recovered drafts after remount", async () => {
-    useComposerStore.getState().setText(newSessionDraftKey(LOCAL_PROJECT), "복구된 초안");
-    const firstRender = renderWithClient(
-      <NewSessionPage projectId={LOCAL_PROJECT} />,
-      createMockClient(),
-      { withRouter: true },
-    );
-    await screen.findByTestId("new-session");
-    expect(screen.getByTestId("new-session-starters-collapsed")).toBeTruthy();
-    expect((screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement).value).toBe(
-      "복구된 초안",
-    );
-    firstRender.unmount();
-
-    useComposerStore.setState({ drafts: {} });
-    renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, createMockClient(), {
-      withRouter: true,
-    });
-    await screen.findByTestId("new-session");
-    const box = screen.getByRole("combobox", { name: "메시지" });
-    fireEvent.compositionStart(box);
-    expect(screen.getByTestId("new-session-starters-collapsed")).toBeTruthy();
-    fireEvent.compositionEnd(box);
-    expect(screen.getByTestId("new-session-starters-panel")).toBeTruthy();
-  });
-
-  it("separates read-only issue detail, previous session navigation, and safe issue question drafting", async () => {
-    const { client, startSession, syncSpy } = createVerifiedIssueClient();
-    const { router } = await openInRouter(client, PROJECT);
-
-    const issueCard = await screen.findByTestId("starter-issue-card-142");
-    expect(screen.queryByTestId("starter-issue-card-999")).toBeNull();
-    expect(screen.getByTestId("new-session").textContent).not.toContain(
-      "SENSITIVE_ISSUE_BODY_MUST_NOT_APPEAR",
-    );
-
-    fireEvent.click(issueCard);
-    const detail = await screen.findByTestId("starter-issue-detail");
-    expect(detail.textContent).toContain("hearth-co/storefront #142");
-    expect(detail.textContent).not.toContain("SENSITIVE_ISSUE_BODY_MUST_NOT_APPEAR");
-    expect(startSession).not.toHaveBeenCalled();
-    expect(syncSpy).not.toHaveBeenCalled();
-
-    fireEvent.click(within(detail).getByTestId("starter-draft-issue-question"));
-    await waitFor(() => expect(screen.queryByTestId("starter-issue-detail")).toBeNull());
-
-    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
-    await waitFor(() =>
-      expect(box.value).toBe(
-        "이 프로젝트의 #142를 확인하고 재현 방법과 아직 모르는 점을 정리해 줘. 변경은 하지 마.",
-      ),
-    );
-    expect(box.value).not.toContain("rm -rf");
-    expect(box.value).not.toContain("<script>");
-    expect(startSession).not.toHaveBeenCalled();
-
-    fireEvent.change(box, { target: { value: "" } });
-    fireEvent.click(await screen.findByTestId("starter-issue-card-142"));
-    const detail2 = await screen.findByTestId("starter-issue-detail");
-    fireEvent.click(within(detail2).getByTestId("starter-open-session-s-checkout"));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/sessions/s-checkout"));
-    expect(startSession).not.toHaveBeenCalled();
-  });
-
-  it("discards a delayed issue check response when the user starts typing while waiting", async () => {
-    const pendingIssue = Promise.withResolvers<GithubIssueDetails>();
-    const { client, startSession } = createVerifiedIssueClient({
-      issueDetailFn: () => pendingIssue.promise,
-    });
-    renderWithClient(<NewSessionPage projectId={PROJECT} />, client, { withRouter: true });
-    await screen.findByTestId("new-session");
-
-    fireEvent.click(await screen.findByTestId("starter-issue-card-142"));
-    const detail = await screen.findByTestId("starter-issue-detail");
-    fireEvent.click(within(detail).getByTestId("starter-draft-issue-question"));
-
-    act(() => {
-      useComposerStore.getState().setText(KEY, "내가 직접 입력한 내용");
-    });
-
-    await act(async () => {
-      pendingIssue.resolve({ ...makeIssue({ number: 142 }), recentComments: [] });
-      await Promise.resolve();
-    });
-
-    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
-    expect(box.value).toBe("내가 직접 입력한 내용");
-    expect(startSession).not.toHaveBeenCalled();
-  });
-
-  it("blocks drafting and sending when an issue closes after load while keeping the draft intact", async () => {
-    let closed = false;
-    const { client, startSession } = createVerifiedIssueClient({
-      issueDetailFn: async (_pid, number) => ({
-        ...makeIssue({
-          number,
-          state: closed ? "closed" : "open",
-          closedAt: closed ? new Date().toISOString() : null,
-        }),
-        recentComments: [],
-      }),
-    });
-    renderWithClient(<NewSessionPage projectId={PROJECT} />, client, { withRouter: true });
-    await screen.findByTestId("new-session");
-
-    fireEvent.click(await screen.findByTestId("starter-issue-card-142"));
-    const detail = await screen.findByTestId("starter-issue-detail");
-    fireEvent.click(within(detail).getByTestId("starter-draft-issue-question"));
-    await waitFor(() => expect(screen.queryByTestId("starter-issue-detail")).toBeNull());
-
-    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
-    await waitFor(() => expect(box.value).toContain("#142"));
-
-    closed = true;
-    fireEvent.keyDown(box, { key: "Enter" });
-
-    const alert = await screen.findByTestId("starter-issue-send-blocked");
-    expect(alert.textContent).toContain("#142");
-    expect(startSession).not.toHaveBeenCalled();
-    expect(box.value).toContain("#142");
-  });
-
-  it("rejects drafting inside issue detail when the issue closed before selection", async () => {
-    const { client, startSession } = createVerifiedIssueClient({
-      issueDetailFn: async (_pid, number) => ({
-        ...makeIssue({
-          number,
-          state: "closed",
-          closedAt: new Date().toISOString(),
-        }),
-        recentComments: [],
-      }),
-    });
-    renderWithClient(<NewSessionPage projectId={PROJECT} />, client, { withRouter: true });
-    await screen.findByTestId("new-session");
-
-    fireEvent.click(await screen.findByTestId("starter-issue-card-142"));
-    const detail = await screen.findByTestId("starter-issue-detail");
-    fireEvent.click(within(detail).getByTestId("starter-draft-issue-question"));
-
-    const err = await within(detail).findByTestId("starter-issue-detail-error");
-    expect(err.textContent).toContain("이미 닫혔거나");
-    expect(getDraft(useComposerStore.getState(), KEY).text).toBe("");
-    expect(startSession).not.toHaveBeenCalled();
-  });
-
-  it("protects attachment-only drafts and preserves attachments when confirmed", async () => {
-    const startSession = vi.fn<CodeDenClient["startSession"]>(async () => ({
-      status: "started",
-      sessionId: "s-new",
-    }));
-    const client: CodeDenClient = { ...createMockClient(), startSession };
+  it("blocks undo when new user input or IME composition occurs after applying a starter", async () => {
+    const { client } = createSpiedClient();
     renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
     const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
-    pasteImage(box);
-    await screen.findByRole("button", { name: "Remove image.png" });
-
+    fireEvent.change(box, { target: { value: "원래 초안" } });
     fireEvent.click(screen.getByTestId("starter-reopen"));
-    fireEvent.click(screen.getByTestId("starter-card-run_project"));
-
+    fireEvent.click(screen.getByTestId("starter-card-plan_change"));
     const dialog = await screen.findByTestId("starter-overwrite-dialog");
-    expect(within(dialog).queryByTestId("starter-overwrite-append")).toBeNull();
     fireEvent.click(within(dialog).getByTestId("starter-overwrite-replace"));
 
-    expect(box.value).toBe(getStarterCopy("ko").examples[0]?.prompt);
-    expect(
-      getDraft(useComposerStore.getState(), newSessionDraftKey(LOCAL_PROJECT)).attachments,
-    ).toHaveLength(1);
-    expect(startSession).not.toHaveBeenCalled();
+    const undoBtn = await screen.findByTestId("starter-undo-replace");
+    act(() => {
+      useComposerStore
+        .getState()
+        .setText(newSessionDraftKey(LOCAL_PROJECT), `${box.value} 이후 직접 입력`);
+    });
+    fireEvent.click(undoBtn);
+
+    expect(box.value).toContain("이후 직접 입력");
+    expect(screen.queryByTestId("starter-undo-replace")).toBeNull();
+
+    fireEvent.change(box, { target: { value: "두 번째 초안" } });
+    fireEvent.click(screen.getByTestId("starter-reopen"));
+    fireEvent.click(screen.getByTestId("starter-card-run_project"));
+    const dialog2 = await screen.findByTestId("starter-overwrite-dialog");
+    fireEvent.click(within(dialog2).getByTestId("starter-overwrite-replace"));
+
+    await screen.findByTestId("starter-undo-replace");
+    fireEvent.compositionStart(box);
+    expect(screen.queryByTestId("starter-undo-replace")).toBeNull();
+    fireEvent.compositionEnd(box);
   });
 
-  it("clears issue previews on project switch and shows fail-closed status when offline or unverified", async () => {
-    const { client } = createVerifiedIssueClient({
-      responseOverrides: { sync: null },
-    });
-    renderWithClient(<NewSessionPage projectId={PROJECT} />, client, { withRouter: true });
+  it("re-validates lock and pause state at overwrite confirmation time and cancels cleanly on revocation", async () => {
+    const { client, startSession } = createSpiedClient();
+    renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
-    const status = await screen.findByTestId("starter-issue-status");
-    expect(status.getAttribute("data-issue-status")).toBe("unverified");
-    expect(screen.queryByTestId("starter-issues-section")).toBeNull();
+    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "보존할 초안" } });
+    fireEvent.click(screen.getByTestId("starter-reopen"));
+    fireEvent.click(screen.getByTestId("starter-card-plan_change"));
+
+    const dialog = await screen.findByTestId("starter-overwrite-dialog");
+    const replaceBtn = within(dialog).getByTestId("starter-overwrite-replace");
 
     act(() => {
-      useConnectionStore.setState({ disconnected: true });
+      useConnectionStore.setState({ auth: "unauthorized" });
     });
-    await waitFor(() =>
-      expect(screen.getByTestId("starter-issue-status").getAttribute("data-issue-status")).toBe(
-        "offline",
-      ),
-    );
-    expect(screen.getByTestId("starter-card-guide")).toBeTruthy();
+    fireEvent.click(replaceBtn);
 
-    useConnectionStore.setState({ disconnected: false });
-    const { client: verified } = createVerifiedIssueClient();
-    const { router } = await openInRouter(verified, PROJECT);
-    await screen.findByTestId("starter-issue-card-142");
+    expect(box.value).toBe("보존할 초안");
+    expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
+    expect(startSession).not.toHaveBeenCalled();
+
+    act(() => {
+      useConnectionStore.setState({ auth: "ok", hostMode: "boot-hold" });
+    });
+    const note = await screen.findByTestId("starter-blocked-note");
+    expect(note.getAttribute("data-block-kind")).toBe("stopped_or_paused");
+    expect((screen.getByTestId("starter-card-run_project") as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect((screen.getByTestId("starter-card-guide") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("cancels pending guide focus restoration after unmount or project switch", async () => {
+    const rafCallbacks: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    const cancelSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => undefined);
+
+    const { client } = createSpiedClient();
+    const { unmount } = await openInRouter(client, LOCAL_PROJECT);
+
+    const guideBtn = screen.getByTestId("starter-card-guide");
+    const focusSpy = vi.spyOn(guideBtn, "focus");
+    fireEvent.click(guideBtn);
+    await screen.findByTestId("new-session-guide");
+    fireEvent.click(screen.getByTestId("starter-guide-close"));
+
+    unmount();
+    expect(cancelSpy).toHaveBeenCalled();
+    for (const cb of rafCallbacks) {
+      cb(performance.now());
+    }
+    expect(focusSpy).not.toHaveBeenCalled();
+    rafSpy.mockRestore();
+    cancelSpy.mockRestore();
+  });
+
+  it("blocks repeated Enter sends consistently when paused or locked and prevents stale sends across A->B->A", async () => {
+    const { client, startSession } = createSpiedClient();
+    const { router } = await openInRouter(client, GITHUB_PROJECT);
+
+    const boxA = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+    fireEvent.change(boxA, { target: { value: "프로젝트 A 초안" } });
+
+    act(() => {
+      useConnectionStore.setState({ hostMode: "boot-hold" });
+    });
+    fireEvent.keyDown(boxA, { key: "Enter" });
+    fireEvent.keyDown(boxA, { key: "Enter" });
+    fireEvent.keyDown(boxA, { key: "Enter" });
+    expect(startSession).not.toHaveBeenCalled();
+
     await act(async () => {
       await router.navigate({
         to: "/projects/$projectId/new",
         params: { projectId: OTHER_PROJECT },
       });
     });
-    expect(screen.queryByTestId("starter-issue-detail")).toBeNull();
+    await act(async () => {
+      await router.navigate({
+        to: "/projects/$projectId/new",
+        params: { projectId: GITHUB_PROJECT },
+      });
+    });
+
+    const boxAAgain = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+    expect(boxAAgain.value).toBe("프로젝트 A 초안");
+    fireEvent.keyDown(boxAAgain, { key: "Enter" });
+    expect(startSession).not.toHaveBeenCalled();
+
+    act(() => {
+      useConnectionStore.setState({ hostMode: "normal" });
+    });
+    fireEvent.keyDown(boxAAgain, { key: "Enter" });
+    await waitFor(() => expect(startSession).toHaveBeenCalledTimes(1));
   });
 
-  it("keeps the usage guide readable while disabling draft actions under killSwitch or boot-hold", async () => {
+  it("distinguishes policy denial copy from offline and SC1 pending notices while keeping guide readable", async () => {
     const base = createMockClient();
-    const client: CodeDenClient = {
-      ...base,
-      getSnapshot: async () => {
-        const snap = await base.getSnapshot();
-        return {
-          ...snap,
-          projects: snap.projects.map((p) =>
-            p.id === LOCAL_PROJECT ? { ...p, killSwitch: true } : p,
-          ),
-        };
+    const { client, startSession } = createSpiedClient({
+      kind: "http",
+      sessionPolicy: {
+        evaluate: async () => ({
+          allowed: false,
+          code: "model_not_allowed",
+          reason: "Model blocked by policy",
+          effectiveAutonomy: null,
+        }),
+        candidates: async () => [],
       },
-    };
-    renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
+      getSnapshot: () => base.getSnapshot(),
+    });
+    renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
-    expect(screen.getByTestId("starter-blocked-note")).toBeTruthy();
+    const blocked = await screen.findByTestId("starter-blocked-note");
+    expect(blocked.getAttribute("data-block-kind")).toBe("policy_blocked");
+    expect(blocked.textContent).toContain("권한 또는 실행 정책");
+    expect(screen.queryByTestId("starter-issue-status")).toBeNull();
     expect((screen.getByTestId("starter-card-run_project") as HTMLButtonElement).disabled).toBe(
       true,
     );
     expect((screen.getByTestId("starter-card-guide") as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(screen.getByTestId("starter-card-guide"));
     expect(await screen.findByTestId("new-session-guide")).toBeTruthy();
+
+    const box = screen.getByRole("combobox", { name: "메시지" });
+    fireEvent.change(box, { target: { value: "정책 차단 중 전송 시도" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(startSession).not.toHaveBeenCalled();
+  });
+
+  it("protects attachment-only drafts and preserves recovered drafts after remount", async () => {
+    useComposerStore.getState().setText(newSessionDraftKey(LOCAL_PROJECT), "복구된 초안");
+    const first = renderWithClient(
+      <NewSessionPage projectId={LOCAL_PROJECT} />,
+      createMockClient(),
+      {
+        withRouter: true,
+      },
+    );
+    await screen.findByTestId("new-session");
+    expect(screen.getByTestId("new-session-starters-collapsed")).toBeTruthy();
+    expect((screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement).value).toBe(
+      "복구된 초안",
+    );
+    first.unmount();
+
+    useComposerStore.setState({ drafts: {} });
+    const { client, startSession } = createSpiedClient();
+    renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
+    await screen.findByTestId("new-session");
+
+    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+    pasteImage(box);
+    await screen.findByRole("button", { name: "Remove image.png" });
+    fireEvent.click(screen.getByTestId("starter-reopen"));
+    fireEvent.click(screen.getByTestId("starter-card-run_project"));
+
+    const dialog = await screen.findByTestId("starter-overwrite-dialog");
+    expect(within(dialog).queryByTestId("starter-overwrite-append")).toBeNull();
+    fireEvent.click(within(dialog).getByTestId("starter-overwrite-replace"));
+    expect(box.value).toBe(getStarterCopy("ko").examples[0]?.prompt);
+    expect(
+      getDraft(useComposerStore.getState(), newSessionDraftKey(LOCAL_PROJECT)).attachments,
+    ).toHaveLength(1);
+    expect(startSession).not.toHaveBeenCalled();
   });
 });

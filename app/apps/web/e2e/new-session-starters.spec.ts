@@ -1,3 +1,6 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 
 const env = (name: string) => {
@@ -16,7 +19,7 @@ async function api<T>(page: Page, method: string, path: string, body?: unknown):
   return (await res.json()) as T;
 }
 
-async function ensureProjectId(page: Page): Promise<string> {
+async function ensureLocalProjectId(page: Page): Promise<string> {
   const repo = env("CODEDEN_E2E_REPO");
   const snap = await api<{ projects: { id: string; path: string }[] }>(page, "GET", "/snapshot");
   const norm = (p: string) => p.replaceAll("\\", "/").toLowerCase();
@@ -26,6 +29,22 @@ async function ensureProjectId(page: Page): Promise<string> {
     source: { type: "local", path: repo },
   });
   return created.project.id;
+}
+
+function makeTempGithubRemoteRepo(dir: string): string {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "README.md"), "# sc2-pending-check\n", "utf8");
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir });
+  execFileSync("git", ["add", "README.md"], { cwd: dir });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: dir });
+  execFileSync(
+    "git",
+    ["remote", "add", "origin", "https://github.com/example/sc2-pending-check.git"],
+    { cwd: dir },
+  );
+  return dir;
 }
 
 async function expectNoHorizontalScroll(page: Page, label: string) {
@@ -46,16 +65,16 @@ async function expectSymmetricPadding(page: Page, testId: string) {
   expect(Math.abs(metrics.top - metrics.bottom)).toBeLessThanOrEqual(1.5);
 }
 
-let projectId = "";
+let localProjectId = "";
 
 test.beforeAll(async ({ browser }) => {
   const page = await browser.newPage();
   await api(page, "POST", "/setup/complete", {});
-  projectId = await ensureProjectId(page);
+  localProjectId = await ensureLocalProjectId(page);
   await page.close();
 });
 
-test("desktop wide web (1440x900): starters, guide, draft protection, reload recovery, and zero side effects before explicit send", async ({
+test("local project desktop wide web (1440x900): starters, guide, draft/undo protection, policy block, reload recovery, and zero side effects before explicit send", async ({
   browser,
 }) => {
   const context = await browser.newContext({
@@ -64,10 +83,11 @@ test("desktop wide web (1440x900): starters, guide, draft protection, reload rec
   const page = await context.newPage();
   const mutations: { method: string; url: string }[] = [];
   const sessionPosts: string[] = [];
+  const githubIssueCalls: string[] = [];
 
   try {
     await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
-    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${projectId}/new`);
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${localProjectId}/new`);
     const root = page.getByTestId("new-session");
     await expect(root).toBeVisible();
     await expect(page.getByTestId("new-session-starters-panel")).toBeVisible();
@@ -75,8 +95,11 @@ test("desktop wide web (1440x900): starters, guide, draft protection, reload rec
     page.on("request", (req) => {
       const method = req.method();
       const url = req.url();
+      if (/\/api\/projects\/[^/]+\/github\/(issues|issue|sync)/.test(url)) {
+        githubIssueCalls.push(`${method} ${url}`);
+      }
       if (url.includes("/api/") && ["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
-        if (!url.includes("/api/policy/evaluate")) {
+        if (!url.includes("/api/policy/evaluate") && !url.includes("/api/settings")) {
           mutations.push({ method, url });
         }
         if (method === "POST" && /\/api\/sessions(\b|\/)/.test(url)) {
@@ -140,6 +163,7 @@ test("desktop wide web (1440x900): starters, guide, draft protection, reload rec
     await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
     expect(mutations).toEqual([]);
     expect(sessionPosts).toEqual([]);
+    expect(githubIssueCalls).toEqual([]);
 
     await page.reload();
     await expect(page.getByTestId("new-session")).toBeVisible();
@@ -160,29 +184,120 @@ test("desktop wide web (1440x900): starters, guide, draft protection, reload rec
     await expect(input).toHaveValue(filledText);
     await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
 
+    await page.getByTestId("starter-reopen").click();
+    await page.getByTestId("starter-card-plan_change").click();
+    await page.getByTestId("starter-overwrite-replace").click();
+    await expect(page.getByTestId("starter-undo-replace")).toBeVisible();
+    await input.fill(`${await input.inputValue()} edited`);
+    await expect(page.getByTestId("starter-undo-replace")).toBeHidden();
+
+    const snapBeforePolicy = await api<{
+      settings: { providers: { allowlist?: unknown } };
+    }>(page, "GET", "/snapshot");
+    const originalAllowlist = snapBeforePolicy.settings.providers.allowlist ?? null;
+    await api(page, "PATCH", "/settings", {
+      providers: {
+        allowlist: [{ provider: "codex", model: "unmatched-policy-model", account: "default" }],
+      },
+    });
+    try {
+      await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${localProjectId}/new`);
+      await expect(page.getByTestId("new-session")).toBeVisible();
+      await page.getByTestId("starter-reopen").click();
+      const blocked = page.getByTestId("starter-blocked-note");
+      await expect(blocked).toBeVisible();
+      await expect(blocked).toHaveAttribute("data-block-kind", "policy_blocked");
+      await expect(page.getByTestId("starter-card-run_project")).toBeDisabled();
+      await expect(page.getByTestId("starter-card-guide")).toBeEnabled();
+      await page.getByTestId("starter-card-guide").click();
+      await expect(page.getByTestId("new-session-guide")).toBeVisible();
+      await page.getByTestId("starter-guide-close").click();
+
+      await input.press("Enter");
+      await input.press("Enter");
+      expect(sessionPosts).toEqual([]);
+    } finally {
+      await api(page, "PATCH", "/settings", {
+        providers: { allowlist: originalAllowlist },
+      });
+    }
+
     await context.setOffline(true);
-    await page.getByTestId("starter-collapsed-guide").click();
+    await page.getByTestId("starter-card-guide").click();
     await expect(page.getByTestId("new-session-guide")).toBeVisible();
     await page.getByTestId("starter-guide-close").click();
     await context.setOffline(false);
 
     expect(mutations).toEqual([]);
     expect(sessionPosts).toEqual([]);
+    expect(githubIssueCalls).toEqual([]);
 
-    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${projectId}/new`);
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${localProjectId}/new`);
     await expect(page.getByTestId("new-session")).toBeVisible();
-    await expect(input).toHaveValue(filledText);
-
     await input.fill("Run explicit starter send check");
     await input.press("Enter");
     await expect(page).toHaveURL(/\/sessions\//);
     expect(sessionPosts).toHaveLength(1);
+    expect(githubIssueCalls).toEqual([]);
   } finally {
     await context.close();
   }
 });
 
-test("touch web (390x844, hasTouch: true): compact priority view, tap targets >= 44px, and zero side effects on tap", async ({
+test("github-kind project on live server: zero unapproved GitHub issue API calls before SC1 (#1008)", async ({
+  browser,
+}, testInfo) => {
+  const repoDir = makeTempGithubRemoteRepo(testInfo.outputPath("sc2-gh-repo"));
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+  });
+  const page = await context.newPage();
+  const githubIssueCalls: string[] = [];
+  const sessionPosts: string[] = [];
+
+  try {
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    const created = await api<{ project: { id: string; kind: string } }>(
+      page,
+      "POST",
+      "/projects",
+      {
+        source: { type: "local", path: repoDir },
+      },
+    );
+    expect(created.project.kind).toBe("github");
+
+    page.on("request", (req) => {
+      const url = req.url();
+      if (/\/api\/projects\/[^/]+\/github\/(issues|issue|sync)/.test(url)) {
+        githubIssueCalls.push(`${req.method()} ${url}`);
+      }
+      if (req.method() === "POST" && /\/api\/sessions(\b|\/)/.test(url)) {
+        sessionPosts.push(url);
+      }
+    });
+
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${created.project.id}/new`);
+    await expect(page.getByTestId("new-session")).toBeVisible();
+    const status = page.getByTestId("starter-issue-status");
+    await expect(status).toBeVisible();
+    await expect(status).toHaveAttribute("data-issue-status", "sc1_pending");
+
+    await page.getByTestId("starter-card-guide").click();
+    await expect(page.getByTestId("new-session-guide")).toBeVisible();
+    await page.getByTestId("starter-guide-close").click();
+    await page.getByTestId("starter-card-run_project").click();
+    await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
+
+    expect(githubIssueCalls).toEqual([]);
+    expect(sessionPosts).toEqual([]);
+  } finally {
+    await context.close();
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("local project touch web (390x844, hasTouch: true): compact priority view, tap targets >= 44px, and zero side effects on tap", async ({
   browser,
 }) => {
   const context = await browser.newContext({
@@ -192,17 +307,22 @@ test("touch web (390x844, hasTouch: true): compact priority view, tap targets >=
   });
   const page = await context.newPage();
   const sessionPosts: string[] = [];
+  const githubIssueCalls: string[] = [];
 
   try {
     await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
-    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${projectId}/new`);
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${localProjectId}/new`);
     const root = page.getByTestId("new-session");
     await expect(root).toBeVisible();
     await expect(page.getByTestId("new-session-starters-panel")).toBeVisible();
 
     page.on("request", (req) => {
-      if (req.method() === "POST" && /\/api\/sessions(\b|\/)/.test(req.url())) {
-        sessionPosts.push(req.url());
+      const url = req.url();
+      if (/\/api\/projects\/[^/]+\/github\/(issues|issue|sync)/.test(url)) {
+        githubIssueCalls.push(`${req.method()} ${url}`);
+      }
+      if (req.method() === "POST" && /\/api\/sessions(\b|\/)/.test(url)) {
+        sessionPosts.push(url);
       }
     });
 
@@ -241,6 +361,7 @@ test("touch web (390x844, hasTouch: true): compact priority view, tap targets >=
     expect((await input.inputValue()).length).toBeGreaterThan(20);
     await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
     expect(sessionPosts).toEqual([]);
+    expect(githubIssueCalls).toEqual([]);
   } finally {
     await context.close();
   }

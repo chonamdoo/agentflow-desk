@@ -1,23 +1,18 @@
 import type { AutonomyLevel, UserInputInit } from "@codeden/contracts";
-import { useQueryClient } from "@tanstack/react-query";
 import { FolderX, MessageSquareDashed } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "@/components/common/bits";
 import { Composer } from "@/components/composer/composer";
+import { canSendDraft } from "@/components/composer/composer-box";
 import { DraftOptions } from "@/components/composer/draft-options";
 import { NewSessionStarters } from "@/components/new-session-starters";
 import { ConflictCard } from "@/components/project/conflict-card";
 import { NewSessionHeader } from "@/components/project/new-session-header";
 import { useDraftPolicy } from "@/components/project/use-draft-policy";
 import { useStartDraft } from "@/components/project/use-start-draft";
-import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { resolveDraftChoice } from "@/lib/new-session";
-import {
-  getStarterCopy,
-  matchesProjectRepoIssueUrl,
-  type SeededIssueRef,
-} from "@/lib/new-session-starters";
+import { resolveStarterBlockKind } from "@/lib/new-session-starters";
 import {
   useEnabledProviders,
   useProject,
@@ -35,16 +30,12 @@ import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
  * the session; the draft (text, options, work key) is kept in the browser until then.
  */
 export function NewSessionPage({ projectId }: { projectId: string }) {
-  const client = useClient();
-  const queryClient = useQueryClient();
   const loaded = useSnapshot().data !== undefined;
   const project = useProject(projectId);
   const providers = useEnabledProviders();
   const { lang, t } = useI18n();
-  const starterCopy = useMemo(() => getStarterCopy(lang), [lang]);
   const draftKey = newSessionDraftKey(projectId);
-  const composerDraft = useComposerStore((s) => getDraft(s, draftKey));
-  const disconnected = useConnectionStore((s) => s.disconnected);
+  const auth = useConnectionStore((s) => s.auth);
   const hostMode = useConnectionStore((s) => s.hostMode);
   const defaultAutonomy = useSnapshotData<AutonomyLevel>(
     (s) => s.settings.autonomy.default,
@@ -73,95 +64,80 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const start = useStartDraft(projectId, resolved, draft.workKey, policy);
   const checks = useProjectChecks(projectId);
   const [composingProjectId, setComposingProjectId] = useState<string | null>(null);
-  const [seededIssue, setSeededIssue] = useState<SeededIssueRef | null>(null);
-  const [issueSendBlocked, setIssueSendBlocked] = useState<{
-    projectId: string;
-    message: string;
-  } | null>(null);
-  const [verifyingProjectId, setVerifyingProjectId] = useState<string | null>(null);
+  const mountedRef = useRef(false);
   const activeProjectIdRef = useRef(projectId);
-  const sendCheckSeqRef = useRef(0);
-  const verifyingProjectRef = useRef<string | null>(null);
-  activeProjectIdRef.current = projectId;
+  const pageEpochRef = useRef(1);
+  const permissionGenerationRef = useRef(1);
+  const prevPermissionSigRef = useRef("");
+  const composingProjectIdRef = useRef<string | null>(null);
 
-  const draftHasText = composerDraft.text.trim().length > 0;
+  if (activeProjectIdRef.current !== projectId) {
+    activeProjectIdRef.current = projectId;
+    pageEpochRef.current += 1;
+    permissionGenerationRef.current += 1;
+  }
+
+  const blockKind = project
+    ? resolveStarterBlockKind({
+        policyMessage: policy.message,
+        authLocked: auth === "unauthorized",
+        killSwitch: project.killSwitch,
+        archived: project.archivedAt !== null,
+        hostHeld: hostMode === "boot-hold",
+        hasProvider: resolved.provider !== null,
+      })
+    : null;
+
+  const permissionSig = [
+    projectId,
+    blockKind ?? "ok",
+    auth,
+    hostMode,
+    project?.killSwitch ? "1" : "0",
+    project?.archivedAt ?? "",
+    resolved.provider?.id ?? "",
+    resolved.model ?? "",
+    resolved.accountId ?? "",
+    resolved.autonomy,
+  ].join("|");
+  if (prevPermissionSigRef.current !== permissionSig) {
+    prevPermissionSigRef.current = permissionSig;
+    permissionGenerationRef.current += 1;
+  }
+
+  const blockKindRef = useRef(blockKind);
+  blockKindRef.current = blockKind;
+  composingProjectIdRef.current = composingProjectId;
+
+  const mountRef = useCallback((node: HTMLDivElement | null) => {
+    mountedRef.current = node !== null;
+    return () => {
+      mountedRef.current = false;
+      pageEpochRef.current += 1;
+      permissionGenerationRef.current += 1;
+    };
+  }, []);
+
   const activeComposing = composingProjectId === projectId;
-  const activeSeededIssue =
-    seededIssue && seededIssue.projectId === projectId && draftHasText ? seededIssue : null;
-  const activeIssueSendBlocked =
-    issueSendBlocked && issueSendBlocked.projectId === projectId && draftHasText
-      ? issueSendBlocked.message
-      : null;
-  const verifyingIssueSend = verifyingProjectId === projectId;
+  const capturedEpoch = pageEpochRef.current;
+  const capturedGeneration = permissionGenerationRef.current;
 
   // Open ready to type, like a session.
   useEffect(() => useComposerStore.getState().focus(), []);
 
-  const handleSend = async (input: UserInputInit) => {
-    if (verifyingProjectRef.current === projectId) return;
-    if (!activeSeededIssue) {
-      start.send(input);
-      return;
-    }
-    const targetProjectId = projectId;
-    const issueNumber = activeSeededIssue.number;
-    const offline =
-      disconnected || (typeof navigator !== "undefined" && navigator.onLine === false);
-    if (offline || !project || project.kind !== "github" || project.archivedAt) {
-      setSeededIssue(null);
-      setIssueSendBlocked({
-        projectId: targetProjectId,
-        message: starterCopy.issueSendBlockedUnverified(issueNumber),
-      });
-      return;
-    }
-    const seq = ++sendCheckSeqRef.current;
-    verifyingProjectRef.current = targetProjectId;
-    setVerifyingProjectId(targetProjectId);
-    setIssueSendBlocked(null);
-    try {
-      const fresh = await client.github.issue(targetProjectId, issueNumber);
-      if (sendCheckSeqRef.current !== seq || activeProjectIdRef.current !== targetProjectId) {
-        return;
-      }
-      if (
-        fresh.projectId !== targetProjectId ||
-        fresh.state !== "open" ||
-        fresh.closedAt !== null ||
-        !matchesProjectRepoIssueUrl(
-          fresh.url,
-          project.github.owner,
-          project.github.repo,
-          issueNumber,
-        )
-      ) {
-        setSeededIssue(null);
-        setIssueSendBlocked({
-          projectId: targetProjectId,
-          message: starterCopy.issueSendBlockedClosed(issueNumber),
-        });
-        void queryClient.invalidateQueries({
-          queryKey: ["github", "issues", targetProjectId, "open"],
-        });
-        return;
-      }
-      setSeededIssue(null);
-      start.send(input);
-    } catch {
-      if (sendCheckSeqRef.current !== seq || activeProjectIdRef.current !== targetProjectId) {
-        return;
-      }
-      setSeededIssue(null);
-      setIssueSendBlocked({
-        projectId: targetProjectId,
-        message: starterCopy.issueSendBlockedUnverified(issueNumber),
-      });
-    } finally {
-      if (sendCheckSeqRef.current === seq) {
-        verifyingProjectRef.current = null;
-        setVerifyingProjectId(null);
-      }
-    }
+  const handleSend = (input: UserInputInit) => {
+    if (!mountedRef.current) return;
+    if (activeProjectIdRef.current !== projectId) return;
+    if (pageEpochRef.current !== capturedEpoch) return;
+    if (permissionGenerationRef.current !== capturedGeneration) return;
+    if (composingProjectIdRef.current === projectId) return;
+    if (blockKindRef.current !== null) return;
+    const connection = useConnectionStore.getState();
+    if (connection.auth === "unauthorized" || connection.hostMode === "boot-hold") return;
+    if (!project || project.archivedAt !== null || project.killSwitch) return;
+    const liveDraft = getDraft(useComposerStore.getState(), draftKey);
+    if (!canSendDraft(liveDraft)) return;
+    start.send(input);
   };
 
   // Nothing until the snapshot has loaded, so a cold start never flashes "not found".
@@ -174,20 +150,9 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     );
   }
 
-  const draftActionBlockedReason =
-    policy.message ??
-    (project.killSwitch
-      ? starterCopy.blockedNotice
-      : project.archivedAt
-        ? starterCopy.blockedNotice
-        : hostMode === "boot-hold"
-          ? starterCopy.blockedNotice
-          : resolved.provider === null
-            ? starterCopy.blockedNotice
-            : null);
-
   return (
     <div
+      ref={mountRef}
       className="flex min-h-0 flex-1 flex-col"
       data-testid="new-session"
       onCompositionStart={() => setComposingProjectId(projectId)}
@@ -260,11 +225,9 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             supportsSlashCommands={resolved.provider !== null}
             isComposing={activeComposing}
             hasConflict={Boolean(start.conflict)}
-            sending={start.sending || verifyingIssueSend}
-            draftActionBlockedReason={draftActionBlockedReason}
-            issueSendBlockedMessage={activeIssueSendBlocked}
-            onDismissIssueSendBlocked={() => setIssueSendBlocked(null)}
-            onSeededIssueChange={setSeededIssue}
+            sending={start.sending}
+            blockKind={blockKind}
+            permissionGeneration={capturedGeneration}
           />
         </div>
       </div>
@@ -332,8 +295,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             </div>
           ) : null
         }
-        sending={start.sending || !!policy.message || verifyingIssueSend}
-        onSend={(input) => void handleSend(input)}
+        sending={start.sending || blockKind !== null}
+        onSend={handleSend}
       />
     </div>
   );
