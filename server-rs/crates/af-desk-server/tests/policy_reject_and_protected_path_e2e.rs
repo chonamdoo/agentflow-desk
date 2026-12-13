@@ -34,14 +34,14 @@ fn unique_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
+fn test_config_with_mode(data_dir: &Path, lock_dir: &Path, host_mode: HostMode) -> Config {
     Config {
         host: "127.0.0.1".to_string(),
         port: 0,
         attach_port: None,
         token: TEST_TOKEN.to_string(),
         version: "0.7.14-p7p8-e2e".to_string(),
-        host_mode: HostMode::Normal,
+        host_mode,
         headless_host: true,
         instance_id: "inst-p7p8-e2e".to_string(),
         legacy_upstream: None,
@@ -55,8 +55,13 @@ fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
     }
 }
 
-async fn http_req(
+fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
+    test_config_with_mode(data_dir, lock_dir, HostMode::Normal)
+}
+
+async fn http_req_with_token(
     port: u16,
+    token: Option<&str>,
     method: Method,
     path: &str,
     body: Option<Value>,
@@ -77,8 +82,10 @@ async fn http_req(
     let mut builder = Request::builder()
         .method(method)
         .uri(path)
-        .header(HOST, format!("127.0.0.1:{port}"))
-        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"));
+        .header(HOST, format!("127.0.0.1:{port}"));
+    if let Some(tok) = token {
+        builder = builder.header(AUTHORIZATION, format!("Bearer {tok}"));
+    }
     if !bytes.is_empty() {
         builder = builder.header(CONTENT_TYPE, "application/json");
     }
@@ -95,6 +102,15 @@ async fn http_req(
         .to_bytes();
     let parsed = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
     (status, parsed)
+}
+
+async fn http_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    http_req_with_token(port, Some(TEST_TOKEN), method, path, body).await
 }
 
 #[tokio::test]
@@ -840,5 +856,594 @@ async fn p8_issue_677_config_read_blocks_git_and_symlinks_and_keeps_normal_reads
     assert_eq!(body_gp_diff["error"]["code"], "forbidden_file");
 
     srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn c14_workflow_reject_restart_stale_generation_and_auth_guards_e2e() {
+    let root = unique_temp_dir("c14-wf");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    let db_path = data_dir.join("agentflow.db");
+
+    for provider in ["claude", "codex", "agy"] {
+        let srv1 = spawn_server(test_config(&data_dir, &lock_dir), None)
+            .await
+            .expect("spawn server 1");
+        let port1 = srv1.port();
+        let bot_id = format!("c14-bot-{provider}");
+        let wf_id = format!("c14-wf-{provider}");
+        let reject_run_id = format!("c14-rej-{provider}");
+        let gen_run_id = format!("c14-gen-{provider}");
+        let rel_reject = format!("side-effect/reject-{provider}.txt");
+        let rel_gen = format!("side-effect/gen-{provider}.txt");
+        let ws_root = data_dir.join("bots").join(&bot_id).join("workspace");
+        let reject_effect = ws_root.join(&rel_reject);
+        let gen_effect = ws_root.join(&rel_gen);
+
+        let (st, bot) = http_req(
+            port1,
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": bot_id,
+                "slug": bot_id,
+                "displayName": format!("C14 {provider} Bot"),
+                "agentHarness": provider
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "provider={provider} bot={bot}");
+
+        let (st, wf_rej) = http_req(
+            port1,
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "workflowId": wf_id,
+                "name": format!("C14 Reject {provider}"),
+                "enabled": true,
+                "steps": [
+                    {
+                        "stepName": "gate-1",
+                        "kind": "ask_owner",
+                        "question": "Approve external write?",
+                        "outputKey": "d1"
+                    },
+                    {
+                        "stepName": "write-effect",
+                        "kind": "file",
+                        "mode": "write",
+                        "relPath": rel_reject,
+                        "contentFromStateKey": "payload",
+                        "outputKey": "wrote"
+                    },
+                    {
+                        "stepName": "gate-2",
+                        "kind": "ask_owner",
+                        "question": "Approve publish?",
+                        "outputKey": "d2"
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "provider={provider} wf={wf_rej}");
+
+        let (st, started) = http_req(
+            port1,
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({
+                "workflowRunId": reject_run_id,
+                "initialState": { "payload": "MUST_NOT_EXIST" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "provider={provider} {started}");
+        let hid1 = started["outcome"]["pendingHandoff"]["handoffId"]
+            .as_str()
+            .expect("hid1")
+            .to_string();
+        assert!(!reject_effect.exists());
+
+        let (st, rejected) = http_req(
+            port1,
+            Method::POST,
+            &format!("/api/bots/workflows/{reject_run_id}/handoffs/{hid1}/complete"),
+            Some(json!({ "approved": false })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "provider={provider} {rejected}");
+        assert_eq!(rejected["workflowRun"]["status"], "CANCELLED");
+        assert_eq!(rejected["workflowRun"]["completedSteps"], 0);
+        let seq_after_reject = rejected["workflowRun"]["stateSeq"].as_i64().expect("seq");
+        assert!(!reject_effect.exists());
+
+        srv1.shutdown().await;
+
+        let srv2 = spawn_server(test_config(&data_dir, &lock_dir), None)
+            .await
+            .expect("spawn server 2 after restart");
+        let port2 = srv2.port();
+
+        for replay_body in [
+            json!({ "approved": true }),
+            json!({ "output": { "approved": true } }),
+            json!({ "generation": 1, "output": { "approved": true } }),
+        ] {
+            let (st, replay) = http_req(
+                port2,
+                Method::POST,
+                &format!("/api/bots/workflows/{reject_run_id}/handoffs/{hid1}/complete"),
+                Some(replay_body.clone()),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::CONFLICT,
+                "provider={provider} body={replay_body} resp={replay}"
+            );
+            assert_eq!(
+                replay["error"]["code"], "workflow_run_terminal",
+                "provider={provider} resp={replay}"
+            );
+        }
+
+        let (st, trace_after_restart) = http_req(
+            port2,
+            Method::GET,
+            &format!("/api/bots/workflows/{reject_run_id}/steps"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{trace_after_restart}");
+        assert_eq!(trace_after_restart["workflowRun"]["status"], "CANCELLED");
+        assert_eq!(
+            trace_after_restart["workflowRun"]["stateSeq"],
+            seq_after_reject
+        );
+        let steps_arr = trace_after_restart["steps"].as_array().expect("steps");
+        assert!(
+            steps_arr
+                .iter()
+                .any(|s| s["stepIndex"] == 0 && s["status"] == "rejected")
+        );
+        assert!(
+            !steps_arr
+                .iter()
+                .any(|s| s["stepIndex"] == 0 && s["status"] == "succeeded")
+        );
+        assert!(
+            !steps_arr
+                .iter()
+                .any(|s| s["stepIndex"] == 1 || s["stepIndex"] == 2)
+        );
+        assert!(
+            !trace_after_restart["handoffs"]
+                .as_array()
+                .expect("handoffs")
+                .iter()
+                .any(|h| h["stepIndex"] == 1 || h["stepIndex"] == 2)
+        );
+        assert!(!reject_effect.exists());
+
+        let gen_wf_id = format!("c14-gen-wf-{provider}");
+        let (st, wf_gen) = http_req(
+            port2,
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "workflowId": gen_wf_id,
+                "name": format!("C14 Gen {provider}"),
+                "enabled": true,
+                "steps": [
+                    {
+                        "stepName": "gate-1",
+                        "kind": "ask_owner",
+                        "question": "Approve current gen?",
+                        "outputKey": "d1"
+                    },
+                    {
+                        "stepName": "write-effect",
+                        "kind": "file",
+                        "mode": "write",
+                        "relPath": rel_gen,
+                        "contentFromStateKey": "payload",
+                        "outputKey": "wrote"
+                    },
+                    {
+                        "stepName": "gate-2",
+                        "kind": "ask_owner",
+                        "question": "Final gate?",
+                        "outputKey": "d2"
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{wf_gen}");
+
+        let (st, gen_started) = http_req(
+            port2,
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{gen_wf_id}/run"),
+            Some(json!({
+                "workflowRunId": gen_run_id,
+                "initialState": { "payload": format!("OK_{provider}") }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{gen_started}");
+        let hid_gen1 = gen_started["outcome"]["pendingHandoff"]["handoffId"]
+            .as_str()
+            .expect("hid_gen1")
+            .to_string();
+        let hid_gen2 = format!("hoff_gen2_{provider}");
+        let db =
+            af_desk_db::DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db for gen2");
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) VALUES (?1,?2,0,2,'ask_owner',?3,'{}',?4,'dispatched',NULL,NULL,?5,?5)",
+                af_desk_db::rusqlite::params![
+                    hid_gen2,
+                    gen_run_id,
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    now_ms + 300_000,
+                    now_ms
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("insert gen2");
+
+        let (st, stale_gen1) = http_req(
+            port2,
+            Method::POST,
+            &format!("/api/bots/workflows/{gen_run_id}/handoffs/{hid_gen1}/complete"),
+            Some(json!({ "approved": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{stale_gen1}");
+        assert_eq!(stale_gen1["error"]["code"], "handoff_stale_generation");
+        assert!(!gen_effect.exists());
+
+        for bad_gen_body in [
+            json!({ "approved": true, "generation": 0 }),
+            json!({ "approved": true, "generation": "2" }),
+            json!({ "generation": 1, "output": { "approved": true, "generation": 2 } }),
+        ] {
+            let (st, bad_gen) = http_req(
+                port2,
+                Method::POST,
+                &format!("/api/bots/workflows/{gen_run_id}/handoffs/{hid_gen2}/complete"),
+                Some(bad_gen_body.clone()),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "body={bad_gen_body} {bad_gen}");
+            assert_eq!(bad_gen["error"]["code"], "invalid_workflow_handoff");
+        }
+        assert!(!gen_effect.exists());
+
+        let (st, wrong_gen) = http_req(
+            port2,
+            Method::POST,
+            &format!("/api/bots/workflows/{gen_run_id}/handoffs/{hid_gen2}/complete"),
+            Some(json!({ "generation": 1, "output": { "approved": true } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{wrong_gen}");
+        assert_eq!(wrong_gen["error"]["code"], "handoff_stale_generation");
+        assert!(!gen_effect.exists());
+
+        let (st, ok_gen2) = http_req(
+            port2,
+            Method::POST,
+            &format!("/api/bots/workflows/{gen_run_id}/handoffs/{hid_gen2}/complete"),
+            Some(json!({ "generation": 2, "output": { "approved": true } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "provider={provider} {ok_gen2}");
+        assert_eq!(ok_gen2["workflowRun"]["status"], "WAITING_HANDOFF");
+        assert_eq!(ok_gen2["workflowRun"]["currentStepIndex"], 2);
+        assert_eq!(ok_gen2["workflowRun"]["completedSteps"], 2);
+        let seq_after_ok = ok_gen2["workflowRun"]["stateSeq"].as_i64().expect("seq");
+        assert_eq!(
+            fs::read_to_string(&gen_effect).expect("read gen effect"),
+            format!("OK_{provider}")
+        );
+
+        let (st, dup_retry) = http_req(
+            port2,
+            Method::POST,
+            &format!("/api/bots/workflows/{gen_run_id}/handoffs/{hid_gen2}/complete"),
+            Some(json!({ "generation": 2, "output": { "approved": true } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{dup_retry}");
+        assert_eq!(dup_retry["error"]["code"], "handoff_already_completed");
+
+        let (st, after_retry) = http_req(
+            port2,
+            Method::GET,
+            &format!("/api/bots/workflows/{gen_run_id}/steps"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{after_retry}");
+        assert_eq!(after_retry["workflowRun"]["stateSeq"], seq_after_ok);
+        let step1_execs = after_retry["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .filter(|s| s["stepIndex"] == 1)
+            .count();
+        assert_eq!(
+            step1_execs, 1,
+            "retry must not re-run step 1: {after_retry}"
+        );
+
+        srv2.shutdown().await;
+    }
+
+    let srv = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn guard server");
+    let port = srv.port();
+    let bot_id = "c14-guard-bot";
+    let wf_id = "c14-guard-wf";
+    let run_id = "c14-guard-run";
+    let guard_effect = data_dir
+        .join("bots")
+        .join(bot_id)
+        .join("workspace")
+        .join("guard.txt");
+
+    let (st, _) = http_req(
+        port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": bot_id,
+            "slug": bot_id,
+            "displayName": "C14 Guard Bot",
+            "agentHarness": "claude"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/bots/{bot_id}/workflows"),
+        Some(json!({
+            "workflowId": wf_id,
+            "name": "C14 Guard WF",
+            "enabled": true,
+            "steps": [
+                {
+                    "stepName": "gate-1",
+                    "kind": "ask_owner",
+                    "question": "Approve guarded write?",
+                    "outputKey": "d1"
+                },
+                {
+                    "stepName": "write-effect",
+                    "kind": "file",
+                    "mode": "write",
+                    "relPath": "guard.txt",
+                    "contentFromStateKey": "payload",
+                    "outputKey": "wrote"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, started) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+        Some(json!({
+            "workflowRunId": run_id,
+            "initialState": { "payload": "BLOCKED" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{started}");
+    let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("hid")
+        .to_string();
+
+    let (st, ro_pair) = http_req(
+        port,
+        Method::POST,
+        "/api/network/mobile-pair",
+        Some(json!({ "allowLoopback": true, "scope": "mobile:readonly" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ro_pair}");
+    let (st, ro_auth) = http_req_with_token(
+        port,
+        None,
+        Method::POST,
+        "/api/auth/pair/exchange",
+        Some(json!({
+            "code": ro_pair["code"],
+            "env": ro_pair["environmentId"],
+            "deviceId": "dev-c14-ro",
+            "deviceName": "dev-c14-ro",
+            "platform": "ios"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ro_auth}");
+    let ro_token = ro_auth["sessionToken"]
+        .as_str()
+        .or_else(|| ro_auth["accessToken"].as_str())
+        .or_else(|| ro_auth["token"].as_str())
+        .expect("ro token");
+
+    let (st, ro_denied) = http_req_with_token(
+        port,
+        Some(ro_token),
+        Method::POST,
+        &format!("/api/bots/workflows/{run_id}/handoffs/{hid}/complete"),
+        Some(json!({ "approved": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{ro_denied}");
+    assert!(!guard_effect.exists());
+
+    let (st, std_pair) = http_req(
+        port,
+        Method::POST,
+        "/api/network/mobile-pair",
+        Some(json!({ "allowLoopback": true, "scope": "mobile:standard" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{std_pair}");
+    let (st, std_auth) = http_req_with_token(
+        port,
+        None,
+        Method::POST,
+        "/api/auth/pair/exchange",
+        Some(json!({
+            "code": std_pair["code"],
+            "env": std_pair["environmentId"],
+            "deviceId": "dev-c14-std",
+            "deviceName": "dev-c14-std",
+            "platform": "android"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{std_auth}");
+    let std_token = std_auth["sessionToken"]
+        .as_str()
+        .or_else(|| std_auth["accessToken"].as_str())
+        .or_else(|| std_auth["token"].as_str())
+        .expect("std token");
+
+    let (st, revoke_dev) = http_req_with_token(
+        port,
+        Some(std_token),
+        Method::DELETE,
+        "/api/mobile/devices/current",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{revoke_dev}");
+
+    let (st, revoked_resp) = http_req_with_token(
+        port,
+        Some(std_token),
+        Method::POST,
+        &format!("/api/bots/workflows/{run_id}/handoffs/{hid}/complete"),
+        Some(json!({ "approved": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{revoked_resp}");
+    assert!(!guard_effect.exists());
+
+    let (st, disabled_prov) = http_req(
+        port,
+        Method::PATCH,
+        "/api/providers/claude",
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{disabled_prov}");
+
+    let (st, offline_prov) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/bots/workflows/{run_id}/handoffs/{hid}/complete"),
+        Some(json!({ "approved": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{offline_prov}");
+    assert_eq!(offline_prov["error"]["code"], "provider_disabled");
+    assert!(!guard_effect.exists());
+
+    let (st, reenabled) = http_req(
+        port,
+        Method::PATCH,
+        "/api/providers/claude",
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reenabled}");
+
+    srv.shutdown().await;
+
+    let bh_srv = spawn_server(
+        test_config_with_mode(&data_dir, &lock_dir, HostMode::BootHold),
+        None,
+    )
+    .await
+    .expect("spawn boot-hold server");
+    let (st, bh_resp) = http_req(
+        bh_srv.port(),
+        Method::POST,
+        &format!("/api/bots/workflows/{run_id}/handoffs/{hid}/complete"),
+        Some(json!({ "approved": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{bh_resp}");
+    assert_eq!(bh_resp["error"]["code"], "host_boot_hold");
+    assert!(!guard_effect.exists());
+    bh_srv.shutdown().await;
+
+    let srv_rev = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server for policy revoke");
+    let (st, patched_bot) = http_req(
+        srv_rev.port(),
+        Method::PATCH,
+        &format!("/api/bots/{bot_id}"),
+        Some(json!({ "autonomyLevel": 0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{patched_bot}");
+
+    let (st, stale_ep) = http_req(
+        srv_rev.port(),
+        Method::POST,
+        &format!("/api/bots/workflows/{run_id}/handoffs/{hid}/complete"),
+        Some(json!({ "approved": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_ep}");
+    assert_eq!(stale_ep["error"]["code"], "stale_policy_epoch");
+    assert!(!guard_effect.exists());
+
+    let (st, final_trace) = http_req(
+        srv_rev.port(),
+        Method::GET,
+        &format!("/api/bots/workflows/{run_id}/steps"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{final_trace}");
+    assert_eq!(final_trace["workflowRun"]["status"], "WAITING_HANDOFF");
+    assert_eq!(final_trace["workflowRun"]["completedSteps"], 0);
+    assert!(
+        !final_trace["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .any(|s| s["stepIndex"] == 1)
+    );
+    assert!(!guard_effect.exists());
+
+    srv_rev.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }

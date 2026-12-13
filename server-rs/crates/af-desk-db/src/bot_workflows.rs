@@ -627,6 +627,7 @@ struct RunState {
     state: Map<String, Value>,
     taint: i64,
     ceil: i64,
+    policy_epoch: i64,
 }
 
 impl RunState {
@@ -646,6 +647,7 @@ impl RunState {
             state: serde_json::from_str(jstr(&run, "stateJson")).unwrap_or_default(),
             taint: run["taint"].as_i64().unwrap_or(0),
             ceil: run["authorityCeiling"].as_i64().unwrap_or(3),
+            policy_epoch: run["policyEpoch"].as_i64().unwrap_or(1).max(1),
         };
         Ok((run, rs))
     }
@@ -1144,24 +1146,154 @@ impl DeskDb {
                 message: "Field `approved` (boolean) is required".into(),
             });
         };
+        let expected_gen = match output.get("generation") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                Some(
+                    v.as_i64()
+                        .filter(|&g| g >= 1)
+                        .ok_or_else(|| DbError::InvalidInput {
+                            code: "invalid_workflow_handoff",
+                            message: "Field `generation` must be a positive integer".into(),
+                        })?,
+                )
+            }
+        };
         let decision = af_protocol::policy::step_approval_decision(approved);
         let (now, dir) = (now_millis(), self.data_dir().map(Path::to_path_buf));
         let (capped, _, _) = cap_value(output.clone(), MAX_HANDED_INPUT_BYTES);
         let os = serde_json::to_string(&capped)?;
         self.with_conn(|c| with_write_tx(c, |tx| {
             check_estop(tx)?;
-            let q = "SELECT state,step_index,generation,kind,created_at FROM workflow_handoffs WHERE handoff_id=?1 AND workflow_run_id=?2 LIMIT 1";
-            let row: Option<(String, i64, i64, String, i64)> = tx.query_row(q, params![handoff_id, run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?;
-            let Some((h_st, s_idx, gen_n, kind, h_cr)) = row else { return Err(nf("handoff_not_found", format!("Handoff {handoff_id} not found"))); };
-            if !matches!(h_st.as_str(), "queued" | "dispatched") { return Err(cf("handoff_already_completed", format!("Handoff {handoff_id} is {h_st}"))); }
+            let q = "SELECT state,step_index,generation,kind,deadline_at,created_at FROM workflow_handoffs WHERE handoff_id=?1 AND workflow_run_id=?2 LIMIT 1";
+            let row: Option<(String, i64, i64, String, i64, i64)> = tx
+                .query_row(q, params![handoff_id, run_id], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })
+                .optional()?;
+            let Some((h_st, s_idx, gen_n, kind, deadline_at, h_cr)) = row else {
+                return Err(nf(
+                    "handoff_not_found",
+                    format!("Handoff {handoff_id} not found"),
+                ));
+            };
             let (run, mut rs) = RunState::load(tx, run_id)?;
-            if matches!(jstr(&run, "status"), "SUCCEEDED" | "FAILED" | "CANCELLED") { return Err(cf("workflow_run_terminal", format!("Run {run_id} terminal"))); }
-            let uq = "UPDATE workflow_handoffs SET state='consumed',result_json=?3,updated_at=?4 WHERE handoff_id=?1 AND workflow_run_id=?2 AND state IN ('queued','dispatched')";
-            tx.execute(uq, params![handoff_id, run_id, os, now])?;
+            let run_status = jstr(&run, "status");
+            if matches!(run_status, "SUCCEEDED" | "FAILED" | "CANCELLED") {
+                return Err(cf(
+                    "workflow_run_terminal",
+                    format!("Run {run_id} terminal"),
+                ));
+            }
+            if !matches!(run_status, "WAITING_HANDOFF" | "RUNNING") {
+                return Err(cf(
+                    "workflow_run_not_waiting_handoff",
+                    format!("Run {run_id} is {run_status}"),
+                ));
+            }
+            match h_st.as_str() {
+                "queued" | "dispatched" => {}
+                "superseded" => {
+                    return Err(cf(
+                        "handoff_stale_generation",
+                        format!("Handoff {handoff_id} is superseded"),
+                    ));
+                }
+                "expired" => {
+                    return Err(cf(
+                        "handoff_expired",
+                        format!("Handoff {handoff_id} is expired"),
+                    ));
+                }
+                _ => {
+                    return Err(cf(
+                        "handoff_already_completed",
+                        format!("Handoff {handoff_id} is {h_st}"),
+                    ));
+                }
+            }
+            if deadline_at > 0 && now > deadline_at {
+                return Err(cf(
+                    "handoff_expired",
+                    format!("Handoff {handoff_id} expired"),
+                ));
+            }
+            if usize::try_from(s_idx).ok() != Some(rs.cur) {
+                return Err(cf(
+                    "handoff_stale_step",
+                    format!(
+                        "Handoff {handoff_id} step {s_idx} does not match current step {}",
+                        rs.cur
+                    ),
+                ));
+            }
+            let latest_gen: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(generation),0) FROM workflow_handoffs WHERE workflow_run_id=?1 AND step_index=?2",
+                params![run_id, s_idx],
+                |r| r.get(0),
+            )?;
+            if gen_n < latest_gen {
+                return Err(cf(
+                    "handoff_stale_generation",
+                    format!(
+                        "Handoff {handoff_id} generation {gen_n} is behind latest generation {latest_gen}"
+                    ),
+                ));
+            }
+            if let Some(exp_gen) = expected_gen
+                && exp_gen != gen_n
+            {
+                return Err(cf(
+                    "handoff_stale_generation",
+                    format!(
+                        "Expected generation {exp_gen} does not match handoff generation {gen_n}"
+                    ),
+                ));
+            }
+            let bot = get_bot_on_conn(tx, &rs.bot_id)?;
+            let bot_state = jstr(&bot, "state");
+            if bot_state == "estopped" {
+                return Err(DbError::Forbidden {
+                    code: "estop_active",
+                    message: "Bot is estopped".into(),
+                });
+            }
+            if bot_state == "archived" {
+                return Err(cf("bot_archived", format!("Bot {} is archived", rs.bot_id)));
+            }
+            let current_epoch = bot["policyEpoch"].as_i64().unwrap_or(1).max(1);
+            if current_epoch != rs.policy_epoch {
+                return Err(cf(
+                    "stale_policy_epoch",
+                    format!(
+                        "Run {run_id} policy epoch {} does not match bot policy epoch {current_epoch}",
+                        rs.policy_epoch
+                    ),
+                ));
+            }
+            let uq = "UPDATE workflow_handoffs SET state='consumed',result_json=?3,updated_at=?4 WHERE handoff_id=?1 AND workflow_run_id=?2 AND step_index=?5 AND generation=?6 AND state IN ('queued','dispatched')";
+            let updated = tx.execute(uq, params![handoff_id, run_id, os, now, s_idx, gen_n])?;
+            if updated != 1 {
+                return Err(cf(
+                    "handoff_already_completed",
+                    format!("Handoff {handoff_id} already consumed"),
+                ));
+            }
             rs.state.insert("lastHandoffOutput".into(), capped.clone());
             let steps_opt = get_definition_steps_on_conn(tx, &rs.wf_id)?;
-            let step_idx = usize::try_from(s_idx).unwrap_or(rs.cur);
+            let step_idx = rs.cur;
             if !decision.advances() {
+                tx.execute(
+                    "UPDATE workflow_handoffs SET state='superseded',updated_at=?2 WHERE workflow_run_id=?1 AND state IN ('queued','dispatched')",
+                    params![run_id, now],
+                )?;
                 let sname = steps_opt
                     .as_deref()
                     .and_then(|steps| steps.get(step_idx))
@@ -1179,6 +1311,10 @@ impl DeskDb {
                 rs.rec(tx, step_idx, &kind, decision.step_status(), &out, (0, h_cr, now))?;
                 rs.save(tx, "CANCELLED", rs.comp, rs.cur, now)?;
             } else if let Some(steps) = steps_opt {
+                tx.execute(
+                    "UPDATE workflow_handoffs SET state='superseded',updated_at=?3 WHERE workflow_run_id=?1 AND step_index=?2 AND state IN ('queued','dispatched')",
+                    params![run_id, s_idx, now],
+                )?;
                 let sname = steps.get(rs.cur).map(|s| jstr(s, "stepName")).unwrap_or("");
                 let okey = steps.get(rs.cur).and_then(|s| s["outputKey"].as_str()).map(str::to_string);
                 if let Some(ok) = &okey { rs.state.insert(ok.clone(), capped.clone()); }
@@ -1191,6 +1327,10 @@ impl DeskDb {
                     execute_steps(tx, dir.as_deref(), run_id, &steps, now)?;
                 }
             } else {
+                tx.execute(
+                    "UPDATE workflow_handoffs SET state='superseded',updated_at=?3 WHERE workflow_run_id=?1 AND step_index=?2 AND state IN ('queued','dispatched')",
+                    params![run_id, s_idx, now],
+                )?;
                 let ms = rs.count.max(1) as usize;
                 let nc = (rs.comp + 1).min(ms);
                 rs.save(tx, if nc >= ms { "SUCCEEDED" } else { "RUNNING" }, nc, (rs.cur + 1).min(ms), now)?;
@@ -1231,6 +1371,7 @@ mod exec_file_step_tests {
             state,
             taint: 0,
             ceil: 3,
+            policy_epoch: 1,
         }
     }
 
@@ -1302,6 +1443,414 @@ mod exec_file_step_tests {
             fs::read_to_string(workspace.join("notes/ok.txt")).expect("read ok"),
             "payload"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod handoff_guard_tests {
+    use super::*;
+
+    fn open_test_db(label: &str) -> (PathBuf, DeskDb) {
+        let root = std::env::temp_dir().join(format!("af-db-wf-c14-{label}-{}", new_uuid()));
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        let db = DeskDb::open(
+            &data_dir.join("agentflow.db"),
+            Some(&crate::test_support::migrations_dir()),
+        )
+        .expect("open db");
+        (root, db)
+    }
+
+    fn seed_bot_and_workflow(db: &DeskDb, bot_id: &str, wf_id: &str, rel_path: &str) {
+        db.create_bot(&json!({
+            "botId": bot_id,
+            "slug": bot_id,
+            "displayName": "C14 Bot",
+            "agentHarness": "claude"
+        }))
+        .expect("create bot");
+        db.create_bot_workflow_definition(
+            bot_id,
+            &json!({
+                "workflowId": wf_id,
+                "name": "C14 Guard Workflow",
+                "enabled": true,
+                "steps": [
+                    {
+                        "stepName": "gate-1",
+                        "kind": "ask_owner",
+                        "question": "Approve gate 1?",
+                        "outputKey": "d1"
+                    },
+                    {
+                        "stepName": "write-effect",
+                        "kind": "file",
+                        "mode": "write",
+                        "relPath": rel_path,
+                        "contentFromStateKey": "payload",
+                        "outputKey": "wrote"
+                    },
+                    {
+                        "stepName": "gate-2",
+                        "kind": "ask_owner",
+                        "question": "Approve gate 2?",
+                        "outputKey": "d2"
+                    }
+                ]
+            }),
+        )
+        .expect("create workflow");
+    }
+
+    #[test]
+    fn reject_blocks_late_approval_across_reopen_and_supersedes_siblings() {
+        let (root, db) = open_test_db("reject-reopen");
+        let db_path = root.join("data").join("agentflow.db");
+        let effect_file = root
+            .join("data")
+            .join("bots")
+            .join("c14-bot")
+            .join("workspace")
+            .join("out.txt");
+        seed_bot_and_workflow(&db, "c14-bot", "c14-wf", "out.txt");
+
+        let started = db
+            .start_bot_workflow_run(
+                "c14-bot",
+                "c14-wf",
+                &json!({
+                    "workflowRunId": "c14-run-reject",
+                    "initialState": { "payload": "SHOULD_NOT_WRITE" }
+                }),
+            )
+            .expect("start run");
+        let hid1 = started["outcome"]["pendingHandoff"]["handoffId"]
+            .as_str()
+            .expect("hid1")
+            .to_string();
+
+        let now = now_millis();
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) VALUES ('hoff_sibling','c14-run-reject',2,1,'ask_owner',?1,'{}',?2,'dispatched',NULL,NULL,?3,?3)",
+                params![sha256_lower_hex(b"sib"), now + 60_000, now],
+            )?;
+            Ok(())
+        })
+        .expect("insert sibling handoff");
+
+        let rejected = db
+            .complete_workflow_handoff_and_advance(
+                "c14-run-reject",
+                &hid1,
+                &json!({ "approved": false }),
+            )
+            .expect("reject");
+        assert_eq!(rejected["workflowRun"]["status"], "CANCELLED");
+        assert_eq!(rejected["workflowRun"]["completedSteps"], 0);
+        let seq_after_reject = rejected["workflowRun"]["stateSeq"].as_i64().expect("seq");
+        assert!(!effect_file.exists());
+        let sib_state: String = db
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT state FROM workflow_handoffs WHERE handoff_id='hoff_sibling'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("sibling state");
+        assert_eq!(sib_state, "superseded");
+
+        drop(db);
+        let reopened = DeskDb::open(&db_path, Some(&crate::test_support::migrations_dir()))
+            .expect("reopen db");
+        let err = reopened
+            .complete_workflow_handoff_and_advance(
+                "c14-run-reject",
+                &hid1,
+                &json!({ "approved": true }),
+            )
+            .expect_err("late approval after reopen must fail");
+        assert!(
+            matches!(
+                err,
+                DbError::Conflict {
+                    code: "workflow_run_terminal",
+                    ..
+                }
+            ),
+            "unexpected err: {err:?}"
+        );
+        let after = reopened
+            .list_workflow_steps("c14-run-reject")
+            .expect("list steps");
+        assert_eq!(after["workflowRun"]["status"], "CANCELLED");
+        assert_eq!(after["workflowRun"]["stateSeq"], seq_after_reject);
+        assert!(
+            !after["steps"]
+                .as_array()
+                .expect("steps")
+                .iter()
+                .any(|s| s["stepIndex"] == 1 || (s["stepIndex"] == 0 && s["status"] == "succeeded"))
+        );
+        assert!(!effect_file.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn previous_generation_and_stale_step_blocked_only_current_generation_advances() {
+        let (root, db) = open_test_db("gen-guard");
+        let effect_file = root
+            .join("data")
+            .join("bots")
+            .join("c14-gen-bot")
+            .join("workspace")
+            .join("gen.txt");
+        seed_bot_and_workflow(&db, "c14-gen-bot", "c14-gen-wf", "gen.txt");
+
+        let started = db
+            .start_bot_workflow_run(
+                "c14-gen-bot",
+                "c14-gen-wf",
+                &json!({
+                    "workflowRunId": "c14-run-gen",
+                    "initialState": { "payload": "CURRENT_GEN_OK" }
+                }),
+            )
+            .expect("start run");
+        let hid_gen1 = started["outcome"]["pendingHandoff"]["handoffId"]
+            .as_str()
+            .expect("hid_gen1")
+            .to_string();
+
+        let now = now_millis();
+        let hid_gen2 = "hoff_gen2".to_string();
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) VALUES (?1,'c14-run-gen',0,2,'ask_owner',?2,'{}',?3,'dispatched',NULL,NULL,?4,?4)",
+                params![hid_gen2, sha256_lower_hex(b"gen2"), now + 60_000, now],
+            )?;
+            Ok(())
+        })
+        .expect("insert gen2 without superseding gen1");
+
+        let err_old = db
+            .complete_workflow_handoff_and_advance(
+                "c14-run-gen",
+                &hid_gen1,
+                &json!({ "approved": true }),
+            )
+            .expect_err("previous generation must be blocked");
+        assert!(
+            matches!(
+                err_old,
+                DbError::Conflict {
+                    code: "handoff_stale_generation",
+                    ..
+                }
+            ),
+            "unexpected err: {err_old:?}"
+        );
+        assert!(!effect_file.exists());
+
+        let err_mismatch = db
+            .complete_workflow_handoff_and_advance(
+                "c14-run-gen",
+                &hid_gen2,
+                &json!({ "approved": true, "generation": 1 }),
+            )
+            .expect_err("mismatched generation must be blocked");
+        assert!(
+            matches!(
+                err_mismatch,
+                DbError::Conflict {
+                    code: "handoff_stale_generation",
+                    ..
+                }
+            ),
+            "unexpected err: {err_mismatch:?}"
+        );
+        assert!(!effect_file.exists());
+
+        let advanced = db
+            .complete_workflow_handoff_and_advance(
+                "c14-run-gen",
+                &hid_gen2,
+                &json!({ "approved": true, "generation": 2 }),
+            )
+            .expect("current generation must advance");
+        assert_eq!(advanced["workflowRun"]["status"], "WAITING_HANDOFF");
+        assert_eq!(advanced["workflowRun"]["currentStepIndex"], 2);
+        assert_eq!(advanced["workflowRun"]["completedSteps"], 2);
+        assert_eq!(
+            fs::read_to_string(&effect_file).expect("read effect"),
+            "CURRENT_GEN_OK"
+        );
+
+        let err_replay = db
+            .complete_workflow_handoff_and_advance(
+                "c14-run-gen",
+                &hid_gen2,
+                &json!({ "approved": true, "generation": 2 }),
+            )
+            .expect_err("replay of consumed handoff must fail");
+        assert!(
+            matches!(
+                err_replay,
+                DbError::Conflict {
+                    code: "handoff_already_completed",
+                    ..
+                }
+            ),
+            "unexpected err: {err_replay:?}"
+        );
+
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) VALUES ('hoff_stale_step','c14-run-gen',0,3,'ask_owner',?1,'{}',?2,'dispatched',NULL,NULL,?3,?3)",
+                params![sha256_lower_hex(b"stale_step"), now + 60_000, now],
+            )?;
+            Ok(())
+        })
+        .expect("insert stale step handoff");
+        let err_step = db
+            .complete_workflow_handoff_and_advance(
+                "c14-run-gen",
+                "hoff_stale_step",
+                &json!({ "approved": true }),
+            )
+            .expect_err("stale step handoff must fail");
+        assert!(
+            matches!(
+                err_step,
+                DbError::Conflict {
+                    code: "handoff_stale_step",
+                    ..
+                }
+            ),
+            "unexpected err: {err_step:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn expired_needs_you_and_revoked_policy_epoch_blocked_with_zero_side_effects() {
+        let (root, db) = open_test_db("revoked-expired");
+        let effect_file = root
+            .join("data")
+            .join("bots")
+            .join("c14-sec-bot")
+            .join("workspace")
+            .join("sec.txt");
+        seed_bot_and_workflow(&db, "c14-sec-bot", "c14-sec-wf", "sec.txt");
+
+        let s_exp = db
+            .start_bot_workflow_run(
+                "c14-sec-bot",
+                "c14-sec-wf",
+                &json!({ "workflowRunId": "c14-exp", "initialState": { "payload": "NO" } }),
+            )
+            .expect("start exp");
+        let hid_exp = s_exp["outcome"]["pendingHandoff"]["handoffId"]
+            .as_str()
+            .expect("hid_exp")
+            .to_string();
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE workflow_handoffs SET deadline_at=1 WHERE handoff_id=?1",
+                [&hid_exp],
+            )?;
+            Ok(())
+        })
+        .expect("expire handoff");
+        let err_exp = db
+            .complete_workflow_handoff_and_advance(
+                "c14-exp",
+                &hid_exp,
+                &json!({ "approved": true }),
+            )
+            .expect_err("expired handoff must fail");
+        assert!(
+            matches!(
+                err_exp,
+                DbError::Conflict {
+                    code: "handoff_expired",
+                    ..
+                }
+            ),
+            "unexpected err: {err_exp:?}"
+        );
+        assert!(!effect_file.exists());
+
+        let s_ny = db
+            .start_bot_workflow_run(
+                "c14-sec-bot",
+                "c14-sec-wf",
+                &json!({ "workflowRunId": "c14-ny", "initialState": { "payload": "NO" } }),
+            )
+            .expect("start ny");
+        let hid_ny = s_ny["outcome"]["pendingHandoff"]["handoffId"]
+            .as_str()
+            .expect("hid_ny")
+            .to_string();
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE workflow_runs SET status='NEEDS_YOU' WHERE workflow_run_id='c14-ny'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("set NEEDS_YOU");
+        let err_ny = db
+            .complete_workflow_handoff_and_advance("c14-ny", &hid_ny, &json!({ "approved": true }))
+            .expect_err("NEEDS_YOU run must fail");
+        assert!(
+            matches!(
+                err_ny,
+                DbError::Conflict {
+                    code: "workflow_run_not_waiting_handoff",
+                    ..
+                }
+            ),
+            "unexpected err: {err_ny:?}"
+        );
+        assert!(!effect_file.exists());
+
+        let s_ep = db
+            .start_bot_workflow_run(
+                "c14-sec-bot",
+                "c14-sec-wf",
+                &json!({ "workflowRunId": "c14-ep", "initialState": { "payload": "NO" } }),
+            )
+            .expect("start ep");
+        let hid_ep = s_ep["outcome"]["pendingHandoff"]["handoffId"]
+            .as_str()
+            .expect("hid_ep")
+            .to_string();
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE bots SET policy_epoch=policy_epoch+1 WHERE bot_id='c14-sec-bot'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("bump policy_epoch");
+        let err_ep = db
+            .complete_workflow_handoff_and_advance("c14-ep", &hid_ep, &json!({ "approved": true }))
+            .expect_err("stale policy_epoch must fail");
+        assert!(
+            matches!(
+                err_ep,
+                DbError::Conflict {
+                    code: "stale_policy_epoch",
+                    ..
+                }
+            ),
+            "unexpected err: {err_ep:?}"
+        );
+        assert!(!effect_file.exists());
         let _ = fs::remove_dir_all(&root);
     }
 }
