@@ -7,6 +7,7 @@ pub mod agy_usage_probe;
 pub mod claude;
 pub mod claude_isolation;
 pub mod codex;
+pub mod contract;
 pub mod drivers;
 pub mod live_progress;
 

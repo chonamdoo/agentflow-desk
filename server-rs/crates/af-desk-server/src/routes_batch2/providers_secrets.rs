@@ -791,6 +791,80 @@ pub async fn handle(
         }
     }
 
+    if path == "/providers/contracts" && *method == Method::GET {
+        let disabled_list = read_disabled_providers(ctx.data_dir);
+        let contracts: Vec<Value> = crate::providers::contract::all_registered_provider_contracts()
+            .into_iter()
+            .map(|spec| {
+                let disabled = is_provider_disabled(spec.id, &disabled_list);
+                let class_str = match spec.class {
+                    crate::providers::contract::ProviderClass::OfficialCli => "official_cli",
+                    crate::providers::contract::ProviderClass::LocalHttp => "local_http",
+                    crate::providers::contract::ProviderClass::ExternalHttp => "external_http",
+                    crate::providers::contract::ProviderClass::ExternalBridge => "external_bridge",
+                };
+                let read_only_ok = SupportedProvider::from_id(spec.id)
+                    .ok()
+                    .is_some_and(|p| crate::providers::read_only_supported(Some(ctx.data_dir), p));
+                json!({
+                    "id": spec.id,
+                    "aliases": spec.aliases,
+                    "class": class_str,
+                    "enabled": !disabled,
+                    "disabled": disabled,
+                    "supportsChatTurns": spec.supports_chat_turns,
+                    "readOnlySupported": read_only_ok,
+                    "auth": {
+                        "allowsCliLogin": spec.auth.allows_cli_login,
+                        "allowsApiKey": spec.auth.allows_api_key,
+                        "allowsUnauthenticatedLocal": spec.auth.allows_unauthenticated_local,
+                        "allowsCredentialForwarding": spec.auth.allows_credential_forwarding,
+                        "requiresTlsForRemoteCredentials": spec.auth.requires_tls_for_remote_credentials,
+                        "forbidsTcpOnlyProbe": spec.auth.forbids_tcp_only_probe,
+                    },
+                    "modelEffort": {
+                        "supportsReasoningEffort": spec.model_effort.supports_reasoning_effort,
+                        "forbidsImplicitSubstitution": spec.model_effort.forbids_implicit_substitution,
+                    },
+                    "context": {
+                        "supportsCompactionReporting": spec.context.supports_compaction_reporting,
+                        "supportsResponseStylePresets": spec.context.supports_response_style_presets,
+                        "unknownUsageDistinctFromZero": spec.context.unknown_usage_distinct_from_zero,
+                    },
+                    "events": {
+                        "supportsTurnStream": spec.events.supports_turn_stream,
+                        "forbidsCompletionSpoofing": spec.events.forbids_completion_spoofing,
+                    },
+                    "checklist": {
+                        "liveTodoStream": spec.checklist.live_todo_stream.is_supported(),
+                        "checklistIsCompletionTruth": spec.checklist.checklist_is_completion_truth,
+                    },
+                    "delegation": {
+                        "afCodingDelegation": spec.delegation.af_coding_delegation,
+                        "liveSubagentStream": spec.delegation.live_subagent_stream.is_supported(),
+                        "parentOwnershipEnforced": spec.delegation.parent_ownership_enforced,
+                        "childCannotEscalateParent": spec.delegation.child_cannot_escalate_parent,
+                    },
+                    "cancelRecovery": {
+                        "supportsTurnCancel": spec.cancel_recovery.supports_turn_cancel,
+                        "supportsIsolatedResume": spec.cancel_recovery.supports_isolated_resume,
+                        "disabledProviderForbidsResume": spec.cancel_recovery.disabled_provider_forbids_resume,
+                    },
+                    "usage": {
+                        "unknownDistinctFromZero": spec.usage.unknown_distinct_from_zero,
+                        "deduplicatesReplayedEvents": spec.usage.deduplicates_replayed_events,
+                    },
+                })
+            })
+            .collect();
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "contracts": contracts }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
     if path == "/providers" && *method == Method::GET {
         let disabled_list = read_disabled_providers(ctx.data_dir);
         let providers: Vec<Value> = KNOWN_PROVIDER_IDS
@@ -2279,7 +2353,17 @@ fn build_endpoint_probe_path(provider_kind: &str, url: &Url) -> String {
     }
 }
 
-async fn probe_http_endpoint_account(
+pub async fn probe_http_endpoint_auth_state(
+    provider_kind: &str,
+    auth_mode: &str,
+    raw_endpoint: Option<&str>,
+    api_key: Option<&str>,
+) -> (String, Option<String>) {
+    let snap = probe_http_endpoint_account(provider_kind, auth_mode, raw_endpoint, api_key).await;
+    (snap.auth_state, snap.error_message)
+}
+
+pub(crate) async fn probe_http_endpoint_account(
     provider_kind: &str,
     auth_mode: &str,
     raw_endpoint: Option<&str>,
@@ -2306,34 +2390,128 @@ async fn probe_http_endpoint_account(
         return AccountProbeSnapshot::error("엔드포인트 포트를 확인할 수 없습니다".to_string());
     };
     let host_owned = host.trim_matches(['[', ']']).to_string();
+    let key_owned = api_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
 
+    if auth_mode == "api_key" && key_owned.is_none() {
+        return AccountProbeSnapshot {
+            auth_state: "missing_key".to_string(),
+            account_email: None,
+            login_expires_at: None,
+            last_checked_at: now_iso(),
+            error_message: Some("API 키가 설정되지 않았습니다".to_string()),
+            quota_status: None,
+        };
+    }
+
+    if crate::providers::contract::validate_http_endpoint_credential_policy(
+        provider_kind,
+        scheme,
+        &host_owned,
+        key_owned.is_some(),
+    )
+    .is_err()
+    {
+        return AccountProbeSnapshot::error(
+            "원격 HTTP 엔드포인트에는 인증 정보를 평문 전송할 수 없습니다. HTTPS를 사용하세요"
+                .to_string(),
+        );
+    }
+
+    let target_path = build_endpoint_probe_path(provider_kind, &url);
     if scheme == "https" {
-        return match tokio::time::timeout(
-            HTTP_PROBE_TIMEOUT,
-            TcpStream::connect((host_owned.as_str(), port)),
-        )
-        .await
-        {
-            Ok(Ok(_)) => AccountProbeSnapshot::ready(None),
-            Ok(Err(err)) => AccountProbeSnapshot::error(redact_sensitive_text(&format!(
-                "엔드포인트 연결 실패: {err}"
-            ))),
+        let mut probe_url = url.clone();
+        probe_url.set_path(&target_path);
+        probe_url.set_query(None);
+        probe_url.set_fragment(None);
+        let url_str = probe_url.as_str().to_string();
+        let probe_res = tokio::time::timeout(HTTP_PROBE_TIMEOUT, async {
+            let mut cmd = tokio::process::Command::new("curl");
+            cmd.args([
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "3",
+                "--proto",
+                "=https",
+                "--max-redirs",
+                "0",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{http_code}",
+            ]);
+            if key_owned.is_some() {
+                cmd.args(["-K", "-"]);
+            }
+            cmd.arg(&url_str);
+            cmd.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = cmd
+                .spawn()
+                .map_err(|err| format!("HTTPS 프로브 실행 실패: {err}"))?;
+            if let Some(ref key) = key_owned
+                && let Some(mut stdin) = child.stdin.take()
+            {
+                use tokio::io::AsyncWriteExt;
+                let header_line = format!("header = \"Authorization: Bearer {key}\"\n");
+                let _ = stdin.write_all(header_line.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+            let out = child
+                .wait_with_output()
+                .await
+                .map_err(|err| format!("HTTPS 프로브 응답 실패: {err}"))?;
+            let code_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let code = code_str.parse::<u16>().unwrap_or(0);
+            if !out.status.success() || code == 0 {
+                let err_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if err_msg.is_empty() {
+                    "HTTPS 엔드포인트 검증에 실패했습니다".to_string()
+                } else {
+                    format!("HTTPS 엔드포인트 검증 실패: {err_msg}")
+                });
+            }
+            StatusCode::from_u16(code).map_err(|_| format!("잘못된 HTTP 상태 코드: {code}"))
+        })
+        .await;
+        return match probe_res {
+            Ok(Ok(status)) if status.is_success() => AccountProbeSnapshot::ready(None),
+            Ok(Ok(status))
+                if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN =>
+            {
+                if auth_mode == "api_key" {
+                    AccountProbeSnapshot::error(format!(
+                        "엔드포인트 인증 실패 (HTTP {})",
+                        status.as_u16()
+                    ))
+                } else {
+                    AccountProbeSnapshot::needs_login(
+                        None,
+                        None,
+                        format!("엔드포인트 인증이 필요합니다 (HTTP {})", status.as_u16()),
+                    )
+                }
+            }
+            Ok(Ok(status)) => AccountProbeSnapshot::error(format!(
+                "엔드포인트 응답 오류 (HTTP {})",
+                status.as_u16()
+            )),
+            Ok(Err(msg)) => AccountProbeSnapshot::error(redact_sensitive_text(&msg)),
             Err(_) => {
                 AccountProbeSnapshot::error("엔드포인트 연결 시간이 초과되었습니다".to_string())
             }
         };
     }
 
-    let target_path = build_endpoint_probe_path(provider_kind, &url);
     let host_header = if url.port().is_some() {
         format!("{host}:{port}")
     } else {
         host.to_string()
     };
-    let key_owned = api_key
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
 
     let probe_res = tokio::time::timeout(HTTP_PROBE_TIMEOUT, async {
         let stream = TcpStream::connect((host_owned.as_str(), port))
