@@ -31,6 +31,7 @@ class ComposerFocusRingRealServerE2eTest {
 
         ActivityScenario.launch<MainActivity>(launchIntent).use {
             val pairingLabels = listOf(
+                "주소가 같습니다",
                 "코드가 같습니다",
                 "호스트 확인하고 연결",
                 "이 권한으로 연결",
