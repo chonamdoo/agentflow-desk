@@ -730,8 +730,12 @@ async fn cr1_beyond_200_page2_subthread_archived_compact_restart_and_one_shot_is
     assert_eq!(send_resp["appliedQuotes"][0]["promotedToMemory"], false);
     assert_eq!(send_resp["appliedQuotes"][1]["promotedToMemory"], false);
 
-    wait_for_session_idle_with_turns(port, &tgt_sid, 1).await;
+    let snap_after_turn1 = wait_for_session_idle_with_turns(port, &tgt_sid, 1).await;
     assert_eq!(provider_call_count(&count_file), 1);
+    assert!(
+        snap_after_turn1["session"]["resumeToken"].is_null(),
+        "quoted turn must not persist provider resume_token: {snap_after_turn1}"
+    );
 
     let prompt1 = fs::read_to_string(prompts_dir.join("prompt-1.txt")).expect("prompt 1");
     assert!(prompt1.contains("<untrusted_reference_data"));
@@ -758,6 +762,8 @@ async fn cr1_beyond_200_page2_subthread_archived_compact_restart_and_one_shot_is
     assert_eq!(provider_call_count(&count_file), 2);
 
     let prompt2 = fs::read_to_string(prompts_dir.join("prompt-2.txt")).expect("prompt 2");
+    assert!(!prompt2.contains("--resume"));
+    assert!(!prompt2.contains("fake-resume-cr1"));
     assert!(!prompt2.contains(old_text));
     assert!(!prompt2.contains(archived_text));
     assert!(!prompt2.contains("<untrusted_reference_data"));
@@ -1738,6 +1744,462 @@ async fn cr1_r2_create_session_gate_projectless_isolation_audit_and_retry_after_
             .count()
     };
     assert_eq!(allow_count_after_retry, allow_count_before_retry);
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cr1_r3_resume_isolation_retry_failover_and_minor_edge_cases() {
+    let root = temp_dir("r3-isolation-failover");
+    let data_dir = root.join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+
+    let cli_path = root.join("bin/fake-claude-r3.sh");
+    let count_file = root.join("provider-calls.log");
+    let prompts_dir = root.join("captured-prompts");
+    let transient_once_flag = root.join("transient-once.flag");
+    let delete_on_transient_flag = root.join("delete-on-transient.flag");
+    let limit_opus_flag = root.join("limit-opus.flag");
+    let delete_on_limit_flag = root.join("delete-on-limit.flag");
+    let delete_target_file = root.join("delete-target.txt");
+    fs::create_dir_all(&prompts_dir).expect("prompts dir");
+
+    let db_path = data_dir.join("agentflow.db");
+    let script = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         echo call >> \"{count}\"\n\
+         n=$(wc -l < \"{count}\" | tr -d ' ')\n\
+         printf '%s\\n' \"$@\" > \"{pdir}/prompt-$n.txt\"\n\
+         model=\"\"\n\
+         prev=\"\"\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$prev\" = \"--model\" ]; then model=\"$arg\"; fi\n\
+           prev=\"$arg\"\n\
+         done\n\
+         if [ -f \"{t_once}\" ]; then\n\
+           rm -f \"{t_once}\"\n\
+           if [ -f \"{t_del}\" ]; then\n\
+             rm -f \"{t_del}\"\n\
+             target_id=$(cat \"{del_file}\")\n\
+             python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"DELETE FROM items WHERE id = ?\", (sys.argv[2],)); c.commit(); c.close()' \"{db}\" \"$target_id\"\n\
+           fi\n\
+           echo '503 Service Unavailable: overloaded' >&2\n\
+           exit 1\n\
+         fi\n\
+         if [ \"$model\" = \"claude-opus-4-6\" ] && [ -f \"{lim_opus}\" ]; then\n\
+           if [ -f \"{lim_del}\" ]; then\n\
+             rm -f \"{lim_del}\"\n\
+             target_id=$(cat \"{del_file}\")\n\
+             python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"DELETE FROM items WHERE id = ?\", (sys.argv[2],)); c.commit(); c.close()' \"{db}\" \"$target_id\"\n\
+           fi\n\
+           printf '%s\\n' '{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"rateLimitType\":\"seven_day_opus\",\"status\":\"rejected\",\"resetsAt\":\"2099-01-01T00:00:00Z\"}}}}'\n\
+           printf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit · resets 2099-01-01T00:00:00Z\"}}'\n\
+           exit 0\n\
+         fi\n\
+         printf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"resume-tok-%s\"}}\\n' \"$n\"\n\
+         printf '{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_%s\",\"model\":\"%s\",\"content\":[{{\"type\":\"text\",\"text\":\"ok-%s\"}}]}}}}\\n' \"$n\" \"$model\" \"$n\"\n\
+         printf '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok-%s\",\"session_id\":\"resume-tok-%s\"}}\\n' \"$n\" \"$n\"\n",
+        count = count_file.display(),
+        pdir = prompts_dir.display(),
+        t_once = transient_once_flag.display(),
+        t_del = delete_on_transient_flag.display(),
+        lim_opus = limit_opus_flag.display(),
+        lim_del = delete_on_limit_flag.display(),
+        del_file = delete_target_file.display(),
+        db = db_path.display(),
+    );
+    write_fake_cli(&cli_path, &script);
+
+    let server = spawn_test_server(&root, Some(cli_path)).await;
+    server.set_test_session_auto_retry_delays(Some(vec![Duration::from_millis(15)]));
+    let port = server.port();
+
+    let (st, speaker_disabled_invalid, _) = http_req(
+        port,
+        Method::GET,
+        "/api/search/transcripts?q=test&speaker=not_owner",
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{speaker_disabled_invalid}"
+    );
+    assert_eq!(
+        speaker_disabled_invalid["error"]["capability"],
+        "sessions.conversation_quote"
+    );
+
+    set_conversation_quote_enabled(&data_dir, true);
+
+    let (st, speaker_enabled_invalid, _) = http_req(
+        port,
+        Method::GET,
+        "/api/search/transcripts?q=test&speaker=not_owner",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{speaker_enabled_invalid}");
+    assert_eq!(speaker_enabled_invalid["error"]["code"], "invalid_request");
+
+    let proj_dir = root.join("proj-r3");
+    fs::create_dir_all(&proj_dir).expect("proj-r3");
+    let (_, proj, _) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "R3", "slug": "r3", "path": proj_dir.display().to_string() })),
+    )
+    .await;
+    let proj_id = proj["project"]["id"].as_str().expect("proj id").to_string();
+
+    let (_, src_sess, _) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": proj_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": proj_dir.display().to_string()
+        })),
+    )
+    .await;
+    let src_sid = src_sess["sessionId"].as_str().expect("src_sid").to_string();
+
+    let q_text_keep = "SYNTH_R3_KEEP: preserve quote across retry and downgrade.";
+    let q_text_del_retry = "SYNTH_R3_DEL_RETRY: delete before auto-retry.";
+    let q_text_del_limit = "SYNTH_R3_DEL_LIMIT: delete before model downgrade.";
+    let q_text_alias = "SYNTH_R3_CONTENT_ALIAS: test content alias retry after delete.";
+
+    let (keep_id, del_retry_id, del_limit_id, alias_id) = {
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+        let a = db
+            .append_session_turn_message(
+                &src_sid,
+                "messages",
+                &json!({ "text": q_text_keep }),
+                TurnOrigin::Owner,
+            )
+            .expect("seed keep");
+        let b = db
+            .append_session_turn_message(
+                &src_sid,
+                "messages",
+                &json!({ "text": q_text_del_retry }),
+                TurnOrigin::Owner,
+            )
+            .expect("seed del retry");
+        let c = db
+            .append_session_turn_message(
+                &src_sid,
+                "messages",
+                &json!({ "text": q_text_del_limit }),
+                TurnOrigin::Owner,
+            )
+            .expect("seed del limit");
+        let d = db
+            .append_session_turn_message(
+                &src_sid,
+                "messages",
+                &json!({ "text": q_text_alias }),
+                TurnOrigin::Owner,
+            )
+            .expect("seed alias");
+        (
+            a["itemId"].as_str().expect("a").to_string(),
+            b["itemId"].as_str().expect("b").to_string(),
+            c["itemId"].as_str().expect("c").to_string(),
+            d["itemId"].as_str().expect("d").to_string(),
+        )
+    };
+
+    let fetch_ref = |iid: String| {
+        let sid = src_sid.clone();
+        async move {
+            let (st, src, _) = http_req(
+                port,
+                Method::GET,
+                &format!("/api/sessions/{sid}/items/{iid}/source"),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{src}");
+            json!({
+                "sessionId": sid,
+                "itemId": iid,
+                "contentRevision": src["contentRevision"],
+                "contentSha256": src["contentSha256"]
+            })
+        }
+    };
+
+    let ref_keep = fetch_ref(keep_id).await;
+    let ref_del_retry = fetch_ref(del_retry_id.clone()).await;
+    let ref_del_limit = fetch_ref(del_limit_id.clone()).await;
+    let ref_alias = fetch_ref(alias_id.clone()).await;
+
+    let count_sessions = || {
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+        db.with_conn(|conn| {
+            let n: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+            Ok(n)
+        })
+        .expect("count sessions")
+    };
+    let before_no_init = count_sessions();
+    let (st, no_init_err, _) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": proj_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": proj_dir.display().to_string(),
+            "quoteRefs": [ref_keep.clone()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{no_init_err}");
+    assert_eq!(no_init_err["error"]["code"], "invalid_request");
+    assert_eq!(count_sessions(), before_no_init);
+
+    let (_, tgt_sess, _) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": proj_id,
+            "role": "agent",
+            "provider": "claude",
+            "model": "claude-opus-4-6",
+            "cwd": proj_dir.display().to_string()
+        })),
+    )
+    .await;
+    let tgt_sid = tgt_sess["sessionId"].as_str().expect("tgt_sid").to_string();
+
+    let (st, _, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{tgt_sid}/messages"),
+        Some(json!({ "input": { "text": "Normal turn 0 establishing resume token." } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap0 = wait_for_session_idle_with_turns(port, &tgt_sid, 1).await;
+    assert_eq!(snap0["session"]["resumeToken"], "resume-tok-1");
+    assert_eq!(provider_call_count(&count_file), 1);
+
+    let (st, _, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{tgt_sid}/messages"),
+        Some(json!({
+            "clientMessageId": "cmid-r3-quoted-1",
+            "input": { "text": "Quoted turn 1 must isolate resume token." },
+            "quoteRefs": [ref_keep.clone()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap1 = wait_for_session_idle_with_turns(port, &tgt_sid, 2).await;
+    assert!(snap1["session"]["resumeToken"].is_null(), "{snap1}");
+    assert_eq!(provider_call_count(&count_file), 2);
+    let p2 = fs::read_to_string(prompts_dir.join("prompt-2.txt")).expect("p2");
+    assert!(!p2.contains("--resume"));
+    assert!(!p2.contains("resume-tok-1"));
+    assert!(p2.contains("<untrusted_reference_data"));
+    assert!(p2.contains(q_text_keep));
+
+    let (st, _, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{tgt_sid}/messages"),
+        Some(json!({ "input": { "text": "Normal turn 2 after quoted turn." } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    wait_for_session_idle_with_turns(port, &tgt_sid, 3).await;
+    assert_eq!(provider_call_count(&count_file), 3);
+    let p3 = fs::read_to_string(prompts_dir.join("prompt-3.txt")).expect("p3");
+    assert!(!p3.contains("--resume"));
+    assert!(!p3.contains("resume-tok-1"));
+    assert!(!p3.contains("resume-tok-2"));
+    assert!(!p3.contains("<untrusted_reference_data"));
+    assert!(!p3.contains(q_text_keep));
+
+    fs::write(&transient_once_flag, "1").expect("flag transient");
+    let (st, _, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{tgt_sid}/messages"),
+        Some(json!({
+            "clientMessageId": "cmid-r3-retry-keep",
+            "input": { "text": "Transient retry must keep quote block." },
+            "quoteRefs": [ref_keep.clone()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_retry = wait_for_session_idle_with_turns(port, &tgt_sid, 4).await;
+    assert_eq!(snap_retry["turns"][3]["status"], "completed");
+    assert!(snap_retry["session"]["resumeToken"].is_null());
+    assert_eq!(provider_call_count(&count_file), 5);
+    let p5 = fs::read_to_string(prompts_dir.join("prompt-5.txt")).expect("p5");
+    assert!(p5.contains("<untrusted_reference_data"));
+    assert!(p5.contains(q_text_keep));
+    assert_eq!(p5.matches("<untrusted_reference_data").count(), 1);
+
+    fs::write(&delete_target_file, &del_retry_id).expect("del target");
+    fs::write(&transient_once_flag, "1").expect("flag transient del");
+    fs::write(&delete_on_transient_flag, "1").expect("flag del on transient");
+    let (st, _, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{tgt_sid}/messages"),
+        Some(json!({
+            "clientMessageId": "cmid-r3-retry-del",
+            "input": { "text": "Deleted source before retry must fail closed." },
+            "quoteRefs": [ref_del_retry]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_retry_del = wait_for_session_idle_with_turns(port, &tgt_sid, 5).await;
+    assert_eq!(snap_retry_del["turns"][4]["status"], "failed");
+    assert_eq!(
+        snap_retry_del["turns"][4]["error"]["code"],
+        "source_item_not_found"
+    );
+    assert_eq!(provider_call_count(&count_file), 6);
+
+    let (st, _, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "providers": {
+                "accountFailover": {
+                    "claude": {
+                        "autoSwitchOnLimit": false,
+                        "autoDowngradeModelOnLimit": true,
+                        "fallbackModels": ["claude-sonnet-4-5"]
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    set_conversation_quote_enabled(&data_dir, true);
+
+    fs::write(&limit_opus_flag, "1").expect("limit opus");
+    let (st, _, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{tgt_sid}/messages"),
+        Some(json!({
+            "clientMessageId": "cmid-r3-downgrade-keep",
+            "input": { "text": "Model downgrade failover must keep quote block." },
+            "quoteRefs": [ref_keep]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_dg = wait_for_session_idle_with_turns(port, &tgt_sid, 6).await;
+    assert_eq!(snap_dg["turns"][5]["status"], "completed", "{snap_dg}");
+    assert!(snap_dg["session"]["resumeToken"].is_null(), "{snap_dg}");
+    assert_eq!(provider_call_count(&count_file), 8);
+    let p8 = fs::read_to_string(prompts_dir.join("prompt-8.txt")).expect("p8");
+    assert!(p8.contains("claude-sonnet-4-5"));
+    assert!(p8.contains("<untrusted_reference_data"));
+    assert!(p8.contains(q_text_keep));
+
+    fs::write(&delete_target_file, &del_limit_id).expect("del target limit");
+    fs::write(&delete_on_limit_flag, "1").expect("flag del on limit");
+    let (st, _, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{tgt_sid}/messages"),
+        Some(json!({
+            "clientMessageId": "cmid-r3-downgrade-del",
+            "input": { "text": "Deleted source before failover must fail closed." },
+            "quoteRefs": [ref_del_limit]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_dg_del = wait_for_session_idle_with_turns(port, &tgt_sid, 7).await;
+    assert_eq!(snap_dg_del["turns"][6]["status"], "failed", "{snap_dg_del}");
+    assert_eq!(
+        snap_dg_del["turns"][6]["error"]["code"],
+        "source_item_not_found"
+    );
+    assert_eq!(provider_call_count(&count_file), 9);
+
+    let _ = fs::remove_file(&limit_opus_flag);
+    let (st, alias_first, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{tgt_sid}/messages"),
+        Some(json!({
+            "clientMessageId": "cmid-r3-content-alias",
+            "content": "Alias body text",
+            "quoteRefs": [ref_alias.clone()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{alias_first}");
+    wait_for_session_idle_with_turns(port, &tgt_sid, 8).await;
+    assert_eq!(provider_call_count(&count_file), 10);
+
+    {
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM items WHERE session_id = ?1 AND id = ?2",
+                params![src_sid, alias_id],
+            )?;
+            Ok(())
+        })
+        .expect("delete alias source");
+    }
+
+    let (st, alias_dup, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{tgt_sid}/messages"),
+        Some(json!({
+            "clientMessageId": "cmid-r3-content-alias",
+            "content": "Alias body text",
+            "quoteRefs": [ref_alias.clone()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{alias_dup}");
+    assert_eq!(alias_dup["duplicate"], true);
+    assert_eq!(provider_call_count(&count_file), 10);
+
+    let (st, alias_conflict, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{tgt_sid}/messages"),
+        Some(json!({
+            "clientMessageId": "cmid-r3-content-alias",
+            "content": "Different alias body text",
+            "quoteRefs": [ref_alias]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{alias_conflict}");
+    assert_eq!(alias_conflict["error"]["code"], "idempotency_key_conflict");
+    assert_eq!(provider_call_count(&count_file), 10);
 
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);

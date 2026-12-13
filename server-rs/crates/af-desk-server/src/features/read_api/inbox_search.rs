@@ -128,6 +128,18 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         ) {
             return bad_request("Invalid role");
         }
+        let has_speaker = q.contains_key("speaker");
+        if has_speaker
+            && let crate::capability::State::Unavailable(reason) =
+                crate::capability::conversation_quote_state(&ctx.capability_probe)
+        {
+            return Some(crate::capability::unavailable_response(
+                crate::capability::Capability::SessionsConversationQuote,
+                reason,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         if !matches!(q.get("speaker").map(String::as_str), None | Some("owner")) {
             return bad_request("Invalid speaker");
         }

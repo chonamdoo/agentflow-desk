@@ -1470,6 +1470,7 @@ pub async fn handle(
                 &create_data_dir,
                 &create_actor,
                 create_project_id.as_deref(),
+                has_initial_turn,
                 &mut body_for_quotes,
             ) {
                 Ok(pending_audit) => Ok(Ok((body_for_quotes, pending_audit))),

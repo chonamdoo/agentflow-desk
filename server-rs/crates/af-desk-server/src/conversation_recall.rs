@@ -275,8 +275,9 @@ fn extract_optional_client_message_id(body: &Value) -> Option<String> {
 
 fn extract_incoming_message_text(body: &Value) -> &str {
     body.pointer("/input/text")
+        .or_else(|| body.get("text"))
+        .or_else(|| body.get("content"))
         .and_then(Value::as_str)
-        .or_else(|| body.get("text").and_then(Value::as_str))
         .unwrap_or_default()
 }
 
@@ -349,7 +350,10 @@ pub fn record_idempotency_conflict_deny_on_db(
 
 enum QuoteGateTarget<'a> {
     ExistingSession(&'a str),
-    NewSession { project_id: Option<&'a str> },
+    NewSession {
+        project_id: Option<&'a str>,
+        has_initial_turn: bool,
+    },
 }
 
 fn validate_and_prepare_quotes_inner(
@@ -451,6 +455,31 @@ fn validate_and_prepare_quotes_inner(
         recall_err
     })?;
 
+    if matches!(
+        target,
+        QuoteGateTarget::NewSession {
+            has_initial_turn: false,
+            ..
+        }
+    ) {
+        let mut entry = RecallAuditEntry::new(
+            actor,
+            "one_shot_quote",
+            "deny",
+            Some("invalid_request".to_string()),
+        );
+        entry.source_session_id = parsed_refs.first().map(|r| r.session_id.clone());
+        entry.source_item_id = parsed_refs.first().map(|r| r.item_id.clone());
+        entry.client_message_id = client_message_id;
+        record_audit_best_effort(db, &entry);
+        return Err(RecallError {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_request",
+            message: "quoteRefs requires an initial message text or attachment.".to_string(),
+            capability: None,
+        });
+    }
+
     let first_source_sid = parsed_refs.first().map(|r| r.session_id.clone());
     let first_source_iid = parsed_refs.first().map(|r| r.item_id.clone());
 
@@ -495,7 +524,7 @@ fn validate_and_prepare_quotes_inner(
         QuoteGateTarget::ExistingSession(sid) => {
             db.resolve_one_shot_quotes_for_session(sid, &parsed_refs)
         }
-        QuoteGateTarget::NewSession { project_id } => {
+        QuoteGateTarget::NewSession { project_id, .. } => {
             db.resolve_one_shot_quotes_for_scope(None, project_id, &parsed_refs)
         }
     }
@@ -561,6 +590,7 @@ pub fn validate_and_prepare_session_create_quotes_on_db(
     data_dir: &Path,
     actor: &str,
     target_project_id: Option<&str>,
+    has_initial_turn: bool,
     body: &mut Value,
 ) -> Result<Option<PendingRecallAllowAudit>, RecallError> {
     validate_and_prepare_quotes_inner(
@@ -569,6 +599,7 @@ pub fn validate_and_prepare_session_create_quotes_on_db(
         actor,
         QuoteGateTarget::NewSession {
             project_id: target_project_id,
+            has_initial_turn,
         },
         body,
     )
