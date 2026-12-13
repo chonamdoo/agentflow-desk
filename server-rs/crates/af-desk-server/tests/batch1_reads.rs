@@ -320,9 +320,91 @@ async fn batch1_serves_standalone_reads_static_web_and_containment_guards() {
     assert!(String::from_utf8_lossy(&body).contains("SPA"));
 
     check_search_scope(port, state.db.as_ref().expect("fixture db")).await;
+    check_transcript_windows(port, state.db.as_ref().expect("fixture db")).await;
 
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
+}
+
+async fn check_transcript_windows(port: u16, db: &af_desk_db::DeskDb) {
+    db.with_conn(|conn| {
+        conn.execute_batch(r#"
+            INSERT INTO threads (session_id,id,parent_thread_id,parent_item_id,created_at)
+            VALUES ('s1','child','th1','it1','now'),('s1','nested','child',NULL,'now');
+            INSERT INTO turns (session_id,id,thread_id,status,started_at)
+            SELECT 's1','tu2','th1',status,started_at FROM turns WHERE session_id='s1' AND id='tu1';
+            INSERT INTO turns (session_id,id,thread_id,status,started_at)
+            VALUES ('s1','tu3','th1','completed','2026-11-28T00:01:03Z'),
+                   ('s1','child-turn','child','completed','now'),('s1','nested-turn','nested','completed','now');
+            INSERT INTO items(session_id,id,thread_id,turn_id,position,kind,status,data,created_at,updated_at)
+            VALUES ('s1','bridge','child','child-turn',0,'subagent','completed','{"id":"bridge","kind":"subagent","childThreadId":"nested"}','now','now'),
+                   ('s1','deep','nested','nested-turn',0,'agent_message','completed','{"id":"deep","kind":"agent_message"}','now','now'),
+                   ('s1','latest','th1','tu3',50,'agent_message','completed','{"id":"latest","kind":"agent_message"}','now','now');
+        "#)?;
+        Ok(())
+    }).expect("seed transcript windows");
+    let snapshot = |sid: &'static str, query: &'static str| async move {
+        let path = format!("/api/sessions/{sid}/snapshot?turns=1{query}");
+        let (status, _, body) = send_get(port, &path, true).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+    };
+    for q in [
+        "&item=deep&countEarlier=false",
+        "&item=it1&countEarlier=false",
+    ] {
+        let page = snapshot("s1", q).await;
+        assert_eq!(page["earlierTurns"], 0);
+        assert_eq!(page["hasMoreTurns"], true);
+        assert_eq!(page["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(page["items"][0]["item"]["id"], "latest");
+        let focus = &page["focused"];
+        assert_eq!(focus["turns"].as_array().unwrap().len(), 3);
+        assert_eq!(focus["turns"][0]["id"], "tu1");
+        assert!(
+            focus["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["item"]["id"] == "deep")
+        );
+    }
+    for (session, q) in [
+        ("s1", "&item=latest"),
+        ("s2", "&item=deep"),
+        ("s1", "&item=missing"),
+    ] {
+        assert!(snapshot(session, q).await.get("focused").is_none());
+    }
+    let second = snapshot("s1", "&before=tu3").await;
+    assert_eq!(second["turns"][0]["id"], "tu2");
+    assert_eq!(second["earlierTurns"], 1);
+    let first = snapshot("s1", "&before=tu2").await;
+    assert_eq!(first["turns"][0]["id"], "tu1");
+    assert_eq!(first["hasMoreTurns"], false);
+    assert_eq!(
+        snapshot("s1", "&before=tu1").await["turns"],
+        serde_json::json!([])
+    );
+    for q in [
+        "turns=-1",
+        "turns=0",
+        "turns=501",
+        "turns=x",
+        "before=tu2",
+        "item=deep",
+        "turns=1&item=deep&before=tu2",
+        "turns=1&before=child-turn",
+        "turns=1&before=missing",
+        "countEarlier=null",
+    ] {
+        let path = format!("/api/sessions/s1/snapshot?{q}");
+        assert_eq!(
+            send_get(port, &path, true).await.0,
+            StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+    }
 }
 
 async fn check_search_scope(port: u16, db: &af_desk_db::DeskDb) {

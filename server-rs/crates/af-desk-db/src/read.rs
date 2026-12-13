@@ -14,10 +14,10 @@ use crate::models::{
     AutomationSpendRecord, EventRecord, InboxCounts, InboxItemRecord, ItemRecord, ProjectExecution,
     ProjectRecord, QueuedMessageRecord, RateLimitWindowRecord, RateLimitsResponse,
     ResumableSessionItem, RunnerRecord, SessionRecord, SessionSnapshotResponse, ThreadItemsPage,
-    ThreadRecord, TokenCountsSummary, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord,
-    UsageAutomationsSummary, UsageAveragesSummary, UsageBucket, UsageBudgetsResponse,
-    UsageProjectSummary, UsageQueryEcho, UsageReportResponse, UsageSeriesRecord,
-    UsageSessionRowRecord, UsageSessionSummary, UsageSettingsResponse,
+    ThreadRecord, TokenCountsSummary, TranscriptPage, TranscriptSearchHit,
+    TranscriptSearchResponse, TurnRecord, UsageAutomationsSummary, UsageAveragesSummary,
+    UsageBucket, UsageBudgetsResponse, UsageProjectSummary, UsageQueryEcho, UsageReportResponse,
+    UsageSeriesRecord, UsageSessionRowRecord, UsageSessionSummary, UsageSettingsResponse,
 };
 use crate::settings::{normalize_provider_id, read_usage_settings_json};
 
@@ -30,6 +30,13 @@ const HISTORY_PATCH_BYTES_MAX: usize = 16_384;
 pub(crate) const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at, no_comment_policy FROM projects";
 
 pub(crate) const SESSION_SELECT: &str = "SELECT id, project_id, role, parent_session_id, started_by, purpose, work_key, scope, progress, title, provider, account_id, model, effort, autonomy, plan_mode, checks, status, cwd, worktree_path, branch, base_branch, issue, pr, resume_token, runner_id, automation_run_id, root_thread_id, created_at, updated_at, ended_at, archived_at, worktree_removed_at, forked_from, start_meta, af_run, af_task, af_attempt, result, start_error, mcp_servers FROM sessions";
+
+pub struct SnapshotQuery<'a> {
+    pub turns: usize,
+    pub before: Option<&'a str>,
+    pub item: Option<&'a str>,
+    pub count_earlier: bool,
+}
 
 pub struct RecordedProviderSession {
     pub session_id: String,
@@ -753,8 +760,19 @@ impl DeskDb {
     pub fn session_snapshot(
         &self,
         session_id: &str,
-        turns_limit: Option<usize>,
+        query: Option<SnapshotQuery<'_>>,
     ) -> Result<SessionSnapshotResponse, DbError> {
+        if query.as_ref().is_some_and(|q| {
+            !(1..=500).contains(&q.turns)
+                || (q.before.is_some() && q.item.is_some())
+                || q.before.is_some_and(|v| v.trim().is_empty())
+                || q.item.is_some_and(|v| v.trim().is_empty())
+        }) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_query",
+                message: "Invalid transcript window".into(),
+            });
+        }
         self.with_conn(|conn| {
             let seq: i64 =
                 conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
@@ -781,7 +799,13 @@ impl DeskDb {
             let all_items = list_items_on_conn(conn, session_id)?;
             let work_items = crate::work_items::list_session_work_items_on_conn(conn, session_id)?;
 
-            let Some(limit) = turns_limit else {
+            let Some(SnapshotQuery {
+                turns: limit,
+                before,
+                item,
+                count_earlier,
+            }) = query
+            else {
                 return Ok(SessionSnapshotResponse {
                     seq,
                     session,
@@ -792,6 +816,7 @@ impl DeskDb {
                     work_items,
                     earlier_turns: 0,
                     has_more_turns: None,
+                    focused: None,
                 });
             };
 
@@ -802,6 +827,9 @@ impl DeskDb {
                     .map(|t| t.id.clone())
             });
             let Some(root_id) = root_id else {
+                if before.is_some() {
+                    return Err(invalid_turn_cursor());
+                }
                 return Ok(SessionSnapshotResponse {
                     seq,
                     session,
@@ -812,6 +840,7 @@ impl DeskDb {
                     work_items,
                     earlier_turns: 0,
                     has_more_turns: Some(false),
+                    focused: None,
                 });
             };
 
@@ -819,93 +848,41 @@ impl DeskDb {
                 .iter()
                 .filter(|t| t.thread_id == root_id)
                 .collect();
-            let total_root = root_turns.len();
-            let keep_count = limit.max(1).min(total_root);
-            let earlier_turns = (total_root - keep_count) as i64;
-            let has_more = total_root > keep_count;
-            let kept_root_turn_ids: HashSet<String> = root_turns[total_root - keep_count..]
+            let end = match before {
+                Some(id) => root_turns
+                    .iter()
+                    .position(|t| t.id == id)
+                    .ok_or_else(invalid_turn_cursor)?,
+                None => root_turns.len(),
+            };
+            let start = end.saturating_sub(limit);
+            let selected: HashSet<&str> = root_turns[start..end]
                 .iter()
-                .map(|t| t.id.clone())
+                .map(|t| t.id.as_str())
                 .collect();
-
-            let mut included_threads: HashSet<String> = HashSet::from([root_id.clone()]);
-            let mut included_items: Vec<ItemRecord> = all_items
-                .iter()
-                .filter(|it| it.thread_id == root_id && kept_root_turn_ids.contains(&it.turn_id))
-                .cloned()
-                .collect();
-            let mut frontier_item_ids: HashSet<String> = included_items
-                .iter()
-                .filter_map(|it| {
-                    it.item
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                })
-                .collect();
-
-            while !frontier_item_ids.is_empty() {
-                let mut next_threads = Vec::new();
-                for th in &threads {
-                    if !included_threads.contains(&th.id)
-                        && th
-                            .parent_item_id
-                            .as_ref()
-                            .is_some_and(|pid| frontier_item_ids.contains(pid))
-                    {
-                        next_threads.push(th.id.clone());
-                    }
-                }
-                for it in &included_items {
-                    if it.item.get("kind").and_then(Value::as_str) == Some("subagent")
-                        && let Some(cid) = it.item.get("childThreadId").and_then(Value::as_str)
-                        && !included_threads.contains(cid)
-                    {
-                        next_threads.push(cid.to_string());
-                    }
-                }
-                if next_threads.is_empty() {
-                    break;
-                }
-                for tid in &next_threads {
-                    included_threads.insert(tid.clone());
-                }
-                frontier_item_ids.clear();
-                for it in &all_items {
-                    if next_threads.contains(&it.thread_id) {
-                        if let Some(id) = it.item.get("id").and_then(Value::as_str) {
-                            frontier_item_ids.insert(id.to_string());
-                        }
-                        included_items.push(it.clone());
-                    }
-                }
-            }
-
-            let out_threads: Vec<ThreadRecord> = threads
-                .into_iter()
-                .filter(|t| included_threads.contains(&t.id))
-                .collect();
-            let out_turns: Vec<TurnRecord> = all_turns
-                .into_iter()
-                .filter(|t| {
-                    if t.thread_id == root_id {
-                        kept_root_turn_ids.contains(&t.id)
-                    } else {
-                        included_threads.contains(&t.thread_id)
-                    }
-                })
-                .collect();
+            let window = TranscriptWindow {
+                root: &root_id,
+                threads: &threads,
+                turns: &all_turns,
+                items: &all_items,
+            };
+            let focused = item
+                .and_then(|id| window.owning_turn(id))
+                .filter(|id| !selected.contains(id) && root_turns.iter().any(|t| t.id == *id))
+                .map(|id| window.page(|turn| turn == id));
+            let page = window.page(|turn| selected.contains(turn));
 
             Ok(SessionSnapshotResponse {
                 seq,
                 session,
                 project_archived,
-                threads: out_threads,
-                turns: out_turns,
-                items: included_items,
+                threads: page.threads,
+                turns: page.turns,
+                items: page.items,
                 work_items,
-                earlier_turns,
-                has_more_turns: Some(has_more),
+                earlier_turns: if count_earlier { start as i64 } else { 0 },
+                has_more_turns: Some(start != 0),
+                focused,
             })
         })
     }
@@ -2786,6 +2763,104 @@ fn list_threads_on_conn(conn: &Connection, session_id: &str) -> Result<Vec<Threa
         out.push(row?);
     }
     Ok(out)
+}
+
+fn invalid_turn_cursor() -> DbError {
+    DbError::InvalidInput {
+        code: "invalid_cursor",
+        message: "Expected a root turn from this session".into(),
+    }
+}
+
+struct TranscriptWindow<'a> {
+    root: &'a str,
+    threads: &'a [ThreadRecord],
+    turns: &'a [TurnRecord],
+    items: &'a [ItemRecord],
+}
+
+impl TranscriptWindow<'_> {
+    fn owning_turn(&self, id: &str) -> Option<&str> {
+        let lookup = |id: &str| {
+            self.items
+                .iter()
+                .find(|i| i.item["id"].as_str() == Some(id))
+        };
+        let mut item = lookup(id)?;
+        for _ in 0..self.threads.len() {
+            if item.thread_id == self.root {
+                return Some(&item.turn_id);
+            }
+            let child = self.threads.iter().find(|t| t.id == item.thread_id)?;
+            item = match child.parent_item_id.as_deref() {
+                Some(parent) => lookup(parent)?,
+                None => self.items.iter().find(|i| {
+                    i.item["kind"] == "subagent"
+                        && i.item["childThreadId"].as_str() == Some(&child.id)
+                })?,
+            };
+        }
+        None
+    }
+
+    fn page(&self, selected: impl Fn(&str) -> bool) -> TranscriptPage {
+        let mut included = HashSet::from([self.root]);
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+        for thread in self.threads {
+            if let Some(parent) = thread.parent_item_id.as_deref() {
+                children.entry(parent).or_default().push(&thread.id);
+            }
+        }
+        let mut by_thread: HashMap<&str, Vec<&ItemRecord>> = HashMap::new();
+        for item in self.items {
+            if item.thread_id != self.root || selected(&item.turn_id) {
+                by_thread.entry(&item.thread_id).or_default().push(item);
+            }
+        }
+        let mut pending = vec![self.root];
+        let mut items = Vec::new();
+        while let Some(thread) = pending.pop() {
+            for item in by_thread.remove(thread).into_iter().flatten() {
+                if let Some(id) = item.item["id"].as_str() {
+                    pending.extend(
+                        children
+                            .remove(id)
+                            .into_iter()
+                            .flatten()
+                            .filter(|id| included.insert(*id)),
+                    );
+                }
+                if item.item["kind"] == "subagent"
+                    && let Some(id) = item.item["childThreadId"].as_str()
+                    && included.insert(id)
+                {
+                    pending.push(id);
+                }
+                items.push(item.clone());
+            }
+        }
+        TranscriptPage {
+            threads: self
+                .threads
+                .iter()
+                .filter(|t| included.contains(t.id.as_str()))
+                .cloned()
+                .collect(),
+            turns: self
+                .turns
+                .iter()
+                .filter(|t| {
+                    if t.thread_id == self.root {
+                        selected(&t.id)
+                    } else {
+                        included.contains(t.thread_id.as_str())
+                    }
+                })
+                .cloned()
+                .collect(),
+            items,
+        }
+    }
 }
 
 fn list_turns_on_conn(conn: &Connection, session_id: &str) -> Result<Vec<TurnRecord>, DbError> {
