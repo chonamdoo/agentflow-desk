@@ -1617,6 +1617,58 @@ fn validate_compaction_settings_patch(patch: &Value) -> Result<(), DbError> {
     Ok(())
 }
 
+pub fn sync_compaction_fields(settings: &mut Value, source_patch: Option<&Value>) {
+    let patch_override: Option<Option<u8>> = source_patch.and_then(|patch| {
+        if let Some(comp) = patch.get("compaction") {
+            if comp.is_null() {
+                return Some(None);
+            }
+            if let Some(val) = comp.get("autoCompactThresholdPercent") {
+                return Some(
+                    val.as_i64()
+                        .filter(|v| (1..=100).contains(v))
+                        .map(|v| v as u8),
+                );
+            }
+        }
+        patch.get("autoCompactThresholdPercent").map(|val| {
+            val.as_i64()
+                .filter(|v| (1..=100).contains(v))
+                .map(|v| v as u8)
+        })
+    });
+    let Some(resolved_pct) = patch_override else {
+        return;
+    };
+    let Some(root) = settings.as_object_mut() else {
+        return;
+    };
+    match resolved_pct {
+        Some(pct) => {
+            root.insert("autoCompactThresholdPercent".to_string(), json!(pct));
+            if !root.get("compaction").is_some_and(Value::is_object) {
+                root.insert("compaction".to_string(), json!({}));
+            }
+            if let Some(comp_obj) = root.get_mut("compaction").and_then(Value::as_object_mut) {
+                comp_obj.insert("autoCompactThresholdPercent".to_string(), json!(pct));
+            }
+        }
+        None => {
+            root.remove("autoCompactThresholdPercent");
+            let remove_compaction =
+                if let Some(comp_obj) = root.get_mut("compaction").and_then(Value::as_object_mut) {
+                    comp_obj.remove("autoCompactThresholdPercent");
+                    comp_obj.is_empty()
+                } else {
+                    root.get("compaction").is_some_and(Value::is_null)
+                };
+            if remove_compaction {
+                root.remove("compaction");
+            }
+        }
+    }
+}
+
 pub fn read_global_auto_compact_threshold_percent(data_dir: Option<&Path>) -> Option<u8> {
     let dir = data_dir?;
     let settings = read_settings_json(dir);

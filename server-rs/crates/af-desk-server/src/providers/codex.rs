@@ -1057,7 +1057,14 @@ pub(crate) fn codex_assistant_message_text(val: &Value) -> Option<String> {
         .or_else(|| non_empty_trimmed(val.get("result")))
 }
 
-fn apply_codex_usage_object(usage: &Value, snapshot: &mut CliUsageSnapshot) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodexUsageApply {
+    Missing,
+    RetainedExisting,
+    Applied,
+}
+
+fn apply_codex_usage_object(usage: &Value, snapshot: &mut CliUsageSnapshot) -> CodexUsageApply {
     let raw_input_opt = json_i64(
         usage,
         &[
@@ -1108,7 +1115,7 @@ fn apply_codex_usage_object(usage: &Value, snapshot: &mut CliUsageSnapshot) -> b
         || reasoning_opt.is_some()
         || cache_write_opt.is_some();
     if !any_present {
-        return false;
+        return CodexUsageApply::Missing;
     }
     let raw_input = raw_input_opt.unwrap_or(0);
     let cached = cached_opt.unwrap_or(0);
@@ -1125,8 +1132,10 @@ fn apply_codex_usage_object(usage: &Value, snapshot: &mut CliUsageSnapshot) -> b
         snapshot.cache_read_tokens = cached;
         snapshot.cache_write_tokens = cache_write;
         snapshot.reasoning_tokens = reasoning;
+        CodexUsageApply::Applied
+    } else {
+        CodexUsageApply::RetainedExisting
     }
-    true
 }
 
 fn is_codex_token_count_event(val: &Value) -> bool {
@@ -1280,12 +1289,15 @@ pub(crate) fn ingest_codex_value(
             snapshot.reported_cost_usd = Some(cost);
         }
         if let Some(usage) = completed_usage {
-            let had_tokens_before = snapshot.has_tokens();
-            if apply_codex_usage_object(usage, snapshot) {
-                *saw_turn_completed = true;
-                if snapshot.has_tokens() || !had_tokens_before {
+            match apply_codex_usage_object(usage, snapshot) {
+                CodexUsageApply::Applied => {
+                    *saw_turn_completed = true;
                     snapshot.is_cumulative = true;
                 }
+                CodexUsageApply::RetainedExisting => {
+                    *saw_turn_completed = true;
+                }
+                CodexUsageApply::Missing => {}
             }
             return;
         }
@@ -1296,7 +1308,7 @@ pub(crate) fn ingest_codex_value(
     if (!*saw_turn_completed || !snapshot.has_tokens())
         && let Some((usage, is_cum)) = extract_codex_token_count_usage(val)
     {
-        if apply_codex_usage_object(usage, snapshot) {
+        if apply_codex_usage_object(usage, snapshot) == CodexUsageApply::Applied {
             snapshot.is_cumulative = is_cum;
         }
         return;
@@ -1308,7 +1320,7 @@ pub(crate) fn ingest_codex_value(
             .get("usage")
             .or_else(|| val.pointer("/result/usage"))
             .filter(|u| u.is_object())
-        && apply_codex_usage_object(usage, snapshot)
+        && apply_codex_usage_object(usage, snapshot) == CodexUsageApply::Applied
     {
         snapshot.is_cumulative = false;
     }

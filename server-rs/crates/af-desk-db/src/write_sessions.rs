@@ -1278,6 +1278,126 @@ pub(crate) fn normalize_forked_from_value(raw: &Value) -> Option<Value> {
     }
 }
 
+fn apply_session_compaction_fields(
+    map: &mut serde_json::Map<String, Value>,
+    input: &Value,
+) -> Result<(), DbError> {
+    let raw_threshold = input
+        .get("autoCompactThresholdPercent")
+        .or_else(|| input.get("compactionThresholdPercent"));
+    let raw_mode = input.get("autoCompactMode");
+    let validated_threshold: Option<Option<u8>> = if let Some(val) = raw_threshold {
+        if val.is_null() {
+            Some(None)
+        } else {
+            let Some(pct) = val.as_i64().filter(|v| (1..=100).contains(v)) else {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_compaction_threshold",
+                    message:
+                        "autoCompactThresholdPercent must be an integer between 1 and 100 or null"
+                            .to_string(),
+                });
+            };
+            Some(Some(pct as u8))
+        }
+    } else {
+        None
+    };
+    let validated_mode: Option<Option<&'static str>> = if let Some(val) = raw_mode {
+        if val.is_null() {
+            Some(None)
+        } else {
+            match val.as_str().map(str::trim) {
+                Some("inherit") => Some(Some("inherit")),
+                Some("provider") => Some(Some("provider")),
+                Some("custom") => Some(Some("custom")),
+                _ => {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_compaction_threshold",
+                        message:
+                            "autoCompactMode must be one of inherit, provider, custom, or null"
+                                .to_string(),
+                    });
+                }
+            }
+        }
+    } else {
+        None
+    };
+    if matches!(
+        validated_mode,
+        Some(Some("provider") | Some("inherit") | None)
+    ) && matches!(validated_threshold, Some(Some(_)))
+    {
+        return Err(DbError::InvalidInput {
+            code: "invalid_compaction_threshold",
+            message: "autoCompactThresholdPercent cannot be set unless autoCompactMode is custom or omitted".to_string(),
+        });
+    }
+    if matches!(validated_mode, Some(Some("custom"))) && matches!(validated_threshold, Some(None)) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_compaction_threshold",
+            message:
+                "autoCompactMode \"custom\" requires autoCompactThresholdPercent between 1 and 100"
+                    .to_string(),
+        });
+    }
+    if let Some(mode_opt) = validated_mode {
+        match mode_opt {
+            Some("provider") => {
+                map.insert(
+                    "autoCompactMode".to_string(),
+                    Value::String("provider".to_string()),
+                );
+                map.remove("autoCompactThresholdPercent");
+            }
+            Some("inherit") | None => {
+                map.remove("autoCompactMode");
+                map.remove("autoCompactThresholdPercent");
+            }
+            Some("custom") => {
+                map.insert(
+                    "autoCompactMode".to_string(),
+                    Value::String("custom".to_string()),
+                );
+            }
+            _ => {}
+        }
+    }
+    if let Some(pct_opt) = validated_threshold {
+        match pct_opt {
+            Some(pct) => {
+                map.insert(
+                    "autoCompactMode".to_string(),
+                    Value::String("custom".to_string()),
+                );
+                map.insert("autoCompactThresholdPercent".to_string(), json!(pct));
+            }
+            None => {
+                map.remove("autoCompactThresholdPercent");
+                if map.get("autoCompactMode").and_then(Value::as_str) != Some("provider") {
+                    map.remove("autoCompactMode");
+                }
+            }
+        }
+    }
+    if map.get("autoCompactMode").and_then(Value::as_str) == Some("custom") {
+        let has_valid_pct = map
+            .get("autoCompactThresholdPercent")
+            .and_then(Value::as_i64)
+            .is_some_and(|v| (1..=100).contains(&v));
+        if !has_valid_pct {
+            return Err(DbError::InvalidInput {
+                code: "invalid_compaction_threshold",
+                message:
+                    "autoCompactMode \"custom\" requires autoCompactThresholdPercent between 1 and 100"
+                        .to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn create_session_on_conn(
     tx: &Connection,
     input: &Value,
@@ -1462,6 +1582,33 @@ pub(crate) fn create_session_on_conn_with_data_dir(
                 "lens".to_string(),
                 Value::String(lens.as_wire_str().to_string()),
             );
+        }
+        start_meta_val = (!map.is_empty()).then_some(Value::Object(map));
+    }
+    let start_meta_has_compaction = start_meta_val
+        .as_ref()
+        .and_then(Value::as_object)
+        .is_some_and(|m| {
+            m.contains_key("autoCompactThresholdPercent")
+                || m.contains_key("compactionThresholdPercent")
+                || m.contains_key("autoCompactMode")
+        });
+    let input_has_compaction = input.get("autoCompactThresholdPercent").is_some()
+        || input.get("compactionThresholdPercent").is_some()
+        || input.get("autoCompactMode").is_some();
+    if start_meta_has_compaction || input_has_compaction {
+        let mut map = start_meta_val
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if start_meta_has_compaction {
+            let meta_snapshot = Value::Object(map.clone());
+            map.remove("autoCompactThresholdPercent");
+            map.remove("compactionThresholdPercent");
+            map.remove("autoCompactMode");
+            apply_session_compaction_fields(&mut map, &meta_snapshot)?;
+        }
+        if input_has_compaction {
+            apply_session_compaction_fields(&mut map, input)?;
         }
         start_meta_val = (!map.is_empty()).then_some(Value::Object(map));
     }
@@ -1725,48 +1872,9 @@ impl DeskDb {
                     .as_ref()
                     .and_then(|pm| pm.blackbox)
                     .filter(|bb| *bb);
-                let patched_compact_threshold = patch_clone
-                    .get("autoCompactThresholdPercent")
-                    .or_else(|| patch_clone.get("compactionThresholdPercent"));
-                let patched_compact_mode = patch_clone.get("autoCompactMode");
-                let compact_patch_present =
-                    patched_compact_threshold.is_some() || patched_compact_mode.is_some();
-                let validated_compact_threshold: Option<Option<u8>> =
-                    if let Some(val) = patched_compact_threshold {
-                        if val.is_null() {
-                            Some(None)
-                        } else {
-                            let Some(pct) = val.as_i64().filter(|v| (1..=100).contains(v)) else {
-                                return Err(DbError::InvalidInput {
-                                    code: "invalid_compaction_threshold",
-                                    message: "autoCompactThresholdPercent must be an integer between 1 and 100 or null".to_string(),
-                                });
-                            };
-                            Some(Some(pct as u8))
-                        }
-                    } else {
-                        None
-                    };
-                let validated_compact_mode: Option<Option<&'static str>> =
-                    if let Some(val) = patched_compact_mode {
-                        if val.is_null() {
-                            Some(None)
-                        } else {
-                            match val.as_str().map(str::trim) {
-                                Some("inherit") => Some(Some("inherit")),
-                                Some("provider") => Some(Some("provider")),
-                                Some("custom") => Some(Some("custom")),
-                                _ => {
-                                    return Err(DbError::InvalidInput {
-                                        code: "invalid_compaction_threshold",
-                                        message: "autoCompactMode must be one of inherit, provider, custom, or null".to_string(),
-                                    });
-                                }
-                            }
-                        }
-                    } else {
-                        None
-                    };
+                let compact_patch_present = patch_clone.get("autoCompactThresholdPercent").is_some()
+                    || patch_clone.get("compactionThresholdPercent").is_some()
+                    || patch_clone.get("autoCompactMode").is_some();
                 let start_meta = if patched_autonomy.is_some()
                     || patched_model_selection
                     || patch_start_meta_grant.is_some()
@@ -1805,51 +1913,8 @@ impl DeskDb {
                         if patch_start_meta_blackbox == Some(true) {
                             map.insert("blackbox".to_string(), Value::Bool(true));
                         }
-                        if let Some(mode_opt) = validated_compact_mode {
-                            match mode_opt {
-                                Some("provider") => {
-                                    map.insert(
-                                        "autoCompactMode".to_string(),
-                                        Value::String("provider".to_string()),
-                                    );
-                                    map.remove("autoCompactThresholdPercent");
-                                }
-                                Some("inherit") | None => {
-                                    map.remove("autoCompactMode");
-                                    map.remove("autoCompactThresholdPercent");
-                                }
-                                Some("custom") => {
-                                    map.insert(
-                                        "autoCompactMode".to_string(),
-                                        Value::String("custom".to_string()),
-                                    );
-                                }
-                                _ => {}
-                            }
-                        }
-                        if let Some(pct_opt) = validated_compact_threshold {
-                            match pct_opt {
-                                Some(pct) => {
-                                    map.insert(
-                                        "autoCompactMode".to_string(),
-                                        Value::String("custom".to_string()),
-                                    );
-                                    map.insert(
-                                        "autoCompactThresholdPercent".to_string(),
-                                        json!(pct),
-                                    );
-                                }
-                                None => {
-                                    map.remove("autoCompactThresholdPercent");
-                                    if map
-                                        .get("autoCompactMode")
-                                        .and_then(Value::as_str)
-                                        != Some("provider")
-                                    {
-                                        map.remove("autoCompactMode");
-                                    }
-                                }
-                            }
+                        if compact_patch_present {
+                            apply_session_compaction_fields(&mut map, &patch_clone)?;
                         }
                         meta = Some(Value::Object(map));
                     }
@@ -1913,13 +1978,6 @@ impl DeskDb {
             })
         })?;
         Ok((self.get_session(id)?, seq))
-    }
-
-    pub fn read_session_compaction_counts(
-        &self,
-        session_id: &str,
-    ) -> Result<SessionCompactionCounts, DbError> {
-        self.with_conn(|conn| read_session_compaction_counts_on_conn(conn, session_id))
     }
 
     pub fn record_session_compaction_event(

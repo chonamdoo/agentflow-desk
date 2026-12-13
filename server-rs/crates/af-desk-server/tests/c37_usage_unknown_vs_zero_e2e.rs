@@ -6,15 +6,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration as StdDuration, SystemTime, UNIX_EPOCH};
 
-use af_desk_db::DeskDb;
 use af_desk_db::doctor_probe::probe_readonly;
 use af_desk_db::rusqlite::{Connection, params};
 use af_desk_db::write_usage::{
     CodexCumulativeContext, RecordRateLimitWindowInput, RecordTurnUsageInput,
 };
+use af_desk_db::{DeskDb, SessionLatestUsage};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{RunningServer, spawn_server};
-use af_desk_server::session_runner::extract_cli_usage_snapshot;
+use af_desk_server::session_runner::{
+    SessionReseedReason, evaluate_session_resume_policy, extract_cli_usage_snapshot,
+};
 use bytes::Bytes;
 use chrono::{Duration, Utc};
 use http::{Method, Request, StatusCode};
@@ -1021,6 +1023,9 @@ case "$*" in
         printf '%s\n' '{{"type":"assistant","message":{{"id":"msg-high-1","model":"claude-sonnet-4-6","usage":{{"input_tokens":20000,"cache_read_input_tokens":10000,"output_tokens":500}}}}}}'
         printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-c58-1","result":"claude high reply","usage":{{"input_tokens":20000,"cache_read_input_tokens":10000,"output_tokens":500}}}}'
         ;;
+      *"[USAGE:cost-only]"*)
+        printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-c58-cost","result":"claude cost only reply","total_cost_usd":0.04}}'
+        ;;
       *"[USAGE:unknown]"*)
         printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-c58-1","result":"claude unknown reply"}}'
         ;;
@@ -1635,6 +1640,459 @@ async fn c58_auto_compaction_threshold_owner_inheritance_override_clear_and_rest
     assert_eq!(
         u_restarted["contextUsage"]["compaction"]["totalCompactCount"],
         2
+    );
+
+    fx.finish().await;
+}
+
+#[test]
+fn c58_codex_non_cumulative_retained_across_zero_completed_preserves_flag() {
+    let stream = concat!(
+        r#"{"type":"thread.started","thread_id":"cx-nc-preserve-1"}"#,
+        "\n",
+        r#"{"type":"token_count","info":{"last_token_usage":{"input_tokens":150,"output_tokens":40}}}"#,
+        "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":0,"output_tokens":0}}"#
+    );
+    let snap = extract_cli_usage_snapshot("codex", stream).expect("retained non-cumulative usage");
+    assert!(snap.usage_observed);
+    assert_eq!(snap.input_tokens, 150);
+    assert_eq!(snap.output_tokens, 40);
+    assert!(!snap.is_cumulative);
+
+    let cum_stream = concat!(
+        r#"{"type":"thread.started","thread_id":"cx-cum-preserve-1"}"#,
+        "\n",
+        r#"{"type":"token_count","info":{"total_token_usage":{"input_tokens":500,"output_tokens":100}}}"#,
+        "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":0,"output_tokens":0}}"#
+    );
+    let snap_cum =
+        extract_cli_usage_snapshot("codex", cum_stream).expect("retained cumulative usage");
+    assert!(snap_cum.usage_observed);
+    assert_eq!(snap_cum.input_tokens, 500);
+    assert_eq!(snap_cum.output_tokens, 100);
+    assert!(snap_cum.is_cumulative);
+}
+
+#[tokio::test]
+async fn c58_default_model_threshold_settings_sync_validation_and_account_reseed_count() {
+    let fx = ServerFixture::start("c58-r2-fixes").await;
+    let fake_cli = fx.root.join("c58-r2-cli.sh");
+    let args_log = fx.root.join("c58-r2-args.log");
+    write_c58_fake_cli(&fake_cli, &args_log);
+    fx.server.set_test_provider_bin(Some(fake_cli));
+
+    let ws = fx.root.join("ws");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    let (st, proj) = fx
+        .req_json(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "C58 R2 Proj", "path": ws.to_string_lossy() })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let pid = proj["project"]["id"].as_str().expect("pid").to_string();
+
+    let (st, bad_create_custom) = fx
+        .req_json(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "provider": "claude",
+                "role": "worker",
+                "autonomy": "full",
+                "cwd": ws.display().to_string(),
+                "autoCompactMode": "custom"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_create_custom}");
+
+    let (st, bad_create_range) = fx
+        .req_json(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "provider": "claude",
+                "role": "worker",
+                "autonomy": "full",
+                "cwd": ws.display().to_string(),
+                "autoCompactThresholdPercent": 0
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_create_range}");
+
+    let (st, sess) = fx
+        .req_json(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "provider": "claude",
+                "model": "default",
+                "role": "worker",
+                "autonomy": "full",
+                "cwd": ws.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess}");
+    let sid = sess["sessionId"]
+        .as_str()
+        .or_else(|| sess["session"]["id"].as_str())
+        .expect("sid")
+        .to_string();
+
+    let (st, bad_patch_custom) = fx
+        .req_json(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "autoCompactMode": "custom" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_patch_custom}");
+
+    let (st, _) = fx
+        .req_json(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "compaction": { "autoCompactThresholdPercent": 50 } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = fx
+        .req_json(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "autoCompactThresholdPercent": 10 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, msg1) = fx
+        .req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "[USAGE:high] turn 1 default model" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{msg1}");
+    fx.wait_session_idle(&sid, 1).await;
+
+    let (st, u_before) = fx
+        .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(u_before["contextUsage"]["model"], "claude-sonnet-4-6");
+    assert_eq!(
+        u_before["contextUsage"]["compaction"]["thresholdPercent"],
+        10
+    );
+    assert_eq!(
+        u_before["contextUsage"]["compaction"]["thresholdTokens"],
+        20_000
+    );
+    assert_eq!(u_before["contextUsage"]["compaction"]["wouldTrigger"], true);
+
+    let (st, msg2) = fx
+        .req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "[USAGE:compact-follow] turn 2 triggers reseed" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{msg2}");
+    fx.wait_session_idle(&sid, 2).await;
+
+    let calls_2: Vec<String> = fs::read_to_string(&args_log)
+        .expect("read args log")
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(calls_2.len(), 2);
+    assert!(
+        !calls_2[1].contains("--resume"),
+        "default model session must resolve latest_turn_model and reseed: {}",
+        calls_2[1]
+    );
+
+    let (st, u_after_auto) = fx
+        .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        u_after_auto["contextUsage"]["compaction"]["autoCompactCount"],
+        1
+    );
+
+    let db = fx.open_db();
+    db.with_conn(|conn| {
+        let key = format!("session_account_reseed:{sid}");
+        let now_ms = Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, '1', ?2)
+             ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
+            params![key, now_ms],
+        )?;
+        Ok(())
+    })
+    .expect("mark account reseed");
+
+    let (st, msg3) = fx
+        .req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "[USAGE:compact-follow] turn 3 account reseed overrides" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{msg3}");
+    fx.wait_session_idle(&sid, 3).await;
+
+    let (st, u_after_acct) = fx
+        .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        u_after_acct["contextUsage"]["compaction"]["autoCompactCount"], 1,
+        "AccountChanged reseed must NOT increment autoCompactCount"
+    );
+
+    let (st, _) = fx
+        .req_json(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "autoCompactThresholdPercent": null })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, u_cleared_top) = fx
+        .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        u_cleared_top["contextUsage"]["compaction"]["owner"],
+        "provider"
+    );
+    assert!(u_cleared_top["contextUsage"]["compaction"]["thresholdPercent"].is_null());
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn c37_cost_only_keeps_context_unknown_and_zero_estimated_af_row_stays_estimated() {
+    let fx = ServerFixture::start("c37-cost-only-af-est").await;
+    let fake_cli = fx.root.join("c37-cost-only-cli.sh");
+    let args_log = fx.root.join("c37-cost-only-args.log");
+    write_c58_fake_cli(&fake_cli, &args_log);
+    fx.server.set_test_provider_bin(Some(fake_cli));
+
+    let ws = fx.root.join("ws");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    let (st, proj) = fx
+        .req_json(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "C37 CostOnly Proj", "path": ws.to_string_lossy() })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let pid = proj["project"]["id"].as_str().expect("pid").to_string();
+
+    let (st, sess) = fx
+        .req_json(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "role": "worker",
+                "autonomy": "full",
+                "cwd": ws.display().to_string(),
+                "autoCompactThresholdPercent": 50
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess}");
+    let sid = sess["sessionId"]
+        .as_str()
+        .or_else(|| sess["session"]["id"].as_str())
+        .expect("sid")
+        .to_string();
+
+    let (st, msg1) = fx
+        .req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "[USAGE:cost-only] cost without token fields" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{msg1}");
+    fx.wait_session_idle(&sid, 1).await;
+
+    let (st, u_cost_only) = fx
+        .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(u_cost_only["turns"], 1);
+    assert_eq!(u_cost_only["totals"]["resolvedCostUsd"], 0.04);
+    assert_eq!(u_cost_only["totals"]["costStatus"], "reported");
+    assert_eq!(u_cost_only["contextUsage"]["usageStatus"], "unknown");
+    assert!(u_cost_only["contextUsage"]["usedTokens"].is_null());
+    assert!(u_cost_only["contextUsage"]["remainingTokens"].is_null());
+    assert!(u_cost_only["contextUsage"]["usedPercent"].is_null());
+    assert!(u_cost_only["contextUsage"]["compaction"]["wouldTrigger"].is_null());
+
+    let db = fx.open_db();
+    let now_ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, role, started_by, purpose, title, work_key, scope, provider, autonomy, status, cwd, af_run, af_task, created_at, updated_at)
+             VALUES ('s-af-zero-est', ?1, 'worker', '{\"kind\":\"user\"}', 'AF Zero Est', 'AF Zero Est', 'wk-afz', '{}', 'codex', 'auto', 'idle', '/tmp', 'run-zero-est', 'task-zero-est', ?2, ?2)",
+            params![pid, now_ts],
+        )?;
+        Ok(())
+    })
+    .expect("seed af zero est session");
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-af-zero-est".to_string(),
+        turn_id: "t-af-zero-est".to_string(),
+        thread_id: "th-af-zero-est".to_string(),
+        project_id: Some(pid.clone()),
+        provider: "codex".to_string(),
+        model: "gpt-5.4".to_string(),
+        role: "worker".to_string(),
+        source: "user".to_string(),
+        input_tokens: 0,
+        output_tokens: 0,
+        reported_cost_usd: None,
+        usage_observed: true,
+        ts: Some(now_ts),
+        ..Default::default()
+    })
+    .expect("record zero-token estimated af turn");
+
+    let (st, bd_run) = fx
+        .req_json(
+            Method::GET,
+            &format!("/api/usage/breakdown?groupBy=af_run&from={today}&to={today}&projectId={pid}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bd_run["buckets"][0]["totals"]["costUsd"], 0.0);
+    assert_eq!(bd_run["buckets"][0]["totals"]["costStatus"], "estimated");
+    assert_eq!(bd_run["afRuns"][0]["costStatus"], "estimated");
+
+    let (st, bd_task) = fx
+        .req_json(
+            Method::GET,
+            &format!(
+                "/api/usage/breakdown?groupBy=af_task&from={today}&to={today}&projectId={pid}"
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bd_task["buckets"][0]["totals"]["costStatus"], "estimated");
+    assert_eq!(bd_task["afTasks"][0]["costStatus"], "estimated");
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn c58_pm_gpt54_default_threshold_aligns_reporting_and_runtime_policy() {
+    let fx = ServerFixture::start("c58-pm-gpt54-align").await;
+    let db = fx.open_db();
+    let now_ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, role, started_by, purpose, title, work_key, scope, provider, model, autonomy, status, cwd, created_at, updated_at)
+             VALUES ('s-pm-gpt54', NULL, 'pm', '{\"kind\":\"user\"}', 'PM Align', 'PM Align', 'wk-pm-54', '{}', 'codex', 'gpt-5.4', 'read_only', 'idle', '/tmp', ?1, ?1)",
+            params![now_ts],
+        )?;
+        Ok(())
+    })
+    .expect("seed pm gpt-5.4 session");
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-pm-gpt54".to_string(),
+        turn_id: "t-pm-200k".to_string(),
+        thread_id: "th-pm-54".to_string(),
+        provider: "codex".to_string(),
+        model: "gpt-5.4".to_string(),
+        role: "pm".to_string(),
+        source: "user".to_string(),
+        input_tokens: 200_000,
+        output_tokens: 1_000,
+        last_context_tokens: Some(200_000),
+        peak_context_tokens: Some(200_000),
+        usage_observed: true,
+        ts: Some(now_ts),
+        ..Default::default()
+    })
+    .expect("record 200k pm turn");
+
+    let (st, summary) = fx
+        .req_json(Method::GET, "/api/usage/sessions/s-pm-gpt54", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(summary["contextUsage"]["contextWindowTokens"], 400_000);
+    assert_eq!(
+        summary["contextUsage"]["compaction"]["thresholdPercent"],
+        75
+    );
+    assert_eq!(
+        summary["contextUsage"]["compaction"]["thresholdTokens"],
+        300_000
+    );
+    assert_eq!(summary["contextUsage"]["compaction"]["wouldTrigger"], false);
+
+    let usage_200k = SessionLatestUsage {
+        last_context_tokens: 200_000,
+        peak_context_tokens: 200_000,
+        input_tokens: 200_000,
+        output_tokens: 1_000,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+    };
+    let decision_200k = evaluate_session_resume_policy(
+        "pm",
+        "codex",
+        Some("gpt-5.4"),
+        Some("tok-pm-54"),
+        Some(&usage_200k),
+        Some(("completed", None)),
+    );
+    assert_eq!(
+        decision_200k.effective_resume_token.as_deref(),
+        Some("tok-pm-54")
+    );
+    assert_eq!(decision_200k.reseed_reason, None);
+
+    let usage_300k = SessionLatestUsage {
+        last_context_tokens: 300_000,
+        peak_context_tokens: 300_000,
+        ..usage_200k
+    };
+    let decision_300k = evaluate_session_resume_policy(
+        "pm",
+        "codex",
+        Some("gpt-5.4"),
+        Some("tok-pm-54"),
+        Some(&usage_300k),
+        Some(("completed", None)),
+    );
+    assert_eq!(decision_300k.effective_resume_token, None);
+    assert_eq!(
+        decision_300k.reseed_reason,
+        Some(SessionReseedReason::ContextThresholdExceeded)
     );
 
     fx.finish().await;

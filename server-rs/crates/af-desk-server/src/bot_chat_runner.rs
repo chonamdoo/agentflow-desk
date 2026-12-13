@@ -1902,14 +1902,8 @@ pub fn should_retry_bot_session_not_found(
 
 /// Estimates the model context window in tokens for 1:1 bot resume compaction threshold checks.
 pub fn model_context_window_for_id(model: Option<&str>) -> i64 {
-    let lower = model.unwrap_or("").trim().to_ascii_lowercase();
-    if lower.contains("gemini") || lower.contains("[1m]") || lower.contains("-1m") {
-        1_000_000
-    } else if lower.contains("gpt-4o") || lower.contains("o1") || lower.contains("o3") {
-        128_000
-    } else {
-        DEFAULT_MODEL_CONTEXT_WINDOW
-    }
+    af_desk_db::resolve_known_model_context_window("", model)
+        .unwrap_or(DEFAULT_MODEL_CONTEXT_WINDOW)
 }
 
 /// Computes the proportional compaction token threshold for a model context window.

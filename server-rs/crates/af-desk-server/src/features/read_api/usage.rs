@@ -323,8 +323,15 @@ fn breakdown_totals_json(totals: &TokenCountsSummary) -> Value {
     })
 }
 
-fn af_row_cost_status(turns: i64, unpriced_turns: i64, estimated_cost_usd: f64) -> &'static str {
-    if turns <= 0 {
+fn af_row_cost_status<'a>(
+    cost_status: &'a str,
+    turns: i64,
+    unpriced_turns: i64,
+    estimated_cost_usd: f64,
+) -> &'a str {
+    if !cost_status.is_empty() {
+        cost_status
+    } else if turns <= 0 {
         "no_data"
     } else if unpriced_turns >= turns {
         "unknown"
@@ -373,7 +380,7 @@ fn af_run_bucket_json(row: &AfRunUsageRow) -> Value {
             "totalTokens": row.total_tokens,
             "costUsd": row.cost_usd,
             "knownCostUsd": row.known_cost_usd,
-            "costStatus": af_row_cost_status(row.turns, row.unpriced_turns, row.estimated_cost_usd),
+            "costStatus": af_row_cost_status(&row.cost_status, row.turns, row.unpriced_turns, row.estimated_cost_usd),
             "estimatedCostUsd": row.estimated_cost_usd,
             "unpricedTurns": row.unpriced_turns,
             "turns": row.turns,
@@ -408,7 +415,7 @@ fn af_task_bucket_json(row: &AfTaskUsageRow) -> Value {
             "totalTokens": row.total_tokens,
             "costUsd": row.cost_usd,
             "knownCostUsd": row.known_cost_usd,
-            "costStatus": af_row_cost_status(row.turns, row.unpriced_turns, row.estimated_cost_usd),
+            "costStatus": af_row_cost_status(&row.cost_status, row.turns, row.unpriced_turns, row.estimated_cost_usd),
             "estimatedCostUsd": row.estimated_cost_usd,
             "unpricedTurns": row.unpriced_turns,
             "turns": row.turns,

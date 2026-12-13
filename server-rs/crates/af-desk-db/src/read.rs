@@ -2117,6 +2117,7 @@ impl DeskDb {
                         total_tokens: acc.totals.total_tokens,
                         cost_usd,
                         known_cost_usd,
+                        cost_status: acc.totals.cost_status,
                         estimated_cost_usd: acc.totals.estimated_cost_usd,
                         unpriced_turns: acc.totals.unpriced_turns,
                         turns: acc.totals.turns,
@@ -2172,6 +2173,7 @@ impl DeskDb {
                         total_tokens: acc.totals.total_tokens,
                         cost_usd,
                         known_cost_usd,
+                        cost_status: acc.totals.cost_status,
                         estimated_cost_usd: acc.totals.estimated_cost_usd,
                         unpriced_turns: acc.totals.unpriced_turns,
                         turns: acc.totals.turns,
@@ -2229,6 +2231,7 @@ impl DeskDb {
                     tokens_per_completed_task,
                     cost_usd,
                     known_cost_usd,
+                    cost_status: summary_totals.cost_status,
                     estimated_cost_usd: summary_totals.estimated_cost_usd,
                     unpriced_turns: summary_totals.unpriced_turns,
                     turns: summary_totals.turns,
@@ -2405,84 +2408,107 @@ impl DeskDb {
             resolve_usage_date_range(from.unwrap_or(""), to.unwrap_or(""), tz_offset_minutes)?;
         self.with_conn(|conn| {
             let overrides = load_price_overrides(self.data_dir());
+            struct SessionUsageRow {
+                provider: String,
+                model: String,
+                inp: i64,
+                outp: i64,
+                cr: i64,
+                cw: i64,
+                reas: i64,
+                cost: Option<f64>,
+                ts: String,
+                cw5m: i64,
+                cw1h: i64,
+                last_ctx: i64,
+                tokens_observed: bool,
+            }
             let mut totals = empty_totals();
             let mut latest_turn_context_tokens: Option<u64> = None;
             let mut latest_turn_used_tokens: Option<i64> = None;
+            let mut checked_latest_turn = false;
             let mut latest_turn_model: Option<String> = None;
             let mut latest_turn_provider: Option<String> = None;
             let mut stmt = conn.prepare(
-                "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0)
+                "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0), COALESCE(tokens_observed, 1)
                  FROM usage_ledger WHERE session_id = ?1
                  ORDER BY updated_at DESC, ts DESC, rowid DESC",
             )?;
             let rows = stmt.query_map([session_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, Option<f64>>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, i64>(10)?,
-                    r.get::<_, i64>(11)?,
-                ))
+                Ok(SessionUsageRow {
+                    provider: r.get(0)?,
+                    model: r.get(1)?,
+                    inp: r.get(2)?,
+                    outp: r.get(3)?,
+                    cr: r.get(4)?,
+                    cw: r.get(5)?,
+                    reas: r.get(6)?,
+                    cost: r.get(7)?,
+                    ts: r.get(8)?,
+                    cw5m: r.get(9)?,
+                    cw1h: r.get(10)?,
+                    last_ctx: r.get(11)?,
+                    tokens_observed: r.get::<_, i64>(12)? != 0,
+                })
             })?;
             for row in rows {
-                let (provider, model, inp, outp, cr, cw, reas, cost, ts, cw5m, cw1h, last_ctx) =
-                    row?;
+                let row = row?;
                 if range.has_bounds() {
-                    let Some(dt_utc) = parse_ledger_ts_utc(&ts) else {
+                    let Some(dt_utc) = parse_ledger_ts_utc(&row.ts) else {
                         continue;
                     };
                     if !range.contains(dt_utc) {
                         continue;
                     }
                 }
-                if latest_turn_context_tokens.is_none() && last_ctx > 0 {
-                    latest_turn_context_tokens = Some(last_ctx as u64);
+                if latest_turn_context_tokens.is_none() && row.tokens_observed && row.last_ctx > 0 {
+                    latest_turn_context_tokens = Some(row.last_ctx as u64);
                 }
-                let inp = uncached_ledger_input(&provider, inp, cw);
-                if latest_turn_used_tokens.is_none() {
-                    let turn_ctx = if last_ctx > 0 {
-                        last_ctx
-                    } else {
-                        inp.saturating_add(cr).saturating_add(cw).max(0)
-                    };
-                    latest_turn_used_tokens = Some(turn_ctx);
-                    latest_turn_provider = Some(provider.clone());
-                    let trimmed_model = model.trim();
+                let inp = uncached_ledger_input(&row.provider, row.inp, row.cw);
+                if latest_turn_provider.is_none() {
+                    latest_turn_provider = Some(row.provider.clone());
+                }
+                if latest_turn_model.is_none() {
+                    let trimmed_model = row.model.trim();
                     if !trimmed_model.is_empty() && !trimmed_model.eq_ignore_ascii_case("default") {
                         latest_turn_model = Some(trimmed_model.to_string());
                     }
                 }
+                if !checked_latest_turn {
+                    checked_latest_turn = true;
+                    if row.tokens_observed {
+                        let turn_ctx = if row.last_ctx > 0 {
+                            row.last_ctx
+                        } else {
+                            inp.saturating_add(row.cr).saturating_add(row.cw).max(0)
+                        };
+                        latest_turn_used_tokens = Some(turn_ctx);
+                    }
+                }
                 let (cost_val, cost_source) = resolve_turn_cost_details(
                     &TurnCostInput {
-                        provider: &provider,
-                        model: &model,
+                        provider: &row.provider,
+                        model: &row.model,
                         input_tokens: inp,
-                        output_tokens: outp,
-                        cache_read_tokens: cr,
-                        cache_write_tokens: cw,
-                        cache_write_5m_tokens: cw5m,
-                        cache_write_1h_tokens: cw1h,
-                        reasoning_tokens: reas,
-                        reported_cost_usd: cost,
+                        output_tokens: row.outp,
+                        cache_read_tokens: row.cr,
+                        cache_write_tokens: row.cw,
+                        cache_write_5m_tokens: row.cw5m,
+                        cache_write_1h_tokens: row.cw1h,
+                        reasoning_tokens: row.reas,
+                        reported_cost_usd: row.cost,
                     },
                     &overrides,
                 );
                 add_usage(
                     &mut totals,
                     &UsageSample {
-                        provider: &provider,
+                        provider: &row.provider,
                         inp,
-                        outp,
-                        cr,
-                        cw,
-                        reas,
+                        outp: row.outp,
+                        cr: row.cr,
+                        cw: row.cw,
+                        reas: row.reas,
                         cost: cost_val,
                         cost_source,
                     },
