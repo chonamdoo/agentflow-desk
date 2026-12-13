@@ -18,9 +18,9 @@ use af_journey_runner::schema::{
 };
 use af_journey_runner::self_test::run_class_a_self_tests;
 use af_journey_runner::state_model::{
-    BuildIdentity, GeneratorConfig, GuardControl, ModelProvider, ReplayVerdict,
-    StateModelRunReport, execute_and_shrink_real_server, parse_surface, redact_text,
-    replay_counterexample_against_real_server,
+    BuildIdentity, GeneratorConfig, GuardControl, ModelProvider, ProvenanceSigningKey,
+    ReplayBuildPolicy, ReplayVerdict, StateModelRunReport, execute_and_shrink_real_server,
+    parse_surface, redact_text, replay_counterexample_with_policy,
 };
 use serde_json::json;
 
@@ -48,6 +48,7 @@ struct CliOpts {
     class_b_off: bool,
     artifact_dir: Option<PathBuf>,
     replay: Option<PathBuf>,
+    allow_cross_build_fix_verification: bool,
 }
 
 fn flag_val<'a>(args: &'a [String], i: &mut usize, name: &str) -> Result<&'a str, String> {
@@ -161,6 +162,10 @@ fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
             "--replay" if cmd == "state-model" => {
                 o.replay = Some(flag_val(args, &mut i, "--replay")?.into());
             }
+            "--allow-cross-build-fix-verification" if cmd == "state-model" => {
+                o.allow_cross_build_fix_verification = true;
+                i += 1;
+            }
             other if other.starts_with('-') => return Err(format!("unexpected argument: {other}")),
             other => {
                 pos.push(PathBuf::from(other));
@@ -179,6 +184,9 @@ fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
         || o.expected_commit.is_some() && !o.strict_ui
     {
         return Err("incompatible UI replay flags".into());
+    }
+    if o.allow_cross_build_fix_verification && o.replay.is_none() {
+        return Err("--allow-cross-build-fix-verification requires --replay".into());
     }
     if cmd == "validate" {
         o.dir = pos.into_iter().next().or(o.dir);
@@ -424,12 +432,20 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
                 o.build_id.as_deref(),
             )?;
             if let Some(replay_path) = o.replay {
-                let verdict = replay_counterexample_against_real_server(
+                let policy = if o.allow_cross_build_fix_verification {
+                    ReplayBuildPolicy::AllowCrossBuildFixVerification
+                } else {
+                    ReplayBuildPolicy::SameBuildOnly
+                };
+                let signing_key = ProvenanceSigningKey::from_env();
+                let verdict = replay_counterexample_with_policy(
                     &replay_path,
                     &build,
+                    policy,
                     o.class_b_off,
                     GuardControl::Enforced,
                     &paths,
+                    signing_key.as_ref(),
                 )
                 .await
                 .map_err(|e| redact_text(&e))?;
@@ -441,6 +457,7 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
                         return Ok(ExitCode::from(2));
                     }
                     ReplayVerdict::DifferentFailure { .. } => ExitCode::from(3),
+                    ReplayVerdict::FlakyPass { .. } => ExitCode::from(4),
                 };
                 let raw = serde_json::to_string(&verdict).map_err(|e| e.to_string())?;
                 println!("{}", redact_text(&raw));
@@ -504,13 +521,13 @@ fn main() -> ExitCode {
         cmd.as_str(),
         "self-test" | "validate" | "run" | "bench-server" | "state-model"
     ) {
-        eprintln!("ERROR: unknown command: {cmd}");
+        eprintln!("ERROR: unknown command: {}", redact_text(cmd));
         return ExitCode::from(1);
     }
     let opts = match parse_cli(cmd, rest) {
         Ok(v) => v,
         Err(err) => {
-            eprintln!("ERROR: {err}");
+            eprintln!("ERROR: {}", redact_text(&err));
             return ExitCode::from(2);
         }
     };
@@ -521,7 +538,7 @@ fn main() -> ExitCode {
     match rt.block_on(execute(cmd, opts)) {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("ERROR: {err}");
+            eprintln!("ERROR: {}", redact_text(&err));
             ExitCode::from(if expect_fail { 2 } else { 1 })
         }
     }

@@ -158,8 +158,9 @@ impl CachedUiStep {
                     first_action = false;
                     touched_targets.push(target.clone());
                     driver.apply(index, action).await?;
-                    verify_delta_anchors(anchors, driver.observe().await?)
-                        .map_err(ReplayError::Assertion)?;
+                    let after_nodes = driver.observe().await?;
+                    check_strict_delta_anchors(strict_element_binding, anchors, after_nodes)?;
+                    verify_delta_anchors(anchors, after_nodes).map_err(ReplayError::Assertion)?;
                 }
                 Operation::Assert { assertion } => {
                     if let Some(target) = strict_assertion_target(assertion) {
@@ -172,6 +173,9 @@ impl CachedUiStep {
                             &nodes[index],
                             tier,
                         )?;
+                    }
+                    if let super::UiAssertion::AnchorsHold { anchors } = assertion {
+                        check_strict_delta_anchors(strict_element_binding, anchors, nodes)?;
                     }
                     collect_assertion_targets(assertion, &mut touched_targets);
                     assertion.verify(nodes).map_err(ReplayError::Assertion)?
@@ -199,6 +203,25 @@ fn check_strict_target_binding(
             "UI_WRONG_ELEMENT: expected test_id '{}' got '{}'",
             target.test_id, node.test_id
         )));
+    }
+    Ok(())
+}
+
+fn check_strict_delta_anchors(
+    strict_element_binding: bool,
+    anchors: &super::DeltaAnchors,
+    nodes: &[super::SemanticNode],
+) -> Result<(), ReplayError> {
+    if !strict_element_binding {
+        return Ok(());
+    }
+    for (idx, anchor) in anchors.end_anchors.iter().enumerate() {
+        if anchor.target.test_id.is_empty() {
+            continue;
+        }
+        let (node_idx, tier) = relocate_target(&anchor.target, nodes)
+            .map_err(|e| ReplayError::Assertion(format!("endAnchors[{idx}]: {e:?}")))?;
+        check_strict_target_binding(true, &anchor.target, &nodes[node_idx], tier)?;
     }
     Ok(())
 }
@@ -328,5 +351,73 @@ mod tests {
             .expect("anchors hold replay");
         assert_eq!(summary.operations_executed, 1);
         assert!(summary.touched_targets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn anchors_hold_strict_binding_rejects_drifted_end_anchor_test_id() {
+        let commit = "b".repeat(40);
+        let recorded_node: SemanticNode = serde_json::from_value(serde_json::json!({
+            "surface": "web",
+            "kind": "status",
+            "testId": "save-status",
+            "label": "Save Status",
+            "text": "Saved"
+        }))
+        .expect("recorded node");
+        let drifted_node: SemanticNode = serde_json::from_value(serde_json::json!({
+            "surface": "web",
+            "kind": "status",
+            "testId": "wrong-status",
+            "label": "Save Status",
+            "text": "Saved"
+        }))
+        .expect("drifted node");
+        let target = TraceTargetDescriptor::from_nodes(std::slice::from_ref(&recorded_node), 0)
+            .expect("target");
+        let anchors = DeltaAnchors {
+            end_anchors: vec![crate::ui_core::Anchor {
+                target,
+                text: Some("Saved".into()),
+                value: None,
+                label: Some("Save Status".into()),
+                focused: false,
+                disabled: false,
+                selected: false,
+                checked: None,
+            }],
+            gone_anchors: vec![],
+        };
+        let op = Operation::Assert {
+            assertion: UiAssertion::AnchorsHold { anchors },
+        };
+        let mut evidence = Evidence {
+            lease_id: "lease-anchors-strict".into(),
+            commit_sha: commit.clone(),
+            nodes: vec![recorded_node],
+            logs: vec![],
+            entries: vec![],
+        };
+        let seed = evidence.seed();
+        let sha256 = digest(&(&seed, &op));
+        evidence.entries.push(super::super::recording::Entry {
+            operation: op,
+            sha256,
+        });
+        let bytes = serde_json::to_vec(&evidence).expect("json");
+        let step = CachedUiStep {
+            cache_sha256: af_redact::sha256_hex(&bytes),
+            lease_id: "lease-anchors-strict".into(),
+            commit_sha: commit.clone(),
+            session_id: None,
+        };
+        let mut drifted_driver = SnapshotFixtureDriver::new(vec![drifted_node]);
+        let err = step
+            .replay_with_driver(&bytes, Some(&commit), true, &mut drifted_driver)
+            .await
+            .expect_err("drifted end_anchor test_id must fail under strict binding");
+        assert!(
+            matches!(err, ReplayError::Assertion(ref m) if m.contains("UI_WRONG_ELEMENT")),
+            "{err:?}"
+        );
     }
 }

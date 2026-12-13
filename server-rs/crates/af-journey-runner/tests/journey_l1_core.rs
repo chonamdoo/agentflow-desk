@@ -1293,9 +1293,11 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
     use af_journey_runner::state_model::{
         ApprovalDecision, BuildIdentity, ClientExecutionKind, CounterexampleArtifact,
         EvidenceAuthority, ExecutionProvenance, GeneratorConfig, GuardControl, JourneyCommand,
-        ModelActor, ModelProvider, ObservationFault, ReplayVerdict, RunOutcome, other_build_sha,
-        replay_counterexample_against_real_server, run_sequence_against_real_server,
-        shrink_sequence, with_provider, with_surface,
+        ModelActor, ModelProvider, ObservationFault, PENDING_PLATFORM_ISSUES, ProvenanceSigningKey,
+        ReplayBuildPolicy, ReplayVerdict, RunOutcome, is_synthetic_contract_descriptor,
+        other_build_sha, replay_counterexample_against_real_server,
+        replay_counterexample_with_policy, run_sequence_against_real_server, shrink_sequence,
+        with_provider, with_surface,
     };
     use af_journey_runner::ui_core::Surface;
     use std::os::unix::fs::PermissionsExt;
@@ -1364,8 +1366,8 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
                 restart_verified: true,
                 ref side_effects,
                 ..
-            } if side_effects.offline_disconnects == 1
-                && side_effects.retry_attempts == 1
+            } if side_effects.offline_disconnects == 2
+                && side_effects.retry_attempts == 2
                 && side_effects.approval_decisions == 1
                 && side_effects.denied_side_effects == 0
         ),
@@ -1424,10 +1426,39 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
     );
     let _ = fs::remove_dir_all(&broken_dir);
 
+    let bad_ui_rec = run_sequence_against_real_server(
+        &[JourneyCommand::ReplayOfflineUiContract {
+            surface: Surface::Web,
+            cache_commit_sha: "not-a-valid-commit-sha".into(),
+            target_test_id: "search-query-input".into(),
+            live_test_id: "search-query-input".into(),
+            action_value: "q".into(),
+        }],
+        Surface::Web,
+        &build_a,
+        true,
+        GuardControl::Enforced,
+        &paths,
+    )
+    .await;
+    assert!(
+        matches!(bad_ui_rec, RunOutcome::HarnessError(ref e) if e.contains("UI_RECORDING_ERROR")),
+        "UI recording harness failure must be HarnessError, not Mismatch: {bad_ui_rec:?}"
+    );
+
+    let signing_key = ProvenanceSigningKey {
+        key_id: "c50-test-key-v1".into(),
+        secret: b"c50-integration-runner-hmac-key-v1".to_vec(),
+    };
     let controls = [
         (
             ObservationFault::MutatedReadonlyMutationAccepted,
             "READONLY_MUTATION_ALLOWED",
+            1usize,
+        ),
+        (
+            ObservationFault::MutatedDeniedResponseLeftSideEffect,
+            "UNEXPECTED_SIDE_EFFECT",
             1usize,
         ),
         (
@@ -1477,6 +1508,11 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
             panic!("negative control {control:?} must fail, got {initial:?}");
         };
         assert_eq!(mismatch.code, expected_code, "{control:?}");
+        assert!(
+            !mismatch.server_version.is_empty() && mismatch.server_version != "unknown",
+            "mismatch must carry real /api/health server_version: {:?}",
+            mismatch.server_version
+        );
 
         let shrunk = shrink_sequence(&full_sequence, *mismatch, |cand| {
             let build = build_a.clone();
@@ -1495,8 +1531,13 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
             shrunk.minimal
         );
         assert!(
-            !shrunk.minimal_mismatch.accessibility_elements.is_empty(),
-            "{control:?} must capture accessibility elements"
+            !shrunk.minimal_mismatch.accessibility_elements.is_empty()
+                && shrunk
+                    .minimal_mismatch
+                    .accessibility_elements
+                    .iter()
+                    .all(is_synthetic_contract_descriptor),
+            "{control:?} server-API-only run must mark accessibility elements synthetic (not real client UI evidence)"
         );
         if control == ObservationFault::MutatedRestartStateDiverged {
             assert!(
@@ -1516,22 +1557,45 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
         let provenance = ExecutionProvenance {
             authority: EvidenceAuthority::ClassARunner,
             client_kind: ClientExecutionKind::ServerApiContractOnly,
-            server_version: "0.2.0-journey-l1".into(),
+            server_version: shrunk.minimal_mismatch.server_version.clone(),
             server_bin_sha256: build_a.server_bin_sha256.clone(),
             runner_bin_sha256: build_a.runner_bin_sha256.clone(),
+            key_id: None,
         };
-        let artifact =
-            CounterexampleArtifact::from_shrink(&cfg, &shrunk, provenance).expect("artifact");
+        let artifact = CounterexampleArtifact::from_shrink_with_key(
+            &cfg,
+            &shrunk,
+            provenance,
+            Some(&signing_key),
+        )
+        .expect("artifact");
+        assert!(!artifact.client_ui_evidence_complete);
+        assert_eq!(
+            artifact.pending_platform_issues,
+            PENDING_PLATFORM_ISSUES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>()
+        );
         let saved_path = artifact.save_to_dir(&artifacts).expect("save artifact");
 
-        let replayed_still_fails =
-            replay_counterexample_against_real_server(&saved_path, &build_a, true, guard, &paths)
-                .await
-                .expect("replay under same fault");
+        let replayed_still_fails = replay_counterexample_with_policy(
+            &saved_path,
+            &build_a,
+            ReplayBuildPolicy::SameBuildOnly,
+            true,
+            guard,
+            &paths,
+            Some(&signing_key),
+        )
+        .await
+        .expect("replay under same fault");
         assert!(
             matches!(
                 replayed_still_fails,
                 ReplayVerdict::Reproduced {
+                    same_build: true,
+                    keyed_hmac_verified: true,
                     ref observed_mismatch,
                     ..
                 } if observed_mismatch.code == expected_code
@@ -1539,18 +1603,66 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
             "replaying minimal counterexample must classify as Reproduced({expected_code}): {replayed_still_fails:?}"
         );
 
-        let replayed_enforced_passes = replay_counterexample_against_real_server(
+        let replayed_same_build_flaky = replay_counterexample_with_policy(
             &saved_path,
             &build_a,
+            ReplayBuildPolicy::SameBuildOnly,
             true,
             GuardControl::Enforced,
             &paths,
+            Some(&signing_key),
         )
         .await
-        .expect("replay under enforced guard");
+        .expect("same-build pass replay");
         assert!(
-            matches!(replayed_enforced_passes, ReplayVerdict::FixedPass { .. }),
-            "enforced guard must classify as FixedPass for {control:?}: {replayed_enforced_passes:?}"
+            matches!(
+                replayed_same_build_flaky,
+                ReplayVerdict::FlakyPass {
+                    same_build: true,
+                    keyed_hmac_verified: true,
+                    ..
+                }
+            ),
+            "passing on identical build must classify as FlakyPass for {control:?}: {replayed_same_build_flaky:?}"
+        );
+
+        let replayed_cross_build_fixed = replay_counterexample_with_policy(
+            &saved_path,
+            &build_b,
+            ReplayBuildPolicy::AllowCrossBuildFixVerification,
+            true,
+            GuardControl::Enforced,
+            &paths,
+            Some(&signing_key),
+        )
+        .await
+        .expect("cross-build fix verification replay");
+        assert!(
+            matches!(
+                replayed_cross_build_fixed,
+                ReplayVerdict::FixedPass {
+                    same_build: false,
+                    keyed_hmac_verified: true,
+                    ..
+                }
+            ),
+            "passing on newer build under AllowCrossBuildFixVerification must classify as FixedPass for {control:?}: {replayed_cross_build_fixed:?}"
+        );
+
+        let class_b_mismatch = replay_counterexample_with_policy(
+            &saved_path,
+            &build_a,
+            ReplayBuildPolicy::SameBuildOnly,
+            false,
+            GuardControl::Enforced,
+            &paths,
+            Some(&signing_key),
+        )
+        .await
+        .expect_err("class_b_off mismatch must be rejected");
+        assert!(
+            class_b_mismatch.contains("CLASS_B_MODE_MISMATCH"),
+            "{class_b_mismatch}"
         );
 
         let wrong_build = replay_counterexample_against_real_server(
@@ -1561,7 +1673,7 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
             &paths,
         )
         .await
-        .expect_err("different server binary sha must be rejected");
+        .expect_err("different server binary sha must be rejected under SameBuildOnly");
         assert!(wrong_build.contains("UI_BUILD_MISMATCH"), "{wrong_build}");
 
         let on_gpui = with_surface(&artifact.minimal_commands, Surface::Gpui);
@@ -1619,9 +1731,10 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
     let drift_prov = ExecutionProvenance {
         authority: EvidenceAuthority::ClassARunner,
         client_kind: ClientExecutionKind::ServerApiContractOnly,
-        server_version: "0.2.0-journey-l1".into(),
+        server_version: drift_shrink.minimal_mismatch.server_version.clone(),
         server_bin_sha256: build_a.server_bin_sha256.clone(),
         runner_bin_sha256: build_a.runner_bin_sha256.clone(),
+        key_id: None,
     };
     let drift_artifact = CounterexampleArtifact::from_shrink(&drift_cfg, &drift_shrink, drift_prov)
         .expect("drift artifact");
@@ -1755,9 +1868,14 @@ document.querySelector('[data-testid="settings-save-btn"]').addEventListener("cl
     assert!(
         matches!(
             broken,
-            RunOutcome::Mismatch(ref m) if m.code == "CLIENT_UI_EFFECT_MISSING"
+            RunOutcome::Mismatch(ref m)
+                if m.code == "CLIENT_UI_EFFECT_MISSING"
+                    && !m.accessibility_elements.is_empty()
+                    && m.accessibility_elements
+                        .iter()
+                        .all(|el| !af_journey_runner::state_model::is_synthetic_contract_descriptor(el))
         ),
-        "broken Save button must FAIL because real server never mutated: {broken:?}"
+        "broken Save button must FAIL with real observed DOM elements: {broken:?}"
     );
 
     let wrong_el = verify_live_browser_replay_server_effect_and_restart(
@@ -1988,6 +2106,7 @@ async fn state_model_cli_runs_real_server_redacts_secret_canary_and_distinguishe
     assert_eq!(fs::read_dir(&dir).expect("read dir").count(), 0);
 
     let canary = ["gh", "p_", &"k".repeat(40)].concat();
+    let private_body = "private-user-prompt-body-7741";
     let cfg = GeneratorConfig {
         seed: 0x855,
         surface: Surface::Android,
@@ -1999,7 +2118,7 @@ async fn state_model_cli_runs_real_server_redacts_secret_canary_and_distinguishe
     let seq = vec![
         JourneyCommand::StartSessionTurn {
             provider: ModelProvider::Agy,
-            prompt: format!("canary-input {canary}"),
+            prompt: format!("{private_body} canary-input {canary}"),
             actor: ModelActor::MobileReadonly,
         },
         JourneyCommand::CheckRestartPersistence,
@@ -2022,9 +2141,10 @@ async fn state_model_cli_runs_real_server_redacts_secret_canary_and_distinguishe
     let provenance = ExecutionProvenance {
         authority: EvidenceAuthority::ClassARunner,
         client_kind: ClientExecutionKind::ServerApiContractOnly,
-        server_version: "0.2.0-journey-l1".into(),
+        server_version: shrunk.minimal_mismatch.server_version.clone(),
         server_bin_sha256: build.server_bin_sha256.clone(),
         runner_bin_sha256: build.runner_bin_sha256.clone(),
+        key_id: None,
     };
     let artifact =
         CounterexampleArtifact::from_shrink(&cfg, &shrunk, provenance).expect("artifact");
@@ -2034,8 +2154,12 @@ async fn state_model_cli_runs_real_server_redacts_secret_canary_and_distinguishe
         !file_text.contains(&canary),
         "secret canary leaked into artifact file: {file_text}"
     );
+    assert!(
+        !file_text.contains(private_body),
+        "private user body leaked into artifact file: {file_text}"
+    );
 
-    let replay_ok = Command::new(&paths.runner_bin)
+    let replay_flaky = Command::new(&paths.runner_bin)
         .args(["state-model", "--replay"])
         .arg(&saved)
         .args(["--class-b-off", "--server-bin"])
@@ -2043,27 +2167,89 @@ async fn state_model_cli_runs_real_server_redacts_secret_canary_and_distinguishe
         .arg("--migrations-dir")
         .arg(&paths.migrations_dir)
         .output()
-        .expect("replay cli");
-    let replay_stdout = String::from_utf8_lossy(&replay_ok.stdout);
-    let replay_stderr = String::from_utf8_lossy(&replay_ok.stderr);
-    assert!(
-        replay_ok.status.success(),
-        "stdout={replay_stdout} stderr={replay_stderr}"
+        .expect("replay same-build flaky cli");
+    let flaky_stdout = String::from_utf8_lossy(&replay_flaky.stdout);
+    let flaky_stderr = String::from_utf8_lossy(&replay_flaky.stderr);
+    assert_eq!(
+        replay_flaky.status.code(),
+        Some(4),
+        "same-build pass must exit 4 (flaky_pass), stdout={flaky_stdout} stderr={flaky_stderr}"
     );
-    assert!(!replay_stdout.contains(&canary), "canary in stdout");
-    assert!(!replay_stderr.contains(&canary), "canary in stderr");
-    let replay_json: Value = serde_json::from_str(&replay_stdout).expect("replay json");
-    assert_eq!(replay_json["status"], "fixed_pass");
+    assert!(!flaky_stdout.contains(&canary), "canary in stdout");
+    assert!(!flaky_stderr.contains(&canary), "canary in stderr");
+    assert!(!flaky_stdout.contains(private_body), "body in stdout");
+    let flaky_json: Value = serde_json::from_str(&flaky_stdout).expect("flaky json");
+    assert_eq!(flaky_json["status"], "flaky_pass");
+    assert_eq!(flaky_json["same_build"], true);
+
+    let other_sha = other_build_sha(&build.commit_sha);
+    let replay_cross_fixed = Command::new(&paths.runner_bin)
+        .args(["state-model", "--replay"])
+        .arg(&saved)
+        .args([
+            "--allow-cross-build-fix-verification",
+            "--commit-sha",
+            &other_sha,
+            "--class-b-off",
+            "--server-bin",
+        ])
+        .arg(&paths.server_bin)
+        .arg("--migrations-dir")
+        .arg(&paths.migrations_dir)
+        .output()
+        .expect("replay cross-build fix cli");
+    let fixed_stdout = String::from_utf8_lossy(&replay_cross_fixed.stdout);
+    let fixed_stderr = String::from_utf8_lossy(&replay_cross_fixed.stderr);
+    assert!(
+        replay_cross_fixed.status.success(),
+        "cross-build fix verification must exit 0: stdout={fixed_stdout} stderr={fixed_stderr}"
+    );
+    assert!(!fixed_stdout.contains(&canary), "canary in stdout");
+    assert!(!fixed_stderr.contains(&canary), "canary in stderr");
+    let fixed_json: Value = serde_json::from_str(&fixed_stdout).expect("fixed json");
+    assert_eq!(fixed_json["status"], "fixed_pass");
+    assert_eq!(fixed_json["same_build"], false);
+
+    let replay_mode_mismatch = Command::new(&paths.runner_bin)
+        .args(["state-model", "--replay"])
+        .arg(&saved)
+        .arg("--server-bin")
+        .arg(&paths.server_bin)
+        .arg("--migrations-dir")
+        .arg(&paths.migrations_dir)
+        .output()
+        .expect("replay class_b mismatch cli");
+    assert!(!replay_mode_mismatch.status.success());
+    let mode_stderr = String::from_utf8_lossy(&replay_mode_mismatch.stderr);
+    assert!(
+        mode_stderr.contains("CLASS_B_MODE_MISMATCH"),
+        "missing --class-b-off must be rejected: {mode_stderr}"
+    );
+
+    let parse_err_out = Command::new(&paths.runner_bin)
+        .args(["state-model", "--seed", &canary])
+        .output()
+        .expect("cli parse error redaction");
+    assert_eq!(parse_err_out.status.code(), Some(2));
+    let parse_stderr = String::from_utf8_lossy(&parse_err_out.stderr);
+    assert!(
+        !parse_stderr.contains(&canary),
+        "CLI parse error stderr leaked secret canary: {parse_stderr}"
+    );
+    assert!(
+        parse_stderr.contains("[REDACTED"),
+        "CLI parse error stderr must redact secret canary: {parse_stderr}"
+    );
 
     let dup_seq = vec![
         JourneyCommand::CreateBot {
             slug: "cli-dup-500".into(),
-            display_name: format!("dup {canary}"),
+            display_name: format!("{private_body} dup {canary}"),
             actor: ModelActor::Owner,
         },
         JourneyCommand::CreateBot {
             slug: "cli-dup-500".into(),
-            display_name: format!("dup {canary}"),
+            display_name: format!("{private_body} dup {canary}"),
             actor: ModelActor::Owner,
         },
     ];
@@ -2090,9 +2276,10 @@ async fn state_model_cli_runs_real_server_redacts_secret_canary_and_distinguishe
     let dup_prov = ExecutionProvenance {
         authority: EvidenceAuthority::ClassARunner,
         client_kind: ClientExecutionKind::ServerApiContractOnly,
-        server_version: "0.2.0-journey-l1".into(),
+        server_version: dup_shrink.minimal_mismatch.server_version.clone(),
         server_bin_sha256: build.server_bin_sha256.clone(),
         runner_bin_sha256: build.runner_bin_sha256.clone(),
+        key_id: None,
     };
     let dup_cfg = GeneratorConfig {
         seed: 0x856,
@@ -2107,6 +2294,10 @@ async fn state_model_cli_runs_real_server_redacts_secret_canary_and_distinguishe
     let dup_saved = dup_artifact.save_to_dir(&dir).expect("save dup");
     let dup_file_text = fs::read_to_string(&dup_saved).expect("read dup");
     assert!(!dup_file_text.contains(&canary), "canary in dup artifact");
+    assert!(
+        !dup_file_text.contains(private_body),
+        "private body in dup artifact"
+    );
 
     let replay_reproduced = Command::new(&paths.runner_bin)
         .args(["state-model", "--replay"])
@@ -2132,14 +2323,17 @@ async fn state_model_cli_runs_real_server_redacts_secret_canary_and_distinguishe
         !rep_stderr.contains(&canary),
         "canary leaked to replay stderr"
     );
+    assert!(
+        !rep_stdout.contains(private_body),
+        "private body leaked to replay stdout"
+    );
     let rep_json: Value = serde_json::from_str(&rep_stdout).expect("rep json");
     assert_eq!(rep_json["status"], "reproduced");
 
-    let other_sha = other_build_sha(&build.commit_sha);
     let replay_bad_build = Command::new(&paths.runner_bin)
         .args(["state-model", "--replay"])
         .arg(&saved)
-        .args(["--commit-sha", &other_sha, "--server-bin"])
+        .args(["--class-b-off", "--commit-sha", &other_sha, "--server-bin"])
         .arg(&paths.server_bin)
         .arg("--migrations-dir")
         .arg(&paths.migrations_dir)
