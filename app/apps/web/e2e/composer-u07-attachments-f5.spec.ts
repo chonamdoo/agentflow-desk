@@ -10,6 +10,7 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
   test.setTimeout(120_000);
 
   let server: E2eServer;
+  let serverOtherHost: E2eServer;
   let tmpDir = "";
   let newAttachPath = "";
   let sessionAttachPath = "";
@@ -17,6 +18,7 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
 
   test.beforeAll(async () => {
     server = await startE2eServer({ legacyFixture: true });
+    serverOtherHost = await startE2eServer({ legacyFixture: true });
     tmpDir = mkdtempSync(join(tmpdir(), "af-1158-on-1080-"));
     newAttachPath = join(tmpDir, "u07-new-session.txt");
     sessionAttachPath = join(tmpDir, "u07-existing-session.txt");
@@ -28,6 +30,7 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
 
   test.afterAll(async () => {
     await server?.stop();
+    await serverOtherHost?.stop();
     if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -149,15 +152,34 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     await page.waitForLoadState("networkidle");
     await page.locator('input[type="file"]').first().setInputFiles(newAttachPath);
     await page.locator("fieldset textarea").first().fill("@README.md before 401 purge");
-    const hasScopedBefore401 = await page.evaluate(
-      (k) => sessionStorage.getItem(k) !== null && localStorage.getItem("codeden.composer") === null,
-      SCOPED_DRAFT_KEY,
-    );
-    expect(hasScopedBefore401).toBe(true);
+    const pre401Snapshot = await page.evaluate((k) => {
+      const raw = sessionStorage.getItem(k);
+      return {
+        raw,
+        legacyLocal: localStorage.getItem("codeden.composer"),
+      };
+    }, SCOPED_DRAFT_KEY);
+    expect(pre401Snapshot.raw).not.toBeNull();
+    expect(pre401Snapshot.raw).toContain("u07-new-session.txt");
+    expect(pre401Snapshot.raw).toContain("@README.md before 401 purge");
+    expect(pre401Snapshot.legacyLocal).toBeNull();
 
+    const observed401Urls: string[] = [];
+    const on401Response = (res: { status(): number; url(): string }) => {
+      if (res.status() === 401) {
+        observed401Urls.push(res.url());
+      }
+    };
+    page.on("response", on401Response);
     await context.clearCookies();
     await page.reload({ waitUntil: "domcontentloaded" });
-    await page.waitForTimeout(1000);
+    await expect.poll(() => observed401Urls.length, { timeout: 10_000 }).toBeGreaterThan(0);
+    await expect
+      .poll(() => page.evaluate((k) => sessionStorage.getItem(k), SCOPED_DRAFT_KEY), {
+        timeout: 10_000,
+      })
+      .toBeNull();
+    page.off("response", on401Response);
     const scopedAfter401 = await page.evaluate(
       (k) => ({
         session: sessionStorage.getItem(k),
@@ -166,6 +188,29 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
       SCOPED_DRAFT_KEY,
     );
     expect(scopedAfter401).toEqual({ session: null, legacyLocal: null });
+
+    await page.goto(serverOtherHost.launchUrl, { waitUntil: "domcontentloaded" });
+    await page.waitForLoadState("networkidle");
+    const otherHostHeaders = { authorization: `Bearer ${serverOtherHost.token}` };
+    await page.request.post(`${serverOtherHost.url}/api/setup/complete`, {
+      headers: otherHostHeaders,
+      data: {},
+    });
+    const resOther = await page.request.post(`${serverOtherHost.url}/api/projects`, {
+      headers: otherHostHeaders,
+      data: { source: { type: "local", path: repoB } },
+    });
+    expect(resOther.ok()).toBe(true);
+    const { project: otherProject } = (await resOther.json()) as { project: { id: string } };
+    await page.goto(`${serverOtherHost.url}/projects/${otherProject.id}/new`);
+    await page.waitForLoadState("networkidle");
+    const otherHostStorage = await page.evaluate(
+      (k) => sessionStorage.getItem(k),
+      SCOPED_DRAFT_KEY,
+    );
+    expect(otherHostStorage).toBeNull();
+    await expect(page.locator("main")).not.toContainText("u07-new-session.txt");
+    await expect(page.locator("fieldset textarea").first()).toHaveValue("");
 
     await page.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
     await page.waitForLoadState("networkidle");
