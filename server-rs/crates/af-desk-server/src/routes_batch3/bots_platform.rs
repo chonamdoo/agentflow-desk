@@ -33,10 +33,11 @@ use crate::agy_routing::ALLOWED_ACTION_KINDS;
 use crate::artifact_security::with_sandboxed_artifact_headers;
 use crate::chat_attachments::{
     format_attachments_prompt_block, format_attachments_summary, prepare_room_uploads,
-    register_saved_attachments_as_artifacts,
 };
 
-use crate::bot_chat_runner::{BotChatRuntime, prepare_direct_chat_turn, spawn_bot_chat_turn};
+use crate::bot_chat_runner::{
+    BotChatRuntime, apply_direct_turn_options, prepare_direct_chat_turn, spawn_bot_chat_turn,
+};
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::af_cli::delegation::{
     AfDelegationApprovalBinding, AfDelegationOutcome, AfDelegationParams, DelegationOrigin,
@@ -1678,65 +1679,6 @@ async fn handle_post_hill_climb_runs(ctx: &Batch3Context<'_>) -> Response<Full<B
 }
 
 const MAX_RETAINED_BACKUPS: usize = 10;
-
-async fn register_saved_attachments_as_temp_blobs(
-    db: &Arc<af_desk_db::DeskDb>,
-    data_dir: &std::path::Path,
-    attachments: &[crate::chat_attachments::SavedChatAttachment],
-) {
-    if attachments.is_empty() {
-        return;
-    }
-    let expires_ms = chrono::Utc::now().timestamp_millis()
-        + af_desk_db::storage_maintenance::TEMP_ATTACHMENT_TTL_MS;
-    let canon_data_dir = fs::canonicalize(data_dir).ok();
-    let items: Vec<(String, String)> = attachments
-        .iter()
-        .filter_map(|att| {
-            let rel = att.path.strip_prefix(data_dir).ok().or_else(|| {
-                canon_data_dir
-                    .as_deref()
-                    .and_then(|c| att.path.strip_prefix(c).ok())
-            })?;
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if rel_str.is_empty() {
-                None
-            } else {
-                Some((att.id.clone(), rel_str))
-            }
-        })
-        .collect();
-    if items.is_empty() {
-        return;
-    }
-    let _ = run_db(db, move |d| {
-        for (id, relpath) in items {
-            let _ = d.register_temp_blob(&id, &relpath, "chat_attachment", expires_ms);
-        }
-        Ok(())
-    })
-    .await;
-}
-
-async fn pin_saved_attachments(
-    db: &Arc<af_desk_db::DeskDb>,
-    owner_id: &str,
-    attachments: &[crate::chat_attachments::SavedChatAttachment],
-) {
-    let trimmed_owner = owner_id.trim();
-    if trimmed_owner.is_empty() || attachments.is_empty() {
-        return;
-    }
-    let ids: Vec<String> = attachments.iter().map(|att| att.id.clone()).collect();
-    let pin_owner = trimmed_owner.to_string();
-    let _ = run_db(db, move |d| {
-        for id in ids {
-            let _ = d.pin_temp_blob(&id, "chat_message", &pin_owner);
-        }
-        Ok(())
-    })
-    .await;
-}
 
 fn prune_old_backup_files(backups_dir: &std::path::Path, keep_latest: usize) {
     let Ok(entries) = fs::read_dir(backups_dir) else {
@@ -4674,7 +4616,7 @@ async fn handle_bot_subroute(
                         model_selection: None,
                         effort_override: None,
                         attachment_context: None,
-                        saved_attachments: &[],
+                        uploads: &mut Default::default(),
                     },
                     ctx,
                 )
@@ -5250,7 +5192,7 @@ async fn handle_bot_subroute(
                 .unwrap_or_else(|| format!("conv-{canonical_bid}"));
             let bid_for_att = canonical_bid.clone();
             let ingest_res = tokio::task::spawn_blocking(move || {
-                crate::chat_attachments::ingest_bot_conversation_chat_attachments(
+                crate::chat_attachments::stage_bot_uploads(
                     &data_dir_for_att,
                     &bid_for_att,
                     &conv_id_for_att,
@@ -5258,7 +5200,7 @@ async fn handle_bot_subroute(
                 )
             })
             .await;
-            let (mut body, saved_attachments) = match ingest_res {
+            let (mut body, mut uploads) = match ingest_res {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(err)) => return Some(ctx.err(err.status, err.code, &err.message)),
                 Err(err) => {
@@ -5269,17 +5211,7 @@ async fn handle_bot_subroute(
                     ));
                 }
             };
-            register_saved_attachments_as_temp_blobs(ctx.db, ctx.data_dir, &saved_attachments)
-                .await;
-            register_saved_attachments_as_artifacts(
-                ctx.db,
-                ctx.data_dir,
-                None,
-                None,
-                &saved_attachments,
-            )
-            .await;
-            if let Some(summary) = format_attachments_summary(&saved_attachments)
+            if let Some(summary) = format_attachments_summary(uploads.files())
                 && let Some(obj) = body.as_object_mut()
             {
                 let existing = obj
@@ -5296,7 +5228,7 @@ async fn handle_bot_subroute(
                 };
                 obj.insert("content".to_string(), Value::String(combined));
             }
-            let attachment_context = format_attachments_prompt_block(&saved_attachments);
+            let attachment_context = format_attachments_prompt_block(uploads.files());
             let selection = match ctx.chat_model_selection(&body).await {
                 Ok(selection) => selection,
                 Err(err) => return Some(db_error_response(err, &b1)),
@@ -5383,7 +5315,7 @@ async fn handle_bot_subroute(
                         model_selection: selection.clone(),
                         effort_override: effort_override.clone(),
                         attachment_context: attachment_context.clone(),
-                        saved_attachments: &saved_attachments,
+                        uploads: &mut uploads,
                     },
                     ctx,
                 )
@@ -5417,33 +5349,22 @@ async fn handle_bot_subroute(
                     ));
                 }
             }
-            let attachments_for_turn = saved_attachments.clone();
             let actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
-                let (payload, mut turn) = prepare_direct_chat_turn(
-                    db,
-                    &bot_id,
-                    &body,
-                    &attachments_for_turn,
-                    actor_grant,
-                )?;
-                if let Some(turn) = turn.as_mut() {
-                    turn.model_selection = selection;
-                    turn.effort_override = effort_override;
-                    turn.attachment_context = attachment_context;
-                    turn.attachments = attachments_for_turn;
-                }
+                let (payload, mut turn) =
+                    prepare_direct_chat_turn(db, &bot_id, &body, uploads, actor_grant)?;
+                apply_direct_turn_options(
+                    turn.as_mut(),
+                    selection,
+                    effort_override,
+                    attachment_context,
+                    None,
+                );
                 Ok((payload, turn))
             })
             .await;
             return Some(match res {
                 Ok((payload, Some(turn))) => {
-                    let is_dup = payload.get("duplicate").and_then(Value::as_bool) == Some(true);
-                    if !is_dup
-                        && let Some(conv_id) = payload.get("conversationId").and_then(Value::as_str)
-                    {
-                        pin_saved_attachments(ctx.db, conv_id, &saved_attachments).await;
-                    }
                     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     spawn_bot_chat_turn(
                         BotChatRuntime {
@@ -5457,12 +5378,6 @@ async fn handle_bot_subroute(
                     json_response_opts(StatusCode::CREATED, &payload, ctx.csp_host, ctx.skip_csp)
                 }
                 Ok((payload, None)) => {
-                    let is_dup = payload.get("duplicate").and_then(Value::as_bool) == Some(true);
-                    if !is_dup
-                        && let Some(conv_id) = payload.get("conversationId").and_then(Value::as_str)
-                    {
-                        pin_saved_attachments(ctx.db, conv_id, &saved_attachments).await;
-                    }
                     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
                 }
                 Err(err) => direct_chat_error(err, ctx),
