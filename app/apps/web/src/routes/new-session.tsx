@@ -8,7 +8,6 @@ import { ConflictCard } from "@/components/project/conflict-card";
 import { NewSessionHeader } from "@/components/project/new-session-header";
 import { useDraftPolicy } from "@/components/project/use-draft-policy";
 import { useStartDraft } from "@/components/project/use-start-draft";
-import { useProviderAccountsList } from "@/lib/api/provider-accounts-api";
 import { useI18n } from "@/lib/i18n";
 import { resolveDraftChoice } from "@/lib/new-session";
 import {
@@ -30,7 +29,6 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const loaded = useSnapshot().data !== undefined;
   const project = useProject(projectId);
   const providers = useEnabledProviders();
-  const { data: accountsData } = useProviderAccountsList();
   const { t } = useI18n();
   const defaultAutonomy = useSnapshotData<AutonomyLevel>(
     (s) => s.settings.autonomy.default,
@@ -53,8 +51,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const policy = useDraftPolicy(
     projectId,
     resolved,
-    draft.choice,
-    accountsData?.accounts,
+    draft.choice.provider ?? project?.defaultProvider ?? agent?.provider,
     !!project,
   );
   const start = useStartDraft(projectId, resolved, draft.workKey, policy);
@@ -155,7 +152,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
         options={
           <DraftOptions
             providers={providers}
-            accounts={accountsData?.accounts}
+            accounts={policy.accounts}
             choice={draft.choice}
             resolved={resolved}
             checks={checks}
@@ -168,26 +165,26 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             <div
               role="status"
               data-testid="draft-policy"
-              className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm"
+              className="flex max-h-32 flex-wrap items-center gap-2 overflow-y-auto px-3 py-2 text-sm"
             >
               <span>{policy.message}</span>
-              {policy.candidates.map(({ model, account }) => (
+              {policy.candidates.map(({ provider, model, account }) => (
                 <button
-                  key={JSON.stringify([account, model])}
+                  key={JSON.stringify([provider, account, model])}
                   type="button"
                   className="chip"
                   disabled={start.sending}
                   onClick={() =>
                     setChoice(projectId, {
                       ...draft.choice,
-                      provider: resolved.provider?.id ?? null,
+                      provider,
                       accountId: account === "default" ? null : account,
                       model,
                       effort: null,
                     })
                   }
                 >
-                  {model} · {account}
+                  {provider} · {model} · {account}
                 </button>
               ))}
               <button

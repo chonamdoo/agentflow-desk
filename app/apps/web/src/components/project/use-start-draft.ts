@@ -158,9 +158,15 @@ export function useStartDraft(
       ? conflict.request
       : { ...currentRequest(), workKey: record.request.workKey };
     decidedInput.current = request.input;
-    if (!isPersisted(record)) return client.startSession({ ...request, conflict: decision });
-    const replacement = decision.resolution === "skip" ? {} : { start: request };
-    return (await client.resolveConflict(record.id, { ...decision, ...replacement })).result;
+    try {
+      if (!isPersisted(record))
+        return await client.startSession({ ...request, conflict: decision });
+      const replacement = skip ? {} : { start: request };
+      return (await client.resolveConflict(record.id, { ...decision, ...replacement })).result;
+    } catch (error) {
+      if (!skip) policy.refresh();
+      throw error;
+    }
   };
 
   /**
