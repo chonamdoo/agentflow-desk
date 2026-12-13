@@ -21,15 +21,19 @@ import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.StatusTone
 
 object AgentFlowSpacing {
-    val s1u = 4.dp
-    val s2u = 8.dp
-    val s3u = 12.dp
-    val s4u = 16.dp
-    val s5u = 20.dp
-    val s6u = 24.dp
-    val s7u = 32.dp
-    val s8u = 48.dp
-    val s9u = 72.dp
+    val s0_5u = GeneratedAgentFlowSpacing.s0_5u
+    val s1u = GeneratedAgentFlowSpacing.s1u
+    val s1_5u = GeneratedAgentFlowSpacing.s1_5u
+    val s2u = GeneratedAgentFlowSpacing.s2u
+    val s2_5u = GeneratedAgentFlowSpacing.s2_5u
+    val s3u = GeneratedAgentFlowSpacing.s3u
+    val s3_5u = GeneratedAgentFlowSpacing.s3_5u
+    val s4u = GeneratedAgentFlowSpacing.s4u
+    val s5u = GeneratedAgentFlowSpacing.s5u
+    val s6u = GeneratedAgentFlowSpacing.s6u
+    val s7u = GeneratedAgentFlowSpacing.s7u
+    val s8u = GeneratedAgentFlowSpacing.s8u
+    val s9u = GeneratedAgentFlowSpacing.s9u
 }
 
 object AgentFlowRadius {

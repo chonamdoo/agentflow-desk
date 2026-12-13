@@ -1,14 +1,14 @@
 ---
 status: accepted
 date: 2026-11-28
-scope: agentflow-desk (web, desk-gpui)
+scope: agentflow-desk (web, desk-gpui, mobile/android, mobile/ios)
 ---
 
 # ADR-0008: 디자인 시스템 단일 진실 공급원(SSOT) 및 교차 화면 공용 컴포넌트 원칙
 
-`agentflow-desk`의 웹 UI(`app/apps/web`)와 네이티브 GPUI 데스크톱 UI(`experiments/desk-gpui`)에서 여러 화면과 패널을 가로지르는 UI 패턴(멘션 팝업, 봇 호출 카드, 모델 피커 팝오버, 상태 필, 채팅·컴포저 간격 토큰, 대화상자)이 복붙·색상 하드코딩·임의 여백으로 갈라지는 것을 막기 위해 디자인 시스템 단일 진실 공급원(SSOT)과 공용 드롭인 컴포넌트 원칙을 본 ADR로 고정한다. 기존 절대 규칙(`AGENTS.md`), 코드 품질·`no-comments`·UI 레이아웃 실측 검증 원칙(`docs/adr/0001-coding-and-design-principles.md`), UI 문구·명칭 기준(`docs/adr/0003-ui-copy-and-naming.md`), 단일 제품 IA·비가시 코어 경계(`docs/adr/0005-unified-product-ia-conversational-bots-and-invisible-core.md`)와 함께 적용한다.
+`agentflow-desk`의 웹 UI(`app/apps/web`), 네이티브 GPUI 데스크톱 UI(`experiments/desk-gpui`), Android UI(`mobile/android`), iOS UI(`mobile/ios`)에서 여러 화면과 패널을 가로지르는 UI 패턴(멘션 팝업, 봇 호출 카드, 모델 피커 팝오버, 상태 필, 여백 눈금 토큰, 대화상자)이 복붙·색상 하드코딩·임의 여백으로 갈라지는 것을 막기 위해 디자인 시스템 단일 진실 공급원(SSOT)과 공용 드롭인 컴포넌트 원칙을 본 ADR로 고정한다. 기존 절대 규칙(`AGENTS.md`), 코드 품질·`no-comments`·UI 레이아웃 실측 검증 원칙(`docs/adr/0001-coding-and-design-principles.md`), UI 문구·명칭 기준(`docs/adr/0003-ui-copy-and-naming.md`), 단일 제품 IA·비가시 코어 경계(`docs/adr/0005-unified-product-ia-conversational-bots-and-invisible-core.md`)와 함께 적용한다.
 
-**결정 한 줄:** **Web은 `app/apps/web/src/components/ui/design-system.ts`·`app/apps/web/src/components/ui/*`·CSS 토큰 변수를, GPUI는 `experiments/desk-gpui/crates/desk-gpui/src/theme.rs`·`experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs`를 유일한 디자인 시스템 SSOT로 고정하고, 모든 교차 화면 UI 패턴은 이 SSOT 모듈 안의 재사용 가능한 드롭인 컴포넌트로 작성해 마운트만 한다.**
+**결정 한 줄:** **4플랫폼 공통 여백 눈금은 `design/tokens/spacing.json`과 `af-desk-tools gen-spacing-tokens` 생성기를 유일한 SSOT로 고정하고, 플랫폼별 색상·컴포넌트는 Web(`app/apps/web/src/components/ui/design-system.ts`·`app/apps/web/src/components/ui/*`·`app/apps/web/src/index.css`), GPUI(`experiments/desk-gpui/crates/desk-gpui/src/theme.rs`·`experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs`), Android(`mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/AgentFlowTheme.kt`), iOS(`mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/Theme.swift`)를 정본으로 두며, 모든 교차 화면 UI 패턴은 이 SSOT 모듈 안의 재사용 가능한 드롭인 컴포넌트로 작성해 마운트만 한다.**
 
 ---
 
@@ -24,12 +24,15 @@ scope: agentflow-desk (web, desk-gpui)
 
 | 계층 | SSOT 정본 모듈 | 역할 및 제공 대상 |
 |---|---|---|
-| **Web 토큰** | `app/apps/web/src/index.css` | `--bg`, `--sunk`, `--s1`..`--s3`, `--fg`..`--fg4`, `--line`, `--line-2`, `--hl`, `--hl-2`, `--lift-1`..`--lift-3`, `--r-xs`..`--r-2xl`/`--r-pill`, `--action`, `--action-ink`, `--ember`, 상태 토큰(`--running`, `--needs`, `--done`, `--failed`, `--idle`, `--refusal`, `--sealed`, `--human`, `--merged`) |
+| **공통 여백 눈금 원본 · 생성기** | `design/tokens/spacing.json`, `server-rs/crates/af-desk-tools/src/spacing_tokens.rs` | 4플랫폼 공통 13단계 여백 눈금(기본 9단계 `4, 8, 12, 16, 20, 24, 32, 48, 72` + 반 칸 4단계 `2, 6, 10, 14` = `s0_5u`, `s1_5u`, `s2_5u`, `s3_5u`)을 단일 원본으로 정의하고 `af-desk-tools gen-spacing-tokens --write \| --check`로 4플랫폼 생성물을 결정적으로 동기화 |
+| **Web 토큰** | `app/apps/web/src/index.css`, `app/apps/web/src/styles/generated-spacing.css` | `--s0_5u`..`--s9u`(생성 CSS `@import`), `--bg`, `--sunk`, `--s1`..`--s3`, `--fg`..`--fg4`, `--line`, `--line-2`, `--hl`, `--hl-2`, `--lift-1`..`--lift-3`, `--r-xs`..`--r-2xl`/`--r-pill`, `--action`, `--action-ink`, `--ember`, 상태 토큰(`--running`, `--needs`, `--done`, `--failed`, `--idle`, `--refusal`, `--sealed`, `--human`, `--merged`) |
 | **Web 공용 컴포넌트 배럴** | `app/apps/web/src/components/ui/design-system.ts` | `app/apps/web/src/components/ui/*`의 모든 공용 프리미티브와 교차 화면 패턴의 단일 export 진입점 |
 | **Web 공용 UI 디렉터리** | `app/apps/web/src/components/ui/*` | `badge.tsx`, `card.tsx`, `approval-card.tsx`, `bot-character.tsx`, `bot-mention-popup.tsx`, `bot-call-card.tsx`, `code.tsx`, `dialog.tsx`, `alert-dialog.tsx`, `popover.tsx`, `select.tsx`, `sheet.tsx`, `fsm.tsx`, `genui.tsx`, `ds-icon.tsx` 등 |
-| **GPUI 토큰** | `experiments/desk-gpui/crates/desk-gpui/src/theme.rs` | `ThemePalette`(라이트/다크 표면·전경·선·상태 색·`lift_1`/`lift_2`/`lift_3`), `radius`, `spacing`(채팅/컴포저 간격 상수), `status_pill`, `primary_action_style`, `type_scale`, 단축키 힌트 상수 |
+| **GPUI 토큰** | `experiments/desk-gpui/crates/desk-gpui/src/theme.rs`, `experiments/desk-gpui/crates/desk-gpui/src/generated_spacing.rs` | `space::S0_5U`..`S9U`·`SPACE_SCALE`(생성 모듈 재노출), `ThemePalette`(라이트/다크 표면·전경·선·상태 색·`lift_1`/`lift_2`/`lift_3`), `radius`, `spacing`(채팅/컴포저 간격 상수), `status_pill`, `primary_action_style`, `type_scale`, 단축키 힌트 상수 |
 | **GPUI 공용 컴포넌트** | `experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs` | `BotMentionCandidate`, UTF-8 안전 `@` 멘션 추출·필터·적용, `render_bot_mention_popup`, `BotCallDisplayKind`, `parse_bot_call_events`, `render_bot_call_row`, `render_user_message_with_mentions`, `render_block_scroll_viewport`, `render_modal_scrim`, `render_delete_blocker_banner` 등 교차 화면 드롭인 컴포넌트 |
 | **GPUI 공용 아이콘·아바타** | `experiments/desk-gpui/crates/desk-gpui/src/icons.rs`, `experiments/desk-gpui/crates/desk-gpui/src/bot_avatars.rs` | `IconName`(`Calendar`, `Refresh`, `Folder`, `Plus` 등 내장 SVG 에셋)과 `icon_svg`, `resolve_bot_avatar`·`render_resolved_bot_avatar` 기반 봇 아바타 렌더링 SSOT |
+| **Android 토큰** | `mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/AgentFlowTheme.kt`, `mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/GeneratedAgentFlowSpacing.kt` | `AgentFlowSpacing`(`s0_5u`..`s9u`, 생성 객체 참조), `AgentFlowRadius`, `AgentFlowBorder`, `AgentFlowDuration`, `AgentFlowMotion`, `AgentFlowColors` |
+| **iOS 토큰** | `mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/Theme.swift`, `mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/GeneratedAgentFlowSpace.swift` | `AgentFlowSpace`(`u0_5`..`u9`, 생성 열거형 참조), `AgentFlowRadius`, `AgentFlowFont`, `AgentFlowDuration`, `AgentFlowLayout`, `AgentFlowMotion`, `AgentFlowPalette` |
 
 ---
 
@@ -98,6 +101,27 @@ scope: agentflow-desk (web, desk-gpui)
 | T0-b | 파일 전체. 파일별·패턴별 건수가 `experiments/desk-gpui/design-token-baseline.json`을 넘거나 기준 커밋보다 늘면 실패하고, 기준선에 없는 파일은 0건이어야 한다 | `--check-design-tokens`, `tools/check-adr-ci.sh` 2단계 |
 | T3(엄격 전환) | 기준선 파일 삭제 뒤 전체 0건. 기준선 파일이 다시 생기면 `af-adr-lint` 자체 시험이 실패한다 | 같은 자리 |
 
+### 3.3 4플랫폼 공통 여백 원본 · Rust 생성기 · 신규 직접값 차단 (2026-12-13 개정)
+
+Web, GPUI, Android, iOS 네 플랫폼이 같은 4px 기반 여백 눈금을 공유하고 플랫폼 간 표 불일치와 신규 여백 하드코딩을 막기 위해 아래 규칙을 강제한다.
+
+1. **단일 원본과 반 칸 공유:** 여백 눈금의 유일한 정본은 `design/tokens/spacing.json`이다. 기존 9단계(`4, 8, 12, 16, 20, 24, 32, 48, 72`)에 반 칸 4단계(`2, 6, 10, 14` = `s0_5u`, `s1_5u`, `s2_5u`, `s3_5u`)를 더해 총 13단계를 네 플랫폼이 그대로 공유한다.
+2. **결정적 Rust 생성기와 수동 편집 금지:** `server-rs/crates/af-desk-tools/src/spacing_tokens.rs` (`af-desk-tools gen-spacing-tokens --write | --check`, zero-Python)가 아래 네 생성 파일을 결정적으로 생성한다. 생성 파일은 직접 편집하지 않고 반드시 `design/tokens/spacing.json`을 수정한 뒤 `--write`로 재생성한다.
+
+| 플랫폼 | 생성 파일 (직접 편집 금지) | 플랫폼 정본 연결 및 하위 호환 심볼 |
+|---|---|---|
+| Web | `app/apps/web/src/styles/generated-spacing.css` | `app/apps/web/src/index.css`가 `@import`로 연결하며 `--s0_5u`..`--s9u` 노출 |
+| GPUI | `experiments/desk-gpui/crates/desk-gpui/src/generated_spacing.rs` | `experiments/desk-gpui/crates/desk-gpui/src/theme.rs`가 `space::S0_5U`..`S9U`와 `SPACE_SCALE`로 재노출 (`space::legacy`·`ThemePalette` 보존) |
+| Android | `mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/GeneratedAgentFlowSpacing.kt` | `AgentFlowTheme.kt`의 `AgentFlowSpacing`이 `s0_5u`..`s9u`로 참조 (기존 `s1u`..`s9u` 유지) |
+| iOS | `mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/GeneratedAgentFlowSpace.swift` | `Theme.swift`의 `AgentFlowSpace`가 `u0_5`..`u9`로 참조 (기존 `u1`..`u9` 유지) |
+
+3. **CI 불일치 차단:** `tools/check-adr-ci.sh` Stage 10이 `af-desk-tools gen-spacing-tokens --repo-root <ROOT> --check`를 실행한다. `design/tokens/spacing.json`과 4플랫폼 생성물 중 하나라도 다르거나 누락되면 CI가 즉시 실패한다.
+4. **4플랫폼 신규 여백 직접값 diff 차단 (`af-adr-lint`):** 기존 기준선(`experiments/desk-gpui/design-token-baseline.json`)은 확대하지 않으며, 새로 추가하거나 고쳐 쓴 줄의 직접 여백 수치를 아래 규칙으로 차단한다.
+   - **GPUI (`gpui-direct-design-value`):** §3.2 규칙을 유지하고 `generated_spacing.rs`를 `theme.rs`와 함께 SSOT 파일로 인정한다.
+   - **Web (`web-direct-spacing-value`):** `app/apps/web/src/`의 TS/TSX 추가 줄에서 임의 여백 클래스(`p-[17px]`, `gap-[11px]`, `mt-[1.5rem]` 등)와 inline style 정적 여백 수치(`padding: 12`, `gap: "10px"` 등)를 차단한다. 닫힌 예외는 `0`/`0px`, `var(--*)`, `safe-area`(`env(safe-area-inset-*)`)뿐이다.
+   - **Android (`android-direct-spacing-value`):** `mobile/android/`의 Kotlin 추가 줄(SSOT 파일과 테스트 제외)에서 `padding(12.dp)`, `absolutePadding(...)`, `PaddingValues(...)`, `spacedBy(8.dp)`, `Spacer(...height/width/size(8.dp))`, 명명된 여백 인자(`spacing = 8.dp` 등)의 0이 아닌 `.dp` 리터럴을 차단한다. 닫힌 예외는 `0`, 모서리 반경(radius), 테두리(border), 아이콘 크기(icon), 접근성 터치 최소 크기(`44`/`48`), `WindowInsets`뿐이다.
+   - **iOS (`ios-direct-spacing-value`):** `mobile/ios/`의 Swift 추가 줄(SSOT 파일과 테스트 제외)에서 `.padding(12)`, `.padding(.horizontal, 16)`, `EdgeInsets(...)`, `spacing: 8`, `horizontalSpacing:`, `verticalSpacing:`, `.contentMargins(...)`의 0이 아닌 숫자 리터럴을 차단한다. 닫힌 예외는 `0`, 모서리 반경(radius), 테두리(border), 아이콘 크기(icon), 접근성 터치 최소 크기(`44`/`48`), `safeAreaInset`, `GeometryReader`뿐이다.
+
 ---
 
 ## 4. 외부 레퍼런스 참고 및 코드단 흔적 금지 원칙
@@ -110,5 +134,5 @@ scope: agentflow-desk (web, desk-gpui)
 
 ## 5. 결과 및 검토 기준 (Consequences)
 
-- **검토 기준:** 코드 리뷰와 PR 점검 시 ① 새 교차 화면 UI가 Web(`design-system.ts` / `components/ui/*` / `index.css`) 또는 GPUI(`theme.rs` / `ui_components.rs` / `icons.rs` / `bot_avatars.rs`) SSOT에 배치·연결되었는지, ② 각 화면이 복붙 및 raw hex 색상 하드코딩(0건) 없이 기존 토큰과 드롭인 컴포넌트로 마운트하는지, ③ 다크/라이트 테마 양쪽 검증, `|Δ| <= 1.5px` 시각·레이아웃 실측 검증, `no-comments` 규칙을 통과했는지, ④ GPUI 변경이 §3.2에 따라 값을 토큰으로만 참조하고 `gpui-direct-design-value` 위반이 0건인지 확인한다. ④는 리뷰어의 눈이 아니라 `af-adr-lint`의 출력으로 판정한다.
+- **검토 기준:** 코드 리뷰와 PR 점검 시 ① 4플랫폼 여백 변경이 `design/tokens/spacing.json`과 `af-desk-tools gen-spacing-tokens --check`를 통과하고 생성물 수동 편집이 없는지, ② 새 교차 화면 UI가 플랫폼별 SSOT(`design-system.ts` / `components/ui/*` / `index.css`, GPUI `theme.rs` / `ui_components.rs` / `icons.rs` / `bot_avatars.rs`, Android `AgentFlowTheme.kt`, iOS `Theme.swift`)에 배치·연결되었는지, ③ 각 화면이 복붙 및 raw hex 색상 하드코딩(0건) 없이 기존 토큰과 드롭인 컴포넌트로 마운트하는지, ④ 다크/라이트 테마 양쪽 검증, `|Δ| <= 1.5px` 시각·레이아웃 실측 검증, `no-comments` 규칙을 통과했는지, ⑤ `af-adr-lint`의 `gpui-direct-design-value`·`web-direct-spacing-value`·`android-direct-spacing-value`·`ios-direct-spacing-value` 위반이 0건인지 확인한다. ①과 ⑤는 리뷰어의 눈이 아니라 `af-desk-tools`와 `af-adr-lint`의 출력으로 판정한다.
 - **예외 제한:** 특정 화면 한 곳에서만 쓰이는 일회성 배치는 해당 화면 내부에 둘 수 있으나, 2곳 이상에서 쓰이거나 본 ADR §3에 열거된 교차 화면 패턴에 해당하면 즉시 SSOT 모듈로 승격한다.

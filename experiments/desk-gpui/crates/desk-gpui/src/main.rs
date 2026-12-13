@@ -28,6 +28,7 @@ pub(crate) mod failover_toast;
 pub(crate) mod features;
 #[cfg(feature = "gallery")]
 mod gallery;
+pub(crate) mod generated_spacing;
 pub(crate) mod genui_view;
 pub(crate) mod global_search_modal;
 pub(crate) mod health_studio;

@@ -4,6 +4,10 @@ use std::path::Path;
 use crate::Violation;
 use crate::comments::check_comments_and_doc_attrs;
 use crate::design_values::check_gpui_direct_design_values;
+use crate::spacing_values::{
+    check_android_direct_spacing_values, check_ios_direct_spacing_values,
+    check_web_direct_spacing_values,
+};
 use crate::diff::{FileDiff, FileStatus, HunkLine};
 use crate::lexer::{Language, LexedFile, lex_source};
 use crate::manifests::check_cargo_toml_diff;
@@ -110,13 +114,16 @@ pub fn check_file_diff(
         Language::TsJs { .. } => {
             check_ts_skipped_tests(path, &lexed, &added_lines, violations);
             check_no_new_use_effect(path, &lexed, file_diff, &added_lines, violations);
+            check_web_direct_spacing_values(path, &lexed, &added_lines, violations);
         }
         Language::Kotlin => {
             check_kotlin_lint_suppression(path, &lexed, &added_lines, violations);
             check_kotlin_skipped_tests(path, &lexed, &added_lines, violations);
+            check_android_direct_spacing_values(path, &lexed, &added_lines, violations);
         }
         Language::Swift => {
             check_swift_skipped_tests(path, &lexed, &added_lines, violations);
+            check_ios_direct_spacing_values(path, &lexed, &added_lines, violations);
         }
         Language::Python => {}
     }
@@ -2269,6 +2276,7 @@ fn is_gpui_design_system_target(path: &str) -> bool {
         return false;
     }
     if path == "experiments/desk-gpui/crates/desk-gpui/src/theme.rs"
+        || path == "experiments/desk-gpui/crates/desk-gpui/src/generated_spacing.rs"
         || path == "experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs"
         || path.starts_with("experiments/desk-gpui/crates/desk-gpui/src/ui_components/")
     {
@@ -2283,6 +2291,7 @@ fn is_web_design_system_target(path: &str) -> bool {
     }
     if path == "app/apps/web/src/components/ui/design-system.ts"
         || path == "app/apps/web/src/index.css"
+        || path == "app/apps/web/src/styles/generated-spacing.css"
     {
         return false;
     }
