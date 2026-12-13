@@ -323,6 +323,8 @@ public struct RoomMessageDTO: Decodable, Sendable {
     public let createdAt: FlexibleTimestamp?
     public let contentRevision: Int?
     public let durationMs: Int?
+    public let clientMessageId: String?
+    public let requestId: String?
 
     private enum CodingKeys: String, CodingKey {
         case messageId
@@ -350,6 +352,8 @@ public struct RoomMessageDTO: Decodable, Sendable {
         case contentRevision
         case durationMs
         case elapsedMs
+        case clientMessageId
+        case requestId
     }
 
     public init(from decoder: Decoder) throws {
@@ -406,7 +410,24 @@ public struct RoomMessageDTO: Decodable, Sendable {
         self.contentRevision = try? container.decodeIfPresent(Int.self, forKey: .contentRevision)
         self.durationMs = (try? container.decodeIfPresent(Int.self, forKey: .durationMs))
             ?? (try? container.decodeIfPresent(Int.self, forKey: .elapsedMs))
+        self.clientMessageId = try? container.decodeIfPresent(String.self, forKey: .clientMessageId)
+        self.requestId = try? container.decodeIfPresent(String.self, forKey: .requestId)
     }
+}
+
+public struct RoomQueuedMessageDTO: Decodable, Sendable {
+    public let queueId: String?
+    public let clientMessageId: String?
+    public let requestId: String?
+    public let status: String?
+    public let state: String?
+}
+
+public struct RoomDeliveryStateDTO: Decodable, Sendable {
+    public let clientMessageId: String?
+    public let requestId: String?
+    public let status: String?
+    public let state: String?
 }
 
 public struct RoomOwnerCardDTO: Decodable, Sendable {
@@ -519,6 +540,9 @@ public struct RoomsResponseDTO: Decodable, Sendable {
         public let members: [String]?
         public let memberDetails: [RoomMemberDetailDTO]?
         public let messages: [RoomMessageDTO]?
+        public let queuedMessages: [RoomQueuedMessageDTO]?
+        public let activeQueueLaunch: RoomDeliveryStateDTO?
+        public let pendingDeliveries: [RoomDeliveryStateDTO]?
         public let ownerCards: [RoomOwnerCardDTO]?
         public let workspacePath: String?
         public let workspaceLabel: String?
@@ -552,6 +576,9 @@ public struct RoomsResponseDTO: Decodable, Sendable {
             case members
             case memberDetails
             case messages
+            case queuedMessages
+            case activeQueueLaunch
+            case pendingDeliveries
             case ownerCards
             case workspacePath
             case workspaceLabel
@@ -588,6 +615,9 @@ public struct RoomsResponseDTO: Decodable, Sendable {
             self.members = try container.decodeIfPresent([String].self, forKey: .members)
             self.memberDetails = try container.decodeIfPresent([RoomMemberDetailDTO].self, forKey: .memberDetails)
             self.messages = try container.decodeIfPresent([RoomMessageDTO].self, forKey: .messages)
+            self.queuedMessages = try? container.decodeIfPresent([RoomQueuedMessageDTO].self, forKey: .queuedMessages)
+            self.activeQueueLaunch = try? container.decodeIfPresent(RoomDeliveryStateDTO.self, forKey: .activeQueueLaunch)
+            self.pendingDeliveries = try? container.decodeIfPresent([RoomDeliveryStateDTO].self, forKey: .pendingDeliveries)
             self.ownerCards = try? container.decodeIfPresent([RoomOwnerCardDTO].self, forKey: .ownerCards)
             self.workspacePath = try? container.decodeIfPresent(String.self, forKey: .workspacePath)
             self.workspaceLabel = try? container.decodeIfPresent(String.self, forKey: .workspaceLabel)

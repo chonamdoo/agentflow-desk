@@ -166,6 +166,12 @@ public struct RoomDeliveryConfirmed: Error {
     public let record: PendingRoomDelivery
 }
 
+public enum RoomDeliveryReconciliation: Sendable {
+    case confirmedOnServer(RoomSummary)
+    case heldOnServer(state: String, room: RoomSummary)
+    case notObserved
+}
+
 actor RoomOutbox {
     private var busy: [String: [CheckedContinuation<Void, Never>]] = [:]
     private var busySlotsByOwner: [String: Set<String>] = [:]
@@ -336,10 +342,43 @@ actor RoomOutbox {
         return RoomComposerDraft(composerText: sent.content, replyTarget: target, attachments: attachments)
     }
 
+    private func finalizeConfirmedDelivery(
+        _ key: RoomDeliveryKey,
+        record: PendingRoomDelivery,
+        room: RoomSummary
+    ) throws -> RoomSummary {
+        let fileURL = url(key)
+        let confKey = confirmationKey(key, requestId: record.id)
+        confirmations.markConfirmed(confKey)
+        do {
+            do {
+                try fileSystem.removeFile(at: fileURL)
+            } catch CocoaError.fileNoSuchFile {
+                ()
+            }
+            guard !fileSystem.fileExists(at: fileURL) else {
+                throw RoomDeliveryConfirmed(
+                    room: room,
+                    record: PendingRoomDelivery(id: record.id, damaged: false, confirmed: true)
+                )
+            }
+        } catch let confirmed as RoomDeliveryConfirmed {
+            throw confirmed
+        } catch {
+            throw RoomDeliveryConfirmed(
+                room: room,
+                record: PendingRoomDelivery(id: record.id, damaged: false, confirmed: true)
+            )
+        }
+        confirmations.clearConfirmation(confKey)
+        return room
+    }
+
     func deliver(
         _ key: RoomDeliveryKey,
         request: SendRoomMessageRequestDTO?,
         retry: PendingRoomDelivery?,
+        reconcile: (@Sendable (String) async throws -> RoomDeliveryReconciliation)? = nil,
         send: @Sendable (Data) async throws -> RoomSummary
     ) async throws -> RoomSummary {
         let slot = key.context.slot
@@ -374,6 +413,29 @@ actor RoomOutbox {
             try fileSystem.writeEncryptedFile(combined, to: fileURL)
         } else {
             throw DomainError.invalidInput("보류한 요청을 먼저 확인해 주세요.")
+        }
+
+        if retry != nil, let reconcile {
+            let status: RoomDeliveryReconciliation
+            do {
+                status = try await reconcile(record.id)
+            } catch {
+                throw RoomDeliveryDeferred(cause: error, record: record)
+            }
+            switch status {
+            case .confirmedOnServer(let reconciledRoom):
+                return try finalizeConfirmedDelivery(key, record: record, room: reconciledRoom)
+            case .heldOnServer(let serverState, _):
+                throw RoomDeliveryDeferred(
+                    cause: DomainError.serverRefused(
+                        code: serverState,
+                        message: "서버에서 이전 전송 상태를 확인하고 있어요. 잠시 뒤 다시 확인해 주세요."
+                    ),
+                    record: record
+                )
+            case .notObserved:
+                break
+            }
         }
 
         let room: RoomSummary
@@ -412,29 +474,6 @@ actor RoomOutbox {
             throw refusal
         }
 
-        let confKey = confirmationKey(key, requestId: record.id)
-        confirmations.markConfirmed(confKey)
-        do {
-            do {
-                try fileSystem.removeFile(at: fileURL)
-            } catch CocoaError.fileNoSuchFile {
-                ()
-            }
-            guard !fileSystem.fileExists(at: fileURL) else {
-                throw RoomDeliveryConfirmed(
-                    room: room,
-                    record: PendingRoomDelivery(id: record.id, damaged: false, confirmed: true)
-                )
-            }
-        } catch let confirmed as RoomDeliveryConfirmed {
-            throw confirmed
-        } catch {
-            throw RoomDeliveryConfirmed(
-                room: room,
-                record: PendingRoomDelivery(id: record.id, damaged: false, confirmed: true)
-            )
-        }
-        confirmations.clearConfirmation(confKey)
-        return room
+        return try finalizeConfirmedDelivery(key, record: record, room: room)
     }
 }

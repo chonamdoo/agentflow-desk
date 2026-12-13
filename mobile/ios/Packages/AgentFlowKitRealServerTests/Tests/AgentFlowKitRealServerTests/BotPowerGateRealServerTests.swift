@@ -481,6 +481,210 @@ final class BotPowerGateRealServerTests: XCTestCase {
     }
 
     @MainActor
+    func testRealServerRoomOutboxUncertainDeliveryReconcileRestartAndZeroDuplicateSends() async throws {
+        let bin = try XCTUnwrap(ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"])
+        let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("af-ios-972-e2e-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let invocationLog = tempRoot.appendingPathComponent("provider-invocations.log")
+        let outboxDir = tempRoot.appendingPathComponent("PendingRooms", isDirectory: true)
+        let providerScript = """
+        #!/bin/sh
+        set -eu
+        echo "call" >> "\(invocationLog.path)"
+        CLI_ARGS="$*"
+        INPUT=$(cat 2>/dev/null || true)
+        case "$CLI_ARGS" in
+          *exec*)
+            printf '{"type":"thread.started","thread_id":"ios-972-thread"}\\n'
+            printf '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"REAL_E2E_OK"}}\\n'
+            printf '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\\n'
+            ;;
+          *)
+            printf '{"type":"result","subtype":"success","session_id":"ios-972-session","result":"REAL_E2E_OK"}\\n'
+            ;;
+        esac
+        """
+        let migrationsDir = ProcessInfo.processInfo.environment["AFDESK_MIGRATIONS_DIR"].map(URL.init(fileURLWithPath:))
+            ?? repoRootFromTestFile().appendingPathComponent("server-rs/crates/af-desk-db/migrations")
+        let server = try RealAfDeskServerHandle.start(
+            serverBinPath: bin,
+            migrationsDir: migrationsDir,
+            providerScriptOverride: providerScript
+        )
+        do {
+            try await verifyRealServerRoomOutboxJourney(
+                baseURL: server.baseURL,
+                token: server.token,
+                outboxDir: outboxDir,
+                invocationLog: invocationLog
+            )
+        } catch {
+            await server.stop()
+            throw error
+        }
+        await server.stop()
+    }
+
+    @MainActor
+    private func verifyRealServerRoomOutboxJourney(
+        baseURL: URL,
+        token: String,
+        outboxDir: URL,
+        invocationLog: URL
+    ) async throws {
+        func providerCallCount() -> Int {
+            guard let text = try? String(contentsOf: invocationLog, encoding: .utf8) else { return 0 }
+            return text.split(separator: "\n").count
+        }
+        func post(_ path: String, _ body: sending [String: Any]) async throws -> (Int, Data) {
+            var req = URLRequest(url: baseURL.appendingPathComponent(path))
+            req.httpMethod = "POST"
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let http = try XCTUnwrap(resp as? HTTPURLResponse)
+            return (http.statusCode, data)
+        }
+        func makeStack(for profileURL: URL, tokenValue: String) async throws -> (RemoteProfileStore, LiveAgentFlowRepository, RoomOutbox) {
+            let outbox = RoomOutbox(directory: outboxDir, storageScope: "real-e2e-972")
+            let tokenStore = RealServerTokenStore()
+            let apiClient = AgentFlowAPIClient()
+            let profiles = RemoteProfileStore(tokenStore: tokenStore, apiClient: apiClient, roomOutbox: outbox)
+            let profile = RemoteHostProfile(id: "real-972", label: "Real972", baseURL: profileURL, scope: .standard)
+            try await profiles.saveProfile(profile, bearerToken: tokenValue)
+            _ = try await profiles.selectProfile(id: profile.id)
+            let repo = LiveAgentFlowRepository(apiClient: apiClient, profileStore: profiles, signer: RealServerStubSigner())
+            return (profiles, repo, outbox)
+        }
+
+        _ = try await post("/api/setup/complete", [:])
+        for bot in ["writer", "editor"] {
+            _ = try await post("/api/bots", [
+                "botId": bot, "displayName": bot, "role": bot, "kind": "assistant", "autonomyLevel": 1
+            ])
+        }
+        let roomA = "room-outbox-a"
+        let roomB = "room-outbox-b"
+        for rid in [roomA, roomB] {
+            _ = try await post("/api/bots/rooms", [
+                "roomId": rid, "name": rid, "mode": "coordinator", "coordinatorBotId": "writer",
+                "members": ["writer", "editor"], "autoRun": false
+            ])
+        }
+
+        let (_, repo1, outbox1) = try await makeStack(for: baseURL, tokenValue: token)
+        let loadedA = try await repo1.loadRoom(roomId: roomA)
+        let contextA = try XCTUnwrap(loadedA.delivery)
+        let loadedB = try await repo1.loadRoom(roomId: roomB)
+        let contextB = try XCTUnwrap(loadedB.delivery)
+
+        let profileObj = RemoteHostProfile(id: "real-972", label: "Real972", baseURL: baseURL, scope: .standard)
+        let keyA = try RoomDeliveryKey(profile: profileObj, token: token, roomId: roomA, scope: contextA.scope)
+
+        let req1 = SendRoomMessageRequestDTO(
+            content: "first-uncertain-before-server",
+            roomSendScope: contextA.scope,
+            clientMessageId: "ios-real-972-req-1",
+            replyTarget: .bot(botId: "writer", displayName: "writer")
+        )
+        do {
+            _ = try await outbox1.deliver(keyA, request: req1, retry: nil) { _ in
+                throw URLError(.networkConnectionLost)
+            }
+            XCTFail("Expected deferred on transport loss")
+        } catch let deferred as RoomDeliveryDeferred {
+            XCTAssertEqual(deferred.record.id, "ios-real-972-req-1")
+        }
+        XCTAssertEqual(providerCallCount(), 0)
+
+        let (_, repoRestart1, _) = try await makeStack(for: baseURL, tokenValue: token)
+        let pendingB = try await repoRestart1.pendingRoomMessage(contextB)
+        XCTAssertNil(pendingB)
+        let restored1 = try await repoRestart1.pendingRoomMessage(contextA)
+        XCTAssertEqual(restored1, PendingRoomDelivery(id: "ios-real-972-req-1", damaged: false, confirmed: false))
+
+        _ = try await repoRestart1.deliverRoomMessage(contextA, retry: restored1)
+        try await waitUntil(description: "first real-server delivery completed") {
+            try await repoRestart1.fetchRoomDetail(roomId: roomA).isCompleted
+        }
+        let afterFirstPending = try await repoRestart1.pendingRoomMessage(contextA)
+        XCTAssertNil(afterFirstPending)
+        XCTAssertEqual(providerCallCount(), 1)
+
+        let req2 = SendRoomMessageRequestDTO(
+            content: "second-response-dropped-after-server-200",
+            roomSendScope: contextA.scope,
+            clientMessageId: "ios-real-972-req-2",
+            replyTarget: .bot(botId: "editor", displayName: "editor")
+        )
+        let (_, _, outbox2) = try await makeStack(for: baseURL, tokenValue: token)
+        do {
+            _ = try await outbox2.deliver(keyA, request: req2, retry: nil) { wireBytes in
+                var postReq = URLRequest(url: baseURL.appendingPathComponent("/api/bots/rooms/\(roomA)/messages"))
+                postReq.httpMethod = "POST"
+                postReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                postReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                postReq.httpBody = wireBytes
+                let (_, response) = try await URLSession.shared.data(for: postReq)
+                let http = try XCTUnwrap(response as? HTTPURLResponse)
+                XCTAssertEqual(http.statusCode, 200)
+                throw URLError(.networkConnectionLost)
+            }
+            XCTFail("Expected client response drop after real server 200")
+        } catch let deferred as RoomDeliveryDeferred {
+            XCTAssertEqual(deferred.record.id, "ios-real-972-req-2")
+        }
+
+        try await waitUntil(description: "second real-server turn completed before retry") {
+            let detail = try await repoRestart1.fetchRoomDetail(roomId: roomA)
+            return detail.isCompleted && detail.messages.count == 4
+        }
+        XCTAssertEqual(providerCallCount(), 2)
+
+        let (conflictStatus, conflictData) = try await post("/api/bots/rooms/\(roomA)/messages", [
+            "clientMessageId": "ios-real-972-req-2",
+            "roomSendScope": contextA.scope,
+            "content": "tampered-payload-must-409"
+        ])
+        XCTAssertEqual(conflictStatus, 409)
+        let conflictJson = try XCTUnwrap(try JSONSerialization.jsonObject(with: conflictData) as? [String: Any])
+        let conflictErr = try XCTUnwrap(conflictJson["error"] as? [String: Any])
+        XCTAssertEqual(conflictErr["code"] as? String, "room_message_id_conflict")
+
+        let (_, repoRestart2, _) = try await makeStack(for: baseURL, tokenValue: token)
+        let restored2 = try await repoRestart2.pendingRoomMessage(contextA)
+        XCTAssertEqual(restored2, PendingRoomDelivery(id: "ios-real-972-req-2", damaged: false, confirmed: false))
+
+        _ = try await repoRestart2.deliverRoomMessage(contextA, retry: restored2)
+        let cleared2 = try await repoRestart2.pendingRoomMessage(contextA)
+        XCTAssertNil(cleared2)
+
+        let afterIdempotentRetry = try await repoRestart2.fetchRoomDetail(roomId: roomA)
+        XCTAssertEqual(afterIdempotentRetry.messages.count, 4)
+        XCTAssertEqual(providerCallCount(), 2)
+
+        _ = try await repoRestart2.sendRoomMessage(
+            roomId: roomA,
+            content: "fresh-distinct-send",
+            turnSeq: nil,
+            targetBotId: nil,
+            attachments: [],
+            sendMode: nil,
+            resume: false,
+            deepDrill: nil,
+            replyTarget: .bot(botId: "writer", displayName: "writer")
+        )
+        try await waitUntil(description: "third distinct send completed") {
+            let detail = try await repoRestart2.fetchRoomDetail(roomId: roomA)
+            return detail.isCompleted && detail.messages.count == 6
+        }
+        XCTAssertEqual(providerCallCount(), 3)
+    }
+
+    @MainActor
     func testReal410ServerWsRetractionTriggersProductionFetchAndPrunesOnlyPendingPair() async throws {
         guard let rawServerBin = ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),

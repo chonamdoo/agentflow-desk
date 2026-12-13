@@ -959,4 +959,146 @@ final class RoomOutboxRedesignTests: XCTestCase {
         XCTAssertNil(pendingAfterRouteOnlyChange)
         try await profileStore.deleteProfile(id: routeOnlyProfileB.id)
     }
+
+    func testR3RetryReconcilesReadOnlyBeforePostAndFailsClosedOnUnknownReservedOrGetFailure() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "af-room-r3-reconcile-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let confirmations = InMemoryRoomConfirmationStore()
+        let outbox = RoomOutbox(directory: folder, confirmations: confirmations)
+        let tokenStore = OutboxMemoryTokenStore()
+        let client = AgentFlowAPIClient(session: makeMockSession())
+        let profileStore = RemoteProfileStore(tokenStore: tokenStore, apiClient: client, roomOutbox: outbox)
+        let repo = LiveAgentFlowRepository(apiClient: client, profileStore: profileStore, signer: OutboxStubSigner())
+
+        let profile = try makeProfile(id: "reconcile-host", url: "https://reconcile.ts.net")
+        try await profileStore.saveProfile(profile, bearerToken: "tok-rec")
+        _ = try await profileStore.selectProfile(id: profile.id)
+        defer { Task { try? await profileStore.deleteProfile(id: profile.id) } }
+
+        let scope = String(repeating: "9", count: 64)
+        let otherScope = String(repeating: "8", count: 64)
+        let getMode = LockedBox<String>("clean")
+        let postCalls = LockedBox<Int>(0)
+        let getCalls = LockedBox<Int>(0)
+        let capturedRetryIds = LockedBox<[String]>([])
+
+        OutboxRedesignMockURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let path = url.path
+            if request.httpMethod == "GET" && path == "/api/bots/rooms/room-rec" {
+                getCalls.withLock { $0 += 1 }
+                let mode = getMode.withLock { $0 }
+                switch mode {
+                case "fail":
+                    throw URLError(.timedOut)
+                case "scope_changed":
+                    let json = "{\"roomId\":\"room-rec\",\"roomSendScope\":\"\(otherScope)\",\"maxHops\":6}"
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+                case "unknown":
+                    let json = "{\"roomId\":\"room-rec\",\"roomSendScope\":\"\(scope)\",\"maxHops\":6,\"activeQueueLaunch\":{\"clientMessageId\":\"req-rec-1\",\"state\":\"unknown\"}}"
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+                case "reserved":
+                    let json = "{\"roomId\":\"room-rec\",\"roomSendScope\":\"\(scope)\",\"maxHops\":6,\"queuedMessages\":[{\"queueId\":\"q1\",\"clientMessageId\":\"req-rec-1\",\"state\":\"reserved\"}]}"
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+                case "queued_accepted":
+                    let json = "{\"roomId\":\"room-rec\",\"roomSendScope\":\"\(scope)\",\"maxHops\":6,\"queuedMessages\":[{\"queueId\":\"q2\",\"clientMessageId\":\"req-rec-2\",\"status\":\"queued\"}]}"
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+                case "in_messages":
+                    let json = "{\"roomId\":\"room-rec\",\"roomSendScope\":\"\(scope)\",\"maxHops\":6,\"messages\":[{\"messageId\":\"m1\",\"senderRole\":\"user\",\"content\":\"delivered\",\"clientMessageId\":\"req-rec-1\"}]}"
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+                default:
+                    let json = "{\"roomId\":\"room-rec\",\"roomSendScope\":\"\(scope)\",\"maxHops\":6,\"messages\":[],\"queuedMessages\":[]}"
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+                }
+            }
+            if request.httpMethod == "POST" && path == "/api/bots/rooms/room-rec/messages" {
+                let count = postCalls.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: Self.readBody(request)) as? [String: Any])
+                if let cid = body["clientMessageId"] as? String {
+                    capturedRetryIds.withLock { $0.append(cid) }
+                }
+                if count <= 2 {
+                    throw URLError(.networkConnectionLost)
+                }
+                let json = "{\"roomId\":\"room-rec\",\"roomSendScope\":\"\(scope)\",\"state\":\"COMPLETED\",\"maxHops\":6}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+            throw URLError(.badURL)
+        }
+
+        let loaded = try await repo.loadRoom(roomId: "room-rec")
+        let context = try XCTUnwrap(loaded.delivery)
+
+        let req1 = SendRoomMessageRequestDTO(content: "first-reconcile", roomSendScope: scope, clientMessageId: "req-rec-1")
+        do {
+            _ = try await repo.deliverRoomMessage(context, request: req1)
+            XCTFail("Expected response loss")
+        } catch is RoomDeliveryDeferred {
+        }
+        let loadedPending1 = try await repo.pendingRoomMessage(context)
+        let pending1 = try XCTUnwrap(loadedPending1)
+        XCTAssertEqual(postCalls.withLock { $0 }, 1)
+
+        for blockedMode in ["fail", "scope_changed", "unknown", "reserved"] {
+            getMode.withLock { $0 = blockedMode }
+            do {
+                _ = try await repo.deliverRoomMessage(context, retry: pending1)
+                XCTFail("Expected fail-closed defer for \(blockedMode)")
+            } catch let deferred as RoomDeliveryDeferred {
+                XCTAssertEqual(deferred.record, pending1)
+            }
+            XCTAssertEqual(postCalls.withLock { $0 }, 1)
+            let stillPending = try await repo.pendingRoomMessage(context)
+            XCTAssertEqual(stillPending, pending1)
+        }
+
+        getMode.withLock { $0 = "in_messages" }
+        let confirmedViaMessages = try await repo.deliverRoomMessage(context, retry: pending1)
+        XCTAssertEqual(confirmedViaMessages.id, "room-rec")
+        XCTAssertEqual(postCalls.withLock { $0 }, 1)
+        let clearedAfterMessages = try await repo.pendingRoomMessage(context)
+        XCTAssertNil(clearedAfterMessages)
+
+        let req2 = SendRoomMessageRequestDTO(content: "second-reconcile", roomSendScope: scope, clientMessageId: "req-rec-2")
+        do {
+            _ = try await repo.deliverRoomMessage(context, request: req2)
+            XCTFail("Expected response loss")
+        } catch is RoomDeliveryDeferred {
+        }
+        let loadedPending2 = try await repo.pendingRoomMessage(context)
+        let pending2 = try XCTUnwrap(loadedPending2)
+        XCTAssertEqual(postCalls.withLock { $0 }, 2)
+
+        getMode.withLock { $0 = "queued_accepted" }
+        let confirmedViaQueue = try await repo.deliverRoomMessage(context, retry: pending2)
+        XCTAssertEqual(confirmedViaQueue.id, "room-rec")
+        XCTAssertEqual(postCalls.withLock { $0 }, 2)
+        let clearedAfterQueue = try await repo.pendingRoomMessage(context)
+        XCTAssertNil(clearedAfterQueue)
+
+        let req3 = SendRoomMessageRequestDTO(content: "third-not-observed", roomSendScope: scope, clientMessageId: "req-rec-3")
+        let key3 = try RoomDeliveryKey(profile: profile, token: "tok-rec", roomId: "room-rec", scope: scope)
+        do {
+            _ = try await outbox.deliver(key3, request: req3, retry: nil) { _ in
+                throw URLError(.networkConnectionLost)
+            }
+            XCTFail("Expected deferred")
+        } catch is RoomDeliveryDeferred {
+        }
+        let loadedPending3 = try await repo.pendingRoomMessage(context)
+        let pending3 = try XCTUnwrap(loadedPending3)
+        let getsBeforeRetry = getCalls.withLock { $0 }
+        getMode.withLock { $0 = "clean" }
+        let retriedRoom = try await repo.deliverRoomMessage(context, retry: pending3)
+        XCTAssertEqual(retriedRoom.id, "room-rec")
+        XCTAssertEqual(getCalls.withLock { $0 }, getsBeforeRetry + 1)
+        XCTAssertEqual(postCalls.withLock { $0 }, 3)
+        XCTAssertEqual(capturedRetryIds.withLock { $0.last }, "req-rec-3")
+        let clearedAfterRetry = try await repo.pendingRoomMessage(context)
+        XCTAssertNil(clearedAfterRetry)
+    }
 }

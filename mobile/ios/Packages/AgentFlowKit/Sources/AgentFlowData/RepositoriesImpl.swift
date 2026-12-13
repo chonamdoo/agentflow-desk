@@ -463,6 +463,67 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         return try await deliverRoomMessage(context, request: request)
     }
 
+    private func reconcileRoomDelivery(
+        _ context: RoomDeliveryContext,
+        requestId: String
+    ) async throws -> RoomDeliveryReconciliation {
+        let (profile, token) = try await profileStore.roomCredentials()
+        guard let active = try? RoomDeliveryKey(profile: profile, token: token, roomId: context.roomId, scope: context.scope),
+              active.context == context else {
+            throw DomainError.noActiveProfile
+        }
+        let encodedRoom = try encodedSegment(context.roomId, field: "roomId")
+        let dto: RoomEnvelopeDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/bots/rooms/\(encodedRoom)",
+            bearerToken: token
+        )
+        guard dto.room.roomId == context.roomId else {
+            throw DomainError.invalidInput("다른 방의 응답이에요.")
+        }
+        let current = try await profileStore.roomCredentials()
+        guard current.profile == profile, current.token == token else {
+            throw DomainError.noActiveProfile
+        }
+        if let serverScope = dto.room.roomSendScope, serverScope != context.scope {
+            throw DomainError.serverRefused(
+                code: "room_sender_changed",
+                message: "발신 세션이 바뀌었어요. 대화방을 새로고침해 주세요."
+            )
+        }
+        let summary = SurfaceMapper.room(dto.room)
+        let heldStates: Set<String> = ["unknown", "reserved"]
+        let confirmedStates: Set<String> = ["accepted", "executed", "confirmed", "completed"]
+        let deliveryEntries: [RoomDeliveryStateDTO] =
+            (dto.room.activeQueueLaunch.map { [$0] } ?? []) + (dto.room.pendingDeliveries ?? [])
+        for entry in deliveryEntries {
+            if entry.clientMessageId == requestId || entry.requestId == requestId {
+                let rawState = (entry.state ?? entry.status ?? "").lowercased()
+                if heldStates.contains(rawState) {
+                    return .heldOnServer(state: rawState, room: summary)
+                }
+                if confirmedStates.contains(rawState) {
+                    return .confirmedOnServer(summary)
+                }
+            }
+        }
+        for queued in dto.room.queuedMessages ?? [] {
+            if queued.clientMessageId == requestId || queued.requestId == requestId {
+                let rawState = (queued.state ?? queued.status ?? "").lowercased()
+                if heldStates.contains(rawState) {
+                    return .heldOnServer(state: rawState, room: summary)
+                }
+                return .confirmedOnServer(summary)
+            }
+        }
+        for message in dto.room.messages ?? [] {
+            if message.clientMessageId == requestId || message.requestId == requestId {
+                return .confirmedOnServer(summary)
+            }
+        }
+        return .notObserved
+    }
+
     public func deliverRoomMessage(
         _ context: RoomDeliveryContext,
         request: SendRoomMessageRequestDTO? = nil,
@@ -473,7 +534,20 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         guard request?.roomSendScope == context.scope || (request == nil && retry != nil) else {
             throw DomainError.invalidInput("이 대화방에서 보낼 수 없는 요청이에요.")
         }
-        return try await profileStore.roomOutbox.deliver(key, request: request, retry: retry) { [self] body in
+        let reconcileHandler: (@Sendable (String) async throws -> RoomDeliveryReconciliation)?
+        if retry == nil {
+            reconcileHandler = nil
+        } else {
+            reconcileHandler = { @Sendable [self] requestId in
+                try await self.reconcileRoomDelivery(context, requestId: requestId)
+            }
+        }
+        return try await profileStore.roomOutbox.deliver(
+            key,
+            request: request,
+            retry: retry,
+            reconcile: reconcileHandler
+        ) { [self] body in
             let (profile, token) = try await profileStore.roomCredentials()
             guard let active = try? RoomDeliveryKey(profile: profile, token: token, roomId: context.roomId, scope: context.scope),
                   active.context == context else { throw DomainError.noActiveProfile }
