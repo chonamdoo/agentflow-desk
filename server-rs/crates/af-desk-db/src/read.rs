@@ -1244,8 +1244,7 @@ impl DeskDb {
     pub fn search_transcripts(
         &self,
         query: &str,
-        project_id: Option<&str>,
-        session_id: Option<&str>,
+        scope: crate::models::TranscriptSearchScope<'_>,
         limit: usize,
         cursor: Option<i64>,
     ) -> Result<TranscriptSearchResponse, DbError> {
@@ -1263,13 +1262,18 @@ impl DeskDb {
         self.with_conn(|conn| {
             let mut clauses = Vec::new();
             let mut args: Vec<SqlValue> = Vec::new();
-            if let Some(pid) = project_id {
-                args.push(SqlValue::Text(pid.to_string()));
-                clauses.push(format!("s.project_id = ?{}", args.len()));
+            if scope.exclude_archived {
+                clauses.push("s.archived_at IS NULL".to_string());
             }
-            if let Some(sid) = session_id {
-                args.push(SqlValue::Text(sid.to_string()));
-                clauses.push(format!("i.session_id = ?{}", args.len()));
+            for (column, value) in [
+                ("s.project_id", scope.project_id),
+                ("i.session_id", scope.session_id),
+                ("s.role", scope.role),
+            ] {
+                if let Some(value) = value {
+                    args.push(SqlValue::Text(value.to_owned()));
+                    clauses.push(format!("{column} = ?{}", args.len()));
+                }
             }
             if let Some(c) = cursor {
                 args.push(SqlValue::Integer(c));

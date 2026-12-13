@@ -331,6 +331,14 @@ pub struct ActivitySummary {
     pub inbox: i64,
 }
 
+#[derive(Default)]
+pub struct TranscriptSearchScope<'a> {
+    pub project_id: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub role: Option<&'a str>,
+    pub exclude_archived: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptSearchHit {

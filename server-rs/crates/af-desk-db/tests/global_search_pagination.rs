@@ -211,7 +211,15 @@ fn write_sessions_populates_item_search_live_and_cursor_paginates_mixed_items() 
     loop {
         pages += 1;
         let page = db
-            .search_transcripts("g21_needle", Some("p1"), None, 3, cursor)
+            .search_transcripts(
+                "g21_needle",
+                af_desk_db::TranscriptSearchScope {
+                    project_id: Some("p1"),
+                    ..Default::default()
+                },
+                3,
+                cursor,
+            )
             .expect("search page");
         for hit in &page.hits {
             assert_eq!(hit.session_id, s1.id);
@@ -237,7 +245,7 @@ fn write_sessions_populates_item_search_live_and_cursor_paginates_mixed_items() 
     assert_eq!(unique.len(), collected_ids.len());
 
     let all_pages = db
-        .search_transcripts("G21_NEEDLE", None, None, 4, None)
+        .search_transcripts("G21_NEEDLE", Default::default(), 4, None)
         .expect("all page 1");
     assert_eq!(all_pages.hits.len(), 4);
     let page2_cursor = all_pages
@@ -247,13 +255,13 @@ fn write_sessions_populates_item_search_live_and_cursor_paginates_mixed_items() 
         .parse::<i64>()
         .expect("parse cursor");
     let all_page2 = db
-        .search_transcripts("G21_NEEDLE", None, None, 4, Some(page2_cursor))
+        .search_transcripts("G21_NEEDLE", Default::default(), 4, Some(page2_cursor))
         .expect("all page 2");
     assert_eq!(all_page2.hits.len(), 4);
     assert!(all_page2.next_cursor.is_none());
 
     let exhausted = db
-        .search_transcripts("G21_NEEDLE", None, None, 10, Some(0))
+        .search_transcripts("G21_NEEDLE", Default::default(), 10, Some(0))
         .expect("exhausted cursor");
     assert!(exhausted.hits.is_empty());
     assert!(exhausted.next_cursor.is_none());
@@ -287,36 +295,36 @@ fn search_transcripts_handles_short_queries_wildcards_unicode_and_sql_injection(
     }
 
     let pct = db
-        .search_transcripts("100%", None, None, 20, None)
+        .search_transcripts("100%", Default::default(), 20, None)
         .expect("percent search");
     assert_eq!(pct.hits.len(), 1);
     assert!(pct.hits[0].snippet.contains("100%"));
 
     let underscore = db
-        .search_transcripts("foo_bar", None, None, 20, None)
+        .search_transcripts("foo_bar", Default::default(), 20, None)
         .expect("underscore search");
     assert_eq!(underscore.hits.len(), 1);
     assert!(underscore.hits[0].snippet.contains("foo_bar"));
 
     let slash = db
-        .search_transcripts("a\\b", None, None, 20, None)
+        .search_transcripts("a\\b", Default::default(), 20, None)
         .expect("backslash search");
     assert_eq!(slash.hits.len(), 1);
     assert!(slash.hits[0].snippet.contains("a\\b"));
 
     let one_char = db
-        .search_transcripts("q", None, None, 20, None)
+        .search_transcripts("q", Default::default(), 20, None)
         .expect("single-char search");
     assert_eq!(one_char.hits.len(), 1);
     assert_eq!(one_char.hits[0].snippet, "q");
 
     let two_char_kr = db
-        .search_transcripts("한글", None, None, 20, None)
+        .search_transcripts("한글", Default::default(), 20, None)
         .expect("two-char kr search");
     assert_eq!(two_char_kr.hits.len(), 1);
 
     let unicode_case = db
-        .search_transcripts("CAFÉ", None, None, 20, None)
+        .search_transcripts("CAFÉ", Default::default(), 20, None)
         .expect("unicode case search");
     assert_eq!(unicode_case.hits.len(), 1);
     assert!(unicode_case.hits[0].snippet.contains("Café"));
@@ -331,7 +339,15 @@ fn search_transcripts_handles_short_queries_wildcards_unicode_and_sql_injection(
         "Café au lait",
     ] {
         let res = db
-            .search_transcripts(query, None, Some(&s1.id), 20, None)
+            .search_transcripts(
+                query,
+                af_desk_db::TranscriptSearchScope {
+                    session_id: Some(&s1.id),
+                    ..Default::default()
+                },
+                20,
+                None,
+            )
             .expect("accent and multi-term search");
         assert_eq!(res.hits.len(), 1, "expected 1 hit for query `{query}`");
         assert!(
@@ -354,7 +370,7 @@ fn search_transcripts_handles_short_queries_wildcards_unicode_and_sql_injection(
         "\u{0301}",
     ] {
         let miss = db
-            .search_transcripts(miss_query, None, None, 20, None)
+            .search_transcripts(miss_query, Default::default(), 20, None)
             .expect("literal/security search must not error");
         assert!(
             miss.hits.is_empty(),
@@ -363,13 +379,13 @@ fn search_transcripts_handles_short_queries_wildcards_unicode_and_sql_injection(
     }
 
     let empty = db
-        .search_transcripts("   ", None, None, 20, None)
+        .search_transcripts("   ", Default::default(), 20, None)
         .expect("empty search");
     assert!(empty.hits.is_empty());
     assert!(empty.next_cursor.is_none());
 
     let still_exists = db
-        .search_transcripts("discount", None, None, 20, None)
+        .search_transcripts("discount", Default::default(), 20, None)
         .expect("post-sqli search");
     assert_eq!(still_exists.hits.len(), 2);
 }
@@ -414,7 +430,15 @@ fn search_transcripts_paginates_diacritic_and_reversed_multi_term_across_mixed_r
     let mut cursor: Option<i64> = None;
     loop {
         let page = db
-            .search_transcripts("lait cafe", None, Some(&s1.id), 2, cursor)
+            .search_transcripts(
+                "lait cafe",
+                af_desk_db::TranscriptSearchScope {
+                    session_id: Some(&s1.id),
+                    ..Default::default()
+                },
+                2,
+                cursor,
+            )
             .expect("paginated reversed diacritic search");
         for hit in &page.hits {
             seen.push(hit.item_id.clone());
