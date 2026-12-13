@@ -3152,6 +3152,12 @@ impl DeskDb {
         let aid = input.approval_id.to_string();
         let bid_input = input.bot_id.to_string();
         let dec = input.decision.to_string();
+        if !matches!(dec.as_str(), "approve" | "deny") {
+            return Err(DbError::InvalidInput {
+                code: "invalid_decision",
+                message: "decision must be 'approve' or 'deny'".to_string(),
+            });
+        }
         let rid = input.run_id.map(ToString::to_string);
         let sid = input.step_id.map(ToString::to_string);
         let exp_sha = input.expected_payload_sha256.map(ToString::to_string);
