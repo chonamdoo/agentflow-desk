@@ -2309,7 +2309,7 @@ struct BotCliTurn {
     agy_env: Option<BTreeMap<String, String>>,
     context: Option<String>,
     instructions: Option<String>,
-    has_bot_tone: bool,
+    bot_tone_section: Option<String>,
     shared_instructions: EffectiveInstructions,
     skill_events: Vec<Value>,
     tool_profile: ToolProfile,
@@ -2666,7 +2666,7 @@ struct BotCliSpec<'a> {
     subscription_only: bool,
     context: Option<String>,
     instructions: Option<String>,
-    has_bot_tone: bool,
+    bot_tone_section: Option<String>,
     skill_events: Vec<Value>,
     trace: InvocationTrace,
     usage_attribution: BotUsageAttribution,
@@ -2751,7 +2751,7 @@ impl BotCliTurn {
             spec.cwd,
             spec.is_bound_project,
             project_read_dir.as_deref(),
-            !spec.has_bot_tone,
+            spec.bot_tone_section.is_none(),
         );
         let bot_id = spec.bot["botId"].as_str().unwrap_or_default().to_string();
         let write_mode = BotWriteMode::from_bot(spec.bot);
@@ -2768,7 +2768,7 @@ impl BotCliTurn {
             agy_env,
             context: spec.context,
             instructions: spec.instructions,
-            has_bot_tone: spec.has_bot_tone,
+            bot_tone_section: spec.bot_tone_section,
             shared_instructions,
             skill_events: spec.skill_events,
             tool_profile: tool_profile_for_bot(spec.bot),
@@ -2812,7 +2812,7 @@ impl BotCliTurn {
         let policy_data_dir = runtime.data_dir.clone();
         let policy_host_mode = runtime.state.current_host_mode();
         let policy_provider_update = Arc::clone(&runtime.state.provider_update);
-        let (provider, model, account_id, effort, instructions, has_bot_tone, skill_events) =
+        let (provider, model, account_id, effort, instructions, bot_tone_section, skill_events) =
             run_db(&runtime.db, move |db| {
                 db.ensure_bot_exec_host_local_ready(&bot_id_for_db)?;
                 let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bot_id_for_db);
@@ -2867,7 +2867,10 @@ impl BotCliTurn {
                 let mut skill_events = Vec::new();
                 collect_pinned_skill_events_from_db(db, &bot_id_for_db, &mut skill_events);
                 let base_instructions = db.get_bot_effective_instructions_md(&bot_id_for_db)?;
-                let has_bot_tone = db.get_bot_tone_file(&bot_id_for_db)?.is_some();
+                let bot_tone_section = db
+                    .get_bot_tone_file(&bot_id_for_db)?
+                    .as_ref()
+                    .map(format_bot_tone_section);
                 let instructions = match pinned_skill {
                     Some((skill_label, skill_body)) => {
                         push_activity_event(
@@ -2890,7 +2893,7 @@ impl BotCliTurn {
                     account_id,
                     effort,
                     instructions,
-                    has_bot_tone,
+                    bot_tone_section,
                     skill_events,
                 ))
             })
@@ -2913,7 +2916,7 @@ impl BotCliTurn {
                 subscription_only: explicit_subscription,
                 context,
                 instructions,
-                has_bot_tone,
+                bot_tone_section,
                 skill_events,
                 trace,
                 usage_attribution,
@@ -3960,8 +3963,15 @@ pub(crate) fn build_deep_drill_pass1_role_prompt(
     }
 }
 
-fn build_deep_drill_pass2_role_prompt(identity: &str) -> String {
-    format!("{identity}\n\n{DEEP_DRILL_PASS2_BOUNDARY}")
+pub(crate) fn format_bot_tone_section(tone: &af_desk_db::BotToneFile) -> String {
+    format!("[Bot Tone ({})]\n{}", tone.file_name, tone.content)
+}
+
+fn build_deep_drill_pass2_role_prompt(identity: &str, bot_tone_section: Option<&str>) -> String {
+    match bot_tone_section.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tone) => format!("{identity}\n\n{tone}\n\n{DEEP_DRILL_PASS2_BOUNDARY}"),
+        None => format!("{identity}\n\n{DEEP_DRILL_PASS2_BOUNDARY}"),
+    }
 }
 
 fn combine_passes(pass1: &str, pass2: &str) -> String {
@@ -4120,7 +4130,7 @@ async fn run_delegated_bot_turn(
         CliProgressSignal::PHASE_START,
     );
     let pass2_instructions = TurnInstructions::with_bot_identity(
-        build_deep_drill_pass2_role_prompt(&identity),
+        build_deep_drill_pass2_role_prompt(&identity, cli.bot_tone_section.as_deref()),
         cli.shared_instructions.clone(),
     );
     let pass2_turn_id = format!("{delegated_turn_base}:pass2");
@@ -5584,7 +5594,7 @@ fn turn_cwd(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Result<(PathBuf, bo
 struct SlotCliContext {
     context: Option<String>,
     instructions: Option<String>,
-    has_bot_tone: bool,
+    bot_tone_section: Option<String>,
     skill_events: Vec<Value>,
 }
 
@@ -5615,7 +5625,7 @@ async fn resolve_cli_for_slot(
             subscription_only: false,
             context: shared.context,
             instructions: shared.instructions,
-            has_bot_tone: shared.has_bot_tone,
+            bot_tone_section: shared.bot_tone_section,
             skill_events: shared.skill_events,
             trace,
             usage_attribution,
@@ -5903,7 +5913,7 @@ async fn run_pass_with_failover_and_evidence(
             SlotCliContext {
                 context: backup_context.clone(),
                 instructions: primary_cli.instructions.clone(),
-                has_bot_tone: primary_cli.has_bot_tone,
+                bot_tone_section: primary_cli.bot_tone_section.clone(),
                 skill_events: primary_cli.skill_events.clone(),
             },
             primary_cli.trace.clone(),
@@ -6047,7 +6057,7 @@ struct SingleSubagentTaskRequest {
     task_call: SubagentTaskCall,
     task_seq: usize,
     base_instructions: Option<String>,
-    has_bot_tone: bool,
+    bot_tone_section: Option<String>,
     skill_events: Vec<Value>,
     pending_registry: SubagentPendingRegistry,
 }
@@ -6063,7 +6073,7 @@ async fn run_single_subagent_task(
         task_call,
         task_seq,
         base_instructions,
-        has_bot_tone,
+        bot_tone_section,
         skill_events,
         pending_registry,
     } = req;
@@ -6090,7 +6100,7 @@ async fn run_single_subagent_task(
         &cwd,
         is_bound_project,
         turn.origin.project_read_dir(),
-        !has_bot_tone,
+        bot_tone_section.is_none(),
     );
     let instructions = base_instructions.as_deref().unwrap_or_default();
     let turn_instructions = TurnInstructions::with_bot_identity(
@@ -6116,7 +6126,7 @@ async fn run_single_subagent_task(
         SlotCliContext {
             context: None,
             instructions: base_instructions.clone(),
-            has_bot_tone,
+            bot_tone_section: bot_tone_section.clone(),
             skill_events: skill_events.clone(),
         },
         sub_trace.clone(),
@@ -6285,7 +6295,7 @@ async fn run_single_subagent_task(
                         SlotCliContext {
                             context: None,
                             instructions: base_instructions.clone(),
-                            has_bot_tone,
+                            bot_tone_section: bot_tone_section.clone(),
                             skill_events: skill_events.clone(),
                         },
                         sub_trace.clone(),
@@ -6487,7 +6497,7 @@ async fn run_subagent_fanout_and_synthesis(
         let turn_owned = turn.clone_for_subagent();
         let mut pool_owned = pool.clone();
         let base_instructions = primary_cli.instructions.clone();
-        let has_bot_tone = primary_cli.has_bot_tone;
+        let bot_tone_section = primary_cli.bot_tone_section.clone();
         let skill_events = primary_cli.skill_events.clone();
         let registry = pending_registry.clone();
         let (sub_cancel_tx, mut sub_cancel_rx) = oneshot::channel::<()>();
@@ -6513,7 +6523,7 @@ async fn run_subagent_fanout_and_synthesis(
                     task_call,
                     task_seq: idx,
                     base_instructions,
-                    has_bot_tone,
+                    bot_tone_section,
                     skill_events,
                     pending_registry: registry,
                 },
@@ -6860,7 +6870,7 @@ async fn run_bot_passes(
                 SlotCliContext {
                     context: None,
                     instructions: cli.instructions.clone(),
-                    has_bot_tone: cli.has_bot_tone,
+                    bot_tone_section: cli.bot_tone_section.clone(),
                     skill_events: cli.skill_events.clone(),
                 },
                 cli.trace.clone(),
@@ -7220,7 +7230,7 @@ async fn run_bot_passes(
         CliProgressSignal::PHASE_START,
     );
     let base_pass2_instructions = TurnInstructions::with_bot_identity(
-        build_deep_drill_pass2_role_prompt(&identity),
+        build_deep_drill_pass2_role_prompt(&identity, cli.bot_tone_section.as_deref()),
         cli.shared_instructions.clone(),
     );
     let pass2_turn_id = format!("{}:pass2", turn.base_turn_id());
@@ -7929,7 +7939,20 @@ mod tests {
         let default_pass1 = build_deep_drill_pass1_role_prompt(&identity, None);
         let custom_pass1 =
             build_deep_drill_pass1_role_prompt(&identity, Some("# Custom domain instructions"));
-        let pass2 = build_deep_drill_pass2_role_prompt(&identity);
+        let pass2 = build_deep_drill_pass2_role_prompt(&identity, None);
+        let pass2_with_tone = build_deep_drill_pass2_role_prompt(
+            &identity,
+            Some("[Bot Tone (drill.md)]\n간결한 보고체로 답하세요."),
+        );
+        let tone_idx = pass2_with_tone
+            .find("[Bot Tone (drill.md)]")
+            .expect("tone marker in pass2");
+        let boundary_idx = pass2_with_tone
+            .find(DEEP_DRILL_PASS2_BOUNDARY)
+            .expect("execution boundary in pass2");
+        assert!(tone_idx < boundary_idx);
+        assert_eq!(pass2_with_tone.matches("[Bot Tone (drill.md)]").count(), 1);
+        assert!(!pass2.contains("[Bot Tone"));
 
         for prompt in [&identity, &default_pass1, &custom_pass1, &pass2] {
             assert!(prompt.contains("Refer to AgentFlow only as AgentFlow"));

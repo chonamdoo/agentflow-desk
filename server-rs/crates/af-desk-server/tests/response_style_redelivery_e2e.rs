@@ -1683,3 +1683,325 @@ async fn readonly_non_owner_revoked_and_invalid_tone_mutations_produce_zero_side
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+fn fake_deep_drill_claude_script(calls_dir: &Path) -> String {
+    let dir = calls_dir.display();
+    format!(
+        "#!/bin/sh\n\
+         n=$(ls \"{dir}\" | wc -l | tr -d ' ')\n\
+         n=$((n+1))\n\
+         call=\"{dir}/call-$n.txt\"\n\
+         printf '%s\\n' \"$@\" > \"$call\"\n\
+         if grep -q '<rewritten_prompt>' \"$call\"; then\n\
+           echo '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-dd-1\",\"result\":\"<rewritten_prompt>REWRITTEN_DEEP_TASK_MARKER</rewritten_prompt>\"}}'\n\
+         else\n\
+           echo '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-dd-2\",\"result\":\"DEEP_DRILL_FINAL_RESULT\"}}'\n\
+         fi\n"
+    )
+}
+
+async fn wait_for_room_completed(port: u16, room_id: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let (st, room) = http_req(port, Method::GET, &format!("/api/rooms/{room_id}"), None).await;
+        assert_eq!(st, StatusCode::OK, "{room}");
+        if room["state"].as_str() == Some("COMPLETED") {
+            return room;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for room {room_id} COMPLETED: {room}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+#[tokio::test]
+async fn deep_drill_pass2_preserves_per_bot_tone_without_rewrite_guidance_across_direct_delegated_and_room_paths()
+ {
+    let root = unique_temp_dir("c57-deep-drill-tone-3paths");
+    let lock_dir = root.join("lock");
+    let data_dir = root.join("data");
+    let calls_dir = root.join("calls");
+    for dir in [&lock_dir, &data_dir, &calls_dir] {
+        fs::create_dir_all(dir).expect("dir");
+    }
+    let fake_cli = root.join("fake-claude-dd");
+    write_executable(&fake_cli, &fake_deep_drill_claude_script(&calls_dir));
+
+    let srv = spawn_style_server(&lock_dir, &data_dir, "c57-dd-3paths", fake_cli).await;
+    let port = srv.port();
+
+    patch_style(port, json!({ "preset": "concise" })).await;
+
+    let rewrite_only_marker = "REWRITE_ONLY_GUIDANCE_TOKEN_C57";
+    let tone_file_name = "drill-tone.md";
+    let tone_header = "[Bot Tone (drill-tone.md)]";
+    let tone_body = "DRILL_BOT_ONLY_TONE_C57";
+
+    let (st, created_drill) = http_req(
+        port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": "bot-drill-dd",
+            "slug": "drill-dd",
+            "displayName": "딥드릴 톤 봇",
+            "role": "analyst",
+            "instructionsMd": format!("{rewrite_only_marker}\nEmit <rewritten_prompt>...</rewritten_prompt>."),
+            "executionMode": "rewrite_and_execute",
+            "writeMode": "read_only",
+            "agentHarness": "claude"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_drill}");
+
+    let (st, put_tone) = http_req(
+        port,
+        Method::PUT,
+        "/api/bots/bot-drill-dd/tone",
+        Some(json!({
+            "fileName": tone_file_name,
+            "content": tone_body
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{put_tone}");
+
+    let (st, created_host) = http_req(
+        port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": "bot-host-dd",
+            "slug": "host-dd",
+            "displayName": "협업 진행 봇",
+            "role": "assistant",
+            "instructionsMd": "HOST_ONLY_INSTRUCTIONS_C57",
+            "executionMode": "single_pass",
+            "writeMode": "read_only",
+            "agentHarness": "claude"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_host}");
+
+    let (st, sent_direct) = http_req(
+        port,
+        Method::POST,
+        "/api/bots/bot-drill-dd/messages",
+        Some(json!({
+            "content": "직접 심화 분석 요청",
+            "clientMessageId": "c57-dd-direct-1"
+        })),
+    )
+    .await;
+    assert!(
+        matches!(st, StatusCode::CREATED | StatusCode::ACCEPTED),
+        "direct send: {st} {sent_direct}"
+    );
+    wait_for_bot_done(port, "bot-drill-dd", 1).await;
+    assert_eq!(call_count(&calls_dir), 2);
+
+    let direct_pass1 = provider_turn_text("claude", &calls_dir.join("call-1.txt"));
+    let direct_pass2 = provider_turn_text("claude", &calls_dir.join("call-2.txt"));
+    assert_eq!(
+        direct_pass1.matches(tone_header).count(),
+        1,
+        "{direct_pass1}"
+    );
+    assert_eq!(direct_pass1.matches(tone_body).count(), 1, "{direct_pass1}");
+    assert_eq!(
+        direct_pass1.matches(rewrite_only_marker).count(),
+        1,
+        "{direct_pass1}"
+    );
+    assert!(
+        !direct_pass1.contains(RESPONSE_STYLE_SECTION_HEADER)
+            && !direct_pass1.contains(CONCISE_STYLE_HEADER),
+        "direct pass1 must suppress global style: {direct_pass1}"
+    );
+    assert_eq!(
+        direct_pass2.matches(tone_header).count(),
+        1,
+        "{direct_pass2}"
+    );
+    assert_eq!(direct_pass2.matches(tone_body).count(), 1, "{direct_pass2}");
+    assert_eq!(
+        direct_pass2.matches(rewrite_only_marker).count(),
+        0,
+        "direct pass2 must exclude rewrite guidance: {direct_pass2}"
+    );
+    assert!(
+        !direct_pass2.contains(RESPONSE_STYLE_SECTION_HEADER)
+            && !direct_pass2.contains(CONCISE_STYLE_HEADER),
+        "direct pass2 must suppress global style: {direct_pass2}"
+    );
+    let direct_tone_pos = direct_pass2
+        .find(tone_header)
+        .expect("direct pass2 tone header");
+    let direct_boundary_pos = direct_pass2
+        .find("Execution boundary:")
+        .expect("direct pass2 execution boundary");
+    assert!(
+        direct_tone_pos < direct_boundary_pos,
+        "direct pass2 tone must appear before execution boundary: {direct_pass2}"
+    );
+
+    let (st, sent_deleg) = http_req(
+        port,
+        Method::POST,
+        "/api/bots/bot-host-dd/messages",
+        Some(json!({
+            "content": "@{bot-drill-dd} 위임 심화 분석 요청",
+            "clientMessageId": "c57-dd-deleg-1"
+        })),
+    )
+    .await;
+    assert!(
+        matches!(st, StatusCode::CREATED | StatusCode::ACCEPTED),
+        "delegated send: {st} {sent_deleg}"
+    );
+    wait_for_bot_done(port, "bot-host-dd", 1).await;
+    assert_eq!(call_count(&calls_dir), 5);
+
+    let deleg_pass1 = provider_turn_text("claude", &calls_dir.join("call-3.txt"));
+    let deleg_pass2 = provider_turn_text("claude", &calls_dir.join("call-4.txt"));
+    let deleg_host = provider_turn_text("claude", &calls_dir.join("call-5.txt"));
+    assert_eq!(deleg_pass1.matches(tone_header).count(), 1, "{deleg_pass1}");
+    assert_eq!(deleg_pass1.matches(tone_body).count(), 1, "{deleg_pass1}");
+    assert_eq!(
+        deleg_pass1.matches(rewrite_only_marker).count(),
+        1,
+        "{deleg_pass1}"
+    );
+    assert!(
+        !deleg_pass1.contains(RESPONSE_STYLE_SECTION_HEADER)
+            && !deleg_pass1.contains(CONCISE_STYLE_HEADER),
+        "delegated pass1 must suppress global style: {deleg_pass1}"
+    );
+    assert_eq!(deleg_pass2.matches(tone_header).count(), 1, "{deleg_pass2}");
+    assert_eq!(deleg_pass2.matches(tone_body).count(), 1, "{deleg_pass2}");
+    assert_eq!(
+        deleg_pass2.matches(rewrite_only_marker).count(),
+        0,
+        "delegated pass2 must exclude rewrite guidance: {deleg_pass2}"
+    );
+    assert!(
+        !deleg_pass2.contains(RESPONSE_STYLE_SECTION_HEADER)
+            && !deleg_pass2.contains(CONCISE_STYLE_HEADER),
+        "delegated pass2 must suppress global style: {deleg_pass2}"
+    );
+    let deleg_tone_pos = deleg_pass2
+        .find(tone_header)
+        .expect("delegated pass2 tone header");
+    let deleg_boundary_pos = deleg_pass2
+        .find("Execution boundary:")
+        .expect("delegated pass2 execution boundary");
+    assert!(
+        deleg_tone_pos < deleg_boundary_pos,
+        "delegated pass2 tone must appear before execution boundary: {deleg_pass2}"
+    );
+    assert_eq!(deleg_host.matches(tone_header).count(), 0, "{deleg_host}");
+    assert_eq!(deleg_host.matches(tone_body).count(), 0, "{deleg_host}");
+    assert_eq!(
+        deleg_host.matches(rewrite_only_marker).count(),
+        0,
+        "{deleg_host}"
+    );
+    assert!(
+        deleg_host.contains(RESPONSE_STYLE_SECTION_HEADER)
+            && deleg_host.contains(CONCISE_STYLE_HEADER),
+        "host bot without tone must keep global style: {deleg_host}"
+    );
+
+    let (st, created_room) = http_req(
+        port,
+        Method::POST,
+        "/api/rooms",
+        Some(json!({
+            "roomId": "room-c57-dd",
+            "name": "C57 Deep Drill Room",
+            "mode": "pipeline",
+            "memberBotIds": ["bot-drill-dd", "bot-host-dd"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_room}");
+
+    let (st, sent_room) = http_req(
+        port,
+        Method::POST,
+        "/api/rooms/room-c57-dd/messages",
+        Some(json!({
+            "content": "그룹 심화 분석 요청",
+            "replyTarget": { "mode": "all" }
+        })),
+    )
+    .await;
+    assert!(
+        matches!(
+            st,
+            StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED
+        ),
+        "room send: {st} {sent_room}"
+    );
+    wait_for_room_completed(port, "room-c57-dd").await;
+    assert_eq!(call_count(&calls_dir), 8);
+
+    let room_pass1 = provider_turn_text("claude", &calls_dir.join("call-6.txt"));
+    let room_pass2 = provider_turn_text("claude", &calls_dir.join("call-7.txt"));
+    let room_next_bot = provider_turn_text("claude", &calls_dir.join("call-8.txt"));
+    assert_eq!(room_pass1.matches(tone_header).count(), 1, "{room_pass1}");
+    assert_eq!(room_pass1.matches(tone_body).count(), 1, "{room_pass1}");
+    assert_eq!(
+        room_pass1.matches(rewrite_only_marker).count(),
+        1,
+        "{room_pass1}"
+    );
+    assert!(
+        !room_pass1.contains(RESPONSE_STYLE_SECTION_HEADER)
+            && !room_pass1.contains(CONCISE_STYLE_HEADER),
+        "room pass1 must suppress global style: {room_pass1}"
+    );
+    assert_eq!(room_pass2.matches(tone_header).count(), 1, "{room_pass2}");
+    assert_eq!(room_pass2.matches(tone_body).count(), 1, "{room_pass2}");
+    assert_eq!(
+        room_pass2.matches(rewrite_only_marker).count(),
+        0,
+        "room pass2 must exclude rewrite guidance: {room_pass2}"
+    );
+    assert!(
+        !room_pass2.contains(RESPONSE_STYLE_SECTION_HEADER)
+            && !room_pass2.contains(CONCISE_STYLE_HEADER),
+        "room pass2 must suppress global style: {room_pass2}"
+    );
+    assert!(
+        room_pass2.contains("[Group Room Context]"),
+        "room pass2 must keep group room prompt: {room_pass2}"
+    );
+    assert_eq!(
+        room_next_bot.matches(tone_header).count(),
+        0,
+        "next room bot must not inherit prior bot tone: {room_next_bot}"
+    );
+    assert_eq!(
+        room_next_bot.matches(tone_body).count(),
+        0,
+        "next room bot must not inherit prior bot tone body: {room_next_bot}"
+    );
+    assert_eq!(
+        room_next_bot.matches(rewrite_only_marker).count(),
+        0,
+        "next room bot must not inherit prior bot rewrite guidance: {room_next_bot}"
+    );
+    assert!(
+        room_next_bot.contains(RESPONSE_STYLE_SECTION_HEADER)
+            && room_next_bot.contains(CONCISE_STYLE_HEADER),
+        "next room bot without tone must inherit global style: {room_next_bot}"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

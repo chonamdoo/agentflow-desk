@@ -1618,6 +1618,7 @@ pub fn load_effective_instructions_with_options(
     load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, false, true, None)
 }
 
+#[cfg(test)]
 pub fn load_effective_instructions_outside_checkout(
     data_dir: &Path,
     project_dir: Option<&Path>,

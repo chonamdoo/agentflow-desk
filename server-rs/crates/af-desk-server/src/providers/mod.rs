@@ -1489,20 +1489,6 @@ impl EffectiveInstructions {
         )
     }
 
-    pub fn load_for_project_outside_checkout(
-        data_dir: &Path,
-        project_dir: Option<&Path>,
-        no_comment_policy: bool,
-    ) -> Self {
-        Self(
-            crate::agent_instructions::load_effective_instructions_outside_checkout(
-                data_dir,
-                project_dir,
-                no_comment_policy,
-            ),
-        )
-    }
-
     pub fn load_for_bot(
         data_dir: &Path,
         project_dir: Option<&Path>,
