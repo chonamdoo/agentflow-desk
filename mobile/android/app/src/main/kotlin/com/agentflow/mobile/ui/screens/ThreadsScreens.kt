@@ -102,6 +102,7 @@ import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotApprovalItem
@@ -142,6 +143,7 @@ import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.domain.mvi.McpFailureSource
 import com.agentflow.mobile.ui.UiFormat
+import com.agentflow.mobile.ui.components.AgentFlowTopBar
 import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.ScreenList
@@ -208,7 +210,7 @@ fun ThreadsScreen(
     val tokens = AgentFlowTokens.colors
     ScreenList(modifier = modifier) {
         item(key = "header", contentType = "title") {
-            ScreenTitle("봇", subtitle = "여러 프로젝트에서 함께 쓰는 봇과 그룹 대화입니다.")
+            AgentFlowTopBar(title = "봇", subtitle = "여러 프로젝트에서 함께 쓰는 봇과 그룹 대화입니다.")
         }
         if (!connected) {
             item(key = "unpaired", contentType = "empty") {
@@ -247,78 +249,6 @@ fun ThreadsScreen(
             }
             return@ScreenList
         }
-        item(key = "schedules-entry", contentType = "schedules-entry") {
-            DsCard(
-                onClick = onOpenSchedules,
-                modifier = Modifier.testTag("bots-open-schedules"),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Text("예약 스케줄", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                        Text(
-                            "전체 봇 스케줄 확인, 자연어 등록, 딥 드릴 실행 및 지금 실행을 관리합니다.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg3,
-                        )
-                    }
-                    Icon(DsIcons.Chevron, contentDescription = "예약 스케줄 열기", tint = tokens.fg3, modifier = Modifier.size(20.dp))
-                }
-            }
-        }
-        item(key = "catalog-entry", contentType = "catalog-entry") {
-            DsCard(onClick = onOpenCatalog) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Text("봇 템플릿 카탈로그", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                        Text(
-                            "미리 만들어진 봇 템플릿을 둘러보고 설치된 봇 상태를 제어합니다.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg3,
-                        )
-                    }
-                    Icon(DsIcons.Chevron, contentDescription = "카탈로그 열기", tint = tokens.fg3, modifier = Modifier.size(20.dp))
-                }
-            }
-        }
-        item(key = "health-studio-entry", contentType = "health-studio-entry") {
-            DsCard(
-                onClick = onOpenHealthStudio,
-                modifier = Modifier.testTag("bots-open-health-studio"),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Text("봇·스킬 운영 점검", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                        Text(
-                            "봇 실행 상태와 비용, 문제 재현, 스킬 자동 개선을 확인합니다.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg3,
-                        )
-                    }
-                    Icon(DsIcons.Chevron, contentDescription = "운영 점검 열기", tint = tokens.fg3, modifier = Modifier.size(20.dp))
-                }
-            }
-        }
         if (resumableSessions.isNotEmpty()) {
             items(
                 items = resumableSessions,
@@ -333,7 +263,7 @@ fun ThreadsScreen(
                 )
             }
         }
-        item(key = "section-bots", contentType = "section") { SectionLabel("봇") }
+        item(key = "section-bots", contentType = "section") { SectionLabel("개인 봇") }
         if (bots.isEmpty()) {
             item(key = "empty-bots", contentType = "empty") {
                 EmptyStateCard(
@@ -389,7 +319,7 @@ fun ThreadsScreen(
                 ) {
                     Column(
                         modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                     ) {
                         Text(room.name, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                         Text(
@@ -399,6 +329,79 @@ fun ThreadsScreen(
                         )
                     }
                     StatusPill(room.stateLabelKo, room.stateTone)
+                }
+            }
+        }
+        item(key = "section-admin", contentType = "section") { SectionLabel("운영 · 관리") }
+        item(key = "schedules-entry", contentType = "schedules-entry") {
+            DsCard(
+                onClick = onOpenSchedules,
+                modifier = Modifier.testTag("bots-open-schedules"),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    ) {
+                        Text("예약 스케줄", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                        Text(
+                            "전체 봇 스케줄 확인, 자연어 등록, 딥 드릴 실행 및 지금 실행을 관리합니다.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg3,
+                        )
+                    }
+                    Icon(DsIcons.Chevron, contentDescription = "예약 스케줄 열기", tint = tokens.fg3, modifier = Modifier.size(20.dp))
+                }
+            }
+        }
+        item(key = "catalog-entry", contentType = "catalog-entry") {
+            DsCard(onClick = onOpenCatalog) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    ) {
+                        Text("봇 템플릿 카탈로그", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                        Text(
+                            "미리 만들어진 봇 템플릿을 둘러보고 설치된 봇 상태를 제어합니다.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg3,
+                        )
+                    }
+                    Icon(DsIcons.Chevron, contentDescription = "카탈로그 열기", tint = tokens.fg3, modifier = Modifier.size(20.dp))
+                }
+            }
+        }
+        item(key = "health-studio-entry", contentType = "health-studio-entry") {
+            DsCard(
+                onClick = onOpenHealthStudio,
+                modifier = Modifier.testTag("bots-open-health-studio"),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    ) {
+                        Text("봇·스킬 운영 점검", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                        Text(
+                            "봇 실행 상태와 비용, 문제 재현, 스킬 자동 개선을 확인합니다.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg3,
+                        )
+                    }
+                    Icon(DsIcons.Chevron, contentDescription = "운영 점검 열기", tint = tokens.fg3, modifier = Modifier.size(20.dp))
                 }
             }
         }

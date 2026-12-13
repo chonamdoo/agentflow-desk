@@ -59,6 +59,36 @@ object ActionButtonReducer {
 
 data class NotificationsUiState(val filter: NotificationFilter = NotificationFilter.ALL)
 
+private val RAW_NETWORK_ERROR_PATTERNS = listOf(
+    "unexpected end of stream",
+    "failed to connect",
+    "connection refused",
+    "connection reset",
+    "unable to resolve host",
+    "timed out",
+    "sockettimeout",
+    "socketexception",
+    "eofexception",
+    "connectexception",
+    "unknownhostexception",
+    "stream was reset",
+    "broken pipe",
+    "network is unreachable",
+    "cleartext",
+)
+
+fun formatUserFacingNetworkError(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) {
+        return "호스트에 연결할 수 없습니다. 데스크톱 상태를 확인한 뒤 다시 시도해 주세요."
+    }
+    val lower = trimmed.lowercase()
+    if (RAW_NETWORK_ERROR_PATTERNS.any { it in lower }) {
+        return "호스트에 연결할 수 없습니다. 데스크톱 상태를 확인한 뒤 다시 시도해 주세요."
+    }
+    return trimmed
+}
+
 @Stable
 sealed interface HomeContentState {
     @Immutable
@@ -84,7 +114,7 @@ sealed interface HomeContentState {
             val snapshot = home.snapshot
             if (snapshot != null) return Loaded(snapshot)
             val error = home.errorMessage
-            if (!error.isNullOrBlank()) return Unreachable(error)
+            if (!error.isNullOrBlank()) return Unreachable(formatUserFacingNetworkError(error))
             return Loading
         }
     }
@@ -213,7 +243,7 @@ object BriefingReducer {
             isLoading = false,
             isAwaitingReply = false,
             pendingPrompt = null,
-            resultMessage = message,
+            resultMessage = formatUserFacingNetworkError(message),
             resultIsError = true,
             connectionLost = connectionLost,
         )

@@ -7,14 +7,20 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -34,11 +40,13 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.RegisteredProject
 
@@ -50,15 +58,39 @@ internal fun SearchInput(
     modifier: Modifier = Modifier,
     onSearch: (() -> Unit)? = null,
 ) {
+    val tokens = AgentFlowTokens.colors
     OutlinedTextField(
         value = query,
         onValueChange = onChange,
-        label = { Text(label) },
+        placeholder = { Text(label, color = tokens.fg3) },
+        leadingIcon = {
+            Icon(
+                imageVector = Icons.Outlined.Search,
+                contentDescription = null,
+                tint = tokens.fg3,
+                modifier = Modifier.size(18.dp),
+            )
+        },
         singleLine = true,
+        shape = RoundedCornerShape(AgentFlowRadius.lg),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedContainerColor = tokens.s1,
+            unfocusedContainerColor = tokens.s1,
+            focusedBorderColor = tokens.accent,
+            unfocusedBorderColor = tokens.line,
+            focusedTextColor = tokens.fg,
+            unfocusedTextColor = tokens.fg,
+            focusedPlaceholderColor = tokens.fg3,
+            unfocusedPlaceholderColor = tokens.fg3,
+            cursorColor = tokens.accent,
+        ),
         trailingIcon = if (query.isEmpty()) null else ({ TextButton({ onChange("") }) { Text("지우기") } }),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { onSearch?.invoke() ?: defaultKeyboardAction(ImeAction.Search) }),
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .semantics { contentDescription = label },
     )
 }
 

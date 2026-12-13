@@ -1,6 +1,7 @@
 package com.agentflow.mobile.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -13,7 +14,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.CircularProgressIndicator
@@ -28,7 +28,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.agentflow.mobile.core.designsystem.components.BrandLogo
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
@@ -37,12 +36,11 @@ import com.agentflow.mobile.core.designsystem.components.HeaderActionButton
 import com.agentflow.mobile.core.designsystem.components.MonoTag
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
-import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.WaitingKindChip
-import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.components.waitingKindIcon
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ApprovalFeedState
@@ -54,6 +52,7 @@ import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.ui.UiFormat
+import com.agentflow.mobile.ui.components.AgentFlowTopBar
 import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ScreenList
 
@@ -65,63 +64,46 @@ fun BoardHeader(
     onOpenNotifications: () -> Unit,
     onOpenHalt: () -> Unit,
     modifier: Modifier = Modifier,
+    title: String = "확인",
 ) {
     val tokens = AgentFlowTokens.colors
-    val badgeShape = RoundedCornerShape(10.dp)
-    Row(
-        modifier = modifier.fillMaxWidth().heightIn(min = 52.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(44.dp)
-                .clip(badgeShape)
-                .clickable(role = Role.Button, onClickLabel = "설정 열기", onClick = onOpenSettings),
-            contentAlignment = Alignment.CenterStart,
-        ) {
+    AgentFlowTopBar(
+        title = title,
+        modifier = modifier,
+        trailing = {
             Box(
                 modifier = Modifier
-                    .size(34.dp)
-                    .clip(badgeShape)
-                    .background(tokens.tileBg, badgeShape)
-                    .innerTopHighlight(highlightColor = tokens.hl, shape = badgeShape, borderColor = tokens.line2),
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(tokens.s1, CircleShape)
+                    .border(AgentFlowBorder.hairline, tokens.line, CircleShape)
+                    .clickable(role = Role.Button, onClickLabel = "설정 열기", onClick = onOpenSettings),
                 contentAlignment = Alignment.Center,
             ) {
-                BrandLogo(size = 20.dp, withTileBackground = false, tint = tokens.tileFg)
+                Icon(
+                    Icons.Outlined.Settings,
+                    contentDescription = "설정",
+                    tint = tokens.fg2,
+                    modifier = Modifier.size(20.dp),
+                )
             }
-        }
-        Box(modifier = Modifier.weight(1f))
-        Box(
-            modifier = Modifier
-                .size(44.dp)
-                .clip(CircleShape)
-                .clickable(role = Role.Button, onClickLabel = "설정 열기", onClick = onOpenSettings),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                Icons.Outlined.Settings,
-                contentDescription = "설정",
-                tint = tokens.fg2,
-                modifier = Modifier.size(20.dp),
+            HeaderActionButton(
+                icon = DsIcons.Bell,
+                label = if (unreadCount > 0) unreadCount.toString() else null,
+                contentDescription = if (unreadCount > 0) "알림함, 안 읽음 $unreadCount" else "알림함",
+                onClick = onOpenNotifications,
             )
-        }
-        HeaderActionButton(
-            icon = DsIcons.Bell,
-            label = if (unreadCount > 0) unreadCount.toString() else null,
-            contentDescription = if (unreadCount > 0) "알림함, 안 읽음 $unreadCount" else "알림함",
-            onClick = onOpenNotifications,
-        )
-        HeaderActionButton(
-            icon = DsIcons.Stop,
-            label = if (estopActive) "정지 중" else "정지",
-            contentDescription = "전체 봇 멈춤 열기",
-            onClick = onOpenHalt,
-            tint = if (estopActive) tokens.fg else tokens.failed,
-            container = if (estopActive) tokens.failed else tokens.failed.copy(alpha = 0.14f),
-            border = tokens.failed.copy(alpha = 0.42f),
-        )
-    }
+            HeaderActionButton(
+                icon = DsIcons.Stop,
+                label = if (estopActive) "정지 중" else "정지",
+                contentDescription = "전체 봇 멈춤 열기",
+                onClick = onOpenHalt,
+                tint = if (estopActive) tokens.fg else tokens.failed,
+                container = if (estopActive) tokens.failed else tokens.failed.copy(alpha = 0.14f),
+                border = tokens.failed.copy(alpha = 0.42f),
+            )
+        },
+    )
 }
 
 @Composable
@@ -154,9 +136,15 @@ fun BoardScreen(
 
     ScreenList(modifier = modifier) {
         item {
-            BoardHeader(unreadCount, estopActive, onOpenSettings, onOpenNotifications, onOpenHalt)
+            BoardHeader(
+                unreadCount = unreadCount,
+                estopActive = estopActive,
+                onOpenSettings = onOpenSettings,
+                onOpenNotifications = onOpenNotifications,
+                onOpenHalt = onOpenHalt,
+                title = if (countsAvailable && view != null) "확인 ${view.titleCount}" else "확인",
+            )
         }
-        item { ScreenTitle(text = if (countsAvailable && view != null) "확인 ${view.titleCount}" else "확인") }
         item {
             HostModeBanner(
                 status = hostStatus,

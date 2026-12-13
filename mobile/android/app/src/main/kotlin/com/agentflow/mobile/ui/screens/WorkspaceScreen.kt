@@ -1,6 +1,7 @@
 package com.agentflow.mobile.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.items
@@ -24,7 +26,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.BackHeader
@@ -34,6 +39,8 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.HostProfile
@@ -43,6 +50,7 @@ import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
+import com.agentflow.mobile.ui.components.AgentFlowTopBar
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.coroutines.delay
@@ -141,7 +149,7 @@ internal fun WorkspaceScreen(
             if (wide || selected == null) {
                 ScreenList(if (wide) Modifier.width(320.dp) else Modifier.weight(1f)) {
                     item {
-                        ScreenTitle("프로젝트", subtitle = "${snapshot.projects.size}개")
+                        AgentFlowTopBar(title = "프로젝트", subtitle = "${snapshot.projects.size}개")
                         SearchInput("프로젝트 · 대화 이름 검색", query, { query = it })
                         Row(Modifier.horizontalScroll(rememberScrollState())) {
                             TextButton(onSearch) { Text("전체 대화 검색") }
@@ -178,8 +186,29 @@ internal fun WorkspaceScreen(
                                 TextButton({ onRequest(project.projectId) }, enabled = writable && !busy) { Text("담당 PM에게 요청") }
                                 TextButton({ show(ProjectForm.START) }, enabled = writable && !busy) { Text("새 작업") }
                             }
-                            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                ProjectTab.entries.forEach { page -> FilterPill(page.label, tab == page, { tab = page }) }
+                            val chipScroll = rememberScrollState()
+                            val tokens = AgentFlowTokens.colors
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(chipScroll)
+                                        .padding(end = AgentFlowSpacing.s6u)
+                                        .testTag("project-detail-chip-row"),
+                                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                                ) {
+                                    ProjectTab.entries.forEach { page -> FilterPill(page.label, tab == page, { tab = page }) }
+                                }
+                                if (chipScroll.canScrollForward) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.CenterEnd)
+                                            .width(AgentFlowSpacing.s6u)
+                                            .height(44.dp)
+                                            .background(Brush.horizontalGradient(listOf(Color.Transparent, tokens.bg)))
+                                            .testTag("project-detail-chip-fade"),
+                                    )
+                                }
                             }
                             if (form == null) error?.let { NoticeBox("요청 실패", it) }
                         }
