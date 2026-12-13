@@ -509,7 +509,8 @@ async fn real_server_isolates_think_primary_and_failover_from_external_qa_mcp_wh
     let sanitized_env = build_sanitized_server_env(&root, &migrations_dir);
     let stderr_path = root.join("server.stderr");
     let stderr = fs::File::create(&stderr_path).expect("stderr");
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+    let mut cmd =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
     cmd.env_clear().envs(&sanitized_env);
 
     let mut child = cmd
