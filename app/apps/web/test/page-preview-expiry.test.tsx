@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createExpiryMonitor,
+  createExpiryStore,
   type ExpiryMonitorEnv,
 } from "@/components/bots/p45-pages/expiry-monitor";
 import {
@@ -189,9 +190,55 @@ describe("page preview dual-clock expiry monitor and hook", () => {
     expect(expiredCalls).toBe(1);
     expect(monitor.isExpired()).toBe(true);
     expect(h.activeTimerCount()).toBe(0);
+    expect(h.activeListenerCount()).toBe(0);
 
     monitor.dispose();
     expect(h.activeListenerCount()).toBe(0);
+  });
+
+  it("latches expiry fail-closed in createExpiryStore even if NTP jumps wall clock backward before snapshot read", () => {
+    const h = makeHarness(true);
+    const deadline = { monotonic: h.monotonic, wall: h.wall, lifetime: 60_000 };
+    const store = createExpiryStore(deadline, h.env);
+
+    expect(store.getSnapshot()).toBe(false);
+    let notified = 0;
+    const unsubscribe = store.subscribe(() => {
+      notified += 1;
+      h.wall -= 120_000;
+    });
+
+    expect(h.activeTimerCount()).toBe(1);
+    expect(h.activeListenerCount()).toBe(4);
+
+    h.wall += 120_000;
+    expect(h.fireNextTimer()).toBe(true);
+
+    expect(notified).toBe(1);
+    expect(h.activeTimerCount()).toBe(0);
+    expect(h.activeListenerCount()).toBe(0);
+    expect(remainingPreviewMs(deadline, { monotonic: h.monotonic, wall: h.wall })).toBe(60_000);
+    expect(store.getSnapshot()).toBe(true);
+
+    unsubscribe();
+    expect(h.activeTimerCount()).toBe(0);
+    expect(h.activeListenerCount()).toBe(0);
+  });
+
+  it("usePagePreview works without a QueryClientProvider using its isolated fallback client", async () => {
+    const bundle = makeBundle();
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      makePageResponse(bundle, 1_700_000_000_000, null),
+    );
+    const { result, unmount } = renderHook(() => usePagePreview("bot:bot-chief"));
+
+    act(() => {
+      result.current.open("bot-chief", "page-exp-1");
+    });
+    await vi.waitFor(() => {
+      expect(result.current.bundle?.pageId).toBe("page-exp-1");
+    });
+    unmount();
   });
 
   it("releases idle timers immediately when hidden or empty and re-evaluates immediately on visibility/focus return", () => {

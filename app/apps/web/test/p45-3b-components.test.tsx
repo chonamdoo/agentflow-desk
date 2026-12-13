@@ -156,6 +156,40 @@ it("renders stored v1 page_blocks_v1 and html_subset inertly with empty-state di
     { monotonic: 1, wall: 1 },
   );
   expect(blocksWithInvalidHtml).toBeNull();
+
+  const optionalFieldsPreview = readPagePreview(
+    {
+      page: { ...basePage, sourceKind: "page_blocks_v1" },
+      bundle: {
+        pageId: "page-v1",
+        title: "Stored View",
+        sourceKind: "page_blocks_v1",
+        cspHeader: "default-src 'none'; sandbox",
+        blocks: [
+          { kind: "KpiGrid", items: [{ id: "k1", label: "Orders", value: 7 }] },
+          { kind: "SlideDeck", slides: [{ id: "s1", heading: "Summary", body: "On track" }] },
+          {
+            kind: "DataTable",
+            columns: [{ key: "count", label: "Total", dataType: "number" }],
+          },
+        ],
+        content: null,
+      },
+    },
+    "bot-cafe",
+    "page-v1",
+    123000,
+    { monotonic: 1, wall: 1 },
+  );
+  expect(optionalFieldsPreview).not.toBeNull();
+  if (!optionalFieldsPreview) throw new Error("expected optional-fields preview");
+  const third = render(<BotPagesViewer bundle={optionalFieldsPreview} />);
+  const thirdContent = screen.getByTestId("stored-page-content");
+  expect(thirdContent.querySelectorAll("h3,small").length).toBe(0);
+  expect(thirdContent.textContent).toContain("Orders: 7");
+  expect(thirdContent.textContent).toContain("Summary");
+  expect(thirdContent.textContent).toContain("Total");
+  third.unmount();
 });
 
 function makeSampleBundle(overrides?: Partial<CompiledPageBundle>): CompiledPageBundle {

@@ -85,7 +85,7 @@ function Block({ block }: { block: PageBlock }) {
     case "KpiGrid":
       return (
         <section>
-          <h3>{block.title}</h3>
+          {block.title ? <h3>{block.title}</h3> : null}
           <ul>
             {block.items.map((item) => (
               <li key={item.id}>
@@ -120,12 +120,12 @@ function Block({ block }: { block: PageBlock }) {
     case "SlideDeck":
       return (
         <section>
-          <h3>{block.title}</h3>
+          {block.title ? <h3>{block.title}</h3> : null}
           {block.slides.map((slide) => (
             <article key={slide.id}>
               <h4>{slide.heading}</h4>
               <p>{slide.body}</p>
-              <small>{slide.caption}</small>
+              {slide.caption ? <small>{slide.caption}</small> : null}
             </article>
           ))}
         </section>
@@ -133,7 +133,7 @@ function Block({ block }: { block: PageBlock }) {
     case "DataTable":
       return (
         <section>
-          <h3>{block.title}</h3>
+          {block.title ? <h3>{block.title}</h3> : null}
           <p>{block.columns.map((column) => column.label).join(" · ")}</p>
         </section>
       );
