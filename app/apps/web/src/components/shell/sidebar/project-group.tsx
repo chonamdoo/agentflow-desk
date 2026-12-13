@@ -2,8 +2,8 @@ import { isSideChatSession, type Project, type Session, type Snapshot } from "@c
 import type { DraggableAttributes, DraggableSyntheticListeners } from "@dnd-kit/core";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { ChevronDown, ChevronRight, GripVertical, Plus, Trash2 } from "lucide-react";
-import { type CSSProperties, useState } from "react";
+import { ChevronDown, ChevronRight, Folder, GripVertical, Plus, Trash2 } from "lucide-react";
+import { type CSSProperties, useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
 import { StatusDot } from "@/components/common/status-dot";
 import {
@@ -30,7 +30,7 @@ import { type GroupPosition, useProjectMenu } from "./project-menu";
 import { RowMenu, RowMenuButton, useRowMenu } from "./row-menu";
 
 const NON_ACTIONABLE_INBOX_KINDS = new Set(["message", "automation_result"]);
-const INITIAL_VISIBLE_TASKS = 5;
+const COMPACT_PROJECT_LIMIT = 4;
 
 type SidebarTaskTone = "running" | "needs" | "done" | "failed" | "idle";
 
@@ -172,7 +172,11 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
   const [confirming, setConfirming] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const settled = task.tone === "done" || task.tone === "idle";
-  const rowClassName = cn(rowBase, "h-7 gap-2 px-2 text-xs", active && rowActive);
+  const rowClassName = cn(
+    rowBase,
+    "min-h-9 shrink-0 gap-[9px] rounded-lg pr-2 pl-[15px] text-[13px] leading-[1.45]",
+    active && rowActive,
+  );
 
   if (task.kind === "session") {
     const { sessionId, projectId, role } = task;
@@ -240,14 +244,14 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
     }
 
     return (
-      <div className={cn(rowBase, "group/task h-7 gap-1 pr-1 pl-2 text-xs", active && rowActive)}>
+      <div className={cn(rowClassName, "group/task gap-1 pr-1")}>
         <Link
           to="/sessions/$sessionId"
           params={{ sessionId: task.sessionId }}
           title={task.tooltip}
           data-testid={`sidebar-project-task-${task.id}`}
           data-active={active ? "true" : undefined}
-          className="flex min-w-0 flex-1 items-center gap-2 outline-none"
+          className="flex min-w-0 flex-1 items-center gap-[9px] self-stretch rounded-lg focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--ring)]"
         >
           <StatusDot tone={task.tone} />
           <span className={cn("min-w-0 flex-1 truncate", settled && "text-sidebar-foreground/60")}>
@@ -372,10 +376,13 @@ export function ProjectGroup({
   const active = useIsActive(`/projects/${project.id}`, false);
   const menu = useRowMenu();
   const [archiving, setArchiving] = useState(false);
-  const [showAllTasks, setShowAllTasks] = useState(false);
+  const scrollTop = useRef(0);
+  const restoreScroll = useCallback((list: HTMLDivElement | null) => {
+    if (list) list.scrollTop = scrollTop.current;
+  }, []);
   const storedExpanded = useLayoutStore((s) => s.expandedProjects[project.id]);
   const toggleProject = useLayoutStore((s) => s.toggleProject);
-  const collapsed = storedExpanded === false;
+  const collapsed = !(storedExpanded ?? position.count <= COMPACT_PROJECT_LIMIT);
 
   const afState = useSnapshotData((s) => s.af, undefined);
   const automationsEnabled = useSnapshotData((s) => s.features?.automations ?? false, false);
@@ -401,8 +408,6 @@ export function ProjectGroup({
   );
   const childTasks = buildChildTasks(project.id, agents, afCards);
   const hasChildTasks = childTasks.length > 0;
-  const hiddenTaskCount = Math.max(0, childTasks.length - INITIAL_VISIBLE_TASKS);
-  const visibleTasks = showAllTasks ? childTasks : childTasks.slice(0, INITIAL_VISIBLE_TASKS);
   const waitingSessions = agents.filter((s) => s.status === "waiting").length;
   const needsCardCount = afCards.filter((c) => c.card_state === "NEEDS_YOU").length;
   const needsCount = Math.max(actionableInbox.length, needsCardCount, waitingSessions);
@@ -498,7 +503,7 @@ export function ProjectGroup({
         params={{ projectId: project.id }}
         className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none"
       >
-        <ProjectTile project={project} />
+        <Folder className="size-4 shrink-0" />
         <span className="min-w-0 flex-1 truncate font-medium" title={project.name}>
           {project.name}
         </span>
@@ -564,22 +569,16 @@ export function ProjectGroup({
       )}
       {hasChildTasks && !collapsed && (
         <div
+          ref={restoreScroll}
           data-testid={`sidebar-project-tasks-${project.id}`}
-          className="mt-0.5 ml-3 flex flex-col gap-0.5 border-l border-line pl-2"
+          onScroll={(event) => {
+            scrollTop.current = event.currentTarget.scrollTop;
+          }}
+          className="scroll-thin mt-[3px] mr-[3px] mb-[7px] ml-3 flex max-h-[180px] flex-col overflow-y-auto border-l border-line pr-[3px] pl-[9px]"
         >
-          {visibleTasks.map((task) => (
+          {childTasks.map((task) => (
             <ChildTaskRow key={task.id} task={task} />
           ))}
-          {hiddenTaskCount > 0 && (
-            <button
-              type="button"
-              data-testid={`sidebar-project-tasks-more-${project.id}`}
-              onClick={() => setShowAllTasks((prev) => !prev)}
-              className="flex h-6 w-full items-center rounded-sm px-2 text-left text-3xs font-medium text-muted-foreground transition-colors hover:bg-[var(--s2,var(--sidebar-accent))]/75 hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none"
-            >
-              {showAllTasks ? "접기" : `더 보기 (+${hiddenTaskCount})`}
-            </button>
-          )}
         </div>
       )}
       {automationsEnabled && <ProjectAutomations projectId={project.id} />}

@@ -13,11 +13,15 @@ const PERSISTABLE_RIGHT_TABS: ReadonlySet<RightTab> = new Set([
   "side-chat",
 ]);
 
-export const SIDEBAR = { min: 220, max: 420, default: 268, rail: 56 } as const;
+export const SIDEBAR = { min: 220, max: 420, rail: 56 } as const;
 export const RIGHT = { min: 340, max: 900, default: 460 } as const;
 const MIN_CHAT_WIDTH = 320;
 
 const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
+
+export function resolveSidebarWidth(saved: number | null, viewportWidth: number) {
+  return saved ?? clamp(viewportWidth * 0.18, 224, 258);
+}
 
 export type RightPanelLayout =
   | { mode: "sheet" }
@@ -34,12 +38,16 @@ export function resolveRightPanelLayout({
   viewportWidth: number;
   inlineSidebar: boolean;
   sidebarCollapsed: boolean;
-  sidebarWidth: number;
+  sidebarWidth: number | null;
   requestedRightWidth: number;
   sheetPanels: boolean;
 }): RightPanelLayout {
   if (sheetPanels) return { mode: "sheet" };
-  const effectiveSidebarWidth = !inlineSidebar ? 0 : sidebarCollapsed ? SIDEBAR.rail : sidebarWidth;
+  const effectiveSidebarWidth = !inlineSidebar
+    ? 0
+    : sidebarCollapsed
+      ? SIDEBAR.rail
+      : resolveSidebarWidth(sidebarWidth, viewportWidth);
   if (viewportWidth > 0) {
     const maxInlineWidth = Math.floor(viewportWidth - effectiveSidebarWidth - MIN_CHAT_WIDTH);
     if (maxInlineWidth < RIGHT.min) return { mode: "sheet" };
@@ -58,7 +66,7 @@ export function resolveRightPanelLayout({
 }
 
 interface LayoutState {
-  sidebarWidth: number;
+  sidebarWidth: number | null;
   sidebarCollapsed: boolean;
   rightOpen: boolean;
   /**
@@ -77,7 +85,7 @@ interface LayoutState {
   expandedProjects: Record<string, boolean>;
   activeRightSessionId: string | null;
   dismissedRightForSession: Record<string, boolean>;
-  setSidebarWidth: (w: number) => void;
+  setSidebarWidth: (w: number | null) => void;
   toggleSidebar: () => void;
   setRightWidth: (w: number) => void;
   setActiveRightSessionId: (sessionId: string | null) => void;
@@ -94,7 +102,7 @@ interface LayoutState {
 export const useLayoutStore = create<LayoutState>()(
   persist(
     (set) => ({
-      sidebarWidth: SIDEBAR.default,
+      sidebarWidth: null,
       sidebarCollapsed: false,
       rightOpen: true,
       rightSheetOpen: false,
@@ -105,7 +113,8 @@ export const useLayoutStore = create<LayoutState>()(
       expandedProjects: { "p-storefront": true, "p-billing": true },
       activeRightSessionId: null,
       dismissedRightForSession: {},
-      setSidebarWidth: (w) => set({ sidebarWidth: clamp(w, SIDEBAR.min, SIDEBAR.max) }),
+      setSidebarWidth: (w) =>
+        set({ sidebarWidth: w === null ? null : clamp(w, SIDEBAR.min, SIDEBAR.max) }),
       toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
       setRightWidth: (w) => set({ rightWidth: clamp(w, RIGHT.min, RIGHT.max) }),
       setActiveRightSessionId: (sessionId) =>
