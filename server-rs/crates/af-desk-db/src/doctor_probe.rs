@@ -30,10 +30,28 @@ pub struct DoctorTableCounts {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DoctorObservedTableCounts {
+    pub bots: Option<u64>,
+    pub conversations: Option<u64>,
+    pub open_bot_messages: Option<u64>,
+    pub rooms: Option<u64>,
+    pub usage_ledger_rows: Option<u64>,
+    pub active_qa_nodes: Option<u64>,
+    pub active_qa_leases: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DoctorStorageStats {
     pub db_bytes: u64,
+    #[serde(default)]
+    pub db_bytes_observed: Option<u64>,
     pub wal_bytes: u64,
+    #[serde(default)]
+    pub wal_bytes_observed: Option<u64>,
     pub shm_bytes: u64,
+    #[serde(default)]
+    pub shm_bytes_observed: Option<u64>,
     pub wal_exists: bool,
     pub shm_exists: bool,
     pub free_disk_bytes: Option<u64>,
@@ -49,12 +67,18 @@ pub struct DbProbeReport {
     pub quick_check_ok: bool,
     pub quick_check_detail: Option<String>,
     pub schema_version: i64,
+    #[serde(default)]
+    pub observed_schema_version: Option<i64>,
     pub migrations_table_present: bool,
     pub applied_migrations: usize,
+    #[serde(default)]
+    pub observed_applied_migrations: Option<usize>,
     pub expected_migrations: Option<usize>,
     pub missing_migrations: Vec<String>,
     pub latest_migration: Option<String>,
     pub tables: DoctorTableCounts,
+    #[serde(default)]
+    pub tables_observed: Option<DoctorObservedTableCounts>,
     pub storage: DoctorStorageStats,
     pub error: Option<String>,
 }
@@ -69,12 +93,15 @@ pub fn probe_readonly(db_path: &Path, migrations_dir: Option<&Path>) -> DbProbeR
         quick_check_ok: false,
         quick_check_detail: None,
         schema_version: 0,
+        observed_schema_version: None,
         migrations_table_present: false,
         applied_migrations: 0,
+        observed_applied_migrations: None,
         expected_migrations: None,
         missing_migrations: Vec::new(),
         latest_migration: None,
         tables: DoctorTableCounts::default(),
+        tables_observed: None,
         storage,
         error: None,
     };
@@ -153,9 +180,11 @@ pub fn probe_readonly(db_path: &Path, migrations_dir: Option<&Path>) -> DbProbeR
         }
     }
 
-    report.schema_version = conn
+    let observed_schema_version = conn
         .query_row("PRAGMA user_version;", [], |row| row.get::<_, i64>(0))
-        .unwrap_or(0);
+        .ok();
+    report.observed_schema_version = observed_schema_version;
+    report.schema_version = observed_schema_version.unwrap_or(0);
 
     let resolved_migrations_dir = match migrations_dir {
         Some(dir) => Some(dir.to_path_buf()),
@@ -171,11 +200,16 @@ pub fn probe_readonly(db_path: &Path, migrations_dir: Option<&Path>) -> DbProbeR
         return report;
     }
 
-    if let Err(err) = collect_table_counts(&conn, &mut report.tables) {
-        report.error = Some(redact_sensitive_text(&format!(
-            "table count inspection error: {err}"
-        )));
-        return report;
+    match collect_table_counts(&conn, &mut report.tables) {
+        Ok(observed) => {
+            report.tables_observed = Some(observed);
+        }
+        Err(err) => {
+            report.error = Some(redact_sensitive_text(&format!(
+                "table count inspection error: {err}"
+            )));
+            return report;
+        }
     }
 
     report
@@ -276,6 +310,7 @@ fn collect_migration_status(
             }
         }
         report.applied_migrations = count;
+        report.observed_applied_migrations = Some(count);
         report.latest_migration = latest_name;
     }
 
@@ -330,46 +365,63 @@ fn list_expected_migrations(dir: &Path) -> Result<Vec<(String, String)>, std::io
 fn collect_table_counts(
     conn: &Connection,
     counts: &mut DoctorTableCounts,
-) -> Result<(), rusqlite::Error> {
-    counts.bots = count_if_table_exists(conn, "bots", "SELECT COUNT(*) FROM bots")?;
-    counts.conversations = count_if_table_exists(
+) -> Result<DoctorObservedTableCounts, rusqlite::Error> {
+    let bots = count_if_table_exists_opt(conn, "bots", "SELECT COUNT(*) FROM bots")?;
+    let conversations = count_if_table_exists_opt(
         conn,
         "bot_conversations",
         "SELECT COUNT(*) FROM bot_conversations",
     )?;
-    if has_table(conn, "bot_chat_messages")?
+    let open_bot_messages = if has_table(conn, "bot_chat_messages")?
         && table_columns(conn, "bot_chat_messages")?.contains("phase")
     {
-        counts.open_bot_messages = query_count(
+        Some(query_count(
             conn,
             "SELECT COUNT(*) FROM bot_chat_messages WHERE phase NOT IN ('done', 'failed')",
-        )?;
-    }
-    counts.rooms = count_if_table_exists(conn, "p4_rooms", "SELECT COUNT(*) FROM p4_rooms")?;
-    counts.usage_ledger_rows =
-        count_if_table_exists(conn, "usage_ledger", "SELECT COUNT(*) FROM usage_ledger")?;
-    counts.active_qa_nodes = count_if_table_exists(
+        )?)
+    } else {
+        None
+    };
+    let rooms = count_if_table_exists_opt(conn, "p4_rooms", "SELECT COUNT(*) FROM p4_rooms")?;
+    let usage_ledger_rows =
+        count_if_table_exists_opt(conn, "usage_ledger", "SELECT COUNT(*) FROM usage_ledger")?;
+    let active_qa_nodes = count_if_table_exists_opt(
         conn,
         "qa_nodes",
         "SELECT COUNT(*) FROM qa_nodes WHERE state = 'active'",
     )?;
-    counts.active_qa_leases = count_if_table_exists(
+    let active_qa_leases = count_if_table_exists_opt(
         conn,
         "qa_job_leases",
         "SELECT COUNT(*) FROM qa_job_leases WHERE state = 'active'",
     )?;
-    Ok(())
+    counts.bots = bots.unwrap_or(0);
+    counts.conversations = conversations.unwrap_or(0);
+    counts.open_bot_messages = open_bot_messages.unwrap_or(0);
+    counts.rooms = rooms.unwrap_or(0);
+    counts.usage_ledger_rows = usage_ledger_rows.unwrap_or(0);
+    counts.active_qa_nodes = active_qa_nodes.unwrap_or(0);
+    counts.active_qa_leases = active_qa_leases.unwrap_or(0);
+    Ok(DoctorObservedTableCounts {
+        bots,
+        conversations,
+        open_bot_messages,
+        rooms,
+        usage_ledger_rows,
+        active_qa_nodes,
+        active_qa_leases,
+    })
 }
 
-fn count_if_table_exists(
+fn count_if_table_exists_opt(
     conn: &Connection,
     table: &str,
     sql: &str,
-) -> Result<u64, rusqlite::Error> {
+) -> Result<Option<u64>, rusqlite::Error> {
     if !has_table(conn, table)? {
-        return Ok(0);
+        return Ok(None);
     }
-    query_count(conn, sql)
+    query_count(conn, sql).map(Some)
 }
 
 fn query_count(conn: &Connection, sql: &str) -> Result<u64, rusqlite::Error> {
@@ -415,14 +467,17 @@ fn file_size_readonly(path: &Path) -> (bool, u64) {
 }
 
 fn collect_storage_stats(db_path: &Path) -> DoctorStorageStats {
-    let (_, db_bytes) = file_size_readonly(db_path);
+    let (db_exists, db_bytes) = file_size_readonly(db_path);
     let (wal_exists, wal_bytes) = file_size_readonly(&sidecar_path(db_path, "-wal"));
     let (shm_exists, shm_bytes) = file_size_readonly(&sidecar_path(db_path, "-shm"));
     let free_disk_bytes = probe_free_disk_bytes(db_path);
     DoctorStorageStats {
         db_bytes,
+        db_bytes_observed: db_exists.then_some(db_bytes),
         wal_bytes,
+        wal_bytes_observed: wal_exists.then_some(wal_bytes),
         shm_bytes,
+        shm_bytes_observed: shm_exists.then_some(shm_bytes),
         wal_exists,
         shm_exists,
         free_disk_bytes,
