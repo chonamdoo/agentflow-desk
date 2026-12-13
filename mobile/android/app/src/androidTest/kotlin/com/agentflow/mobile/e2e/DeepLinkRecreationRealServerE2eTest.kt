@@ -18,9 +18,10 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
-import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import com.agentflow.mobile.MainActivity
 import com.agentflow.mobile.prefs.DisplayMode
 import org.junit.Assert.assertEquals
@@ -49,69 +50,54 @@ class DeepLinkRecreationRealServerE2eTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
 
-        ActivityScenario.launch<MainActivity>(launchIntent).use { scenario ->
-            try {
-                completeInitialPairing()
+        try {
+            val initialActivity = launchMainActivity(launchIntent)
+            completeInitialPairing()
 
-                waitForText("프로젝트", timeoutMs = 20_000L)
-                composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
-                composeRule.waitForIdle()
+            waitForText("프로젝트", timeoutMs = 20_000L)
+            composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
+            composeRule.waitForIdle()
 
-                waitForScrollableText(expectedProject, timeoutMs = 20_000L)
-                scrollToAndClick(expectedProject)
+            waitForScrollableText(expectedProject, timeoutMs = 20_000L)
+            scrollToAndClick(expectedProject)
 
-                waitForScrollableText("작업 · PR", timeoutMs = 15_000L)
-                scrollToAndClick("작업 · PR")
+            waitForScrollableText("작업 · PR", timeoutMs = 15_000L)
+            scrollToAndClick("작업 · PR")
 
-                waitForScrollableText(expectedSession, timeoutMs = 20_000L)
-                scrollToAndClick(expectedSession)
+            waitForScrollableText(expectedSession, timeoutMs = 20_000L)
+            scrollToAndClick(expectedSession)
 
-                assertSessionPreservedWithoutPairingReentry(expectedProject, expectedSession)
+            assertSessionPreservedWithoutPairingReentry(expectedProject, expectedSession)
 
-                val beforeRecreateId = currentActivityIdentity(scenario)
-                scenario.onActivity { activity ->
-                    activity.devicePrefs.setDisplayMode(DisplayMode.DARK)
-                }
-                composeRule.waitForIdle()
-                scenario.onActivity { activity ->
-                    activity.devicePrefs.setDisplayMode(DisplayMode.LIGHT)
-                }
-                composeRule.waitForIdle()
-
-                scenario.recreate()
-                composeRule.waitForIdle()
-
-                val afterThemeRecreateId = currentActivityIdentity(scenario)
-                assertNotEquals(beforeRecreateId, afterThemeRecreateId)
-                scenario.onActivity { activity ->
-                    assertEquals(DisplayMode.LIGHT, activity.devicePrefs.state.value.displayMode)
-                }
-                assertSessionPreservedWithoutPairingReentry(expectedProject, expectedSession)
-
-                val afterLandscapeId = rotateAndWaitForOrientation(
-                    scenario = scenario,
-                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,
-                    expectedOrientation = Configuration.ORIENTATION_LANDSCAPE,
-                    previousActivityId = afterThemeRecreateId,
-                )
-                assertNotEquals(afterThemeRecreateId, afterLandscapeId)
-                assertSessionPreservedWithoutPairingReentry(expectedProject, expectedSession)
-
-                val afterPortraitId = rotateAndWaitForOrientation(
-                    scenario = scenario,
-                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
-                    expectedOrientation = Configuration.ORIENTATION_PORTRAIT,
-                    previousActivityId = afterLandscapeId,
-                )
-                assertNotEquals(afterLandscapeId, afterPortraitId)
-                assertSessionPreservedWithoutPairingReentry(expectedProject, expectedSession)
-            } finally {
-                runCatching {
-                    scenario.onActivity { activity ->
-                        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                    }
-                }
+            val beforeThemeActivity = currentResumedMainActivity() ?: initialActivity
+            runOnMain {
+                beforeThemeActivity.devicePrefs.setDisplayMode(DisplayMode.DARK)
             }
+            composeRule.waitForIdle()
+            runOnMain {
+                beforeThemeActivity.devicePrefs.setDisplayMode(DisplayMode.LIGHT)
+            }
+            composeRule.waitForIdle()
+
+            val afterThemeRecreate = recreateAndWaitForNewActivity(beforeThemeActivity)
+            assertEquals(DisplayMode.LIGHT, afterThemeRecreate.devicePrefs.state.value.displayMode)
+            assertSessionPreservedWithoutPairingReentry(expectedProject, expectedSession)
+
+            val afterLandscape = rotateAndWaitForNewActivity(
+                previousActivity = afterThemeRecreate,
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,
+                expectedOrientation = Configuration.ORIENTATION_LANDSCAPE,
+            )
+            assertSessionPreservedWithoutPairingReentry(expectedProject, expectedSession)
+
+            rotateAndWaitForNewActivity(
+                previousActivity = afterLandscape,
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+                expectedOrientation = Configuration.ORIENTATION_PORTRAIT,
+            )
+            assertSessionPreservedWithoutPairingReentry(expectedProject, expectedSession)
+        } finally {
+            finishAllMainActivities()
         }
     }
 
@@ -132,16 +118,18 @@ class DeepLinkRecreationRealServerE2eTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val launcherIntent = Intent(context, MainActivity::class.java)
 
-        ActivityScenario.launch<MainActivity>(launcherIntent).use { scenario ->
+        try {
+            val activity = launchMainActivity(launcherIntent)
             waitForText("프로젝트", timeoutMs = 20_000L)
             assertNoPairingPromptVisible()
 
-            scenario.onActivity { activity ->
+            runOnMain {
                 val freshIntent = Intent(Intent.ACTION_VIEW, Uri.parse(newPairUri), activity, MainActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 }
                 activity.startActivity(freshIntent)
             }
+            InstrumentationRegistry.getInstrumentation().waitForIdleSync()
             composeRule.waitForIdle()
 
             waitForText("호스트 확인", timeoutMs = 15_000L)
@@ -152,51 +140,152 @@ class DeepLinkRecreationRealServerE2eTest {
             waitForText("프로젝트", timeoutMs = 15_000L)
             assertNoPairingPromptVisible()
 
-            scenario.recreate()
-            composeRule.waitForIdle()
+            val currentBeforeRecreate = requireNotNull(currentResumedMainActivity())
+            recreateAndWaitForNewActivity(currentBeforeRecreate)
 
             waitForText("프로젝트", timeoutMs = 15_000L)
             assertNoPairingPromptVisible()
+        } finally {
+            finishAllMainActivities()
         }
     }
 
-    private fun currentActivityIdentity(scenario: ActivityScenario<MainActivity>): Int {
-        var identity = 0
-        scenario.onActivity { activity ->
-            identity = System.identityHashCode(activity)
-        }
-        return identity
+    private fun runOnMain(block: () -> Unit) {
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(block)
     }
 
-    private fun rotateAndWaitForOrientation(
-        scenario: ActivityScenario<MainActivity>,
+    private fun launchMainActivity(baseIntent: Intent): MainActivity {
+        finishAllMainActivities()
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val launchIntent = Intent(baseIntent).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        }
+        val launched = instrumentation.startActivitySync(launchIntent) as MainActivity
+        waitForMainActivity(timeoutMs = 20_000L) { current ->
+            current === launched && !current.isFinishing && !current.isDestroyed
+        }
+        instrumentation.waitForIdleSync()
+        composeRule.waitForIdle()
+        return launched
+    }
+
+    private fun currentResumedMainActivity(): MainActivity? {
+        var found: MainActivity? = null
+        runOnMain {
+            found = ActivityLifecycleMonitorRegistry.getInstance()
+                .getActivitiesInStage(Stage.RESUMED)
+                .filterIsInstance<MainActivity>()
+                .lastOrNull()
+        }
+        return found
+    }
+
+    private fun waitForMainActivity(
+        timeoutMs: Long,
+        predicate: (MainActivity) -> Boolean,
+    ): MainActivity {
+        val deadlineMs = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadlineMs) {
+            var matched: MainActivity? = null
+            runOnMain {
+                val current = ActivityLifecycleMonitorRegistry.getInstance()
+                    .getActivitiesInStage(Stage.RESUMED)
+                    .filterIsInstance<MainActivity>()
+                    .lastOrNull()
+                if (current != null && predicate(current)) {
+                    matched = current
+                }
+            }
+            matched?.let { return it }
+            Thread.sleep(150L)
+        }
+        var lastInfo = "none"
+        runOnMain {
+            val last = ActivityLifecycleMonitorRegistry.getInstance()
+                .getActivitiesInStage(Stage.RESUMED)
+                .filterIsInstance<MainActivity>()
+                .lastOrNull()
+            lastInfo = "id=${last?.let(System::identityHashCode)}, orientation=${last?.resources?.configuration?.orientation}"
+        }
+        throw AssertionError("Timed out waiting for RESUMED MainActivity matching condition ($lastInfo)")
+    }
+
+    private fun recreateAndWaitForNewActivity(previousActivity: MainActivity): MainActivity {
+        val previousId = System.identityHashCode(previousActivity)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        runOnMain {
+            previousActivity.recreate()
+        }
+        val recreated = waitForMainActivity(timeoutMs = 20_000L) { current ->
+            System.identityHashCode(current) != previousId &&
+                !current.isFinishing &&
+                !current.isDestroyed
+        }
+        instrumentation.waitForIdleSync()
+        composeRule.waitForIdle()
+        assertNotEquals(previousId, System.identityHashCode(recreated))
+        return recreated
+    }
+
+    private fun rotateAndWaitForNewActivity(
+        previousActivity: MainActivity,
         requestedOrientation: Int,
         expectedOrientation: Int,
-        previousActivityId: Int,
-    ): Int {
-        scenario.onActivity { activity ->
-            activity.requestedOrientation = requestedOrientation
+    ): MainActivity {
+        val previousId = System.identityHashCode(previousActivity)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        runOnMain {
+            previousActivity.requestedOrientation = requestedOrientation
         }
-        composeRule.waitUntil(timeoutMillis = 20_000L) {
-            runCatching {
-                var matched = false
-                scenario.onActivity { activity ->
-                    val orientationOk = activity.resources.configuration.orientation == expectedOrientation
-                    val recreated = System.identityHashCode(activity) != previousActivityId
-                    matched = orientationOk && recreated
-                }
-                matched
-            }.getOrDefault(false)
+        val rotated = waitForMainActivity(timeoutMs = 20_000L) { current ->
+            System.identityHashCode(current) != previousId &&
+                current.resources.configuration.orientation == expectedOrientation &&
+                !current.isFinishing &&
+                !current.isDestroyed
         }
+        instrumentation.waitForIdleSync()
         composeRule.waitForIdle()
-        var actualOrientation = Configuration.ORIENTATION_UNDEFINED
-        var actualIdentity = 0
-        scenario.onActivity { activity ->
-            actualOrientation = activity.resources.configuration.orientation
-            actualIdentity = System.identityHashCode(activity)
+        assertNotEquals(previousId, System.identityHashCode(rotated))
+        assertEquals(expectedOrientation, rotated.resources.configuration.orientation)
+        return rotated
+    }
+
+    private fun finishAllMainActivities() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val liveStages = listOf(
+            Stage.RESUMED,
+            Stage.PAUSED,
+            Stage.STOPPED,
+            Stage.CREATED,
+            Stage.STARTED,
+        )
+        runOnMain {
+            for (stage in liveStages) {
+                ActivityLifecycleMonitorRegistry.getInstance()
+                    .getActivitiesInStage(stage)
+                    .filterIsInstance<MainActivity>()
+                    .forEach { activity ->
+                        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        if (!activity.isFinishing) {
+                            activity.finish()
+                        }
+                    }
+            }
         }
-        assertEquals(expectedOrientation, actualOrientation)
-        return actualIdentity
+        val deadlineMs = System.currentTimeMillis() + 15_000L
+        while (System.currentTimeMillis() < deadlineMs) {
+            var anyAlive = false
+            runOnMain {
+                anyAlive = liveStages.any { stage ->
+                    ActivityLifecycleMonitorRegistry.getInstance()
+                        .getActivitiesInStage(stage)
+                        .any { it is MainActivity }
+                }
+            }
+            if (!anyAlive) break
+            Thread.sleep(150L)
+        }
+        instrumentation.waitForIdleSync()
     }
 
     private fun assertNoPairingPromptVisible() {
