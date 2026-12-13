@@ -1,15 +1,27 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BotRoomSummary, BotRosterItem } from "@/components/bots/bot-workspace";
 import { AmbientTopBar } from "@/components/shell/ambient-bar";
+import { Transcript } from "@/components/thread/transcript";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
+import { emptyTranscript } from "@/lib/transcript/reducer";
 import { BotsPage } from "@/routes/bots";
 import { renderWithClient } from "./utils";
 
 const INDEX_CSS_PATH = resolve(import.meta.dirname, "../src/index.css");
-const TRANSCRIPT_PATH = resolve(import.meta.dirname, "../src/components/thread/transcript.tsx");
 const THREAD_VIEW_PATH = resolve(import.meta.dirname, "../src/components/thread/thread-view.tsx");
 
 function mockViewportWidth(width: number) {
@@ -41,7 +53,7 @@ const SAMPLE_BOT: BotRosterItem = {
   name: "딥 드릴",
   role: "이슈 분석 · 읽기 전용",
   isPrimary: true,
-  status: "idle",
+  status: "thinking",
   autonomyLevel: 1,
   writeMode: "read_only",
   soulSha256: "a".repeat(64),
@@ -66,14 +78,47 @@ const SAMPLE_ROOM: BotRoomSummary = {
   activeChainStatus: "idle",
 };
 
+function renderBotsWithRoutes(initialPath: string) {
+  const rootRoute = createRootRoute({ component: () => <Outlet /> });
+  const botsListRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/bots",
+    component: () => <BotsPage initialBots={[SAMPLE_BOT]} initialRooms={[SAMPLE_ROOM]} />,
+  });
+  const botDetailRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/bots/$botId",
+    component: () => {
+      const { botId } = botDetailRoute.useParams();
+      return (
+        <BotsPage routeBotId={botId} initialBots={[SAMPLE_BOT]} initialRooms={[SAMPLE_ROOM]} />
+      );
+    },
+  });
+  const router = createRouter({
+    routeTree: rootRoute.addChildren([botsListRoute, botDetailRoute]),
+    history: createMemoryHistory({ initialEntries: [initialPath] }),
+  });
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const view = render(
+    <ClientProvider client={createMockClient()}>
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <RouterProvider router={router} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    </ClientProvider>,
+  );
+  return { ...view, router };
+}
+
 describe("web #1042 visual parity tokens & layout alignment", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it("aligns ambient-bar spacing/font-size, statusbar gap, starter flex-start, session 72px textarea, transcript 762px, and mobile composer pill", async () => {
+  it("aligns ambient-bar, statusbar gap, starter flex-start, session 72px textarea, and mobile composer CSS layers", async () => {
     const css = readFileSync(INDEX_CSS_PATH, "utf8");
-    const transcriptSource = readFileSync(TRANSCRIPT_PATH, "utf8");
     const threadViewSource = readFileSync(THREAD_VIEW_PATH, "utf8");
 
     expect(css).toContain(
@@ -85,12 +130,16 @@ describe("web #1042 visual parity tokens & layout alignment", () => {
     expect(css).toContain(
       '[data-composer-surface="session"] .message-body {\n    min-height: 72px;',
     );
-    expect(css).toContain("padding: 8px 14px 12px;");
+    expect(css).toContain("padding: 8px 14px max(12px, env(safe-area-inset-bottom));");
     expect(css).toContain("border-radius: 24px;");
     expect(css).toContain("min-height: 44px;");
 
-    expect(transcriptSource).toContain("max-w-[762px]");
-    expect(transcriptSource).toContain("md:px-px");
+    const mobileComposerStart = css.lastIndexOf("@media (width < 48rem)");
+    const lastLayerComponents = css.lastIndexOf("@layer components");
+    const lastLayerUtilities = css.lastIndexOf("@layer utilities");
+    expect(mobileComposerStart).toBeGreaterThan(lastLayerComponents);
+    expect(lastLayerUtilities).toBeLessThan(lastLayerComponents);
+
     expect(threadViewSource).toContain(
       'data-composer-surface={session.role === "orchestrator" ? "home" : "session"}',
     );
@@ -104,32 +153,95 @@ describe("web #1042 visual parity tokens & layout alignment", () => {
     expect(bar.className).toContain("text-[15px]");
   });
 
-  it("renders mobile-bots-list without leaking desktop textarea on phone /bots list route, and restores workspace on bot detail or desktop", async () => {
-    mockViewportWidth(390);
-    const mobileList = renderWithClient(
-      <BotsPage initialBots={[SAMPLE_BOT]} initialRooms={[SAMPLE_ROOM]} />,
-      createMockClient(),
-      { withRouter: true },
+  it("lets Transcript contentClassName override default max-w-[808px] px-6 without responsive padding leakage", () => {
+    const baseState = emptyTranscript("session-1");
+    const defaultView = renderWithClient(
+      <Transcript transcript={baseState} threadId="root" sessionId="session-1" />,
     );
+    const defaultInner = defaultView.getByTestId("transcript-scroll").firstElementChild;
+    expect(defaultInner?.className).toContain("max-w-[808px]");
+    expect(defaultInner?.className).toContain("px-6");
+    expect(defaultInner?.className).not.toContain("md:px-px");
+    defaultView.unmount();
 
-    expect(await screen.findByTestId("mobile-bots-list")).toBeTruthy();
-    expect(screen.getByTestId(`mobile-bot-row-${SAMPLE_BOT.botId}`)).toBeTruthy();
-    expect(screen.getByTestId(`mobile-room-row-${SAMPLE_ROOM.roomId}`)).toBeTruthy();
-    expect(screen.queryByTestId("bot-run-prompt-input")).toBeNull();
-    mobileList.unmount();
-
-    const mobileDetail = renderWithClient(
-      <BotsPage
-        routeBotId={SAMPLE_BOT.botId}
-        initialBots={[SAMPLE_BOT]}
-        initialRooms={[SAMPLE_ROOM]}
+    const sidePanelView = renderWithClient(
+      <Transcript
+        transcript={baseState}
+        threadId="root"
+        sessionId="session-1"
+        contentClassName="max-w-none px-4 pt-4"
       />,
-      createMockClient(),
-      { withRouter: true },
     );
+    const sideInner = sidePanelView.getByTestId("transcript-scroll").firstElementChild;
+    expect(sideInner?.className).toContain("max-w-none");
+    expect(sideInner?.className).toContain("px-4");
+    expect(sideInner?.className).not.toContain("px-6");
+    expect(sideInner?.className).not.toContain("max-w-[808px]");
+    sidePanelView.unmount();
+
+    const quickChatView = renderWithClient(
+      <Transcript
+        transcript={baseState}
+        threadId="root"
+        sessionId="session-1"
+        contentClassName="max-w-none px-3 pt-3 pb-2 text-[13px]"
+      />,
+    );
+    const quickInner = quickChatView.getByTestId("transcript-scroll").firstElementChild;
+    expect(quickInner?.className).toContain("max-w-none");
+    expect(quickInner?.className).toContain("px-3");
+    expect(quickInner?.className).not.toContain("px-6");
+  });
+
+  it("renders mobile-bots-list with live bot state and decorative aria-hidden, and navigates when opening existing bot from gallery on phone", async () => {
+    mockViewportWidth(390);
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/bots/templates")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              templates: [],
+              categories: [{ id: "all", labelKo: "전체" }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    });
+
+    const mobileView = renderBotsWithRoutes("/bots");
+    expect(await screen.findByTestId("mobile-bots-list")).toBeTruthy();
+    const botRow = screen.getByTestId(`mobile-bot-row-${SAMPLE_BOT.botId}`);
+    const roomRow = screen.getByTestId(`mobile-room-row-${SAMPLE_ROOM.roomId}`);
+    expect(screen.queryByTestId("bot-run-prompt-input")).toBeNull();
+
+    const character = botRow.querySelector("[data-bot-state]");
+    expect(character?.getAttribute("data-bot-state")).toBe("WORKING");
+    const rowChevron = botRow.querySelector("svg.lucide-chevron-right");
+    expect(rowChevron?.getAttribute("aria-hidden")).toBe("true");
+    const roomIcons = roomRow.querySelectorAll("svg");
+    expect(roomIcons.length).toBeGreaterThanOrEqual(2);
+    for (const icon of roomIcons) {
+      expect(icon.getAttribute("aria-hidden")).toBe("true");
+    }
+
+    fireEvent.click(screen.getByTestId("open-templates-gallery-btn"));
+    fireEvent.click(await screen.findByTestId("template-category-my_bots"));
+    fireEvent.click(await screen.findByTestId("picker-open-my-bot-btn"));
+
+    await waitFor(() => {
+      expect(mobileView.router.state.location.pathname).toBe(`/bots/${SAMPLE_BOT.botId}`);
+    });
     expect(await screen.findByTestId("bot-workspace")).toBeTruthy();
     expect(screen.queryByTestId("mobile-bots-list")).toBeNull();
-    mobileDetail.unmount();
+    mobileView.unmount();
 
     mockViewportWidth(1280);
     renderWithClient(

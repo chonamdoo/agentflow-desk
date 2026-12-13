@@ -3773,12 +3773,10 @@ html[data-theme="dark"] {
   [data-composer-surface="session"] .message-body {
     min-height: 72px;
   }
-}
 
-@layer utilities {
   @media (width < 48rem) {
     .message-dock {
-      padding: 8px 14px 12px;
+      padding: 8px 14px max(12px, env(safe-area-inset-bottom));
     }
 
     .message-box {
@@ -3787,7 +3785,8 @@ html[data-theme="dark"] {
       border-radius: 24px;
     }
 
-    .message-body {
+    .message-body,
+    [data-composer-surface="session"] .message-body {
       min-height: 44px;
       max-height: 96px;
       padding: 10px 8px;

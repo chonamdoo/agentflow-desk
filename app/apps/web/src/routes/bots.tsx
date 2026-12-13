@@ -17,7 +17,7 @@ import { Link, useRouter } from "@tanstack/react-router";
 import { ChevronRight, MessagesSquare } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { BotCardItem, CardTicketDispatch } from "@/components/bots/bot-cards";
-import { BotCharacter } from "@/components/bots/bot-character";
+import { BotCharacter, deriveBotCharacterState } from "@/components/bots/bot-character";
 import {
   applyLatestBotMessagesPage,
   applyOlderBotMessagesPage,
@@ -1512,7 +1512,7 @@ export function BotsPage({
                       <BotCharacter
                         seed={bot.botId}
                         size={36}
-                        state={bot.status === "paused" ? "PAUSED" : "IDLE"}
+                        state={deriveBotCharacterState(bot.status, bot.computerState)}
                       />
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-[15px] font-semibold text-[var(--fg)]">
@@ -1522,7 +1522,10 @@ export function BotsPage({
                           {bot.role}
                         </span>
                       </span>
-                      <ChevronRight className="size-4 shrink-0 text-[var(--fg3)]" />
+                      <ChevronRight
+                        aria-hidden="true"
+                        className="size-4 shrink-0 text-[var(--fg3)]"
+                      />
                     </Link>
                   ))
                 )}
@@ -1542,7 +1545,7 @@ export function BotsPage({
                       className={`flex min-h-[68px] items-center gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-[var(--s2)] ${index > 0 ? "border-t border-[var(--line)]" : ""}`}
                     >
                       <span className="flex size-9 shrink-0 items-center justify-center rounded-[12px] bg-[var(--wash)] text-[var(--on-wash)]">
-                        <MessagesSquare className="size-4" />
+                        <MessagesSquare aria-hidden="true" className="size-4" />
                       </span>
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-[15px] font-semibold text-[var(--fg)]">
@@ -1552,7 +1555,10 @@ export function BotsPage({
                           멤버 {room.memberCount}명
                         </span>
                       </span>
-                      <ChevronRight className="size-4 shrink-0 text-[var(--fg3)]" />
+                      <ChevronRight
+                        aria-hidden="true"
+                        className="size-4 shrink-0 text-[var(--fg3)]"
+                      />
                     </Link>
                   ))}
                 </div>
@@ -1671,6 +1677,9 @@ export function BotsPage({
             setSelectedRoomId(null);
             effectiveSelectedBotIdRef.current = botId;
             setBotFocusNonce((n) => n + 1);
+            if (viewport.phone) {
+              void routerRef.current?.navigate({ to: "/bots/$botId", params: { botId } });
+            }
           }}
           onDuplicateBot={(bot) => {
             setCreateError(null);
