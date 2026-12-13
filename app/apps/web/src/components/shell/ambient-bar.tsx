@@ -142,9 +142,14 @@ export function AmbientTopBar({
           <span
             data-testid="ambient-route-title"
             className="min-w-0 truncate text-[16px] font-bold tracking-[-0.02em] text-[var(--fg)]"
+            title={routeTitle}
           >
             {project && !routeSession ? (
-              <Link to="/projects/$projectId" params={{ projectId: project.id }}>
+              <Link
+                to="/projects/$projectId"
+                params={{ projectId: project.id }}
+                title={project.name}
+              >
                 {project.name}
               </Link>
             ) : (
