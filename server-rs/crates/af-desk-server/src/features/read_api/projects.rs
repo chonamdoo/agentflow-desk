@@ -710,3 +710,440 @@ fn one_line_truncated(text: &str, max_chars: usize) -> String {
     let prefix: String = line.chars().take(max_chars.saturating_sub(1)).collect();
     format!("{}…", prefix.trim_end())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use af_desk_db::DeskDb;
+    use af_desk_db::rusqlite::params;
+    use bytes::Bytes;
+    use http::{Request, StatusCode};
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    use serde_json::{Value, json};
+    use tokio::net::TcpStream;
+
+    use crate::config::{Config, HostMode};
+    use crate::server::spawn_server_with_isolated_discovery;
+
+    const TOKEN: &str = "afdesk-894-archived-worker-token-0123456789abcdef";
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_root(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "af-894-{label}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir temp root");
+        dir
+    }
+
+    fn migrations_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../af-desk-db/migrations")
+    }
+
+    fn seed_project_and_session(
+        db: &DeskDb,
+        project_id: &str,
+        project_dir: &Path,
+        session_id: &str,
+        role: &str,
+        archived_at: Option<&str>,
+    ) {
+        let now = "2026-12-13T06:00:00.000Z";
+        let status = if archived_at.is_some() {
+            "archived"
+        } else {
+            "idle"
+        };
+        let path_str = project_dir.to_string_lossy().to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO projects (
+                    id, kind, name, slug, path, is_git_repo, default_branch, default_provider,
+                    autonomy, autonomy_mode, kill_switch, timezone, agent_ci_env,
+                    execution_backend, pinned, sort_order, created_at, updated_at
+                ) VALUES (
+                    ?1, 'local', ?1, ?1, ?2, 0, 'main', 'codex',
+                    'ask', 'manual', 0, 'UTC', 0,
+                    'local', 0, 0, ?3, ?3
+                )",
+                params![project_id, path_str, now],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (
+                    id, project_id, role, started_by, purpose, work_key, scope, title,
+                    provider, autonomy, status, cwd, created_at, updated_at, archived_at
+                ) VALUES (
+                    ?1, ?2, ?3, 'user', 'test', ?1, '{}', ?1,
+                    'codex', 'ask', ?4, ?5, ?6, ?6, ?7
+                )",
+                params![
+                    session_id,
+                    project_id,
+                    role,
+                    status,
+                    path_str,
+                    now,
+                    archived_at
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("seed project and session");
+    }
+
+    async fn req_json(
+        port: u16,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("authorization", format!("Bearer {TOKEN}"));
+        let bytes = if let Some(val) = body {
+            builder = builder.header("content-type", "application/json");
+            Bytes::from(serde_json::to_vec(&val).expect("serialize body"))
+        } else {
+            Bytes::new()
+        };
+        let req = builder.body(Full::new(bytes)).expect("build request");
+        let resp = sender.send_request(req).await.expect("send request");
+        let status = resp.status();
+        let collected = resp.into_body().collect().await.expect("collect body");
+        let val: Value = serde_json::from_slice(&collected.to_bytes()).unwrap_or(Value::Null);
+        (status, val)
+    }
+
+    #[test]
+    fn db_archived_sessions_page_and_counts_include_worker_and_pm_and_exclude_non_archived_other_project_and_orchestrator()
+     {
+        let root = temp_root("db-archived-worker");
+        let p1_dir = root.join("p1");
+        let p2_dir = root.join("p2");
+        fs::create_dir_all(&p1_dir).expect("mkdir p1");
+        fs::create_dir_all(&p2_dir).expect("mkdir p2");
+
+        let db = DeskDb::open(&root.join("agentflow.db"), Some(&migrations_dir())).expect("open");
+        seed_project_and_session(
+            &db,
+            "p1",
+            &p1_dir,
+            "s-p1-worker-archived",
+            "worker",
+            Some("2026-12-13T09:00:00.000Z"),
+        );
+        seed_project_and_session(
+            &db,
+            "p1",
+            &p1_dir,
+            "s-p1-pm-archived",
+            "pm",
+            Some("2026-12-13T08:00:00.000Z"),
+        );
+        seed_project_and_session(
+            &db,
+            "p1",
+            &p1_dir,
+            "s-p1-agent-archived",
+            "agent",
+            Some("2026-12-13T07:00:00.000Z"),
+        );
+        seed_project_and_session(&db, "p1", &p1_dir, "s-p1-worker-active", "worker", None);
+        seed_project_and_session(
+            &db,
+            "p1",
+            &p1_dir,
+            "s-p1-orch-archived",
+            "orchestrator",
+            Some("2026-12-13T10:00:00.000Z"),
+        );
+        seed_project_and_session(
+            &db,
+            "p2",
+            &p2_dir,
+            "s-p2-worker-archived",
+            "worker",
+            Some("2026-12-13T09:30:00.000Z"),
+        );
+
+        let counts = db.archived_session_counts().expect("counts");
+        assert_eq!(counts.get("p1").copied(), Some(3));
+        assert_eq!(counts.get("p2").copied(), Some(1));
+
+        let full = db
+            .archived_sessions_page("p1", 50, None)
+            .expect("full page");
+        let ids: Vec<&str> = full.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "s-p1-worker-archived",
+                "s-p1-pm-archived",
+                "s-p1-agent-archived"
+            ]
+        );
+        assert_eq!(full.next_cursor, None);
+
+        let page1 = db.archived_sessions_page("p1", 2, None).expect("page 1");
+        let page1_ids: Vec<&str> = page1.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(page1_ids, vec!["s-p1-worker-archived", "s-p1-pm-archived"]);
+        let cursor = page1.next_cursor.as_deref().expect("next cursor");
+
+        let page2 = db
+            .archived_sessions_page("p1", 2, Some(cursor))
+            .expect("page 2");
+        let page2_ids: Vec<&str> = page2.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(page2_ids, vec!["s-p1-agent-archived"]);
+        assert_eq!(page2.next_cursor, None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn http_projects_archived_sessions_returns_worker_and_pm_and_excludes_active_and_other_project()
+     {
+        let root = temp_root("http-archived-worker");
+        let lock_home = root.join("home");
+        let data_dir = root.join("data");
+        let discovery_home = root.join("discovery-home");
+        let discovery_bin = root.join("discovery-bin");
+        let p1_dir = root.join("repo-p1");
+        let p2_dir = root.join("repo-p2");
+        for dir in [
+            &lock_home,
+            &data_dir,
+            &discovery_home,
+            &discovery_bin,
+            &p1_dir,
+            &p2_dir,
+        ] {
+            fs::create_dir_all(dir).expect("mkdir");
+        }
+
+        let config = Config {
+            port: 0,
+            host: "127.0.0.1".to_string(),
+            token: TOKEN.to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            lock_home,
+            data_dir: Some(data_dir.clone()),
+            web_dir: None,
+            migrations_dir: Some(migrations_dir()),
+            version: "0.7.14-894".to_string(),
+            instance_id: "894-inst".to_string(),
+            attach_port: None,
+            headless_host: false,
+            host_mode: HostMode::Normal,
+            resume_cmd: None,
+        };
+        let server =
+            spawn_server_with_isolated_discovery(config, discovery_home, discovery_bin, true)
+                .await
+                .expect("spawn server");
+        let port = server.local_addr.port();
+
+        let (st, p1_resp) = req_json(
+            port,
+            "POST",
+            "/api/projects",
+            Some(json!({ "name": "Repo One", "path": p1_dir.to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{p1_resp}");
+        let p1_id = p1_resp["project"]["id"]
+            .as_str()
+            .expect("p1 id")
+            .to_string();
+
+        let (st, p2_resp) = req_json(
+            port,
+            "POST",
+            "/api/projects",
+            Some(json!({ "name": "Repo Two", "path": p2_dir.to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{p2_resp}");
+        let p2_id = p2_resp["project"]["id"]
+            .as_str()
+            .expect("p2 id")
+            .to_string();
+
+        let (st, s_pm) = req_json(
+            port,
+            "POST",
+            "/api/sessions",
+            Some(json!({
+                "projectId": p1_id,
+                "role": "pm",
+                "provider": "codex",
+                "purpose": "pm archived check",
+                "title": "PM Archived Session"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{s_pm}");
+        let s_pm_id = s_pm["sessionId"].as_str().expect("pm id").to_string();
+
+        let (st, s_worker) = req_json(
+            port,
+            "POST",
+            "/api/sessions",
+            Some(json!({
+                "projectId": p1_id,
+                "role": "worker",
+                "provider": "codex",
+                "purpose": "worker archived check",
+                "title": "Worker Archived Session"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{s_worker}");
+        let s_worker_id = s_worker["sessionId"]
+            .as_str()
+            .expect("worker id")
+            .to_string();
+
+        let (st, s_active_worker) = req_json(
+            port,
+            "POST",
+            "/api/sessions",
+            Some(json!({
+                "projectId": p1_id,
+                "role": "worker",
+                "provider": "codex",
+                "purpose": "worker active check",
+                "title": "Worker Active Session"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{s_active_worker}");
+        let s_active_worker_id = s_active_worker["sessionId"]
+            .as_str()
+            .expect("active worker id")
+            .to_string();
+
+        let (st, s_p2_worker) = req_json(
+            port,
+            "POST",
+            "/api/sessions",
+            Some(json!({
+                "projectId": p2_id,
+                "role": "worker",
+                "provider": "codex",
+                "purpose": "other project worker archived check",
+                "title": "Other Project Worker Archived"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{s_p2_worker}");
+        let s_p2_worker_id = s_p2_worker["sessionId"]
+            .as_str()
+            .expect("p2 worker id")
+            .to_string();
+
+        for sid in [&s_pm_id, &s_worker_id, &s_p2_worker_id] {
+            let (st, arch_resp) =
+                req_json(port, "POST", &format!("/api/sessions/{sid}/archive"), None).await;
+            assert_eq!(st, StatusCode::OK, "{arch_resp}");
+        }
+
+        let (st, archived_resp) = req_json(
+            port,
+            "GET",
+            &format!("/api/projects/{p1_id}/sessions/archived"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{archived_resp}");
+        let sessions = archived_resp["sessions"].as_array().expect("sessions");
+        let returned_ids: Vec<&str> = sessions.iter().filter_map(|s| s["id"].as_str()).collect();
+        assert_eq!(returned_ids.len(), 2, "{archived_resp}");
+        assert!(returned_ids.contains(&s_worker_id.as_str()));
+        assert!(returned_ids.contains(&s_pm_id.as_str()));
+        assert!(!returned_ids.contains(&s_active_worker_id.as_str()));
+        assert!(!returned_ids.contains(&s_p2_worker_id.as_str()));
+
+        let worker_entry = sessions
+            .iter()
+            .find(|s| s["id"].as_str() == Some(s_worker_id.as_str()))
+            .expect("worker entry");
+        assert_eq!(worker_entry["role"], "worker");
+        let pm_entry = sessions
+            .iter()
+            .find(|s| s["id"].as_str() == Some(s_pm_id.as_str()))
+            .expect("pm entry");
+        assert_eq!(pm_entry["role"], "pm");
+
+        let (st, page1) = req_json(
+            port,
+            "GET",
+            &format!("/api/projects/{p1_id}/sessions/archived?limit=1"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{page1}");
+        assert_eq!(page1["sessions"].as_array().expect("p1").len(), 1);
+        let cursor = page1["nextCursor"].as_str().expect("nextCursor");
+        let encoded_cursor: String =
+            url::form_urlencoded::byte_serialize(cursor.as_bytes()).collect();
+        let (st, page2) = req_json(
+            port,
+            "GET",
+            &format!("/api/projects/{p1_id}/sessions/archived?limit=1&cursor={encoded_cursor}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{page2}");
+        assert_eq!(page2["sessions"].as_array().expect("p2").len(), 1);
+        assert!(page2["nextCursor"].is_null());
+        let paged_ids = [
+            page1["sessions"][0]["id"].as_str().expect("p1 id"),
+            page2["sessions"][0]["id"].as_str().expect("p2 id"),
+        ];
+        assert!(paged_ids.contains(&s_worker_id.as_str()));
+        assert!(paged_ids.contains(&s_pm_id.as_str()));
+
+        let (st, snap) = req_json(port, "GET", "/api/snapshot", None).await;
+        assert_eq!(st, StatusCode::OK, "{snap}");
+        assert_eq!(snap["archivedSessionCounts"][&p1_id], 2);
+        assert_eq!(snap["archivedSessionCounts"][&p2_id], 1);
+
+        let (st, not_found) = req_json(
+            port,
+            "GET",
+            "/api/projects/nonexistent-project/sessions/archived",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{not_found}");
+
+        server.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+}
