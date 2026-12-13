@@ -87,14 +87,31 @@ function createMemoryLocks(): RoomOutboxLocksLike & { readonly held: Map<string,
 interface FakeIdbHarness {
   readonly idb: IDBFactory;
   readonly stores: Map<string, Map<string, unknown>>;
+  deleteCalls: number;
   seedVersion(version: number): void;
   setOnAfterPut(hook: (() => Promise<void>) | null): void;
+  setFailOpen(shouldFail: boolean): void;
 }
 
 function createFakeIdb(): FakeIdbHarness {
   let dbVersion = 0;
   let onAfterPut: (() => Promise<void>) | null = null;
+  let failOpen = false;
   const stores = new Map<string, Map<string, unknown>>();
+  const harness: FakeIdbHarness = {
+    idb: undefined as unknown as IDBFactory,
+    stores,
+    deleteCalls: 0,
+    seedVersion: (version: number) => {
+      dbVersion = version;
+    },
+    setOnAfterPut: (hook: (() => Promise<void>) | null) => {
+      onAfterPut = hook;
+    },
+    setFailOpen: (shouldFail: boolean) => {
+      failOpen = shouldFail;
+    },
+  };
 
   const makeStoreObject = (storeName: string, markPut?: () => void): IDBObjectStore => {
     const entries = stores.get(storeName);
@@ -121,6 +138,7 @@ function createFakeIdb(): FakeIdbHarness {
         return makeReq(entries.get(String(key)));
       },
       delete: (key: IDBValidKey) => {
+        harness.deleteCalls += 1;
         entries.delete(String(key));
         return makeReq(undefined);
       },
@@ -230,6 +248,13 @@ function createFakeIdb(): FakeIdbHarness {
         onblocked: null,
       };
       queueMicrotask(() => {
+        if (failOpen) {
+          req.error = new Error("IDBOpenBlocked");
+          if (typeof req.onerror === "function") {
+            (req.onerror as (ev: Event) => void)(new Event("error"));
+          }
+          return;
+        }
         const db = makeDb();
         req.result = db;
         if (dbVersion < targetVersion) {
@@ -246,16 +271,7 @@ function createFakeIdb(): FakeIdbHarness {
     },
   } as unknown as IDBFactory;
 
-  return {
-    idb,
-    stores,
-    seedVersion: (version: number) => {
-      dbVersion = version;
-    },
-    setOnAfterPut: (hook: (() => Promise<void>) | null) => {
-      onAfterPut = hook;
-    },
-  };
+  return Object.assign(harness, { idb });
 }
 
 function samplePayload(
@@ -359,6 +375,7 @@ describe("room-outbox per-tab secret, exclusive lease ownership, cloned-tab isol
     const restored = await restoredBox.read();
     expect(restored).toEqual({
       payload,
+      deliveryState: "retryable",
       recoveryLost: false,
       clonedFromParent: false,
     });
@@ -421,6 +438,7 @@ describe("room-outbox per-tab secret, exclusive lease ownership, cloned-tab isol
     const boxAReloaded = await tabAReloaded.open(SCOPE_A);
     expect(await boxAReloaded.read()).toEqual({
       payload: payloadA,
+      deliveryState: "retryable",
       recoveryLost: false,
       clonedFromParent: false,
     });
@@ -863,5 +881,215 @@ describe("room-outbox per-tab secret, exclusive lease ownership, cloned-tab isol
     expect(storage.getItem(ptrKeyB)).toBeNull();
     expect(fakeIdb.stores.get("entries")?.size).toBe(0);
     runtime.releaseTabLock();
+  });
+
+  it("skips IDB delete in clear() and isolates when same-tabId clone took exclusive lock before bfcache resume finishes", async () => {
+    const fakeIdb = createFakeIdb();
+    const locks = createMemoryLocks();
+    const storageA = createMemoryStorage();
+    const windowNameA = createWindowName();
+
+    let firePagehideA: ((event?: RoomOutboxPageTransitionEvent) => void) | null = null;
+    const tabA = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storageA,
+      locks,
+      windowName: windowNameA,
+      addPagehideListener: (listener) => {
+        firePagehideA = listener;
+      },
+    });
+    const boxA = await tabA.open(SCOPE_A);
+    const payloadA = samplePayload(SCOPE_A, "원본 탭 보류 요청");
+    await boxA.save(payloadA);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
+
+    const pagehideA = firePagehideA as ((event?: RoomOutboxPageTransitionEvent) => void) | null;
+    pagehideA?.({ persisted: true });
+    locks.held.clear();
+
+    const storageB = storageA.clone();
+    const tabB = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storageB,
+      locks,
+      windowName: createWindowName(windowNameA.get()),
+    });
+    const boxB = await tabB.open(SCOPE_A);
+    expect((await boxB.read()).payload).toEqual(payloadA);
+
+    const deletesBefore = fakeIdb.deleteCalls;
+    await boxA.clear(payloadA.clientMessageId);
+
+    expect(fakeIdb.deleteCalls).toBe(deletesBefore);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
+    const ptrKeysA = Array.from(storageA.data.keys()).filter((k) =>
+      k.startsWith("af-room-outbox:ptr:v2:"),
+    );
+    expect(ptrKeysA.length).toBe(0);
+    await expect(boxA.read()).rejects.toMatchObject({
+      name: "OutboxUnavailableError",
+      reason: "ownership_conflict",
+    });
+    expect((await boxB.read()).payload).toEqual(payloadA);
+
+    await boxB.clear(payloadA.clientMessageId);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(0);
+    tabB.releaseTabLock();
+  });
+
+  it("serializes concurrent multi-room session reacquisition in the same tab without self-conflict", async () => {
+    const fakeIdb = createFakeIdb();
+    const locks = createMemoryLocks();
+    const storage = createMemoryStorage();
+    const windowName = createWindowName();
+
+    let firePagehide: ((event?: RoomOutboxPageTransitionEvent) => void) | null = null;
+    const runtime = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storage,
+      locks,
+      windowName,
+      addPagehideListener: (listener) => {
+        firePagehide = listener;
+      },
+    });
+    const boxA = await runtime.open(SCOPE_A);
+    const boxB = await runtime.open(SCOPE_B);
+    const initialGen = runtime.currentLockGeneration();
+
+    const pagehide = firePagehide as ((event?: RoomOutboxPageTransitionEvent) => void) | null;
+    pagehide?.({ persisted: true });
+    locks.held.clear();
+
+    const payloadA = samplePayload(SCOPE_A, "방 A 동시 재획득");
+    const payloadB = samplePayload(SCOPE_B, "방 B 동시 재획득");
+    const [, , resumed] = await Promise.all([
+      boxA.save(payloadA),
+      boxB.save(payloadB),
+      runtime.resumeFromBfcache(),
+    ]);
+
+    expect(resumed).toBe(true);
+    expect(runtime.currentLockGeneration()).toBeGreaterThan(initialGen);
+    expect((await boxA.read()).payload).toEqual(payloadA);
+    expect((await boxB.read()).payload).toEqual(payloadB);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(2);
+
+    await boxA.clear(payloadA.clientMessageId);
+    await boxB.clear(payloadB.clientMessageId);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(0);
+    runtime.releaseTabLock();
+  });
+
+  it("reports keyLost=true in preSendCheck when IDB ciphertext was swept while sessionStorage pointer remains", async () => {
+    const fakeIdb = createFakeIdb();
+    const locks = createMemoryLocks();
+    const storage = createMemoryStorage();
+    const runtime = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storage,
+      locks,
+      windowName: createWindowName(),
+    });
+    const box = await runtime.open(SCOPE_A);
+    const payload = samplePayload(SCOPE_A, "60초 정리 대상");
+    await box.save(payload);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
+
+    fakeIdb.stores.get("entries")?.clear();
+
+    const check = await box.preSendCheck(payload.clientMessageId);
+    expect(check).toEqual({
+      ok: true,
+      clonedFromParent: false,
+      keyLost: true,
+    });
+    runtime.releaseTabLock();
+  });
+
+  it("rethrows OutboxUnavailableError from read() without deleting the sessionStorage pointer", async () => {
+    const fakeIdb = createFakeIdb();
+    const locks = createMemoryLocks();
+    const storage = createMemoryStorage();
+    const runtime = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storage,
+      locks,
+      windowName: createWindowName(),
+    });
+    const box = await runtime.open(SCOPE_A);
+    const payload = samplePayload(SCOPE_A, "IDB 장애 보존 대상");
+    await box.save(payload);
+    const ptrKeysBefore = Array.from(storage.data.keys()).filter((k) =>
+      k.startsWith("af-room-outbox:ptr:v2:"),
+    );
+    expect(ptrKeysBefore.length).toBe(1);
+
+    fakeIdb.setFailOpen(true);
+    await expect(box.read()).rejects.toMatchObject({
+      name: "OutboxUnavailableError",
+      reason: "indexeddb_unavailable",
+    });
+
+    const ptrKeysAfter = Array.from(storage.data.keys()).filter((k) =>
+      k.startsWith("af-room-outbox:ptr:v2:"),
+    );
+    expect(ptrKeysAfter).toEqual(ptrKeysBefore);
+
+    fakeIdb.setFailOpen(false);
+    expect((await box.read()).payload).toEqual(payload);
+    await box.clear(payload.clientMessageId);
+    runtime.releaseTabLock();
+  });
+
+  it("persists unknown and reserved deliveryState in encrypted payload across reload without leaking into wire payload", async () => {
+    const fakeIdb = createFakeIdb();
+    const locks = createMemoryLocks();
+    const storage = createMemoryStorage();
+    const windowName = createWindowName();
+
+    const runtime = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storage,
+      locks,
+      windowName,
+    });
+    const box = await runtime.open(SCOPE_A);
+    const payload = samplePayload(SCOPE_A, "unknown 새로고침 유지");
+    await box.save(payload, "unknown");
+
+    runtime.releaseTabLock();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const reloaded = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storage,
+      locks,
+      windowName,
+    });
+    const restoredBox = await reloaded.open(SCOPE_A);
+    const restored = await restoredBox.read();
+    expect(restored).toEqual({
+      payload,
+      deliveryState: "unknown",
+      recoveryLost: false,
+      clonedFromParent: false,
+    });
+    expect(restored.payload && "deliveryState" in restored.payload).toBe(false);
+
+    await restoredBox.save(payload, "reserved");
+    expect((await restoredBox.read()).deliveryState).toBe("reserved");
+
+    await restoredBox.clear(payload.clientMessageId);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(0);
+    reloaded.releaseTabLock();
   });
 });

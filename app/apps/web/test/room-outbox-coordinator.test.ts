@@ -3,6 +3,7 @@ import type { PostBotRoomMessagePayload } from "@/components/bots/bots-api";
 import {
   OutboxUnavailableError,
   type RoomOutbox,
+  type RoomOutboxDeliveryState,
   type RoomOutboxReadResult,
   roomRequestId,
 } from "@/components/bots/room-outbox";
@@ -34,6 +35,7 @@ interface ControllableOutbox {
 
 function createControllableOutbox(): ControllableOutbox {
   const stored = new Map<string, PostBotRoomMessagePayload>();
+  const storedStates = new Map<string, RoomOutboxDeliveryState>();
   let resumeListener: (() => void) | null = null;
   let readHook: (() => Promise<RoomOutboxReadResult>) | null = null;
   let saveHook: ((payload: PostBotRoomMessagePayload) => Promise<void>) | null = null;
@@ -45,19 +47,35 @@ function createControllableOutbox(): ControllableOutbox {
   const readSpy = vi.fn(async (): Promise<RoomOutboxReadResult> => {
     if (readHook) return readHook();
     const first = Array.from(stored.values())[0] ?? null;
-    return { payload: first, recoveryLost: false, clonedFromParent: false };
+    if (!first) {
+      return { payload: null, recoveryLost: false, clonedFromParent: false };
+    }
+    return {
+      payload: first,
+      deliveryState: storedStates.get(first.clientMessageId) ?? "retryable",
+      recoveryLost: false,
+      clonedFromParent: false,
+    };
   });
 
-  const saveSpy = vi.fn(async (payload: PostBotRoomMessagePayload) => {
-    if (saveHook) {
-      await saveHook(payload);
-    }
-    stored.clear();
-    stored.set(payload.clientMessageId, payload);
-  });
+  const saveSpy = vi.fn(
+    async (
+      payload: PostBotRoomMessagePayload,
+      deliveryState: RoomOutboxDeliveryState = "retryable",
+    ) => {
+      if (saveHook) {
+        await saveHook(payload);
+      }
+      stored.clear();
+      storedStates.clear();
+      stored.set(payload.clientMessageId, payload);
+      storedStates.set(payload.clientMessageId, deliveryState);
+    },
+  );
 
   const clearSpy = vi.fn(async (clientMessageId: string) => {
     stored.delete(clientMessageId);
+    storedStates.delete(clientMessageId);
   });
 
   const box: RoomOutbox = {
@@ -317,5 +335,84 @@ describe("RoomOutboxCoordinator (Choice A single-owner serialized coordinator)",
     });
     expect(coordinator.getPending(SCOPE_A)).toBeNull();
     expect(outbox.stored.size).toBe(0);
+  });
+
+  it("resaves pending payload immediately on retry when IDB record was swept after 60s bfcache", async () => {
+    const outbox = createControllableOutbox();
+    const coordinator = new RoomOutboxCoordinator({
+      openOutbox: async () => outbox.box,
+    });
+    await coordinator.ensureHydrated(SCOPE_A);
+
+    const m1 = makePayload(SCOPE_A, "60초 bfcache 정리 뒤 즉시 재시도");
+    const t1 = coordinator.beginSend(SCOPE_A, m1.clientMessageId);
+    if (!t1) throw new Error("expected t1");
+    await coordinator.persistBeforeSend(t1, m1, false);
+    await coordinator.failSend(t1, m1, { ok: false, error: "offline" });
+    expect(outbox.saveSpy).toHaveBeenCalledTimes(1);
+
+    outbox.stored.clear();
+
+    const tRetry = coordinator.beginSend(SCOPE_A, m1.clientMessageId);
+    if (!tRetry) throw new Error("expected retry ticket");
+    await coordinator.persistBeforeSend(tRetry, m1, true);
+
+    expect(outbox.saveSpy).toHaveBeenCalledTimes(2);
+    expect(outbox.saveSpy).toHaveBeenLastCalledWith(m1, "retryable");
+    expect(outbox.stored.get(m1.clientMessageId)).toEqual(m1);
+  });
+
+  it("preserves §39.2 unknown and reserved deliveryState across reload hydration and blocks re-POST", async () => {
+    const outbox = createControllableOutbox();
+    const firstCoordinator = new RoomOutboxCoordinator({
+      openOutbox: async () => outbox.box,
+    });
+    await firstCoordinator.ensureHydrated(SCOPE_A);
+
+    const msgUnknown = makePayload(SCOPE_A, "unknown 새로고침 유지");
+    const tUnknown = firstCoordinator.beginSend(SCOPE_A, msgUnknown.clientMessageId);
+    if (!tUnknown) throw new Error("expected tUnknown");
+    await firstCoordinator.persistBeforeSend(tUnknown, msgUnknown, false);
+    await firstCoordinator.failSend(tUnknown, msgUnknown, {
+      ok: false,
+      statusCode: 409,
+      code: "room_queue_launch_uncertain",
+      launchState: "unknown",
+      error: "launch state unknown",
+    });
+    expect(outbox.saveSpy).toHaveBeenLastCalledWith(msgUnknown, "unknown");
+
+    const reloadedCoordinator = new RoomOutboxCoordinator({
+      openOutbox: async () => outbox.box,
+    });
+    await reloadedCoordinator.ensureHydrated(SCOPE_A);
+    expect(reloadedCoordinator.getPending(SCOPE_A)).toMatchObject({
+      payload: msgUnknown,
+      deliveryState: "unknown",
+    });
+    expect(reloadedCoordinator.beginSend(SCOPE_A, msgUnknown.clientMessageId)).toBeNull();
+    await reloadedCoordinator.cancelPending(SCOPE_A, msgUnknown.clientMessageId);
+
+    const msgReserved = makePayload(SCOPE_A, "reserved 새로고침 유지");
+    const tReserved = reloadedCoordinator.beginSend(SCOPE_A, msgReserved.clientMessageId);
+    if (!tReserved) throw new Error("expected tReserved");
+    await reloadedCoordinator.persistBeforeSend(tReserved, msgReserved, false);
+    await reloadedCoordinator.failSend(tReserved, msgReserved, {
+      ok: false,
+      statusCode: 409,
+      code: "room_queue_launch_reserved",
+      launchState: "reserved",
+      error: "launch reserved",
+    });
+
+    const thirdCoordinator = new RoomOutboxCoordinator({
+      openOutbox: async () => outbox.box,
+    });
+    await thirdCoordinator.ensureHydrated(SCOPE_A);
+    expect(thirdCoordinator.getPending(SCOPE_A)).toMatchObject({
+      payload: msgReserved,
+      deliveryState: "reserved",
+    });
+    expect(thirdCoordinator.beginSend(SCOPE_A, msgReserved.clientMessageId)).toBeNull();
   });
 });

@@ -57,6 +57,8 @@ const PointerRecordSchema = z.object({
   tabId: z.string().regex(HEX_32_RE),
 });
 
+export type RoomOutboxDeliveryState = "retryable" | "unknown" | "reserved";
+
 const PendingRoomRequestSchema = z.object({
   clientMessageId: z.string().regex(HEX_32_RE),
   roomSendScope: z.string().regex(HEX_64_RE),
@@ -66,6 +68,7 @@ const PendingRoomRequestSchema = z.object({
   turnSeq: z.number().int().nonnegative().optional(),
   replyTarget: RoomReplyTargetSchema.optional(),
   attachments: z.array(Attachment).max(MAX_ATTACHMENTS_PER_MESSAGE).optional(),
+  deliveryState: z.enum(["retryable", "unknown", "reserved"]).optional(),
 });
 
 interface StoredCipherRecord {
@@ -128,6 +131,7 @@ export interface RoomOutboxEnv {
 
 export interface RoomOutboxReadResult {
   readonly payload: PostBotRoomMessagePayload | null;
+  readonly deliveryState?: RoomOutboxDeliveryState;
   readonly recoveryLost: boolean;
   readonly clonedFromParent: boolean;
 }
@@ -143,7 +147,7 @@ export interface RoomOutbox {
   readonly clonedFromParent: boolean;
   read(): Promise<RoomOutboxReadResult>;
   preSendCheck(pendingClientMessageId?: string): Promise<RoomOutboxPreSendStatus>;
-  save(payload: PostBotRoomMessagePayload): Promise<void>;
+  save(payload: PostBotRoomMessagePayload, deliveryState?: RoomOutboxDeliveryState): Promise<void>;
   clear(clientMessageId: string): Promise<void>;
   onResume?: (listener: () => void) => () => void;
 }
@@ -281,11 +285,12 @@ interface ExclusiveTabSession {
 export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRuntime {
   const getEnv = (): RoomOutboxEnv => customEnv ?? defaultEnv();
   let activeSession: ExclusiveTabSession | null = null;
-  let pendingInit: Promise<ExclusiveTabSession> | null = null;
+  let pendingSessionOp: Promise<ExclusiveTabSession> | null = null;
   let pendingResume: Promise<boolean> | null = null;
   let lifecycleBound = false;
   let suspendedInBfcache = false;
   let needsOwnershipReverify = false;
+  let bfcacheEpoch = 0;
   let ownershipIsolated = false;
   let nextLockGeneration = 0;
   const inFlightRecordIds = new Set<string>();
@@ -620,79 +625,132 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
     }
   };
 
-  const verifyOrReacquireAfterBfcache = async (): Promise<boolean> => {
-    const cryptoApi = requireCrypto();
-    const locks = requireLocks();
-    const storage = requireWritableSessionStorage(cryptoApi);
-    const current = activeSession;
-    if (current) {
-      const ownHeld = await probeOwnLeaseHeld(locks, current);
-      if (ownHeld && activeSession === current) {
+  const runSingleFlightSessionOp = async (
+    task: () => Promise<ExclusiveTabSession>,
+  ): Promise<ExclusiveTabSession> => {
+    if (pendingSessionOp) return pendingSessionOp;
+    const op = task();
+    pendingSessionOp = op;
+    try {
+      return await op;
+    } finally {
+      if (pendingSessionOp === op) pendingSessionOp = null;
+    }
+  };
+
+  const verifyOrReacquireSession = (): Promise<ExclusiveTabSession> => {
+    return runSingleFlightSessionOp(async () => {
+      const epochAtStart = bfcacheEpoch;
+      const cryptoApi = requireCrypto();
+      const locks = requireLocks();
+      const storage = requireWritableSessionStorage(cryptoApi);
+      if (ownershipIsolated) {
+        throw new OutboxUnavailableError("ownership_conflict");
+      }
+      const current = activeSession;
+      if (current) {
         const stored = readStoredTabSession(storage);
-        if (stored && stored.tabId === current.tabId && stored.secret === current.secret) {
-          needsOwnershipReverify = false;
-          ownershipIsolated = false;
-          return true;
+        const nameState = checkWindowNameOwnership(current.tabId);
+        if (
+          current.isAlive() &&
+          stored &&
+          stored.tabId === current.tabId &&
+          stored.secret === current.secret &&
+          nameState !== "cloned"
+        ) {
+          const ownHeld = await probeOwnLeaseHeld(locks, current);
+          if (ownHeld && activeSession === current) {
+            if (bfcacheEpoch === epochAtStart) needsOwnershipReverify = false;
+            ownershipIsolated = false;
+            return current;
+          }
+        }
+        if (activeSession === current) {
+          current.releaseLock();
+          activeSession = null;
         }
       }
-      if (activeSession === current) {
-        current.releaseLock();
-        activeSession = null;
+
+      const stored = readStoredTabSession(storage);
+      if (!stored) {
+        clearLegacySessionPointers(storage);
+        const fresh = await createFreshSession(cryptoApi, locks, storage, false);
+        activeSession = fresh;
+        if (bfcacheEpoch === epochAtStart) needsOwnershipReverify = false;
+        ownershipIsolated = false;
+        return fresh;
       }
-    }
 
-    const stored = readStoredTabSession(storage);
-    if (!stored) {
-      clearLegacySessionPointers(storage);
-      const fresh = await createFreshSession(cryptoApi, locks, storage, false);
-      activeSession = fresh;
-      needsOwnershipReverify = false;
+      const nameState = checkWindowNameOwnership(stored.tabId);
+      if (nameState === "cloned") {
+        clearOwnSessionPointers(storage);
+        if (needsOwnershipReverify || current !== null) {
+          ownershipIsolated = true;
+          needsOwnershipReverify = false;
+          throw new OutboxUnavailableError("ownership_conflict");
+        }
+        const rotated = await createFreshSession(cryptoApi, locks, storage, true);
+        activeSession = rotated;
+        if (bfcacheEpoch === epochAtStart) needsOwnershipReverify = false;
+        ownershipIsolated = false;
+        return rotated;
+      }
+
+      const allowReloadRetry = !needsOwnershipReverify && current === null && nameState === "match";
+      const lease = await tryAcquireExclusiveLease(
+        locks,
+        cryptoApi,
+        stored.tabId,
+        allowReloadRetry,
+      );
+      if (!lease.acquired) {
+        clearOwnSessionPointers(storage);
+        if (needsOwnershipReverify || current !== null) {
+          ownershipIsolated = true;
+          needsOwnershipReverify = false;
+          throw new OutboxUnavailableError("ownership_conflict");
+        }
+        const rotated = await createFreshSession(cryptoApi, locks, storage, true);
+        activeSession = rotated;
+        if (bfcacheEpoch === epochAtStart) needsOwnershipReverify = false;
+        ownershipIsolated = false;
+        return rotated;
+      }
+
+      stampWindowName(stored.tabId);
+      bindLifecycleListeners();
+      const resumed: ExclusiveTabSession = {
+        tabId: stored.tabId,
+        secret: stored.secret,
+        leaseNonce: lease.leaseNonce,
+        lockGeneration: lease.lockGeneration,
+        clonedFromParent: false,
+        isAlive: lease.isAlive,
+        releaseLock: lease.release,
+      };
+      activeSession = resumed;
+      if (bfcacheEpoch === epochAtStart) needsOwnershipReverify = false;
       ownershipIsolated = false;
-      return true;
-    }
-
-    const nameState = checkWindowNameOwnership(stored.tabId);
-    if (nameState === "cloned") {
-      clearOwnSessionPointers(storage);
-      ownershipIsolated = true;
-      needsOwnershipReverify = false;
-      return false;
-    }
-
-    const reacquired = await tryAcquireExclusiveLease(locks, cryptoApi, stored.tabId, false);
-    if (!reacquired.acquired) {
-      clearOwnSessionPointers(storage);
-      ownershipIsolated = true;
-      needsOwnershipReverify = false;
-      return false;
-    }
-
-    stampWindowName(stored.tabId);
-    bindLifecycleListeners();
-    activeSession = {
-      tabId: stored.tabId,
-      secret: stored.secret,
-      leaseNonce: reacquired.leaseNonce,
-      lockGeneration: reacquired.lockGeneration,
-      clonedFromParent: false,
-      isAlive: reacquired.isAlive,
-      releaseLock: reacquired.release,
-    };
-    needsOwnershipReverify = false;
-    ownershipIsolated = false;
-    return true;
+      return resumed;
+    });
   };
 
   const resumeFromBfcache = async (): Promise<boolean> => {
     if (pendingResume) return pendingResume;
     const run = (async (): Promise<boolean> => {
       suspendedInBfcache = false;
+      needsOwnershipReverify = true;
       let ok = false;
       try {
-        ok = await verifyOrReacquireAfterBfcache();
+        await verifyOrReacquireSession();
+        if (needsOwnershipReverify) {
+          await verifyOrReacquireSession();
+        }
+        ok = true;
       } catch (resumeError) {
         console.debug("room-outbox bfcache resume failed closed", resumeError);
         ownershipIsolated = true;
+        needsOwnershipReverify = false;
         ok = false;
       }
       for (const listener of Array.from(resumeListeners)) {
@@ -717,6 +775,7 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
         if (event?.persisted) {
           suspendedInBfcache = true;
           needsOwnershipReverify = true;
+          bfcacheEpoch += 1;
           return;
         }
         suspendedInBfcache = false;
@@ -764,112 +823,10 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
   };
 
   const ensureOwnedTabSession = async (): Promise<ExclusiveTabSession> => {
-    const cryptoApi = requireCrypto();
-    const locks = requireLocks();
-    const storage = requireWritableSessionStorage(cryptoApi);
     if (ownershipIsolated) {
       throw new OutboxUnavailableError("ownership_conflict");
     }
-    if (needsOwnershipReverify) {
-      const verified = await resumeFromBfcache();
-      if (!verified || !activeSession) {
-        throw new OutboxUnavailableError("ownership_conflict");
-      }
-      return activeSession;
-    }
-    if (activeSession) {
-      const current = activeSession;
-      const stored = readStoredTabSession(storage);
-      const nameState = checkWindowNameOwnership(current.tabId);
-      if (
-        current.isAlive() &&
-        stored &&
-        stored.tabId === current.tabId &&
-        stored.secret === current.secret &&
-        nameState !== "cloned"
-      ) {
-        const ownHeld = await probeOwnLeaseHeld(locks, current);
-        if (ownHeld && activeSession === current) {
-          return current;
-        }
-        if (activeSession === current) {
-          current.releaseLock();
-          activeSession = null;
-        }
-        const reacquired = await tryAcquireExclusiveLease(locks, cryptoApi, stored.tabId, false);
-        if (!reacquired.acquired) {
-          clearOwnSessionPointers(storage);
-          ownershipIsolated = true;
-          throw new OutboxUnavailableError("ownership_conflict");
-        }
-        stampWindowName(stored.tabId);
-        bindLifecycleListeners();
-        const restored: ExclusiveTabSession = {
-          tabId: stored.tabId,
-          secret: stored.secret,
-          leaseNonce: reacquired.leaseNonce,
-          lockGeneration: reacquired.lockGeneration,
-          clonedFromParent: false,
-          isAlive: reacquired.isAlive,
-          releaseLock: reacquired.release,
-        };
-        activeSession = restored;
-        return restored;
-      }
-      current.releaseLock();
-      activeSession = null;
-    }
-    if (pendingInit) return pendingInit;
-
-    const init = (async (): Promise<ExclusiveTabSession> => {
-      const stored = readStoredTabSession(storage);
-      if (stored) {
-        const nameState = checkWindowNameOwnership(stored.tabId);
-        if (nameState === "cloned") {
-          clearOwnSessionPointers(storage);
-          const rotated = await createFreshSession(cryptoApi, locks, storage, true);
-          activeSession = rotated;
-          return rotated;
-        }
-        const lease = await tryAcquireExclusiveLease(
-          locks,
-          cryptoApi,
-          stored.tabId,
-          nameState === "match",
-        );
-        if (!lease.acquired) {
-          clearOwnSessionPointers(storage);
-          const rotated = await createFreshSession(cryptoApi, locks, storage, true);
-          activeSession = rotated;
-          return rotated;
-        }
-        stampWindowName(stored.tabId);
-        bindLifecycleListeners();
-        const resumed: ExclusiveTabSession = {
-          tabId: stored.tabId,
-          secret: stored.secret,
-          leaseNonce: lease.leaseNonce,
-          lockGeneration: lease.lockGeneration,
-          clonedFromParent: false,
-          isAlive: lease.isAlive,
-          releaseLock: lease.release,
-        };
-        activeSession = resumed;
-        return resumed;
-      }
-
-      clearLegacySessionPointers(storage);
-      const created = await createFreshSession(cryptoApi, locks, storage, false);
-      activeSession = created;
-      return created;
-    })();
-
-    pendingInit = init;
-    try {
-      return await init;
-    } finally {
-      if (pendingInit === init) pendingInit = null;
-    }
+    return verifyOrReacquireSession();
   };
 
   const deriveKey = async (
@@ -988,7 +945,10 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
       new Uint8Array(await cryptoApi.subtle.digest("SHA-256", encoder.encode(scope))),
     );
     const pointerKey = `${PTR_PREFIX}${scopeDigest}`;
-    const recordIdsByMessageId = new Map<string, string>();
+    const recordIdsByMessageId = new Map<
+      string,
+      { readonly recordId: string; readonly tabId: string }
+    >();
 
     void sweepOrphans().catch((sweepError) => {
       console.debug("room-outbox initial orphan sweep skipped", sweepError);
@@ -1085,10 +1045,12 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
             key,
             cipherBytes,
           );
-          const payload = PendingRoomRequestSchema.parse(JSON.parse(decoder.decode(plainBuffer)));
+          const parsedRecord = PendingRoomRequestSchema.parse(
+            JSON.parse(decoder.decode(plainBuffer)),
+          );
           if (
-            payload.roomSendScope !== scope ||
-            payload.clientMessageId !== pointer.clientMessageId
+            parsedRecord.roomSendScope !== scope ||
+            parsedRecord.clientMessageId !== pointer.clientMessageId
           ) {
             removePointerIfMatches(storage, pointer.recordId);
             await deleteRecord(pointer.recordId).catch((deleteError) => {
@@ -1100,13 +1062,19 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
               clonedFromParent: session.clonedFromParent,
             };
           }
-          recordIdsByMessageId.set(payload.clientMessageId, pointer.recordId);
+          const { deliveryState, ...payload } = parsedRecord;
+          recordIdsByMessageId.set(payload.clientMessageId, {
+            recordId: pointer.recordId,
+            tabId: session.tabId,
+          });
           return {
             payload,
+            deliveryState: deliveryState ?? "retryable",
             recoveryLost: false,
             clonedFromParent: session.clonedFromParent,
           };
-        } catch {
+        } catch (error) {
+          if (error instanceof OutboxUnavailableError) throw error;
           removePointerIfMatches(storage, pointer.recordId);
           await deleteRecord(pointer.recordId).catch((deleteError) => {
             console.debug("room-outbox undecryptable record cleanup skipped", deleteError);
@@ -1131,15 +1099,20 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
             priorTabId !== null && (!storedBefore || storedBefore.tabId !== priorTabId);
           const session = await ensureOwnedTabSession();
           let pointerMissing = false;
+          let recordMissing = false;
           if (pendingClientMessageId) {
             const ptr = readPointer(storage);
             pointerMissing =
               !ptr || ptr.tabId !== session.tabId || ptr.clientMessageId !== pendingClientMessageId;
+            if (!pointerMissing && ptr) {
+              const rawRecord = await getRecord(ptr.recordId);
+              recordMissing = !isStoredCipherRecord(rawRecord) || rawRecord.tabId !== session.tabId;
+            }
           }
           return {
             ok: true,
             clonedFromParent: session.clonedFromParent,
-            keyLost: keyWasCleared || pointerMissing,
+            keyLost: keyWasCleared || pointerMissing || recordMissing,
           };
         } catch (error) {
           const reason: OutboxUnavailableReason =
@@ -1153,8 +1126,13 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
         }
       },
 
-      async save(payload: PostBotRoomMessagePayload): Promise<void> {
-        const validated = PendingRoomRequestSchema.parse(payload);
+      async save(
+        payload: PostBotRoomMessagePayload,
+        deliveryState: RoomOutboxDeliveryState = "retryable",
+      ): Promise<void> {
+        const validated = PendingRoomRequestSchema.parse(
+          deliveryState === "retryable" ? payload : { ...payload, deliveryState },
+        );
         if (validated.roomSendScope !== scope) {
           throw new Error("전송 계정이 바뀌었어요.");
         }
@@ -1206,7 +1184,10 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
         } finally {
           inFlightRecordIds.delete(recordId);
         }
-        recordIdsByMessageId.set(validated.clientMessageId, recordId);
+        recordIdsByMessageId.set(validated.clientMessageId, {
+          recordId,
+          tabId: session.tabId,
+        });
         if (
           previousPointer &&
           previousPointer.tabId === session.tabId &&
@@ -1219,30 +1200,44 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
       },
 
       async clear(clientMessageId: string): Promise<void> {
-        const recordIdsToDelete = new Set<string>();
+        const candidates: Array<{ readonly recordId: string; readonly tabId: string }> = [];
         const storage = getEnv().sessionStorage;
         if (storage) {
           try {
             const ptr = readPointer(storage);
             if (ptr && ptr.clientMessageId === clientMessageId) {
-              if (!ownershipIsolated && (!activeSession || ptr.tabId === activeSession.tabId)) {
-                recordIdsToDelete.add(ptr.recordId);
-              }
+              candidates.push({ recordId: ptr.recordId, tabId: ptr.tabId });
               storage.removeItem(pointerKey);
             }
           } catch (clearError) {
             console.warn("room-outbox session pointer clear failed", clearError);
           }
         }
-        const trackedId = recordIdsByMessageId.get(clientMessageId);
-        if (trackedId) {
-          if (!ownershipIsolated) {
-            recordIdsToDelete.add(trackedId);
-          }
+        const tracked = recordIdsByMessageId.get(clientMessageId);
+        if (tracked) {
+          candidates.push(tracked);
           recordIdsByMessageId.delete(clientMessageId);
         }
-        for (const id of recordIdsToDelete) {
-          await deleteRecord(id);
+        if (candidates.length === 0) return;
+
+        let verifiedSession: ExclusiveTabSession;
+        try {
+          verifiedSession = await ensureOwnedTabSession();
+        } catch (ownershipError) {
+          ownershipIsolated = true;
+          console.debug(
+            "room-outbox clear skipped IDB delete after ownership loss",
+            ownershipError,
+          );
+          return;
+        }
+
+        const deletedIds = new Set<string>();
+        for (const candidate of candidates) {
+          if (candidate.tabId !== verifiedSession.tabId) continue;
+          if (deletedIds.has(candidate.recordId)) continue;
+          deletedIds.add(candidate.recordId);
+          await deleteRecord(candidate.recordId);
         }
       },
 

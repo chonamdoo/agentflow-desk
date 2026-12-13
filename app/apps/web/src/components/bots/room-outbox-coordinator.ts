@@ -5,10 +5,11 @@ import {
   type OutboxUnavailableReason,
   openRoomOutbox,
   type RoomOutbox,
+  type RoomOutboxDeliveryState,
   restoredAttachments,
 } from "./room-outbox";
 
-export type RoomRetryDeliveryState = "retryable" | "unknown" | "reserved";
+export type RoomRetryDeliveryState = RoomOutboxDeliveryState;
 
 export interface PendingRoomRetry {
   readonly payload: PostBotRoomMessagePayload;
@@ -288,7 +289,10 @@ export class RoomOutboxCoordinator {
         ) {
           if (result.payload) {
             const attachments = restoredAttachments(result.payload);
-            slot.pending = { payload: result.payload, deliveryState: "retryable" };
+            slot.pending = {
+              payload: result.payload,
+              deliveryState: result.deliveryState ?? "retryable",
+            };
             this.hooks.onRestored?.(ownerKey, result.payload, attachments);
           } else if (result.recoveryLost) {
             slot.recoveryNotice = RECOVERY_LOST_NOTICE;
@@ -368,7 +372,7 @@ export class RoomOutboxCoordinator {
             ) {
               return;
             }
-            await capturedBox.save(capturedPending.payload);
+            await capturedBox.save(capturedPending.payload, capturedPending.deliveryState);
             if (
               this.disposed ||
               slot.box !== capturedBox ||
@@ -400,7 +404,10 @@ export class RoomOutboxCoordinator {
         }
         if (refreshed.payload) {
           const attachments = restoredAttachments(refreshed.payload);
-          slot.pending = { payload: refreshed.payload, deliveryState: "retryable" };
+          slot.pending = {
+            payload: refreshed.payload,
+            deliveryState: refreshed.deliveryState ?? "retryable",
+          };
           this.hooks.onRestored?.(ownerKey, refreshed.payload, attachments);
           this.notify();
         } else if (refreshed.recoveryLost) {
@@ -492,8 +499,22 @@ export class RoomOutboxCoordinator {
           );
           return;
         }
-        if (status.keyLost) {
-          await capturedBox.save(payload);
+        let needsResave = status.keyLost;
+        if (!needsResave) {
+          const readCheck = await capturedBox.read();
+          if (
+            this.disposed ||
+            slot.box !== capturedBox ||
+            slot.generation !== ticket.generation ||
+            slot.sendingRequestId !== ticket.requestId
+          ) {
+            return;
+          }
+          needsResave =
+            !readCheck.payload || readCheck.payload.clientMessageId !== payload.clientMessageId;
+        }
+        if (needsResave) {
+          await capturedBox.save(payload, "retryable");
           if (
             this.disposed ||
             slot.box !== capturedBox ||
@@ -566,8 +587,40 @@ export class RoomOutboxCoordinator {
         deliveryState: outcome,
         statusMessage: failure.error,
       };
+      const capturedBox = slot.box;
+      const failGeneration = slot.generation;
       this.notify();
-      return Promise.resolve();
+      if (!capturedBox || slot.phase !== "ready") return Promise.resolve();
+      return this.enqueueLocal(slot, async () => {
+        if (
+          this.disposed ||
+          slot.box !== capturedBox ||
+          slot.phase !== "ready" ||
+          slot.generation !== failGeneration ||
+          slot.pending?.payload.clientMessageId !== payload.clientMessageId
+        ) {
+          return;
+        }
+        try {
+          await capturedBox.save(payload, outcome);
+          if (
+            this.disposed ||
+            slot.box !== capturedBox ||
+            slot.generation !== failGeneration ||
+            slot.pending?.payload.clientMessageId !== payload.clientMessageId
+          ) {
+            await capturedBox.clear(payload.clientMessageId).catch((cleanupError) => {
+              console.debug(
+                "room-outbox invalidated launch-state save cleanup failed",
+                cleanupError,
+              );
+            });
+          }
+        } catch (error) {
+          if (this.disposed || slot.box !== capturedBox) return;
+          this.markSlotUnavailable(slot, toUnavailableReason(error));
+        }
+      });
     }
     if (slot.pending?.payload.clientMessageId === payload.clientMessageId) {
       slot.pending = null;
