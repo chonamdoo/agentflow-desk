@@ -2,7 +2,16 @@ import { useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
 import type { ComposerAttachment } from "@/stores/composer";
 import type { PostBotRoomMessagePayload } from "./bots-api";
-import { openRoomOutbox, type RoomOutbox, restoredAttachments } from "./room-outbox";
+import {
+  openRoomOutbox,
+  type RoomOutbox,
+  type RoomOutboxReadResult,
+  restoredAttachments,
+} from "./room-outbox";
+
+type HydrateOutcome =
+  | { readonly ok: true; readonly box: RoomOutbox; readonly result: RoomOutboxReadResult }
+  | { readonly ok: false };
 
 export interface UseRoomOutboxOptions {
   readonly activeRoomScope: string | undefined;
@@ -50,6 +59,7 @@ export function useRoomOutbox({
     () => new Map(),
   );
   const outboxesRef = useRef(new Map<string, RoomOutbox | null>());
+  const hydratingRef = useRef(new Map<string, Promise<HydrateOutcome>>());
   const [outboxes, setOutboxes] = useState<ReadonlyMap<string, RoomOutbox | null>>(() => new Map());
   const [recoveryNoticeByScope, setRecoveryNoticeByScope] = useState<ReadonlyMap<string, string>>(
     () => new Map(),
@@ -70,34 +80,49 @@ export function useRoomOutbox({
       if (outboxesRef.current.has(activeRoomScope)) return;
       let cancelled = false;
       const scope = activeRoomScope;
-      const hydrate = async () => {
-        try {
-          const box = await openRoomOutbox(scope);
-          const result = await box.read();
-          if (cancelled) return;
-          if (result.payload) {
-            const restoredPayload = result.payload;
-            const attachments = restoredAttachments(restoredPayload);
-            roomRetriesRef.current.set(scope, restoredPayload);
-            setRoomRetries((prev) => new Map(prev).set(scope, restoredPayload));
-            onRestoredRef.current(scope, restoredPayload, attachments);
-          } else if (result.recoveryLost) {
-            setRecoveryNoticeByScope((prev) =>
-              new Map(prev).set(
-                scope,
-                "이전 전송 키가 유실되어 미확인 요청을 복원하지 못했어요. 중복 전송을 피하려면 대화 내역을 먼저 확인하세요.",
-              ),
-            );
+      let pending = hydratingRef.current.get(scope);
+      if (!pending) {
+        pending = (async (): Promise<HydrateOutcome> => {
+          try {
+            const box = await openRoomOutbox(scope);
+            const result = await box.read();
+            return { ok: true, box, result };
+          } catch {
+            return { ok: false };
           }
-          outboxesRef.current.set(scope, box);
-          setOutboxes((prev) => new Map(prev).set(scope, box));
-        } catch {
-          if (cancelled) return;
+        })();
+        hydratingRef.current.set(scope, pending);
+      }
+      const apply = async () => {
+        const outcome = await pending;
+        if (cancelled) return;
+        if (hydratingRef.current.get(scope) === pending) {
+          hydratingRef.current.delete(scope);
+        }
+        if (!outcome.ok) {
           outboxesRef.current.set(scope, null);
           setOutboxes((prev) => new Map(prev).set(scope, null));
+          return;
         }
+        const { box, result } = outcome;
+        if (result.payload) {
+          const restoredPayload = result.payload;
+          const attachments = restoredAttachments(restoredPayload);
+          roomRetriesRef.current.set(scope, restoredPayload);
+          setRoomRetries((prev) => new Map(prev).set(scope, restoredPayload));
+          onRestoredRef.current(scope, restoredPayload, attachments);
+        } else if (result.recoveryLost) {
+          setRecoveryNoticeByScope((prev) =>
+            new Map(prev).set(
+              scope,
+              "이전 전송 키가 유실되어 미확인 요청을 복원하지 못했어요. 중복 전송을 피하려면 대화 내역을 먼저 확인하세요.",
+            ),
+          );
+        }
+        outboxesRef.current.set(scope, box);
+        setOutboxes((prev) => new Map(prev).set(scope, box));
       };
-      void hydrate();
+      void apply();
       return () => {
         cancelled = true;
       };

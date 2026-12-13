@@ -86,13 +86,15 @@ interface FakeIdbHarness {
   readonly idb: IDBFactory;
   readonly stores: Map<string, Map<string, unknown>>;
   seedVersion(version: number): void;
+  setOnAfterPut(hook: (() => Promise<void>) | null): void;
 }
 
 function createFakeIdb(): FakeIdbHarness {
   let dbVersion = 0;
+  let onAfterPut: (() => Promise<void>) | null = null;
   const stores = new Map<string, Map<string, unknown>>();
 
-  const makeStoreObject = (storeName: string): IDBObjectStore => {
+  const makeStoreObject = (storeName: string, markPut?: () => void): IDBObjectStore => {
     const entries = stores.get(storeName);
     if (!entries) throw new Error(`Missing object store ${storeName}`);
 
@@ -110,6 +112,7 @@ function createFakeIdb(): FakeIdbHarness {
       createIndex: () => ({}),
       put: (value: unknown, key: IDBValidKey) => {
         entries.set(String(key), value);
+        markPut?.();
         return makeReq(key);
       },
       get: (key: IDBValidKey) => {
@@ -182,17 +185,29 @@ function createFakeIdb(): FakeIdbHarness {
         stores.delete(name);
       },
       transaction: (storeName: string) => {
+        let didPut = false;
         const tx: Record<string, unknown> = {
           error: null,
           oncomplete: null,
           onabort: null,
           onerror: null,
-          objectStore: () => makeStoreObject(storeName),
+          objectStore: () =>
+            makeStoreObject(storeName, () => {
+              didPut = true;
+            }),
         };
         setTimeout(() => {
-          if (typeof tx.oncomplete === "function") {
-            (tx.oncomplete as (ev: Event) => void)(new Event("complete"));
+          const finish = () => {
+            if (typeof tx.oncomplete === "function") {
+              (tx.oncomplete as (ev: Event) => void)(new Event("complete"));
+            }
+          };
+          const hook = didPut ? onAfterPut : null;
+          if (hook) {
+            void hook().then(finish);
+            return;
           }
+          finish();
         }, 0);
         return tx as unknown as IDBTransaction;
       },
@@ -234,6 +249,9 @@ function createFakeIdb(): FakeIdbHarness {
     stores,
     seedVersion: (version: number) => {
       dbVersion = version;
+    },
+    setOnAfterPut: (hook: (() => Promise<void>) | null) => {
+      onAfterPut = hook;
     },
   };
 }
@@ -611,5 +629,134 @@ describe("room-outbox redesigned per-tab secret, cloned-tab isolation, and zero-
     expect(fakeIdb.stores.has("entries")).toBe(true);
     expect(fakeIdb.stores.get("entries")?.size).toBe(0);
     runtime.releaseTabLock();
+  });
+
+  it("never deletes a newly saved or in-flight record when sweepOrphans interleaves with save", async () => {
+    const fakeIdb = createFakeIdb();
+    const baseLocks = createMemoryLocks();
+    const storage = createMemoryStorage();
+    const windowName = createWindowName();
+
+    const queryStarted = Promise.withResolvers<void>();
+    const releaseQuery = Promise.withResolvers<void>();
+    let pauseNextQuery = false;
+
+    const interleavedLocks: RoomOutboxLocksLike = {
+      request: (name, options, callback) => baseLocks.request(name, options, callback),
+      async query() {
+        const snapshot = await baseLocks.query?.();
+        if (pauseNextQuery) {
+          pauseNextQuery = false;
+          queryStarted.resolve();
+          await releaseQuery.promise;
+        }
+        return snapshot ?? { held: [] };
+      },
+    };
+
+    const runtime = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storage,
+      locks: interleavedLocks,
+      windowName,
+    });
+    const box = await runtime.open(SCOPE_A);
+
+    pauseNextQuery = true;
+    const sweepDuringQuery = runtime.sweepOrphans();
+    await queryStarted.promise;
+
+    const payload1 = samplePayload(SCOPE_A, "스윕 쿼리 중 저장");
+    await box.save(payload1);
+    releaseQuery.resolve();
+    expect(await sweepDuringQuery).toBe(0);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
+    expect((await box.read()).payload).toEqual(payload1);
+    await box.clear(payload1.clientMessageId);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(0);
+
+    const putEntered = Promise.withResolvers<void>();
+    const releasePut = Promise.withResolvers<void>();
+    fakeIdb.setOnAfterPut(async () => {
+      putEntered.resolve();
+      await releasePut.promise;
+    });
+
+    const payload2 = samplePayload(SCOPE_A, "put과 setItem 사이 스윕");
+    const savePromise = box.save(payload2);
+    await putEntered.promise;
+    fakeIdb.setOnAfterPut(null);
+
+    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
+    expect(await runtime.sweepOrphans()).toBe(0);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
+
+    releasePut.resolve();
+    await savePromise;
+    expect((await box.read()).payload).toEqual(payload2);
+    await box.clear(payload2.clientMessageId);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(0);
+    runtime.releaseTabLock();
+  });
+
+  it("reports recoveryLost=true when tab secret is missing or corrupted without deleting live peer tab IDB records", async () => {
+    const fakeIdb = createFakeIdb();
+    const locks = createMemoryLocks();
+    const storageA = createMemoryStorage();
+    const windowNameA = createWindowName();
+
+    const tabA = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storageA,
+      locks,
+      windowName: windowNameA,
+    });
+    const boxA = await tabA.open(SCOPE_A);
+    const payloadA = samplePayload(SCOPE_A, "활성 탭 A 보류 요청");
+    await boxA.save(payloadA);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
+
+    const storagePeerMissingSecret = storageA.clone();
+    storagePeerMissingSecret.removeItem("af-room-outbox:tab:v2");
+    const tabMissing = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storagePeerMissingSecret,
+      locks,
+      windowName: createWindowName(""),
+    });
+    const boxMissing = await tabMissing.open(SCOPE_A);
+    expect(await boxMissing.read()).toEqual({
+      payload: null,
+      recoveryLost: true,
+      clonedFromParent: false,
+    });
+    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
+
+    const storagePeerCorruptSecret = storageA.clone();
+    storagePeerCorruptSecret.setItem("af-room-outbox:tab:v2", "{corrupt");
+    const tabCorrupt = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storagePeerCorruptSecret,
+      locks,
+      windowName: createWindowName(""),
+    });
+    const boxCorrupt = await tabCorrupt.open(SCOPE_A);
+    expect(await boxCorrupt.read()).toEqual({
+      payload: null,
+      recoveryLost: true,
+      clonedFromParent: false,
+    });
+    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
+
+    expect((await boxA.read()).payload).toEqual(payloadA);
+    await boxA.clear(payloadA.clientMessageId);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(0);
+    tabA.releaseTabLock();
+    tabMissing.releaseTabLock();
+    tabCorrupt.releaseTabLock();
   });
 });

@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type BotRoomSummary,
@@ -17,6 +18,7 @@ import {
   postBotRoomMessage,
   postStopBotRoom,
 } from "@/components/bots/bots-api";
+import * as roomOutboxModule from "@/components/bots/room-outbox";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { newSessionDraftKey, useComposerStore } from "@/stores/composer";
@@ -982,6 +984,54 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     expect(new Set(send.mock.calls.map(([, payload]) => payload.clientMessageId)).size).toBe(3);
   });
 
+  it("deduplicates outbox hydration under React StrictMode so recoveryLost notice is preserved", async () => {
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce({ payload: null, recoveryLost: true, clonedFromParent: false })
+      .mockResolvedValue({ payload: null, recoveryLost: false, clonedFromParent: false });
+    const openSpy = vi.spyOn(roomOutboxModule, "openRoomOutbox").mockResolvedValue({
+      clonedFromParent: false,
+      read,
+      preSendCheck: vi
+        .fn()
+        .mockResolvedValue({ ok: true, clonedFromParent: false, keyLost: false }),
+      save: vi.fn().mockResolvedValue(undefined),
+      clear: vi.fn().mockResolvedValue(undefined),
+    });
+    const scope = "c".repeat(64);
+    const client = createMockClient();
+
+    render(
+      <StrictMode>
+        <ClientProvider client={client}>
+          <BotWorkspace
+            bots={SAMPLE_BOTS}
+            rooms={[
+              {
+                roomId: "strict-room",
+                name: "strict-room",
+                memberCount: 1,
+                activeChainStatus: "idle",
+                roomSendScope: scope,
+              },
+            ]}
+            needsYouCards={[]}
+            studios={[]}
+            afProjects={[]}
+            selectedRoomId="strict-room"
+            onSendRoomMessage={vi.fn()}
+            onDispatchTicket={vi.fn()}
+          />
+        </ClientProvider>
+      </StrictMode>,
+    );
+
+    const notice = await screen.findByTestId("room-outbox-recovery-lost-notice");
+    expect(notice.textContent).toContain("이전 전송 키가 유실되어");
+    expect(openSpy).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
   it("enforces 0-byte, 8 MB single, 12 MB total, and max-4 attachment limits in room composer", async () => {
     const room: BotRoomSummary = {
       roomId: "room-limits-1",
@@ -1572,6 +1622,54 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
       },
     ]);
     expect(new Set(send.mock.calls.map(([, payload]) => payload.clientMessageId)).size).toBe(3);
+  });
+
+  it("deduplicates outbox hydration under React StrictMode so recoveryLost notice is preserved", async () => {
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce({ payload: null, recoveryLost: true, clonedFromParent: false })
+      .mockResolvedValue({ payload: null, recoveryLost: false, clonedFromParent: false });
+    const openSpy = vi.spyOn(roomOutboxModule, "openRoomOutbox").mockResolvedValue({
+      clonedFromParent: false,
+      read,
+      preSendCheck: vi
+        .fn()
+        .mockResolvedValue({ ok: true, clonedFromParent: false, keyLost: false }),
+      save: vi.fn().mockResolvedValue(undefined),
+      clear: vi.fn().mockResolvedValue(undefined),
+    });
+    const scope = "c".repeat(64);
+    const client = createMockClient();
+
+    render(
+      <StrictMode>
+        <ClientProvider client={client}>
+          <BotWorkspace
+            bots={SAMPLE_BOTS}
+            rooms={[
+              {
+                roomId: "strict-room",
+                name: "strict-room",
+                memberCount: 1,
+                activeChainStatus: "idle",
+                roomSendScope: scope,
+              },
+            ]}
+            needsYouCards={[]}
+            studios={[]}
+            afProjects={[]}
+            selectedRoomId="strict-room"
+            onSendRoomMessage={vi.fn()}
+            onDispatchTicket={vi.fn()}
+          />
+        </ClientProvider>
+      </StrictMode>,
+    );
+
+    const notice = await screen.findByTestId("room-outbox-recovery-lost-notice");
+    expect(notice.textContent).toContain("이전 전송 키가 유실되어");
+    expect(openSpy).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledTimes(1);
   });
 
   it("unifies Group Room Stop into the composer only and omits Stop buttons on WorkingRoom", async () => {

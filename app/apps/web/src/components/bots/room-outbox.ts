@@ -254,6 +254,7 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
   let activeSession: ActiveTabSession | null = null;
   let pendingInit: Promise<ActiveTabSession> | null = null;
   let pagehideBound = false;
+  const inFlightRecordIds = new Set<string>();
 
   const requireCrypto = (): Crypto => {
     const api = getEnv().crypto;
@@ -397,24 +398,19 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
     return ids;
   };
 
-  const clearOwnSessionPointers = (storage: RoomOutboxStorageLike): ReadonlyArray<string> => {
-    const removedRecordIds: string[] = [];
+  const clearLegacySessionPointers = (storage: RoomOutboxStorageLike): void => {
+    for (const key of snapshotStorageKeys(storage)) {
+      if (key.startsWith(LEGACY_PTR_PREFIX)) {
+        storage.removeItem(key);
+      }
+    }
+  };
+
+  const clearOwnSessionPointers = (storage: RoomOutboxStorageLike): void => {
     for (const key of snapshotStorageKeys(storage)) {
       if (!key.startsWith(PTR_PREFIX) && !key.startsWith(LEGACY_PTR_PREFIX)) continue;
-      if (key.startsWith(PTR_PREFIX)) {
-        const raw = storage.getItem(key);
-        if (raw) {
-          try {
-            const parsed = PointerRecordSchema.safeParse(JSON.parse(raw));
-            if (parsed.success) removedRecordIds.push(parsed.data.recordId);
-          } catch (parseError) {
-            console.debug("room-outbox clear pointer parse skipped", parseError);
-          }
-        }
-      }
       storage.removeItem(key);
     }
-    return removedRecordIds;
   };
 
   const checkWindowNameOwnership = (tabId: string): "match" | "cloned" | "neutral" => {
@@ -564,10 +560,7 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
         return resumed;
       }
 
-      const orphanedRecordIds = clearOwnSessionPointers(storage);
-      for (const orphanId of orphanedRecordIds) {
-        await deleteRecord(orphanId).catch(() => {});
-      }
+      clearLegacySessionPointers(storage);
       const created = await createFreshSession(cryptoApi, storage, false);
       activeSession = created;
       return created;
@@ -612,7 +605,6 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
     const cryptoApi = requireCrypto();
     const storage = requireWritableSessionStorage(cryptoApi);
     const session = await ensureOwnedTabSession();
-    const referenced = collectOwnPointerRecordIds(storage);
     const locks = getEnv().locks;
     let heldTabIds: Set<string> | null = null;
     if (locks && typeof locks.query === "function") {
@@ -643,6 +635,10 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
         const cursor = cursorReq.result;
         if (!cursor) return;
         const key = typeof cursor.primaryKey === "string" ? cursor.primaryKey : "";
+        if (inFlightRecordIds.has(key)) {
+          cursor.continue();
+          return;
+        }
         const val = cursor.value;
         if (!isStoredCipherRecord(val)) {
           cursor.delete();
@@ -650,9 +646,14 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
           cursor.continue();
           return;
         }
+        const referenced = collectOwnPointerRecordIds(storage);
+        if (referenced.has(key)) {
+          cursor.continue();
+          return;
+        }
         const age = now - val.savedAt;
         const isExpired = age > maxAge;
-        const isOwnUnreferenced = val.tabId === session.tabId && !referenced.has(key);
+        const isOwnUnreferenced = val.tabId === session.tabId;
         const isDeadOtherTab =
           heldTabIds !== null &&
           val.tabId !== session.tabId &&
@@ -867,26 +868,31 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
           encoder.encode(JSON.stringify(validated)),
         );
         const now = (getEnv().now ?? Date.now)();
-        await putRecord(recordId, {
-          v: 2,
-          tabId: session.tabId,
-          iv,
-          cipher,
-          savedAt: now,
-        });
+        inFlightRecordIds.add(recordId);
         try {
-          storage.setItem(
-            pointerKey,
-            JSON.stringify({
-              v: 2,
-              recordId,
-              clientMessageId: validated.clientMessageId,
-              tabId: session.tabId,
-            }),
-          );
-        } catch {
-          await deleteRecord(recordId).catch(() => {});
-          throw new OutboxUnavailableError("persist_write_failed");
+          await putRecord(recordId, {
+            v: 2,
+            tabId: session.tabId,
+            iv,
+            cipher,
+            savedAt: now,
+          });
+          try {
+            storage.setItem(
+              pointerKey,
+              JSON.stringify({
+                v: 2,
+                recordId,
+                clientMessageId: validated.clientMessageId,
+                tabId: session.tabId,
+              }),
+            );
+          } catch {
+            await deleteRecord(recordId).catch(() => {});
+            throw new OutboxUnavailableError("persist_write_failed");
+          }
+        } finally {
+          inFlightRecordIds.delete(recordId);
         }
         recordIdsByMessageId.set(validated.clientMessageId, recordId);
         if (
