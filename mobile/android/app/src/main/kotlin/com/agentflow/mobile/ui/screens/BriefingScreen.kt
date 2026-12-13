@@ -80,6 +80,7 @@ import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -242,8 +243,10 @@ fun BriefingScreen(
                                 onOpenSearch = onOpenSearch,
                                 onOpenSession = onOpenProjectSession,
                                 onEdit = { prompt ->
-                                    onEdit(prompt)
-                                    composerFocus.requestFocus()
+                                    if (state.input.isEmpty() && !state.isSending) {
+                                        onEdit(prompt)
+                                        composerFocus.requestFocus()
+                                    }
                                 },
                             )
                         }
@@ -703,7 +706,7 @@ private fun RequestExample(
     val tokens = AgentFlowTokens.colors
     val shape = RoundedCornerShape(18.dp)
     Column(
-        modifier = modifier.fillMaxHeight().clip(shape).background(tokens.s1).border(1.dp, tokens.line, shape)
+        modifier = modifier.fillMaxHeight().clip(shape).background(tokens.s1).border(AgentFlowBorder.hairline, tokens.line, shape)
             .clickable(role = Role.Button) { onEdit(prompt) }.padding(AgentFlowSpacing.s3u),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {

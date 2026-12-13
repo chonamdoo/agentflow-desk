@@ -7,9 +7,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
@@ -62,41 +66,64 @@ class BriefingHomeGuideMeasurementTest {
             ),
         )
 
-    @Test
-    fun homeGuideOpensNonArchivedRecentSessionAndFillsExampleDraftWithoutAutoSend() {
-        var dark by mutableStateOf(true)
-        var draft by mutableStateOf("")
-        var sendCount = 0
-        val openedSessions = mutableListOf<Triple<String, String, String>>()
-        val projects = listOf(
-            RegisteredProject(
-                projectId = "proj-1",
-                name = "agentflow-desk",
-                sessions = persistentListOf(
-                    ProjectSessionSummary(
-                        sessionId = "sess-archived",
-                        projectId = "proj-1",
-                        title = "보관된 대화",
-                        status = "archived",
-                        updatedAtEpochMs = 2_000L,
-                    ),
-                    ProjectSessionSummary(
-                        sessionId = "sess-active",
-                        projectId = "proj-1",
-                        title = "로그인 오류 확인",
-                        status = "failed",
-                        updatedAtEpochMs = 1_500L,
-                    ),
+    private fun seededProjects(): List<RegisteredProject> = listOf(
+        RegisteredProject(
+            projectId = "proj-1",
+            name = "agentflow-desk",
+            sessions = persistentListOf(
+                ProjectSessionSummary(
+                    sessionId = "sess-archived",
+                    projectId = "proj-1",
+                    title = "보관된 대화",
+                    status = "archived",
+                    updatedAtEpochMs = 2_000L,
+                ),
+                ProjectSessionSummary(
+                    sessionId = "sess-active",
+                    projectId = "proj-1",
+                    title = "로그인 오류 확인",
+                    status = "failed",
+                    updatedAtEpochMs = 1_500L,
                 ),
             ),
-        )
+        ),
+        RegisteredProject(
+            projectId = "proj-2",
+            name = "mobile-qa",
+            sessions = persistentListOf(
+                ProjectSessionSummary(
+                    sessionId = "sess-other-project",
+                    projectId = "proj-2",
+                    title = "다른 프로젝트 최신 대화",
+                    status = "idle",
+                    updatedAtEpochMs = 5_000L,
+                ),
+            ),
+        ),
+    )
+
+    @Test
+    fun homeGuideIsolatesSelectedProjectChecksTouchTargetsAndFillsBothExamplesWithFocusAndNoSend() {
+        var dark by mutableStateOf(true)
+        var draft by mutableStateOf("")
+        var isSending by mutableStateOf(false)
+        var selectedProjectId by mutableStateOf<String?>("proj-1")
+        var sendCount = 0
+        val openedSessions = mutableListOf<Triple<String, String, String>>()
+        val projects = seededProjects()
+        val example1 = "주요 폴더와 처음 읽을 파일을 알려 줘"
+        val example2 = "최근 변경에서 주의할 부분을 짚어 줘"
 
         composeRule.setContent {
             AgentFlowTheme(darkTheme = dark) {
                 Box(modifier = Modifier.width(360.dp).height(740.dp)) {
                     BriefingScreen(
                         home = loadedHome(),
-                        state = BriefingUiState(selectedProjectId = "proj-1", input = draft),
+                        state = BriefingUiState(
+                            selectedProjectId = selectedProjectId,
+                            input = draft,
+                            isSending = isSending,
+                        ),
                         unreadCount = 0,
                         pendingConfirmCount = 0,
                         estopActive = false,
@@ -122,15 +149,29 @@ class BriefingHomeGuideMeasurementTest {
         for (isDark in listOf(true, false)) {
             dark = isDark
             draft = ""
+            isSending = false
+            selectedProjectId = "proj-1"
             composeRule.waitForIdle()
 
-            val ex1 = composeRule.onNodeWithText("주요 폴더와 처음 읽을 파일을 알려 줘")
+            composeRule.onAllNodesWithText("보관된 대화").assertCountEquals(0)
+            composeRule.onAllNodesWithText("다른 프로젝트 최신 대화").assertCountEquals(0)
+            val recentBounds = composeRule.onNodeWithText("로그인 오류 확인")
                 .assertIsDisplayed()
                 .getUnclippedBoundsInRoot()
-            val ex2 = composeRule.onNodeWithText("최근 변경에서 주의할 부분을 짚어 줘")
+            assertTrue("Recent row width >= 44dp (isDark=$isDark)", (recentBounds.right - recentBounds.left).value >= 44f)
+            assertTrue("Recent row height >= 44dp (isDark=$isDark)", (recentBounds.bottom - recentBounds.top).value >= 44f)
+
+            val ex1 = composeRule.onNodeWithText(example1)
+                .assertIsDisplayed()
+                .getUnclippedBoundsInRoot()
+            val ex2 = composeRule.onNodeWithText(example2)
                 .assertIsDisplayed()
                 .getUnclippedBoundsInRoot()
 
+            assertTrue("Example 1 width >= 44dp (isDark=$isDark)", (ex1.right - ex1.left).value >= 44f)
+            assertTrue("Example 1 height >= 44dp (isDark=$isDark)", (ex1.bottom - ex1.top).value >= 44f)
+            assertTrue("Example 2 width >= 44dp (isDark=$isDark)", (ex2.right - ex2.left).value >= 44f)
+            assertTrue("Example 2 height >= 44dp (isDark=$isDark)", (ex2.bottom - ex2.top).value >= 44f)
             assertTrue("Examples must sit side-by-side without overlap (isDark=$isDark)", ex1.right.value <= ex2.left.value)
             assertTrue("Example 2 must not clip past 360dp (isDark=$isDark)", ex2.right.value <= 360.5f)
         }
@@ -138,9 +179,34 @@ class BriefingHomeGuideMeasurementTest {
         composeRule.onNodeWithText("로그인 오류 확인").assertIsDisplayed().performClick()
         assertEquals(listOf(Triple("proj-1", "agentflow-desk", "sess-active")), openedSessions)
 
-        composeRule.onNodeWithText("주요 폴더와 처음 읽을 파일을 알려 줘").performClick()
+        composeRule.onNodeWithText(example1).performClick()
         composeRule.waitForIdle()
-        assertEquals("주요 폴더와 처음 읽을 파일을 알려 줘", draft)
+        assertEquals(example1, draft)
         assertEquals(0, sendCount)
+        composeRule.onNode(hasSetTextAction()).assertIsFocused()
+        composeRule.onAllNodesWithText(example1).assertCountEquals(1)
+        composeRule.onAllNodesWithText(example2).assertCountEquals(0)
+
+        draft = ""
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(example2).assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertEquals(example2, draft)
+        assertEquals(0, sendCount)
+        composeRule.onNode(hasSetTextAction()).assertIsFocused()
+        composeRule.onAllNodesWithText(example1).assertCountEquals(0)
+
+        draft = "기존 작성 중인 초안"
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithText(example1).assertCountEquals(0)
+        composeRule.onAllNodesWithText(example2).assertCountEquals(0)
+        assertEquals("기존 작성 중인 초안", draft)
+        assertEquals(0, sendCount)
+
+        draft = ""
+        isSending = true
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithText(example1).assertCountEquals(0)
+        composeRule.onAllNodesWithText(example2).assertCountEquals(0)
     }
 }
