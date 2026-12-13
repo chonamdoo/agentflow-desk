@@ -20,6 +20,15 @@ pub enum StructuredProgressSupport {
     Unsupported,
 }
 
+impl StructuredProgressSupport {
+    pub const fn is_supported(self) -> bool {
+        match self {
+            Self::Supported => true,
+            Self::Unsupported => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NormalizedTodoStatus {
     Pending,
@@ -128,6 +137,7 @@ pub(crate) enum NormalizedProgressEvent {
         child_id: String,
         parent_child_id: Option<String>,
         status: NormalizedItemStatus,
+        child_started: bool,
         agent_type: Option<String>,
         description: Option<String>,
         summary: Option<String>,
@@ -154,6 +164,7 @@ struct TrackedClaudeSubagent {
     parent_child_id: Option<String>,
     agent_type: Option<String>,
     description: Option<String>,
+    started: bool,
 }
 
 pub(crate) struct LiveProgressParser {
@@ -166,15 +177,25 @@ pub(crate) struct LiveProgressParser {
 }
 
 impl LiveProgressParser {
+    #[cfg(test)]
     pub(crate) fn new(dialect: StreamDialect) -> Self {
-        Self {
+        Self::new_with_initial_todos(dialect, Vec::new())
+    }
+
+    pub(crate) fn new_with_initial_todos(
+        dialect: StreamDialect,
+        initial_todos: Vec<NormalizedTodoEntry>,
+    ) -> Self {
+        let mut parser = Self {
             dialect,
             pending_claude_todos: HashMap::new(),
-            claude_todos: Vec::new(),
+            claude_todos: initial_todos,
             next_claude_task_seq: 1,
             claude_subagents: HashMap::new(),
             claude_subagent_aliases: HashMap::new(),
-        }
+        };
+        parser.bump_task_seq_past_existing();
+        parser
     }
 
     pub(crate) fn observe_value(&mut self, val: &Value) -> Vec<NormalizedProgressEvent> {
@@ -261,6 +282,7 @@ impl LiveProgressParser {
                 child_id,
                 parent_child_id: None,
                 status,
+                child_started: status != NormalizedItemStatus::Declined,
                 agent_type,
                 description,
                 summary,
@@ -341,6 +363,7 @@ impl LiveProgressParser {
                     child_id,
                     parent_child_id: None,
                     status,
+                    child_started: status != NormalizedItemStatus::Declined,
                     agent_type,
                     description,
                     summary,
@@ -422,16 +445,10 @@ impl LiveProgressParser {
                 .and_then(|s| s.get("status"))
                 .and_then(Value::as_str);
 
-            let status = if let Some(raw_state) = explicit_state_status {
-                map_collab_agent_state_status(raw_state)
-            } else if matches!(tool, "close_agent" | "closeAgent")
-                && item_status.as_deref() == Some("completed")
-            {
-                NormalizedItemStatus::Cancelled
-            } else if matches!(item_status.as_deref(), Some("failed" | "errored" | "error")) {
-                NormalizedItemStatus::Failed
-            } else {
-                NormalizedItemStatus::InProgress
+            let Some((status, child_started)) =
+                resolve_codex_collab_status(tool, item_status.as_deref(), explicit_state_status)
+            else {
+                continue;
             };
 
             let agent_type = state_val
@@ -455,6 +472,7 @@ impl LiveProgressParser {
                 child_id,
                 parent_child_id: None,
                 status,
+                child_started,
                 agent_type,
                 description,
                 summary,
@@ -472,8 +490,39 @@ impl LiveProgressParser {
         }
     }
 
+    fn ensure_claude_subagent_started(
+        &mut self,
+        parent_tool_use_id: Option<&str>,
+        out: &mut Vec<NormalizedProgressEvent>,
+    ) {
+        let Some(pid) = parent_tool_use_id else {
+            return;
+        };
+        let Some(child_id) = self.resolve_claude_subagent_key(Some(pid), None) else {
+            return;
+        };
+        let Some(tracked) = self.claude_subagents.get_mut(&child_id) else {
+            return;
+        };
+        if tracked.started {
+            return;
+        }
+        tracked.started = true;
+        out.push(NormalizedProgressEvent::Subagent {
+            child_id,
+            parent_child_id: tracked.parent_child_id.clone(),
+            status: NormalizedItemStatus::InProgress,
+            child_started: true,
+            agent_type: tracked.agent_type.clone(),
+            description: tracked.description.clone(),
+            summary: None,
+            stats: None,
+        });
+    }
+
     fn observe_claude_assistant(&mut self, val: &Value, out: &mut Vec<NormalizedProgressEvent>) {
         let parent_tool_use_id = val.get("parent_tool_use_id").and_then(value_to_id);
+        self.ensure_claude_subagent_started(parent_tool_use_id.as_deref(), out);
         let Some(content) = val
             .get("message")
             .and_then(|m| m.get("content"))
@@ -570,22 +619,14 @@ impl LiveProgressParser {
                         .as_deref()
                         .and_then(|pid| self.resolve_claude_subagent_key(Some(pid), None));
                     self.claude_subagents.insert(
-                        tool_use_id.clone(),
+                        tool_use_id,
                         TrackedClaudeSubagent {
-                            parent_child_id: parent_child_id.clone(),
-                            agent_type: agent_type.clone(),
-                            description: description.clone(),
+                            parent_child_id,
+                            agent_type,
+                            description,
+                            started: false,
                         },
                     );
-                    out.push(NormalizedProgressEvent::Subagent {
-                        child_id: tool_use_id,
-                        parent_child_id,
-                        status: NormalizedItemStatus::InProgress,
-                        agent_type,
-                        description,
-                        summary: None,
-                        stats: None,
-                    });
                 }
                 _ => {}
             }
@@ -593,6 +634,8 @@ impl LiveProgressParser {
     }
 
     fn observe_claude_user(&mut self, val: &Value, out: &mut Vec<NormalizedProgressEvent>) {
+        let parent_tool_use_id = val.get("parent_tool_use_id").and_then(value_to_id);
+        self.ensure_claude_subagent_started(parent_tool_use_id.as_deref(), out);
         let Some(content) = val
             .get("message")
             .and_then(|m| m.get("content"))
@@ -600,7 +643,11 @@ impl LiveProgressParser {
         else {
             return;
         };
-        let tool_use_result = val.get("tool_use_result");
+        let top_tool_use_result = val.get("tool_use_result");
+        let tool_result_count = content
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+            .count();
 
         for block in content {
             if block.get("type").and_then(Value::as_str) != Some("tool_result") {
@@ -613,6 +660,12 @@ impl LiveProgressParser {
                 .get("is_error")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let tool_use_result = resolve_tool_use_result(
+                top_tool_use_result,
+                block,
+                &tool_use_id,
+                tool_result_count,
+            );
 
             if let Some(op) = self.pending_claude_todos.remove(&tool_use_id) {
                 if !is_error {
@@ -638,6 +691,21 @@ impl LiveProgressParser {
                     .and_then(Value::as_str)
                     .map(|s| s.trim().to_ascii_lowercase());
                 if !is_error && result_status.as_deref() == Some("async_launched") {
+                    if let Some(tracked) = self.claude_subagents.get_mut(&child_id)
+                        && !tracked.started
+                    {
+                        tracked.started = true;
+                        out.push(NormalizedProgressEvent::Subagent {
+                            child_id,
+                            parent_child_id: tracked.parent_child_id.clone(),
+                            status: NormalizedItemStatus::InProgress,
+                            child_started: true,
+                            agent_type: tracked.agent_type.clone(),
+                            description: tracked.description.clone(),
+                            summary: None,
+                            stats: None,
+                        });
+                    }
                     continue;
                 }
 
@@ -661,6 +729,22 @@ impl LiveProgressParser {
                         NormalizedItemStatus::Completed
                     };
 
+                let child_started = match status {
+                    NormalizedItemStatus::Completed => {
+                        if let Some(tracked) = self.claude_subagents.get_mut(&child_id) {
+                            tracked.started = true;
+                        }
+                        true
+                    }
+                    NormalizedItemStatus::Declined
+                    | NormalizedItemStatus::Failed
+                    | NormalizedItemStatus::Cancelled => self
+                        .claude_subagents
+                        .get(&child_id)
+                        .is_some_and(|t| t.started),
+                    NormalizedItemStatus::InProgress => true,
+                };
+
                 let summary = tool_use_result
                     .and_then(|r| first_display_text(r, &["summary", "message"], MAX_SUMMARY_CHARS))
                     .or_else(|| {
@@ -678,11 +762,45 @@ impl LiveProgressParser {
                     child_id,
                     parent_child_id: tracked.parent_child_id,
                     status,
+                    child_started,
                     agent_type: tracked.agent_type,
                     description: tracked.description,
                     summary,
                     stats,
                 });
+            }
+        }
+    }
+
+    fn bump_task_seq_past_id(&mut self, id: &str) {
+        if let Ok(parsed) = id.parse::<u64>()
+            && parsed >= self.next_claude_task_seq
+        {
+            self.next_claude_task_seq = parsed.saturating_add(1);
+        }
+    }
+
+    fn bump_task_seq_past_existing(&mut self) {
+        let existing_ids: Vec<String> = self
+            .claude_todos
+            .iter()
+            .filter_map(|e| e.id.clone())
+            .collect();
+        for id in existing_ids {
+            self.bump_task_seq_past_id(&id);
+        }
+    }
+
+    fn allocate_unique_task_id(&mut self) -> String {
+        loop {
+            let candidate = self.next_claude_task_seq.to_string();
+            self.next_claude_task_seq = self.next_claude_task_seq.saturating_add(1);
+            if !self
+                .claude_todos
+                .iter()
+                .any(|entry| entry.id.as_deref() == Some(candidate.as_str()))
+            {
+                return candidate;
             }
         }
     }
@@ -697,14 +815,16 @@ impl LiveProgressParser {
         match op {
             PendingClaudeTodoOp::Replace(todos) => {
                 self.claude_todos = todos;
+                self.bump_task_seq_past_existing();
             }
             PendingClaudeTodoOp::Create { text, status } => {
-                let task_id =
-                    extract_created_task_id(tool_use_result, content).unwrap_or_else(|| {
-                        let id = self.next_claude_task_seq.to_string();
-                        self.next_claude_task_seq = self.next_claude_task_seq.saturating_add(1);
-                        id
-                    });
+                let task_id = match extract_created_task_id(tool_use_result, content) {
+                    Some(explicit_id) => {
+                        self.bump_task_seq_past_id(&explicit_id);
+                        explicit_id
+                    }
+                    None => self.allocate_unique_task_id(),
+                };
                 if let Some(existing) = self
                     .claude_todos
                     .iter_mut()
@@ -792,6 +912,7 @@ impl LiveProgressParser {
                         self.claude_subagent_aliases.insert(tuid, child_id.clone());
                     }
                     let tracked = self.claude_subagents.entry(child_id.clone()).or_default();
+                    tracked.started = true;
                     if tracked.description.is_none() && description.is_some() {
                         tracked.description = description;
                     }
@@ -802,6 +923,7 @@ impl LiveProgressParser {
                         child_id,
                         parent_child_id: tracked.parent_child_id.clone(),
                         status: NormalizedItemStatus::InProgress,
+                        child_started: true,
                         agent_type: tracked.agent_type.clone(),
                         description: tracked.description.clone(),
                         summary: None,
@@ -822,12 +944,14 @@ impl LiveProgressParser {
                             parent_child_id: None,
                             agent_type: agent_type.clone(),
                             description: description.clone(),
+                            started: true,
                         },
                     );
                     out.push(NormalizedProgressEvent::Subagent {
                         child_id,
                         parent_child_id: None,
                         status: NormalizedItemStatus::InProgress,
+                        child_started: true,
                         agent_type,
                         description,
                         summary: None,
@@ -844,6 +968,7 @@ impl LiveProgressParser {
                 let description =
                     first_display_text(val, &["description", "title"], MAX_DESCRIPTION_CHARS);
                 let tracked = self.claude_subagents.entry(child_id.clone()).or_default();
+                tracked.started = true;
                 if let Some(desc) = description {
                     tracked.description = Some(desc);
                 }
@@ -852,6 +977,7 @@ impl LiveProgressParser {
                     child_id,
                     parent_child_id: tracked.parent_child_id.clone(),
                     status: NormalizedItemStatus::InProgress,
+                    child_started: true,
                     agent_type: tracked.agent_type.clone(),
                     description: tracked.description.clone(),
                     summary: None,
@@ -879,6 +1005,9 @@ impl LiveProgressParser {
                     }
                     None => return,
                 };
+                if let Some(tracked) = self.claude_subagents.get_mut(&child_id) {
+                    tracked.started = true;
+                }
                 let tracked = self
                     .claude_subagents
                     .get(&child_id)
@@ -890,6 +1019,7 @@ impl LiveProgressParser {
                     child_id,
                     parent_child_id: tracked.parent_child_id,
                     status,
+                    child_started: true,
                     agent_type: tracked.agent_type,
                     description: tracked.description,
                     summary,
@@ -917,6 +1047,13 @@ impl LiveProgressParser {
     }
 }
 
+pub(crate) fn parse_persisted_todo_entries(item: &Value) -> Vec<NormalizedTodoEntry> {
+    item.get("todos")
+        .and_then(Value::as_array)
+        .map(|arr| parse_todo_entries(arr))
+        .unwrap_or_default()
+}
+
 pub(crate) fn sanitize_id(raw: &str) -> Option<String> {
     let cleaned = strip_untrusted_control_and_bidi_chars(raw, false);
     let trimmed = cleaned.trim();
@@ -924,6 +1061,69 @@ pub(crate) fn sanitize_id(raw: &str) -> Option<String> {
         return None;
     }
     Some(truncate_utf8_chars(trimmed, MAX_ID_CHARS).to_string())
+}
+
+fn resolve_tool_use_result<'a>(
+    top: Option<&'a Value>,
+    block: &'a Value,
+    tool_use_id: &str,
+    tool_result_count: usize,
+) -> Option<&'a Value> {
+    if let Some(local) = block.get("tool_use_result") {
+        return Some(local);
+    }
+    let top = top?;
+    if tool_result_count <= 1 {
+        return Some(top);
+    }
+    match top {
+        Value::Object(map) => {
+            let matches_self = map
+                .get("tool_use_id")
+                .or_else(|| map.get("toolUseId"))
+                .and_then(value_to_id)
+                .is_some_and(|id| id == tool_use_id);
+            if matches_self {
+                return Some(top);
+            }
+            map.get(tool_use_id).filter(|v| v.is_object())
+        }
+        Value::Array(items) => items.iter().find(|entry| {
+            entry
+                .get("tool_use_id")
+                .or_else(|| entry.get("toolUseId"))
+                .and_then(value_to_id)
+                .is_some_and(|id| id == tool_use_id)
+        }),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => None,
+    }
+}
+
+fn resolve_codex_collab_status(
+    tool: &str,
+    item_status: Option<&str>,
+    explicit_state_status: Option<&str>,
+) -> Option<(NormalizedItemStatus, bool)> {
+    if let Some(raw_state) = explicit_state_status {
+        return map_collab_agent_state_status(raw_state);
+    }
+    if matches!(tool, "close_agent" | "closeAgent") && item_status == Some("completed") {
+        return Some((NormalizedItemStatus::Cancelled, true));
+    }
+    if matches!(tool, "spawn_agent" | "spawnAgent") {
+        return match item_status {
+            Some("declined" | "denied") => Some((NormalizedItemStatus::Declined, false)),
+            Some("failed" | "errored" | "error") => Some((NormalizedItemStatus::Failed, false)),
+            Some("cancelled" | "canceled" | "interrupted" | "stopped" | "shutdown") => {
+                Some((NormalizedItemStatus::Cancelled, false))
+            }
+            Some("in_progress" | "inprogress" | "completed" | "running" | "starting") | None => {
+                Some((NormalizedItemStatus::InProgress, true))
+            }
+            Some(_) => None,
+        };
+    }
+    None
 }
 
 fn value_to_id(val: &Value) -> Option<String> {
@@ -1027,15 +1227,17 @@ fn parse_item_status_for_event(
     }
 }
 
-fn map_collab_agent_state_status(raw: &str) -> NormalizedItemStatus {
+fn map_collab_agent_state_status(raw: &str) -> Option<(NormalizedItemStatus, bool)> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "completed" | "done" | "succeeded" => NormalizedItemStatus::Completed,
-        "errored" | "error" | "failed" => NormalizedItemStatus::Failed,
+        "completed" | "done" | "succeeded" => Some((NormalizedItemStatus::Completed, true)),
+        "errored" | "error" | "failed" => Some((NormalizedItemStatus::Failed, true)),
         "shutdown" | "interrupted" | "cancelled" | "canceled" | "killed" | "stopped" => {
-            NormalizedItemStatus::Cancelled
+            Some((NormalizedItemStatus::Cancelled, true))
         }
-        "declined" | "denied" => NormalizedItemStatus::Declined,
-        _ => NormalizedItemStatus::InProgress,
+        "declined" | "denied" => Some((NormalizedItemStatus::Declined, false)),
+        "running" | "pending_init" | "pendinginit" | "in_progress" | "inprogress" | "starting"
+        | "idle" | "waiting" => Some((NormalizedItemStatus::InProgress, true)),
+        _ => None,
     }
 }
 
@@ -1221,98 +1423,122 @@ mod tests {
     use super::*;
 
     #[test]
-    fn claude_task_create_and_update_tracks_four_items_from_one_to_two_completed() {
+    fn claude_task_create_without_id_never_overwrites_explicit_id_one() {
         let mut parser = LiveProgressParser::new(StreamDialect::ClaudeStreamJson);
-        for (idx, subject) in ["Step 1", "Step 2", "Step 3", "Step 4"].iter().enumerate() {
-            let call_id = format!("tu-create-{idx}");
-            let task_id = (idx + 1).to_string();
-            let evs = parser.observe_value(&json!({
-                "type": "assistant",
-                "message": {
-                    "content": [{
-                        "type": "tool_use",
-                        "id": call_id,
-                        "name": "TaskCreate",
-                        "input": { "subject": subject }
-                    }]
-                }
-            }));
-            assert!(evs.is_empty());
-            let applied = parser.observe_value(&json!({
-                "type": "user",
-                "message": {
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": call_id,
-                        "is_error": false,
-                        "content": format!("Task #{task_id} created")
-                    }]
-                }
-            }));
-            assert_eq!(applied.len(), 1);
-        }
-
         let _ = parser.observe_value(&json!({
             "type": "assistant",
             "message": {
                 "content": [{
                     "type": "tool_use",
-                    "id": "tu-upd-1",
-                    "name": "TaskUpdate",
-                    "input": { "taskId": "1", "status": "completed" }
+                    "id": "tu-create-explicit",
+                    "name": "TaskCreate",
+                    "input": { "subject": "Explicit task one" }
                 }]
             }
         }));
-        let after_first = parser.observe_value(&json!({
+        let _ = parser.observe_value(&json!({
             "type": "user",
             "message": {
                 "content": [{
                     "type": "tool_result",
-                    "tool_use_id": "tu-upd-1",
+                    "tool_use_id": "tu-create-explicit",
                     "is_error": false,
-                    "content": "updated"
+                    "content": "Task #1 created"
                 }]
             }
         }));
-        match &after_first[0] {
+        let _ = parser.observe_value(&json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "id": "tu-create-noid",
+                    "name": "TaskCreate",
+                    "input": { "subject": "Second task without id" }
+                }]
+            }
+        }));
+        let applied = parser.observe_value(&json!({
+            "type": "user",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "tu-create-noid",
+                    "is_error": false,
+                    "content": "created"
+                }]
+            }
+        }));
+        assert_eq!(applied.len(), 1);
+        match &applied[0] {
             NormalizedProgressEvent::TodoList { todos, .. } => {
-                assert_eq!(todos.len(), 4);
-                assert_eq!(
-                    todos
-                        .iter()
-                        .filter(|t| t.status == NormalizedTodoStatus::Completed)
-                        .count(),
-                    1
-                );
+                assert_eq!(todos.len(), 2);
+                assert_eq!(todos[0].id.as_deref(), Some("1"));
+                assert_eq!(todos[0].text, "Explicit task one");
+                assert_eq!(todos[1].id.as_deref(), Some("2"));
+                assert_eq!(todos[1].text, "Second task without id");
             }
             NormalizedProgressEvent::Subagent { .. } => panic!("expected todo list"),
         }
+    }
 
+    #[test]
+    fn claude_seeded_todos_preserve_ids_and_update_from_one_to_two_on_next_turn() {
+        let seeded = vec![
+            NormalizedTodoEntry {
+                id: Some("t-1".to_string()),
+                text: "Step 1".to_string(),
+                status: NormalizedTodoStatus::Completed,
+            },
+            NormalizedTodoEntry {
+                id: Some("t-2".to_string()),
+                text: "Step 2".to_string(),
+                status: NormalizedTodoStatus::InProgress,
+            },
+            NormalizedTodoEntry {
+                id: Some("t-3".to_string()),
+                text: "Step 3".to_string(),
+                status: NormalizedTodoStatus::Pending,
+            },
+            NormalizedTodoEntry {
+                id: Some("t-4".to_string()),
+                text: "Step 4".to_string(),
+                status: NormalizedTodoStatus::Pending,
+            },
+        ];
+        let mut parser =
+            LiveProgressParser::new_with_initial_todos(StreamDialect::ClaudeStreamJson, seeded);
         let _ = parser.observe_value(&json!({
             "type": "assistant",
             "message": {
                 "content": [{
                     "type": "tool_use",
-                    "id": "tu-upd-2",
+                    "id": "tu-upd-turn2",
                     "name": "TaskUpdate",
-                    "input": { "taskId": "2", "status": "completed" }
+                    "input": { "taskId": "t-2", "status": "completed" }
                 }]
             }
         }));
-        let after_second = parser.observe_value(&json!({
+        let evs = parser.observe_value(&json!({
             "type": "user",
             "message": {
                 "content": [{
                     "type": "tool_result",
-                    "tool_use_id": "tu-upd-2",
+                    "tool_use_id": "tu-upd-turn2",
                     "is_error": false,
                     "content": "updated"
                 }]
             }
         }));
-        match &after_second[0] {
+        assert_eq!(evs.len(), 1);
+        match &evs[0] {
             NormalizedProgressEvent::TodoList { todos, .. } => {
                 assert_eq!(todos.len(), 4);
+                let ids: Vec<Option<&str>> = todos.iter().map(|t| t.id.as_deref()).collect();
+                assert_eq!(
+                    ids,
+                    vec![Some("t-1"), Some("t-2"), Some("t-3"), Some("t-4")]
+                );
                 assert_eq!(
                     todos
                         .iter()
@@ -1322,6 +1548,296 @@ mod tests {
                 );
             }
             NormalizedProgressEvent::Subagent { .. } => panic!("expected todo list"),
+        }
+    }
+
+    #[test]
+    fn claude_agent_request_is_staged_until_started_and_denied_never_starts_child() {
+        let mut parser = LiveProgressParser::new(StreamDialect::ClaudeStreamJson);
+        let req_evs = parser.observe_value(&json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "id": "tu-denied-agent",
+                    "name": "Agent",
+                    "input": { "description": "Blocked audit", "subagent_type": "research" }
+                }]
+            }
+        }));
+        assert!(req_evs.is_empty());
+
+        let deny_evs = parser.observe_value(&json!({
+            "type": "user",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "tu-denied-agent",
+                    "is_error": true,
+                    "content": "Permission denied"
+                }]
+            }
+        }));
+        assert_eq!(deny_evs.len(), 1);
+        match &deny_evs[0] {
+            NormalizedProgressEvent::Subagent {
+                child_id,
+                status,
+                child_started,
+                ..
+            } => {
+                assert_eq!(child_id, "tu-denied-agent");
+                assert_eq!(*status, NormalizedItemStatus::Declined);
+                assert!(!child_started);
+            }
+            NormalizedProgressEvent::TodoList { .. } => panic!("expected subagent"),
+        }
+    }
+
+    #[test]
+    fn codex_wait_failure_and_declined_spawn_never_promote_child_state() {
+        let mut parser = LiveProgressParser::new(StreamDialect::CodexJsonl);
+        let wait_fail = parser.observe_value(&json!({
+            "type": "item.completed",
+            "item": {
+                "id": "wait-1",
+                "type": "collab_agent_tool_call",
+                "tool": "wait",
+                "status": "failed",
+                "receiver_thread_ids": ["child-wait-1"]
+            }
+        }));
+        assert!(wait_fail.is_empty());
+
+        let declined_spawn = parser.observe_value(&json!({
+            "type": "item.completed",
+            "item": {
+                "id": "spawn-declined",
+                "type": "collab_agent_tool_call",
+                "tool": "spawn_agent",
+                "status": "declined",
+                "receiver_thread_ids": ["child-declined-1"]
+            }
+        }));
+        assert_eq!(declined_spawn.len(), 1);
+        match &declined_spawn[0] {
+            NormalizedProgressEvent::Subagent {
+                child_id,
+                status,
+                child_started,
+                ..
+            } => {
+                assert_eq!(child_id, "child-declined-1");
+                assert_eq!(*status, NormalizedItemStatus::Declined);
+                assert!(!child_started);
+            }
+            NormalizedProgressEvent::TodoList { .. } => panic!("expected subagent"),
+        }
+
+        let denied_state = parser.observe_value(&json!({
+            "type": "item.completed",
+            "item": {
+                "id": "spawn-denied-state",
+                "type": "collab_agent_tool_call",
+                "tool": "spawn_agent",
+                "status": "completed",
+                "receiver_thread_ids": ["child-denied-2"],
+                "agents_states": {
+                    "child-denied-2": { "status": "denied" }
+                }
+            }
+        }));
+        assert_eq!(denied_state.len(), 1);
+        match &denied_state[0] {
+            NormalizedProgressEvent::Subagent {
+                status,
+                child_started,
+                ..
+            } => {
+                assert_eq!(*status, NormalizedItemStatus::Declined);
+                assert!(!child_started);
+            }
+            NormalizedProgressEvent::TodoList { .. } => panic!("expected subagent"),
+        }
+    }
+
+    #[test]
+    fn claude_batched_tool_results_do_not_bleed_top_level_tool_use_result_across_children() {
+        let mut parser = LiveProgressParser::new(StreamDialect::ClaudeStreamJson);
+        let _ = parser.observe_value(&json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "tu-batch-a",
+                        "name": "Agent",
+                        "input": { "description": "Child A" }
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "tu-batch-b",
+                        "name": "Agent",
+                        "input": { "description": "Child B" }
+                    }
+                ]
+            }
+        }));
+        let evs = parser.observe_value(&json!({
+            "type": "user",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu-batch-a",
+                        "is_error": false,
+                        "content": "A done"
+                    },
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu-batch-b",
+                        "is_error": false,
+                        "content": "B done"
+                    }
+                ]
+            },
+            "tool_use_result": {
+                "agentId": "shared-alias-should-not-bleed",
+                "totalTokens": 999
+            }
+        }));
+        assert_eq!(evs.len(), 2);
+        for ev in &evs {
+            match ev {
+                NormalizedProgressEvent::Subagent { stats, .. } => {
+                    assert!(stats.is_none());
+                }
+                NormalizedProgressEvent::TodoList { .. } => panic!("expected subagent"),
+            }
+        }
+        let late = parser.observe_value(&json!({
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": "shared-alias-should-not-bleed",
+            "status": "completed",
+            "summary": "should not resolve"
+        }));
+        assert!(late.is_empty());
+
+        let mut parser_keyed = LiveProgressParser::new(StreamDialect::ClaudeStreamJson);
+        let _ = parser_keyed.observe_value(&json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    { "type": "tool_use", "id": "tu-k-a", "name": "Agent", "input": { "description": "A" } },
+                    { "type": "tool_use", "id": "tu-k-b", "name": "Agent", "input": { "description": "B" } }
+                ]
+            }
+        }));
+        let keyed_evs = parser_keyed.observe_value(&json!({
+            "type": "user",
+            "message": {
+                "content": [
+                    { "type": "tool_result", "tool_use_id": "tu-k-a", "is_error": false, "content": "A done" },
+                    { "type": "tool_result", "tool_use_id": "tu-k-b", "is_error": false, "content": "B done" }
+                ]
+            },
+            "tool_use_result": {
+                "tu-k-a": { "totalTokens": 111 },
+                "tu-k-b": { "totalTokens": 222 }
+            }
+        }));
+        assert_eq!(keyed_evs.len(), 2);
+        match (&keyed_evs[0], &keyed_evs[1]) {
+            (
+                NormalizedProgressEvent::Subagent {
+                    child_id: id_a,
+                    stats: stats_a,
+                    ..
+                },
+                NormalizedProgressEvent::Subagent {
+                    child_id: id_b,
+                    stats: stats_b,
+                    ..
+                },
+            ) => {
+                assert_eq!(id_a, "tu-k-a");
+                assert_eq!(stats_a.as_ref().and_then(|s| s.total_tokens), Some(111));
+                assert_eq!(id_b, "tu-k-b");
+                assert_eq!(stats_b.as_ref().and_then(|s| s.total_tokens), Some(222));
+            }
+            _ => panic!("expected two subagents"),
+        }
+    }
+
+    #[test]
+    fn claude_async_launched_agent_starts_on_launch_and_completes_on_task_notification() {
+        let mut parser = LiveProgressParser::new(StreamDialect::ClaudeStreamJson);
+        let req = parser.observe_value(&json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "id": "tu-bg-agent",
+                    "name": "Agent",
+                    "input": { "description": "Background audit", "subagent_type": "research" }
+                }]
+            }
+        }));
+        assert!(req.is_empty());
+
+        let launched = parser.observe_value(&json!({
+            "type": "user",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "tu-bg-agent",
+                    "is_error": false,
+                    "content": "Agent launched in background"
+                }]
+            },
+            "tool_use_result": {
+                "status": "async_launched",
+                "agentId": "bg-agent-77"
+            }
+        }));
+        assert_eq!(launched.len(), 1);
+        match &launched[0] {
+            NormalizedProgressEvent::Subagent {
+                child_id,
+                status,
+                child_started,
+                ..
+            } => {
+                assert_eq!(child_id, "tu-bg-agent");
+                assert_eq!(*status, NormalizedItemStatus::InProgress);
+                assert!(*child_started);
+            }
+            NormalizedProgressEvent::TodoList { .. } => panic!("expected subagent"),
+        }
+
+        let finished = parser.observe_value(&json!({
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": "bg-agent-77",
+            "status": "completed",
+            "summary": "Background audit finished"
+        }));
+        assert_eq!(finished.len(), 1);
+        match &finished[0] {
+            NormalizedProgressEvent::Subagent {
+                child_id,
+                status,
+                child_started,
+                summary,
+                ..
+            } => {
+                assert_eq!(child_id, "tu-bg-agent");
+                assert_eq!(*status, NormalizedItemStatus::Completed);
+                assert!(*child_started);
+                assert_eq!(summary.as_deref(), Some("Background audit finished"));
+            }
+            NormalizedProgressEvent::TodoList { .. } => panic!("expected subagent"),
         }
     }
 
@@ -1358,10 +1874,14 @@ mod tests {
         assert_eq!(start_evs.len(), 1);
         match &start_evs[0] {
             NormalizedProgressEvent::Subagent {
-                child_id, status, ..
+                child_id,
+                status,
+                child_started,
+                ..
             } => {
                 assert_eq!(child_id, "codex-act-1");
                 assert_eq!(*status, NormalizedItemStatus::InProgress);
+                assert!(*child_started);
             }
             NormalizedProgressEvent::TodoList { .. } => panic!("expected subagent"),
         }
@@ -1376,68 +1896,14 @@ mod tests {
             NormalizedProgressEvent::Subagent {
                 child_id,
                 status,
+                child_started,
                 summary,
                 ..
             } => {
                 assert_eq!(child_id, "codex-act-1");
                 assert_eq!(*status, NormalizedItemStatus::Completed);
+                assert!(*child_started);
                 assert_eq!(summary.as_deref(), Some("Found 3 tests"));
-            }
-            NormalizedProgressEvent::TodoList { .. } => panic!("expected subagent"),
-        }
-    }
-
-    #[test]
-    fn claude_async_launched_agent_waits_for_task_notification_before_completing() {
-        let mut parser = LiveProgressParser::new(StreamDialect::ClaudeStreamJson);
-        let started = parser.observe_value(&json!({
-            "type": "assistant",
-            "message": {
-                "content": [{
-                    "type": "tool_use",
-                    "id": "tu-bg-agent",
-                    "name": "Agent",
-                    "input": { "description": "Background audit", "subagent_type": "research" }
-                }]
-            }
-        }));
-        assert_eq!(started.len(), 1);
-
-        let launched = parser.observe_value(&json!({
-            "type": "user",
-            "message": {
-                "content": [{
-                    "type": "tool_result",
-                    "tool_use_id": "tu-bg-agent",
-                    "is_error": false,
-                    "content": "Agent launched in background"
-                }]
-            },
-            "tool_use_result": {
-                "status": "async_launched",
-                "agentId": "bg-agent-77"
-            }
-        }));
-        assert!(launched.is_empty());
-
-        let finished = parser.observe_value(&json!({
-            "type": "system",
-            "subtype": "task_notification",
-            "task_id": "bg-agent-77",
-            "status": "completed",
-            "summary": "Background audit finished"
-        }));
-        assert_eq!(finished.len(), 1);
-        match &finished[0] {
-            NormalizedProgressEvent::Subagent {
-                child_id,
-                status,
-                summary,
-                ..
-            } => {
-                assert_eq!(child_id, "tu-bg-agent");
-                assert_eq!(*status, NormalizedItemStatus::Completed);
-                assert_eq!(summary.as_deref(), Some("Background audit finished"));
             }
             NormalizedProgressEvent::TodoList { .. } => panic!("expected subagent"),
         }

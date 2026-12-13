@@ -27,7 +27,9 @@
         "routingTools": false,
         "autoFallback": true,
         "afCodingDelegation": true,
-        "readOnly": true
+        "readOnly": true,
+        "liveTodoStream": true,
+        "liveSubagentStream": true
       },
       "cliSyncSupported": true,
       "cliSyncPath": ".claude/CLAUDE.md",
@@ -49,7 +51,9 @@
         "routingTools": false,
         "autoFallback": true,
         "afCodingDelegation": true,
-        "readOnly": true
+        "readOnly": true,
+        "liveTodoStream": true,
+        "liveSubagentStream": true
       },
       "cliSyncSupported": true,
       "cliSyncPath": ".codex/AGENTS.md",
@@ -71,7 +75,9 @@
         "routingTools": true,
         "autoFallback": false,
         "afCodingDelegation": false,
-        "readOnly": false
+        "readOnly": false,
+        "liveTodoStream": false,
+        "liveSubagentStream": false
       },
       "cliSyncSupported": true,
       "cliSyncPath": ".gemini/GEMINI.md",

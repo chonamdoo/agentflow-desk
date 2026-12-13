@@ -29,7 +29,9 @@ use crate::providers::codex::{
     codex_object_has_assistant_message, ingest_codex_value, is_codex_archived_thread_error,
     matches_codex_session_not_found_signature, parse_codex_output, unarchive_codex_thread,
 };
-use crate::providers::live_progress::{LiveProgressParser, NormalizedProgressEvent};
+use crate::providers::live_progress::{
+    LiveProgressParser, NormalizedProgressEvent, NormalizedTodoEntry,
+};
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, ClaudeControlStdioSpec, ProcessSpec,
     ProviderError, StartupTimeout, StreamDialect, SupportedProvider, TurnExecutionEvidence,
@@ -436,12 +438,17 @@ where
         .await
 }
 
+#[derive(Clone)]
+pub(crate) struct LiveProgressStreamConfig {
+    pub(crate) tx: tokio::sync::mpsc::UnboundedSender<NormalizedProgressEvent>,
+    pub(crate) initial_todos: Vec<NormalizedTodoEntry>,
+}
+
 pub(crate) struct OneShotControlOptions<'a> {
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
     pub(crate) interactive_control: Option<&'a ClaudeControlStdioSpec>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
-    pub(crate) live_progress_tx:
-        Option<tokio::sync::mpsc::UnboundedSender<NormalizedProgressEvent>>,
+    pub(crate) live_progress: Option<LiveProgressStreamConfig>,
 }
 
 fn extract_codex_resume_token(args: &[String]) -> Option<&str> {
@@ -484,7 +491,7 @@ pub(crate) async fn run_turn_with_live_progress<F>(
     handles: TurnHandles<'_>,
     evidence_sink: Option<TurnExecutionEvidenceSink>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
-    live_progress_tx: Option<tokio::sync::mpsc::UnboundedSender<NormalizedProgressEvent>>,
+    live_progress: Option<LiveProgressStreamConfig>,
     mut on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
@@ -504,7 +511,7 @@ where
             let retry_activity = handles.activity_sink.clone();
             let retry_evidence = evidence_sink.clone();
             let retry_approval = tool_approval.clone();
-            let retry_live_progress = live_progress_tx.clone();
+            let retry_live_progress = live_progress.clone();
             let first = run_one_shot_with_evidence_and_approval(
                 cli,
                 spawn,
@@ -515,7 +522,7 @@ where
                     evidence_sink: evidence_sink.clone(),
                     interactive_control: interactive_control.as_ref(),
                     tool_approval,
-                    live_progress_tx,
+                    live_progress,
                 },
                 &mut on_progress,
             )
@@ -557,7 +564,7 @@ where
                             evidence_sink: retry_evidence,
                             interactive_control: interactive_control.as_ref(),
                             tool_approval: retry_approval,
-                            live_progress_tx: retry_live_progress,
+                            live_progress: retry_live_progress,
                         },
                         &mut on_progress,
                     )
@@ -646,7 +653,7 @@ where
             evidence_sink,
             interactive_control: None,
             tool_approval: None,
-            live_progress_tx: None,
+            live_progress: None,
         },
         on_progress,
     )
@@ -666,7 +673,7 @@ where
     F: FnMut(CliProgressSignal),
 {
     let evidence_sink = control.evidence_sink.take();
-    let live_progress_tx = control.live_progress_tx.take();
+    let live_progress_tx = control.live_progress.take().map(|cfg| cfg.tx);
     let mut cmd = cli.command_from_spec(spawn);
     if control.interactive_control.is_some() {
         cmd.stdin(Stdio::piped());
@@ -868,7 +875,7 @@ where
             evidence_sink,
             interactive_control: None,
             tool_approval: None,
-            live_progress_tx: None,
+            live_progress: None,
         },
         on_progress,
     )
@@ -894,7 +901,12 @@ where
             .unwrap_or_else(|e| e.into_inner())
             .resume_requested
     });
-    let tracker = StreamingUsageTracker::new(dialect, None);
+    let initial_todos = control
+        .live_progress
+        .as_ref()
+        .map(|cfg| cfg.initial_todos.clone())
+        .unwrap_or_default();
+    let tracker = StreamingUsageTracker::new_with_initial_todos(dialect, None, initial_todos);
     let OneShotProcessOutput {
         status,
         stdout,
@@ -1872,8 +1884,19 @@ pub(crate) struct StreamingUsageTracker {
 
 impl StreamingUsageTracker {
     pub(crate) fn new(dialect: StreamDialect, sink: Option<UsageSnapshotSink>) -> Self {
+        Self::new_with_initial_todos(dialect, sink, Vec::new())
+    }
+
+    pub(crate) fn new_with_initial_todos(
+        dialect: StreamDialect,
+        sink: Option<UsageSnapshotSink>,
+        initial_todos: Vec<NormalizedTodoEntry>,
+    ) -> Self {
         let mut tracker = Self::with_ingestor(Box::new(OfficialStreamIngestor::new(dialect)), sink);
-        tracker.live_progress_parser = Some(LiveProgressParser::new(dialect));
+        tracker.live_progress_parser = Some(LiveProgressParser::new_with_initial_todos(
+            dialect,
+            initial_todos,
+        ));
         tracker
     }
 
@@ -2765,7 +2788,7 @@ where
             evidence_sink: None,
             interactive_control: None,
             tool_approval: None,
-            live_progress_tx: None,
+            live_progress: None,
         },
         on_progress,
     )

@@ -748,6 +748,8 @@ impl ProviderDescriptor {
                 auto_fallback: self.capabilities.auto_fallback,
                 af_coding_delegation: self.capabilities.af_coding_delegation,
                 read_only: read_only_supported_for_lock(lock),
+                live_todo_stream: self.capabilities.live_todo_stream.is_supported(),
+                live_subagent_stream: self.capabilities.live_subagent_stream.is_supported(),
             },
             cli_sync_supported: self.cli_sync.is_some(),
             cli_sync_path: self
@@ -1052,6 +1054,8 @@ pub struct ProviderCapabilitiesDto {
     pub auto_fallback: bool,
     pub af_coding_delegation: bool,
     pub read_only: bool,
+    pub live_todo_stream: bool,
+    pub live_subagent_stream: bool,
 }
 
 /// Returns the ordered wire DTO list for all supported providers using the current disabled list.
