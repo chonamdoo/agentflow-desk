@@ -1,3 +1,11 @@
+import {
+  BotPinnedSkillsListResponseSchema,
+  ImportBotSkillZipPayloadSchema,
+  SkillsSyncProposalsResponseSchema,
+  SkillsSyncRunResponseSchema,
+  SkillsSyncStatusSchema,
+} from "@codeden/contracts";
+import { EditorView } from "@codemirror/view";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { type ReactNode, StrictMode } from "react";
@@ -165,6 +173,15 @@ describe("C32 progressive discovery across 3 providers", () => {
     });
     expect(await screen.findByTestId("config-files-empty")).toBeTruthy();
     expect(screen.queryByText("목록에서 스킬을 선택하면 본문을 불러옵니다.")).toBeNull();
+
+    view.rerender(
+      <Wrapper>
+        <SkillsView projectId="p-storefront" />
+      </Wrapper>,
+    );
+    expect(await screen.findByText("plan")).toBeTruthy();
+    expect(screen.getByText("목록에서 스킬을 선택하면 본문을 불러옵니다.")).toBeTruthy();
+    expect(readSpy).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -615,5 +632,262 @@ describe("C32 bot switch and StrictMode unmount isolation", () => {
     expect(screen.queryByTestId("bot-skills-feedback")).toBeNull();
     expect(onRefreshSkills).not.toHaveBeenCalled();
     expect(onMutationCompleted).not.toHaveBeenCalled();
+  });
+});
+
+describe("C32 PR #1063 R1 fixes (shared contracts, partial sync refresh, editor sync & draft preservation)", () => {
+  it("validates wire payloads through shared @codeden/contracts schemas", () => {
+    expect(
+      SkillsSyncStatusSchema.safeParse({
+        enabled: true,
+        state: "ok",
+        applied: [],
+        removed: [],
+        rejected: [],
+      }).success,
+    ).toBe(true);
+    expect(SkillsSyncStatusSchema.safeParse({ enabled: true }).success).toBe(false);
+    expect(
+      SkillsSyncProposalsResponseSchema.safeParse({
+        channel: "stable",
+        lastAcceptedRevision: 2,
+        proposals: [],
+      }).success,
+    ).toBe(true);
+    expect(
+      SkillsSyncRunResponseSchema.safeParse({
+        ran: false,
+        report: { applied: [], removed: [], rejected: [], fault: null },
+        status: { enabled: true, state: "ok" },
+      }).success,
+    ).toBe(false);
+    expect(BotPinnedSkillsListResponseSchema.safeParse({ skills: [] }).success).toBe(true);
+    expect(BotPinnedSkillsListResponseSchema.safeParse({ botId: "b1" }).success).toBe(false);
+    expect(ImportBotSkillZipPayloadSchema.safeParse({ zipBase64: "UEsFBg==" }).success).toBe(true);
+    expect(ImportBotSkillZipPayloadSchema.safeParse({ zipBase64: "   " }).success).toBe(false);
+  });
+
+  it("fails closed with invalid_skills_payload on malformed bot pinned skill rows and shows status reason on non-ok state", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/bots/bot-bad/skills")) {
+        return jsonResponse({ botId: "bot-bad", skills: [{ description: "missing id and name" }] });
+      }
+      if (url.includes("/api/skills/sync/status")) {
+        return jsonResponse({
+          enabled: true,
+          state: "error",
+          reason: "trust anchor mismatch",
+          lastError: null,
+          applied: [],
+          removed: [],
+          rejected: [],
+        });
+      }
+      if (url.includes("/api/skills/sync/proposals")) {
+        return jsonResponse({ channel: "stable", lastAcceptedRevision: 1, proposals: [] });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const badSkills = await fetchBotPinnedSkills("bot-bad");
+    expect(badSkills.kind).toBe("error");
+    if (badSkills.kind === "error") {
+      expect(badSkills.code).toBe("invalid_skills_payload");
+    }
+
+    const Wrapper = makeQueryWrapper();
+    render(
+      <Wrapper>
+        <SkillSyncPanel />
+      </Wrapper>,
+    );
+    const statusErr = await screen.findByTestId("skills-sync-status-error");
+    expect(statusErr.textContent).toContain("trust anchor mismatch");
+  });
+
+  it("refreshes discovery via onSynced on partially rejected syncs with removals while preserving error feedback", async () => {
+    const onSynced = vi.fn();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const okStatus = {
+        enabled: true,
+        server: null,
+        channel: "stable",
+        lastAcceptedRevision: 10,
+        lastSigner: "key-1",
+        lastSyncAt: "2026-12-13T05:00:00Z",
+        state: "ok",
+        reason: null,
+        lastError: null,
+        ttlMs: 60000,
+        trustedKeys: ["key-1"],
+        applied: [],
+        removed: [{ release: "revoked@1.0", reason: "revoked", at: "2026-12-13T05:00:00Z" }],
+        rejected: [{ release: "bad@2.0", reason: "untrusted_key" }],
+      };
+      if (url.includes("/api/skills/sync/status")) return jsonResponse(okStatus);
+      if (url.includes("/api/skills/sync/proposals")) {
+        return jsonResponse({ channel: "stable", lastAcceptedRevision: 10, proposals: [] });
+      }
+      if (url.includes("/api/skills/sync/run")) {
+        return jsonResponse({
+          ran: true,
+          report: {
+            revision: 10,
+            applied: [],
+            removed: ["revoked@1.0"],
+            rejected: [{ release: "bad@2.0", reason: "untrusted_key" }],
+            fault: null,
+          },
+          status: okStatus,
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const Wrapper = makeQueryWrapper();
+    render(
+      <Wrapper>
+        <SkillSyncPanel onSynced={onSynced} />
+      </Wrapper>,
+    );
+
+    const runBtn = await screen.findByTestId("skills-sync-run-btn");
+    fireEvent.click(runBtn);
+    const fb = await screen.findByTestId("skills-sync-feedback");
+    expect(fb.getAttribute("role")).toBe("alert");
+    expect(fb.textContent).toContain("untrusted_key");
+    expect(onSynced).toHaveBeenCalledTimes(1);
+  });
+
+  it("reloads clean open editor content and hash after sync while preserving unsaved drafts when dirty", async () => {
+    let diskVersion: "v1" | "v2" | "v3" = "v1";
+    const okStatus = {
+      enabled: true,
+      server: null,
+      channel: "stable",
+      lastAcceptedRevision: 11,
+      lastSigner: "key-1",
+      lastSyncAt: "2026-12-13T05:00:00Z",
+      state: "ok",
+      reason: null,
+      lastError: null,
+      ttlMs: 60000,
+      trustedKeys: ["key-1"],
+      applied: [],
+      removed: [],
+      rejected: [],
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/skills/sync/status")) return jsonResponse(okStatus);
+      if (url.includes("/api/skills/sync/proposals")) {
+        return jsonResponse({ channel: "stable", lastAcceptedRevision: 11, proposals: [] });
+      }
+      if (url.includes("/api/skills/sync/run")) {
+        diskVersion = diskVersion === "v1" ? "v2" : "v3";
+        return jsonResponse({
+          ran: true,
+          report: {
+            revision: diskVersion === "v2" ? 12 : 13,
+            applied: [`plan@${diskVersion}`],
+            removed: [],
+            rejected: [],
+            fault: null,
+          },
+          status: okStatus,
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = createMockClient();
+    vi.spyOn(client.agentConfig, "list").mockResolvedValue({
+      files: [
+        {
+          root: "home",
+          path: ".gemini/antigravity-cli/skills/plan/SKILL.md",
+          provider: "agy",
+          kind: "skill",
+          scope: "user",
+          name: "plan",
+          description: "AGY planning skill",
+          absolutePath: "/tmp/.gemini/antigravity-cli/skills/plan/SKILL.md",
+          exists: true,
+          sizeBytes: 110,
+          modifiedAt: null,
+        },
+      ],
+      autoMemoryDir: null,
+    });
+    const readSpy = vi.spyOn(client.agentConfig, "read").mockImplementation(async () => ({
+      root: "home",
+      path: ".gemini/antigravity-cli/skills/plan/SKILL.md",
+      absolutePath: "/tmp/.gemini/antigravity-cli/skills/plan/SKILL.md",
+      content: `# Plan ${diskVersion}`,
+      exists: true,
+      sha256:
+        diskVersion === "v1"
+          ? "1".repeat(64)
+          : diskVersion === "v2"
+            ? "2".repeat(64)
+            : "3".repeat(64),
+    }));
+
+    const Wrapper = makeQueryWrapper(client);
+    render(
+      <Wrapper>
+        <SkillsView projectId="p-storefront" />
+      </Wrapper>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: /plan/ }));
+    const editor = await screen.findByTestId("config-file-editor");
+    await waitFor(() => {
+      const cm = editor.querySelector(".cm-editor");
+      expect(cm).toBeTruthy();
+      expect(EditorView.findFromDOM(cm as HTMLElement)?.state.doc.toString()).toBe("# Plan v1");
+    });
+
+    fireEvent.click(screen.getByTestId("skills-sync-run-btn"));
+    await waitFor(() => {
+      expect(readSpy).toHaveBeenCalledTimes(2);
+      const cm = editor.querySelector(".cm-editor");
+      expect(EditorView.findFromDOM(cm as HTMLElement)?.state.doc.toString()).toBe("# Plan v2");
+    });
+    expect(screen.queryByTestId("config-file-disk-updated")).toBeNull();
+
+    const cmBeforeDirty = editor.querySelector(".cm-editor") as HTMLElement;
+    const view = EditorView.findFromDOM(cmBeforeDirty);
+    view?.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: "# Plan v2 local unsaved draft" },
+    });
+    await waitFor(() => {
+      expect(
+        EditorView.findFromDOM(
+          editor.querySelector(".cm-editor") as HTMLElement,
+        )?.state.doc.toString(),
+      ).toBe("# Plan v2 local unsaved draft");
+    });
+
+    fireEvent.click(screen.getByTestId("skills-sync-run-btn"));
+    const diskBanner = await screen.findByTestId("config-file-disk-updated");
+    expect(diskBanner).toBeTruthy();
+    expect(
+      EditorView.findFromDOM(
+        editor.querySelector(".cm-editor") as HTMLElement,
+      )?.state.doc.toString(),
+    ).toBe("# Plan v2 local unsaved draft");
+
+    fireEvent.click(screen.getByTestId("config-file-reload-latest-btn"));
+    await waitFor(() => {
+      expect(
+        EditorView.findFromDOM(
+          editor.querySelector(".cm-editor") as HTMLElement,
+        )?.state.doc.toString(),
+      ).toBe("# Plan v3");
+    });
+    expect(screen.queryByTestId("config-file-disk-updated")).toBeNull();
   });
 });

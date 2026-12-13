@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
-import { useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Chip } from "@/components/ui/design-system";
 import {
@@ -140,6 +140,10 @@ export function SkillSyncPanel({ onSynced }: { readonly onSynced?: () => void })
     readonly tone: "ok" | "error";
     readonly text: string;
   } | null>(null);
+  const mountedRef = useRef(false);
+  const handleRootRef = useCallback((node: HTMLElement | null) => {
+    mountedRef.current = node !== null;
+  }, []);
 
   const statusQuery = useQuery({
     queryKey: ["skills-sync-status"],
@@ -172,7 +176,11 @@ export function SkillSyncPanel({ onSynced }: { readonly onSynced?: () => void })
           ? `${statusState.message} (${statusState.code})`
           : statusState.kind === "ready" && statusState.data.lastError
             ? `최근 동기화 오류 (${statusState.data.lastError.code}): ${statusState.data.lastError.message}`
-            : null;
+            : statusState.kind === "ready" &&
+                statusState.data.state !== "ok" &&
+                statusState.data.reason
+              ? `동기화 상태 (${statusState.data.state}): ${statusState.data.reason}`
+              : null;
 
   const handleRefresh = async () => {
     setRunFeedback(null);
@@ -182,35 +190,50 @@ export function SkillSyncPanel({ onSynced }: { readonly onSynced?: () => void })
   const handleRunSync = async () => {
     setRunning(true);
     setRunFeedback(null);
-    const outcome = await runSkillsSyncNow();
-    setRunning(false);
-    switch (outcome.kind) {
-      case "error":
-        setRunFeedback({
-          tone: "error",
-          text: `${outcome.message} (${outcome.status > 0 ? `HTTP ${outcome.status} · ` : ""}${outcome.code})`,
-        });
-        await Promise.all([statusQuery.refetch(), proposalsQuery.refetch()]);
-        return;
-      case "rejected":
-        setRunFeedback({
-          tone: "error",
-          text: `동기화 거절·실패 · ${outcome.reasons.join(" · ")}`,
-        });
-        await Promise.all([statusQuery.refetch(), proposalsQuery.refetch()]);
-        return;
-      case "succeeded":
-        setRunFeedback({
-          tone: "ok",
-          text: `동기화 완료 · 적용 ${outcome.report.applied.length}건 · 제거 ${outcome.report.removed.length}건 · 차단 0건`,
-        });
-        await Promise.all([statusQuery.refetch(), proposalsQuery.refetch()]);
-        onSynced?.();
+    try {
+      const outcome = await runSkillsSyncNow();
+      if (!mountedRef.current) return;
+      switch (outcome.kind) {
+        case "error":
+          setRunFeedback({
+            tone: "error",
+            text: `${outcome.message} (${outcome.status > 0 ? `HTTP ${outcome.status} · ` : ""}${outcome.code})`,
+          });
+          await Promise.all([statusQuery.refetch(), proposalsQuery.refetch()]);
+          return;
+        case "rejected":
+          setRunFeedback({
+            tone: "error",
+            text: `동기화 거절·실패 · ${outcome.reasons.join(" · ")}`,
+          });
+          await Promise.all([statusQuery.refetch(), proposalsQuery.refetch()]);
+          if (
+            mountedRef.current &&
+            (outcome.report.applied.length > 0 || outcome.report.removed.length > 0)
+          ) {
+            onSynced?.();
+          }
+          return;
+        case "succeeded":
+          setRunFeedback({
+            tone: "ok",
+            text: `동기화 완료 · 적용 ${outcome.report.applied.length}건 · 제거 ${outcome.report.removed.length}건 · 차단 0건`,
+          });
+          await Promise.all([statusQuery.refetch(), proposalsQuery.refetch()]);
+          if (mountedRef.current) {
+            onSynced?.();
+          }
+      }
+    } finally {
+      if (mountedRef.current) {
+        setRunning(false);
+      }
     }
   };
 
   return (
     <section
+      ref={handleRootRef}
       data-testid="skills-sync-panel"
       className="card flex shrink-0 flex-col gap-(--s2u) px-(--s4u) py-(--s3u) text-2xs"
     >

@@ -84,31 +84,30 @@ export function ConfigFilesView({
     void files.refetch();
     onFilesChanged?.();
   };
-  const [selectionState, setSelectionState] = useState<{
-    readonly projectId: string | null;
-    readonly key: string | null;
-    readonly fileOpen: boolean;
-  }>({ projectId, key: null, fileOpen: false });
-  const selectedKey = selectionState.projectId === projectId ? selectionState.key : null;
-  const fileOpen = selectionState.projectId === projectId ? selectionState.fileOpen : false;
+  const [prevProjectId, setPrevProjectId] = useState(projectId);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [fileOpen, setFileOpen] = useState(false);
+  if (prevProjectId !== projectId) {
+    setPrevProjectId(projectId);
+    setSelectedKey(null);
+    setFileOpen(false);
+  }
   const [creating, setCreating] = useState(false);
   const { phone } = useViewport();
   const open = (key: string) => {
-    setSelectionState({ projectId, key, fileOpen: true });
+    setSelectedKey(key);
+    setFileOpen(true);
   };
   const closeFile = () => {
-    setSelectionState((prev) => ({
-      projectId,
-      key: prev.projectId === projectId ? prev.key : null,
-      fileOpen: false,
-    }));
+    setFileOpen(false);
   };
   const deleted = (deletedFile: AgentConfigFile) => {
     const targetKey = fileKey(deletedFile);
     queryClient.setQueryData<AgentConfigListResponse>(["agent-config-files", projectId], (prev) =>
       prev ? { ...prev, files: prev.files.filter((f) => fileKey(f) !== targetKey) } : prev,
     );
-    setSelectionState({ projectId, key: null, fileOpen: false });
+    setSelectedKey(null);
+    setFileOpen(false);
   };
   const list = (files.data?.files ?? [])
     .filter(

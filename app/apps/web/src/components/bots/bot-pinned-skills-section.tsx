@@ -94,9 +94,15 @@ export function BotPinnedSkillsSection({
   const handleRefresh = async () => {
     const targetBotId = botId;
     const gen = ++opGenRef.current;
+    setBusyAction("refresh");
     setFeedback(null);
-    await onRefreshSkills(targetBotId);
-    if (!mountedRef.current || opGenRef.current !== gen) return;
+    try {
+      await onRefreshSkills(targetBotId);
+    } finally {
+      if (mountedRef.current && opGenRef.current === gen) {
+        setBusyAction(null);
+      }
+    }
   };
 
   const handleImport = async () => {
@@ -119,7 +125,6 @@ export function BotPinnedSkillsSection({
         skillId: explicitSkillId,
       });
       if (!mountedRef.current || opGenRef.current !== gen) return;
-      setBusyAction(null);
       if (!result.ok) {
         setFeedback({
           tone: "error",
@@ -143,11 +148,14 @@ export function BotPinnedSkillsSection({
       onMutationCompleted?.(targetBotId);
     } catch (err) {
       if (!mountedRef.current || opGenRef.current !== gen) return;
-      setBusyAction(null);
       setFeedback({
         tone: "error",
         text: err instanceof Error ? err.message : "스킬 ZIP 읽기에 실패했습니다.",
       });
+    } finally {
+      if (mountedRef.current && opGenRef.current === gen) {
+        setBusyAction(null);
+      }
     }
   };
 
@@ -156,23 +164,34 @@ export function BotPinnedSkillsSection({
     const gen = ++opGenRef.current;
     setBusyAction(`unpin:${skillId}`);
     setFeedback(null);
-    const result = await unpinBotSkill(targetBotId, skillId);
-    if (!mountedRef.current || opGenRef.current !== gen) return;
-    setBusyAction(null);
-    if (!result.ok) {
+    try {
+      const result = await unpinBotSkill(targetBotId, skillId);
+      if (!mountedRef.current || opGenRef.current !== gen) return;
+      if (!result.ok) {
+        setFeedback({
+          tone: "error",
+          text: `${result.message} (${result.status > 0 ? `HTTP ${result.status} · ` : ""}${result.code})`,
+        });
+        return;
+      }
+      setFeedback({
+        tone: "ok",
+        text: `고정 해제 완료 · ${skillId} (이전 승인 세대는 자동 무효화됨)`,
+      });
+      await onRefreshSkills(targetBotId);
+      if (!mountedRef.current || opGenRef.current !== gen) return;
+      onMutationCompleted?.(targetBotId);
+    } catch (err) {
+      if (!mountedRef.current || opGenRef.current !== gen) return;
       setFeedback({
         tone: "error",
-        text: `${result.message} (${result.status > 0 ? `HTTP ${result.status} · ` : ""}${result.code})`,
+        text: err instanceof Error ? err.message : "스킬 고정 해제 중 오류가 발생했습니다.",
       });
-      return;
+    } finally {
+      if (mountedRef.current && opGenRef.current === gen) {
+        setBusyAction(null);
+      }
     }
-    setFeedback({
-      tone: "ok",
-      text: `고정 해제 완료 · ${skillId} (이전 승인 세대는 자동 무효화됨)`,
-    });
-    await onRefreshSkills(targetBotId);
-    if (!mountedRef.current || opGenRef.current !== gen) return;
-    onMutationCompleted?.(targetBotId);
   };
 
   return (

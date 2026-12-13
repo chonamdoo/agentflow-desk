@@ -273,7 +273,7 @@ test.afterAll(async () => {
   await server?.stop();
 });
 
-test("C32-1: 3-provider progressive discovery, SPA project switch, and 500 vs 0-count separation on SkillsView", async ({
+test("C32-1: 3-provider progressive discovery, unconditional Radix SPA project switch, and live feature_disabled sync state", async ({
   page,
 }) => {
   mkdirSync(join(server.userHome, ".claude", "skills", "claude-triage"), { recursive: true });
@@ -295,11 +295,21 @@ test("C32-1: 3-provider progressive discovery, SPA project switch, and 500 vs 0-
   );
 
   const extraParent = realpathSync.native(mkdtempSync(join(tmpdir(), "af-c32-p2-")));
-  const repo2 = makeTempRepo(extraParent);
-  mkdirSync(join(server.repo, ".claude", "skills", "proj1-only"), { recursive: true });
+  const p1Dir = join(extraParent, "alpha-parent");
+  const p2Dir = join(extraParent, "beta-parent");
+  mkdirSync(p1Dir, { recursive: true });
+  mkdirSync(p2Dir, { recursive: true });
+  const repo1 = makeTempRepo(p1Dir);
+  const repo2 = makeTempRepo(p2Dir);
+  mkdirSync(join(repo1, ".claude", "skills", "proj1-only"), { recursive: true });
   writeFileSync(
-    join(server.repo, ".claude", "skills", "proj1-only", "SKILL.md"),
+    join(repo1, ".claude", "skills", "proj1-only", "SKILL.md"),
     "---\nname: proj1-only\ndescription: Project 1 scoped skill\n---\n# Proj1 Only\n",
+  );
+  mkdirSync(join(repo2, ".claude", "skills", "proj2-only"), { recursive: true });
+  writeFileSync(
+    join(repo2, ".claude", "skills", "proj2-only", "SKILL.md"),
+    "---\nname: proj2-only\ndescription: Project 2 scoped skill\n---\n# Proj2 Only\n",
   );
 
   try {
@@ -307,13 +317,13 @@ test("C32-1: 3-provider progressive discovery, SPA project switch, and 500 vs 0-
     const addP1 = await page.request.fetch(`${server.url}/api/projects`, {
       method: "POST",
       headers: auth(),
-      data: { path: server.repo },
+      data: { name: "C32 Alpha Repo", path: repo1 },
     });
     expect(addP1.status()).toBeLessThan(300);
     const addP2 = await page.request.fetch(`${server.url}/api/projects`, {
       method: "POST",
       headers: auth(),
-      data: { path: repo2 },
+      data: { name: "C32 Beta Repo", path: repo2 },
     });
     expect(addP2.status()).toBeLessThan(300);
 
@@ -325,7 +335,10 @@ test("C32-1: 3-provider progressive discovery, SPA project switch, and 500 vs 0-
       }
     });
 
-    await page.goto(`${server.url}/agents?tab=skills`);
+    await page.goto(`${server.url}/agents?tab=skills&project=global`);
+    await page.evaluate(() => {
+      (window as unknown as { __c32SpaMarker?: string }).__c32SpaMarker = "alive";
+    });
     await expect(page.getByText("claude-triage")).toBeVisible();
     await expect(page.getByText("codex-review")).toBeVisible();
     await expect(page.getByText("agy-plan")).toBeVisible();
@@ -334,77 +347,50 @@ test("C32-1: 3-provider progressive discovery, SPA project switch, and 500 vs 0-
 
     await expect(page.getByTestId("skills-sync-panel")).toBeVisible();
     await expect(page.getByTestId("skills-sync-state")).toContainText("빌드 미지원");
+    await expect(page.getByTestId("skills-sync-proposals-unsupported")).toContainText(
+      "feature_disabled",
+    );
+    await expect(page.getByTestId("skills-sync-run-btn")).toBeDisabled();
 
-    await page.getByRole("button", { name: /agy-plan/ }).click();
+    const projectCombobox = page.getByRole("combobox");
+    await expect(projectCombobox).toBeVisible();
+    await projectCombobox.click();
+    await page.getByRole("option", { name: "C32 Alpha Repo" }).click();
+    await expect(
+      page.locator('[data-config-path=".claude/skills/proj1-only/SKILL.md"]'),
+    ).toBeVisible();
+    await expect(
+      page.locator('[data-config-path=".claude/skills/proj2-only/SKILL.md"]'),
+    ).toHaveCount(0);
+    expect(fileBodyRequests).toHaveLength(0);
+
+    await page.locator('[data-config-path=".claude/skills/proj1-only/SKILL.md"]').click();
     await expect.poll(() => fileBodyRequests.length).toBe(1);
-    expect(fileBodyRequests[0]).toContain("agy-plan");
+    expect(fileBodyRequests[0]).toContain("proj1-only");
 
-    const projectSelect = page.locator("select").first();
-    if (await projectSelect.isVisible()) {
-      const options = await projectSelect.locator("option").allTextContents();
-      const p2Index = options.findIndex(
-        (text) => text.includes("demo-repo") && text !== options[0],
-      );
-      if (p2Index >= 0) {
-        await projectSelect.selectOption({ index: p2Index });
-        await expect(page.getByText("목록에서 스킬을 선택하면 본문을 불러옵니다.")).toBeVisible();
-      }
-    }
+    await projectCombobox.click();
+    await page.getByRole("option", { name: "C32 Beta Repo" }).click();
+    await expect(
+      page.locator('[data-config-path=".claude/skills/proj2-only/SKILL.md"]'),
+    ).toBeVisible();
+    await expect(
+      page.locator('[data-config-path=".claude/skills/proj1-only/SKILL.md"]'),
+    ).toHaveCount(0);
+    await expect(page.getByText("목록에서 스킬을 선택하면 본문을 불러옵니다.")).toBeVisible();
+    expect(fileBodyRequests).toHaveLength(1);
 
-    let proposalsMode: "error500" | "empty0" = "error500";
-    await page.route("**/api/skills/sync/status", async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          enabled: true,
-          server: "https://skills.internal",
-          channel: "stable",
-          lastAcceptedRevision: 10,
-          lastSigner: "key-1",
-          lastSyncAt: "2026-12-13T04:00:00Z",
-          state: "ok",
-          reason: null,
-          lastError: null,
-          ttlMs: 60000,
-          trustedKeys: ["key-1"],
-          applied: [],
-          removed: [],
-          rejected: [],
-        }),
-      });
-    });
-    await page.route("**/api/skills/sync/proposals", async (route) => {
-      if (proposalsMode === "error500") {
-        await route.fulfill({
-          status: 500,
-          contentType: "application/json",
-          body: JSON.stringify({
-            error: { code: "pins_unreadable", message: "simulated sqlite failure" },
-          }),
-        });
-        return;
-      }
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          channel: "stable",
-          lastAcceptedRevision: 10,
-          proposals: [],
-        }),
-      });
-    });
+    await projectCombobox.click();
+    await page.getByRole("option", { name: "C32 Alpha Repo" }).click();
+    await expect(
+      page.locator('[data-config-path=".claude/skills/proj1-only/SKILL.md"]'),
+    ).toBeVisible();
+    await expect(page.getByText("목록에서 스킬을 선택하면 본문을 불러옵니다.")).toBeVisible();
+    expect(fileBodyRequests).toHaveLength(1);
 
-    await page.getByTestId("skills-sync-refresh-btn").click();
-    await expect(page.getByTestId("skills-sync-proposals-error")).toContainText("HTTP 500");
-    await expect(page.getByTestId("skills-sync-proposals-error")).toContainText("pins_unreadable");
-    await expect(page.getByTestId("skills-sync-proposals-empty")).toHaveCount(0);
-
-    proposalsMode = "empty0";
-    await page.getByTestId("skills-sync-refresh-btn").click();
-    await expect(page.getByTestId("skills-sync-proposals-empty")).toContainText("0건");
-    await expect(page.getByTestId("skills-sync-proposals-error")).toHaveCount(0);
+    const spaMarker = await page.evaluate(
+      () => (window as unknown as { __c32SpaMarker?: string }).__c32SpaMarker,
+    );
+    expect(spaMarker).toBe("alive");
   } finally {
     rmSync(extraParent, { recursive: true, force: true });
   }
@@ -472,6 +458,7 @@ test("C32-2: 500 vs empty inspector, pin/sync/SPA switch, version invalidation, 
   const pageApproval1 = await approvalContext1.newPage();
   const approvalContext2 = await browser.newContext();
   const pageApproval2 = await approvalContext2.newPage();
+  let releaseTab2Execute: (() => void) | undefined;
 
   try {
     await authenticatePage(pageDevice2);
@@ -621,7 +608,6 @@ test("C32-2: 500 vs empty inspector, pin/sync/SPA switch, version invalidation, 
     const tab2ExecuteCaptured = new Promise<void>((resolve) => {
       notifyTab2Captured = resolve;
     });
-    let releaseTab2Execute!: () => void;
     const tab2ExecuteBarrier = new Promise<void>((resolve) => {
       releaseTab2Execute = resolve;
     });
@@ -656,7 +642,7 @@ test("C32-2: 500 vs empty inspector, pin/sync/SPA switch, version invalidation, 
     expect(v4AuditAfterTab1Deny.status).toBe("denied");
     expect(v4AuditAfterTab1Deny.consumedAt).toBeNull();
 
-    releaseTab2Execute();
+    releaseTab2Execute?.();
     const tab2ExecResp = await tab2ExecuteRespPromise;
     expect(tab2ExecResp.status()).toBe(409);
     await expect(pageApproval2.getByTestId("bots-dispatch-error")).toBeVisible();
@@ -734,6 +720,7 @@ test("C32-2: 500 vs empty inspector, pin/sync/SPA switch, version invalidation, 
     expect(ownerSkillsAfterRevoke.status()).toBe(200);
     expect(((await ownerSkillsAfterRevoke.json()) as { skills: unknown[] }).skills).toHaveLength(0);
   } finally {
+    releaseTab2Execute?.();
     await device2Context.close();
     await approvalContext1.close();
     await approvalContext2.close();

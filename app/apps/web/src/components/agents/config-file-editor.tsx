@@ -7,7 +7,7 @@ import {
 } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, RotateCcw, Save, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { CodeEditor } from "@/components/on-demand";
 import {
@@ -77,12 +77,53 @@ export function ConfigFileEditor({
     queryFn: () => client.agentConfig.read(locator),
     enabled: !(isDynamicPath && deleted),
   });
-  const [draft, setDraft] = useState("");
+  const [localEdit, setLocalEdit] = useState<{
+    readonly draft: string;
+    readonly baseContent: string;
+    readonly baseSha256: string | null;
+  } | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [review, setReview] = useState(false);
   const [diff, setDiff] = useState<AgentConfigDiff | undefined>();
   const [diffError, setDiffError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  useEffect(() => setDraft(content.data?.content ?? ""), [content.data]);
+  const draft = localEdit ? localEdit.draft : (content.data?.content ?? "");
+  const expectedSha256 = localEdit ? localEdit.baseSha256 : (content.data?.sha256 ?? null);
+  const diskChangedWhileDirty = Boolean(
+    localEdit &&
+      content.data &&
+      (content.data.content !== localEdit.baseContent ||
+        content.data.sha256 !== localEdit.baseSha256),
+  );
+  const setDraft = (nextDraft: string) => {
+    const loaded = content.data;
+    if (!loaded) return;
+    setLocalEdit((prev) => {
+      if (!prev) {
+        if (nextDraft === loaded.content) return null;
+        return {
+          draft: nextDraft,
+          baseContent: loaded.content,
+          baseSha256: loaded.sha256,
+        };
+      }
+      if (nextDraft === loaded.content && prev.baseSha256 === loaded.sha256) {
+        return null;
+      }
+      return {
+        ...prev,
+        draft: nextDraft,
+      };
+    });
+  };
+  const adoptLatest = () => {
+    setLocalEdit(null);
+    setReloadNonce((n) => n + 1);
+  };
+  const stableDocKeyRef = useRef(`${file.absolutePath}-0-0`);
+  if (!localEdit) {
+    stableDocKeyRef.current = `${file.absolutePath}-${content.dataUpdatedAt}-${reloadNonce}`;
+  }
   const dirty = content.data !== undefined && draft !== content.data.content;
 
   const openReview = async () => {
@@ -101,7 +142,7 @@ export function ConfigFileEditor({
       client.agentConfig.write({
         ...locator,
         content: draft,
-        expectedSha256: content.data?.sha256 ?? null,
+        expectedSha256,
       }),
     onSuccess: (res) => {
       const updatedFile: AgentConfigFileContent = res.file ?? {
@@ -112,6 +153,7 @@ export function ConfigFileEditor({
         sha256: "sha256" in res ? res.sha256 : null,
       };
       queryClient.setQueryData(key, updatedFile);
+      setLocalEdit(null);
       setReview(false);
       onChanged();
       toast.success(`Saved ${file.name}`, {
@@ -123,7 +165,14 @@ export function ConfigFileEditor({
         setReview(false);
         toast.error("The file changed on disk", {
           description: "Reload it to see the latest version; your draft is kept until you do.",
-          action: { label: "Reload", onClick: () => void content.refetch() },
+          action: {
+            label: "Reload",
+            onClick: () => {
+              void content.refetch().then(() => {
+                adoptLatest();
+              });
+            },
+          },
         });
       } else toast.error("Not saved", { description: errorText(e) });
     },
@@ -198,8 +247,8 @@ export function ConfigFileEditor({
         <Button
           size="xs"
           variant="outline"
-          disabled={!dirty}
-          onClick={() => setDraft(content.data?.content ?? "")}
+          disabled={!dirty && !diskChangedWhileDirty}
+          onClick={adoptLatest}
         >
           <RotateCcw /> Revert
         </Button>
@@ -223,6 +272,23 @@ export function ConfigFileEditor({
           <Save /> Review & save
         </Button>
       </div>
+      {diskChangedWhileDirty && content.data && (
+        <div
+          role="status"
+          data-testid="config-file-disk-updated"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-(--s2u) border-b border-line bg-s1 px-(--s4u) py-(--s2u) text-2xs text-fg2"
+        >
+          <span>디스크의 스킬 본문이 동기화로 갱신되었습니다. 미저장 초안은 보존 중입니다.</span>
+          <Button
+            size="xs"
+            variant="outline"
+            data-testid="config-file-reload-latest-btn"
+            onClick={adoptLatest}
+          >
+            최신 본문 불러오기
+          </Button>
+        </div>
+      )}
       {showEmptyInstructionsHint && (
         <div
           data-testid="instructions-empty-hint"
@@ -235,7 +301,7 @@ export function ConfigFileEditor({
         <div className="term h-full overflow-hidden p-0">
           {content.data ? (
             <CodeEditor
-              docKey={`${file.absolutePath}-${content.dataUpdatedAt}`}
+              docKey={stableDocKeyRef.current}
               path={file.path}
               value={draft}
               onChange={setDraft}

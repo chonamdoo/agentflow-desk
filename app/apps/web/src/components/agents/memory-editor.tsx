@@ -30,6 +30,7 @@ export function SkillsView({ projectId }: { projectId: string | null }) {
         onSynced={() => {
           void switches.refetch();
           void queryClient.invalidateQueries({ queryKey: ["agent-config-files"] });
+          void queryClient.invalidateQueries({ queryKey: ["agent-config-file"] });
         }}
       />
       <ConfigFilesView
