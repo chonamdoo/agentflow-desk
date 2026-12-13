@@ -87,8 +87,39 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         }
         Some("snapshot") => {
             let q = parse_query_map(ctx.raw_query);
-            let turns_limit = q.get("turns").and_then(|v| v.parse::<usize>().ok());
-            let res = run_db(ctx.db, move |db| db.session_snapshot(&id, turns_limit)).await;
+            let res = run_db(ctx.db, move |db| {
+                let invalid = || DbError::InvalidInput {
+                    code: "invalid_query",
+                    message: "Invalid transcript window".into(),
+                };
+                let limit = q
+                    .get("turns")
+                    .map(|v| v.parse::<usize>())
+                    .transpose()
+                    .map_err(|_| invalid())?;
+                let count = match q
+                    .get("countEarlier")
+                    .map(|v| v.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    None | Some("true" | "1" | "yes" | "on" | "y" | "enabled") => true,
+                    Some("false" | "0" | "no" | "off" | "n" | "disabled") => false,
+                    _ => return Err(invalid()),
+                };
+                if limit.is_none() && (q.contains_key("before") || q.contains_key("item")) {
+                    return Err(invalid());
+                }
+                db.session_snapshot(
+                    &id,
+                    limit.map(|turns| af_desk_db::read::SnapshotQuery {
+                        turns,
+                        before: q.get("before").map(String::as_str),
+                        item: q.get("item").map(String::as_str),
+                        count_earlier: count,
+                    }),
+                )
+            })
+            .await;
             Some(match res {
                 Ok(snap) => json_response_opts(StatusCode::OK, &snap, ctx.csp_host, ctx.skip_csp),
                 Err(err) => db_error_response(err, ctx),
