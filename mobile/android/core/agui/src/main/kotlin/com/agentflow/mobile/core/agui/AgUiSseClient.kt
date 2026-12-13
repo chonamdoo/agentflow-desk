@@ -59,6 +59,8 @@ class AgUiSseClient(
         runId: String? = null,
         once: Boolean = false,
         template: String = TailscaleHostValidator.DEFAULT_AG_UI_TEMPLATE,
+        configureRequest: (Request.Builder) -> Unit = {},
+        onUnauthorized: () -> Unit = {},
     ): Flow<AgUiStreamSignal> = channelFlow {
         val streamUrl = runCatching {
             buildStreamUrl(baseUrl, botId, runId, once, template)
@@ -112,6 +114,7 @@ class AgUiSseClient(
             if (!currentLastEventId.isNullOrEmpty()) {
                 requestBuilder.header("Last-Event-ID", currentLastEventId)
             }
+            configureRequest(requestBuilder)
 
             val call = sseClient.newCall(requestBuilder.build())
             var streamStartedAtMs = 0L
@@ -121,6 +124,9 @@ class AgUiSseClient(
                     call.execute().use { response ->
                         if (!response.isSuccessful) {
                             val status = response.code
+                            if (status == 401) {
+                                onUnauthorized()
+                            }
                             val fatal = status in 400..499 && status != 429
                             val retryAfterMs = if (status == 429 || status == 503) {
                                 parseRetryAfterMs(response.header("Retry-After"), clockMs())

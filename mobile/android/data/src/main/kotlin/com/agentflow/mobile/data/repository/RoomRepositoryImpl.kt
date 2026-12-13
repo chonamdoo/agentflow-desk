@@ -35,21 +35,59 @@ import com.agentflow.mobile.domain.repository.RoomRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 
+@OptIn(ExperimentalCoroutinesApi::class)
 @Singleton
 class DeskRealtimeRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val realtimeClient: DeskRealtimeClient,
+    private val registry: ActiveHostRegistry,
+    private val sessionExpiry: SessionExpiry,
 ) : DeskRealtimeRepository {
 
-    override fun observeEvents(): Flow<DeskRealtimeEvent> = flow {
-        val profile = hostRepository.activeProfile.value ?: return@flow
-        val token = hostRepository.activeBearerToken()
-        emitAll(realtimeClient.observeEvents(baseUrl = profile.baseUrl, bearerToken = token))
-    }
+    private data class RealtimeSessionKey(
+        val hostId: String,
+        val baseUrl: String,
+        val pairedAtEpochMs: Long,
+        val expired: Boolean,
+    )
+
+    override fun observeEvents(): Flow<DeskRealtimeEvent> =
+        combine(hostRepository.activeProfile, sessionExpiry.epochs) { profile, _ ->
+            profile?.let {
+                RealtimeSessionKey(
+                    hostId = it.id,
+                    baseUrl = it.baseUrl,
+                    pairedAtEpochMs = it.pairedAtEpochMs,
+                    expired = sessionExpiry.isExpired(it),
+                ) to it
+            }
+        }
+            .distinctUntilChangedBy { it?.first }
+            .flatMapLatest { pair ->
+                val (key, profile) = pair ?: return@flatMapLatest emptyFlow()
+                if (key.expired) return@flatMapLatest emptyFlow()
+                flow {
+                    val token = hostRepository.activeBearerToken()
+                    val binding = registry.snapshot()?.takeIf { it.baseUrl == profile.baseUrl }?.binding
+                    emitAll(
+                        realtimeClient.observeEvents(
+                            baseUrl = profile.baseUrl,
+                            bearerToken = token,
+                            binding = binding,
+                            onUnauthorized = { sessionExpiry.expire(profile) },
+                        ),
+                    )
+                }
+            }
 }
 
 @Singleton
@@ -63,9 +101,12 @@ class RoomRepositoryImpl @Inject constructor(
 ) : RoomRepository {
 
     override suspend fun listRooms(): Result<List<RoomSummary>> = runCatching {
-        requireConnectedHost()
+        val active = requireConnectedHost()
         val response = api.getRooms()
-        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (response.code() == 401) {
+            expiry.expire(active)
+            throw UnauthorizedSessionException()
+        }
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
@@ -125,13 +166,16 @@ class RoomRepositoryImpl @Inject constructor(
         beforeSeq: String?,
         limit: Int,
     ): Result<RoomMessagesPage> = runCatching {
-        requireConnectedHost()
+        val active = requireConnectedHost()
         val response = api.getRoomMessagesPage(
             roomId = roomId,
             limit = limit.coerceIn(1, 100),
             beforeSeq = beforeSeq?.trim()?.takeIf { it.isNotEmpty() },
         )
-        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (response.code() == 401) {
+            expiry.expire(active)
+            throw UnauthorizedSessionException()
+        }
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
@@ -150,7 +194,7 @@ class RoomRepositoryImpl @Inject constructor(
         coordinatorBotId: String?,
         starterPrompt: String?,
     ): Result<RoomSummary> = runCatching {
-        requireMutableScope()
+        val active = requireMutableScope()
         val cleanMembers = botIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         require(cleanMembers.size >= 2) { "그룹 대화는 2명 이상의 봇을 선택해야 합니다" }
         val cleanName = name.trim().ifBlank { "새 그룹 대화" }
@@ -167,7 +211,10 @@ class RoomRepositoryImpl @Inject constructor(
                 starterPrompt = starterPrompt?.trim()?.takeIf { it.isNotEmpty() },
             ),
         )
-        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (response.code() == 401) {
+            expiry.expire(active)
+            throw UnauthorizedSessionException()
+        }
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
@@ -186,7 +233,7 @@ class RoomRepositoryImpl @Inject constructor(
         maxHops: Int?,
         coordinatorBotId: String?,
     ): Result<RoomSummary> = runCatching {
-        requireMutableScope()
+        val active = requireMutableScope()
         val cleanMembers = botIds?.map { it.trim() }?.filter { it.isNotEmpty() }?.distinct()
         if (cleanMembers != null) {
             require(cleanMembers.size >= 2) { "그룹 대화는 2명 이상의 봇이 필요합니다" }
@@ -203,7 +250,10 @@ class RoomRepositoryImpl @Inject constructor(
                 coordinatorBotId = coordinatorBotId?.trim()?.takeIf { it.isNotEmpty() },
             ),
         )
-        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (response.code() == 401) {
+            expiry.expire(active)
+            throw UnauthorizedSessionException()
+        }
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
@@ -292,7 +342,7 @@ class RoomRepositoryImpl @Inject constructor(
         reason: String?,
         botId: String?,
     ): Result<RoomSummary> = runCatching {
-        requireMutableScope()
+        val active = requireMutableScope()
         val cleanReason = reason?.trim()?.takeIf { it.isNotEmpty() }
         val cleanBotId = botId?.trim()?.takeIf { it.isNotEmpty() }
         val request = StopRoomRequestDto(reason = cleanReason, botId = cleanBotId)
@@ -301,7 +351,10 @@ class RoomRepositoryImpl @Inject constructor(
         } else {
             api.stopRoom(roomId = roomId, request = request)
         }
-        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (response.code() == 401) {
+            expiry.expire(active)
+            throw UnauthorizedSessionException()
+        }
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
@@ -319,7 +372,7 @@ class RoomRepositoryImpl @Inject constructor(
         optionId: String?,
         params: Map<String, String>?,
     ): Result<RoomCardCommitResult> = runCatching {
-        requireMutableScope()
+        val active = requireMutableScope()
         val cleanCardId = cardId.trim()
         require(cleanCardId.isNotEmpty()) { "처리할 카드 정보가 비어 있습니다." }
         val paramsObject = params
@@ -336,7 +389,10 @@ class RoomRepositoryImpl @Inject constructor(
                 params = paramsObject,
             ),
         )
-        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (response.code() == 401) {
+            expiry.expire(active)
+            throw UnauthorizedSessionException()
+        }
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
@@ -380,15 +436,18 @@ class RoomRepositoryImpl @Inject constructor(
         }
     }
 
-    private fun requireConnectedHost() {
-        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
+    private fun requireConnectedHost(): com.agentflow.mobile.core.model.HostProfile {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (expiry.isExpired(active)) throw UnauthorizedSessionException()
+        return active
     }
 
-    private fun requireMutableScope() {
-        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+    private fun requireMutableScope(): com.agentflow.mobile.core.model.HostProfile {
+        val active = requireConnectedHost()
         if (!MobileScope.isMobileOwner(active.scope)) {
             throw IllegalStateException("거부 — 보기만 권한에서는 변경할 수 없습니다 (mobile_readonly)")
         }
+        return active
     }
 
     private fun mapRoomError(

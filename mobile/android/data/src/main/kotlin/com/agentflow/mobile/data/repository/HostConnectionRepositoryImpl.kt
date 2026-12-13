@@ -20,6 +20,7 @@ import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.PairingFailedException
 import com.agentflow.mobile.domain.repository.PairingFailureReason
+import com.agentflow.mobile.domain.repository.SessionExpiry
 import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -44,6 +45,7 @@ class HostConnectionRepositoryImpl internal constructor(
     private val scope: CoroutineScope,
     private val clockMs: () -> Long,
     private val json: Json = NetworkModule.provideJson(),
+    private val sessionExpiry: SessionExpiry = SessionExpiry(),
 ) : HostConnectionRepository {
 
     @Inject
@@ -55,6 +57,7 @@ class HostConnectionRepositoryImpl internal constructor(
         apiService: AgentFlowApiService,
         biometricKeys: BiometricKeyProvider,
         json: Json,
+        sessionExpiry: SessionExpiry,
     ) : this(
         store = store,
         activeHostRegistry = activeHostRegistry,
@@ -65,6 +68,7 @@ class HostConnectionRepositoryImpl internal constructor(
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
         clockMs = { System.currentTimeMillis() },
         json = json,
+        sessionExpiry = sessionExpiry,
     )
 
     private val mutableProfiles = MutableStateFlow<List<HostProfile>>(emptyList())
@@ -75,6 +79,12 @@ class HostConnectionRepositoryImpl internal constructor(
     override val vpnState: StateFlow<VpnTransportState> = vpnMonitor.state
 
     init {
+        activeHostRegistry.addUnauthorizedListener { endpoint ->
+            val active = mutableActiveProfile.value ?: return@addUnauthorizedListener
+            if (active.baseUrl == endpoint.baseUrl && activeHostRegistry.snapshot() === endpoint) {
+                sessionExpiry.expire(active)
+            }
+        }
         scope.launch {
             store.profilesFlow.collect { stored ->
                 val active = stored.firstOrNull { it.isActive } ?: stored.firstOrNull()

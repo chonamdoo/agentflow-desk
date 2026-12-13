@@ -403,7 +403,7 @@ fun AgentFlowAppShell(
             lastHost = activeHost
         }
     }
-    LaunchedEffect(activeHost?.id, activeHost?.baseUrl, homeState.authExpired) {
+    LaunchedEffect(activeHost?.id, activeHost?.baseUrl, activeHost?.pairedAtEpochMs, homeState.authExpired) {
         settingsViewModel.resetAccountFailoverForConnectionChange()
         settingsViewModel.syncRealtime(realtimeConnected)
     }
@@ -703,6 +703,7 @@ fun AgentFlowAppShell(
                             homeViewModel.refresh()
                             projectSessionViewModel.refresh()
                         },
+                        onOpenPairing = { push(AppDestination.Pairing) },
                         onBack = ::pop,
                     )
                 }
@@ -948,8 +949,19 @@ fun AgentFlowAppShell(
                     )
                 }
                 entry<AppDestination.BotThread> { key ->
+                    if (activeHost == null || homeState.authExpired) {
+                        LaunchedEffect(key.botId) {
+                            botLiveViewModel.setVisible(key.botId, false)
+                        }
+                        androidx.compose.foundation.layout.Column {
+                            TextButton(::pop) { Text("뒤로") }
+                            if (homeState.authExpired) Text("세션이 만료되었습니다")
+                            TextButton({ push(AppDestination.Pairing) }) { Text("기기 다시 연결") }
+                        }
+                        return@entry
+                    }
                     val bot = snapshot?.bots?.firstOrNull { it.botId == key.botId }
-                    LaunchedEffect(bot?.botId, bot?.activeRunId) {
+                    LaunchedEffect(bot?.botId, bot?.activeRunId, activeHost.id, activeHost.pairedAtEpochMs) {
                         bot?.let { botLiveViewModel.attach(it) }
                     }
                     LaunchedEffect(key.botId, connected) {

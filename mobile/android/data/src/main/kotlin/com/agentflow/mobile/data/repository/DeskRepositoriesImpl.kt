@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiSseClient
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.model.AfExitCode
@@ -25,6 +26,8 @@ import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
 import com.agentflow.mobile.core.network.dto.EstopRequestDto
 import com.agentflow.mobile.core.network.dto.IssueBotTicketRequestDto
 import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
 import com.agentflow.mobile.domain.approval.ApprovalFeedStateStore
@@ -37,13 +40,18 @@ import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.EstopRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.SerializationException
 
@@ -635,34 +643,77 @@ class ApprovalRepositoryImpl @Inject constructor(
     }
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 @Singleton
 class BotStreamRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val sseClient: AgUiSseClient,
+    private val registry: ActiveHostRegistry,
+    private val sessionExpiry: SessionExpiry,
 ) : BotStreamRepository {
 
-    override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = flow {
-        val profile = hostRepository.activeProfile.value
-        if (profile == null) {
-            emit(
-                AgUiStreamSignal.StreamError(
-                    message = "연결된 Desk 호스트가 없습니다. 연결 탭에서 Tailscale 호스트를 연결하세요.",
-                    willRetry = false,
-                ),
-            )
-            return@flow
+    private data class StreamSessionKey(
+        val hostId: String,
+        val baseUrl: String,
+        val pairedAtEpochMs: Long,
+        val agUiTemplate: String,
+        val expired: Boolean,
+    )
+
+    override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> =
+        combine(hostRepository.activeProfile, sessionExpiry.epochs) { profile, _ ->
+            profile?.let {
+                StreamSessionKey(
+                    hostId = it.id,
+                    baseUrl = it.baseUrl,
+                    pairedAtEpochMs = it.pairedAtEpochMs,
+                    agUiTemplate = it.agUiTemplate,
+                    expired = sessionExpiry.isExpired(it),
+                ) to it
+            }
         }
-        val token = hostRepository.activeBearerToken()
-        emitAll(
-            sseClient.streamBot(
-                baseUrl = profile.baseUrl,
-                botId = botId,
-                bearerToken = token,
-                runId = runId,
-                template = profile.agUiTemplate,
-            ),
-        )
-    }
+            .distinctUntilChangedBy { it?.first }
+            .flatMapLatest { pair ->
+                flow {
+                    val (key, profile) = pair ?: run {
+                        emit(
+                            AgUiStreamSignal.StreamError(
+                                message = "연결된 Desk 호스트가 없습니다. 연결 탭에서 Tailscale 호스트를 연결하세요.",
+                                willRetry = false,
+                            ),
+                        )
+                        emit(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.FAILED))
+                        return@flow
+                    }
+                    if (key.expired) {
+                        emit(
+                            AgUiStreamSignal.StreamError(
+                                message = UnauthorizedSessionException().message.orEmpty(),
+                                willRetry = false,
+                            ),
+                        )
+                        emit(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.FAILED))
+                        return@flow
+                    }
+                    val token = hostRepository.activeBearerToken()
+                    val binding = registry.snapshot()?.takeIf { it.baseUrl == profile.baseUrl }?.binding
+                    emitAll(
+                        sseClient.streamBot(
+                            baseUrl = profile.baseUrl,
+                            botId = botId,
+                            bearerToken = token,
+                            runId = runId,
+                            template = profile.agUiTemplate,
+                            configureRequest = { builder ->
+                                if (binding != null) {
+                                    builder.tag(HostBinding::class.java, binding)
+                                }
+                            },
+                            onUnauthorized = { sessionExpiry.expire(profile) },
+                        ),
+                    )
+                }
+            }
 }
 
 @Singleton
@@ -674,6 +725,7 @@ class EstopRepositoryImpl @Inject constructor(
     override suspend fun engage(reason: String): Result<EstopState> = runCatching {
         requireHost()
         val response = apiService.setBotEstop(EstopRequestDto(active = true, reason = reason))
+        if (response.code() == 401) throw UnauthorizedSessionException()
         val body = response.body()
         if (response.isSuccessful && body != null) {
             EstopState(active = body.estop, updatedAtEpochMs = System.currentTimeMillis())
@@ -685,6 +737,7 @@ class EstopRepositoryImpl @Inject constructor(
     override suspend fun requestReleaseChallenge(): Result<BiometricChallenge> = runCatching {
         requireHost()
         val response = apiService.requestEstopReleaseChallenge()
+        if (response.code() == 401) throw UnauthorizedSessionException()
         val body = response.body()?.takeIf { response.isSuccessful && it.biometricChallengeId.isNotBlank() }
         body?.let { BiometricChallenge(it.biometricChallengeId, it.signingPayload) } ?: throw IllegalStateException(
             estopFailure(response.code(), parseApiError(response.errorBody()?.string())?.code, "전체 봇 멈춤 해제 확인을 받지 못했습니다"),
@@ -701,6 +754,7 @@ class EstopRepositoryImpl @Inject constructor(
                 biometricSignature = signature,
             ),
         )
+        if (response.code() == 401) throw UnauthorizedSessionException()
         val body = response.body()
         if (response.isSuccessful && body != null) {
             // The host's answer is the only proof: it reports estop=false once it actually released.
