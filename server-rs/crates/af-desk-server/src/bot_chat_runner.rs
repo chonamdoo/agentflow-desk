@@ -3094,14 +3094,14 @@ impl BotCliTurn {
         subagent_roster: Option<&[ResolvedSubagentSlot]>,
         on_progress: impl FnMut(CliProgressSignal),
     ) -> Result<BotPassOutput, (CliTurnError, TurnExecutionEvidence)> {
-        self.run_pass_output_with_evidence_and_overrides(
+        Box::pin(self.run_pass_output_with_evidence_and_overrides(
             cancel_ctx,
             pass,
             tool_profile,
             subagent_roster,
             (None, None),
             on_progress,
-        )
+        ))
         .await
     }
 
@@ -5703,9 +5703,16 @@ async fn run_pass_with_failover(
     cancel: Option<&mut oneshot::Receiver<()>>,
     req: PassExecRequest<'_>,
 ) -> Result<PassOutputWithFailover, CliTurnError> {
-    run_pass_with_failover_and_evidence(runtime, turn, primary_cli, pool, cancel, req)
-        .await
-        .map_err(|(err, _)| err)
+    Box::pin(run_pass_with_failover_and_evidence(
+        runtime,
+        turn,
+        primary_cli,
+        pool,
+        cancel,
+        req,
+    ))
+    .await
+    .map_err(|(err, _)| err)
 }
 
 async fn run_pass_with_failover_and_evidence(
@@ -6491,7 +6498,7 @@ async fn run_subagent_fanout_and_synthesis(
                     )
                 })?,
             };
-            let outcome = run_single_subagent_task(
+            let outcome = Box::pin(run_single_subagent_task(
                 &rt,
                 &turn_owned,
                 &mut pool_owned,
@@ -6503,7 +6510,7 @@ async fn run_subagent_fanout_and_synthesis(
                     pending_registry: registry,
                 },
                 &mut sub_cancel_rx,
-            )
+            ))
             .await?;
             Ok::<_, CliTurnError>((idx, outcome))
         });
@@ -6582,7 +6589,7 @@ async fn run_subagent_fanout_and_synthesis(
     let display_name = sanitize_progress_display_name(turn.bot["displayName"].as_str());
     let synthesis_label = bot_progress_label(&display_name, "synthesis");
     let synthesis_turn_id = format!("{}:synthesis", turn.base_turn_id());
-    let synth_out = run_pass_with_failover(
+    let synth_out = Box::pin(run_pass_with_failover(
         runtime,
         turn,
         primary_cli,
@@ -6601,7 +6608,7 @@ async fn run_subagent_fanout_and_synthesis(
             pass_context: BotTurnContext::Subagent,
             proactive_from: None,
         },
-    )
+    ))
     .await?;
     merge_activity_events(tool_events, &synth_out.cli_events);
     if let Some(failover_ev) = synth_out.failover_event {
