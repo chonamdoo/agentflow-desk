@@ -1374,17 +1374,27 @@ public struct RoomDetailView: View {
     }
 
     public nonisolated static func resolvedFooterLabel(for room: RoomSummary?) -> String? {
+        let roomId = room?.id.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if let workspace = room?.displayWorkspaceLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
            !workspace.isEmpty,
-           !isRawRoomIdentifier(workspace) {
+           !isRawRoomIdentifier(workspace),
+           !matchesMachineRoomId(workspace, roomId: roomId) {
             return workspace
         }
         if let name = room?.name.trimmingCharacters(in: .whitespacesAndNewlines),
            !name.isEmpty,
-           !isRawRoomIdentifier(name) {
+           !isRawRoomIdentifier(name),
+           !matchesMachineRoomId(name, roomId: roomId) {
             return name
         }
         return nil
+    }
+
+    private nonisolated static func matchesMachineRoomId(_ value: String, roomId: String) -> Bool {
+        guard !roomId.isEmpty else { return false }
+        let lowerValue = value.lowercased()
+        let lowerRoomId = roomId.lowercased()
+        return lowerValue == lowerRoomId && (lowerRoomId.hasPrefix("room_") || lowerRoomId.hasPrefix("room-"))
     }
 
     public nonisolated static func isRawRoomIdentifier(_ value: String) -> Bool {
@@ -1397,6 +1407,12 @@ public struct RoomDetailView: View {
                 return true
             }
             if suffix.count >= 8 && suffix.allSatisfy({ $0.isHexDigit || $0 == "-" }) {
+                return true
+            }
+            let segments = suffix.split(whereSeparator: { $0 == "-" || $0 == "_" })
+            if segments.count >= 2 &&
+               suffix.count >= 8 &&
+               suffix.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) {
                 return true
             }
         }
