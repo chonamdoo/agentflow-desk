@@ -1085,6 +1085,97 @@ async fn zero_side_effects_on_db_tables_and_af_calls_log_and_redaction() {
 }
 
 #[tokio::test]
+async fn brief_rejects_direct_and_nested_mutations_before_any_source_read() {
+    let fixture = FixtureEnv::setup("brief-composition", 0, None);
+    let backend = CountingBackend::wrap(fixture.backend());
+    let server = ReadOnlyBriefMcpServer::start(fixture.bot_id.clone(), backend.clone())
+        .await
+        .expect("start server");
+    server.open();
+
+    let write = json!({"name":"approve","arguments":{"projectId":fixture.p1_id}});
+    let read = json!({"name":TOOL_GET_PROJECT_BRIEF,"arguments":{"projectId":fixture.p1_id}});
+    for (id, request) in [
+        write.clone(),
+        json!({"name":"execute_code","arguments":{"calls":[read,write]}}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = rpc_call(&server, id as u64, "tools/call", request).await;
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+
+    for (index, name) in READONLY_BRIEF_TOOLS.into_iter().enumerate() {
+        let request =
+            json!({"name":name,"arguments":{"projectId":fixture.p1_id,"calls":[read,write]}});
+        let reply = rpc_call(&server, 10 + index as u64, "tools/call", request).await;
+        assert_eq!(
+            parse_error_payload(&reply["result"])["code"],
+            "invalid_arguments"
+        );
+    }
+    assert_eq!(backend.qa_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.inbox_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.af_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(read_counter(&fixture.af_counter), 0);
+    assert!(!fixture.data_dir.join("af-calls.jsonl").exists());
+
+    let reply = rpc_call(&server, 20, "tools/call", read.clone()).await;
+    let sources = &reply["result"]["structuredContent"]["sources"];
+    for name in ["qa", "work", "afCore"] {
+        assert_eq!(sources[name]["status"], "ok");
+    }
+    let calls = read_counter(&fixture.af_counter);
+    assert!(calls > 0);
+    server.close();
+    let denied = rpc_call(&server, 21, "tools/call", read).await;
+    assert_eq!(parse_error_payload(&denied["result"])["code"], "turn_ended");
+    assert_eq!(read_counter(&fixture.af_counter), calls);
+    assert_eq!(backend.qa_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.inbox_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.af_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn slow_af_status_times_out_without_claiming_success_or_retrying_after_turn_close() {
+    let fixture = FixtureEnv::setup("brief-timeout", 0, None);
+    let af_bin = fixture.root.join("fake-af");
+    let started = fixture.root.join("status-started");
+    write_executable(
+        &af_bin,
+        &format!(
+            "#!/bin/sh\nset -eu\n[ \"$1\" = status ] || exit 9\nprintf '1\\n' >> '{}'\nexec sleep 20\n",
+            started.display()
+        ),
+    );
+    write_tools_lock(&fixture.data_dir, &af_bin);
+    let backend = DeskProjectBriefBackend::new(Arc::clone(&fixture.db), fixture.data_dir.clone())
+        .with_af_state_root(fixture.state_root.clone())
+        .with_af_timeout(Duration::from_secs(1));
+    let server = ReadOnlyBriefMcpServer::start(fixture.bot_id.clone(), Arc::new(backend))
+        .await
+        .expect("start server");
+    server.open();
+    let read = json!({"name":TOOL_GET_PROJECT_BRIEF,"arguments":{"projectId":fixture.p1_id}});
+    let reply = tokio::time::timeout(
+        Duration::from_secs(8),
+        rpc_call(&server, 1, "tools/call", read.clone()),
+    )
+    .await
+    .expect("brief should not wait for the sleeping process");
+    let sources = &reply["result"]["structuredContent"]["sources"];
+    assert_eq!(sources["afCore"]["status"], "error");
+    assert_eq!(sources["afCore"]["error"]["code"], "af_timeout");
+    assert_eq!(sources["qa"]["status"], "ok");
+    assert_eq!(sources["work"]["status"], "ok");
+    server.close();
+    let denied = rpc_call(&server, 2, "tools/call", read).await;
+    assert_eq!(parse_error_payload(&denied["result"])["code"], "turn_ended");
+    assert_eq!(read_counter(&started), 1);
+}
+
+#[tokio::test]
 async fn auth_hardening_turn_lifecycle_and_six_call_cap() {
     let fixture = FixtureEnv::setup("hardening", 0, None);
     let server = ReadOnlyBriefMcpServer::start(fixture.bot_id.clone(), fixture.backend())
