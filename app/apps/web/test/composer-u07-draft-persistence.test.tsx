@@ -15,14 +15,14 @@ import {
   purgePersistedComposerDrafts,
   useComposerStore,
 } from "@/stores/composer";
-
-const LEGACY_LOCAL_KEY = "codeden.composer";
 import {
   getComposerDraftAuthEpoch,
   readScopedComposerDrafts,
 } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
+
+const LEGACY_LOCAL_KEY = "codeden.composer";
 
 function makeFileAttachment(id: string, name: string, payload = "hello-u07"): ComposerAttachment {
   return {

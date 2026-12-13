@@ -250,6 +250,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       retryDelay = 500;
       conn().setSeq(next.seq);
       conn().setRunner(next.runner, next.runners);
+      const restartScope = next.afInboxVersion?.serverId ?? next.runner.runnerId ?? null;
+      if (restartScope) {
+        conn().setAccountScope(restartScope);
+      }
       invalidateOtherQueries();
       connect(next.seq);
     } catch {
