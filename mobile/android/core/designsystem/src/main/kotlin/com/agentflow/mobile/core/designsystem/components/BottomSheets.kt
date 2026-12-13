@@ -16,6 +16,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.unit.Velocity
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
@@ -41,7 +42,13 @@ fun AgentFlowModalBottomSheet(
     modifier: Modifier = Modifier,
     sheetState: SheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     sheetGesturesEnabled: Boolean = true,
-    dragHandle: (@Composable () -> Unit)? = { BottomSheetDefaults.DragHandle() },
+    dragHandle: (@Composable () -> Unit)? = {
+        BottomSheetDefaults.DragHandle(
+            width = 38.dp,
+            height = 4.dp,
+            color = AgentFlowTokens.colors.fg4.copy(alpha = 0.65f),
+        )
+    },
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -51,7 +58,7 @@ fun AgentFlowModalBottomSheet(
         sheetState = sheetState,
         sheetGesturesEnabled = sheetGesturesEnabled,
         dragHandle = dragHandle,
-        containerColor = tokens.s3,
+        containerColor = tokens.sheetBg,
         shape = RoundedCornerShape(
             topStart = AgentFlowRadius.sheetTop,
             topEnd = AgentFlowRadius.sheetTop,

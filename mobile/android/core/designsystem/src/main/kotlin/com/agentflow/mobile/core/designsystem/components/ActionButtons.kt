@@ -40,8 +40,8 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
 enum class ButtonPhase { IDLE, SUBMITTING, WAITING_SNAPSHOT }
 
-private val ButtonShape = RoundedCornerShape(AgentFlowRadius.pill)
-private val ButtonPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
+private val ButtonShape = RoundedCornerShape(AgentFlowRadius.lg)
+private val ButtonPadding = PaddingValues(horizontal = 15.dp, vertical = 8.dp)
 
 @Composable
 private fun ButtonLabel(label: String, icon: ImageVector?, tint: Color) {
@@ -83,7 +83,7 @@ fun PrimaryActionButton(
                 scaleX = scale
                 scaleY = scale
             }
-            .heightIn(min = 52.dp),
+            .heightIn(min = 50.dp),
         shape = ButtonShape,
         colors = ButtonDefaults.buttonColors(
             containerColor = tokens.action,
@@ -121,10 +121,10 @@ fun SecondaryActionButton(
                 scaleX = scale
                 scaleY = scale
             }
-            .heightIn(min = 52.dp)
+            .heightIn(min = 50.dp)
             .innerTopHighlight(highlightColor = tokens.hl, shape = ButtonShape),
         shape = ButtonShape,
-        border = BorderStroke(1.dp, tokens.line2),
+        border = BorderStroke(1.dp, tokens.line),
         colors = ButtonDefaults.outlinedButtonColors(
             containerColor = tokens.s2,
             contentColor = tokens.fg,
@@ -160,7 +160,7 @@ fun DangerActionButton(
                 scaleX = scale
                 scaleY = scale
             }
-            .heightIn(min = 52.dp),
+            .heightIn(min = 50.dp),
         shape = ButtonShape,
         border = BorderStroke(1.dp, tokens.failed.copy(alpha = if (enabled) 0.38f else 0.18f)),
         colors = ButtonDefaults.outlinedButtonColors(
@@ -191,7 +191,7 @@ fun PhasedActionButton(
         ButtonPhase.WAITING_SNAPSHOT -> OutlinedButton(
             onClick = {},
             enabled = false,
-            modifier = modifier.heightIn(min = 52.dp),
+            modifier = modifier.heightIn(min = 50.dp),
             shape = ButtonShape,
             border = BorderStroke(1.dp, tokens.line),
             colors = ButtonDefaults.outlinedButtonColors(containerColor = tokens.s1, disabledContentColor = tokens.fg3),
