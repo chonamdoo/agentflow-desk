@@ -706,8 +706,8 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 | 진입 | 바인딩 | 누가 | 인증 | 되는 것 | 안 되는 것 |
 |---|---|---|---|---|---|
 | `local` (주 리스너) | TCP `127.0.0.1:4317` (웹 UI 브라우저는 기동별 `<secret>.localhost:4317` 호스트) | VM 안의 프로세스(CLI, 러너의 MCP, 로컬 데스크톱), 로컬 웹 브라우저 | CLI·데스크톱·MCP는 `Authorization: Bearer <설치 토큰>`; 웹 브라우저는 활성 `<secret>.localhost:4317` 호스트 전용 쿠키(`codeden_token_<port>`) | 전부 | `127.0.0.1`·`localhost`·`[::1]` 및 비활성 `*.localhost`에서의 UI 쿠키 발급·쿠키 인증(`302` 전환 또는 `401`/`403`) |
-| `ssh-attach` (새로, `headlessHost` 전용) | `127.0.0.1:4327` | SSH 포워드로 들어온 데스크톱 클라이언트(Rust + GPUI `experiments/desk-gpui`) | **기기 세션 쿠키**(범위 `desktop:attach`). 설치 토큰은 **거절** | 웹 UI, API, 이벤트 WebSocket, Tailscale 진입 켜기와 페어링 | `/mcp`(404), 러너, `/api/shutdown`, `/api/secrets`, LAN 접속 설정(`PUT /api/network`, 비밀번호), `/api/files`·`/api/directories` |
-| `tailscale-remote` + 모바일 세션 | `127.0.0.1:<임시포트>` ← `tailscale serve` | 폰 네이티브 앱 | bearer 세션(`Host == boundHost`) | 기존 모바일 기능 + QA 요청 조회·승인(§27.2) + 캐시 읽기(`GET /api/updates`·`GET /api/projects/:id/starter-issues`·`GET /api/sessions/:id/items/:itemId/source`, §34·§35·§38) | 기존 거절 목록 + `/api/qa-node/*` + `afdesk_lsp`(§36); `mobile:readonly`는 `GET /api/updates?refresh=1` `403`(§38)·인용 전송/지속 기억 변경 `403`(§34)·LSP/A2UI 권한 동작 `403` |
+| `ssh-attach` (새로, `headlessHost` 전용) | `127.0.0.1:4327` | SSH 포워드로 들어온 데스크톱 클라이언트(Rust + GPUI `experiments/desk-gpui`) | **기기 세션 쿠키**(범위 `desktop:attach`). 설치 토큰은 **거절** | 웹 UI, API, 이벤트 WebSocket, Tailscale 진입 켜기와 페어링 | `/mcp`(404), 러너, `/api/shutdown`, `/api/secrets`, LAN 접속 설정(`PUT /api/network`, 비밀번호), `/api/files`·`/api/directories`, LSP 관리·브리지 전체(`/api/lsp/*`·`afdesk_lsp`, §36) |
+| `tailscale-remote` + 모바일 세션 | `127.0.0.1:<임시포트>` ← `tailscale serve` | 폰 네이티브 앱 | bearer 세션(`Host == boundHost`) | 기존 모바일 기능 + QA 요청 조회·승인(§27.2) + 캐시 읽기(`GET /api/updates`·`GET /api/projects/:id/starter-issues`·`GET /api/sessions/:id/items/:itemId/source`, §34·§35·§38) | 기존 거절 목록 + `/api/qa-node/*` + LSP 관리·브리지 전체(`/api/lsp/*`·`afdesk_lsp`, §36); `mobile:readonly`는 `GET /api/updates?refresh=1` `403`(§38)·인용 전송/지속 기억 변경 `403`(§34)·A2UI 권한 동작 `403` |
 | `tailscale-remote` + `qa:node` 세션 (새로) | 같은 리스너 | Mac의 QA 노드 | bearer 세션(범위 `qa:node`) | `/api/qa-node/*`, `GET /api/health` | 그 밖 전부(WebSocket ticket 포함) |
 | `desk-skills` (옵트인 `--listen-local`) | 루프백 IP 리터럴의 `<포트>`만(비루프백 거절) | Desk 동기화기(`af-skills-sync`) | bearer 토큰: 서버는 `DESK_SKILLS_TOKEN`, 동기화기는 `<home>/skills-sync.json`의 `tokenEnv`가 가리키는 환경 변수. `Host` 루프백, `Origin` 거절, `MCP-Protocol-Version: 2026-07-28`·`Mcp-Method`·`Mcp-Name` 대조 | `server/discover`, `skills/list`, `skills/get`, `resources/read`, `resources/list`, `ping`(읽기 전용) | QA 조회·실행, 게시·삭제, Desk DB, 봇 토큰, 그 밖의 모든 메서드 |
 | `af_skills` (`af skill mcp --pin-manifest`, stdio) | 자식 프로세스 stdio 전용(네트워크 바인딩 0) | Desk 대화형 세션(`Session`)·봇(`Bot`) 프로바이더(`claude`, `codex`, `agy`) | `tools.lock.json`/`AF_BIN` 잠금 `af` + 턴별 `0600` 핀 매니페스트 SHA-256 검증(`O_NOFOLLOW`). `AF_B_OFF=1`·`AfWorker`·`NoTools`·`UnattendedReject`·`af` 부재/구버전/변조 시 미첨부 및 전체 본문 폴백; `AFDESK_B_OFF=1` 시 미첨부 및 세션 선제 자동 스킬 덤프(`#352 F2`) 함께 비활성화(`0 B`, 봇 기존 지시문은 유지) | `skills_list`, `skills_get` (읽기 전용; 필수 스킬은 프롬프트 전체 인라인 유지) | 원장/파일 쓰기, 네트워크, 호스트 스킬 폴더 접근, `AfWorker` 런 번들 우회 |
@@ -1587,9 +1587,9 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **클라이언트 규칙.** `items`에 id가 없거나 `schema`를 모르면 "없음"으로 본다.
 - **ADR-0035 §5 UI 숨김 표지(알림 전용, 기본 `disabled`, `routes: []`).** 연결·실행기가 완성되기 전까지 클라이언트(웹·GPUI·모바일)가 화면에서 가리는 데 쓰는 표지 11종을 `CapabilityId`에 둔다(ADR-0027 `NotBuilt == 0` 래칫 준수): `bots.workflow_handoff_steps`, `bots.workflow_triggers_skills`, `bots.routine_run_once_on_wake`, `automations.extended_guards`, `af.stage_models`, `af.parallel_review`, `af.effort_max`, `af.unverified_start_models`, `sessions.pr_feedback`, `settings.utility_model`, `channels.webhook_bot_wake`. 서버 라우트 동작과 저장 값은 바꾸지 않으며, `bots.routine_run_once_on_wake`가 꺼진 상태에서 웹 새 루틴 편집기의 기본 누락 실행 정책은 `"skip"`이다(기존 저장 루틴의 `"run_once_on_wake"` 값은 보존·유지). `af.unverified_start_models`는 #708(ADR-0035 §5.3) 뒤로 codex 관리 모드 모델 선택만 가린다. claude 모델 선택지는 이 표지와 무관하게 서버 조회 목록을 보인다(§30.7). 이 표지는 코어가 codex 관리 모드 워커의 비용을 관측하고(코어 §16.2 변경), 서버가 §30.7의 `managed_cost_unobserved` 거부를 거두고, 그 경로의 효과 여정이 통과한 뒤에만 `available`이 된다. 그 전에는 `disabled`다.
 - **소유자 승인 확장 기능 표지 (`#797#issuecomment-7665281267`, `NotBuilt == 0` 래칫 준수).** 아래 5종을 `CapabilityId`에 등록하며, 각 구현·검증이 완료되기 전까지 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다:
-  - `sessions.conversation_quote`(CR1, `#997`, §34): 발화자 검색·단건 원문 조회·이번만 인용 경로.
-  - `sessions.approved_recall`(CR2, `#997`, §34): 지속 승인 기억 경로. **`#816`(`#968`)과 `#817`(`#993`, §26.4 오프라인 복원 잠금·묘비 보존 포함)이 모두 해결·`main` 병합·재검증되기 전까지 `available`로 열지 않는다.**
-  - `sessions.starter_issues`(SC1, `#1007`, §35): `GET /api/projects/**/starter-issues` 최소 조회 경로.
+  - `sessions.conversation_quote`(CR1, `#997`, §34): 정적 라우트 게이트(`GET /api/sessions/*/items/*/source`) + 공용 기존 경로 핸들러 조건 게이트(`GET /api/search/transcripts`는 `speaker` 지정 시에만, `POST /api/sessions/:id/messages`는 `quoteRefs` 지정 시에만 `503 capability_unavailable`; 미지정 일반 검색·전송은 그대로 허용).
+  - `sessions.approved_recall`(CR2, `#997`, §34): 정적 라우트 게이트(`/api/recall/memories`·`/api/recall/memories/**`) + 공용 기존 경로 핸들러 조건 게이트(`POST /api/sessions/:id/messages`는 `excludeMemoryIds` 지정 시에만 `503 capability_unavailable`). **`#816`(`#968`)과 `#817`(`#993`, §26.4 오프라인 복원 잠금·묘비 보존 포함)이 모두 해결·`main` 병합·재검증되기 전까지 `available`로 열지 않는다.**
+  - `sessions.starter_issues`(SC1, `#1007`, §35): 정적 라우트 게이트 `GET /api/projects/**/starter-issues` 최소 조회 경로.
   - `lsp.manager`, `lsp.bridge`(LS0, `#1015`, §36): 언어 중립 외부 LSP 수퍼바이저 및 읽기 전용 `afdesk_lsp` 브리지.
 
 ---
@@ -1837,7 +1837,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 이 절은 외부 클라이언트가 프로바이더의 실시간 TODO·자식 작업 스트림 **미지원**, **지원하나 실제 0건 발행**, **구버전 서버 미확인**을 구분하도록 `GET /api/snapshot`의 프로바이더 능력 응답을 확장하는 규칙이다(소유자 승인 `#797#issuecomment-7665281267`, `#815` 선택지 B).
 
 1. **기존 `subagents` 의미 불변.** `runner.providers[].capabilities.subagents`가 뜻하는 도구 실행·권한 가능 여부는 변경하지 않는다. 프로바이더가 보고한 TODO 상태, 실제 자식 실행, 영속 체크리스트를 서로 승격하지 않는다.
-2. **신규 선택 필드.** `GET /api/snapshot`의 `providers[].capabilities`와 `runner.providers[].capabilities`에 선택 불리언 필드 두 개를 추가한다(Rust `live_todo_stream: bool`·`live_subagent_stream: bool`, JSON `camelCase` `liveTodoStream`·`liveSubagentStream`, TS `z.boolean().optional()`):
+2. **신규 선택 필드 (서버 송신 vs 클라이언트 역직렬화 타입 분리).** `GET /api/snapshot`의 `providers[].capabilities`와 `runner.providers[].capabilities`에 불리언 필드 두 개를 추가한다(JSON `camelCase`: `liveTodoStream`·`liveSubagentStream`). 서버 송신(`af-desk-server`)은 non-optional `live_todo_stream: bool`·`live_subagent_stream: bool`로 직렬화하고, 클라이언트 역직렬화는 구버전 서버의 키 부재를 `unknown`으로 구분하기 위해 GPUI(`desk-protocol`) `Option<bool>` + `#[serde(default)]`, Web/TS `z.boolean().optional()`, Android·iOS nullable 불리언(`Boolean?` / `Bool?`)으로 받는다:
 
    | 프로바이더 | 기존 `subagents` | `liveTodoStream` | `liveSubagentStream` |
    |---|---|---|---|
@@ -1851,13 +1851,13 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
    | `capabilities.liveTodoStream` / `liveSubagentStream` | 세션 스냅샷 `items` (`todo_list` / `subagent`) | 외부 클라이언트 판정 |
    |---|---|---|
-   | 필드 부재(`undefined`, 구버전 서버) | 무관 | **구버전 미확인 (`unknown`)** |
+   | 필드 부재(`undefined` / `None` / `null`, 구버전 서버) | 무관 | **구버전 미확인 (`unknown`)** |
    | `false` / `false` (`agy`) | `todo_list` 0건, `subagent` 0건 | **미지원 (`unsupported`)** |
    | `true` / `true` (`claude`·`codex`) | `todo_list` 0건, `subagent` 0건 | **지원 · 미발행/실제 0건 (`supported`, 0 observed)** |
    | `true` / `true` (`claude`·`codex`) | `todo_list` 1건(`todos: []`), `subagent` 0건 | **지원 · 명시적 빈 목록 (`supported`, explicit 0)** |
    | `true` / `true` (`claude`·`codex`) | 관측된 항목 1건 이상 | **지원 · 관측 상태 반영** |
 
-4. **하위 호환 및 층.** Web(non-strict `z.object`), GPUI(`desk-protocol`), Android·iOS(모르는 JSON 키 무시) 모두 신규 선택 필드로 깨지지 않으며 구버전 서버에서는 `undefined`로 폴백한다. 읽기 전용 능력 표기이므로 `af` 원장·중단·게이트·`effective_policy`를 바꾸지 않는다.
+4. **하위 호환 및 층.** Web(non-strict `z.object`), GPUI(`desk-protocol` `Option<bool>` + `#[serde(default)]`), Android·iOS(nullable 불리언·모르는 JSON 키 무시) 모두 신규 필드로 깨지지 않으며 구버전 서버에서는 `undefined`/`None`/`null`로 폴백한다. 읽기 전용 능력 표기이므로 `af` 원장·중단·게이트·`effective_policy`를 바꾸지 않는다.
 
 ---
 
@@ -1888,8 +1888,9 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    - 오프라인·서버 단절·권한 불명 상태에서는 fail-closed로 차단하며 캐시 기반 전송을 금지한다.
 7. **원문 없는 감사 로그.**
    - 식별자(`auditId`, `actor`, `action`, `sourceSessionId`, `sourceItemId`, `memoryId`, `targetSessionId`, `clientMessageId`), 시각(`at`), 결정(`allow` | `deny` | `revoke` | `invalidate`), 사유 코드(`reasonCode`)만 기록한다. 원문·발췌문·토큰을 로그·이슈·푸시 알림에 기록하지 않는다.
-8. **`§28` 기능 표지 분리 및 CR2 차단 조건.**
+8. **`§28` 기능 표지 분리, 정적/조건 게이트 구분 및 CR2 차단 조건.**
    - `sessions.conversation_quote`(CR1)와 `sessions.approved_recall`(CR2) 두 표지로 분리 등록한다(둘 다 기본 `Unavailable(Disabled)`, `NotBuilt == 0` 래칫 준수).
+   - **정적 라우트 게이트 vs 핸들러 조건 게이트 분리 (§28):** 신규 전용 경로(`GET /api/sessions/*/items/*/source` → `sessions.conversation_quote`, `/api/recall/memories`·`/api/recall/memories/**` → `sessions.approved_recall`)만 §28 정적 라우트 게이트에 묶는다. 기존 공용 경로인 `GET /api/search/transcripts`와 `POST /api/sessions/:id/messages`는 정적 라우트 게이트에 묶지 않고 핸들러 조건 게이트로 처리해, `GET /api/search/transcripts`는 `speaker`가 지정된 경우에만 `sessions.conversation_quote`로, `POST /api/sessions/:id/messages`는 `quoteRefs`가 지정된 경우에만 `sessions.conversation_quote`로·`excludeMemoryIds`가 지정된 경우에만 `sessions.approved_recall`로 `503 capability_unavailable`(`capability`·`reason` 포함)를 반환한다(해당 파라미터·필드 미지정 일반 검색·채팅은 비활성 상태에서도 정상 동작).
    - **`#816`(`#968`)과 `#817`(`#993`, §26.4 오프라인 복원 잠금·`bot_memory_tombstones` 철회 우선 보존 포함)이 모두 해결·`main` 병합·재검증되기 전까지 `sessions.approved_recall`(CR2)을 켜지 않는다.**
 9. **모바일 구버전·원격 호환.**
    - `POST /api/sessions/:id/messages`의 `quoteRefs`·`excludeMemoryIds`는 선택 필드로 유지해 구버전 모바일의 일반 전송을 깨지 않는다.
@@ -1918,8 +1919,8 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
            "title": "plain text (control chars stripped, max 140 chars)",
            "reasonKind": "needs_confirmation | failed_work | linked_open",
            "lastActivityAt": "RFC3339",
-           "latestSessionId": "...",
-           "latestSessionTitle": "...",
+           "latestSessionId": "string | null",
+           "latestSessionTitle": "string | null",
            "linkedSessionCount": 1
          }
        ]
@@ -1927,21 +1928,24 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
      ```
    - 읽기 전용 이슈 상세 보기는 기존 단건 엔드포인트(`GET /api/projects/:id/github/issues/:number`)와 분리한다.
 2. **연결·권한·저장소 판정 (Rust 단일 진실).**
-   - `project.archived_at IS NULL`이고 `project.github`가 명시 연결된 저장소만 인정한다(`.git/config` 폴백 제외). `disconnect_project_github` 이후 `project.github == null`이면 과거 SQLite 캐시가 남아 있어도 반드시 `status: "unlinked"`와 빈 목록을 반환한다.
+   - `project.archived_at IS NULL`이고 `project.github`가 명시 연결된 저장소만 인정한다(`.git/config` 폴백 제외). `disconnect_project_github` 이후 `project.github == null`이면 과거 SQLite 캐시가 남아 있어도 반드시 `status: "unlinked"`와 `"items": []`를 반환한다.
    - 1차 연결 원천은 **명시적으로 연결된 세션**(`sessions.project_id == :id`이고 `sessions.issue`가 `(repo, number)` 일치, 합성 `issue.invalid` URL 제외)으로 고정한다. 세션 제목이나 브랜치명의 `#번호` 문자열 추정은 금지한다.
    - 작업 항목 링크(`factory_items` 등)는 **같은 저장소(`repo` 일치)·호출자 권한·명시적 연계가 모두 입증될 때만** 후보에 포함한다.
-   - `github_issues.state == 'open'`이고 `github_issues.synced_at >= github_sync_state.last_sync_at`(직전 성공 동기화 배치에서 확인된 열린 이슈)만 허용한다.
-3. **추천 사유 · 정렬 (Rust 단일 정렬).**
-   - 1순위 `needs_confirmation`: 동일 `session_id`에 열린 확인 요청(`inbox_items.status = 'open'`, `kind IN ('approval','question','spec_approval','setup_change','triage')`).
-   - 2순위 `failed_work`: 동일 `session_id`에 확인된 실패(`inbox_items.kind IN ('run_failed','attach_failed','attach_stalled','conflict','cleanup_failed')` 또는 세션/최근 턴 실패). 이슈가 열려 있다는 이유만으로 실패로 표시하지 않는다.
+   - 개별 이슈 필터: `github_issues.state == 'open'`이고 `github_issues.synced_at >= github_sync_state.last_sync_at`(직전 성공 동기화 배치에서 확인된 열린 이슈)만 후보에 포함한다(이 조건은 프로젝트 전체 `stale` 판정이 아니라 개별 이슈 필터다).
+3. **추천 사유 · 정렬 (Rust 단일 정렬, SQLite `inbox_items` vs `§20.3` 메모리 `af:` 합산 분리).**
+   - 1순위 `needs_confirmation`: 동일 `session_id`에 열린 확인 요청(SQLite `inbox_items.status = 'open'`, `kind IN ('approval','question','spec_approval','setup_change','triage')`).
+   - 2순위 `failed_work`: 아래 두 출처 가운데 하나 이상에 해당하는 열린 확인된 실패(이슈가 열려 있다는 이유만으로 실패로 표시하지 않는다):
+     - **SQLite `inbox_items` 및 세션 상태:** 동일 `session_id`의 `inbox_items.status = 'open'` AND `kind IN ('run_failed','cleanup_failed','conflict')`, 또는 해당 세션·최근 턴의 확인된 실패.
+     - **`§20.3` 서버 메모리 계산 `af:` 항목 (`AfAttachReadView`):** `attach_failed`·`attach_stalled`·sterile-git `conflict`는 `§20.3`에 따라 SQLite `inbox_items`에 저장하지 않으며(`session_id: None`), 서버 메모리 `AfAttachReadView`의 열린 항목을 `(project_id, run/cardKey)`(연결된 세션·`factory_items`의 `af_run`/`cardKey` 대조)로 메모리에서 합산해 반영한다(`AFDESK_B_OFF=1` 시 Class B `attach_failed`·`attach_stalled`는 0건, Class A `conflict`는 유지).
    - 3순위 `linked_open`: 그 밖의 명시 연결 열린 이슈.
    - `(repo, number)` 단위로 중복 병합(더 높은 사유 우선순위·최신 `lastActivityAt`·`linkedSessionCount` 합산) 후 `reasonRank ASC, lastActivityAt DESC, number DESC` 순으로 최대 3건을 반환한다.
 4. **상태·신선도·조회 비용 경계.**
+   - **`status != "ok"` 시 서버 `"items": []` 강제:** `stale`·`sync_failed`·`unlinked`·`never_synced` 어느 경우에도 서버는 반드시 `"items": []`를 반환한다(클라이언트 숨김에만 의존하지 않는다).
    - `unsupported`(`capabilities.schema != 1`, `sessions.starter_issues` 미지원/`unavailable`, 또는 HTTP `404`/`501`/`503 capability_unavailable`): 사용법·예시만 표시하고 폴링하지 않으며 `GET /api/projects/:id/github/issues`로 우회 폴백해 자체 랭킹을 구현하지 않는다.
-   - `sync_failed` / `unlinked` / `never_synced` / HTTP 오류: 오래된 캐시를 노출하지 않고 실제 0건(`ok`, `items: []`)과 명확히 구분해 안내한다.
-   - `stale`(`now - last_sync_at > staleAfterSec`, 기본 `900`초 = 15분, 또는 `synced_at < last_sync_at`): 추천 후보를 숨기고 오래됨만 안내한다(자동 `gh` 동기화 금지, 수동 새로고침 링크만 선택 제공).
-   - `ok` + `items: []`: 예시와 사용법만 표시하며 가짜 이슈나 무관한 최근 열린 이슈로 채우지 않는다.
-   - 조회 비용 상한: 새 대화 진입·프로젝트 전환·명시적 새로고침 시 로컬 SQLite 1회 조회만 허용한다. 목록 `GET` 중 `gh` CLI 서브프로세스 호출 0회, 본문/댓글/대화 발화 조회 0건, 유료 모델 호출 0회, 새 추천 원장/테이블 생성 0개, 주기 폴링 금지.
+   - `sync_failed` / `unlinked` / `never_synced` / HTTP 오류: 오래된 캐시를 노출하지 않고(`"items": []`) 실제 0건(`ok`, `"items": []`)과 명확히 구분해 안내한다.
+   - `stale`(`now - last_sync_at > staleAfterSec`, 기본 `900`초 = 15분; 프로젝트 단위 신선도만 판정하며 개별 이슈의 `synced_at < last_sync_at`은 2항 개별 이슈 필터로만 처리): 서버는 `"items": []`를 반환하고 클라이언트는 오래됨만 안내한다(자동 `gh` 동기화 금지, 수동 새로고침 링크만 선택 제공).
+   - `ok` + `"items": []`: 예시와 사용법만 표시하며 가짜 이슈나 무관한 최근 열린 이슈로 채우지 않는다.
+   - 조회 비용 상한: 새 대화 진입·프로젝트 전환·명시적 새로고침 시 로컬 SQLite 1회 조회(+ 서버 메모리 `AfAttachReadView` 읽기)만 허용한다. 목록 `GET` 중 `gh` CLI 서브프로세스 호출 0회, 본문/댓글/대화 발화 조회 0건, 유료 모델 호출 0회, 새 추천 원장/테이블 생성 0개, 주기 폴링 금지.
 5. **전송 직전 재검증 · 초안/첨부 보호 · 인증 범위.**
    - 카드 클릭은 초안 채우기 또는 읽기 전용 상세 열기만 수행한다(전송·세션 생성·워크트리·승인·기억 생성 **0건**).
    - 초안이 비어 있고 첨부·IME 조합·충돌·전송·복구 중이 아닐 때만 표시·삽입하며, 기존 글·첨부·모델·권한·작업 위치를 보존한다. 이슈 제목은 일반 텍스트로만 렌더링하고(HTML·명령·외부 링크 실행 금지) 질문 초안에는 검증된 번호만 삽입한다.
@@ -2006,8 +2010,8 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 이 절은 Desk 서버와 4개 클라이언트(Web·Mac GPUI·Android·iOS)의 현재 버전 출처, 공식 배포 정보 비교, `mobile:readonly` 권한, 피드 미설정·오류 시 캐시 보존 규칙이다(소유자 승인 `#797#issuecomment-7665281267`, `#1044` 결정 1~4 = `A/A/B/B`). 실제 배포·서명·공증 및 실계정 스토어 검증(`#964`–`#966`)은 별도 범위다.
 
 1. **결정 1 = A (기존 응답 키 유지).**
-   - `GET /api/updates`(`UpdateStatus` 22개 키)와 `GET /api/updates/notes`(`ReleaseNotes`)의 공개 응답 키를 그대로 유지한다(Web·GPUI·기존 E2E 하위 호환).
-   - 조회 실패·오류 시 직전 성공 캐시의 `latest`·`checkedAt`을 보존하고 `error`를 채우며 `updateAvailable = false`로 fail-closed 처리한다.
+   - `GET /api/updates`(`UpdateStatus` 21개 키: TS `UpdateStatus` 19개 + 호환 별칭 `currentVersion`·`available` 2개)와 `GET /api/updates/notes`(`ReleaseNotes`)의 공개 응답 키를 그대로 유지한다(Web·GPUI·기존 E2E 하위 호환).
+   - 조회 실패·오류 시 직전 성공 캐시의 `latest`·`checkedAt`을 보존하고 `error`를 채우며 `updateAvailable = false`(호환 별칭 `available = false` 동기화)로 fail-closed 처리한다.
 2. **결정 2 = A (플랫폼별 공식 출처 구분 + 서버는 로컬/테스트 피드 및 공통 판정).**
    - 원격 Desk 서버 버전(`serverVersion` / `ctx.version`)이나 프로바이더 CLI 버전(`provider-updates.json`)을 기기 앱·웹 번들 버전으로 혼용하지 않는다.
    - 플랫폼별 현재 버전 및 공식 배포 출처:
@@ -2021,7 +2025,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    - 외부/로컬 피드 조회나 `update-check.json` 디스크 쓰기를 유발하는 명시적 새로고침(`GET /api/updates?refresh=1` 등 truthy `refresh`)은 `mobile:readonly`에서 **HTTP `403 forbidden`**으로 거부한다(§7.6).
    - `app.self_update` capability가 `available`이 아닌 한 설치·재시작·롤백 권한을 열지 않으며 임의 외부 URL 다운로드·자동 설치·강제 새로고침을 금지한다.
 4. **결정 4 = B (피드 미설정·오류 시 마지막 성공 시각 보존 및 새 버전 미표시).**
-   - 기존 `update-check.json` 캐시에 이전 `latest`가 남아 있더라도 `AFDESK_UPDATE_CHECK_URL` 미설정 또는 조회 오류 시 `checkedAt`(마지막 성공 시각)을 현재 시각으로 덮어쓰지 않고 보존하며, `error`에 미설정/오류 사유를 기록하고 **`updateAvailable = false`**로 반환한다(새 버전으로 표시 금지).
+   - 기존 `update-check.json` 캐시에 이전 `latest`가 남아 있더라도 `AFDESK_UPDATE_CHECK_URL` 미설정 또는 조회 오류 시 `checkedAt`(마지막 성공 시각)을 현재 시각으로 덮어쓰지 않고 보존하며, `error`에 미설정/오류 사유를 기록하고 **`updateAvailable = false`(호환 별칭 `available = false`)**로 반환한다(새 버전으로 표시 금지).
    - **4플랫폼 공통 판정·표현 불변식:**
      - `(제품, 플랫폼, 채널, 현재 빌드 버전)`이 모두 일치하는 공식 배포 정보만 비교한다. 비-SemVer(`"dev"`, `"unknown"`, 빈 값)·피드 미설정·출처 불명·오프라인·채널 불일치·기기별 미배포 시 `updateAvailable = false`이며 "최신 버전" 또는 "설치 가능"으로 표시하지 않는다.
      - `error != null`이면 직전 캐시가 있어도 오류 상태를 우선 표시하고 설치/적용 버튼을 숨긴다. 진행 중 중복 요청은 차단하고 늦은 응답은 시퀀스/요청 ID로 버린다.
@@ -2040,7 +2044,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 | 3 | `§28` 개정 및 `§35` 신설 (`#1007` SC0·SC1): `GET /api/projects/:id/starter-issues?limit=3` 최소 조회 계약(본문·댓글·발화·`gh` 호출 0건, 신선도 `900s`, Rust 단일 사유·정렬, `sessions.starter_issues` 표지), 1차 명시 연결 세션 기준 + 작업 항목 링크는 같은 저장소·권한·명시 연계 입증 시만 포함, 전송 직전 재검증 및 초안/첨부 보존 규칙을 고정했다 | 빈 대화 화면의 이슈 추천에서 본문 유출·유령 캐시·타 저장소 혼동·초안 덮어쓰기·무단 전송을 차단하기 위함(정형 모델 무변경) | `af-protocol`, `af-desk-db`, `af-desk-server`, Web·GPUI·Android·iOS, `#1008`–`#1013` |
 | 4 | `§7.6`·`§28` 개정, `§36` 신설 및 `ADR-0023` 부분 개정 (`#1015` LS0): 언어별 파서·바이너리 내장 금지(`ADR-0014 §1.2`)와 `af` 불간섭(§7.5)을 유지한 채, 언어 중립 외부 LSP 수퍼바이저 + 삭제 가능 Class B 읽기 전용 브리지(`afdesk_lsp`, `lsp.manager`·`lsp.bridge`, `AFDESK_B_OFF=1`/`AFDESK_LSP_OFF=1`), 기설치 우선·무인 자동 설치 금지·소유자 명시 승인+SHA-256 검증 설치, 유휴·RSS·동시 상한 실측, 1차 `AfWorker` 미첨부(연결 전 `swarm_board_model` 선행 검토)를 고정했다 | Class A 세션 격리 하에서 3프로바이더 균일 LSP 위임이 성립하지 않는 문제를 삭제 가능한 단일 경계로 안전하게 풀기 위함(1차 `AfWorker` 비연결로 정형 모델 무변경; 2차 연결 시 `swarm_board_model` 선행 검토 필수) | `docs/adr/0023-*`, `af-protocol`, `af-desk-server`, `#1016`–`#1018` |
 | 5 | `§26.8` 10항 보강 및 `§37` 신설 (`#1026` AX0 공식 문법 보정안): 공식 A2UI Express(`<a2ui>…</a2ui>`, `surface(...)` 강제 금지, `$/...`·`root = Card(...)`·위치 인자·`action=Event(...)`·중첩 목록·객체 검증) → `af-protocol` 신뢰 컴파일·단일 카탈로그(거부 6종 통일, 코어 v1 17종) → `v1.0` bundled `createSurface`(v0.9.1 3-메시지 강제 금지), 구 기록 읽기 전용 재생 호환(쓰기 0건), 호스트 발행 경로 검증과 독립 서버 DB 일회성 승인 상태 분리(`surfaceTrust` 단독 신뢰 금지)를 고정했다 | 기존·신규 A2UI 표면을 공식 Express 단일 컴파일 경로로 통일하되 구 기록 호환과 모델 출력 권한 우회 차단을 보장하기 위함(정형 모델 무변경) | `af-protocol`, `af-desk-server`, 4클라이언트, `skills/desk/`, `#1026` 하위 패키지 |
-| 6 | `§7.6` 개정 및 `§38` 신설 (`#1044` UP0 `A/A/B/B`): `GET /api/updates` 기존 22개 키 유지(결정 1=A), 4플랫폼 공식 버전·배포 출처 구분 및 서버 로컬/테스트 피드 유지(결정 2=A), `mobile:readonly`의 명시적 `refresh` `403` 거부·캐시 읽기만 허용(결정 3=B), 피드 미설정·오류 시 `checkedAt` 보존·`error` 기록·`updateAvailable = false`(결정 4=B)를 고정했다 | 4플랫폼 버전 혼용·읽기 전용 토큰의 디스크 쓰기 유발·미설정 피드의 거짓 최신/업데이트 표시를 차단하면서 기존 클라이언트 호환을 지키기 위함(정형 모델 무변경) | `af-desk-server`(`providers_secrets.rs`, `auth.rs`), Web(`#1045`), GPUI(`#1046`), Android(`#1047`), iOS(`#1048`) |
+| 6 | `§7.6` 개정 및 `§38` 신설 (`#1044` UP0 `A/A/B/B`): `GET /api/updates` 기존 21개 키(TS `UpdateStatus` 19개 + 호환 별칭 `currentVersion`·`available` 2개) 유지(결정 1=A), 4플랫폼 공식 버전·배포 출처 구분 및 서버 로컬/테스트 피드 유지(결정 2=A), `mobile:readonly`의 명시적 `refresh` `403` 거부·캐시 읽기만 허용(결정 3=B), 피드 미설정·오류 시 `checkedAt` 보존·`error` 기록·`updateAvailable = false`(`available = false` 동기화)(결정 4=B)를 고정했다 | 4플랫폼 버전 혼용·읽기 전용 토큰의 디스크 쓰기 유발·미설정 피드의 거짓 최신/업데이트 표시를 차단하면서 기존 클라이언트 호환을 지키기 위함(정형 모델 무변경) | `af-desk-server`(`providers_secrets.rs`, `auth.rs`), Web(`#1045`), GPUI(`#1046`), Android(`#1047`), iOS(`#1048`) |
 
 ### 2026-12-13, 설계 변경 #955 (계정별 리뷰 정책)
 
