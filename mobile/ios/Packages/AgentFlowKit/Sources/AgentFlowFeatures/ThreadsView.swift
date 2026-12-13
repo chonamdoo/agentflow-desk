@@ -146,7 +146,7 @@ public struct ThreadsView: View {
                                     .foregroundStyle(palette.fg3)
                             }
                             Spacer(minLength: 0)
-                            VStack(alignment: .trailing, spacing: 4) {
+                            VStack(alignment: .trailing, spacing: AgentFlowSpace.u1) {
                                 CardStateBadge(state: bot.cardState)
                                 if bot.pendingApprovals > 0 {
                                     Text("확인 \(bot.pendingApprovals)")
@@ -184,7 +184,7 @@ public struct ThreadsView: View {
                                 bots.send(.clearRoomCreationNotice)
                                 createRoomPresented = true
                             } label: {
-                                HStack(spacing: 4) {
+                                HStack(spacing: AgentFlowSpace.u1) {
                                     Image(systemName: "plus")
                                         .font(.system(size: 11, weight: .semibold))
                                     Text(UserFacingCopy.createRoomTitle)
@@ -213,7 +213,7 @@ public struct ThreadsView: View {
                                 onOpenRoom?(room)
                             } label: {
                                 HStack(spacing: AgentFlowSpace.u3) {
-                                    VStack(alignment: .leading, spacing: 4) {
+                                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                                         Text(room.name)
                                             .font(AgentFlowFont.ui.weight(.semibold))
                                             .foregroundStyle(palette.fg)
@@ -887,7 +887,7 @@ public struct BotLiveRunView: View {
                 }
 
                 DisclosureGroup(isExpanded: $diagnosticsExpanded) {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                         Text("봇 ID: \(botId)").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
                         if let runId {
                             Text("작업 ID: \(runId)").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
@@ -902,7 +902,7 @@ public struct BotLiveRunView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, 4)
+                    .padding(.top, AgentFlowSpace.u1)
                 } label: {
                     Text(UserFacingCopy.diagnosticsSectionTitle)
                         .font(AgentFlowFont.xxs.weight(.semibold))
@@ -1260,7 +1260,7 @@ public struct BotLiveRunView: View {
                             .font(AgentFlowFont.xxxs.weight(.semibold))
                             .foregroundStyle(palette.fg3)
                     }
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, AgentFlowSpace.u1)
                     .accessibilityIdentifier("bot-chat-message-progress-\(message.messageId)")
                 }
                 BotProseCard(
@@ -1480,7 +1480,7 @@ public struct BotLiveRunView: View {
                         Text(item.stateLabelKo)
                             .font(AgentFlowFont.xxxs.weight(.semibold))
                             .foregroundStyle(textColor)
-                            .padding(.horizontal, 8)
+                            .padding(.horizontal, AgentFlowSpace.u2)
                             .padding(.vertical, 3)
                             .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
                             .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: 1))
@@ -1518,7 +1518,7 @@ public struct BotLiveRunView: View {
                         Text(run.status.labelKo)
                             .font(AgentFlowFont.xxxs.weight(.semibold))
                             .foregroundStyle(palette.badgeTextColor(for: run.status.tone, isDark: colorScheme == .dark))
-                            .padding(.horizontal, 8)
+                            .padding(.horizontal, AgentFlowSpace.u2)
                             .padding(.vertical, 3)
                             .background(Capsule(style: .continuous).fill(palette.color(for: run.status.tone).opacity(0.15)))
                     }
@@ -2216,7 +2216,7 @@ public struct ResumableSessionsBanner: View {
                     }
                 }
                 .padding(.horizontal, AgentFlowSpace.u3)
-                .padding(.vertical, 8)
+                .padding(.vertical, AgentFlowSpace.u2)
                 .agentFlowCard(borderColor: palette.needs.opacity(0.36))
             }
         }
@@ -2262,7 +2262,7 @@ public struct PreSendMcpPreviewCard: View {
                             Text(server.status.labelKo)
                                 .font(AgentFlowFont.xxxs.weight(.semibold))
                                 .foregroundStyle(textColor)
-                                .padding(.horizontal, 8)
+                                .padding(.horizontal, AgentFlowSpace.u2)
                                 .padding(.vertical, 2)
                                 .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
                                 .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: 1))

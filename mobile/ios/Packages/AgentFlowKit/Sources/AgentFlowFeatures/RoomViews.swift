@@ -96,7 +96,7 @@ public struct CreateRoomSheetView: View {
                     TextField("예: 릴리스 점검 그룹", text: $name)
                         .font(AgentFlowFont.ui)
                         .foregroundStyle(palette.fg)
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, AgentFlowSpace.u3)
                         .frame(minHeight: 44)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
                         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
@@ -163,7 +163,7 @@ public struct CreateRoomSheetView: View {
                     TextField("그룹에서 다룰 주제나 목표", text: $starterPrompt)
                         .font(AgentFlowFont.ui)
                         .foregroundStyle(palette.fg)
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, AgentFlowSpace.u3)
                         .frame(minHeight: 44)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
                         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
@@ -256,7 +256,7 @@ public struct EditRoomMembersSheetView: View {
                     TextField("그룹 이름", text: $name)
                         .font(AgentFlowFont.ui)
                         .foregroundStyle(palette.fg)
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, AgentFlowSpace.u3)
                         .frame(minHeight: 44)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
                         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
@@ -518,7 +518,7 @@ public struct RoomDetailView: View {
                     }
 
                     if let starterPrompt = room.starterPrompt, !starterPrompt.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                             Text("시작 주제")
                                 .font(AgentFlowFont.xxxs.weight(.bold))
                                 .foregroundStyle(palette.fg4)
@@ -694,7 +694,7 @@ public struct RoomDetailView: View {
                 Text(UserFacingCopy.roomStateLabelKo(room.state))
                     .font(AgentFlowFont.xxxs.weight(.semibold))
                     .foregroundStyle(palette.badgeTextColor(for: tone, isDark: isDark))
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, AgentFlowSpace.u2)
                     .padding(.vertical, 3)
                     .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
                     .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 1))
@@ -730,8 +730,8 @@ public struct RoomDetailView: View {
                                     .foregroundStyle(palette.fg3)
                             }
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
+                        .padding(.horizontal, AgentFlowSpace.u2)
+                        .padding(.vertical, AgentFlowSpace.u1)
                         .background(Capsule(style: .continuous).fill(palette.s2))
                         .overlay(
                             Capsule(style: .continuous)
@@ -949,7 +949,7 @@ public struct RoomDetailView: View {
                 Text(effectiveStatus.labelKo)
                     .font(AgentFlowFont.xxxs.weight(.semibold))
                     .foregroundStyle(palette.badgeTextColor(for: statusTone, isDark: isDark))
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, AgentFlowSpace.u2)
                     .padding(.vertical, 3)
                     .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
                     .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 1))
@@ -1125,7 +1125,7 @@ public struct RoomDetailView: View {
                                 .font(AgentFlowFont.xxs.weight(.semibold))
                                 .foregroundStyle(palette.fg3)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
+                                .padding(.vertical, AgentFlowSpace.u2)
                         }
                         .buttonStyle(.plain)
                         .allowsHitTesting(!isCommitting)

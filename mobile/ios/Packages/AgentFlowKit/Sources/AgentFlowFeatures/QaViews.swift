@@ -158,7 +158,7 @@ public struct QaRequestListView: View {
                                             KindTag("승인 대기")
                                         }
                                     }
-                                    HStack(spacing: 8) {
+                                    HStack(spacing: AgentFlowSpace.u2) {
                                         QaVerdictBadge(status: request.overallVerdict)
                                         Text(request.suiteId)
                                             .font(AgentFlowFont.monoXxs)
@@ -749,7 +749,7 @@ public struct QaBindingChainRowView: View {
                                 .foregroundStyle(link.status == .missing ? palette.fg4 : palette.fg2)
                                 .lineLimit(1)
                         }
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, AgentFlowSpace.u2)
                         .padding(.vertical, 6)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(tint.opacity(0.11)))
                         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 1))
@@ -792,7 +792,7 @@ private struct QaDenyNotice: View {
             Image(systemName: icon)
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(palette.failed)
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                 Text(title)
                     .font(AgentFlowFont.xxs.weight(.bold))
                     .foregroundStyle(palette.fg)
@@ -851,7 +851,7 @@ private struct QaArtifactCardView: View {
                         .padding(6)
                         .frame(width: 92, height: 164, alignment: .topLeading)
                 case .failed(let message):
-                    VStack(spacing: 4) {
+                    VStack(spacing: AgentFlowSpace.u1) {
                         Image(systemName: "exclamationmark.triangle").foregroundStyle(palette.failed)
                         Text(message)
                             .font(AgentFlowFont.xxxs)
@@ -929,7 +929,7 @@ public struct QaNodesSummaryCard: View {
                             .foregroundStyle(palette.badgeTextColor(for: node.online ? .done : .idle, isDark: isDark))
                     }
                     if !node.simulators.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                             ForEach(node.simulators) { sim in
                                 HStack(spacing: 6) {
                                     KindTag(sim.platformDisplayName)
