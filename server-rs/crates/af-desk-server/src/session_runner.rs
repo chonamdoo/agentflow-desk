@@ -7609,7 +7609,7 @@ pub fn spawn_session_turn_with_provenance(
                         || (!reseed_session_check.is_af_bound()
                             && epoch_now != authorized_estop_epoch);
                     let (scope_paused, project_paused) =
-                        crate::policy_shadow::resolve_unattended_automation_stop_flags(
+                        crate::policy_shadow::resolve_unattended_automation_retry_stop_flags(
                             d,
                             &reseed_data_dir,
                             &reseed_session_check,
@@ -8768,7 +8768,7 @@ async fn maybe_schedule_usage_limit_auto_retry(
             let (estop_now, _, epoch_now) = d.get_estop_state()?;
             let estop_fenced = estop_now || (!af_bound && epoch_now != scheduled_estop_epoch);
             let (scope_paused, project_paused) =
-                crate::policy_shadow::resolve_unattended_automation_stop_flags(
+                crate::policy_shadow::resolve_unattended_automation_retry_stop_flags(
                     d,
                     &retry_data_dir,
                     &current,

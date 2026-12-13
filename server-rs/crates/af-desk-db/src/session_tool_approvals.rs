@@ -478,6 +478,40 @@ impl DeskDb {
         Ok(updated)
     }
 
+    pub fn expire_unconsumed_session_tool_approval(
+        &self,
+        approval_id: &str,
+        reason: &str,
+        now_rfc3339: &str,
+    ) -> Result<Option<SessionToolApprovalRecord>, DbError> {
+        let approval_id = approval_id.trim();
+        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        self.touch_access_time();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE session_tool_approvals \
+             SET status = ?1, decision = ?2, decision_reason = ?3, \
+                 decided_by = 'system:stop', decided_at = ?4 \
+             WHERE approval_id = ?5 AND status IN (?6, ?7) AND consumed_at IS NULL",
+            params![
+                TOOL_APPROVAL_STATUS_EXPIRED,
+                TOOL_APPROVAL_DECISION_DENY,
+                reason.trim(),
+                now_rfc3339,
+                approval_id,
+                TOOL_APPROVAL_STATUS_PENDING,
+                TOOL_APPROVAL_STATUS_APPROVED,
+            ],
+        )?;
+        let updated = if changed == 1 {
+            select_by_id(&tx, approval_id)?
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(updated)
+    }
+
     pub fn expire_pending_session_tool_approvals_for_turn(
         &self,
         session_id: &str,
@@ -544,11 +578,13 @@ impl DeskDb {
         let mut candidates = Vec::new();
         {
             let mut stmt = tx.prepare(
-                "SELECT approval_id, session_id FROM session_tool_approvals WHERE status = ?1",
+                "SELECT approval_id, session_id FROM session_tool_approvals \
+                 WHERE status IN (?1, ?2) AND consumed_at IS NULL",
             )?;
-            let rows = stmt.query_map([TOOL_APPROVAL_STATUS_PENDING], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
+            let rows = stmt.query_map(
+                params![TOOL_APPROVAL_STATUS_PENDING, TOOL_APPROVAL_STATUS_APPROVED],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )?;
             for item in rows {
                 candidates.push(item?);
             }
@@ -565,7 +601,7 @@ impl DeskDb {
                 "UPDATE session_tool_approvals \
                  SET status = ?1, decision = ?2, decision_reason = ?3, \
                      decided_by = 'system:stop', decided_at = ?4 \
-                 WHERE approval_id = ?5 AND status = ?6",
+                 WHERE approval_id = ?5 AND status IN (?6, ?7) AND consumed_at IS NULL",
                 params![
                     TOOL_APPROVAL_STATUS_EXPIRED,
                     TOOL_APPROVAL_DECISION_DENY,
@@ -573,6 +609,7 @@ impl DeskDb {
                     now_rfc3339,
                     aid,
                     TOOL_APPROVAL_STATUS_PENDING,
+                    TOOL_APPROVAL_STATUS_APPROVED,
                 ],
             )?;
             if changed == 1

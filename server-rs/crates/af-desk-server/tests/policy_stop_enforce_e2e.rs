@@ -1234,15 +1234,28 @@ mod c19_estop_hold_resume {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use af_desk_db::bot_approvals::AttachPendingApprovalMetaInput;
+    use af_desk_db::connectors::{CreateOutboundSendApprovalInput, OutboundSendPreviewData};
+    use af_desk_db::write::AutomationRunSpec;
     use af_desk_db::write::now_millis;
     use af_desk_db::write_bots::ConsumeBotApprovalInput;
     use af_desk_db::{
-        CreateSessionToolApprovalInput, DeskDb, TOOL_APPROVAL_STATUS_EXPIRED,
-        ToolApprovalRiskLevel, compute_tool_action_hash,
+        ConsumeSessionToolApprovalInput, CreateSessionToolApprovalInput,
+        DecideSessionToolApprovalInput, DeskDb, TOOL_APPROVAL_DECISION_APPROVE,
+        TOOL_APPROVAL_STATUS_APPROVED, TOOL_APPROVAL_STATUS_EXPIRED, ToolApprovalRiskLevel,
+        compute_tool_action_hash,
     };
     use af_desk_server::config::{Config, HostMode};
+    use af_desk_server::policy_shadow::{
+        TurnProvenance, resolve_unattended_automation_retry_stop_flags,
+        resolve_unattended_automation_stop_flags,
+    };
     use af_desk_server::schedule::{RoutineSchedulerState, collect_due_routine_slots};
     use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals};
+    use af_desk_server::tool_approvals::{
+        LiveToolApprovalInput, ToolApprovalVerdict, TurnToolApprovalContext,
+    };
+    use af_policy::ElevationGrant;
     use http::StatusCode;
     use http_body_util::{BodyExt, Full};
     use hyper::Request;
@@ -1575,6 +1588,53 @@ mod c19_estop_hold_resume {
             .to_string();
         let payload_sha = approval["payloadSha256"].as_str().expect("sha").to_string();
         let policy_epoch = approval["policyEpoch"].as_i64().expect("epoch");
+        db.attach_pending_approval_meta(&AttachPendingApprovalMetaInput {
+            approval_id: &approval_id,
+            bot_id: &bot_id,
+            run_id: &run_id,
+            action_id: "step-1",
+            action_class: "write_external",
+            payload_sha256: &payload_sha,
+            policy_epoch,
+            tool_name: Some("write_external"),
+            target: Some("ext-target"),
+            question_options: &[],
+            prompt: Some("approve external write"),
+        })
+        .expect("attach pending action");
+
+        let conn_rec = db
+            .upsert_connector(&json!({
+                "id": "conn-c19-estop",
+                "kind": "slack",
+                "label": "c19-slack",
+                "transportMode": "webhook"
+            }))
+            .expect("upsert connector");
+        let conn_id = conn_rec["id"].as_str().expect("conn id").to_string();
+        db.upsert_bot_channel_binding(&bot_id, &conn_id, "send_with_approval", true, &json!({}))
+            .expect("bind bot channel");
+        let (outbound_rec, _) = db
+            .create_outbound_send_approval(&CreateOutboundSendApprovalInput {
+                bot_id: bot_id.clone(),
+                run_id: run_id.clone(),
+                action_id: Some("send-step-1".to_string()),
+                action_class: "send".to_string(),
+                preview: OutboundSendPreviewData {
+                    connector_id: conn_id,
+                    kind: "slack".to_string(),
+                    account_label: "c19-slack".to_string(),
+                    recipients_or_target: vec!["#ops".to_string()],
+                    subject: None,
+                    body_preview: "hello from c19".to_string(),
+                    attachment_count: 0,
+                    attachment_sha256s: Vec::new(),
+                    thread_id: None,
+                },
+                ttl_ms: Some(300_000),
+            })
+            .expect("create outbound approval");
+        assert_eq!(outbound_rec.send_status, "pending");
 
         let (sess, _) = db
             .create_session(&json!({
@@ -1605,6 +1665,40 @@ mod c19_estop_hold_resume {
             expires_at: &(now_utc + chrono::Duration::minutes(5)).to_rfc3339(),
         })
         .expect("create tool approval");
+        let approved_hash = compute_tool_action_hash(
+            &sess.id,
+            "turn-1",
+            "claude",
+            "req-2",
+            "Edit",
+            &json!({ "file_path": "a.rs" }),
+        );
+        db.create_session_tool_approval(&CreateSessionToolApprovalInput {
+            approval_id: "tapp-c19-approved",
+            session_id: &sess.id,
+            turn_id: "turn-1",
+            provider: "claude",
+            request_id: "req-2",
+            tool_name: "Edit",
+            tool_input: &json!({ "file_path": "a.rs" }),
+            risk_level: ToolApprovalRiskLevel::Medium,
+            action_hash: &approved_hash,
+            created_at: &now_utc.to_rfc3339(),
+            expires_at: &(now_utc + chrono::Duration::minutes(5)).to_rfc3339(),
+        })
+        .expect("create approved tool approval");
+        let pre_approved = db
+            .decide_session_tool_approval(&DecideSessionToolApprovalInput {
+                approval_id: "tapp-c19-approved",
+                expected_session_id: Some(&sess.id),
+                action_hash: &approved_hash,
+                decision: TOOL_APPROVAL_DECISION_APPROVE,
+                decision_reason: Some("ok before estop"),
+                decided_by: "desktop_owner:local-human",
+                now_rfc3339: &now_utc.to_rfc3339(),
+            })
+            .expect("approve before estop");
+        assert_eq!(pre_approved.status, TOOL_APPROVAL_STATUS_APPROVED);
 
         let (project, _) = db
             .create_project(&json!({
@@ -1644,6 +1738,29 @@ mod c19_estop_hold_resume {
             .expect("get tapp")
             .expect("tapp exists");
         assert_eq!(tapp_after.status, TOOL_APPROVAL_STATUS_EXPIRED);
+        let tapp_approved_after = db
+            .get_session_tool_approval("tapp-c19-approved")
+            .expect("get approved tapp")
+            .expect("approved tapp exists");
+        assert_eq!(tapp_approved_after.status, TOOL_APPROVAL_STATUS_EXPIRED);
+        assert!(tapp_approved_after.consumed_at.is_none());
+
+        let pending_action_status: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT status FROM bot_pending_actions WHERE approval_id = ?1",
+                    [&approval_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("query bot_pending_actions");
+        assert_eq!(pending_action_status, "denied");
+
+        let outbound_after = db
+            .load_outbound_send_approval(&outbound_rec.approval_id)
+            .expect("load outbound")
+            .expect("outbound exists");
+        assert_eq!(outbound_after.send_status, "rejected");
 
         let (st_tapp, tapp_err) = srv
             .owner(
@@ -1754,6 +1871,21 @@ mod c19_estop_hold_resume {
         assert!(
             stale_consume.is_err(),
             "pre-estop bot approval must not be consumable after estop release: {stale_consume:?}"
+        );
+        let stale_tool_consume = db2
+            .consume_approved_session_tool_action(&ConsumeSessionToolApprovalInput {
+                approval_id: "tapp-c19-approved",
+                session_id: &sess.id,
+                turn_id: "turn-1",
+                provider: "claude",
+                request_id: "req-2",
+                action_hash: &approved_hash,
+                now_rfc3339: &chrono::Utc::now().to_rfc3339(),
+            })
+            .expect("consume pre-estop approved tool action");
+        assert!(
+            !stale_tool_consume,
+            "unconsumed approved session tool approval voided by estop must not be consumable after estop release"
         );
 
         drop(db2);
@@ -1973,6 +2105,237 @@ mod c19_estop_hold_resume {
 
         drop(db2);
         srv2.stop().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn c19_estop_on_off_fences_live_tool_approval_and_expires_unconsumed_approved_row() {
+        let root = temp_dir("tool-approval-epoch");
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+        let srv = RunningServer::start_in(&root, "tapp-epoch", HostMode::Normal).await;
+        let db = srv.db();
+        let (sess, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "cwd": repo_dir.to_string_lossy(),
+            }))
+            .expect("create session");
+
+        let ctx = TurnToolApprovalContext {
+            broker: Arc::clone(&srv.state.batch3_state.tool_approvals),
+            db: Arc::clone(&db),
+            realtime: Arc::clone(&srv.state.batch4_state),
+            session_id: sess.id.clone(),
+            turn_id: "turn-epoch".to_string(),
+            provider: "claude".to_string(),
+            cwd: Some(repo_dir.clone()),
+        };
+        let tool_input = json!({ "file_path": "src/main.rs" });
+        let req_task = tokio::spawn({
+            let ctx = ctx.clone();
+            let tool_input = tool_input.clone();
+            async move {
+                ctx.request_approval(
+                    LiveToolApprovalInput {
+                        request_id: "req-epoch-1",
+                        tool_name: "Edit",
+                        acp_kind: None,
+                        tool_input: &tool_input,
+                    },
+                    None,
+                )
+                .await
+            }
+        });
+
+        let created = loop {
+            let now_rfc = chrono::Utc::now().to_rfc3339();
+            let rows = db
+                .list_session_tool_approvals(Some(&sess.id), Some("pending"), &now_rfc)
+                .expect("list pending");
+            if let Some(rec) = rows.into_iter().next() {
+                break rec;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+
+        let approved = db
+            .decide_session_tool_approval(&DecideSessionToolApprovalInput {
+                approval_id: &created.approval_id,
+                expected_session_id: Some(&sess.id),
+                action_hash: &created.action_hash,
+                decision: TOOL_APPROVAL_DECISION_APPROVE,
+                decision_reason: Some("approved right before estop blink"),
+                decided_by: "desktop_owner:local-human",
+                now_rfc3339: &chrono::Utc::now().to_rfc3339(),
+            })
+            .expect("approve in db");
+        assert_eq!(approved.status, TOOL_APPROVAL_STATUS_APPROVED);
+
+        db.set_estop(true).expect("estop on");
+        db.set_estop(false).expect("estop off");
+        srv.state
+            .batch3_state
+            .tool_approvals
+            .notify_decided(&created.approval_id);
+
+        let verdict = req_task.await.expect("join request_approval");
+        assert_eq!(
+            verdict,
+            ToolApprovalVerdict::Cancelled,
+            "estop ON->OFF epoch advance before consume must cancel tool execution"
+        );
+
+        let after = db
+            .get_session_tool_approval(&created.approval_id)
+            .expect("get after")
+            .expect("exists");
+        assert_eq!(after.status, TOOL_APPROVAL_STATUS_EXPIRED);
+        assert!(after.consumed_at.is_none());
+
+        drop(db);
+        srv.stop().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn c19_global_pause_and_null_project_automation_stop_flags() {
+        let root = temp_dir("auto-stop-flags");
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+        let srv = RunningServer::start_in(&root, "auto-flags", HostMode::Normal).await;
+        let db = srv.db();
+        let data_dir = root.join("data");
+        let (proj, _) = db
+            .create_project(&json!({
+                "name": "flags-proj",
+                "path": repo_dir.to_string_lossy(),
+            }))
+            .expect("create project");
+        let auto = db
+            .create_automation(&json!({
+                "name": "Flags Auto",
+                "enabled": true,
+                "trigger": { "type": "schedule", "cron": "0 * * * *" },
+                "action": { "type": "start_session", "provider": "claude", "prompt": "check" },
+                "target": { "type": "project", "projectId": proj.id }
+            }))
+            .expect("create automation");
+
+        let (sched_sess, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "cwd": repo_dir.to_string_lossy(),
+            }))
+            .expect("create sched session");
+        assert!(sched_sess.project_id.is_none());
+        db.create_automation_run_with_details(AutomationRunSpec {
+            automation_id: &auto.id,
+            project_id: None,
+            triggered_by: "schedule",
+            status: "running",
+            session_id: Some(&sched_sess.id),
+            skip_reason: None,
+            work_key_override: None,
+        })
+        .expect("create sched run");
+
+        let (manual_sess, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "cwd": repo_dir.to_string_lossy(),
+                "projectId": proj.id,
+            }))
+            .expect("create manual session");
+        db.create_automation_run_with_details(AutomationRunSpec {
+            automation_id: &auto.id,
+            project_id: Some(&proj.id),
+            triggered_by: "manual",
+            status: "running",
+            session_id: Some(&manual_sess.id),
+            skip_reason: None,
+            work_key_override: None,
+        })
+        .expect("create manual run");
+
+        let unattended = TurnProvenance::unattended(ElevationGrant::Absent);
+        assert_eq!(
+            resolve_unattended_automation_stop_flags(&db, &data_dir, &sched_sess, unattended),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_unattended_automation_retry_stop_flags(
+                &db,
+                &data_dir,
+                &manual_sess,
+                unattended
+            ),
+            (false, false)
+        );
+
+        let (st_gp, _) = srv
+            .owner(
+                "POST",
+                &format!("/api/automations/{}/pause", auto.id),
+                Some(&json!({})),
+            )
+            .await;
+        assert_eq!(st_gp, StatusCode::OK);
+
+        assert_eq!(
+            resolve_unattended_automation_stop_flags(&db, &data_dir, &sched_sess, unattended),
+            (true, false),
+            "globally paused automation must block scheduled unattended turn"
+        );
+        assert_eq!(
+            resolve_unattended_automation_stop_flags(&db, &data_dir, &manual_sess, unattended),
+            (false, false),
+            "manual run remains allowed under _global pause per CONTRACTS 30.3"
+        );
+        assert_eq!(
+            resolve_unattended_automation_retry_stop_flags(
+                &db,
+                &data_dir,
+                &manual_sess,
+                unattended
+            ),
+            (true, false),
+            "automatic retry must be blocked under _global pause"
+        );
+
+        let (st_gr, _) = srv
+            .owner(
+                "POST",
+                &format!("/api/automations/{}/resume", auto.id),
+                Some(&json!({})),
+            )
+            .await;
+        assert_eq!(st_gr, StatusCode::OK);
+
+        let (st_pp, _) = srv
+            .owner(
+                "POST",
+                &format!("/api/automations/{}/pause", auto.id),
+                Some(&json!({ "projectId": proj.id })),
+            )
+            .await;
+        assert_eq!(st_pp, StatusCode::OK);
+
+        assert_eq!(
+            resolve_unattended_automation_stop_flags(&db, &data_dir, &sched_sess, unattended),
+            (false, true),
+            "session with project_id=None must resolve effective project_id from automation target"
+        );
+        assert_eq!(
+            resolve_unattended_automation_retry_stop_flags(&db, &data_dir, &sched_sess, unattended),
+            (false, true)
+        );
+
+        drop(db);
+        srv.stop().await;
         let _ = fs::remove_dir_all(&root);
     }
 }

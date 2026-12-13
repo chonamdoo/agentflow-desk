@@ -263,7 +263,8 @@ impl TurnToolApprovalContext {
             created_at.clone(),
             expires_at.clone(),
         );
-        let created = match run_db(&self.db, move |d| {
+        let (created, created_estop_epoch) = match run_db(&self.db, move |d| {
+            let (_, _, created_estop_epoch) = d.get_estop_state()?;
             let rec = d.create_session_tool_approval(&CreateSessionToolApprovalInput {
                 approval_id: &aid_c,
                 session_id: &sid_c,
@@ -279,11 +280,11 @@ impl TurnToolApprovalContext {
             })?;
             let payload = approval_requested_event_payload(&rec);
             d.append_event(Some(&sid_c), "session.tool_approval.requested", &payload)?;
-            Ok(rec)
+            Ok((rec, created_estop_epoch))
         })
         .await
         {
-            Ok(rec) => rec,
+            Ok(pair) => pair,
             Err(_) => {
                 self.broker.remove_waiter(&approval_id);
                 return ToolApprovalVerdict::Deny {
@@ -337,15 +338,13 @@ impl TurnToolApprovalContext {
                 .get_session(&sid_stop)
                 .map(|s| s.is_af_bound())
                 .unwrap_or(false);
-            if af_bound {
-                return Ok(false);
-            }
-            Ok(crate::policy_shadow::read_estop_fail_closed(d))
+            let (estop_now, _, epoch_now) = d.get_estop_state()?;
+            Ok(estop_now || (!af_bound && epoch_now != created_estop_epoch))
         })
         .await
         .unwrap_or(true);
         if estop_blocked {
-            self.expire_and_notify(&created.approval_id, "estop_active")
+            self.expire_unconsumed_and_notify(&created.approval_id, "estop_active")
                 .await;
             return ToolApprovalVerdict::Cancelled;
         }
@@ -409,6 +408,25 @@ impl TurnToolApprovalContext {
         let now_rfc = Utc::now().to_rfc3339();
         let expired = run_db(&self.db, move |d| {
             let rec = d.expire_session_tool_approval(&aid, &reason_owned, &now_rfc)?;
+            if let Some(ref updated) = rec {
+                let payload = approval_resolved_event_payload(updated);
+                d.append_event(Some(&sid), "session.tool_approval.resolved", &payload)?;
+            }
+            Ok(rec.is_some())
+        })
+        .await;
+        if matches!(expired, Ok(true)) {
+            sync_db_events_and_notify(&self.db, &self.realtime).await;
+        }
+    }
+
+    async fn expire_unconsumed_and_notify(&self, approval_id: &str, reason: &str) {
+        let aid = approval_id.to_string();
+        let reason_owned = reason.to_string();
+        let sid = self.session_id.clone();
+        let now_rfc = Utc::now().to_rfc3339();
+        let expired = run_db(&self.db, move |d| {
+            let rec = d.expire_unconsumed_session_tool_approval(&aid, &reason_owned, &now_rfc)?;
             if let Some(ref updated) = rec {
                 let payload = approval_resolved_event_payload(updated);
                 d.append_event(Some(&sid), "session.tool_approval.resolved", &payload)?;

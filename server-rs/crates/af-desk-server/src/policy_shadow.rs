@@ -1919,19 +1919,75 @@ pub fn resolve_unattended_automation_stop_flags(
     session: &SessionRecord,
     provenance: TurnProvenance,
 ) -> (bool, bool) {
+    resolve_unattended_automation_stop_flags_inner(db, data_dir, session, provenance, false)
+}
+
+pub fn resolve_unattended_automation_retry_stop_flags(
+    db: &DeskDb,
+    data_dir: &Path,
+    session: &SessionRecord,
+    provenance: TurnProvenance,
+) -> (bool, bool) {
+    resolve_unattended_automation_stop_flags_inner(db, data_dir, session, provenance, true)
+}
+
+fn resolve_unattended_automation_stop_flags_inner(
+    db: &DeskDb,
+    data_dir: &Path,
+    session: &SessionRecord,
+    provenance: TurnProvenance,
+    is_auto_retry: bool,
+) -> (bool, bool) {
     if provenance.attended {
         return (false, false);
     }
-    let Some(auto_id) = automation_id_for_session_on_db(db, session) else {
-        return (false, false);
+    let started_by_auto_id = session
+        .started_by
+        .get("automationId")
+        .or_else(|| session.started_by.get("automation_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let (auto_id, is_manual_run) = match db.find_automation_run_for_session(&session.id) {
+        Ok(Some((run_auto_id, triggered_by))) => (
+            started_by_auto_id.unwrap_or(run_auto_id),
+            triggered_by.eq_ignore_ascii_case("manual"),
+        ),
+        Ok(None) => match started_by_auto_id {
+            Some(id) => (id, false),
+            None => return (false, false),
+        },
+        Err(_) => return (true, false),
     };
     let settings = read_settings_json(data_dir);
-    let scope_paused = read_automations_globally_paused(&settings);
-    let project_paused = match session.project_id.as_deref() {
+    let auto_global_paused = if is_auto_retry || !is_manual_run {
+        db.is_automation_paused(&auto_id, None).unwrap_or(true)
+    } else {
+        false
+    };
+    let scope_paused = read_automations_globally_paused(&settings) || auto_global_paused;
+    let project_paused = match session
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(pid) => db
             .is_automation_project_paused(&auto_id, pid)
             .unwrap_or(true),
-        None => false,
+        None => match db.get_automation(&auto_id) {
+            Ok(auto) => {
+                match crate::automation_engine::resolve_effective_project_id(db, &auto, None) {
+                    Some(pid) => db
+                        .is_automation_project_paused(&auto_id, &pid)
+                        .unwrap_or(true),
+                    None => false,
+                }
+            }
+            Err(DbError::NotFound { .. }) => false,
+            Err(_) => true,
+        },
     };
     (scope_paused, project_paused)
 }
