@@ -1,6 +1,6 @@
 import { type CompiledPageBundle, PAGE_COMPILER_VERSION } from "@codeden/contracts/bots";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -511,10 +511,11 @@ describe("page preview dual-clock expiry monitor and hook", () => {
 
     await act(async () => {
       resolveFetch(makePageResponse(makeBundle(), 1_700_000_000_000, null));
-      await Promise.resolve();
     });
 
-    expect(result.current.loading).toBe(false);
+    await waitFor(() => {
+      expect(result.current.loading).toBe(false);
+    });
     expect(result.current.bundle?.pageId).toBe("page-exp-1");
     expect(result.current.error).toBeUndefined();
     unmount();
@@ -551,7 +552,7 @@ describe("page preview dual-clock expiry monitor and hook", () => {
 
     await act(async () => {
       resolveFetch(makePageResponse(makeBundle(), 1_700_000_000_000, null));
-      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 10));
     });
     expect(result.current.loading).toBe(false);
     expect(result.current.bundle).toBeNull();
