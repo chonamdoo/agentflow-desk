@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { CardStateGlyph, cardStateBadgeClass } from "./af-card-list";
 import { AfRunReviewersView } from "./af-review-panel";
+import { resolveAuthoritativeRunState } from "./af-run-truth";
 
 type AfRunPanelTab = "overview" | "qa";
 
@@ -28,6 +29,7 @@ export function AfRunPanel({
   const [activeTab, setActiveTab] = useState<AfRunPanelTab>(initialTab);
   if (!run) return null;
 
+  const authState = resolveAuthoritativeRunState(run);
   const effectiveProjectId = projectId ?? run.project ?? "";
   const attempt = run.attempt;
   const lock = run.lock;
@@ -39,7 +41,12 @@ export function AfRunPanel({
   const hasDiagnostics = Boolean(attempt || lock || run.scope?.grade || run.scope?.containment);
 
   return (
-    <div data-testid="af-run-panel" className="authority space-y-4 p-4">
+    <div
+      data-testid="af-run-panel"
+      data-state={authState.displayState}
+      data-run-done={authState.runDoneConfirmed ? "true" : "false"}
+      className="authority space-y-4 p-4"
+    >
       <div className="flex items-center justify-between border-b border-[var(--line)] pb-3">
         <div className="flex flex-wrap items-center gap-2">
           <span className="ah mb-0">
@@ -48,13 +55,14 @@ export function AfRunPanel({
           </span>
           <span className="font-mono text-sm font-semibold text-[var(--fg)]">Run {run.run}</span>
           <span
+            data-testid="af-run-panel-state"
             className={cn(
               "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-2xs font-medium uppercase tracking-[0.02em]",
-              cardStateBadgeClass(run.card_state),
+              cardStateBadgeClass(authState.displayState),
             )}
           >
-            <CardStateGlyph state={run.card_state} />
-            {run.card_state}
+            <CardStateGlyph state={authState.displayState} />
+            {authState.displayState}
           </span>
           {run.desired && (
             <span className="chip t-3xs py-0.5 font-mono">desired: {run.desired}</span>
@@ -64,6 +72,16 @@ export function AfRunPanel({
           <X className="size-4" />
         </Button>
       </div>
+
+      {authState.unverifiedCompletionClaim && (
+        <div
+          role="status"
+          data-testid="af-run-done-missing"
+          className="rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--needs)_36%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,var(--s1))] px-3 py-2 text-xs text-[var(--needs)]"
+        >
+          run.done 원장 기록이 없어 자기 보고({authState.claimedState})를 완료로 인정하지 않습니다.
+        </div>
+      )}
 
       <div className="seg" role="tablist" aria-label="작업 상세 탭" data-testid="af-run-panel-tabs">
         {(

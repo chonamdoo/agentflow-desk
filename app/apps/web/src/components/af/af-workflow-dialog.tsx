@@ -154,10 +154,16 @@ export function AfWorkflowDialog({
     (s) => s.settings?.af?.workflowDefaults ?? EMPTY_WORKFLOW_DEFAULTS,
     EMPTY_WORKFLOW_DEFAULTS,
   );
-  const projectDefaultProvider = useSnapshotData(
-    (s) => s.projects.find((p) => p.id === projectId)?.defaultProvider,
-    undefined,
-  );
+  const projectDefaultProvider = useSnapshotData((s) => {
+    const direct = s.projects.find((p) => p.id === projectId);
+    if (direct) return direct.defaultProvider;
+    const afProj = s.af?.projects.find((p) => p.id === projectId);
+    if (!afProj) return undefined;
+    const norm = (value?: string | null) => (value || "").replace(/\\/g, "/").replace(/\/+$/, "");
+    const afPath = norm(afProj.path);
+    return s.projects.find((p) => norm(p.path) === afPath)?.defaultProvider;
+  }, undefined);
+  const agentDefaultProvider = useSnapshotData((s) => s.settings.providers.agent.provider, "auto");
   const presets = useSnapshotData((s) => s.af?.presets, []);
   const projectDisplayName = useSnapshotData(
     (s) => s.projects.find((p) => p.id === projectId)?.name,
@@ -304,14 +310,26 @@ export function AfWorkflowDialog({
     }
   }, [selectedFlowKey, trackedModelFlowKey, savedFlowDefault, modelDefaultDirty]);
 
-  const effectiveDefaultProviderId = useMemo<"claude" | "codex">(() => {
+  const inheritedFollowProvider =
+    projectDefaultProvider === "agy" || (!projectDefaultProvider && agentDefaultProvider === "agy")
+      ? "agy"
+      : projectDefaultProvider === "codex" ||
+          (!projectDefaultProvider && agentDefaultProvider === "codex")
+        ? "codex"
+        : "claude";
+
+  const effectiveDefaultProviderId = useMemo<"claude" | "codex" | null>(() => {
     if (defaultProviderChoice === "codex") return "codex";
     if (defaultProviderChoice === "claude") return "claude";
-    return projectDefaultProvider === "codex" ? "codex" : "claude";
-  }, [defaultProviderChoice, projectDefaultProvider]);
+    if (inheritedFollowProvider === "agy") return null;
+    return inheritedFollowProvider;
+  }, [defaultProviderChoice, inheritedFollowProvider]);
 
   const defaultModelOptions = useMemo(
-    () => resolveAfProviderModels(runnerProviders, effectiveDefaultProviderId),
+    () =>
+      effectiveDefaultProviderId
+        ? resolveAfProviderModels(runnerProviders, effectiveDefaultProviderId)
+        : [],
     [runnerProviders, effectiveDefaultProviderId],
   );
 
@@ -1599,9 +1617,9 @@ export function AfWorkflowDialog({
                                           ? "codex"
                                           : opt.id === "claude"
                                             ? "claude"
-                                            : projectDefaultProvider === "codex"
-                                              ? "codex"
-                                              : "claude";
+                                            : inheritedFollowProvider === "agy"
+                                              ? null
+                                              : inheritedFollowProvider;
                                       setDefaultProviderChoice(opt.id);
                                       if (nextEffective !== effectiveDefaultProviderId) {
                                         setDefaultModelId("");
@@ -1628,6 +1646,18 @@ export function AfWorkflowDialog({
                               코딩 작업 흐름(af)은 격리 실행이 검증된 Claude·Codex만 지원합니다.
                               (Antigravity는 홈·봇 대화에서 사용)
                             </p>
+                            {defaultProviderChoice === "follow" &&
+                              inheritedFollowProvider === "agy" && (
+                                <p
+                                  role="alert"
+                                  data-testid="af-wf-provider-agy-warning"
+                                  className="text-[11px] text-[var(--refusal)]"
+                                >
+                                  현재 프로젝트·호스트 기본값이 Antigravity (agy)로 설정되어 있어
+                                  코딩 작업판에서 자동 대체되지 않고 시작이 차단됩니다. 이 흐름에
+                                  Claude 또는 Codex를 직접 지정하세요.
+                                </p>
+                              )}
                           </div>
 
                           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">

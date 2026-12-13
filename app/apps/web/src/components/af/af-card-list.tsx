@@ -28,11 +28,15 @@ import {
   pinnedTargetId,
   reconcileBannerWithBoard,
 } from "./af-request-banner-state";
+import { resolveAuthoritativeCardState } from "./af-run-truth";
 import { BEST_EFFORT_NOTICE, isBestEffortGrade, isBestEffortStdout } from "./af-scope-badge";
 import { AfStartDialog, type AfStartRefusalState } from "./af-start-dialog";
 import { AfWorkflowDialog } from "./af-workflow-dialog";
 
 export { CardStateGlyph, cardStateBadgeClass } from "./af-card-row";
+
+const POST_OP_SYNC_DELAY_MS = 300;
+const BOARD_LIVE_SYNC_INTERVAL_MS = 1_500;
 
 export function AfCardList({
   projectId,
@@ -68,9 +72,24 @@ export function AfCardList({
   const deadlineTimersRef = useRef(
     new Map<string, { attemptId: number; timer: ReturnType<typeof setTimeout> }>(),
   );
+  const postOpSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingAttemptRef = useRef(new Map<string, number>());
   const reachableRef = useRef(reachable);
   reachableRef.current = reachable;
+  const clientKindRef = useRef(client.kind);
+  clientKindRef.current = client.kind;
+
+  const scheduleProjectionSync = () => {
+    if (client.kind !== "http") return;
+    if (postOpSyncTimerRef.current !== null) {
+      clearTimeout(postOpSyncTimerRef.current);
+    }
+    postOpSyncTimerRef.current = setTimeout(() => {
+      postOpSyncTimerRef.current = null;
+      if (!reachableRef.current) return;
+      void queryClient.refetchQueries({ queryKey: snapshotKey });
+    }, POST_OP_SYNC_DELAY_MS);
+  };
 
   if (trackedProjectId !== projectId) {
     setTrackedProjectId(projectId);
@@ -85,13 +104,23 @@ export function AfCardList({
 
   useEffect(() => {
     const timers = deadlineTimersRef.current;
+    const interval = setInterval(() => {
+      if (clientKindRef.current !== "http" || !reachableRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void queryClient.refetchQueries({ queryKey: snapshotKey });
+    }, BOARD_LIVE_SYNC_INTERVAL_MS);
     return () => {
+      clearInterval(interval);
       for (const entry of timers.values()) {
         clearTimeout(entry.timer);
       }
       timers.clear();
+      if (postOpSyncTimerRef.current !== null) {
+        clearTimeout(postOpSyncTimerRef.current);
+        postOpSyncTimerRef.current = null;
+      }
     };
-  }, []);
+  }, [queryClient]);
 
   const project = afState?.projects.find((p) => p.id === projectId);
   const cards = project?.cards ?? afState?.cards.filter((card) => card.project === projectId) ?? [];
@@ -100,9 +129,15 @@ export function AfCardList({
   const prMap = new Map((project?.prs ?? []).map((pr) => [pr.run, pr]));
   const capacity = project?.capacity ?? null;
   const queuedCount = cards.filter((card) => card.card_state === "QUEUED").length;
-  const activeCards = cards.filter((card) =>
-    ["WORKING", "QUEUED", "NEEDS_YOU", "IDLE", "PAUSED"].includes(card.card_state.toUpperCase()),
-  );
+  const activeCards = cards.filter((card) => {
+    const authState = resolveAuthoritativeCardState(
+      card,
+      card.run ? runMap.get(card.run) : undefined,
+    );
+    return ["WORKING", "QUEUED", "NEEDS_YOU", "IDLE", "PAUSED"].includes(
+      authState.displayState.toUpperCase(),
+    );
+  });
   const empty = cards.length === 0 && runs.length === 0;
   const scopeGrade =
     project?.scope?.grade ??
@@ -188,6 +223,7 @@ export function AfCardList({
   };
 
   const runPinnedAbort = async (target: PinnedAbortTarget, cardOrigin?: string | null) => {
+    if (mutationsLocked) return;
     const targetId = pinnedTargetId(target);
     const pendingKey = `${projectId}:cancel:${targetId}`;
     const attemptId = attemptSeqRef.current + 1;
@@ -250,6 +286,7 @@ export function AfCardList({
         setBestEffortNotice((prev) => ({ seq: (prev?.seq ?? 0) + 1, trigger: "cancel" }));
       }
       await queryClient.refetchQueries({ queryKey: snapshotKey });
+      scheduleProjectionSync();
     } catch (error) {
       clearTargetTimer(targetId, attemptId);
       setRequestBanners((current) => {
@@ -277,6 +314,9 @@ export function AfCardList({
   const executeAf =
     (actionKey: string, cancelKey = actionKey, card?: AfCard): ExecuteAf =>
     async (op, body, successMsg) => {
+      if ((op === "start" && startLocked) || (op !== "start" && mutationsLocked)) {
+        return false;
+      }
       const isCancel = op === "abort" || op === "abort-run";
       const key = isCancel ? cancelKey : actionKey;
       const diagTarget = isCancel
@@ -295,6 +335,7 @@ export function AfCardList({
         const result = await client.afOp(op, body);
         if (diagTarget) recordUiCancelAfResponse(diagTarget);
         await queryClient.refetchQueries({ queryKey: snapshotKey });
+        scheduleProjectionSync();
         const resultBestEffort = isBestEffortStdout(result.stdout) || bestEffortEnv;
         if (op === "start" && result.code === 0 && resultBestEffort && !hasShownStartNotice) {
           setHasShownStartNotice(true);

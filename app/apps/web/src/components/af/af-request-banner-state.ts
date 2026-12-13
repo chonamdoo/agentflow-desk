@@ -331,7 +331,7 @@ function classifyRunRow(run: AfRun): BoardTargetTruth {
     const pending = run.cleanup?.pending ?? [];
     return pending.length > 0 ? "aborting" : "cancelled";
   }
-  if (state === "MERGED") return "done";
+  if (run.desired === undefined && state === "MERGED") return "done";
   return "live";
 }
 
