@@ -125,9 +125,11 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
 
     let sendMsgPosts = 0;
     const onMsgReq = (req: { method(): string; url(): string }) => {
+      const pathname = new URL(req.url()).pathname;
       if (
         req.method() === "POST" &&
-        new URL(req.url()).pathname === `/api/sessions/${sessionId}/messages`
+        (pathname === `/api/sessions/${sessionId}/messages` ||
+          pathname === `/api/orchestration/projects/${projectA.id}/pm/messages`)
       ) {
         sendMsgPosts += 1;
       }
@@ -136,7 +138,8 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     await page.locator("fieldset textarea").first().focus();
     await page.keyboard.press("Enter");
     await page.keyboard.press("Enter");
-    await page.waitForTimeout(1500);
+    await expect.poll(() => sendMsgPosts, { timeout: 10_000 }).toBe(1);
+    await page.waitForTimeout(800);
     page.off("request", onMsgReq);
     expect(sendMsgPosts).toBe(1);
 
