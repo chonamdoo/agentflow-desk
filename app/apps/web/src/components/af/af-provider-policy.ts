@@ -68,21 +68,14 @@ export function resolveAfStartProviderId(
 export function readSnapshotProviderDescriptors(
   snapshot: Snapshot | undefined,
 ): readonly AfProviderDescriptorCapability[] | undefined {
-  if (!snapshot || typeof snapshot !== "object") return undefined;
-  const raw = (snapshot as Record<string, unknown>).providers;
-  if (!Array.isArray(raw)) return undefined;
+  if (!snapshot || !Array.isArray(snapshot.providers)) return undefined;
   const out: AfProviderDescriptorCapability[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    if (typeof rec.id !== "string" || rec.id.trim().length === 0) continue;
-    const caps =
-      rec.capabilities && typeof rec.capabilities === "object"
-        ? (rec.capabilities as Record<string, unknown>)
-        : undefined;
+  for (const item of snapshot.providers) {
+    if (typeof item.id !== "string" || item.id.trim().length === 0) continue;
+    const caps = item.capabilities;
     out.push({
-      id: rec.id,
-      enabled: typeof rec.enabled === "boolean" ? rec.enabled : undefined,
+      id: item.id,
+      enabled: typeof item.enabled === "boolean" ? item.enabled : undefined,
       capabilities: caps
         ? {
             af_coding_delegation:

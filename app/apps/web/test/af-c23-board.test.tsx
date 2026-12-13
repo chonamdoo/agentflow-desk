@@ -4,7 +4,7 @@ import {
   type AfPresetSummary,
   type AfProjectState,
   type ProviderInfo,
-  type Snapshot,
+  Snapshot,
 } from "@codeden/contracts";
 import { onlineManager, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -1018,14 +1018,15 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
         },
       };
     });
-    const snapshotWithExplicitAgyOnly = {
+    const snapshotWithExplicitAgyOnly: Snapshot = {
       ...baseSnapshot,
-      providers: agyOnlyCatalog,
-    } as Snapshot;
+      providers: agyOnlyCatalog.map((entry) => ({
+        ...entry,
+        capabilities: { ...entry.capabilities },
+      })),
+    };
     expect(readSnapshotProviderDescriptors(snapshotWithExplicitAgyOnly)).toEqual(agyOnlyCatalog);
-    expect(readSnapshotProviderDescriptors({ ...baseSnapshot, providers: [] } as Snapshot)).toEqual(
-      [],
-    );
+    expect(readSnapshotProviderDescriptors({ ...baseSnapshot, providers: [] })).toEqual([]);
     expect(readSnapshotProviderDescriptors(baseSnapshot)).toBeUndefined();
 
     vi.spyOn(client, "getSnapshot").mockResolvedValue(snapshotWithExplicitAgyOnly);
@@ -1223,6 +1224,278 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
     expect(submit.disabled).toBe(true);
     fireEvent.click(submit);
     expect(executeAf).not.toHaveBeenCalled();
+  });
+
+  it("preserves snapshot.providers through createHttpClient -> Snapshot.parse -> AfStartDialog and AfWorkflowDialog for absent, empty, and restricted catalogs", async () => {
+    const baseSnapshot = await buildSnapshot((base) => {
+      const templateProject = base.projects[0];
+      if (!templateProject) throw new Error("missing project fixture");
+      return {
+        ...base,
+        runner: {
+          ...base.runner,
+          providers: base.runner.providers.filter((p) => p.id === "claude" || p.id === "codex"),
+        },
+        projects: [{ ...templateProject, id: "proj-http-parse", defaultProvider: "auto" }],
+        settings: {
+          ...base.settings,
+          providers: {
+            ...base.settings.providers,
+            agent: { ...base.settings.providers.agent, provider: "auto" },
+            disabled: [],
+          },
+        },
+      };
+    });
+
+    const agyOnlyWirePayload = {
+      ...baseSnapshot,
+      providers: [
+        {
+          id: "agy",
+          displayName: "Antigravity",
+          aliases: ["antigravity"],
+          enabled: true,
+          capabilities: {
+            reasoningEffort: true,
+            routingTools: true,
+            autoFallback: false,
+            afCodingDelegation: false,
+            readOnly: true,
+          },
+        },
+      ],
+    };
+
+    const parsedAgyOnly = Snapshot.parse(agyOnlyWirePayload);
+    expect(parsedAgyOnly.providers).toHaveLength(1);
+    expect(parsedAgyOnly.providers?.[0]?.id).toBe("agy");
+    expect(parsedAgyOnly.providers?.[0]?.capabilities?.afCodingDelegation).toBe(false);
+
+    const startPosts: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(agyOnlyWirePayload);
+        if (url.includes("/api/af/compositions")) {
+          return Response.json(makeCompositionsResponse("proj-http-parse"));
+        }
+        if (url.endsWith("/api/af/start")) {
+          startPosts.push(url);
+          return Response.json({ code: 0, stdout: "", stderr: "", timedOut: false });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const httpClientAgy = createHttpClient("http://desk");
+    const executeAgy = vi.fn(async () => true);
+    const agyView = renderWithClient(
+      <AfStartDialog
+        projectId="proj-http-parse"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        executeAf={executeAgy}
+      />,
+      httpClientAgy,
+    );
+
+    const agySelect = await screen.findByTestId<HTMLSelectElement>("af-task-provider-select");
+    await waitFor(() => {
+      expect(agySelect.value).toBe("agy");
+    });
+    expect(Array.from(agySelect.options).map((o) => o.value)).toEqual(["agy"]);
+    expect(screen.getByTestId("af-start-provider-blocked").getAttribute("data-block-code")).toBe(
+      "unsupported_af_coding_provider",
+    );
+    expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(true);
+    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+    expect(executeAgy).not.toHaveBeenCalled();
+    expect(startPosts).toHaveLength(0);
+    agyView.unmount();
+
+    const wfAgyView = renderWithClient(
+      <AfWorkflowDialog open projectId="proj-http-parse" onOpenChange={() => {}} />,
+      httpClientAgy,
+    );
+    const wfAgyNotice = await screen.findByTestId("af-wf-provider-agy-warning");
+    expect(wfAgyNotice.getAttribute("data-block-code")).toBe("unsupported_af_coding_provider");
+    fireEvent.click(screen.getByTestId("af-wf-default-provider-claude"));
+    const wfUnlistedNotice = await screen.findByTestId("af-wf-provider-blocked");
+    expect(wfUnlistedNotice.getAttribute("data-block-code")).toBe("unknown_provider");
+    wfAgyView.unmount();
+
+    const emptyCatalogWirePayload = {
+      ...baseSnapshot,
+      providers: [],
+    };
+    const parsedEmpty = Snapshot.parse(emptyCatalogWirePayload);
+    expect(parsedEmpty.providers).toEqual([]);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(emptyCatalogWirePayload);
+        if (url.includes("/api/af/compositions")) {
+          return Response.json(makeCompositionsResponse("proj-http-parse"));
+        }
+        return Response.json({});
+      }),
+    );
+
+    const executeEmptyCatalog = vi.fn(async () => true);
+    const emptyCatalogView = renderWithClient(
+      <AfStartDialog
+        projectId="proj-http-parse"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        executeAf={executeEmptyCatalog}
+      />,
+      createHttpClient("http://desk"),
+    );
+
+    const emptySelect = await screen.findByTestId<HTMLSelectElement>("af-task-provider-select");
+    await waitFor(() => {
+      expect(screen.getByTestId("af-start-provider-blocked").getAttribute("data-block-code")).toBe(
+        "no_eligible_af_coding_provider",
+      );
+    });
+    expect(emptySelect.value).toBe("");
+    expect(Array.from(emptySelect.options).map((o) => o.value)).toEqual([""]);
+    expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(true);
+    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+    expect(executeEmptyCatalog).not.toHaveBeenCalled();
+    emptyCatalogView.unmount();
+
+    const { providers: _omittedProviders, ...absentProvidersWirePayload } = agyOnlyWirePayload;
+    const parsedAbsent = Snapshot.parse(absentProvidersWirePayload);
+    expect(parsedAbsent.providers).toBeUndefined();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(absentProvidersWirePayload);
+        if (url.includes("/api/af/compositions")) {
+          return Response.json(makeCompositionsResponse("proj-http-parse"));
+        }
+        return Response.json({});
+      }),
+    );
+
+    const absentWithRunnerView = renderWithClient(
+      <AfStartDialog
+        projectId="proj-http-parse"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        executeAf={vi.fn(async () => true)}
+      />,
+      createHttpClient("http://desk"),
+    );
+
+    const absentSelect = await screen.findByTestId<HTMLSelectElement>("af-task-provider-select");
+    await waitFor(() => {
+      expect(absentSelect.value).toBe("claude");
+      expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(false);
+    });
+    expect(Array.from(absentSelect.options).map((o) => o.value)).toEqual(["claude", "codex"]);
+    absentWithRunnerView.unmount();
+
+    const absentNoRunnerWirePayload = {
+      ...absentProvidersWirePayload,
+      runner: { ...absentProvidersWirePayload.runner, providers: [] },
+      executionMatrix: undefined,
+    };
+    const parsedAbsentNoRunner = Snapshot.parse(absentNoRunnerWirePayload);
+    expect(parsedAbsentNoRunner.providers).toBeUndefined();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(absentNoRunnerWirePayload);
+        if (url.includes("/api/af/compositions")) {
+          return Response.json(makeCompositionsResponse("proj-http-parse"));
+        }
+        return Response.json({});
+      }),
+    );
+
+    const executeNoRunner = vi.fn(async () => true);
+    const noRunnerView = renderWithClient(
+      <AfStartDialog
+        projectId="proj-http-parse"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        executeAf={executeNoRunner}
+      />,
+      createHttpClient("http://desk"),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("af-start-provider-blocked").getAttribute("data-block-code")).toBe(
+        "no_eligible_af_coding_provider",
+      );
+    });
+    expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(true);
+    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+    expect(executeNoRunner).not.toHaveBeenCalled();
+    noRunnerView.unmount();
+
+    const claudeDelegationOffWirePayload = {
+      ...baseSnapshot,
+      providers: [
+        {
+          id: "claude",
+          enabled: true,
+          capabilities: { afCodingDelegation: false },
+        },
+        {
+          id: "codex",
+          enabled: true,
+          capabilities: { afCodingDelegation: true },
+        },
+      ],
+    };
+    const parsedDelegationOff = Snapshot.parse(claudeDelegationOffWirePayload);
+    expect(parsedDelegationOff.providers?.[0]?.capabilities?.afCodingDelegation).toBe(false);
+    expect(parsedDelegationOff.providers?.[1]?.capabilities?.afCodingDelegation).toBe(true);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(claudeDelegationOffWirePayload);
+        if (url.includes("/api/af/compositions")) {
+          return Response.json(makeCompositionsResponse("proj-http-parse"));
+        }
+        return Response.json({});
+      }),
+    );
+
+    const delegationOffView = renderWithClient(
+      <AfStartDialog
+        projectId="proj-http-parse"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        executeAf={vi.fn(async () => true)}
+      />,
+      createHttpClient("http://desk"),
+    );
+
+    const delegationSelect =
+      await screen.findByTestId<HTMLSelectElement>("af-task-provider-select");
+    await waitFor(() => {
+      expect(delegationSelect.value).toBe("codex");
+    });
+    fireEvent.change(delegationSelect, { target: { value: "claude" } });
+    expect(screen.getByTestId("af-start-provider-blocked").getAttribute("data-block-code")).toBe(
+      "unsupported_af_coding_provider",
+    );
+    expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(true);
+    delegationOffView.unmount();
   });
 });
 

@@ -125,7 +125,7 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
       target: { value: "Execute custom workflow" },
     });
 
-    const effortSelect = screen.getByTestId<HTMLSelectElement>("af-task-effort-select");
+    const effortSelect = await screen.findByTestId<HTMLSelectElement>("af-task-effort-select");
     expect(effortSelect.disabled).toBe(true);
 
     const modelSelect = screen.getByTestId<HTMLSelectElement>("af-task-model-select");

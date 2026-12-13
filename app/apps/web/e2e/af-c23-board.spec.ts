@@ -1,5 +1,6 @@
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { Snapshot } from "@codeden/contracts";
 import { expect, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { type E2eServer, startE2eServer } from "./support/server";
@@ -224,6 +225,20 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
       data: { defaultProvider: "auto" },
     });
     expect(autoProjPatch.ok(), await autoProjPatch.text()).toBe(true);
+
+    const rawSnapshotRes = await page.request.get(`${server.url}/api/snapshot`, { headers });
+    expect(rawSnapshotRes.ok(), await rawSnapshotRes.text()).toBe(true);
+    const parsedLiveSnapshot = Snapshot.parse(await rawSnapshotRes.json());
+    expect(Array.isArray(parsedLiveSnapshot.providers)).toBe(true);
+    const liveAgyDescriptor = parsedLiveSnapshot.providers?.find((p) => p.id === "agy");
+    const liveClaudeDescriptor = parsedLiveSnapshot.providers?.find((p) => p.id === "claude");
+    const liveCodexDescriptor = parsedLiveSnapshot.providers?.find((p) => p.id === "codex");
+    expect(liveAgyDescriptor?.enabled).toBe(true);
+    expect(liveAgyDescriptor?.capabilities?.afCodingDelegation).toBe(false);
+    expect(liveClaudeDescriptor?.enabled).toBe(false);
+    expect(liveClaudeDescriptor?.capabilities?.afCodingDelegation).toBe(true);
+    expect(liveCodexDescriptor?.enabled).toBe(false);
+    expect(liveCodexDescriptor?.capabilities?.afCodingDelegation).toBe(true);
 
     await openProjectWorkTab(page, server, project.id);
 
