@@ -26,6 +26,8 @@ const SNAPSHOT_ARCHIVED_DAYS: i64 = 7;
 const SNAPSHOT_ARCHIVED_MAX: i64 = 100;
 const HISTORY_FILES_MAX: usize = 64;
 const HISTORY_PATCH_BYTES_MAX: usize = 16_384;
+const CANONICAL_WIRE_ROLE_SQL: &str = "TRIM(role) IN ('orchestrator', 'pm', 'agent', 'worker')";
+const PROJECT_ARCHIVED_WIRE_ROLE_SQL: &str = "TRIM(role) IN ('agent', 'pm', 'worker')";
 
 pub(crate) const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at, no_comment_policy FROM projects";
 
@@ -418,7 +420,8 @@ impl DeskDb {
         include_archived: bool,
     ) -> Result<Vec<SessionRecord>, DbError> {
         self.with_conn(|conn| {
-            let mut clauses = Vec::new();
+            let mut clauses =
+                vec!["TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string()];
             let mut args: Vec<SqlValue> = Vec::new();
             if !include_archived {
                 clauses.push("archived_at IS NULL".to_string());
@@ -451,6 +454,28 @@ impl DeskDb {
         })
     }
 
+    pub fn list_visible_sessions(
+        &self,
+        project_id: Option<&str>,
+        role: Option<&str>,
+        status: Option<&str>,
+        include_archived: bool,
+    ) -> Result<Vec<SessionRecord>, DbError> {
+        let expected_role = match role.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(crate::models::validate_session_role(raw)?),
+            None => None,
+        };
+        let sessions = self.list_sessions(project_id, None, status, include_archived)?;
+        Ok(sessions
+            .into_iter()
+            .filter(|session| {
+                session
+                    .wire_role()
+                    .is_some_and(|wire| expected_role.is_none_or(|want| wire == want))
+            })
+            .collect())
+    }
+
     pub fn get_session(&self, id: &str) -> Result<SessionRecord, DbError> {
         self.with_conn(|conn| get_session_on_conn(conn, id))
     }
@@ -463,7 +488,7 @@ impl DeskDb {
                  WHERE archived_at IS NULL
                     OR id IN (
                       SELECT id FROM sessions
-                      WHERE archived_at IS NOT NULL AND archived_at >= ?1
+                      WHERE archived_at IS NOT NULL AND archived_at >= ?1 AND {CANONICAL_WIRE_ROLE_SQL}
                       ORDER BY archived_at DESC LIMIT ?2
                     )
                  ORDER BY created_at ASC"
@@ -472,7 +497,10 @@ impl DeskDb {
             let rows = stmt.query_map(params![since, SNAPSHOT_ARCHIVED_MAX], row_to_session)?;
             let mut out = Vec::new();
             for row in rows {
-                out.push(row?);
+                let session = row?;
+                if session.validate_wire_role().is_ok() {
+                    out.push(session);
+                }
             }
             Ok(out)
         })
@@ -480,11 +508,12 @@ impl DeskDb {
 
     pub fn archived_session_counts(&self) -> Result<BTreeMap<String, i64>, DbError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let sql = format!(
                 "SELECT project_id, COUNT(*) FROM sessions
-                 WHERE role IN ('agent', 'pm') AND archived_at IS NOT NULL AND project_id IS NOT NULL
-                 GROUP BY project_id",
-            )?;
+                 WHERE {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL AND project_id IS NOT NULL
+                 GROUP BY project_id"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
             let mut out = BTreeMap::new();
             for row in rows {
@@ -537,14 +566,17 @@ impl DeskDb {
             let limit_param = args.len();
             let sql = format!(
                 "{SESSION_SELECT}
-                 WHERE project_id = ?1 AND role IN ('agent', 'pm') AND archived_at IS NOT NULL{cursor_clause}
+                 WHERE project_id = ?1 AND {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL{cursor_clause}
                  ORDER BY archived_at DESC, id DESC LIMIT ?{limit_param}"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(args), row_to_session)?;
             let mut all = Vec::new();
             for row in rows {
-                all.push(row?);
+                let session = row?;
+                if session.validate_wire_role().is_ok() {
+                    all.push(session);
+                }
             }
             let has_more = all.len() > clamped;
             if has_more {
@@ -565,11 +597,12 @@ impl DeskDb {
 
     pub fn list_resumable_sessions(&self) -> Result<Vec<ResumableSessionItem>, DbError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let sql = format!(
                 "SELECT id, project_id, title, role, status, provider, account_id, updated_at
                  FROM sessions
                  WHERE archived_at IS NULL
                    AND status != 'archived'
+                   AND {CANONICAL_WIRE_ROLE_SQL}
                    AND (
                        status IN ('interrupted', 'stalled')
                        OR (
@@ -582,8 +615,9 @@ impl DeskDb {
                        )
                    )
                  ORDER BY updated_at DESC, created_at DESC
-                 LIMIT 200",
-            )?;
+                 LIMIT 200"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], |r| {
                 let status: String = r.get(4)?;
                 let reason = if status == "interrupted" {
@@ -605,7 +639,10 @@ impl DeskDb {
             })?;
             let mut out = Vec::new();
             for row in rows {
-                out.push(row?);
+                let item = row?;
+                if item.validate_wire_role().is_ok() {
+                    out.push(item);
+                }
             }
             Ok(out)
         })
@@ -759,6 +796,7 @@ impl DeskDb {
             let seq: i64 =
                 conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
             let session = get_session_on_conn(conn, session_id)?;
+            session.validate_wire_role()?;
             let project_archived = match session
                 .project_id
                 .as_deref()
@@ -971,7 +1009,9 @@ impl DeskDb {
     ) -> Result<Vec<InboxItemRecord>, DbError> {
         let clamped = crate::validation::clamp_page_limit(limit);
         self.with_conn(|conn| {
-            let mut clauses = Vec::new();
+            let mut clauses = vec![
+                "TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string(),
+            ];
             let mut args: Vec<SqlValue> = Vec::new();
             if let Some(st) = status {
                 args.push(SqlValue::Text(st.to_string()));
@@ -1107,7 +1147,9 @@ impl DeskDb {
         project_id: Option<&str>,
     ) -> Result<Vec<ArtifactRecord>, DbError> {
         self.with_conn(|conn| {
-            let mut clauses = Vec::new();
+            let mut clauses = vec![
+                "TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string(),
+            ];
             let mut args: Vec<SqlValue> = Vec::new();
             if let Some(sid) = session_id {
                 args.push(SqlValue::Text(sid.to_string()));
@@ -1260,7 +1302,8 @@ impl DeskDb {
         }
 
         self.with_conn(|conn| {
-            let mut clauses = Vec::new();
+            let mut clauses =
+                vec!["TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string()];
             let mut args: Vec<SqlValue> = Vec::new();
             if scope.exclude_archived {
                 clauses.push("s.archived_at IS NULL".to_string());

@@ -912,6 +912,7 @@ fn ensure_session_mutable(
             message: format!("Session {session_id} not found"),
         });
     };
+    crate::models::validate_session_role(&session.role)?;
     if session.archived_at.is_some() && matches!(session.role.as_str(), "orchestrator" | "pm") {
         return Err(DbError::Conflict {
             code: "role_session_archived",
@@ -1228,7 +1229,8 @@ pub(crate) fn create_session_on_conn_with_data_dir(
             } else if is_everyday {
                 "agent".to_string()
             } else {
-                trimmed.to_string()
+                let wire = crate::models::validate_session_role(trimmed)?;
+                wire.as_str().to_string()
             }
         }
         Some(_) if is_everyday => {
@@ -1237,7 +1239,12 @@ pub(crate) fn create_session_on_conn_with_data_dir(
                 message: "Everyday session modes are only supported for agent sessions".to_string(),
             });
         }
-        Some(_) => default_role.to_string(),
+        Some(_) => {
+            return Err(DbError::InvalidInput {
+                code: "invalid_session_role",
+                message: "Unsupported session role".to_string(),
+            });
+        }
     };
     let parent_session_id = input
         .get("parentSessionId")
@@ -1556,6 +1563,18 @@ impl DeskDb {
         let seq = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let current = ensure_session_mutable(tx, &sid)?;
+                match patch_clone.get("role") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(raw)) if !raw.trim().is_empty() => {
+                        crate::models::validate_session_role(raw)?;
+                    }
+                    Some(_) => {
+                        return Err(DbError::InvalidInput {
+                            code: "invalid_session_role",
+                            message: "Unsupported session role".to_string(),
+                        });
+                    }
+                }
                 let title = patch_clone
                     .get("title")
                     .and_then(Value::as_str)
@@ -1721,17 +1740,8 @@ impl DeskDb {
         let now = now_iso();
         let seq = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let exists: Option<String> = tx
-                    .query_row("SELECT id FROM sessions WHERE id = ?1", [&sid], |r| {
-                        r.get(0)
-                    })
-                    .optional()?;
-                if exists.is_none() {
-                    return Err(DbError::NotFound {
-                        code: "session_not_found",
-                        message: format!("Session {sid} not found"),
-                    });
-                }
+                let current = get_session_on_conn(tx, &sid)?;
+                current.validate_wire_role()?;
                 let archived_val = archived.then(|| now.clone());
                 let ended_val = archived.then(|| now.clone());
                 let status = if archived { "archived" } else { "idle" };
@@ -1806,17 +1816,13 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let changed = tx.execute(
+                let current = get_session_on_conn(tx, &sid)?;
+                current.validate_wire_role()?;
+                tx.execute(
                     "UPDATE sessions SET worktree_removed_at = COALESCE(worktree_removed_at, ?2), \
                      updated_at = ?2 WHERE id = ?1",
                     params![sid, now],
                 )?;
-                if changed == 0 {
-                    return Err(DbError::NotFound {
-                        code: "session_not_found",
-                        message: format!("Session {sid} not found"),
-                    });
-                }
                 let updated = get_session_on_conn(tx, &sid)?;
                 append_event_on_conn(
                     tx,
@@ -1898,17 +1904,13 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let changed = tx.execute(
+                let current = get_session_on_conn(tx, &sid)?;
+                current.validate_wire_role()?;
+                tx.execute(
                     "UPDATE sessions SET worktree_removed_at = COALESCE(worktree_removed_at, ?2), \
                      updated_at = ?2 WHERE id = ?1",
                     params![sid, now],
                 )?;
-                if changed == 0 {
-                    return Err(DbError::NotFound {
-                        code: "session_not_found",
-                        message: format!("Session {sid} not found"),
-                    });
-                }
                 let mut peer_ids: Vec<String> = Vec::new();
                 for pid in &pre_resolved {
                     if pid != &sid && !peer_ids.contains(pid) {
@@ -1953,12 +1955,14 @@ impl DeskDb {
                     )?;
                     if updated_peer > 0 {
                         let peer_updated = get_session_on_conn(tx, &peer_id)?;
-                        append_event_on_conn(
-                            tx,
-                            Some(&peer_id),
-                            "session.updated",
-                            &json!({ "session": peer_updated }),
-                        )?;
+                        if peer_updated.validate_wire_role().is_ok() {
+                            append_event_on_conn(
+                                tx,
+                                Some(&peer_id),
+                                "session.updated",
+                                &json!({ "session": peer_updated }),
+                            )?;
+                        }
                     }
                 }
                 let updated = get_session_on_conn(tx, &sid)?;
@@ -3489,6 +3493,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let session = get_session_on_conn(tx, &sid)?;
+                session.validate_wire_role()?;
                 if session.archived_at.is_some() || session.status == "archived" {
                     return Err(DbError::Conflict {
                         code: "session_archived",
@@ -3648,6 +3653,7 @@ impl DeskDb {
         body: &Value,
     ) -> Result<(SessionRecord, i64), DbError> {
         let source = self.get_session(source_id)?;
+        source.validate_wire_role()?;
         if source.archived_at.is_some() || source.status == "archived" {
             return Err(DbError::Conflict {
                 code: "session_archived",
@@ -6265,5 +6271,179 @@ mod tests {
         ] {
             assert!(super::is_retryable_failure_code(code), "{code}");
         }
+    }
+
+    #[test]
+    fn legacy_unknown_role_is_isolated_on_read_and_rejected_before_write_without_mutation() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).unwrap();
+        let seq0 = db.head_seq().unwrap();
+        for invalid in [
+            json!("unknown"),
+            json!(" worker2 "),
+            json!("coder"),
+            json!("explorer"),
+            json!("researcher"),
+            json!("readonly"),
+            json!("read-only"),
+            json!(42),
+            json!({}),
+        ] {
+            let err = db.create_session(&json!({ "role": invalid })).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    crate::DbError::InvalidInput {
+                        code: "invalid_session_role",
+                        ..
+                    }
+                ),
+                "unexpected err for {invalid}: {err:?}"
+            );
+        }
+        assert_eq!(db.head_seq().unwrap(), seq0);
+
+        let (agent, _) = db
+            .create_session(&json!({ "role": "agent", "title": "Web Session" }))
+            .unwrap();
+        let (worker, worker_seq) = db
+            .create_session(&json!({ "role": " worker ", "title": "Auto Worker" }))
+            .unwrap();
+        assert_eq!(worker.role, "worker");
+        let worker_events = db.list_events_after(worker_seq - 1, 1).unwrap();
+        assert_eq!(worker_events[0].payload["session"]["role"], "worker");
+
+        let (legacy, _) = db
+            .create_session(&json!({ "role": "worker", "title": "Keep Title" }))
+            .unwrap();
+        let (legacy_alias, _) = db
+            .create_session(&json!({ "role": "worker", "title": "Keep Alias Title" }))
+            .unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET role = 'legacy-custom', title = 'Keep Title', status = 'interrupted' WHERE id = ?1",
+                [&legacy.id],
+            )?;
+            conn.execute(
+                "UPDATE sessions SET role = 'explorer', title = 'Keep Alias Title', status = 'interrupted' WHERE id = ?1",
+                [&legacy_alias.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let head_before = db.head_seq().unwrap();
+
+        for target_id in [&legacy.id, &legacy_alias.id] {
+            let rename_err = db
+                .update_session(target_id, &json!({ "title": "Mutated Title" }))
+                .unwrap_err();
+            assert!(matches!(
+                rename_err,
+                crate::DbError::InvalidInput {
+                    code: "invalid_session_role",
+                    ..
+                }
+            ));
+            let archive_err = db.set_session_archived(target_id, true).unwrap_err();
+            assert!(matches!(
+                archive_err,
+                crate::DbError::InvalidInput {
+                    code: "invalid_session_role",
+                    ..
+                }
+            ));
+            let fork_err = db.fork_session(target_id, &json!({})).unwrap_err();
+            assert!(matches!(
+                fork_err,
+                crate::DbError::InvalidInput {
+                    code: "invalid_session_role",
+                    ..
+                }
+            ));
+            let side_chat_err = db
+                .create_side_chat_session(target_id, &json!({}))
+                .unwrap_err();
+            assert!(matches!(
+                side_chat_err,
+                crate::DbError::InvalidInput {
+                    code: "invalid_session_role",
+                    ..
+                }
+            ));
+            let recovery_err = db.resume_session_recovery(target_id).unwrap_err();
+            assert!(matches!(
+                recovery_err,
+                crate::DbError::InvalidInput {
+                    code: "invalid_session_role",
+                    ..
+                }
+            ));
+            let queue_err = db
+                .enqueue_session_message(target_id, &json!({ "text": "hello" }), None, None)
+                .unwrap_err();
+            assert!(matches!(
+                queue_err,
+                crate::DbError::InvalidInput {
+                    code: "invalid_session_role",
+                    ..
+                }
+            ));
+        }
+        let patch_unknown_role_err = db
+            .update_session(
+                &agent.id,
+                &json!({ "role": "unknown", "title": "No Write" }),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            patch_unknown_role_err,
+            crate::DbError::InvalidInput {
+                code: "invalid_session_role",
+                ..
+            }
+        ));
+
+        assert_eq!(db.head_seq().unwrap(), head_before);
+        let stored_legacy = db.get_session(&legacy.id).unwrap();
+        assert_eq!(stored_legacy.role, "legacy-custom");
+        assert_eq!(stored_legacy.title.as_deref(), Some("Keep Title"));
+        assert_eq!(stored_legacy.archived_at, None);
+        assert!(serde_json::to_value(&stored_legacy).is_err());
+        let stored_alias = db.get_session(&legacy_alias.id).unwrap();
+        assert_eq!(stored_alias.role, "explorer");
+        assert_eq!(stored_alias.title.as_deref(), Some("Keep Alias Title"));
+        assert!(serde_json::to_value(&stored_alias).is_err());
+        assert_eq!(
+            db.get_session(&agent.id).unwrap().title.as_deref(),
+            Some("Web Session")
+        );
+
+        let snap_sessions = db.snapshot_sessions().unwrap();
+        assert!(
+            snap_sessions
+                .iter()
+                .all(|s| s.id != legacy.id && s.id != legacy_alias.id)
+        );
+        assert!(snap_sessions.iter().any(|s| s.id == agent.id));
+        assert!(snap_sessions.iter().any(|s| s.id == worker.id));
+        let snap_json = json!(snap_sessions);
+        assert!(snap_json.as_array().unwrap().iter().all(|s| matches!(
+            s["role"].as_str(),
+            Some("agent" | "worker" | "pm" | "orchestrator")
+        )));
+        for target_id in [&legacy.id, &legacy_alias.id] {
+            assert!(matches!(
+                db.session_snapshot(target_id, None),
+                Err(crate::DbError::InvalidInput {
+                    code: "invalid_session_role",
+                    ..
+                })
+            ));
+        }
+        let resumable = db.list_resumable_sessions().unwrap();
+        assert!(
+            resumable
+                .iter()
+                .all(|s| s.id != legacy.id && s.id != legacy_alias.id)
+        );
     }
 }
