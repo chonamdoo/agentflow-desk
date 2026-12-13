@@ -408,6 +408,66 @@ class StarterIssuesRepositoryAndPolicyTest {
     }
 
     @Test
+    fun hostSwitchedAToBBackToAWhileRequestInFlightRejectsDelayedSuccessAndErrorButAcceptsUnchangedControl() = runBlocking(Dispatchers.Default) {
+        MockWebServer().use { server ->
+            val item = """{"repo":"org/app","number":7,"title":"Open one","state":"open","reasonKind":"linked_open","lastActivityAt":"2026-12-13T09:00:00Z"}"""
+            val okList = """{"status":"ok","repo":"org/app","syncedAt":"2026-12-13T10:00:00Z","staleAfterSec":900,"items":[$item]}"""
+            val okReval = """{"valid":true,"status":"ok","repo":"org/app","number":7,"syncedAt":"2026-12-13T10:00:00Z","staleAfterSec":900,"item":$item}"""
+            server.enqueue(MockResponse().setResponseCode(200).setBody(okList).setBodyDelay(400, TimeUnit.MILLISECONDS))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(okReval).setBodyDelay(400, TimeUnit.MILLISECONDS))
+            server.enqueue(MockResponse().setResponseCode(500).setBody("""{"error":{"code":"internal","message":"late"}}""").setBodyDelay(400, TimeUnit.MILLISECONDS))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(okList))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(okReval))
+            val (repo, _, _) = buildRepo(server.url("/").toString().trimEnd('/'))
+            val hostRepo = requireNotNull(hostRepoRef)
+            val hostA = requireNotNull(hostRepo.activeProfile.value)
+            val hostB = HostProfile(
+                id = "host-other",
+                displayName = "other",
+                baseUrl = "http://127.0.0.1:9",
+                transportKind = TailscaleTransportKind.LAN_FALLBACK,
+                scope = MobileScope.MOBILE_STANDARD.wire,
+                pairedAtEpochMs = 2_000L,
+                isActive = true,
+            )
+
+            val listCall = async { repo.listStarterIssues("proj-1") }
+            delay(100)
+            hostRepo.setActive(hostB, "cds_other_tok")
+            hostRepo.setActive(hostA, "cds_starter_tok")
+            val listRes = listCall.await()
+            assertEquals(StarterIssuesStatus.OFFLINE, listRes.status)
+            assertEquals("host_changed", listRes.errorCode)
+            assertTrue(listRes.safeItems.isEmpty())
+
+            val revalCall = async { repo.revalidateStarterIssue("proj-1", 7L, expectedRepo = "org/app", forSend = true) }
+            delay(100)
+            hostRepo.setActive(hostB, "cds_other_tok")
+            hostRepo.setActive(hostA, "cds_starter_tok")
+            val revalRes = revalCall.await()
+            assertFalse(revalRes.valid)
+            assertEquals("host_changed", revalRes.errorCode)
+            assertNull(revalRes.item)
+
+            val errorCall = async { repo.revalidateStarterIssue("proj-1", 7L, expectedRepo = "org/app", forSend = true) }
+            delay(100)
+            hostRepo.setActive(hostB, "cds_other_tok")
+            hostRepo.setActive(hostA, "cds_starter_tok")
+            val errorRes = errorCall.await()
+            assertFalse(errorRes.valid)
+            assertEquals(StarterIssueRevalidationStatus.OFFLINE, errorRes.status)
+            assertEquals("host_changed", errorRes.errorCode)
+
+            val controlList = repo.listStarterIssues("proj-1")
+            assertEquals(StarterIssuesStatus.OK, controlList.status)
+            assertEquals(1, controlList.items.size)
+            val controlReval = repo.revalidateStarterIssue("proj-1", 7L, expectedRepo = "org/app", forSend = true)
+            assertTrue(controlReval.valid)
+            assertEquals(StarterIssueRevalidationStatus.OK, controlReval.status)
+        }
+    }
+
+    @Test
     fun draftOnlyPolicyFillsNumberOnlyNeverAutoSendsAndPreservesDraftOnConflictOrPreSendFailure() {
         val sampleItem = StarterIssueItem(
             repo = "org/app",
