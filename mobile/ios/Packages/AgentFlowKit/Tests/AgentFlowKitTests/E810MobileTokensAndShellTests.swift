@@ -63,6 +63,7 @@ final class E810MobileTokensAndShellTests: XCTestCase {
         XCTAssertEqual(AgentFlowLayout.headerVerticalPadding, 12)
         XCTAssertEqual(AgentFlowLayout.screenHorizontalPadding, 20)
         XCTAssertEqual(AgentFlowLayout.tabBarHorizontalMargin, 14)
+        XCTAssertEqual(AgentFlowLayout.tabBarBottomPadding, 14)
         XCTAssertEqual(AgentFlowLayout.controlMinHeight, 48)
     }
 
@@ -77,7 +78,7 @@ final class E810MobileTokensAndShellTests: XCTestCase {
             let tabBarSize = NSHostingController(rootView: tabBar)
                 .sizeThatFits(in: CGSize(width: 390, height: CGFloat.greatestFiniteMagnitude))
             XCTAssertEqual(tabBarSize.width, 390, accuracy: 0.5)
-            XCTAssertEqual(tabBarSize.height, 84, accuracy: 0.5)
+            XCTAssertEqual(tabBarSize.height, 88, accuracy: 0.5)
 
             let header = AgentFlowMobileHeader(
                 title: "내 봇",
