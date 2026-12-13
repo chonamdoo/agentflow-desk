@@ -22,6 +22,7 @@ public struct EvidenceListView: View {
     @State private var choosing = false
     @State private var searching = false
     @State private var searchQuery = ""
+    @FocusState private var searchFocused: Bool
 
     public init(
         board: BoardStore,
@@ -126,31 +127,45 @@ public struct EvidenceListView: View {
                                 TextField("프로젝트 또는 대화 제목", text: $searchQuery)
                                     .font(AgentFlowFont.body)
                                     .foregroundStyle(palette.fg)
+                                    .focused($searchFocused)
+                                    .frame(minHeight: 44)
                                 if !searchQuery.isEmpty {
                                     Button {
                                         searchQuery = ""
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
                                             .foregroundStyle(palette.fg4)
+                                            .frame(minWidth: 44, minHeight: 44)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                                     .accessibilityLabel("검색어 지우기")
                                 }
                             }
-                            .padding(.horizontal, AgentFlowSpace.u4)
+                            .padding(.leading, AgentFlowSpace.u4)
+                            .padding(.trailing, searchQuery.isEmpty ? AgentFlowSpace.u4 : AgentFlowSpace.u1)
                             .frame(minHeight: 47)
                             .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s1))
                             .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                            .contentShape(Rectangle())
+                            .onTapGesture { searchFocused = true }
                         }
 
                         if projects != nil {
                             HStack(spacing: AgentFlowSpace.u3) {
                                 if activeSelection != nil {
-                                    Button("프로젝트 전환") { choosing = true }
-                                        .font(AgentFlowFont.ui.weight(.medium))
-                                        .foregroundStyle(palette.accent)
-                                        .frame(minHeight: 44)
-                                        .contentShape(Rectangle())
+                                    Button { choosing = true } label: {
+                                        Text("프로젝트 전환")
+                                            .font(AgentFlowFont.ui.weight(.medium))
+                                            .foregroundStyle(palette.accent)
+                                            .frame(minHeight: 44)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                                 } else if onOpenSession != nil {
                                     Button { searching = true } label: {
                                         HStack(spacing: AgentFlowSpace.u1) {
@@ -185,12 +200,12 @@ public struct EvidenceListView: View {
                                         detail: "다른 프로젝트 이름이나 대화 제목으로 검색해 보세요."
                                     )
                                 } else {
-                                    projectRows("프로젝트 \(filteredProjects.count)개", filteredProjects, activeId: activeSelection, palette: palette)
+                                    projectRows("프로젝트 \(filteredProjects.count)개", filteredProjects, palette: palette)
                                 }
                             } else {
                                 let directory = ProjectDirectory(projectItems)
-                                projectRows("고정", directory.pinned, activeId: activeSelection, palette: palette)
-                                projectRows("프로젝트 \(directory.recent.count + directory.other.count)개", directory.recent + directory.other, activeId: activeSelection, palette: palette)
+                                projectRows("고정", directory.pinned, palette: palette)
+                                projectRows("프로젝트 \(directory.recent.count + directory.other.count)개", directory.recent + directory.other, palette: palette)
                             }
                         }
                         if let project = selectedProject {
@@ -345,7 +360,6 @@ public struct EvidenceListView: View {
     @ViewBuilder private func projectRows(
         _ title: String,
         _ rows: [ProjectSummary],
-        activeId: String?,
         palette: AgentFlowPalette
     ) -> some View {
         if !rows.isEmpty {
@@ -355,16 +369,15 @@ public struct EvidenceListView: View {
                     if index > 0 {
                         AgentFlowGroupedRowDivider()
                     }
-                    let isSelected = project.id == activeId
                     Button { select(project) } label: {
                         HStack(spacing: AgentFlowSpace.u3) {
                             Image(systemName: project.pinned == true ? "pin" : "folder")
                                 .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(isSelected ? palette.accent : palette.fg2)
+                                .foregroundStyle(palette.fg2)
                                 .frame(width: 34, height: 34)
                                 .background(
                                     RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
-                                        .fill(isSelected ? palette.accentTint : palette.s2)
+                                        .fill(palette.s2)
                                 )
                             VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                                 Text(project.name)
@@ -381,18 +394,9 @@ public struct EvidenceListView: View {
                                 .lineLimit(1)
                             }
                             Spacer(minLength: 0)
-                            if isSelected {
-                                Text("선택됨")
-                                    .font(AgentFlowFont.xxxs)
-                                    .foregroundStyle(palette.accentTintInk)
-                                    .padding(.horizontal, AgentFlowSpace.u2)
-                                    .padding(.vertical, AgentFlowSpace.u1)
-                                    .background(RoundedRectangle(cornerRadius: AgentFlowRadius.xs, style: .continuous).fill(palette.accentTint))
-                            } else {
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(palette.fg4)
-                            }
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(palette.fg4)
                         }
                         .padding(.horizontal, AgentFlowSpace.u3)
                         .padding(.vertical, AgentFlowSpace.u3)

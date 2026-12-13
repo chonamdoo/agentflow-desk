@@ -17,8 +17,38 @@ public struct ThreadsView: View {
     private let onDeleteBot: ((String) -> Void)?
     private let onPair: () -> Void
     @State private var createRoomPresented = false
+    @State private var botDetailPickerPresented = false
     @State private var pendingDeleteBot: BotSummary?
     @State private var searchQuery = ""
+    @FocusState private var searchFocused: Bool
+
+    package static func filterBots(_ bots: [BotSummary], query: String) -> [BotSummary] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return bots }
+        return bots.filter {
+            $0.displayName.localizedCaseInsensitiveContains(trimmed)
+                || $0.role.localizedCaseInsensitiveContains(trimmed)
+        }
+    }
+
+    package static func filterRooms(_ rooms: [RoomSummary], query: String) -> [RoomSummary] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return rooms }
+        return rooms.filter {
+            $0.name.localizedCaseInsensitiveContains(trimmed)
+                || $0.metaLine.localizedCaseInsensitiveContains(trimmed)
+        }
+    }
+
+    package static func directBotDetailTarget(bots: [BotSummary], selectedBotId: String?) -> BotSummary? {
+        if let selectedBotId, let selected = bots.first(where: { $0.id == selectedBotId }) {
+            return selected
+        }
+        if bots.count == 1 {
+            return bots.first
+        }
+        return nil
+    }
 
     public init(
         bots: BotsStore,
@@ -52,18 +82,8 @@ public struct ThreadsView: View {
             estopActive: estopActive
         )
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let visibleBots = trimmedQuery.isEmpty
-            ? state.bots
-            : state.bots.filter {
-                $0.displayName.localizedCaseInsensitiveContains(trimmedQuery)
-                    || $0.role.localizedCaseInsensitiveContains(trimmedQuery)
-            }
-        let visibleRooms = trimmedQuery.isEmpty
-            ? state.rooms
-            : state.rooms.filter {
-                $0.name.localizedCaseInsensitiveContains(trimmedQuery)
-                    || $0.metaLine.localizedCaseInsensitiveContains(trimmedQuery)
-            }
+        let visibleBots = Self.filterBots(state.bots, query: trimmedQuery)
+        let visibleRooms = Self.filterRooms(state.rooms, query: trimmedQuery)
         VStack(spacing: 0) {
             AgentFlowMobileHeader(
                 title: "내 봇",
@@ -102,25 +122,40 @@ public struct ThreadsView: View {
                             TextField("봇 또는 그룹 이름", text: $searchQuery)
                                 .font(AgentFlowFont.body)
                                 .foregroundStyle(palette.fg)
+                                .focused($searchFocused)
+                                .frame(minHeight: 44)
                             if !searchQuery.isEmpty {
                                 Button {
                                     searchQuery = ""
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .foregroundStyle(palette.fg4)
+                                        .frame(minWidth: 44, minHeight: 44)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                                 .accessibilityLabel("검색어 지우기")
                             }
                         }
-                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.leading, AgentFlowSpace.u4)
+                        .padding(.trailing, searchQuery.isEmpty ? AgentFlowSpace.u4 : AgentFlowSpace.u1)
                         .frame(minHeight: 47)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s1))
                         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                        .contentShape(Rectangle())
+                        .onTapGesture { searchFocused = true }
 
                         HStack(spacing: AgentFlowSpace.u3) {
-                            if let onOpenCatalog {
-                                Button(action: onOpenCatalog) {
+                            if !state.bots.isEmpty {
+                                Button {
+                                    if let target = Self.directBotDetailTarget(bots: state.bots, selectedBotId: state.selectedBotId) {
+                                        onOpenBot(target)
+                                    } else {
+                                        botDetailPickerPresented = true
+                                    }
+                                } label: {
                                     Text("봇 상세 · 설정")
                                         .font(AgentFlowFont.ui.weight(.medium))
                                         .foregroundStyle(palette.accent)
@@ -130,6 +165,7 @@ public struct ThreadsView: View {
                                 .buttonStyle(.plain)
                                 .frame(minHeight: 44)
                                 .contentShape(Rectangle())
+                                .accessibilityIdentifier("threads-bot-detail-button")
                             }
                             Spacer(minLength: 0)
                             if canCreateRoom {
@@ -170,7 +206,7 @@ public struct ThreadsView: View {
                             error: state.resumableError,
                             canResume: MobileBotActionGate.canResumeRecovery(
                                 scope: connection.state.activeProfile?.scope,
-                                estopActive: false,
+                                estopActive: estopActive,
                                 hostMode: nil
                             ),
                             onResume: { sessionId in
@@ -183,6 +219,8 @@ public struct ThreadsView: View {
                     }
                     if connection.state.activeProfile != nil, state.errorMessage == nil, state.bots.isEmpty && !state.isLoading {
                         EmptyStateCard(title: "봇이 없습니다", detail: "Desk에 등록된 봇이 생기면 여기에 표시됩니다.")
+                    } else if connection.state.activeProfile != nil, !trimmedQuery.isEmpty, visibleBots.isEmpty && visibleRooms.isEmpty {
+                        EmptyStateCard(title: "일치하는 봇이 없습니다", detail: "다른 봇이나 그룹 이름으로 검색해 보세요.")
                     }
 
                     if !visibleBots.isEmpty {
@@ -345,6 +383,60 @@ public struct ThreadsView: View {
         #if os(iOS)
         .toolbar(.hidden, for: .navigationBar)
         #endif
+        .sheet(isPresented: $botDetailPickerPresented) {
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                        SectionHeading(text: "상세 · 설정을 열 봇 선택")
+                        AgentFlowGroupedBox {
+                            ForEach(Array(state.bots.enumerated()), id: \.element.id) { index, bot in
+                                if index > 0 {
+                                    AgentFlowGroupedRowDivider()
+                                }
+                                Button {
+                                    botDetailPickerPresented = false
+                                    onOpenBot(bot)
+                                } label: {
+                                    HStack(spacing: AgentFlowSpace.u3) {
+                                        RemoteAvatarView(url: bot.avatarURL, seed: bot.slug, state: bot.state, size: 36, groundColor: palette.s1)
+                                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                            Text(bot.displayName)
+                                                .font(AgentFlowFont.ui.weight(.semibold))
+                                                .foregroundStyle(palette.fg)
+                                            Text("\(UserFacingCopy.botRoleLabelKo(bot.role)) · \(bot.approvalMode.labelKo)")
+                                                .font(AgentFlowFont.xxs)
+                                                .foregroundStyle(palette.fg3)
+                                        }
+                                        Spacer(minLength: 0)
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(palette.fg4)
+                                    }
+                                    .padding(.horizontal, AgentFlowSpace.u3)
+                                    .padding(.vertical, AgentFlowSpace.u3)
+                                    .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(TactileCardButtonStyle())
+                                .accessibilityIdentifier("threads-bot-detail-choice-\(bot.id)")
+                            }
+                        }
+                    }
+                    .padding(.horizontal, AgentFlowLayout.screenHorizontalPadding)
+                    .padding(.vertical, AgentFlowSpace.u3)
+                }
+                .screenBackground(palette)
+                .navigationTitle("봇 상세 · 설정")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("닫기") { botDetailPickerPresented = false }
+                    }
+                }
+            }
+        }
         .sheet(isPresented: $createRoomPresented) {
             CreateRoomSheetView(
                 bots: state.bots,

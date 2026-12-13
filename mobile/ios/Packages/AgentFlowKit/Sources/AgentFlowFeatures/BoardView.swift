@@ -47,12 +47,32 @@ public struct BoardView: View {
                     AgentFlowCircleIconButton(systemName: "gearshape", accessibilityLabel: "설정", action: onOpenSettings)
                 },
                 trailing: {
+                    AgentFlowCircleIconButton(
+                        systemName: "bell",
+                        accessibilityLabel: unreadCount > 0 ? "알림함, 안 읽음 \(unreadCount)" : "알림함",
+                        action: onOpenNotifications
+                    )
+                    .overlay(alignment: .topTrailing) {
+                        if unreadCount > 0 {
+                            Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
+                                .font(.system(size: 10, weight: .bold))
+                                .monospacedDigit()
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, AgentFlowSpace.u1)
+                                .frame(minWidth: 18, minHeight: 18)
+                                .background(Capsule(style: .continuous).fill(palette.failed))
+                                .overlay(Capsule(style: .continuous).strokeBorder(palette.bg, lineWidth: 1.5))
+                                .offset(x: 2, y: -2)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                }
+            )
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     HStack(spacing: AgentFlowSpace.u2) {
-                        AgentFlowCircleIconButton(
-                            systemName: "bell",
-                            accessibilityLabel: unreadCount > 0 ? "알림함, 안 읽음 \(unreadCount)" : "알림함",
-                            action: onOpenNotifications
-                        )
+                        chips(state: state)
                         Button(action: onOpenHalt) {
                             HStack(spacing: AgentFlowSpace.u1) {
                                 Image(systemName: "stop.fill").font(.system(size: 11))
@@ -67,11 +87,6 @@ public struct BoardView: View {
                         .buttonStyle(TactilePillButtonStyle())
                         .accessibilityLabel(estopActive ? "전체 봇 멈춤 중" : "전체 봇 멈춤")
                     }
-                }
-            )
-            ScrollView {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                    chips(state: state)
 
                     if connection.state.activeProfile == nil {
                         EmptyStateCard(
