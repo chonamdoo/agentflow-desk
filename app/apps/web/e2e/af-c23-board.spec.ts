@@ -13,6 +13,87 @@ interface ExternalAfStubCallRecord {
   human: boolean;
 }
 
+const UUIDV7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function withClaudeDiscoveryAndUuidv7Runs(
+  base: string,
+  baseEnv: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  const env = withClaudeDiscovery(base, baseEnv);
+  const afBin = join(base, "af-bin", "af");
+  const afOrig = join(base, "af-bin", "af-stub-orig");
+  renameSync(afBin, afOrig);
+  const shimPath = join(base, "af-bin", "af-uuidv7-shim.mjs");
+  const shimSource = `import { spawnSync } from "node:child_process";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const orig = ${JSON.stringify(afOrig)};
+const stateRoot = process.env.AGENT_FLOW_STATE_ROOT || ${JSON.stringify(join(base, "af-state"))};
+const args = process.argv.slice(2);
+const res = spawnSync(orig, args, { env: process.env, encoding: "utf8" });
+if (res.stderr) process.stderr.write(res.stderr);
+if (res.status !== 0 || args[0] !== "start") {
+  if (res.stdout) process.stdout.write(res.stdout);
+  process.exit(res.status ?? 1);
+}
+
+const firstLine = (res.stdout || "").trim().split("\\n", 1)[0] || "{}";
+let parsed = {};
+try {
+  parsed = JSON.parse(firstLine);
+} catch {
+  process.stdout.write(res.stdout || "");
+  process.exit(0);
+}
+const oldRun = typeof parsed.run === "string" ? parsed.run : "";
+if (!oldRun || /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(oldRun)) {
+  process.stdout.write(res.stdout || "");
+  process.exit(0);
+}
+
+const seqFile = join(stateRoot, "uuidv7-seq.txt");
+const seq = (existsSync(seqFile) ? Number.parseInt(readFileSync(seqFile, "utf8"), 10) || 0 : 0) + 1;
+writeFileSync(seqFile, String(seq));
+const newRun = \`0190a1b2-c3d4-7e5f-8a9b-\${String(seq).padStart(12, "0")}\`;
+
+const boardFile = join(stateRoot, "board.json");
+if (existsSync(boardFile)) {
+  const board = JSON.parse(readFileSync(boardFile, "utf8"));
+  for (const project of board.projects || []) {
+    for (const card of project.board?.cards || []) {
+      if (card.run === oldRun) card.run = newRun;
+    }
+    for (const run of project.board?.runs || []) {
+      if (run.run === oldRun) {
+        run.run = newRun;
+        if (typeof run.worktree === "string") {
+          run.worktree = run.worktree.replace(oldRun, newRun);
+        }
+      }
+    }
+  }
+  const tmp = \`\${boardFile}.shim.\${process.pid}\`;
+  writeFileSync(tmp, JSON.stringify(board));
+  renameSync(tmp, boardFile);
+  appendFileSync(join(stateRoot, "events.log"), '{"event":"board","command":"start"}\\n');
+}
+
+parsed.run = newRun;
+process.stdout.write(\`\${JSON.stringify(parsed)}\\n\`);
+process.exit(0);
+`;
+  writeFileSync(shimPath, shimSource, { mode: 0o755 });
+  const wrapper = `#!/bin/sh
+if [ "$1" = "start" ]; then
+  exec '${process.execPath.replaceAll("'", "'\\''")}' '${shimPath.replaceAll("'", "'\\''")}' "$@"
+fi
+exec '${afOrig.replaceAll("'", "'\\''")}' "$@"
+`;
+  writeFileSync(afBin, wrapper, { mode: 0o755 });
+  return env;
+}
+
 function readExternalAfStubCalls(server: E2eServer): ExternalAfStubCallRecord[] {
   const callsFile = join(server.home, "af-calls.jsonl");
   if (!existsSync(callsFile)) return [];
@@ -48,6 +129,19 @@ function flagValue(argv: readonly string[], flag: string): string | undefined {
   return idx >= 0 ? argv[idx + 1] : undefined;
 }
 
+function parseStartReceipt(rawReceipt: { origin?: string; run?: string; stdout?: string }) {
+  const parsedStdout = rawReceipt.stdout
+    ? (JSON.parse(rawReceipt.stdout.trim().split("\n", 1)[0] ?? "{}") as {
+        origin?: string;
+        run?: string;
+      })
+    : {};
+  return {
+    origin: rawReceipt.origin ?? parsedStdout.origin ?? "",
+    run: rawReceipt.run ?? parsedStdout.run ?? "",
+  };
+}
+
 test.describe("C23 web board against real af-desk-server with external af-stub executor (#834)", () => {
   let server: E2eServer;
 
@@ -55,7 +149,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     test.setTimeout(120_000);
     server = await startE2eServer({
       useAfStub: true,
-      env: withClaudeDiscovery,
+      env: withClaudeDiscoveryAndUuidv7Runs,
     });
     const headers = {
       authorization: `Bearer ${server.token}`,
@@ -73,7 +167,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     await server?.stop();
   });
 
-  test("enforces real-server policy/auth/read-only/revocation/offline 0-side-effect guards, inherited provider/workflow/model/effort args, lifecycle, and run.done truth", async ({
+  test("enforces real-server policy/auth/read-only/revocation/hold/offline 0-side-effect guards, inherited args, continuous created-run lifecycle, and run.done truth", async ({
     page,
   }) => {
     const pageErrors: string[] = [];
@@ -149,6 +243,20 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     await expect(page.getByTestId("af-start-provider-blocked")).toHaveAttribute(
       "data-block-code",
       "provider_disabled",
+    );
+    await expect(page.getByTestId("af-start-dialog-submit")).toBeDisabled();
+
+    const disableAllPatch = await page.request.patch(`${server.url}/api/settings`, {
+      headers,
+      data: { providers: { disabled: ["claude", "codex", "agy"] } },
+    });
+    expect(disableAllPatch.ok(), await disableAllPatch.text()).toBe(true);
+    await page.goto(`${new URL(server.launchUrl).origin}/projects/${project.id}?tab=work`);
+    await page.getByTestId("af-action-new-task").click();
+    await expect(page.getByTestId("af-task-provider-select")).toHaveValue("");
+    await expect(page.getByTestId("af-start-provider-blocked")).toHaveAttribute(
+      "data-block-code",
+      "all_providers_disabled",
     );
     await expect(page.getByTestId("af-start-dialog-submit")).toBeDisabled();
 
@@ -290,6 +398,14 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     ]);
     expect(claudeStartRes.ok(), await claudeStartRes.text()).toBe(true);
     await expect(page.getByTestId("af-start-dialog")).toBeHidden();
+    const claudeReceipt = parseStartReceipt(
+      (await claudeStartRes.json()) as { origin?: string; run?: string; stdout?: string },
+    );
+    expect(claudeReceipt.origin).toMatch(/^desk:/);
+    expect(claudeReceipt.run).toMatch(UUIDV7_RE);
+    await expect(
+      page.getByTestId(`af-card-${claudeReceipt.origin}`).getByTestId("af-card-state"),
+    ).toHaveText("WORKING");
 
     const claudeStartArgv = readExternalAfStubWriteCalls(server)
       .filter((call) => call.argv[0] === "start")
@@ -312,7 +428,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     await expect(page.getByTestId("af-task-provider-select")).toHaveValue("codex");
     await expect(page.getByTestId("af-start-codex-model-hidden")).toBeVisible();
     await page.getByTestId("af-task-title-input").fill("Codex inherited host worker");
-    await page.getByTestId("af-task-desc-input").fill("Verify codex start without managed model");
+    await page.getByTestId("af-task-desc-input").fill("Verify continuous lifecycle on started run");
 
     const [codexStartRes] = await Promise.all([
       page.waitForResponse(
@@ -322,6 +438,12 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     ]);
     expect(codexStartRes.ok(), await codexStartRes.text()).toBe(true);
     await expect(page.getByTestId("af-start-dialog")).toBeHidden();
+    const codexReceipt = parseStartReceipt(
+      (await codexStartRes.json()) as { origin?: string; run?: string; stdout?: string },
+    );
+    expect(codexReceipt.origin).toMatch(/^desk:/);
+    expect(codexReceipt.run).toMatch(UUIDV7_RE);
+    expect(codexReceipt.run).not.toBe(claudeReceipt.run);
 
     const startArgvs = readExternalAfStubWriteCalls(server)
       .filter((call) => call.argv[0] === "start")
@@ -332,120 +454,86 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     expect(startArgvs[1]).not.toContain("--managed");
     expect(startArgvs[1]).not.toContain("--model");
 
-    const lifecycleRunId = "0190a1b2-c3d4-7e5f-8a9b-000000000001";
-    seedBoard(server, {
-      schema: "af-board/1",
-      state_root: server.afStateDir,
-      projects: [
-        {
-          id: afProjectId,
-          path: project.path,
-          kit: { version: "0.2.0", capabilities: ["run"], differs_from_machine: false },
-          board: {
-            cards: [
-              {
-                key: "card:c23-lifecycle",
-                origin: "card:c23-lifecycle",
-                title: "C23 pause resume offline abort run",
-                provider: "codex",
-                host: "0190a1b2-c3d4-7e5f-8a9b-0000000000aa",
-                request_id: "0190a1b2-c3d4-7e5f-8a9b-000000000010",
-                run: lifecycleRunId,
-                card_state: "WORKING",
-              },
-            ],
-            runs: [
-              {
-                run: lifecycleRunId,
-                desired: "live",
-                intent_pending: false,
-                origin: "card:c23-lifecycle",
-                request_id: "0190a1b2-c3d4-7e5f-8a9b-000000000010",
-                attempt: { task: "t1", n: 1 },
-                waiting_on: "none",
-                scope: { frozen: false, leaves: [] },
-                cleanup: { pending: [], recovery: [] },
-                lock: { held: false },
-                worktree: join(project.path, "wt", lifecycleRunId),
-                card_state: "WORKING",
-              },
-            ],
-            requests: [],
-            scope: { grade: "A", root: project.path },
-            control: { hold: null },
-          },
-        },
-      ],
-    });
+    const createdCard = page.getByTestId(`af-card-${codexReceipt.origin}`);
+    await expect(createdCard).toBeVisible();
+    await expect(createdCard.getByTestId("af-card-state")).toHaveText("WORKING");
+    await expect(createdCard.getByTestId(`af-card-select-run-${codexReceipt.run}`)).toBeVisible();
 
-    const lifecycleCard = page.getByTestId("af-card-card:c23-lifecycle");
-    await expect(lifecycleCard.getByTestId("af-card-state")).toHaveText("WORKING");
+    await Promise.all([
+      page.waitForResponse((res) => res.url().endsWith("/api/af/hold") && res.status() === 200),
+      page.getByTestId("af-hold-button-pause").click(),
+    ]);
+    await expect(page.getByTestId("af-hold-banner")).toBeVisible();
+    await expect(createdCard.getByTestId("af-card-state")).toHaveText("PAUSED");
+    await expect(createdCard.getByTestId("af-action-resume")).toHaveCount(0);
+
+    await Promise.all([
+      page.waitForResponse((res) => res.url().endsWith("/api/af/hold") && res.status() === 200),
+      page.getByTestId("af-hold-clear").click(),
+    ]);
+    await expect(page.getByTestId("af-hold-banner")).toHaveCount(0);
+    await expect(createdCard.getByTestId("af-card-state")).toHaveText("IDLE");
 
     await Promise.all([
       page.waitForResponse((res) => res.url().endsWith("/api/af/pause") && res.status() === 200),
-      lifecycleCard.getByTestId("af-action-pause").click(),
+      createdCard.getByTestId("af-action-pause").click(),
     ]);
-    await expect(lifecycleCard.getByTestId("af-card-state")).toHaveText("PAUSED");
+    await expect(createdCard.getByTestId("af-card-state")).toHaveText("PAUSED");
 
+    const writesBeforeRevokedUi = readExternalAfStubWriteCalls(server).length;
+    await page.context().clearCookies();
+    const [revokedUiResumeRes] = await Promise.all([
+      page.waitForResponse((res) => res.url().endsWith("/api/af/resume")),
+      createdCard.getByTestId("af-action-resume").click(),
+    ]);
+    expect(revokedUiResumeRes.status()).toBe(401);
+    await expect(
+      page.getByRole("heading", { name: "Open AgentFlow from the terminal link" }),
+    ).toBeVisible();
+    expect(readExternalAfStubWriteCalls(server)).toHaveLength(writesBeforeRevokedUi);
+
+    await openProjectWorkTab(page, server, project.id);
+    await expect(createdCard.getByTestId("af-card-state")).toHaveText("PAUSED");
     await Promise.all([
       page.waitForResponse((res) => res.url().endsWith("/api/af/resume") && res.status() === 200),
-      lifecycleCard.getByTestId("af-action-resume").click(),
+      createdCard.getByTestId("af-action-resume").click(),
     ]);
-    await expect(lifecycleCard.getByTestId("af-card-state")).toHaveText("IDLE");
+    await expect(createdCard.getByTestId("af-card-state")).toHaveText("IDLE");
 
     const writesBeforeOffline = readExternalAfStubWriteCalls(server).length;
     await page.context().setOffline(true);
-    const abortBtn = lifecycleCard.getByTestId("af-action-abort");
-    const clickedOffline = await abortBtn
-      .isEnabled()
-      .then(async (enabled) => {
-        if (!enabled) return false;
-        await abortBtn.click();
-        return true;
-      })
-      .catch(() => false);
-
-    if (clickedOffline) {
-      await expect(page.getByTestId("af-request-banner")).toHaveAttribute(
-        "data-banner-state",
-        "unknown",
-      );
-    } else {
-      await expect(abortBtn).toBeDisabled();
-    }
+    await createdCard.getByTestId("af-action-abort").click();
+    await expect(page.getByTestId("af-request-banner")).toHaveAttribute(
+      "data-banner-state",
+      "unknown",
+    );
+    await expect(page.getByTestId("af-request-banner-retry")).toBeVisible();
     expect(readExternalAfStubWriteCalls(server)).toHaveLength(writesBeforeOffline);
-    await expect(lifecycleCard.getByTestId("af-card-state")).toHaveText("IDLE");
+    await expect(createdCard.getByTestId("af-card-state")).toHaveText("IDLE");
 
     await page.context().setOffline(false);
-    const retryBtn = page.getByTestId("af-request-banner-retry");
-    if (await retryBtn.isVisible().catch(() => false)) {
-      await Promise.all([
-        page.waitForResponse(
-          (res) => res.url().endsWith("/api/af/abort-run") && res.status() === 200,
-        ),
-        retryBtn.click(),
-      ]);
-    } else {
-      await expect(abortBtn).toBeEnabled();
-      await Promise.all([
-        page.waitForResponse(
-          (res) => res.url().endsWith("/api/af/abort-run") && res.status() === 200,
-        ),
-        abortBtn.click(),
-      ]);
-    }
-    await expect(lifecycleCard.getByTestId("af-card-state")).toHaveText("CANCELLED");
+    await Promise.all([
+      page.waitForResponse(
+        (res) => res.url().endsWith("/api/af/abort-run") && res.status() === 200,
+      ),
+      page.getByTestId("af-request-banner-retry").click(),
+    ]);
+    await expect(createdCard.getByTestId("af-card-state")).toHaveText("CANCELLED");
 
     const allWriteCalls = readExternalAfStubWriteCalls(server);
     expect(allWriteCalls).toHaveLength(writesBeforeOffline + 1);
     expect(allWriteCalls).toContainEqual(
-      expect.objectContaining({ argv: ["pause", "--run", lifecycleRunId], code: 0 }),
+      expect.objectContaining({ argv: ["pause", "--run", codexReceipt.run], code: 0 }),
     );
     expect(allWriteCalls).toContainEqual(
-      expect.objectContaining({ argv: ["resume", "--run", lifecycleRunId], code: 0 }),
+      expect.objectContaining({ argv: ["resume", "--run", codexReceipt.run], code: 0 }),
     );
     expect(allWriteCalls.filter((call) => call.argv[0] === "abort")).toEqual([
-      expect.objectContaining({ argv: ["abort", "--run", lifecycleRunId], code: 0, human: true }),
+      expect.objectContaining({
+        argv: ["abort", "--run", codexReceipt.run],
+        code: 0,
+        human: true,
+      }),
     ]);
 
     const prSha = "0123456789abcdef0123456789abcdef01234567";

@@ -2,6 +2,8 @@ import type { AfPresetSummary, ProviderInfo, Snapshot } from "@codeden/contracts
 
 export type AfCodingProviderId = "claude" | "codex";
 
+const KNOWN_AF_PROVIDERS = ["claude", "codex", "agy"] as const;
+
 export interface AfProviderDescriptorCapability {
   readonly id: string;
   readonly enabled?: boolean;
@@ -16,6 +18,11 @@ export interface AfStartProviderBlock {
   readonly provider: string;
   readonly title: string;
   readonly reason: string;
+}
+
+interface DelegationSupport {
+  readonly supported: boolean;
+  readonly explicit: boolean;
 }
 
 function normAfProjectPath(path?: string | null): string {
@@ -107,6 +114,63 @@ function matrixWorkflowDecision(
   return undefined;
 }
 
+function findDescriptor(
+  providerDescriptors: readonly AfProviderDescriptorCapability[] | undefined,
+  normalizedProviderId: string,
+): AfProviderDescriptorCapability | undefined {
+  return providerDescriptors?.find(
+    (entry) => normalizeAfStartProvider(entry.id) === normalizedProviderId,
+  );
+}
+
+function resolveAfCodingDelegationSupport(
+  normalizedProviderId: string,
+  providerDescriptors?: readonly AfProviderDescriptorCapability[],
+): DelegationSupport {
+  const descriptor = findDescriptor(providerDescriptors, normalizedProviderId);
+  const serverDelegation =
+    descriptor?.capabilities?.af_coding_delegation ?? descriptor?.capabilities?.afCodingDelegation;
+  if (typeof serverDelegation === "boolean") {
+    return { supported: serverDelegation, explicit: true };
+  }
+  return {
+    supported: isAfCodingProviderId(normalizedProviderId),
+    explicit: false,
+  };
+}
+
+function isProviderSettingsDisabled(
+  normalizedProviderId: string,
+  disabledProviders: readonly string[],
+  providerDescriptors?: readonly AfProviderDescriptorCapability[],
+): boolean {
+  const descriptor = findDescriptor(providerDescriptors, normalizedProviderId);
+  return disabledProviders.includes(normalizedProviderId) || descriptor?.enabled === false;
+}
+
+function collectCandidateProviders(
+  providerDescriptors?: readonly AfProviderDescriptorCapability[],
+): readonly string[] {
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  if (providerDescriptors) {
+    for (const descriptor of providerDescriptors) {
+      const id = normalizeAfStartProvider(descriptor.id);
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        ordered.push(id);
+      }
+    }
+  }
+  for (const known of KNOWN_AF_PROVIDERS) {
+    if (!seen.has(known)) {
+      seen.add(known);
+      ordered.push(known);
+    }
+  }
+  return ordered;
+}
+
 export function evaluateAfStartProviderBlock({
   providerId,
   disabledProviders,
@@ -120,26 +184,30 @@ export function evaluateAfStartProviderBlock({
 }): AfStartProviderBlock | null {
   const normalized = normalizeAfStartProvider(providerId);
   if (!normalized) {
+    const candidates = collectCandidateProviders(providerDescriptors);
+    const allDisabled = candidates.every((id) =>
+      isProviderSettingsDisabled(id, disabledProviders, providerDescriptors),
+    );
+    if (allDisabled) {
+      return {
+        code: "all_providers_disabled",
+        provider: "",
+        title: "모든 프로바이더가 비활성화되어 있습니다",
+        reason:
+          "설정에서 모든 프로바이더(Claude·Codex·Antigravity)가 비활성화되어 있어 코딩 작업을 시작할 수 없습니다. Claude 또는 Codex를 활성화해 주세요.",
+      };
+    }
     return {
       code: "no_eligible_af_coding_provider",
       provider: "",
       title: "실행 가능한 코딩 프로바이더가 없습니다",
       reason:
-        "서버 실행 정책과 비활성화 설정 기준으로 코딩 작업판에서 시작할 수 있는 프로바이더가 없습니다. 다른 프로바이더로 자동 대체하지 않습니다.",
+        "서버 실행 정책과 코딩 위임 지원 기준으로 코딩 작업판에서 시작할 수 있는 프로바이더가 없습니다. 다른 프로바이더로 자동 대체하지 않습니다.",
     };
   }
 
-  const descriptor = providerDescriptors?.find(
-    (entry) => normalizeAfStartProvider(entry.id) === normalized,
-  );
-  const serverDelegationSupport =
-    descriptor?.capabilities?.af_coding_delegation ?? descriptor?.capabilities?.afCodingDelegation;
-  const supportsDelegation =
-    serverDelegationSupport !== undefined
-      ? serverDelegationSupport
-      : isAfCodingProviderId(normalized);
-
-  if (!supportsDelegation) {
+  const delegation = resolveAfCodingDelegationSupport(normalized, providerDescriptors);
+  if (!delegation.supported) {
     if (normalized === "agy") {
       return {
         code: "unsupported_af_coding_provider",
@@ -153,7 +221,9 @@ export function evaluateAfStartProviderBlock({
       code: "unsupported_af_coding_provider",
       provider: normalized,
       title: "이 프로바이더로는 코딩 작업을 시작할 수 없습니다",
-      reason: `프로바이더 '${normalized}'는 \`af start --provider\` 코딩 위임을 지원하지 않아 시작할 수 없습니다. 다른 프로바이더로 자동 대체하지 않습니다.`,
+      reason: delegation.explicit
+        ? `서버가 프로바이더 '${normalized}'의 코딩 작업판 위임을 비활성화해 시작할 수 없습니다. 다른 프로바이더로 자동 대체하지 않습니다.`
+        : `프로바이더 '${normalized}'는 \`af start --provider\` 코딩 위임을 지원하지 않아 시작할 수 없습니다. 다른 프로바이더로 자동 대체하지 않습니다.`,
     };
   }
 
@@ -173,7 +243,7 @@ export function evaluateAfStartProviderBlock({
     };
   }
 
-  if (disabledProviders.includes(normalized) || descriptor?.enabled === false) {
+  if (isProviderSettingsDisabled(normalized, disabledProviders, providerDescriptors)) {
     return {
       code: "provider_disabled",
       provider: normalized,
@@ -231,17 +301,11 @@ export function resolveInheritedAfProvider({
     runnerProviders.every((p) => normalizeAfStartProvider(p.id) === "agy");
   if (runnerOnlyAgy) return "agy";
 
-  const codingCandidates: readonly string[] = providerDescriptors
-    ? providerDescriptors
-        .filter((d) => {
-          const cap = d.capabilities?.af_coding_delegation ?? d.capabilities?.afCodingDelegation;
-          return cap === true;
-        })
-        .map((d) => normalizeAfStartProvider(d.id))
-        .filter((id) => id.length > 0)
-    : ["claude", "codex"];
-
-  for (const candidate of codingCandidates) {
+  const candidates = collectCandidateProviders(providerDescriptors);
+  for (const candidate of candidates) {
+    if (!resolveAfCodingDelegationSupport(candidate, providerDescriptors).supported) {
+      continue;
+    }
     const block = evaluateAfStartProviderBlock({
       providerId: candidate,
       disabledProviders,
@@ -251,11 +315,7 @@ export function resolveInheritedAfProvider({
     if (!block) return candidate;
   }
 
-  const agyDescriptor = providerDescriptors?.find(
-    (entry) => normalizeAfStartProvider(entry.id) === "agy",
-  );
-  const agyEnabled = !disabledProviders.includes("agy") && agyDescriptor?.enabled !== false;
-  if (agyEnabled) {
+  if (!isProviderSettingsDisabled("agy", disabledProviders, providerDescriptors)) {
     return "agy";
   }
 

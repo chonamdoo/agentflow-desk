@@ -317,6 +317,7 @@ export function AfStartDialog({
     queryKey: ["af-compositions", projectId],
     queryFn: () => client.listAfCompositions(projectId),
     enabled: projectId.length > 0,
+    refetchOnMount: "always",
     retry: false,
   });
   const supportsReviewConfig = Boolean(
@@ -337,11 +338,9 @@ export function AfStartDialog({
   const builtins = list ? list.builtins : [];
   const customs = list?.kit.supportsCustomWorkflows ? list.customs : [];
   const allCompositions = useMemo(() => [...builtins, ...customs], [builtins, customs]);
+  const compositionsRefreshing = compositionsQuery.isPending || compositionsQuery.isFetching;
   const compositionsUnavailable =
-    compositionsQuery.isPending ||
-    compositionsQuery.isError ||
-    !list ||
-    allCompositions.length === 0;
+    compositionsRefreshing || compositionsQuery.isError || !list || allCompositions.length === 0;
 
   const [startTitle, setStartTitle] = useState(
     startTargetCard?.title || startTargetCard?.key || "",
@@ -803,16 +802,18 @@ export function AfStartDialog({
                 </optgroup>
               )}
             </select>
-            {compositionsQuery.isPending && !list && (
+            {compositionsRefreshing && (
               <p
                 role="status"
                 data-testid="af-start-compositions-loading"
                 className="text-2xs text-[var(--fg3)]"
               >
-                서버가 허용한 작업 흐름 목록을 불러오는 중입니다.
+                {list
+                  ? "서버가 허용한 최신 작업 흐름 목록을 다시 확인하는 중입니다."
+                  : "서버가 허용한 작업 흐름 목록을 불러오는 중입니다."}
               </p>
             )}
-            {compositionsQuery.isError && (
+            {!compositionsRefreshing && compositionsQuery.isError && (
               <p
                 role="alert"
                 data-testid="af-start-compositions-error"
@@ -822,15 +823,18 @@ export function AfStartDialog({
                 대신 보내지 않습니다.
               </p>
             )}
-            {!compositionsQuery.isError && list && allCompositions.length === 0 && (
-              <p
-                role="alert"
-                data-testid="af-start-no-compositions"
-                className="text-2xs text-[var(--refusal)]"
-              >
-                서버가 허용한 작업 흐름이 없어 시작할 수 없습니다.
-              </p>
-            )}
+            {!compositionsRefreshing &&
+              !compositionsQuery.isError &&
+              list &&
+              allCompositions.length === 0 && (
+                <p
+                  role="alert"
+                  data-testid="af-start-no-compositions"
+                  className="text-2xs text-[var(--refusal)]"
+                >
+                  서버가 허용한 작업 흐름이 없어 시작할 수 없습니다.
+                </p>
+              )}
             {list && !list.kit.supportsCustomWorkflows && list.customs.length > 0 && (
               <div className="flex items-center gap-2">
                 <p role="status" className="text-2xs text-[var(--fg3)]">
@@ -942,7 +946,13 @@ export function AfStartDialog({
               }}
               className="in w-full px-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
             >
-              {startProvider === "" && <option value="">실행 가능한 프로바이더 없음</option>}
+              {startProvider === "" && (
+                <option value="">
+                  {providerBlock?.code === "all_providers_disabled"
+                    ? "모든 프로바이더 비활성화됨"
+                    : "실행 가능한 프로바이더 없음"}
+                </option>
+              )}
               <option value="claude">{providerOptionLabel("Claude", claudeBlock)}</option>
               <option value="codex">{providerOptionLabel("Codex", codexBlock)}</option>
               <option value="agy">{providerOptionLabel("Antigravity (agy)", agyBlock)}</option>

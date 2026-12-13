@@ -365,6 +365,161 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
         ],
       }),
     ).toBeNull();
+
+    const omittedAndExplicitDescriptors = [
+      { id: "claude", enabled: true, capabilities: {} },
+      { id: "codex", enabled: true, capabilities: { af_coding_delegation: false } },
+      { id: "agy", enabled: true, capabilities: {} },
+    ];
+    expect(
+      evaluateAfStartProviderBlock({
+        providerId: "claude",
+        disabledProviders: [],
+        providerDescriptors: omittedAndExplicitDescriptors,
+      }),
+    ).toBeNull();
+    expect(
+      evaluateAfStartProviderBlock({
+        providerId: "codex",
+        disabledProviders: [],
+        providerDescriptors: omittedAndExplicitDescriptors,
+      })?.code,
+    ).toBe("unsupported_af_coding_provider");
+    expect(
+      evaluateAfStartProviderBlock({
+        providerId: "agy",
+        disabledProviders: [],
+        providerDescriptors: omittedAndExplicitDescriptors,
+      })?.code,
+    ).toBe("unsupported_af_coding_provider");
+
+    expect(
+      resolveInitialAfStartProvider({
+        presets: [],
+        runnerProviders: [],
+        disabledProviders: [],
+        providerDescriptors: omittedAndExplicitDescriptors,
+      }),
+    ).toBe("claude");
+
+    expect(
+      resolveInitialAfStartProvider({
+        presets: [],
+        runnerProviders: [],
+        disabledProviders: ["claude"],
+        providerDescriptors: omittedAndExplicitDescriptors,
+      }),
+    ).toBe("agy");
+
+    const claudeDisabledExplicitDescriptors = [
+      { id: "claude", enabled: true, capabilities: { af_coding_delegation: false } },
+      { id: "codex", enabled: true },
+      { id: "agy", enabled: true },
+    ];
+    expect(
+      evaluateAfStartProviderBlock({
+        providerId: "codex",
+        disabledProviders: [],
+        providerDescriptors: claudeDisabledExplicitDescriptors,
+      }),
+    ).toBeNull();
+    expect(
+      resolveInitialAfStartProvider({
+        presets: [],
+        runnerProviders: [],
+        disabledProviders: [],
+        providerDescriptors: claudeDisabledExplicitDescriptors,
+      }),
+    ).toBe("codex");
+
+    expect(
+      evaluateAfStartProviderBlock({
+        providerId: "",
+        disabledProviders: ["claude", "codex", "agy"],
+      })?.code,
+    ).toBe("all_providers_disabled");
+    expect(
+      evaluateAfStartProviderBlock({
+        providerId: "",
+        disabledProviders: ["agy"],
+        executionMatrix: {
+          claude: {
+            session: { allowed: true, code: null, reason: null, effectiveAutonomy: "supervised" },
+            bot: { allowed: true, code: null, reason: null, effectiveAutonomy: "supervised" },
+            room: { allowed: true, code: null, reason: null, effectiveAutonomy: "supervised" },
+            automation: {
+              allowed: true,
+              code: null,
+              reason: null,
+              effectiveAutonomy: "supervised",
+            },
+            workflow: {
+              allowed: false,
+              code: "policy_read_only",
+              reason: "Read only",
+              effectiveAutonomy: null,
+            },
+            swarm: { allowed: true, code: null, reason: null, effectiveAutonomy: "supervised" },
+          },
+          codex: {
+            session: { allowed: true, code: null, reason: null, effectiveAutonomy: "supervised" },
+            bot: { allowed: true, code: null, reason: null, effectiveAutonomy: "supervised" },
+            room: { allowed: true, code: null, reason: null, effectiveAutonomy: "supervised" },
+            automation: {
+              allowed: true,
+              code: null,
+              reason: null,
+              effectiveAutonomy: "supervised",
+            },
+            workflow: {
+              allowed: false,
+              code: "policy_read_only",
+              reason: "Read only",
+              effectiveAutonomy: null,
+            },
+            swarm: { allowed: true, code: null, reason: null, effectiveAutonomy: "supervised" },
+          },
+          agy: {
+            session: {
+              allowed: false,
+              code: "provider_disabled",
+              reason: "Disabled",
+              effectiveAutonomy: null,
+            },
+            bot: {
+              allowed: false,
+              code: "provider_disabled",
+              reason: "Disabled",
+              effectiveAutonomy: null,
+            },
+            room: {
+              allowed: false,
+              code: "provider_disabled",
+              reason: "Disabled",
+              effectiveAutonomy: null,
+            },
+            automation: {
+              allowed: false,
+              code: "provider_disabled",
+              reason: "Disabled",
+              effectiveAutonomy: null,
+            },
+            workflow: {
+              allowed: false,
+              code: "provider_disabled",
+              reason: "Disabled",
+              effectiveAutonomy: null,
+            },
+            swarm: {
+              allowed: false,
+              code: "provider_disabled",
+              reason: "Disabled",
+              effectiveAutonomy: null,
+            },
+          },
+        },
+      })?.code,
+    ).toBe("no_eligible_af_coding_provider");
   });
 
   it("matches inheritance and block codes between AfStartDialog and AfWorkflowDialog for auto+agy, project=auto+agent, and all-disabled", async () => {
@@ -398,7 +553,7 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
         agentDefault: "auto",
         disabled: ["claude", "codex", "agy"],
         expectedProvider: "",
-        expectedCode: "no_eligible_af_coding_provider",
+        expectedCode: "all_providers_disabled",
         wfTestId: "af-wf-provider-blocked",
       },
     ] as const;
@@ -558,6 +713,84 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
       expect(executeRestricted).toHaveBeenCalledWith(
         "start",
         expect.objectContaining({ composition: "bugfix" }),
+        "작업을 시작했습니다.",
+      );
+    });
+  });
+
+  it("blocks submission while re-verifying cached compositions after server removal with zero side effects", async () => {
+    const client = createMockClient();
+    const initialList = makeCompositionsResponse("proj-stale");
+    const updatedList = makeCompositionsResponse("proj-stale");
+    updatedList.builtins = updatedList.builtins.filter((item) => item.id !== "bugfix");
+
+    const deferred: { resolve: ((value: AfCompositionListResponse) => void) | null } = {
+      resolve: null,
+    };
+    const listSpy = vi
+      .spyOn(client, "listAfCompositions")
+      .mockResolvedValueOnce(initialList)
+      .mockImplementationOnce(
+        () =>
+          new Promise<AfCompositionListResponse>((resolve) => {
+            deferred.resolve = resolve;
+          }),
+      );
+    const executeAf = vi.fn(async () => true);
+
+    const { queryClient } = renderWithClient(
+      <AfStartDialog
+        projectId="proj-stale"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        executeAf={executeAf}
+      />,
+      client,
+    );
+
+    const bugfixChip = await screen.findByTestId("af-start-flow-chip-bugfix");
+    fireEvent.click(bugfixChip);
+    fireEvent.change(screen.getByTestId("af-task-title-input"), {
+      target: { value: "Stale composition test" },
+    });
+    fireEvent.change(screen.getByTestId("af-task-desc-input"), {
+      target: { value: "Must not submit while re-verifying" },
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(false),
+    );
+
+    void queryClient.invalidateQueries({ queryKey: ["af-compositions", "proj-stale"] });
+
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("af-start-compositions-loading").textContent).toContain(
+        "다시 확인하는 중",
+      );
+      expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(true);
+    });
+
+    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+    expect(executeAf).not.toHaveBeenCalled();
+
+    deferred.resolve?.(updatedList);
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("af-start-compositions-loading")).toBeNull();
+      expect(screen.queryByTestId("af-start-flow-chip-bugfix")).toBeNull();
+    });
+    expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(true);
+    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+    expect(executeAf).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("af-start-flow-chip-core-stage1"));
+    expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(false);
+    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+    await waitFor(() => {
+      expect(executeAf).toHaveBeenCalledWith(
+        "start",
+        expect.objectContaining({ composition: "core-stage1" }),
         "작업을 시작했습니다.",
       );
     });
