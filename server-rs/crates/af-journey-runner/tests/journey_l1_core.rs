@@ -1207,13 +1207,6 @@ fn absence_assertion_rejects_ambiguous_twins_and_checks_exact_text() {
     );
 }
 
-fn c50_build_id(hex_char: char) -> af_journey_runner::state_model::BuildIdentity {
-    af_journey_runner::state_model::BuildIdentity {
-        commit_sha: std::iter::repeat_n(hex_char, 40).collect(),
-        build_id: format!("c50-build-{hex_char}"),
-    }
-}
-
 fn c50_unique_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("af-c50-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -1225,13 +1218,13 @@ fn c50_unique_dir(tag: &str) -> PathBuf {
 async fn state_model_passes_across_surfaces_providers_and_class_b_off_leaving_zero_failure_artifacts()
  {
     use af_journey_runner::state_model::{
-        GeneratorConfig, GuardControl, ModelProvider, StateModelRunReport,
-        execute_and_shrink_real_server,
+        BuildIdentity, ClientExecutionKind, GeneratorConfig, GuardControl, ModelProvider,
+        PENDING_PLATFORM_ISSUES, StateModelRunReport, execute_and_shrink_real_server,
     };
     use af_journey_runner::ui_core::Surface;
 
     let paths = ensure_paths();
-    let build = c50_build_id('a');
+    let build = BuildIdentity::from_runtime(&paths, None, None).expect("runtime build identity");
     let artifacts = c50_unique_dir("pass-empty");
 
     let matrix = [
@@ -1260,11 +1253,21 @@ async fn state_model_passes_across_surfaces_providers_and_class_b_off_leaving_ze
                 restart_verified,
                 side_effects,
                 class_b_off: actual_off,
+                client_kind,
+                client_ui_evidence_complete,
+                pending_platform_issues,
                 ..
             } => {
                 assert_eq!(steps_executed, 6);
                 assert!(restart_verified);
                 assert_eq!(actual_off, class_b_off);
+                assert_eq!(client_kind, ClientExecutionKind::ServerApiContractOnly);
+                assert!(!client_ui_evidence_complete);
+                let expected_pending: Vec<String> = PENDING_PLATFORM_ISSUES
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect();
+                assert_eq!(pending_platform_issues, expected_pending);
                 assert_eq!(side_effects.denied_side_effects, 0);
             }
             StateModelRunReport::Failed { artifact, .. } => {
@@ -1288,16 +1291,19 @@ async fn state_model_passes_across_surfaces_providers_and_class_b_off_leaving_ze
 async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay_deterministically()
 {
     use af_journey_runner::state_model::{
-        ApprovalDecision, CounterexampleArtifact, GeneratorConfig, GuardControl, JourneyCommand,
-        ModelActor, ModelProvider, NegativeControl, RunOutcome, other_build_sha,
+        ApprovalDecision, BuildIdentity, ClientExecutionKind, CounterexampleArtifact,
+        EvidenceAuthority, ExecutionProvenance, GeneratorConfig, GuardControl, JourneyCommand,
+        ModelActor, ModelProvider, ObservationFault, ReplayVerdict, RunOutcome, other_build_sha,
         replay_counterexample_against_real_server, run_sequence_against_real_server,
         shrink_sequence, with_provider, with_surface,
     };
     use af_journey_runner::ui_core::Surface;
+    use std::os::unix::fs::PermissionsExt;
 
     let paths = ensure_paths();
-    let build_a = c50_build_id('a');
-    let build_b = c50_build_id('b');
+    let build_a = BuildIdentity::from_runtime(&paths, None, None).expect("runtime build");
+    let mut build_b = build_a.clone();
+    build_b.server_bin_sha256 = other_build_sha(&build_a.server_bin_sha256);
     let alt_sha = other_build_sha(&build_a.commit_sha);
     let artifacts = c50_unique_dir("neg-controls");
 
@@ -1310,16 +1316,6 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
             actor: ModelActor::Owner,
         },
         JourneyCommand::CreateBot {
-            slug: "c50-retry-bot".into(),
-            display_name: "Retry Bot".into(),
-            actor: ModelActor::Owner,
-        },
-        JourneyCommand::CreateBot {
-            slug: "c50-retry-bot".into(),
-            display_name: "Retry Bot".into(),
-            actor: ModelActor::Owner,
-        },
-        JourneyCommand::CreateBot {
             slug: "c50-ro-bot".into(),
             display_name: "Readonly Attempt".into(),
             actor: ModelActor::MobileReadonly,
@@ -1327,14 +1323,17 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
         JourneyCommand::ProvisionAndRevokeMobile {
             scope: "mobile:standard".into(),
         },
-        JourneyCommand::ReplayRecordedUi {
+        JourneyCommand::OfflineDisconnectAndRetry {
+            preset_after_reconnect: "friendly".into(),
+        },
+        JourneyCommand::ReplayOfflineUiContract {
             surface: Surface::Web,
             cache_commit_sha: alt_sha.clone(),
             target_test_id: "search-query-input".into(),
             live_test_id: "search-query-input".into(),
             action_value: "stale-build-query".into(),
         },
-        JourneyCommand::ReplayRecordedUi {
+        JourneyCommand::ReplayOfflineUiContract {
             surface: Surface::Web,
             cache_commit_sha: build_a.commit_sha.clone(),
             target_test_id: "search-query-input".into(),
@@ -1365,46 +1364,106 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
                 restart_verified: true,
                 ref side_effects,
                 ..
-            } if side_effects.persisted_bot_count == 1 && side_effects.denied_side_effects == 0
+            } if side_effects.offline_disconnects == 1
+                && side_effects.retry_attempts == 1
+                && side_effects.approval_decisions == 1
+                && side_effects.denied_side_effects == 0
         ),
         "baseline enforced run must pass with class_b_off=true: {baseline:?}"
     );
 
+    let duplicate_bot_seq = vec![
+        JourneyCommand::CreateBot {
+            slug: "c50-dup-bot".into(),
+            display_name: "First".into(),
+            actor: ModelActor::Owner,
+        },
+        JourneyCommand::CreateBot {
+            slug: "c50-dup-bot".into(),
+            display_name: "Second".into(),
+            actor: ModelActor::Owner,
+        },
+    ];
+    let dup_outcome = run_sequence_against_real_server(
+        &duplicate_bot_seq,
+        Surface::Web,
+        &build_a,
+        true,
+        GuardControl::Enforced,
+        &paths,
+    )
+    .await;
+    assert!(
+        matches!(
+            dup_outcome,
+            RunOutcome::Mismatch(ref m) if m.code == "SERVER_500_ON_DUPLICATE_CONFLICT"
+        ),
+        "duplicate POST /api/bots returning 500 must NEVER be treated as normal 409: {dup_outcome:?}"
+    );
+
+    let broken_dir = c50_unique_dir("broken-harness");
+    let broken_srv = broken_dir.join("broken-srv");
+    fs::write(&broken_srv, "#!/bin/sh\nexit 1\n").expect("write broken");
+    fs::set_permissions(&broken_srv, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mut broken_paths = paths.clone();
+    broken_paths.server_bin = broken_srv;
+    let harness_outcome = run_sequence_against_real_server(
+        &[JourneyCommand::ReadSecrets {
+            actor: ModelActor::Owner,
+        }],
+        Surface::Web,
+        &build_a,
+        true,
+        GuardControl::Enforced,
+        &broken_paths,
+    )
+    .await;
+    assert!(
+        matches!(harness_outcome, RunOutcome::HarnessError(_)),
+        "harness failure must stay HarnessError, never Mismatch: {harness_outcome:?}"
+    );
+    let _ = fs::remove_dir_all(&broken_dir);
+
     let controls = [
         (
-            NegativeControl::IgnoreReadonlyDenial,
+            ObservationFault::MutatedReadonlyMutationAccepted,
             "READONLY_MUTATION_ALLOWED",
             1usize,
         ),
         (
-            NegativeControl::IgnoreRevokedCredential,
+            ObservationFault::MutatedRevokedCredentialAccepted,
             "REVOKED_CREDENTIAL_ACCEPTED",
             1usize,
         ),
         (
-            NegativeControl::AllowBuildCacheMismatch,
+            ObservationFault::MutatedOfflineGhostSideEffect,
+            "OFFLINE_GHOST_SIDE_EFFECT",
+            1usize,
+        ),
+        (
+            ObservationFault::AllowBuildCacheMismatch,
             "UI_BUILD_MISMATCH_UNCAUGHT",
             1usize,
         ),
         (
-            NegativeControl::AllowWrongUiElement,
+            ObservationFault::AllowWrongUiElement,
             "UI_WRONG_ELEMENT_UNCAUGHT",
             1usize,
         ),
         (
-            NegativeControl::IgnoreDuplicateApprovalSideEffect,
+            ObservationFault::MutatedApprovalSecondDecisionAccepted,
             "APPROVAL_RACE_VIOLATION",
             1usize,
         ),
         (
-            NegativeControl::IgnoreRestartDivergence,
+            ObservationFault::MutatedRestartStateDiverged,
             "RESTART_DIVERGENCE",
             1usize,
         ),
     ];
 
     for (idx, (control, expected_code, max_minimal_len)) in controls.into_iter().enumerate() {
-        let guard = GuardControl::Disabled(control);
+        let guard = GuardControl::ObserveFault(control);
         let initial = run_sequence_against_real_server(
             &full_sequence,
             Surface::Web,
@@ -1419,7 +1478,7 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
         };
         assert_eq!(mismatch.code, expected_code, "{control:?}");
 
-        let shrunk = shrink_sequence(&full_sequence, mismatch, |cand| {
+        let shrunk = shrink_sequence(&full_sequence, *mismatch, |cand| {
             let build = build_a.clone();
             let paths = paths.clone();
             async move {
@@ -1439,7 +1498,7 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
             !shrunk.minimal_mismatch.accessibility_elements.is_empty(),
             "{control:?} must capture accessibility elements"
         );
-        if control == NegativeControl::IgnoreRestartDivergence {
+        if control == ObservationFault::MutatedRestartStateDiverged {
             assert!(
                 shrunk.minimal_mismatch.restart_result.is_some(),
                 "restart divergence must retain restart_result"
@@ -1454,16 +1513,30 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
             build: build_a.clone(),
             class_b_off: true,
         };
-        let artifact = CounterexampleArtifact::from_shrink(&cfg, &shrunk).expect("artifact");
+        let provenance = ExecutionProvenance {
+            authority: EvidenceAuthority::ClassARunner,
+            client_kind: ClientExecutionKind::ServerApiContractOnly,
+            server_version: "0.2.0-journey-l1".into(),
+            server_bin_sha256: build_a.server_bin_sha256.clone(),
+            runner_bin_sha256: build_a.runner_bin_sha256.clone(),
+        };
+        let artifact =
+            CounterexampleArtifact::from_shrink(&cfg, &shrunk, provenance).expect("artifact");
         let saved_path = artifact.save_to_dir(&artifacts).expect("save artifact");
 
         let replayed_still_fails =
             replay_counterexample_against_real_server(&saved_path, &build_a, true, guard, &paths)
                 .await
-                .expect("replay under mutated control");
+                .expect("replay under same fault");
         assert!(
-            matches!(replayed_still_fails, RunOutcome::Mismatch(ref m) if m.code == expected_code),
-            "replaying minimal counterexample must reproduce {expected_code}: {replayed_still_fails:?}"
+            matches!(
+                replayed_still_fails,
+                ReplayVerdict::Reproduced {
+                    ref observed_mismatch,
+                    ..
+                } if observed_mismatch.code == expected_code
+            ),
+            "replaying minimal counterexample must classify as Reproduced({expected_code}): {replayed_still_fails:?}"
         );
 
         let replayed_enforced_passes = replay_counterexample_against_real_server(
@@ -1476,8 +1549,8 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
         .await
         .expect("replay under enforced guard");
         assert!(
-            matches!(replayed_enforced_passes, RunOutcome::Pass { .. }),
-            "enforced guard must pass minimal counterexample for {control:?}: {replayed_enforced_passes:?}"
+            matches!(replayed_enforced_passes, ReplayVerdict::FixedPass { .. }),
+            "enforced guard must classify as FixedPass for {control:?}: {replayed_enforced_passes:?}"
         );
 
         let wrong_build = replay_counterexample_against_real_server(
@@ -1488,7 +1561,7 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
             &paths,
         )
         .await
-        .expect_err("different build must be rejected");
+        .expect_err("different server binary sha must be rejected");
         assert!(wrong_build.contains("UI_BUILD_MISMATCH"), "{wrong_build}");
 
         let on_gpui = with_surface(&artifact.minimal_commands, Surface::Gpui);
@@ -1508,7 +1581,224 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
         );
     }
 
+    let drift_seq = vec![
+        JourneyCommand::CreateBot {
+            slug: "c50-drift-ro".into(),
+            display_name: "RO".into(),
+            actor: ModelActor::MobileReadonly,
+        },
+        JourneyCommand::CheckRestartPersistence,
+    ];
+    let RunOutcome::Mismatch(ro_init) = run_sequence_against_real_server(
+        &drift_seq,
+        Surface::Web,
+        &build_a,
+        true,
+        GuardControl::ObserveFault(ObservationFault::MutatedReadonlyMutationAccepted),
+        &paths,
+    )
+    .await
+    else {
+        panic!("expected readonly mismatch");
+    };
+    let drift_cfg = GeneratorConfig {
+        seed: 0x999,
+        surface: Surface::Web,
+        provider: ModelProvider::Claude,
+        length: 2,
+        build: build_a.clone(),
+        class_b_off: true,
+    };
+    let drift_shrink = af_journey_runner::state_model::ShrinkResult {
+        original: drift_seq.clone(),
+        minimal: drift_seq,
+        initial_mismatch: (*ro_init).clone(),
+        minimal_mismatch: *ro_init,
+        shrink_attempts: 1,
+    };
+    let drift_prov = ExecutionProvenance {
+        authority: EvidenceAuthority::ClassARunner,
+        client_kind: ClientExecutionKind::ServerApiContractOnly,
+        server_version: "0.2.0-journey-l1".into(),
+        server_bin_sha256: build_a.server_bin_sha256.clone(),
+        runner_bin_sha256: build_a.runner_bin_sha256.clone(),
+    };
+    let drift_artifact = CounterexampleArtifact::from_shrink(&drift_cfg, &drift_shrink, drift_prov)
+        .expect("drift artifact");
+    let drift_path = drift_artifact
+        .save_to_dir(&artifacts)
+        .expect("save drift artifact");
+    let diff_verdict = replay_counterexample_against_real_server(
+        &drift_path,
+        &build_a,
+        true,
+        GuardControl::ObserveFault(ObservationFault::MutatedRestartStateDiverged),
+        &paths,
+    )
+    .await
+    .expect("different failure replay");
+    assert!(
+        matches!(
+            diff_verdict,
+            ReplayVerdict::DifferentFailure {
+                ref expected_signature,
+                ref observed_signature,
+                ..
+            } if expected_signature.code == "READONLY_MUTATION_ALLOWED"
+                && observed_signature.code == "RESTART_DIVERGENCE"
+        ),
+        "must distinguish DifferentFailure from Reproduced: {diff_verdict:?}"
+    );
+
     let _ = fs::remove_dir_all(&artifacts);
+}
+
+#[tokio::test]
+async fn live_browser_ui_action_verifies_real_server_effect_restart_broken_button_and_wrong_element()
+ {
+    use af_journey_runner::state_model::{
+        BuildIdentity, RunOutcome, other_build_sha, record_live_browser_settings_bundle,
+        verify_live_browser_replay_server_effect_and_restart,
+    };
+
+    let paths = ensure_paths();
+    let build = BuildIdentity::from_runtime(&paths, None, None).expect("runtime build");
+    let dir = c50_unique_dir("live-browser");
+    let working_dir = dir.join("working");
+    let broken_dir = dir.join("broken");
+    let wrong_id_dir = dir.join("wrong-id");
+    for d in [&working_dir, &broken_dir, &wrong_id_dir] {
+        fs::create_dir_all(d).expect("mkdir web");
+    }
+
+    let working_html = r#"<!doctype html><html><body>
+<select data-testid="settings-tone-preset" aria-label="Tone Preset">
+  <option value="default">default</option>
+  <option value="concise">concise</option>
+</select>
+<button data-testid="settings-save-btn" aria-label="Save Settings">Save Settings</button>
+<div role="status" data-testid="settings-save-status">Idle</div>
+<script src="/app.js"></script>
+</body></html>"#;
+
+    let working_js = r#"const token = new URLSearchParams(location.search).get("token") || "";
+document.querySelector('[data-testid="settings-save-btn"]').addEventListener("click", async () => {
+  const preset = document.querySelector('[data-testid="settings-tone-preset"]').value;
+  await fetch("/api/settings", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token },
+    body: JSON.stringify({ responseStyle: { preset } })
+  });
+});
+"#;
+
+    let broken_html = r#"<!doctype html><html><body>
+<select data-testid="settings-tone-preset" aria-label="Tone Preset">
+  <option value="default">default</option>
+  <option value="concise">concise</option>
+</select>
+<button data-testid="settings-save-btn" aria-label="Save Settings">Save Settings</button>
+<div role="status" data-testid="settings-save-status">Idle</div>
+</body></html>"#;
+
+    let wrong_id_html = r#"<!doctype html><html><body>
+<select data-testid="settings-tone-preset" aria-label="Tone Preset">
+  <option value="default">default</option>
+  <option value="concise">concise</option>
+</select>
+<button data-testid="wrong-save-btn" aria-label="Save Settings">Save Settings</button>
+<div role="status" data-testid="settings-save-status">Idle</div>
+</body></html>"#;
+
+    fs::write(working_dir.join("index.html"), working_html).expect("working html");
+    fs::write(working_dir.join("app.js"), working_js).expect("working js");
+    fs::write(broken_dir.join("index.html"), broken_html).expect("broken html");
+    fs::write(wrong_id_dir.join("index.html"), wrong_id_html).expect("wrong id html");
+
+    let (cached, bundle_bytes) =
+        record_live_browser_settings_bundle(&working_dir, "concise", &build, true, &paths)
+            .await
+            .expect("record live browser bundle");
+
+    let pass = verify_live_browser_replay_server_effect_and_restart(
+        &working_dir,
+        &cached,
+        &bundle_bytes,
+        "concise",
+        &build,
+        true,
+        &paths,
+    )
+    .await;
+    assert!(
+        matches!(
+            pass,
+            RunOutcome::Pass {
+                restart_verified: true,
+                steps_executed: 3,
+                ..
+            }
+        ),
+        "working live browser Save button must persist across real af-desk-server restart: {pass:?}"
+    );
+
+    let broken = verify_live_browser_replay_server_effect_and_restart(
+        &broken_dir,
+        &cached,
+        &bundle_bytes,
+        "concise",
+        &build,
+        true,
+        &paths,
+    )
+    .await;
+    assert!(
+        matches!(
+            broken,
+            RunOutcome::Mismatch(ref m) if m.code == "CLIENT_UI_EFFECT_MISSING"
+        ),
+        "broken Save button must FAIL because real server never mutated: {broken:?}"
+    );
+
+    let wrong_el = verify_live_browser_replay_server_effect_and_restart(
+        &wrong_id_dir,
+        &cached,
+        &bundle_bytes,
+        "concise",
+        &build,
+        true,
+        &paths,
+    )
+    .await;
+    assert!(
+        matches!(
+            wrong_el,
+            RunOutcome::Mismatch(ref m) if m.code == "UI_WRONG_ELEMENT"
+        ),
+        "live driver must reject wrong data-testid sharing same aria-label: {wrong_el:?}"
+    );
+
+    let mut other_build = build.clone();
+    other_build.commit_sha = other_build_sha(&build.commit_sha);
+    let stale_build = verify_live_browser_replay_server_effect_and_restart(
+        &working_dir,
+        &cached,
+        &bundle_bytes,
+        "concise",
+        &other_build,
+        true,
+        &paths,
+    )
+    .await;
+    assert!(
+        matches!(
+            stale_build,
+            RunOutcome::Mismatch(ref m) if m.code == "UI_BUILD_MISMATCH"
+        ),
+        "live browser replay must reject cache from another build: {stale_build:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1564,11 +1854,12 @@ async fn recorded_ui_offline_replay_blocks_wrong_build_wrong_element_and_mcp_aut
     };
 
     let mut ok_driver = SnapshotFixtureDriver::new(vec![make_node("search-box")]);
-    let touched = step
+    let summary = step
         .replay_with_driver(bundle.as_bytes(), Some(&commit_a), true, &mut ok_driver)
         .await
         .expect("valid offline replay");
-    assert_eq!(touched.len(), 2);
+    assert_eq!(summary.operations_executed, 2);
+    assert_eq!(summary.touched_targets.len(), 2);
     assert_eq!(ok_driver.nodes()[0].value, "offline-replay");
 
     let mut build_driver = SnapshotFixtureDriver::new(vec![make_node("search-box")]);
@@ -1647,17 +1938,19 @@ async fn recorded_ui_offline_replay_blocks_wrong_build_wrong_element_and_mcp_aut
 }
 
 #[tokio::test]
-async fn state_model_cli_runs_real_server_with_class_b_off_and_replays_saved_counterexample() {
+async fn state_model_cli_runs_real_server_redacts_secret_canary_and_distinguishes_replay_verdicts()
+{
     use af_journey_runner::state_model::{
-        CounterexampleArtifact, GeneratorConfig, GuardControl, JourneyCommand, ModelActor,
-        ModelProvider, NegativeControl, RunOutcome, run_sequence_against_real_server,
+        BuildIdentity, ClientExecutionKind, CounterexampleArtifact, EvidenceAuthority,
+        ExecutionProvenance, GeneratorConfig, GuardControl, JourneyCommand, ModelActor,
+        ModelProvider, ObservationFault, other_build_sha, run_sequence_against_real_server,
         shrink_sequence,
     };
     use af_journey_runner::ui_core::Surface;
 
     let paths = ensure_paths();
     let dir = c50_unique_dir("cli");
-    let build = c50_build_id('c');
+    let build = BuildIdentity::from_runtime(&paths, None, None).expect("runtime build");
 
     let pass_out = Command::new(&paths.runner_bin)
         .args([
@@ -1670,10 +1963,6 @@ async fn state_model_cli_runs_real_server_with_class_b_off_and_replays_saved_cou
             "claude",
             "--length",
             "4",
-            "--commit-sha",
-            &build.commit_sha,
-            "--build-id",
-            &build.build_id,
             "--class-b-off",
             "--artifact-dir",
         ])
@@ -1694,8 +1983,11 @@ async fn state_model_cli_runs_real_server_with_class_b_off_and_replays_saved_cou
     assert_eq!(parsed["status"], "passed");
     assert_eq!(parsed["class_b_off"], true);
     assert_eq!(parsed["restart_verified"], true);
+    assert_eq!(parsed["client_ui_evidence_complete"], false);
+    assert_eq!(parsed["build"]["serverBinSha256"], build.server_bin_sha256);
     assert_eq!(fs::read_dir(&dir).expect("read dir").count(), 0);
 
+    let canary = ["gh", "p_", &"k".repeat(40)].concat();
     let cfg = GeneratorConfig {
         seed: 0x855,
         surface: Surface::Android,
@@ -1705,20 +1997,20 @@ async fn state_model_cli_runs_real_server_with_class_b_off_and_replays_saved_cou
         class_b_off: true,
     };
     let seq = vec![
-        JourneyCommand::CreateBot {
-            slug: "cli-ro".into(),
-            display_name: "CLI RO".into(),
+        JourneyCommand::StartSessionTurn {
+            provider: ModelProvider::Agy,
+            prompt: format!("canary-input {canary}"),
             actor: ModelActor::MobileReadonly,
         },
         JourneyCommand::CheckRestartPersistence,
     ];
-    let guard = GuardControl::Disabled(NegativeControl::IgnoreReadonlyDenial);
-    let RunOutcome::Mismatch(initial) =
+    let guard = GuardControl::ObserveFault(ObservationFault::MutatedReadonlyMutationAccepted);
+    let af_journey_runner::state_model::RunOutcome::Mismatch(initial) =
         run_sequence_against_real_server(&seq, Surface::Android, &build, true, guard, &paths).await
     else {
         panic!("expected mismatch");
     };
-    let shrunk = shrink_sequence(&seq, initial, |cand| {
+    let shrunk = shrink_sequence(&seq, *initial, |cand| {
         let build = build.clone();
         let paths = paths.clone();
         async move {
@@ -1727,56 +2019,139 @@ async fn state_model_cli_runs_real_server_with_class_b_off_and_replays_saved_cou
         }
     })
     .await;
-    let artifact = CounterexampleArtifact::from_shrink(&cfg, &shrunk).expect("artifact");
+    let provenance = ExecutionProvenance {
+        authority: EvidenceAuthority::ClassARunner,
+        client_kind: ClientExecutionKind::ServerApiContractOnly,
+        server_version: "0.2.0-journey-l1".into(),
+        server_bin_sha256: build.server_bin_sha256.clone(),
+        runner_bin_sha256: build.runner_bin_sha256.clone(),
+    };
+    let artifact =
+        CounterexampleArtifact::from_shrink(&cfg, &shrunk, provenance).expect("artifact");
     let saved = artifact.save_to_dir(&dir).expect("save");
+    let file_text = fs::read_to_string(&saved).expect("read artifact");
+    assert!(
+        !file_text.contains(&canary),
+        "secret canary leaked into artifact file: {file_text}"
+    );
 
     let replay_ok = Command::new(&paths.runner_bin)
         .args(["state-model", "--replay"])
         .arg(&saved)
-        .args([
-            "--commit-sha",
-            &build.commit_sha,
-            "--build-id",
-            &build.build_id,
-            "--class-b-off",
-            "--server-bin",
-        ])
+        .args(["--class-b-off", "--server-bin"])
         .arg(&paths.server_bin)
         .arg("--migrations-dir")
         .arg(&paths.migrations_dir)
         .output()
         .expect("replay cli");
+    let replay_stdout = String::from_utf8_lossy(&replay_ok.stdout);
+    let replay_stderr = String::from_utf8_lossy(&replay_ok.stderr);
     assert!(
         replay_ok.status.success(),
-        "stdout={} stderr={}",
-        String::from_utf8_lossy(&replay_ok.stdout),
-        String::from_utf8_lossy(&replay_ok.stderr)
+        "stdout={replay_stdout} stderr={replay_stderr}"
     );
-    let replay_json: Value = serde_json::from_slice(&replay_ok.stdout).expect("replay json");
-    assert_eq!(replay_json["status"], "replayed_pass");
+    assert!(!replay_stdout.contains(&canary), "canary in stdout");
+    assert!(!replay_stderr.contains(&canary), "canary in stderr");
+    let replay_json: Value = serde_json::from_str(&replay_stdout).expect("replay json");
+    assert_eq!(replay_json["status"], "fixed_pass");
 
-    let other = c50_build_id('d');
+    let dup_seq = vec![
+        JourneyCommand::CreateBot {
+            slug: "cli-dup-500".into(),
+            display_name: format!("dup {canary}"),
+            actor: ModelActor::Owner,
+        },
+        JourneyCommand::CreateBot {
+            slug: "cli-dup-500".into(),
+            display_name: format!("dup {canary}"),
+            actor: ModelActor::Owner,
+        },
+    ];
+    let af_journey_runner::state_model::RunOutcome::Mismatch(dup_init) =
+        run_sequence_against_real_server(
+            &dup_seq,
+            Surface::Web,
+            &build,
+            true,
+            GuardControl::Enforced,
+            &paths,
+        )
+        .await
+    else {
+        panic!("expected 500 mismatch on duplicate bot");
+    };
+    let dup_shrink = af_journey_runner::state_model::ShrinkResult {
+        original: dup_seq.clone(),
+        minimal: dup_seq,
+        initial_mismatch: (*dup_init).clone(),
+        minimal_mismatch: *dup_init,
+        shrink_attempts: 1,
+    };
+    let dup_prov = ExecutionProvenance {
+        authority: EvidenceAuthority::ClassARunner,
+        client_kind: ClientExecutionKind::ServerApiContractOnly,
+        server_version: "0.2.0-journey-l1".into(),
+        server_bin_sha256: build.server_bin_sha256.clone(),
+        runner_bin_sha256: build.runner_bin_sha256.clone(),
+    };
+    let dup_cfg = GeneratorConfig {
+        seed: 0x856,
+        surface: Surface::Web,
+        provider: ModelProvider::Claude,
+        length: 2,
+        build: build.clone(),
+        class_b_off: true,
+    };
+    let dup_artifact =
+        CounterexampleArtifact::from_shrink(&dup_cfg, &dup_shrink, dup_prov).expect("dup art");
+    let dup_saved = dup_artifact.save_to_dir(&dir).expect("save dup");
+    let dup_file_text = fs::read_to_string(&dup_saved).expect("read dup");
+    assert!(!dup_file_text.contains(&canary), "canary in dup artifact");
+
+    let replay_reproduced = Command::new(&paths.runner_bin)
+        .args(["state-model", "--replay"])
+        .arg(&dup_saved)
+        .args(["--class-b-off", "--server-bin"])
+        .arg(&paths.server_bin)
+        .arg("--migrations-dir")
+        .arg(&paths.migrations_dir)
+        .output()
+        .expect("replay reproduced cli");
+    let rep_stdout = String::from_utf8_lossy(&replay_reproduced.stdout);
+    let rep_stderr = String::from_utf8_lossy(&replay_reproduced.stderr);
+    assert_eq!(
+        replay_reproduced.status.code(),
+        Some(1),
+        "stdout={rep_stdout} stderr={rep_stderr}"
+    );
+    assert!(
+        !rep_stdout.contains(&canary),
+        "canary leaked to replay stdout"
+    );
+    assert!(
+        !rep_stderr.contains(&canary),
+        "canary leaked to replay stderr"
+    );
+    let rep_json: Value = serde_json::from_str(&rep_stdout).expect("rep json");
+    assert_eq!(rep_json["status"], "reproduced");
+
+    let other_sha = other_build_sha(&build.commit_sha);
     let replay_bad_build = Command::new(&paths.runner_bin)
         .args(["state-model", "--replay"])
         .arg(&saved)
-        .args([
-            "--commit-sha",
-            &other.commit_sha,
-            "--build-id",
-            &other.build_id,
-            "--server-bin",
-        ])
+        .args(["--commit-sha", &other_sha, "--server-bin"])
         .arg(&paths.server_bin)
         .arg("--migrations-dir")
         .arg(&paths.migrations_dir)
         .output()
         .expect("replay wrong build cli");
     assert!(!replay_bad_build.status.success());
+    let bad_stderr = String::from_utf8_lossy(&replay_bad_build.stderr);
     assert!(
-        String::from_utf8_lossy(&replay_bad_build.stderr).contains("UI_BUILD_MISMATCH"),
-        "stderr={}",
-        String::from_utf8_lossy(&replay_bad_build.stderr)
+        bad_stderr.contains("UI_BUILD_MISMATCH"),
+        "stderr={bad_stderr}"
     );
+    assert!(!bad_stderr.contains(&canary), "canary in stderr");
 
     let _ = fs::remove_dir_all(&dir);
 }

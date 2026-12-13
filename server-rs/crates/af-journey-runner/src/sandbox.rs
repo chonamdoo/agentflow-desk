@@ -88,6 +88,7 @@ pub struct SandboxLaunchConfig {
     pub extra_parent_env: Vec<(String, String)>,
     pub audit_child_env: bool,
     pub class_b_off: bool,
+    pub web_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -489,6 +490,9 @@ async fn spawn_server_process(
         env.insert("AFDESK_B_OFF".to_owned(), "1".to_owned());
         env.insert("AFDESK_QA_MCP_OFF".to_owned(), "1".to_owned());
     }
+    if let Some(web_dir) = &cfg.web_dir {
+        env.insert("AFDESK_WEB_DIR".to_owned(), web_dir.display().to_string());
+    }
     let mut cmd = Command::new(&cfg.paths.server_bin);
     let base_flags = "--host 127.0.0.1 --port 0 --version 0.2.0-journey-l1";
     cmd.env_clear()
@@ -809,7 +813,7 @@ impl OutOfProcessSandbox {
         })
     }
 
-    pub async fn restart_server(&mut self, host_mode: Option<&str>) -> Result<(), String> {
+    pub async fn stop_server(&mut self) {
         if let Some(mut c) = self.child.take() {
             if let Some(pid) = c.id().filter(|&pid| pid > 1) {
                 let _ = Command::new(self.path("bin/kill"))
@@ -822,6 +826,10 @@ impl OutOfProcessSandbox {
                 let _ = c.wait().await;
             }
         }
+    }
+
+    pub async fn restart_server(&mut self, host_mode: Option<&str>) -> Result<(), String> {
+        self.stop_server().await;
         let next_seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
         let (child, port, base_url) =
             spawn_server_process(&self.root, &self.cfg, next_seq, host_mode).await?;

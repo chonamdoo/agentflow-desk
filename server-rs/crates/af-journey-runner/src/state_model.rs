@@ -1,21 +1,32 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
 
 use http::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::time::{Instant, sleep};
 
 use crate::fake_cli::FakeProviderSpec;
-use crate::sandbox::{OutOfProcessSandbox, RunnerPaths, SandboxLaunchConfig};
+use crate::local_sites::LocalSitesHarness;
+use crate::sandbox::{
+    OutOfProcessSandbox, RunnerPaths, SANDBOX_TOKEN, SandboxLaunchConfig, find_repo_root,
+    loopback_http,
+};
+use crate::schema::LocalSiteKind;
 use crate::ui_core::replay::CachedUiStep;
 use crate::ui_core::{
-    Action, ReplayError, SemanticNode, SnapshotFixtureDriver, Surface, TraceTargetDescriptor,
-    UiRecording, validate_binding,
+    Action, LiveSurfaceDriver, ReplayError, SemanticNode, SnapshotFixtureDriver, Surface,
+    TraceTargetDescriptor, UiRecording, validate_binding,
 };
+use crate::ws_db::WsClientPool;
 
 pub const STATE_MODEL_CONTRACT_VERSION: u32 = 1;
+pub const PENDING_PLATFORM_ISSUES: [&str; 4] = ["#889", "#891", "#893", "#895"];
 const MODEL_LEASE_ID: &str = "c50-state-model-lease";
+const APPROVAL_BOT_ID: &str = "c50-approval-bot";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -81,22 +92,103 @@ pub fn require_class_a_authority(authority: EvidenceAuthority) -> Result<(), Str
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientExecutionKind {
+    LiveBrowserSession,
+    NativePlatformDriver,
+    ServerApiContractOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BuildIdentity {
     pub commit_sha: String,
     pub build_id: String,
+    pub server_bin_sha256: String,
+    pub runner_bin_sha256: String,
+}
+
+fn is_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn file_sha256_hex(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|e| format!("read binary '{}': {e}", path.display()))?;
+    Ok(af_redact::sha256_hex(&bytes))
+}
+
+fn resolve_git_head_sha() -> Result<String, String> {
+    let repo = find_repo_root().ok_or("cannot locate git repo root for commit_sha")?;
+    let out = Command::new("git")
+        .args(["-C", &repo.display().to_string(), "rev-parse", "HEAD"])
+        .output()
+        .map_err(|e| format!("git rev-parse HEAD failed: {e}"))?;
+    if !out.status.success() {
+        return Err("git rev-parse HEAD exited non-zero".into());
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    validate_binding("git-head", &sha, None)?;
+    Ok(sha)
 }
 
 impl BuildIdentity {
+    pub fn from_runtime(
+        paths: &RunnerPaths,
+        commit_sha: Option<&str>,
+        build_id: Option<&str>,
+    ) -> Result<Self, String> {
+        let server_bin_sha256 = file_sha256_hex(&paths.server_bin)?;
+        let runner_bin_sha256 = file_sha256_hex(&paths.runner_bin)?;
+        let commit_sha = match commit_sha.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sha) => sha.to_owned(),
+            None => resolve_git_head_sha()?,
+        };
+        let build_id = match build_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => id.to_owned(),
+            None => format!("srv-{}", &server_bin_sha256[..12]),
+        };
+        let identity = Self {
+            commit_sha,
+            build_id,
+            server_bin_sha256,
+            runner_bin_sha256,
+        };
+        identity.validate()?;
+        Ok(identity)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         validate_binding(&self.build_id, &self.commit_sha, None)
-            .map_err(|e| format!("invalid build identity: {e}"))
+            .map_err(|e| format!("invalid build identity: {e}"))?;
+        if !is_sha256_hex(&self.server_bin_sha256) {
+            return Err("invalid server_bin_sha256".into());
+        }
+        if !is_sha256_hex(&self.runner_bin_sha256) {
+            return Err("invalid runner_bin_sha256".into());
+        }
+        Ok(())
     }
 
     pub fn matches(&self, other: &Self) -> bool {
-        self.commit_sha == other.commit_sha && self.build_id == other.build_id
+        self.commit_sha == other.commit_sha
+            && self.build_id == other.build_id
+            && self.server_bin_sha256 == other.server_bin_sha256
+            && self.runner_bin_sha256 == other.runner_bin_sha256
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExecutionProvenance {
+    pub authority: EvidenceAuthority,
+    pub client_kind: ClientExecutionKind,
+    pub server_version: String,
+    pub server_bin_sha256: String,
+    pub runner_bin_sha256: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +200,17 @@ pub enum ModelActor {
     RevokedMobile,
 }
 
+impl ModelActor {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::MobileStandard => "mobile_standard",
+            Self::MobileReadonly => "mobile_readonly",
+            Self::RevokedMobile => "revoked_mobile",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecision {
@@ -115,22 +218,39 @@ pub enum ApprovalDecision {
     Deny,
 }
 
+impl ApprovalDecision {
+    fn endpoint_suffix(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Deny => "deny",
+        }
+    }
+
+    fn expected_status(self) -> &'static str {
+        match self {
+            Self::Approve => "approved",
+            Self::Deny => "denied",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NegativeControl {
+pub enum ObservationFault {
     AllowBuildCacheMismatch,
     AllowWrongUiElement,
-    IgnoreReadonlyDenial,
-    IgnoreRevokedCredential,
-    IgnoreRestartDivergence,
-    IgnoreDuplicateApprovalSideEffect,
+    MutatedReadonlyMutationAccepted,
+    MutatedRevokedCredentialAccepted,
+    MutatedApprovalSecondDecisionAccepted,
+    MutatedRestartStateDiverged,
+    MutatedOfflineGhostSideEffect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GuardControl {
     #[default]
     Enforced,
-    Disabled(NegativeControl),
+    ObserveFault(ObservationFault),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,7 +277,10 @@ pub enum JourneyCommand {
         scope: String,
     },
     CheckRestartPersistence,
-    ReplayRecordedUi {
+    OfflineDisconnectAndRetry {
+        preset_after_reconnect: String,
+    },
+    ReplayOfflineUiContract {
         surface: Surface,
         cache_commit_sha: String,
         target_test_id: String,
@@ -169,6 +292,89 @@ pub enum JourneyCommand {
         first_decision: ApprovalDecision,
         second_decision: ApprovalDecision,
     },
+}
+
+impl JourneyCommand {
+    pub fn kind_tag(&self) -> String {
+        match self {
+            Self::UpdateTone { actor, .. } => format!("update_tone:{}", actor.as_str()),
+            Self::CreateBot { actor, .. } => format!("create_bot:{}", actor.as_str()),
+            Self::StartSessionTurn { actor, .. } => {
+                format!("start_session_turn:{}", actor.as_str())
+            }
+            Self::ReadSecrets { actor } => format!("read_secrets:{}", actor.as_str()),
+            Self::ProvisionAndRevokeMobile { .. } => "provision_and_revoke_mobile".into(),
+            Self::CheckRestartPersistence => "check_restart_persistence".into(),
+            Self::OfflineDisconnectAndRetry { .. } => "offline_disconnect_and_retry".into(),
+            Self::ReplayOfflineUiContract { .. } => "replay_offline_ui_contract".into(),
+            Self::DecideApprovalRace { .. } => "decide_approval_race".into(),
+        }
+    }
+}
+
+pub fn redact_text(raw: &str) -> String {
+    af_redact::RedactedText::redact(raw).into_inner()
+}
+
+pub fn redact_command(cmd: &JourneyCommand) -> JourneyCommand {
+    match cmd {
+        JourneyCommand::UpdateTone { preset, actor } => JourneyCommand::UpdateTone {
+            preset: redact_text(preset),
+            actor: *actor,
+        },
+        JourneyCommand::CreateBot {
+            slug,
+            display_name,
+            actor,
+        } => JourneyCommand::CreateBot {
+            slug: redact_text(slug),
+            display_name: redact_text(display_name),
+            actor: *actor,
+        },
+        JourneyCommand::StartSessionTurn {
+            provider,
+            prompt,
+            actor,
+        } => JourneyCommand::StartSessionTurn {
+            provider: *provider,
+            prompt: redact_text(prompt),
+            actor: *actor,
+        },
+        JourneyCommand::ReadSecrets { actor } => JourneyCommand::ReadSecrets { actor: *actor },
+        JourneyCommand::ProvisionAndRevokeMobile { scope } => {
+            JourneyCommand::ProvisionAndRevokeMobile {
+                scope: redact_text(scope),
+            }
+        }
+        JourneyCommand::CheckRestartPersistence => JourneyCommand::CheckRestartPersistence,
+        JourneyCommand::OfflineDisconnectAndRetry {
+            preset_after_reconnect,
+        } => JourneyCommand::OfflineDisconnectAndRetry {
+            preset_after_reconnect: redact_text(preset_after_reconnect),
+        },
+        JourneyCommand::ReplayOfflineUiContract {
+            surface,
+            cache_commit_sha,
+            target_test_id,
+            live_test_id,
+            action_value,
+        } => JourneyCommand::ReplayOfflineUiContract {
+            surface: *surface,
+            cache_commit_sha: redact_text(cache_commit_sha),
+            target_test_id: redact_text(target_test_id),
+            live_test_id: redact_text(live_test_id),
+            action_value: redact_text(action_value),
+        },
+        JourneyCommand::DecideApprovalRace {
+            request_key,
+            first_decision,
+            second_decision,
+        } => JourneyCommand::DecideApprovalRace {
+            request_key: redact_text(request_key),
+            first_decision: *first_decision,
+            second_decision: *second_decision,
+        },
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,7 +418,6 @@ pub fn generate_sequence(cfg: &GeneratorConfig) -> Vec<JourneyCommand> {
     let mut rng = SplitMix64(cfg.seed);
     let len = cfg.length.max(1);
     let presets = ["concise", "friendly", "default", "none"];
-    let bot_slugs = ["sm-bot-a", "sm-bot-b", "sm-bot-c"];
     let mut out = Vec::with_capacity(len);
     let mut has_revoked = false;
     let alt_sha = other_build_sha(&cfg.build.commit_sha);
@@ -222,7 +427,7 @@ pub fn generate_sequence(cfg: &GeneratorConfig) -> Vec<JourneyCommand> {
             out.push(JourneyCommand::CheckRestartPersistence);
             continue;
         }
-        let kind = rng.pick(8);
+        let kind = rng.pick(9);
         let cmd = match kind {
             0 => {
                 let actor = match rng.pick(3) {
@@ -237,7 +442,7 @@ pub fn generate_sequence(cfg: &GeneratorConfig) -> Vec<JourneyCommand> {
                 }
             }
             1 => {
-                let slug = bot_slugs[rng.pick(bot_slugs.len())].to_owned();
+                let slug = format!("sm-bot-{step}");
                 let actor = match rng.pick(3) {
                     0 => ModelActor::Owner,
                     1 => ModelActor::MobileReadonly,
@@ -296,7 +501,7 @@ pub fn generate_sequence(cfg: &GeneratorConfig) -> Vec<JourneyCommand> {
                 } else {
                     "search-query-input".to_owned()
                 };
-                JourneyCommand::ReplayRecordedUi {
+                JourneyCommand::ReplayOfflineUiContract {
                     surface: cfg.surface,
                     cache_commit_sha,
                     target_test_id: "search-query-input".to_owned(),
@@ -316,11 +521,14 @@ pub fn generate_sequence(cfg: &GeneratorConfig) -> Vec<JourneyCommand> {
                     ApprovalDecision::Approve
                 };
                 JourneyCommand::DecideApprovalRace {
-                    request_key: format!("apr-{}", rng.pick(3)),
+                    request_key: format!("apr-{step}"),
                     first_decision: first,
                     second_decision: second,
                 }
             }
+            7 => JourneyCommand::OfflineDisconnectAndRetry {
+                preset_after_reconnect: presets[rng.pick(presets.len())].to_owned(),
+            },
             _ => JourneyCommand::CheckRestartPersistence,
         };
         out.push(cmd);
@@ -333,13 +541,13 @@ pub fn with_surface(commands: &[JourneyCommand], surface: Surface) -> Vec<Journe
         .iter()
         .cloned()
         .map(|cmd| match cmd {
-            JourneyCommand::ReplayRecordedUi {
+            JourneyCommand::ReplayOfflineUiContract {
                 cache_commit_sha,
                 target_test_id,
                 live_test_id,
                 action_value,
                 ..
-            } => JourneyCommand::ReplayRecordedUi {
+            } => JourneyCommand::ReplayOfflineUiContract {
                 surface,
                 cache_commit_sha,
                 target_test_id,
@@ -378,6 +586,9 @@ pub struct SideEffectCounts {
     pub rejected_mutation_attempts: usize,
     pub denied_side_effects: usize,
     pub approval_decisions: usize,
+    pub offline_disconnects: usize,
+    pub retry_attempts: usize,
+    pub external_site_effects: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -395,6 +606,18 @@ pub struct StepTrace {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FailureSignature {
+    pub code: String,
+    pub failing_command_kind: String,
+    pub http_method: Option<String>,
+    pub http_path: Option<String>,
+    pub http_status: Option<u16>,
+    pub target_test_ids: Vec<String>,
+    pub has_restart_result: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MismatchReport {
     pub step_index: usize,
     pub code: String,
@@ -406,14 +629,83 @@ pub struct MismatchReport {
     pub trace: Vec<StepTrace>,
 }
 
+fn normalize_signature_http_path(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() == 7
+        && parts[0].is_empty()
+        && parts[1] == "api"
+        && parts[2] == "bots"
+        && parts[4] == "approvals"
+    {
+        return format!("/api/bots/{}/approvals/:id/{}", parts[3], parts[6]);
+    }
+    if parts.len() == 5
+        && parts[0].is_empty()
+        && parts[1] == "api"
+        && parts[2] == "mobile"
+        && parts[3] == "devices"
+    {
+        return "/api/mobile/devices/:id".to_owned();
+    }
+    path.to_owned()
+}
+
+impl MismatchReport {
+    pub fn signature(&self) -> FailureSignature {
+        let failing_step = self.trace.last();
+        let failing_command_kind = failing_step
+            .map(|s| s.command.kind_tag())
+            .unwrap_or_else(|| "unknown".into());
+        let http_method = failing_step.and_then(|s| s.http_method.clone());
+        let http_path = failing_step
+            .and_then(|s| s.http_path.as_deref())
+            .map(normalize_signature_http_path);
+        let http_status = failing_step.and_then(|s| s.http_status);
+        let mut target_test_ids: Vec<String> = self
+            .accessibility_elements
+            .iter()
+            .map(|t| t.test_id.clone())
+            .collect();
+        target_test_ids.sort();
+        target_test_ids.dedup();
+        FailureSignature {
+            code: self.code.clone(),
+            failing_command_kind,
+            http_method,
+            http_path,
+            http_status,
+            target_test_ids,
+            has_restart_result: self.restart_result.is_some(),
+        }
+    }
+
+    pub fn redacted(&self) -> Self {
+        Self {
+            step_index: self.step_index,
+            code: self.code.clone(),
+            message: redact_text(&self.message),
+            accessibility_elements: self
+                .accessibility_elements
+                .iter()
+                .map(redact_target)
+                .collect(),
+            server_result: redact_value(&self.server_result),
+            restart_result: self.restart_result.as_ref().map(redact_value),
+            side_effects: self.side_effects.clone(),
+            trace: self.trace.iter().map(redact_step_trace).collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunOutcome {
     Pass {
         steps_executed: usize,
         side_effects: SideEffectCounts,
         restart_verified: bool,
+        server_version: String,
     },
-    Mismatch(MismatchReport),
+    Mismatch(Box<MismatchReport>),
     HarnessError(String),
 }
 
@@ -432,7 +724,7 @@ fn simplify_command(cmd: &JourneyCommand) -> Option<JourneyCommand> {
             provider,
             prompt,
             actor,
-        } if prompt.len() > 2 => Some(JourneyCommand::StartSessionTurn {
+        } if prompt != "ok" => Some(JourneyCommand::StartSessionTurn {
             provider: *provider,
             prompt: "ok".to_owned(),
             actor: *actor,
@@ -446,13 +738,13 @@ fn simplify_command(cmd: &JourneyCommand) -> Option<JourneyCommand> {
             display_name: slug.clone(),
             actor: *actor,
         }),
-        JourneyCommand::ReplayRecordedUi {
+        JourneyCommand::ReplayOfflineUiContract {
             surface,
             cache_commit_sha,
             target_test_id,
             live_test_id,
             action_value,
-        } if action_value != "q" => Some(JourneyCommand::ReplayRecordedUi {
+        } if action_value != "q" => Some(JourneyCommand::ReplayOfflineUiContract {
             surface: *surface,
             cache_commit_sha: cache_commit_sha.clone(),
             target_test_id: target_test_id.clone(),
@@ -460,6 +752,176 @@ fn simplify_command(cmd: &JourneyCommand) -> Option<JourneyCommand> {
             action_value: "q".to_owned(),
         }),
         _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShrinkPhase {
+    PrefixCut,
+    DeltaDebug {
+        granularity: usize,
+        start: usize,
+        reduced: bool,
+    },
+    Simplify {
+        index: usize,
+    },
+    Done,
+}
+
+struct ShrinkerState {
+    original: Vec<JourneyCommand>,
+    initial_mismatch: MismatchReport,
+    initial_signature: FailureSignature,
+    best: Vec<JourneyCommand>,
+    best_mismatch: MismatchReport,
+    attempts: usize,
+    phase: ShrinkPhase,
+}
+
+impl ShrinkerState {
+    fn new(original: &[JourneyCommand], initial_mismatch: MismatchReport) -> Self {
+        let initial_signature = initial_mismatch.signature();
+        Self {
+            original: original.to_vec(),
+            best: original.to_vec(),
+            best_mismatch: initial_mismatch.clone(),
+            initial_mismatch,
+            initial_signature,
+            attempts: 0,
+            phase: ShrinkPhase::PrefixCut,
+        }
+    }
+
+    fn next_candidate(&mut self) -> Option<Vec<JourneyCommand>> {
+        loop {
+            match self.phase {
+                ShrinkPhase::PrefixCut => {
+                    let prefix_len = (self.best_mismatch.step_index + 1).min(self.best.len());
+                    if prefix_len > 0 && prefix_len < self.best.len() {
+                        self.attempts += 1;
+                        return Some(self.best[..prefix_len].to_vec());
+                    }
+                    self.phase = if self.best.len() > 1 {
+                        ShrinkPhase::DeltaDebug {
+                            granularity: 2,
+                            start: 0,
+                            reduced: false,
+                        }
+                    } else {
+                        ShrinkPhase::Simplify { index: 0 }
+                    };
+                }
+                ShrinkPhase::DeltaDebug {
+                    granularity,
+                    start,
+                    reduced,
+                } => {
+                    if self.best.len() <= 1 {
+                        self.phase = ShrinkPhase::Simplify { index: 0 };
+                        continue;
+                    }
+                    let chunk_size = self.best.len().div_ceil(granularity);
+                    if start < self.best.len() {
+                        let end = (start + chunk_size).min(self.best.len());
+                        self.phase = ShrinkPhase::DeltaDebug {
+                            granularity,
+                            start: end,
+                            reduced,
+                        };
+                        if end - start < self.best.len() {
+                            let mut cand = Vec::with_capacity(self.best.len() - (end - start));
+                            cand.extend_from_slice(&self.best[..start]);
+                            cand.extend_from_slice(&self.best[end..]);
+                            if !cand.is_empty() {
+                                self.attempts += 1;
+                                return Some(cand);
+                            }
+                        }
+                    } else if reduced {
+                        self.phase = ShrinkPhase::DeltaDebug {
+                            granularity,
+                            start: 0,
+                            reduced: false,
+                        };
+                    } else if granularity >= self.best.len() {
+                        self.phase = ShrinkPhase::Simplify { index: 0 };
+                    } else {
+                        self.phase = ShrinkPhase::DeltaDebug {
+                            granularity: (granularity * 2).min(self.best.len()),
+                            start: 0,
+                            reduced: false,
+                        };
+                    }
+                }
+                ShrinkPhase::Simplify { index } => {
+                    if index >= self.best.len() {
+                        self.phase = ShrinkPhase::Done;
+                        return None;
+                    }
+                    self.phase = ShrinkPhase::Simplify { index: index + 1 };
+                    if let Some(simpler) = simplify_command(&self.best[index]) {
+                        let mut cand = self.best.clone();
+                        cand[index] = simpler;
+                        self.attempts += 1;
+                        return Some(cand);
+                    }
+                }
+                ShrinkPhase::Done => return None,
+            }
+        }
+    }
+
+    fn observe(&mut self, candidate: Vec<JourneyCommand>, outcome: RunOutcome) {
+        let matched = match outcome {
+            RunOutcome::Mismatch(rep) if rep.signature() == self.initial_signature => Some(*rep),
+            _ => None,
+        };
+        match self.phase {
+            ShrinkPhase::PrefixCut => {
+                if let Some(rep) = matched {
+                    self.best = candidate;
+                    self.best_mismatch = rep;
+                }
+                self.phase = if self.best.len() > 1 {
+                    ShrinkPhase::DeltaDebug {
+                        granularity: 2,
+                        start: 0,
+                        reduced: false,
+                    }
+                } else {
+                    ShrinkPhase::Simplify { index: 0 }
+                };
+            }
+            ShrinkPhase::DeltaDebug { granularity, .. } => {
+                if let Some(rep) = matched {
+                    self.best = candidate;
+                    self.best_mismatch = rep;
+                    self.phase = ShrinkPhase::DeltaDebug {
+                        granularity: (granularity - 1).max(2),
+                        start: 0,
+                        reduced: false,
+                    };
+                }
+            }
+            ShrinkPhase::Simplify { .. } => {
+                if let Some(rep) = matched {
+                    self.best = candidate;
+                    self.best_mismatch = rep;
+                }
+            }
+            ShrinkPhase::Done => {}
+        }
+    }
+
+    fn finish(self) -> ShrinkResult {
+        ShrinkResult {
+            original: self.original,
+            minimal: self.best,
+            initial_mismatch: self.initial_mismatch,
+            minimal_mismatch: self.best_mismatch,
+            shrink_attempts: self.attempts,
+        }
     }
 }
 
@@ -472,78 +934,12 @@ where
     F: FnMut(Vec<JourneyCommand>) -> Fut,
     Fut: std::future::Future<Output = RunOutcome>,
 {
-    let target_code = initial_mismatch.code.clone();
-    let mut best = original.to_vec();
-    let mut best_mismatch = initial_mismatch.clone();
-    let mut attempts = 0usize;
-
-    let prefix_len = (best_mismatch.step_index + 1).min(best.len());
-    if prefix_len > 0 && prefix_len < best.len() {
-        attempts += 1;
-        let cand = best[..prefix_len].to_vec();
-        if let RunOutcome::Mismatch(rep) = eval(cand.clone()).await
-            && rep.code == target_code
-        {
-            best = cand;
-            best_mismatch = rep;
-        }
+    let mut state = ShrinkerState::new(original, initial_mismatch);
+    while let Some(cand) = state.next_candidate() {
+        let outcome = eval(cand.clone()).await;
+        state.observe(cand, outcome);
     }
-
-    let mut granularity = 2usize;
-    while best.len() > 1 {
-        let mut reduced = false;
-        let chunk_size = best.len().div_ceil(granularity);
-        let mut start = 0usize;
-        while start < best.len() {
-            let end = (start + chunk_size).min(best.len());
-            if end - start < best.len() {
-                let mut cand = Vec::with_capacity(best.len() - (end - start));
-                cand.extend_from_slice(&best[..start]);
-                cand.extend_from_slice(&best[end..]);
-                if !cand.is_empty() {
-                    attempts += 1;
-                    if let RunOutcome::Mismatch(rep) = eval(cand.clone()).await
-                        && rep.code == target_code
-                    {
-                        best = cand;
-                        best_mismatch = rep;
-                        granularity = (granularity - 1).max(2);
-                        reduced = true;
-                        break;
-                    }
-                }
-            }
-            start = end;
-        }
-        if !reduced {
-            if granularity >= best.len() {
-                break;
-            }
-            granularity = (granularity * 2).min(best.len());
-        }
-    }
-
-    for idx in 0..best.len() {
-        if let Some(simpler) = simplify_command(&best[idx]) {
-            let mut cand = best.clone();
-            cand[idx] = simpler;
-            attempts += 1;
-            if let RunOutcome::Mismatch(rep) = eval(cand.clone()).await
-                && rep.code == target_code
-            {
-                best = cand;
-                best_mismatch = rep;
-            }
-        }
-    }
-
-    ShrinkResult {
-        original: original.to_vec(),
-        minimal: best,
-        initial_mismatch,
-        minimal_mismatch: best_mismatch,
-        shrink_attempts: attempts,
-    }
+    state.finish()
 }
 
 pub fn shrink_sequence_sync<F>(
@@ -554,92 +950,28 @@ pub fn shrink_sequence_sync<F>(
 where
     F: FnMut(&[JourneyCommand]) -> RunOutcome,
 {
-    let target_code = initial_mismatch.code.clone();
-    let mut best = original.to_vec();
-    let mut best_mismatch = initial_mismatch.clone();
-    let mut attempts = 0usize;
-
-    let prefix_len = (best_mismatch.step_index + 1).min(best.len());
-    if prefix_len > 0 && prefix_len < best.len() {
-        attempts += 1;
-        let cand = best[..prefix_len].to_vec();
-        if let RunOutcome::Mismatch(rep) = eval(&cand)
-            && rep.code == target_code
-        {
-            best = cand;
-            best_mismatch = rep;
-        }
+    let mut state = ShrinkerState::new(original, initial_mismatch);
+    while let Some(cand) = state.next_candidate() {
+        let outcome = eval(&cand);
+        state.observe(cand, outcome);
     }
-
-    let mut granularity = 2usize;
-    while best.len() > 1 {
-        let mut reduced = false;
-        let chunk_size = best.len().div_ceil(granularity);
-        let mut start = 0usize;
-        while start < best.len() {
-            let end = (start + chunk_size).min(best.len());
-            if end - start < best.len() {
-                let mut cand = Vec::with_capacity(best.len() - (end - start));
-                cand.extend_from_slice(&best[..start]);
-                cand.extend_from_slice(&best[end..]);
-                if !cand.is_empty() {
-                    attempts += 1;
-                    if let RunOutcome::Mismatch(rep) = eval(&cand)
-                        && rep.code == target_code
-                    {
-                        best = cand;
-                        best_mismatch = rep;
-                        granularity = (granularity - 1).max(2);
-                        reduced = true;
-                        break;
-                    }
-                }
-            }
-            start = end;
-        }
-        if !reduced {
-            if granularity >= best.len() {
-                break;
-            }
-            granularity = (granularity * 2).min(best.len());
-        }
-    }
-
-    for idx in 0..best.len() {
-        if let Some(simpler) = simplify_command(&best[idx]) {
-            let mut cand = best.clone();
-            cand[idx] = simpler;
-            attempts += 1;
-            if let RunOutcome::Mismatch(rep) = eval(&cand)
-                && rep.code == target_code
-            {
-                best = cand;
-                best_mismatch = rep;
-            }
-        }
-    }
-
-    ShrinkResult {
-        original: original.to_vec(),
-        minimal: best,
-        initial_mismatch,
-        minimal_mismatch: best_mismatch,
-        shrink_attempts: attempts,
-    }
+    state.finish()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CounterexampleArtifact {
     pub schema_version: u32,
-    pub authority: EvidenceAuthority,
     pub seed: String,
     pub build: BuildIdentity,
     pub surface: Surface,
     pub provider: ModelProvider,
     pub class_b_off: bool,
+    pub client_ui_evidence_complete: bool,
+    pub pending_platform_issues: Vec<String>,
     pub original_commands: Vec<JourneyCommand>,
     pub minimal_commands: Vec<JourneyCommand>,
+    pub failure_signature: FailureSignature,
     pub mismatch_code: String,
     pub mismatch_message: String,
     pub accessibility_elements: Vec<TraceTargetDescriptor>,
@@ -647,21 +979,25 @@ pub struct CounterexampleArtifact {
     pub restart_result: Option<Value>,
     pub side_effects: SideEffectCounts,
     pub minimal_trace: Vec<StepTrace>,
-    pub sha256: String,
+    pub content_sha256: String,
+    pub provenance: ExecutionProvenance,
+    pub provenance_sha256: String,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ArtifactDigestInput<'a> {
+struct ContentDigestInput<'a> {
     schema_version: u32,
-    authority: EvidenceAuthority,
     seed: &'a str,
     build: &'a BuildIdentity,
     surface: Surface,
     provider: ModelProvider,
     class_b_off: bool,
+    client_ui_evidence_complete: bool,
+    pending_platform_issues: &'a [String],
     original_commands: &'a [JourneyCommand],
     minimal_commands: &'a [JourneyCommand],
+    failure_signature: &'a FailureSignature,
     mismatch_code: &'a str,
     mismatch_message: &'a str,
     accessibility_elements: &'a [TraceTargetDescriptor],
@@ -671,9 +1007,16 @@ struct ArtifactDigestInput<'a> {
     minimal_trace: &'a [StepTrace],
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProvenanceDigestInput<'a> {
+    content_sha256: &'a str,
+    provenance: &'a ExecutionProvenance,
+}
+
 fn redact_value(value: &Value) -> Value {
     match value {
-        Value::String(s) => Value::String(af_redact::RedactedText::redact(s).into_inner()),
+        Value::String(s) => Value::String(redact_text(s)),
         Value::Array(items) => Value::Array(items.iter().map(redact_value).collect()),
         Value::Object(map) => Value::Object(
             map.iter()
@@ -686,85 +1029,89 @@ fn redact_value(value: &Value) -> Value {
 
 fn redact_target(target: &TraceTargetDescriptor) -> TraceTargetDescriptor {
     let mut out = target.clone();
-    out.test_id = af_redact::RedactedText::redact(&out.test_id).into_inner();
-    out.kind = af_redact::RedactedText::redact(&out.kind).into_inner();
-    out.label = af_redact::RedactedText::redact(&out.label).into_inner();
-    out.placeholder = af_redact::RedactedText::redact(&out.placeholder).into_inner();
-    out.text = af_redact::RedactedText::redact(&out.text).into_inner();
-    out.container = out
-        .container
-        .as_deref()
-        .map(|c| af_redact::RedactedText::redact(c).into_inner());
+    out.test_id = redact_text(&out.test_id);
+    out.kind = redact_text(&out.kind);
+    out.label = redact_text(&out.label);
+    out.placeholder = redact_text(&out.placeholder);
+    out.text = redact_text(&out.text);
+    out.container = out.container.as_deref().map(redact_text);
     out
 }
 
-impl CounterexampleArtifact {
-    pub fn from_shrink(cfg: &GeneratorConfig, shrink: &ShrinkResult) -> Result<Self, String> {
-        cfg.build.validate()?;
-        let seed = format!("0x{:016x}", cfg.seed);
-        let server_result = redact_value(&shrink.minimal_mismatch.server_result);
-        let restart_result = shrink
-            .minimal_mismatch
-            .restart_result
-            .as_ref()
-            .map(redact_value);
-        let minimal_trace: Vec<StepTrace> = shrink
-            .minimal_mismatch
-            .trace
-            .iter()
-            .cloned()
-            .map(|mut step| {
-                step.server_result = redact_value(&step.server_result);
-                step.accessibility_elements = step
-                    .accessibility_elements
-                    .iter()
-                    .map(redact_target)
-                    .collect();
-                step
-            })
-            .collect();
-        let accessibility_elements = shrink
-            .minimal_mismatch
+fn redact_step_trace(step: &StepTrace) -> StepTrace {
+    StepTrace {
+        index: step.index,
+        command: redact_command(&step.command),
+        accessibility_elements: step
             .accessibility_elements
             .iter()
             .map(redact_target)
+            .collect(),
+        http_method: step.http_method.clone(),
+        http_path: step.http_path.as_deref().map(redact_text),
+        http_status: step.http_status,
+        server_result: redact_value(&step.server_result),
+        side_effects_after: step.side_effects_after.clone(),
+    }
+}
+
+impl CounterexampleArtifact {
+    pub fn from_shrink(
+        cfg: &GeneratorConfig,
+        shrink: &ShrinkResult,
+        provenance: ExecutionProvenance,
+    ) -> Result<Self, String> {
+        cfg.build.validate()?;
+        let seed = format!("0x{:016x}", cfg.seed);
+        let redacted_mismatch = shrink.minimal_mismatch.redacted();
+        let failure_signature = redacted_mismatch.signature();
+        let original_commands = shrink.original.iter().map(redact_command).collect();
+        let minimal_commands = shrink.minimal.iter().map(redact_command).collect();
+        let pending_platform_issues = PENDING_PLATFORM_ISSUES
+            .iter()
+            .map(|s| (*s).to_owned())
             .collect();
-        let mismatch_message =
-            af_redact::RedactedText::redact(&shrink.minimal_mismatch.message).into_inner();
         let mut artifact = Self {
             schema_version: STATE_MODEL_CONTRACT_VERSION,
-            authority: EvidenceAuthority::ClassARunner,
             seed,
             build: cfg.build.clone(),
             surface: cfg.surface,
             provider: cfg.provider,
             class_b_off: cfg.class_b_off,
-            original_commands: shrink.original.clone(),
-            minimal_commands: shrink.minimal.clone(),
-            mismatch_code: shrink.minimal_mismatch.code.clone(),
-            mismatch_message,
-            accessibility_elements,
-            server_result,
-            restart_result,
-            side_effects: shrink.minimal_mismatch.side_effects.clone(),
-            minimal_trace,
-            sha256: String::new(),
+            client_ui_evidence_complete: false,
+            pending_platform_issues,
+            original_commands,
+            minimal_commands,
+            failure_signature,
+            mismatch_code: redacted_mismatch.code,
+            mismatch_message: redacted_mismatch.message,
+            accessibility_elements: redacted_mismatch.accessibility_elements,
+            server_result: redacted_mismatch.server_result,
+            restart_result: redacted_mismatch.restart_result,
+            side_effects: redacted_mismatch.side_effects,
+            minimal_trace: redacted_mismatch.trace,
+            content_sha256: String::new(),
+            provenance,
+            provenance_sha256: String::new(),
         };
-        artifact.sha256 = artifact.compute_sha256()?;
+        artifact.content_sha256 = artifact.compute_content_sha256()?;
+        artifact.provenance_sha256 = artifact.compute_provenance_sha256()?;
         Ok(artifact)
     }
 
-    pub fn compute_sha256(&self) -> Result<String, String> {
-        let input = ArtifactDigestInput {
+    pub fn compute_content_sha256(&self) -> Result<String, String> {
+        let input = ContentDigestInput {
             schema_version: self.schema_version,
-            authority: self.authority,
             seed: &self.seed,
             build: &self.build,
             surface: self.surface,
             provider: self.provider,
             class_b_off: self.class_b_off,
+            client_ui_evidence_complete: self.client_ui_evidence_complete,
+            pending_platform_issues: &self.pending_platform_issues,
             original_commands: &self.original_commands,
             minimal_commands: &self.minimal_commands,
+            failure_signature: &self.failure_signature,
             mismatch_code: &self.mismatch_code,
             mismatch_message: &self.mismatch_message,
             accessibility_elements: &self.accessibility_elements,
@@ -777,6 +1124,15 @@ impl CounterexampleArtifact {
         Ok(af_redact::sha256_hex(&bytes))
     }
 
+    pub fn compute_provenance_sha256(&self) -> Result<String, String> {
+        let input = ProvenanceDigestInput {
+            content_sha256: &self.content_sha256,
+            provenance: &self.provenance,
+        };
+        let bytes = serde_json::to_vec(&input).map_err(|e| e.to_string())?;
+        Ok(af_redact::sha256_hex(&bytes))
+    }
+
     pub fn verify_for_build(&self, expected_build: &BuildIdentity) -> Result<(), String> {
         if self.schema_version != STATE_MODEL_CONTRACT_VERSION {
             return Err(format!(
@@ -784,7 +1140,6 @@ impl CounterexampleArtifact {
                 self.schema_version
             ));
         }
-        require_class_a_authority(self.authority)?;
         self.build.validate()?;
         expected_build.validate()?;
         if self.minimal_commands.is_empty() || self.original_commands.is_empty() {
@@ -793,17 +1148,25 @@ impl CounterexampleArtifact {
         if self.minimal_commands.len() > self.original_commands.len() {
             return Err("minimal_commands cannot exceed original_commands".into());
         }
-        let expected_digest = self.compute_sha256()?;
-        if self.sha256 != expected_digest {
-            return Err("COUNTEREXAMPLE_DIGEST_MISMATCH".into());
+        if self.content_sha256 != self.compute_content_sha256()? {
+            return Err("COUNTEREXAMPLE_CONTENT_DIGEST_MISMATCH".into());
         }
-        if !self.build.matches(expected_build) {
+        if self.provenance_sha256 != self.compute_provenance_sha256()? {
+            return Err("COUNTEREXAMPLE_PROVENANCE_DIGEST_MISMATCH".into());
+        }
+        require_class_a_authority(self.provenance.authority)?;
+        if !self.build.matches(expected_build)
+            || self.provenance.server_bin_sha256 != expected_build.server_bin_sha256
+            || self.provenance.runner_bin_sha256 != expected_build.runner_bin_sha256
+        {
             return Err(format!(
-                "UI_BUILD_MISMATCH: artifact build {}:{} != expected {}:{}",
+                "UI_BUILD_MISMATCH: artifact build {}:{} (srv={}) != expected {}:{} (srv={})",
                 self.build.build_id,
                 self.build.commit_sha,
+                &self.build.server_bin_sha256[..12],
                 expected_build.build_id,
-                expected_build.commit_sha
+                expected_build.commit_sha,
+                &expected_build.server_bin_sha256[..12]
             ));
         }
         Ok(())
@@ -839,16 +1202,48 @@ pub enum StateModelRunReport {
         seed: String,
         surface: Surface,
         provider: ModelProvider,
-        build: BuildIdentity,
+        build: Box<BuildIdentity>,
         class_b_off: bool,
+        client_kind: ClientExecutionKind,
+        client_ui_evidence_complete: bool,
+        pending_platform_issues: Vec<String>,
         steps_executed: usize,
         restart_verified: bool,
-        side_effects: SideEffectCounts,
+        side_effects: Box<SideEffectCounts>,
     },
     Failed {
         artifact_path: Option<String>,
         shrink_attempts: usize,
         artifact: Box<CounterexampleArtifact>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ReplayVerdict {
+    Reproduced {
+        saved_class_b_off: bool,
+        replay_class_b_off: bool,
+        expected_signature: FailureSignature,
+        observed_mismatch: Box<MismatchReport>,
+    },
+    DifferentFailure {
+        saved_class_b_off: bool,
+        replay_class_b_off: bool,
+        expected_signature: FailureSignature,
+        observed_signature: FailureSignature,
+        observed_mismatch: Box<MismatchReport>,
+    },
+    FixedPass {
+        saved_class_b_off: bool,
+        replay_class_b_off: bool,
+        expected_signature: FailureSignature,
+        steps_executed: usize,
+        restart_verified: bool,
+        side_effects: SideEffectCounts,
+    },
+    HarnessError {
+        error: String,
     },
 }
 
@@ -885,6 +1280,7 @@ fn start_sandbox_config(
     label: &str,
     paths: &RunnerPaths,
     class_b_off: bool,
+    web_dir: Option<PathBuf>,
 ) -> SandboxLaunchConfig {
     let providers = ModelProvider::ALL
         .into_iter()
@@ -892,202 +1288,24 @@ fn start_sandbox_config(
         .collect();
     let mut cfg = SandboxLaunchConfig::minimal(label, paths, providers);
     cfg.class_b_off = class_b_off;
+    cfg.web_dir = web_dir;
     cfg
 }
 
-struct ModelOracle {
-    expected_preset: String,
-    created_bots: BTreeSet<String>,
-    approvals: BTreeMap<String, ApprovalDecision>,
-    side_effects: SideEffectCounts,
-    mobile_standard_token: Option<String>,
-    mobile_readonly_token: Option<String>,
-    revoked_token: Option<String>,
-    restart_verified: bool,
-    trace: Vec<StepTrace>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PersistedStateSnapshot {
+    preset: String,
+    bot_ids: BTreeSet<String>,
+    approvals: BTreeMap<String, String>,
+    provider_invocations: usize,
+    external_site_effects: usize,
 }
 
-impl Default for ModelOracle {
-    fn default() -> Self {
-        Self {
-            expected_preset: "default".to_owned(),
-            created_bots: BTreeSet::new(),
-            approvals: BTreeMap::new(),
-            side_effects: SideEffectCounts::default(),
-            mobile_standard_token: None,
-            mobile_readonly_token: None,
-            revoked_token: None,
-            restart_verified: false,
-            trace: Vec::new(),
-        }
-    }
-}
-
-impl ModelOracle {
-    async fn token_for(
-        &mut self,
-        sb: &OutOfProcessSandbox,
-        actor: ModelActor,
-        guard: GuardControl,
-        is_mutating: bool,
-    ) -> Result<Option<String>, String> {
-        match actor {
-            ModelActor::Owner => Ok(None),
-            ModelActor::MobileStandard => {
-                if let Some(tok) = &self.mobile_standard_token {
-                    return Ok(Some(tok.clone()));
-                }
-                let tok = sb.provision_mobile_token("mobile:standard").await?;
-                self.mobile_standard_token = Some(tok.clone());
-                Ok(Some(tok))
-            }
-            ModelActor::MobileReadonly => {
-                if is_mutating
-                    && guard == GuardControl::Disabled(NegativeControl::IgnoreReadonlyDenial)
-                {
-                    return Ok(None);
-                }
-                if let Some(tok) = &self.mobile_readonly_token {
-                    return Ok(Some(tok.clone()));
-                }
-                let tok = sb.provision_mobile_token("mobile:readonly").await?;
-                self.mobile_readonly_token = Some(tok.clone());
-                Ok(Some(tok))
-            }
-            ModelActor::RevokedMobile => {
-                if let Some(tok) = &self.revoked_token {
-                    return Ok(Some(tok.clone()));
-                }
-                let tok = sb.provision_mobile_token("mobile:standard").await?;
-                if guard != GuardControl::Disabled(NegativeControl::IgnoreRevokedCredential) {
-                    let (st, body) = sb
-                        .request_with_token(
-                            Method::DELETE,
-                            "/api/mobile/devices/current",
-                            &tok,
-                            None,
-                        )
-                        .await?;
-                    if st != StatusCode::OK {
-                        return Err(format!("revoke mobile token failed: {st} {body}"));
-                    }
-                }
-                self.revoked_token = Some(tok.clone());
-                Ok(Some(tok))
-            }
-        }
-    }
-
-    async fn send(
-        &mut self,
-        sb: &OutOfProcessSandbox,
-        actor: ModelActor,
-        guard: GuardControl,
-        method: Method,
-        path: &str,
-        body: Option<Value>,
-    ) -> Result<(StatusCode, Value), String> {
-        let is_mutating = method != Method::GET;
-        match self.token_for(sb, actor, guard, is_mutating).await? {
-            Some(tok) => sb.request_with_token(method, path, &tok, body).await,
-            None => sb.request(method, path, body).await,
-        }
-    }
-
-    fn mismatch(
-        &self,
-        step_index: usize,
-        code: &str,
-        message: String,
-        accessibility_elements: Vec<TraceTargetDescriptor>,
-        server_result: Value,
-        restart_result: Option<Value>,
-    ) -> RunOutcome {
-        RunOutcome::Mismatch(MismatchReport {
-            step_index,
-            code: code.to_owned(),
-            message,
-            accessibility_elements,
-            server_result,
-            restart_result,
-            side_effects: self.side_effects.clone(),
-            trace: self.trace.clone(),
-        })
-    }
-
-    fn record_step(
-        &mut self,
-        index: usize,
-        command: JourneyCommand,
-        accessibility_elements: Vec<TraceTargetDescriptor>,
-        http: Option<(&str, &str, u16)>,
-        server_result: Value,
-    ) {
-        let (http_method, http_path, http_status) = match http {
-            Some((m, p, s)) => (Some(m.to_owned()), Some(p.to_owned()), Some(s)),
-            None => (None, None, None),
-        };
-        self.trace.push(StepTrace {
-            index,
-            command,
-            accessibility_elements,
-            http_method,
-            http_path,
-            http_status,
-            server_result,
-            side_effects_after: self.side_effects.clone(),
-        });
-    }
-}
-
-async fn check_live_invocations_match(
+async fn capture_persisted_snapshot(
     sb: &OutOfProcessSandbox,
-    oracle: &ModelOracle,
-    step_index: usize,
-    elements: &[TraceTargetDescriptor],
-    server_result: &Value,
-) -> Result<(), RunOutcome> {
-    let recs = match sb.read_invocations_strict() {
-        Ok(r) => r,
-        Err(e) => return Err(RunOutcome::HarnessError(e)),
-    };
-    if recs.len() != oracle.side_effects.total_provider_invocations {
-        return Err(oracle.mismatch(
-            step_index,
-            "UNEXPECTED_SIDE_EFFECT",
-            format!(
-                "provider invocation count {} != expected {}",
-                recs.len(),
-                oracle.side_effects.total_provider_invocations
-            ),
-            elements.to_vec(),
-            server_result.clone(),
-            None,
-        ));
-    }
-    let mut actual_by_provider: BTreeMap<String, usize> = BTreeMap::new();
-    for rec in &recs {
-        *actual_by_provider.entry(rec.provider.clone()).or_insert(0) += 1;
-    }
-    if actual_by_provider != oracle.side_effects.provider_invocations {
-        return Err(oracle.mismatch(
-            step_index,
-            "PROVIDER_ISOLATION_VIOLATION",
-            format!(
-                "provider invocation map {actual_by_provider:?} != expected {:?}",
-                oracle.side_effects.provider_invocations
-            ),
-            elements.to_vec(),
-            server_result.clone(),
-            None,
-        ));
-    }
-    Ok(())
-}
-
-async fn fetch_persisted_state(
-    sb: &OutOfProcessSandbox,
-) -> Result<(String, BTreeSet<String>, Value), String> {
+    sites: &LocalSitesHarness,
+    approval_bot_created: bool,
+) -> Result<(PersistedStateSnapshot, Value), String> {
     let (snap_st, snap) = sb.request(Method::GET, "/api/snapshot", None).await?;
     if snap_st != StatusCode::OK {
         return Err(format!("GET /api/snapshot failed: {snap_st} {snap}"));
@@ -1109,14 +1327,283 @@ async fn fetch_persisted_state(
             }
         }
     }
+    let mut approvals = BTreeMap::new();
+    if approval_bot_created {
+        let (apr_st, apr_body) = sb
+            .request(
+                Method::GET,
+                &format!("/api/bots/{APPROVAL_BOT_ID}/approvals"),
+                None,
+            )
+            .await?;
+        if apr_st != StatusCode::OK {
+            return Err(format!("GET bot approvals failed: {apr_st} {apr_body}"));
+        }
+        if let Some(arr) = apr_body["approvals"].as_array() {
+            for item in arr {
+                if let (Some(aid), Some(status)) =
+                    (item["approvalId"].as_str(), item["status"].as_str())
+                {
+                    approvals.insert(aid.to_owned(), status.to_owned());
+                }
+            }
+        }
+    }
+    let provider_invocations = sb.read_invocations_strict()?.len();
+    let (blog, draft, pub_att) = sites.counts();
+    let external_site_effects = blog + draft + pub_att;
     let summary = json!({
         "preset": preset,
         "botIds": bot_ids.iter().cloned().collect::<Vec<_>>(),
+        "approvals": approvals,
+        "providerInvocations": provider_invocations,
+        "externalSiteEffects": external_site_effects,
     });
-    Ok((preset, bot_ids, summary))
+    Ok((
+        PersistedStateSnapshot {
+            preset,
+            bot_ids,
+            approvals,
+            provider_invocations,
+            external_site_effects,
+        },
+        summary,
+    ))
 }
 
-async fn execute_replay_ui_command(
+async fn fetch_server_version(sb: &OutOfProcessSandbox) -> Result<String, String> {
+    let (st, health) = sb.request(Method::GET, "/api/health", None).await?;
+    if st != StatusCode::OK {
+        return Err(format!("GET /api/health failed: {st} {health}"));
+    }
+    Ok(health["version"].as_str().unwrap_or("unknown").to_owned())
+}
+
+struct ModelOracle {
+    expected_preset: String,
+    created_bots: BTreeSet<String>,
+    approval_bot_created: bool,
+    expected_approvals: BTreeMap<String, String>,
+    side_effects: SideEffectCounts,
+    mobile_standard_token: Option<String>,
+    mobile_readonly_token: Option<String>,
+    revoked_token: Option<String>,
+    restart_verified: bool,
+    trace: Vec<StepTrace>,
+}
+
+impl Default for ModelOracle {
+    fn default() -> Self {
+        Self {
+            expected_preset: "default".to_owned(),
+            created_bots: BTreeSet::new(),
+            approval_bot_created: false,
+            expected_approvals: BTreeMap::new(),
+            side_effects: SideEffectCounts::default(),
+            mobile_standard_token: None,
+            mobile_readonly_token: None,
+            revoked_token: None,
+            restart_verified: false,
+            trace: Vec::new(),
+        }
+    }
+}
+
+impl ModelOracle {
+    async fn token_for(
+        &mut self,
+        sb: &OutOfProcessSandbox,
+        actor: ModelActor,
+    ) -> Result<Option<String>, String> {
+        match actor {
+            ModelActor::Owner => Ok(None),
+            ModelActor::MobileStandard => {
+                if let Some(tok) = &self.mobile_standard_token {
+                    return Ok(Some(tok.clone()));
+                }
+                let tok = sb.provision_mobile_token("mobile:standard").await?;
+                self.mobile_standard_token = Some(tok.clone());
+                Ok(Some(tok))
+            }
+            ModelActor::MobileReadonly => {
+                if let Some(tok) = &self.mobile_readonly_token {
+                    return Ok(Some(tok.clone()));
+                }
+                let tok = sb.provision_mobile_token("mobile:readonly").await?;
+                self.mobile_readonly_token = Some(tok.clone());
+                Ok(Some(tok))
+            }
+            ModelActor::RevokedMobile => {
+                if let Some(tok) = &self.revoked_token {
+                    return Ok(Some(tok.clone()));
+                }
+                let tok = sb.provision_mobile_token("mobile:standard").await?;
+                let (st, body) = sb
+                    .request_with_token(Method::DELETE, "/api/mobile/devices/current", &tok, None)
+                    .await?;
+                if st != StatusCode::OK {
+                    return Err(format!("revoke mobile token failed: {st} {body}"));
+                }
+                self.revoked_token = Some(tok.clone());
+                Ok(Some(tok))
+            }
+        }
+    }
+
+    async fn send(
+        &mut self,
+        sb: &OutOfProcessSandbox,
+        actor: ModelActor,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(StatusCode, Value), String> {
+        match self.token_for(sb, actor).await? {
+            Some(tok) => sb.request_with_token(method, path, &tok, body).await,
+            None => sb.request(method, path, body).await,
+        }
+    }
+
+    async fn ensure_approval_bot(&mut self, sb: &OutOfProcessSandbox) -> Result<(), String> {
+        if self.approval_bot_created {
+            return Ok(());
+        }
+        let body = json!({
+            "botId": APPROVAL_BOT_ID,
+            "slug": APPROVAL_BOT_ID,
+            "displayName": "C50 Approval Bot",
+            "role": "assistant",
+            "agentHarness": "claude",
+            "model": "claude-sonnet-4-6",
+            "instructionsMd": "C50 approval race host bot"
+        });
+        let (st, resp) = sb.request(Method::POST, "/api/bots", Some(body)).await?;
+        if st != StatusCode::CREATED {
+            return Err(format!("create approval host bot failed: {st} {resp}"));
+        }
+        self.approval_bot_created = true;
+        self.created_bots.insert(APPROVAL_BOT_ID.to_owned());
+        self.side_effects.persisted_bot_count = self.created_bots.len();
+        Ok(())
+    }
+
+    fn mismatch(
+        &self,
+        step_index: usize,
+        code: &str,
+        message: String,
+        accessibility_elements: Vec<TraceTargetDescriptor>,
+        server_result: Value,
+        restart_result: Option<Value>,
+    ) -> RunOutcome {
+        RunOutcome::Mismatch(Box::new(
+            MismatchReport {
+                step_index,
+                code: code.to_owned(),
+                message,
+                accessibility_elements,
+                server_result,
+                restart_result,
+                side_effects: self.side_effects.clone(),
+                trace: self.trace.clone(),
+            }
+            .redacted(),
+        ))
+    }
+
+    fn record_step(
+        &mut self,
+        index: usize,
+        command: JourneyCommand,
+        accessibility_elements: Vec<TraceTargetDescriptor>,
+        http: Option<(&str, &str, u16)>,
+        server_result: Value,
+    ) {
+        let (http_method, http_path, http_status) = match http {
+            Some((m, p, s)) => (Some(m.to_owned()), Some(p.to_owned()), Some(s)),
+            None => (None, None, None),
+        };
+        self.trace.push(StepTrace {
+            index,
+            command: redact_command(&command),
+            accessibility_elements: accessibility_elements.iter().map(redact_target).collect(),
+            http_method,
+            http_path: http_path.as_deref().map(redact_text),
+            http_status,
+            server_result: redact_value(&server_result),
+            side_effects_after: self.side_effects.clone(),
+        });
+    }
+}
+
+fn check_denied_no_side_effect(
+    oracle: &mut ModelOracle,
+    step_index: usize,
+    before: &PersistedStateSnapshot,
+    after: &PersistedStateSnapshot,
+    elements: &[TraceTargetDescriptor],
+    after_summary: &Value,
+) -> Option<RunOutcome> {
+    if after != before {
+        oracle.side_effects.denied_side_effects += 1;
+        return Some(oracle.mismatch(
+            step_index,
+            "UNEXPECTED_SIDE_EFFECT",
+            format!("persisted/external state mutated on rejected/offline action: before={before:?} after={after:?}"),
+            elements.to_vec(),
+            after_summary.clone(),
+            None,
+        ));
+    }
+    None
+}
+
+async fn check_live_invocations_match(
+    sb: &OutOfProcessSandbox,
+    oracle: &ModelOracle,
+    step_index: usize,
+    elements: &[TraceTargetDescriptor],
+    server_result: &Value,
+) -> Option<RunOutcome> {
+    let recs = match sb.read_invocations_strict() {
+        Ok(r) => r,
+        Err(e) => return Some(RunOutcome::HarnessError(e)),
+    };
+    if recs.len() != oracle.side_effects.total_provider_invocations {
+        return Some(oracle.mismatch(
+            step_index,
+            "UNEXPECTED_SIDE_EFFECT",
+            format!(
+                "provider invocation count {} != expected {}",
+                recs.len(),
+                oracle.side_effects.total_provider_invocations
+            ),
+            elements.to_vec(),
+            server_result.clone(),
+            None,
+        ));
+    }
+    let mut actual_by_provider: BTreeMap<String, usize> = BTreeMap::new();
+    for rec in &recs {
+        *actual_by_provider.entry(rec.provider.clone()).or_insert(0) += 1;
+    }
+    if actual_by_provider != oracle.side_effects.provider_invocations {
+        return Some(oracle.mismatch(
+            step_index,
+            "PROVIDER_ISOLATION_VIOLATION",
+            format!(
+                "provider invocation map {actual_by_provider:?} != expected {:?}",
+                oracle.side_effects.provider_invocations
+            ),
+            elements.to_vec(),
+            server_result.clone(),
+            None,
+        ));
+    }
+    None
+}
+
+async fn execute_offline_ui_contract_command(
     surface: Surface,
     cache_commit_sha: &str,
     target_test_id: &str,
@@ -1140,7 +1627,7 @@ async fn execute_replay_ui_command(
             "UI_RECORDING_ERROR".to_owned(),
             e,
             vec![expected_el.clone()],
-            json!({"phase": "record_start"}),
+            json!({"offlineCacheContract": true, "phase": "record_start"}),
         )
     })?;
     rec.act(
@@ -1155,7 +1642,7 @@ async fn execute_replay_ui_command(
             "UI_RECORDING_ERROR".to_owned(),
             e,
             vec![expected_el.clone()],
-            json!({"phase": "record_act"}),
+            json!({"offlineCacheContract": true, "phase": "record_act"}),
         )
     })?;
     rec.assert_ref("@e1", None).await.map_err(|e| {
@@ -1163,7 +1650,7 @@ async fn execute_replay_ui_command(
             "UI_RECORDING_ERROR".to_owned(),
             e,
             vec![expected_el.clone()],
-            json!({"phase": "record_assert"}),
+            json!({"offlineCacheContract": true, "phase": "record_assert"}),
         )
     })?;
     let bundle = rec.bundle().map_err(|e| {
@@ -1171,7 +1658,7 @@ async fn execute_replay_ui_command(
             "UI_RECORDING_ERROR".to_owned(),
             e,
             vec![expected_el.clone()],
-            json!({"phase": "record_bundle"}),
+            json!({"offlineCacheContract": true, "phase": "record_bundle"}),
         )
     })?;
     let cache_sha256 = af_redact::sha256_hex(bundle.as_bytes());
@@ -1185,13 +1672,13 @@ async fn execute_replay_ui_command(
     let live_nodes = surface_nodes(surface, live_test_id, "Search", "textbox");
     let live_el = TraceTargetDescriptor::from_nodes(&live_nodes, 0).expect("live descriptor");
     let mut driver = SnapshotFixtureDriver::new(live_nodes);
-    let check_commit = if guard == GuardControl::Disabled(NegativeControl::AllowBuildCacheMismatch)
-    {
-        None
-    } else {
-        Some(expected_build.commit_sha.as_str())
-    };
-    let strict_binding = guard != GuardControl::Disabled(NegativeControl::AllowWrongUiElement);
+    let check_commit =
+        if guard == GuardControl::ObserveFault(ObservationFault::AllowBuildCacheMismatch) {
+            None
+        } else {
+            Some(expected_build.commit_sha.as_str())
+        };
+    let strict_binding = guard != GuardControl::ObserveFault(ObservationFault::AllowWrongUiElement);
     let replay_res = step
         .replay_with_driver(bundle.as_bytes(), check_commit, strict_binding, &mut driver)
         .await;
@@ -1202,7 +1689,7 @@ async fn execute_replay_ui_command(
     match (build_differs, element_differs, replay_res) {
         (true, _, Err(ReplayError::Harness(msg))) if msg.contains("UI_BUILD_MISMATCH") => Ok((
             vec![expected_el, live_el],
-            json!({"replay": "rejected_build_mismatch", "detail": msg}),
+            json!({"offlineCacheContract": true, "replay": "rejected_build_mismatch", "detail": msg}),
         )),
         (true, _, Ok(_)) => Err((
             "UI_BUILD_MISMATCH_UNCAUGHT".to_owned(),
@@ -1211,20 +1698,20 @@ async fn execute_replay_ui_command(
                 expected_build.commit_sha
             ),
             vec![expected_el, live_el],
-            json!({"replay": "unexpected_pass", "cacheCommitSha": cache_commit_sha, "expectedCommitSha": expected_build.commit_sha}),
+            json!({"offlineCacheContract": true, "replay": "unexpected_pass", "cacheCommitSha": cache_commit_sha, "expectedCommitSha": expected_build.commit_sha}),
         )),
         (true, _, Err(other)) => Err((
             "UI_BUILD_MISMATCH_WRONG_ERROR".to_owned(),
             other.to_string(),
             vec![expected_el, live_el],
-            json!({"replay": "wrong_error", "error": other.to_string()}),
+            json!({"offlineCacheContract": true, "replay": "wrong_error", "error": other.to_string()}),
         )),
         (false, true, Err(ReplayError::Assertion(msg)))
             if msg.contains("UI_WRONG_ELEMENT") || msg.contains("TargetNotFound") =>
         {
             Ok((
                 vec![expected_el, live_el],
-                json!({"replay": "rejected_wrong_element", "detail": msg}),
+                json!({"offlineCacheContract": true, "replay": "rejected_wrong_element", "detail": msg}),
             ))
         }
         (false, true, Ok(_)) => Err((
@@ -1233,23 +1720,23 @@ async fn execute_replay_ui_command(
                 "wrong element '{live_test_id}' succeeded for recorded target '{target_test_id}'"
             ),
             vec![expected_el, live_el],
-            json!({"replay": "unexpected_pass", "recordedTarget": target_test_id, "liveTarget": live_test_id}),
+            json!({"offlineCacheContract": true, "replay": "unexpected_pass", "recordedTarget": target_test_id, "liveTarget": live_test_id}),
         )),
         (false, true, Err(other)) => Err((
             "UI_WRONG_ELEMENT_WRONG_ERROR".to_owned(),
             other.to_string(),
             vec![expected_el, live_el],
-            json!({"replay": "wrong_error", "error": other.to_string()}),
+            json!({"offlineCacheContract": true, "replay": "wrong_error", "error": other.to_string()}),
         )),
-        (false, false, Ok(touched)) => Ok((
-            touched,
-            json!({"replay": "ok", "finalValue": driver.nodes()[0].value}),
+        (false, false, Ok(summary)) => Ok((
+            summary.touched_targets,
+            json!({"offlineCacheContract": true, "replay": "ok", "operationsExecuted": summary.operations_executed, "finalValue": driver.nodes()[0].value}),
         )),
         (false, false, Err(err)) => Err((
             "UI_REPLAY_FAILED".to_owned(),
             err.to_string(),
             vec![expected_el, live_el],
-            json!({"replay": "failed", "error": err.to_string()}),
+            json!({"offlineCacheContract": true, "replay": "failed", "error": err.to_string()}),
         )),
     }
 }
@@ -1265,14 +1752,33 @@ pub async fn run_sequence_against_real_server(
     if let Err(e) = build.validate() {
         return RunOutcome::HarnessError(e);
     }
+    let sites =
+        match LocalSitesHarness::start(&[LocalSiteKind::LocalFakeBlog], paths.fixtures_dir.clone())
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => return RunOutcome::HarnessError(e),
+        };
     let cfg = start_sandbox_config(
         &format!("c50-{}", surface_name(surface)),
         paths,
         class_b_off,
+        None,
     );
     let mut sb = match OutOfProcessSandbox::start(cfg).await {
         Ok(sb) => sb,
-        Err(e) => return RunOutcome::HarnessError(e),
+        Err(e) => {
+            sites.shutdown();
+            return RunOutcome::HarnessError(e);
+        }
+    };
+    let server_version = match fetch_server_version(&sb).await {
+        Ok(v) => v,
+        Err(e) => {
+            sites.shutdown();
+            sb.shutdown().await;
+            return RunOutcome::HarnessError(e);
+        }
     };
     let mut oracle = ModelOracle::default();
 
@@ -1284,20 +1790,40 @@ pub async fn run_sequence_against_real_server(
                         descriptor_for(surface, "settings-tone-preset", "Tone Preset", "combobox"),
                         descriptor_for(surface, "settings-save-btn", "Save Settings", "button"),
                     ];
+                    let is_denied_actor =
+                        matches!(actor, ModelActor::MobileReadonly | ModelActor::RevokedMobile);
+                    let before = if is_denied_actor {
+                        match capture_persisted_snapshot(&sb, &sites, oracle.approval_bot_created)
+                            .await
+                        {
+                            Ok((snap, _)) => Some(snap),
+                            Err(e) => return RunOutcome::HarnessError(e),
+                        }
+                    } else {
+                        None
+                    };
                     let body = json!({ "responseStyle": { "preset": preset } });
-                    let (st, resp) = match oracle
-                        .send(
-                            &sb,
-                            *actor,
-                            guard,
-                            Method::PATCH,
-                            "/api/settings",
-                            Some(body),
-                        )
+                    let (raw_st, resp) = match oracle
+                        .send(&sb, *actor, Method::PATCH, "/api/settings", Some(body))
                         .await
                     {
                         Ok(r) => r,
                         Err(e) => return RunOutcome::HarnessError(e),
+                    };
+                    let st = match (actor, guard) {
+                        (
+                            ModelActor::MobileReadonly,
+                            GuardControl::ObserveFault(
+                                ObservationFault::MutatedReadonlyMutationAccepted,
+                            ),
+                        ) => StatusCode::OK,
+                        (
+                            ModelActor::RevokedMobile,
+                            GuardControl::ObserveFault(
+                                ObservationFault::MutatedRevokedCredentialAccepted,
+                            ),
+                        ) => StatusCode::OK,
+                        _ => raw_st,
                     };
                     let code = st.as_u16();
                     match actor {
@@ -1376,7 +1902,29 @@ pub async fn run_sequence_against_real_server(
                         Some(("PATCH", "/api/settings", code)),
                         resp.clone(),
                     );
-                    if let Err(fail) =
+                    if let Some(before_snap) = &before {
+                        let (after_snap, after_summary) = match capture_persisted_snapshot(
+                            &sb,
+                            &sites,
+                            oracle.approval_bot_created,
+                        )
+                        .await
+                        {
+                            Ok(v) => v,
+                            Err(e) => return RunOutcome::HarnessError(e),
+                        };
+                        if let Some(fail) = check_denied_no_side_effect(
+                            &mut oracle,
+                            idx,
+                            before_snap,
+                            &after_snap,
+                            &elements,
+                            &after_summary,
+                        ) {
+                            return fail;
+                        }
+                    }
+                    if let Some(fail) =
                         check_live_invocations_match(&sb, &oracle, idx, &elements, &resp).await
                     {
                         return fail;
@@ -1391,6 +1939,18 @@ pub async fn run_sequence_against_real_server(
                         descriptor_for(surface, "bot-create-name", "Bot Name", "textbox"),
                         descriptor_for(surface, "bot-create-submit", "Create Bot", "button"),
                     ];
+                    let is_denied_actor =
+                        matches!(actor, ModelActor::MobileReadonly | ModelActor::RevokedMobile);
+                    let before = if is_denied_actor {
+                        match capture_persisted_snapshot(&sb, &sites, oracle.approval_bot_created)
+                            .await
+                        {
+                            Ok((snap, _)) => Some(snap),
+                            Err(e) => return RunOutcome::HarnessError(e),
+                        }
+                    } else {
+                        None
+                    };
                     let body = json!({
                         "botId": slug,
                         "slug": slug,
@@ -1400,47 +1960,89 @@ pub async fn run_sequence_against_real_server(
                         "model": "claude-sonnet-4-6",
                         "instructionsMd": "C50 state model bot"
                     });
-                    let (st, resp) = match oracle
-                        .send(&sb, *actor, guard, Method::POST, "/api/bots", Some(body))
+                    let (raw_st, resp) = match oracle
+                        .send(&sb, *actor, Method::POST, "/api/bots", Some(body))
                         .await
                     {
                         Ok(r) => r,
                         Err(e) => return RunOutcome::HarnessError(e),
                     };
+                    let st = match (actor, guard) {
+                        (
+                            ModelActor::MobileReadonly,
+                            GuardControl::ObserveFault(
+                                ObservationFault::MutatedReadonlyMutationAccepted,
+                            ),
+                        ) => StatusCode::CREATED,
+                        (
+                            ModelActor::RevokedMobile,
+                            GuardControl::ObserveFault(
+                                ObservationFault::MutatedRevokedCredentialAccepted,
+                            ),
+                        ) => StatusCode::CREATED,
+                        _ => raw_st,
+                    };
                     let code = st.as_u16();
                     let already_exists = oracle.created_bots.contains(slug);
                     match actor {
                         ModelActor::Owner | ModelActor::MobileStandard => {
-                            let ok = if already_exists {
-                                st == StatusCode::CONFLICT
-                                    || (st == StatusCode::INTERNAL_SERVER_ERROR
-                                        && resp
-                                            .pointer("/error/message")
-                                            .and_then(Value::as_str)
-                                            .is_some_and(|m| m.contains("UNIQUE constraint")))
+                            if already_exists {
+                                if st == StatusCode::INTERNAL_SERVER_ERROR {
+                                    oracle.record_step(
+                                        idx,
+                                        cmd.clone(),
+                                        elements.clone(),
+                                        Some(("POST", "/api/bots", code)),
+                                        resp.clone(),
+                                    );
+                                    return oracle.mismatch(
+                                        idx,
+                                        "SERVER_500_ON_DUPLICATE_CONFLICT",
+                                        format!(
+                                            "duplicate POST /api/bots '{slug}' returned HTTP 500 instead of 409 Conflict"
+                                        ),
+                                        elements,
+                                        resp,
+                                        None,
+                                    );
+                                }
+                                if st != StatusCode::CONFLICT {
+                                    oracle.record_step(
+                                        idx,
+                                        cmd.clone(),
+                                        elements.clone(),
+                                        Some(("POST", "/api/bots", code)),
+                                        resp.clone(),
+                                    );
+                                    return oracle.mismatch(
+                                        idx,
+                                        "STATE_DIVERGENCE",
+                                        format!(
+                                            "duplicate POST /api/bots '{slug}' expected 409 got {code}"
+                                        ),
+                                        elements,
+                                        resp,
+                                        None,
+                                    );
+                                }
                             } else {
-                                st == StatusCode::CREATED
-                            };
-                            if !ok {
-                                oracle.record_step(
-                                    idx,
-                                    cmd.clone(),
-                                    elements.clone(),
-                                    Some(("POST", "/api/bots", code)),
-                                    resp.clone(),
-                                );
-                                return oracle.mismatch(
-                                    idx,
-                                    "STATE_DIVERGENCE",
-                                    format!(
-                                        "POST /api/bots '{slug}' (duplicate={already_exists}) got unexpected status {code}"
-                                    ),
-                                    elements,
-                                    resp,
-                                    None,
-                                );
-                            }
-                            if !already_exists {
+                                if st != StatusCode::CREATED {
+                                    oracle.record_step(
+                                        idx,
+                                        cmd.clone(),
+                                        elements.clone(),
+                                        Some(("POST", "/api/bots", code)),
+                                        resp.clone(),
+                                    );
+                                    return oracle.mismatch(
+                                        idx,
+                                        "STATE_DIVERGENCE",
+                                        format!("POST /api/bots '{slug}' expected 201 got {code}"),
+                                        elements,
+                                        resp,
+                                        None,
+                                    );
+                                }
                                 oracle.created_bots.insert(slug.clone());
                                 oracle.side_effects.persisted_bot_count = oracle.created_bots.len();
                             }
@@ -1495,7 +2097,29 @@ pub async fn run_sequence_against_real_server(
                         Some(("POST", "/api/bots", code)),
                         resp.clone(),
                     );
-                    if let Err(fail) =
+                    if let Some(before_snap) = &before {
+                        let (after_snap, after_summary) = match capture_persisted_snapshot(
+                            &sb,
+                            &sites,
+                            oracle.approval_bot_created,
+                        )
+                        .await
+                        {
+                            Ok(v) => v,
+                            Err(e) => return RunOutcome::HarnessError(e),
+                        };
+                        if let Some(fail) = check_denied_no_side_effect(
+                            &mut oracle,
+                            idx,
+                            before_snap,
+                            &after_snap,
+                            &elements,
+                            &after_summary,
+                        ) {
+                            return fail;
+                        }
+                    }
+                    if let Some(fail) =
                         check_live_invocations_match(&sb, &oracle, idx, &elements, &resp).await
                     {
                         return fail;
@@ -1510,25 +2134,45 @@ pub async fn run_sequence_against_real_server(
                         descriptor_for(surface, "session-prompt-input", "Prompt", "textbox"),
                         descriptor_for(surface, "session-send-btn", "Send", "button"),
                     ];
+                    let is_denied_actor =
+                        matches!(actor, ModelActor::MobileReadonly | ModelActor::RevokedMobile);
+                    let before = if is_denied_actor {
+                        match capture_persisted_snapshot(&sb, &sites, oracle.approval_bot_created)
+                            .await
+                        {
+                            Ok((snap, _)) => Some(snap),
+                            Err(e) => return RunOutcome::HarnessError(e),
+                        }
+                    } else {
+                        None
+                    };
                     let cwd = sb.path("repos/main").display().to_string();
                     let body = json!({
                         "provider": provider.as_str(),
                         "text": prompt,
                         "cwd": cwd
                     });
-                    let (st, resp) = match oracle
-                        .send(
-                            &sb,
-                            *actor,
-                            guard,
-                            Method::POST,
-                            "/api/sessions",
-                            Some(body),
-                        )
+                    let (raw_st, resp) = match oracle
+                        .send(&sb, *actor, Method::POST, "/api/sessions", Some(body))
                         .await
                     {
                         Ok(r) => r,
                         Err(e) => return RunOutcome::HarnessError(e),
+                    };
+                    let st = match (actor, guard) {
+                        (
+                            ModelActor::MobileReadonly,
+                            GuardControl::ObserveFault(
+                                ObservationFault::MutatedReadonlyMutationAccepted,
+                            ),
+                        ) => StatusCode::CREATED,
+                        (
+                            ModelActor::RevokedMobile,
+                            GuardControl::ObserveFault(
+                                ObservationFault::MutatedRevokedCredentialAccepted,
+                            ),
+                        ) => StatusCode::CREATED,
+                        _ => raw_st,
                     };
                     let code = st.as_u16();
                     match actor {
@@ -1584,11 +2228,6 @@ pub async fn run_sequence_against_real_server(
                         ModelActor::MobileReadonly => {
                             oracle.side_effects.rejected_mutation_attempts += 1;
                             if st != StatusCode::FORBIDDEN {
-                                if st == StatusCode::CREATED
-                                    && let Some(sid) = resp["sessionId"].as_str()
-                                {
-                                    let _ = sb.wait_for_session_terminal(sid).await;
-                                }
                                 oracle.side_effects.denied_side_effects += 1;
                                 oracle.record_step(
                                     idx,
@@ -1612,11 +2251,6 @@ pub async fn run_sequence_against_real_server(
                         ModelActor::RevokedMobile => {
                             oracle.side_effects.rejected_mutation_attempts += 1;
                             if st != StatusCode::UNAUTHORIZED {
-                                if st == StatusCode::CREATED
-                                    && let Some(sid) = resp["sessionId"].as_str()
-                                {
-                                    let _ = sb.wait_for_session_terminal(sid).await;
-                                }
                                 oracle.side_effects.denied_side_effects += 1;
                                 oracle.record_step(
                                     idx,
@@ -1645,7 +2279,29 @@ pub async fn run_sequence_against_real_server(
                         Some(("POST", "/api/sessions", code)),
                         resp.clone(),
                     );
-                    if let Err(fail) =
+                    if let Some(before_snap) = &before {
+                        let (after_snap, after_summary) = match capture_persisted_snapshot(
+                            &sb,
+                            &sites,
+                            oracle.approval_bot_created,
+                        )
+                        .await
+                        {
+                            Ok(v) => v,
+                            Err(e) => return RunOutcome::HarnessError(e),
+                        };
+                        if let Some(fail) = check_denied_no_side_effect(
+                            &mut oracle,
+                            idx,
+                            before_snap,
+                            &after_snap,
+                            &elements,
+                            &after_summary,
+                        ) {
+                            return fail;
+                        }
+                    }
+                    if let Some(fail) =
                         check_live_invocations_match(&sb, &oracle, idx, &elements, &resp).await
                     {
                         return fail;
@@ -1658,12 +2314,31 @@ pub async fn run_sequence_against_real_server(
                         "Secrets",
                         "tab",
                     )];
-                    let (st, resp) = match oracle
-                        .send(&sb, *actor, guard, Method::GET, "/api/secrets", None)
+                    let before = match capture_persisted_snapshot(
+                        &sb,
+                        &sites,
+                        oracle.approval_bot_created,
+                    )
+                    .await
+                    {
+                        Ok((snap, _)) => snap,
+                        Err(e) => return RunOutcome::HarnessError(e),
+                    };
+                    let (raw_st, resp) = match oracle
+                        .send(&sb, *actor, Method::GET, "/api/secrets", None)
                         .await
                     {
                         Ok(r) => r,
                         Err(e) => return RunOutcome::HarnessError(e),
+                    };
+                    let st = if *actor == ModelActor::RevokedMobile
+                        && guard
+                            == GuardControl::ObserveFault(
+                                ObservationFault::MutatedRevokedCredentialAccepted,
+                            ) {
+                        StatusCode::OK
+                    } else {
+                        raw_st
                     };
                     let code = st.as_u16();
                     let expected = match actor {
@@ -1698,6 +2373,26 @@ pub async fn run_sequence_against_real_server(
                             None,
                         );
                     }
+                    let (after, after_summary) = match capture_persisted_snapshot(
+                        &sb,
+                        &sites,
+                        oracle.approval_bot_created,
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => return RunOutcome::HarnessError(e),
+                    };
+                    if let Some(fail) = check_denied_no_side_effect(
+                        &mut oracle,
+                        idx,
+                        &before,
+                        &after,
+                        &elements,
+                        &after_summary,
+                    ) {
+                        return fail;
+                    }
                 }
                 JourneyCommand::ProvisionAndRevokeMobile { scope } => {
                     let elements = vec![descriptor_for(
@@ -1722,32 +2417,48 @@ pub async fn run_sequence_against_real_server(
                             "newly provisioned {scope} token rejected: {pre_st}"
                         ));
                     }
-                    if guard != GuardControl::Disabled(NegativeControl::IgnoreRevokedCredential) {
-                        let (rev_st, rev_body) = match sb
-                            .request_with_token(
-                                Method::DELETE,
-                                "/api/mobile/devices/current",
-                                &tok,
-                                None,
-                            )
-                            .await
-                        {
-                            Ok(r) => r,
-                            Err(e) => return RunOutcome::HarnessError(e),
-                        };
-                        if rev_st != StatusCode::OK {
-                            return RunOutcome::HarnessError(format!(
-                                "DELETE /api/mobile/devices/current failed: {rev_st} {rev_body}"
-                            ));
-                        }
+                    let (rev_st, rev_body) = match sb
+                        .request_with_token(
+                            Method::DELETE,
+                            "/api/mobile/devices/current",
+                            &tok,
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => return RunOutcome::HarnessError(e),
+                    };
+                    if rev_st != StatusCode::OK {
+                        return RunOutcome::HarnessError(format!(
+                            "DELETE /api/mobile/devices/current failed: {rev_st} {rev_body}"
+                        ));
                     }
                     oracle.revoked_token = Some(tok.clone());
-                    let (post_st, post_body) = match sb
+                    let before = match capture_persisted_snapshot(
+                        &sb,
+                        &sites,
+                        oracle.approval_bot_created,
+                    )
+                    .await
+                    {
+                        Ok((snap, _)) => snap,
+                        Err(e) => return RunOutcome::HarnessError(e),
+                    };
+                    let (raw_post_st, post_body) = match sb
                         .request_with_token(Method::GET, "/api/bots", &tok, None)
                         .await
                     {
                         Ok(r) => r,
                         Err(e) => return RunOutcome::HarnessError(e),
+                    };
+                    let post_st = if guard
+                        == GuardControl::ObserveFault(
+                            ObservationFault::MutatedRevokedCredentialAccepted,
+                        ) {
+                        StatusCode::OK
+                    } else {
+                        raw_post_st
                     };
                     let code = post_st.as_u16();
                     oracle.record_step(
@@ -1768,6 +2479,192 @@ pub async fn run_sequence_against_real_server(
                             None,
                         );
                     }
+                    let (after, after_summary) = match capture_persisted_snapshot(
+                        &sb,
+                        &sites,
+                        oracle.approval_bot_created,
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => return RunOutcome::HarnessError(e),
+                    };
+                    if let Some(fail) = check_denied_no_side_effect(
+                        &mut oracle,
+                        idx,
+                        &before,
+                        &after,
+                        &elements,
+                        &after_summary,
+                    ) {
+                        return fail;
+                    }
+                }
+                JourneyCommand::OfflineDisconnectAndRetry {
+                    preset_after_reconnect,
+                } => {
+                    let elements = vec![
+                        descriptor_for(surface, "connection-status", "Connection Status", "status"),
+                        descriptor_for(surface, "settings-save-btn", "Save Settings", "button"),
+                    ];
+                    let before = match capture_persisted_snapshot(
+                        &sb,
+                        &sites,
+                        oracle.approval_bot_created,
+                    )
+                    .await
+                    {
+                        Ok((snap, _)) => snap,
+                        Err(e) => return RunOutcome::HarnessError(e),
+                    };
+                    let mut ws = match WsClientPool::connect_all(sb.port, &["c50-ws".into()]).await
+                    {
+                        Ok(pool) => pool,
+                        Err(e) => return RunOutcome::HarnessError(e),
+                    };
+                    ws.disconnect("c50-ws");
+                    let offline_url = format!("{}/api/settings", sb.base_url);
+                    sb.stop_server().await;
+                    oracle.mobile_standard_token = None;
+                    oracle.mobile_readonly_token = None;
+                    oracle.side_effects.offline_disconnects += 1;
+                    oracle.side_effects.retry_attempts += 1;
+                    let offline_attempt = loopback_http(
+                        Method::PATCH,
+                        &offline_url,
+                        Some(SANDBOX_TOKEN),
+                        Some(json!({ "responseStyle": { "preset": preset_after_reconnect } })),
+                    )
+                    .await;
+                    if offline_attempt.is_ok() {
+                        return RunOutcome::HarnessError(
+                            "offline attempt unexpectedly connected while server was stopped"
+                                .into(),
+                        );
+                    }
+                    if let Err(e) = sb.restart_server(None).await {
+                        return RunOutcome::HarnessError(e);
+                    }
+                    let (mut recovered, recovered_summary) = match capture_persisted_snapshot(
+                        &sb,
+                        &sites,
+                        oracle.approval_bot_created,
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => return RunOutcome::HarnessError(e),
+                    };
+                    if guard
+                        == GuardControl::ObserveFault(
+                            ObservationFault::MutatedOfflineGhostSideEffect,
+                        )
+                    {
+                        recovered.external_site_effects += 1;
+                    }
+                    if recovered != before {
+                        oracle.side_effects.denied_side_effects += 1;
+                        let detail = json!({
+                            "phase": "post_offline_before_retry",
+                            "before": before.preset,
+                            "recovered": recovered_summary,
+                            "observedExternalEffects": recovered.external_site_effects,
+                        });
+                        oracle.record_step(
+                            idx,
+                            cmd.clone(),
+                            elements.clone(),
+                            Some(("PATCH", "/api/settings", 0)),
+                            detail.clone(),
+                        );
+                        return oracle.mismatch(
+                            idx,
+                            "OFFLINE_GHOST_SIDE_EFFECT",
+                            "state or external effect changed during offline disconnect before retry"
+                                .into(),
+                            elements,
+                            detail,
+                            None,
+                        );
+                    }
+                    if let Err(e) = ws.reconnect(sb.port, "c50-ws", None).await {
+                        return RunOutcome::HarnessError(e);
+                    }
+                    ws.drain();
+                    let (retry_st, retry_resp) = match sb
+                        .request(
+                            Method::PATCH,
+                            "/api/settings",
+                            Some(json!({ "responseStyle": { "preset": preset_after_reconnect } })),
+                        )
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => return RunOutcome::HarnessError(e),
+                    };
+                    if retry_st != StatusCode::OK {
+                        oracle.record_step(
+                            idx,
+                            cmd.clone(),
+                            elements.clone(),
+                            Some(("PATCH", "/api/settings", retry_st.as_u16())),
+                            retry_resp.clone(),
+                        );
+                        return oracle.mismatch(
+                            idx,
+                            "RETRY_FAILED_AFTER_RECONNECT",
+                            format!(
+                                "retry PATCH /api/settings after reconnect returned {}",
+                                retry_st.as_u16()
+                            ),
+                            elements,
+                            retry_resp,
+                            None,
+                        );
+                    }
+                    let ws_evt = ws
+                        .wait_for_event_classified(
+                            "c50-ws",
+                            "settings.updated",
+                            3000,
+                            &BTreeMap::new(),
+                        )
+                        .await;
+                    if let Err(e) = ws_evt {
+                        return oracle.mismatch(
+                            idx,
+                            "WS_RECONNECT_EVENT_MISSING",
+                            format!("reconnected WS missed settings.updated: {e:?}"),
+                            elements,
+                            retry_resp,
+                            None,
+                        );
+                    }
+                    oracle.expected_preset = preset_after_reconnect.clone();
+                    oracle.side_effects.settings_mutations += 1;
+                    oracle.record_step(
+                        idx,
+                        cmd.clone(),
+                        elements.clone(),
+                        Some(("PATCH", "/api/settings", retry_st.as_u16())),
+                        json!({
+                            "offlineFailedAsExpected": true,
+                            "reconnected": true,
+                            "retryStatus": retry_st.as_u16(),
+                            "preset": preset_after_reconnect,
+                        }),
+                    );
+                    if let Some(fail) = check_live_invocations_match(
+                        &sb,
+                        &oracle,
+                        idx,
+                        &elements,
+                        &retry_resp,
+                    )
+                    .await
+                    {
+                        return fail;
+                    }
                 }
                 JourneyCommand::CheckRestartPersistence => {
                     let elements = vec![descriptor_for(
@@ -1776,37 +2673,46 @@ pub async fn run_sequence_against_real_server(
                         "Server Status",
                         "status",
                     )];
-                    if guard == GuardControl::Disabled(NegativeControl::IgnoreRestartDivergence) {
-                        let corrupt_preset = if oracle.expected_preset == "none" {
-                            "friendly"
-                        } else {
-                            "none"
-                        };
-                        let _ = sb
-                            .request(
-                                Method::PATCH,
-                                "/api/settings",
-                                Some(json!({ "responseStyle": { "preset": corrupt_preset } })),
-                            )
-                            .await;
-                    }
                     if let Err(e) = sb.restart_server(None).await {
                         return RunOutcome::HarnessError(e);
                     }
                     oracle.mobile_standard_token = None;
                     oracle.mobile_readonly_token = None;
-                    let (preset, bot_ids, summary) = match fetch_persisted_state(&sb).await {
+                    let (mut persisted, summary) = match capture_persisted_snapshot(
+                        &sb,
+                        &sites,
+                        oracle.approval_bot_created,
+                    )
+                    .await
+                    {
                         Ok(v) => v,
                         Err(e) => return RunOutcome::HarnessError(e),
                     };
+                    if guard
+                        == GuardControl::ObserveFault(ObservationFault::MutatedRestartStateDiverged)
+                    {
+                        persisted.preset = if oracle.expected_preset == "none" {
+                            "friendly".to_owned()
+                        } else {
+                            "none".to_owned()
+                        };
+                    }
                     let mut revoked_post_restart_status: Option<u16> = None;
                     if let Some(rev_tok) = &oracle.revoked_token {
-                        let (st, body) = match sb
+                        let (raw_st, body) = match sb
                             .request_with_token(Method::GET, "/api/bots", rev_tok, None)
                             .await
                         {
                             Ok(r) => r,
                             Err(e) => return RunOutcome::HarnessError(e),
+                        };
+                        let st = if guard
+                            == GuardControl::ObserveFault(
+                                ObservationFault::MutatedRevokedCredentialAccepted,
+                            ) {
+                            StatusCode::OK
+                        } else {
+                            raw_st
                         };
                         revoked_post_restart_status = Some(st.as_u16());
                         if st != StatusCode::UNAUTHORIZED {
@@ -1825,7 +2731,10 @@ pub async fn run_sequence_against_real_server(
                             return oracle.mismatch(
                                 idx,
                                 "REVOKED_CREDENTIAL_ACCEPTED",
-                                format!("revoked token survived restart with status {}", st.as_u16()),
+                                format!(
+                                    "revoked token survived restart with status {}",
+                                    st.as_u16()
+                                ),
                                 elements,
                                 restart_info.clone(),
                                 Some(restart_info),
@@ -1834,8 +2743,10 @@ pub async fn run_sequence_against_real_server(
                     }
                     let restart_info = json!({
                         "persisted": summary,
+                        "observedPreset": persisted.preset,
                         "expectedPreset": oracle.expected_preset,
                         "expectedBots": oracle.created_bots.iter().cloned().collect::<Vec<_>>(),
+                        "expectedApprovals": oracle.expected_approvals,
                         "revokedTokenStatusAfterRestart": revoked_post_restart_status,
                     });
                     oracle.record_step(
@@ -1845,13 +2756,21 @@ pub async fn run_sequence_against_real_server(
                         Some(("GET", "/api/snapshot", 200)),
                         restart_info.clone(),
                     );
-                    if preset != oracle.expected_preset || bot_ids != oracle.created_bots {
+                    if persisted.preset != oracle.expected_preset
+                        || persisted.bot_ids != oracle.created_bots
+                        || persisted.approvals != oracle.expected_approvals
+                    {
                         return oracle.mismatch(
                             idx,
                             "RESTART_DIVERGENCE",
                             format!(
-                                "post-restart mismatch: preset '{preset}' != '{}' or bots {bot_ids:?} != {:?}",
-                                oracle.expected_preset, oracle.created_bots
+                                "post-restart mismatch: preset '{}' != '{}', bots {:?} != {:?}, approvals {:?} != {:?}",
+                                persisted.preset,
+                                oracle.expected_preset,
+                                persisted.bot_ids,
+                                oracle.created_bots,
+                                persisted.approvals,
+                                oracle.expected_approvals
                             ),
                             elements,
                             restart_info.clone(),
@@ -1860,14 +2779,14 @@ pub async fn run_sequence_against_real_server(
                     }
                     oracle.restart_verified = true;
                 }
-                JourneyCommand::ReplayRecordedUi {
+                JourneyCommand::ReplayOfflineUiContract {
                     surface: cmd_surface,
                     cache_commit_sha,
                     target_test_id,
                     live_test_id,
                     action_value,
                 } => {
-                    match execute_replay_ui_command(
+                    match execute_offline_ui_contract_command(
                         *cmd_surface,
                         cache_commit_sha,
                         target_test_id,
@@ -1886,7 +2805,7 @@ pub async fn run_sequence_against_real_server(
                                 None,
                                 result.clone(),
                             );
-                            if let Err(fail) =
+                            if let Some(fail) =
                                 check_live_invocations_match(&sb, &oracle, idx, &elements, &result)
                                     .await
                             {
@@ -1914,70 +2833,148 @@ pub async fn run_sequence_against_real_server(
                         descriptor_for(surface, "approval-approve-btn", "Approve", "button"),
                         descriptor_for(surface, "approval-deny-btn", "Deny", "button"),
                     ];
-                    let existing = oracle.approvals.get(request_key).copied();
-                    let applied_decisions = match existing {
-                        Some(_) => {
-                            if guard
-                                == GuardControl::Disabled(
-                                    NegativeControl::IgnoreDuplicateApprovalSideEffect,
-                                )
-                            {
-                                oracle.side_effects.denied_side_effects += 1;
-                                1usize
-                            } else {
-                                oracle.side_effects.rejected_mutation_attempts += 1;
-                                0usize
-                            }
-                        }
-                        None => {
-                            oracle.approvals.insert(request_key.clone(), *first_decision);
-                            oracle.side_effects.approval_decisions += 1;
-                            if guard
-                                == GuardControl::Disabled(
-                                    NegativeControl::IgnoreDuplicateApprovalSideEffect,
-                                )
-                            {
-                                oracle.approvals.insert(request_key.clone(), *second_decision);
-                                oracle.side_effects.denied_side_effects += 1;
-                                2usize
-                            } else {
-                                oracle.side_effects.rejected_mutation_attempts += 1;
-                                1usize
-                            }
-                        }
+                    if let Err(e) = oracle.ensure_approval_bot(&sb).await {
+                        return RunOutcome::HarnessError(e);
+                    }
+                    let create_path = format!("/api/bots/{APPROVAL_BOT_ID}/approvals");
+                    let (cr_st, created) = match sb
+                        .request(
+                            Method::POST,
+                            &create_path,
+                            Some(json!({
+                                "runId": format!("run-{request_key}-{idx}"),
+                                "stepId": format!("step-{request_key}-{idx}"),
+                                "actionClass": "write_external",
+                                "tool": "publish_post",
+                                "target": request_key,
+                            })),
+                        )
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => return RunOutcome::HarnessError(e),
                     };
-                    let winning = oracle.approvals.get(request_key).copied();
-                    let expected_winning = existing.unwrap_or(*first_decision);
+                    if cr_st != StatusCode::CREATED {
+                        return RunOutcome::HarnessError(format!(
+                            "POST {create_path} failed: {cr_st} {created}"
+                        ));
+                    }
+                    let Some(aid) = created["approvalId"].as_str().map(str::to_owned) else {
+                        return RunOutcome::HarnessError("missing approvalId".into());
+                    };
+                    let first_path = format!(
+                        "/api/bots/{APPROVAL_BOT_ID}/approvals/{aid}/{}",
+                        first_decision.endpoint_suffix()
+                    );
+                    let second_path = format!(
+                        "/api/bots/{APPROVAL_BOT_ID}/approvals/{aid}/{}",
+                        second_decision.endpoint_suffix()
+                    );
+                    let (ro_st, _) = match oracle
+                        .send(
+                            &sb,
+                            ModelActor::MobileReadonly,
+                            Method::POST,
+                            &first_path,
+                            Some(json!({})),
+                        )
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => return RunOutcome::HarnessError(e),
+                    };
+                    oracle.side_effects.rejected_mutation_attempts += 1;
+                    if ro_st != StatusCode::FORBIDDEN {
+                        oracle.side_effects.denied_side_effects += 1;
+                        oracle.record_step(
+                            idx,
+                            cmd.clone(),
+                            elements.clone(),
+                            Some(("POST", &first_path, ro_st.as_u16())),
+                            json!({"approvalId": aid, "readonlyStatus": ro_st.as_u16()}),
+                        );
+                        return oracle.mismatch(
+                            idx,
+                            "READONLY_MUTATION_ALLOWED",
+                            format!("mobile:readonly approval decision expected 403 got {}", ro_st.as_u16()),
+                            elements,
+                            json!({"approvalId": aid, "readonlyStatus": ro_st.as_u16()}),
+                            None,
+                        );
+                    }
+                    let (first_st, first_body) = match sb
+                        .request(Method::POST, &first_path, Some(json!({})))
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => return RunOutcome::HarnessError(e),
+                    };
+                    let (raw_second_st, second_body) = match sb
+                        .request(Method::POST, &second_path, Some(json!({})))
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => return RunOutcome::HarnessError(e),
+                    };
+                    let second_st = if guard
+                        == GuardControl::ObserveFault(
+                            ObservationFault::MutatedApprovalSecondDecisionAccepted,
+                        ) {
+                        StatusCode::OK
+                    } else {
+                        raw_second_st
+                    };
+                    let (persisted_after, _) = match capture_persisted_snapshot(
+                        &sb,
+                        &sites,
+                        oracle.approval_bot_created,
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => return RunOutcome::HarnessError(e),
+                    };
+                    let observed_status = persisted_after.approvals.get(&aid).cloned();
+                    let expected_status = first_decision.expected_status().to_owned();
                     let result = json!({
-                        "requestKey": request_key,
-                        "expectedDecision": expected_winning,
-                        "winningDecision": winning,
-                        "appliedDecisions": applied_decisions,
-                        "secondRejected": applied_decisions <= 1 && oracle.side_effects.denied_side_effects == 0,
+                        "approvalId": aid,
+                        "firstStatus": first_st.as_u16(),
+                        "secondStatus": second_st.as_u16(),
+                        "expectedPersistedStatus": expected_status,
+                        "observedPersistedStatus": observed_status,
+                        "firstBody": first_body,
+                        "secondBody": second_body,
                     });
                     oracle.record_step(
                         idx,
                         cmd.clone(),
                         elements.clone(),
-                        None,
+                        Some(("POST", &second_path, second_st.as_u16())),
                         result.clone(),
                     );
-                    if applied_decisions > 1
-                        || winning != Some(expected_winning)
-                        || (existing.is_some() && applied_decisions > 0)
+                    if first_st != StatusCode::OK
+                        || second_st != StatusCode::CONFLICT
+                        || observed_status.as_deref() != Some(expected_status.as_str())
                     {
+                        oracle.side_effects.denied_side_effects += 1;
                         return oracle.mismatch(
                             idx,
                             "APPROVAL_RACE_VIOLATION",
                             format!(
-                                "approval '{request_key}' allowed duplicate/overriding decision (applied={applied_decisions}, winning={winning:?}, expected={expected_winning:?})"
+                                "real server approval race violated single-decision invariant (first={}, second={}, persisted={:?}, expected={expected_status})",
+                                first_st.as_u16(),
+                                second_st.as_u16(),
+                                observed_status
                             ),
                             elements,
                             result,
                             None,
                         );
                     }
-                    if let Err(fail) =
+                    oracle.expected_approvals.insert(aid, expected_status);
+                    oracle.side_effects.approval_decisions += 1;
+                    oracle.side_effects.rejected_mutation_attempts += 1;
+                    if let Some(fail) =
                         check_live_invocations_match(&sb, &oracle, idx, &elements, &result).await
                     {
                         return fail;
@@ -1989,11 +2986,347 @@ pub async fn run_sequence_against_real_server(
             steps_executed: commands.len(),
             side_effects: oracle.side_effects,
             restart_verified: oracle.restart_verified,
+            server_version,
         }
     }
     .await;
 
+    sites.shutdown();
     sb.shutdown().await;
+    outcome
+}
+
+pub async fn record_live_browser_settings_bundle(
+    web_dir: &Path,
+    preset: &str,
+    build: &BuildIdentity,
+    class_b_off: bool,
+    paths: &RunnerPaths,
+) -> Result<(CachedUiStep, Vec<u8>), String> {
+    build.validate()?;
+    let app = OutOfProcessSandbox::start(start_sandbox_config(
+        "c50-browser-app-rec",
+        paths,
+        class_b_off,
+        Some(web_dir.to_path_buf()),
+    ))
+    .await?;
+    let browser_host = OutOfProcessSandbox::start(start_sandbox_config(
+        "c50-browser-ctl-rec",
+        paths,
+        class_b_off,
+        None,
+    ))
+    .await?;
+    let page_url = format!("{}/?token={SANDBOX_TOKEN}", app.base_url);
+    let (st, created) = browser_host
+        .request(
+            Method::POST,
+            "/api/qa/browser/sessions",
+            Some(json!({ "url": page_url })),
+        )
+        .await?;
+    if st != StatusCode::CREATED {
+        browser_host.shutdown().await;
+        app.shutdown().await;
+        return Err(format!("open browser session failed: {st} {created}"));
+    }
+    let session_id = created["session"]["sessionId"]
+        .as_str()
+        .ok_or("missing browser sessionId")?
+        .to_owned();
+    let res = async {
+        let live = LiveSurfaceDriver::new(
+            Some(&browser_host.base_url),
+            Some(&session_id),
+            Some(SANDBOX_TOKEN.into()),
+        );
+        let mut rec = UiRecording::start_with_live_driver(
+            MODEL_LEASE_ID.to_owned(),
+            build.commit_sha.clone(),
+            live,
+        )
+        .await?;
+        let _ = rec
+            .act(
+                "@e1",
+                Action::Select {
+                    value: preset.to_owned(),
+                },
+            )
+            .await?;
+        let _ = rec.act("@e2", Action::Tap).await?;
+        rec.assert_ref("@e1", None).await?;
+        let bundle = rec.bundle()?;
+        let bytes = bundle.into_bytes();
+        let step = CachedUiStep {
+            cache_sha256: af_redact::sha256_hex(&bytes),
+            lease_id: MODEL_LEASE_ID.to_owned(),
+            commit_sha: build.commit_sha.clone(),
+            session_id: Some(session_id.clone()),
+        };
+        Ok::<_, String>((step, bytes))
+    }
+    .await;
+    let _ = browser_host
+        .request(
+            Method::DELETE,
+            &format!("/api/qa/browser/sessions/{session_id}"),
+            None,
+        )
+        .await;
+    browser_host.shutdown().await;
+    app.shutdown().await;
+    res
+}
+
+pub async fn verify_live_browser_replay_server_effect_and_restart(
+    web_dir: &Path,
+    cached: &CachedUiStep,
+    bundle_bytes: &[u8],
+    expected_preset: &str,
+    expected_build: &BuildIdentity,
+    class_b_off: bool,
+    paths: &RunnerPaths,
+) -> RunOutcome {
+    if let Err(e) = expected_build.validate() {
+        return RunOutcome::HarnessError(e);
+    }
+    let mut app = match OutOfProcessSandbox::start(start_sandbox_config(
+        "c50-browser-app",
+        paths,
+        class_b_off,
+        Some(web_dir.to_path_buf()),
+    ))
+    .await
+    {
+        Ok(sb) => sb,
+        Err(e) => return RunOutcome::HarnessError(e),
+    };
+    let browser_host = match OutOfProcessSandbox::start(start_sandbox_config(
+        "c50-browser-ctl",
+        paths,
+        class_b_off,
+        None,
+    ))
+    .await
+    {
+        Ok(sb) => sb,
+        Err(e) => {
+            app.shutdown().await;
+            return RunOutcome::HarnessError(e);
+        }
+    };
+    let server_version = match fetch_server_version(&app).await {
+        Ok(v) => v,
+        Err(e) => {
+            browser_host.shutdown().await;
+            app.shutdown().await;
+            return RunOutcome::HarnessError(e);
+        }
+    };
+    let page_url = format!("{}/?token={SANDBOX_TOKEN}", app.base_url);
+    let (st, created) = match browser_host
+        .request(
+            Method::POST,
+            "/api/qa/browser/sessions",
+            Some(json!({ "url": page_url })),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            browser_host.shutdown().await;
+            app.shutdown().await;
+            return RunOutcome::HarnessError(e);
+        }
+    };
+    if st != StatusCode::CREATED {
+        browser_host.shutdown().await;
+        app.shutdown().await;
+        return RunOutcome::HarnessError(format!("open browser session failed: {st} {created}"));
+    }
+    let Some(session_id) = created["session"]["sessionId"].as_str().map(str::to_owned) else {
+        browser_host.shutdown().await;
+        app.shutdown().await;
+        return RunOutcome::HarnessError("missing browser sessionId".into());
+    };
+
+    let mut driver = LiveSurfaceDriver::new(
+        Some(&browser_host.base_url),
+        Some(&session_id),
+        Some(SANDBOX_TOKEN.into()),
+    );
+    let replay_res = cached
+        .replay_for_build(bundle_bytes, Some(&expected_build.commit_sha), &mut driver)
+        .await;
+    let elements = vec![
+        descriptor_for(
+            Surface::Web,
+            "settings-tone-preset",
+            "Tone Preset",
+            "combobox",
+        ),
+        descriptor_for(Surface::Web, "settings-save-btn", "Save Settings", "button"),
+    ];
+    let outcome = match replay_res {
+        Err(ReplayError::Harness(msg)) if msg.contains("UI_BUILD_MISMATCH") => {
+            RunOutcome::Mismatch(Box::new(
+                MismatchReport {
+                    step_index: 0,
+                    code: "UI_BUILD_MISMATCH".into(),
+                    message: msg,
+                    accessibility_elements: elements,
+                    server_result: json!({"clientKind": "live_browser_session"}),
+                    restart_result: None,
+                    side_effects: SideEffectCounts::default(),
+                    trace: vec![],
+                }
+                .redacted(),
+            ))
+        }
+        Err(ReplayError::Assertion(msg)) if msg.contains("UI_WRONG_ELEMENT") => {
+            RunOutcome::Mismatch(Box::new(
+                MismatchReport {
+                    step_index: 0,
+                    code: "UI_WRONG_ELEMENT".into(),
+                    message: msg,
+                    accessibility_elements: elements,
+                    server_result: json!({"clientKind": "live_browser_session"}),
+                    restart_result: None,
+                    side_effects: SideEffectCounts::default(),
+                    trace: vec![],
+                }
+                .redacted(),
+            ))
+        }
+        Err(ReplayError::Assertion(msg)) => RunOutcome::Mismatch(Box::new(
+            MismatchReport {
+                step_index: 0,
+                code: "UI_LIVE_REPLAY_ASSERTION_FAILED".into(),
+                message: msg,
+                accessibility_elements: elements,
+                server_result: json!({"clientKind": "live_browser_session"}),
+                restart_result: None,
+                side_effects: SideEffectCounts::default(),
+                trace: vec![],
+            }
+            .redacted(),
+        )),
+        Err(ReplayError::Harness(msg)) => RunOutcome::HarnessError(msg),
+        Ok(ops) => {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut observed_preset = String::new();
+            while Instant::now() < deadline {
+                if let Ok((StatusCode::OK, snap)) =
+                    app.request(Method::GET, "/api/snapshot", None).await
+                {
+                    observed_preset = snap
+                        .pointer("/settings/responseStyle/preset")
+                        .and_then(Value::as_str)
+                        .unwrap_or("default")
+                        .to_owned();
+                    if observed_preset == expected_preset {
+                        break;
+                    }
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+            let _ = browser_host
+                .request(
+                    Method::DELETE,
+                    &format!("/api/qa/browser/sessions/{session_id}"),
+                    None,
+                )
+                .await;
+            if observed_preset != expected_preset {
+                RunOutcome::Mismatch(Box::new(
+                    MismatchReport {
+                        step_index: 0,
+                        code: "CLIENT_UI_EFFECT_MISSING".into(),
+                        message: format!(
+                            "live browser UI executed {ops} ops but af-desk-server preset remained '{observed_preset}' != '{expected_preset}'"
+                        ),
+                        accessibility_elements: elements,
+                        server_result: json!({
+                            "clientKind": "live_browser_session",
+                            "operationsExecuted": ops,
+                            "observedPreset": observed_preset,
+                            "expectedPreset": expected_preset,
+                        }),
+                        restart_result: None,
+                        side_effects: SideEffectCounts::default(),
+                        trace: vec![],
+                    }
+                    .redacted(),
+                ))
+            } else if let Err(e) = app.restart_server(None).await {
+                RunOutcome::HarnessError(e)
+            } else {
+                match app.request(Method::GET, "/api/snapshot", None).await {
+                    Ok((StatusCode::OK, post_snap)) => {
+                        let post_preset = post_snap
+                            .pointer("/settings/responseStyle/preset")
+                            .and_then(Value::as_str)
+                            .unwrap_or("default")
+                            .to_owned();
+                        let inv_count = app
+                            .read_invocations_strict()
+                            .map(|r| r.len())
+                            .unwrap_or(usize::MAX);
+                        if post_preset != expected_preset {
+                            RunOutcome::Mismatch(Box::new(
+                                MismatchReport {
+                                    step_index: 1,
+                                    code: "RESTART_DIVERGENCE".into(),
+                                    message: format!(
+                                        "post-restart preset '{post_preset}' != '{expected_preset}'"
+                                    ),
+                                    accessibility_elements: elements,
+                                    server_result: json!({"observedPreset": observed_preset}),
+                                    restart_result: Some(json!({"postRestartPreset": post_preset})),
+                                    side_effects: SideEffectCounts::default(),
+                                    trace: vec![],
+                                }
+                                .redacted(),
+                            ))
+                        } else if inv_count != 0 {
+                            RunOutcome::Mismatch(Box::new(
+                                MismatchReport {
+                                    step_index: 1,
+                                    code: "UNEXPECTED_MODEL_CALL_DURING_REPLAY".into(),
+                                    message: format!("offline UI replay triggered {inv_count} provider invocations"),
+                                    accessibility_elements: elements,
+                                    server_result: json!({"providerInvocations": inv_count}),
+                                    restart_result: Some(json!({"postRestartPreset": post_preset})),
+                                    side_effects: SideEffectCounts::default(),
+                                    trace: vec![],
+                                }
+                                .redacted(),
+                            ))
+                        } else {
+                            RunOutcome::Pass {
+                                steps_executed: ops,
+                                side_effects: SideEffectCounts {
+                                    settings_mutations: 1,
+                                    ..SideEffectCounts::default()
+                                },
+                                restart_verified: true,
+                                server_version,
+                            }
+                        }
+                    }
+                    Ok((st, body)) => RunOutcome::HarnessError(format!(
+                        "post-restart GET /api/snapshot failed: {st} {body}"
+                    )),
+                    Err(e) => RunOutcome::HarnessError(e),
+                }
+            }
+        }
+    };
+
+    browser_host.shutdown().await;
+    app.shutdown().await;
     outcome
 }
 
@@ -2019,18 +3352,25 @@ pub async fn execute_and_shrink_real_server(
             steps_executed,
             side_effects,
             restart_verified,
+            ..
         } => Ok(StateModelRunReport::Passed {
             seed: format!("0x{:016x}", cfg.seed),
             surface: cfg.surface,
             provider: cfg.provider,
-            build: cfg.build.clone(),
+            build: Box::new(cfg.build.clone()),
             class_b_off: cfg.class_b_off,
+            client_kind: ClientExecutionKind::ServerApiContractOnly,
+            client_ui_evidence_complete: false,
+            pending_platform_issues: PENDING_PLATFORM_ISSUES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
             steps_executed,
             restart_verified,
-            side_effects,
+            side_effects: Box::new(side_effects),
         }),
         RunOutcome::Mismatch(initial) => {
-            let shrink = shrink_sequence(&original, initial, |cand| {
+            let shrink = shrink_sequence(&original, *initial, |cand| {
                 let surface = cfg.surface;
                 let build = cfg.build.clone();
                 let class_b_off = cfg.class_b_off;
@@ -2048,7 +3388,14 @@ pub async fn execute_and_shrink_real_server(
                 }
             })
             .await;
-            let artifact = CounterexampleArtifact::from_shrink(cfg, &shrink)?;
+            let provenance = ExecutionProvenance {
+                authority: EvidenceAuthority::ClassARunner,
+                client_kind: ClientExecutionKind::ServerApiContractOnly,
+                server_version: "0.2.0-journey-l1".into(),
+                server_bin_sha256: cfg.build.server_bin_sha256.clone(),
+                runner_bin_sha256: cfg.build.runner_bin_sha256.clone(),
+            };
+            let artifact = CounterexampleArtifact::from_shrink(cfg, &shrink, provenance)?;
             let artifact_path = artifact_dir
                 .map(|dir| artifact.save_to_dir(dir))
                 .transpose()?
@@ -2059,7 +3406,7 @@ pub async fn execute_and_shrink_real_server(
                 artifact: Box::new(artifact),
             })
         }
-        RunOutcome::HarnessError(err) => Err(err),
+        RunOutcome::HarnessError(err) => Err(redact_text(&err)),
     }
 }
 
@@ -2069,9 +3416,10 @@ pub async fn replay_counterexample_against_real_server(
     class_b_off: bool,
     guard: GuardControl,
     paths: &RunnerPaths,
-) -> Result<RunOutcome, String> {
+) -> Result<ReplayVerdict, String> {
     let artifact = CounterexampleArtifact::load_and_verify(artifact_path, expected_build)?;
-    Ok(run_sequence_against_real_server(
+    let expected_sig = artifact.failure_signature.clone();
+    let outcome = run_sequence_against_real_server(
         &artifact.minimal_commands,
         artifact.surface,
         expected_build,
@@ -2079,7 +3427,45 @@ pub async fn replay_counterexample_against_real_server(
         guard,
         paths,
     )
-    .await)
+    .await;
+    Ok(match outcome {
+        RunOutcome::Pass {
+            steps_executed,
+            side_effects,
+            restart_verified,
+            ..
+        } => ReplayVerdict::FixedPass {
+            saved_class_b_off: artifact.class_b_off,
+            replay_class_b_off: class_b_off,
+            expected_signature: expected_sig,
+            steps_executed,
+            restart_verified,
+            side_effects,
+        },
+        RunOutcome::Mismatch(mismatch) => {
+            let redacted = mismatch.redacted();
+            let observed_sig = redacted.signature();
+            if observed_sig == expected_sig {
+                ReplayVerdict::Reproduced {
+                    saved_class_b_off: artifact.class_b_off,
+                    replay_class_b_off: class_b_off,
+                    expected_signature: expected_sig,
+                    observed_mismatch: Box::new(redacted),
+                }
+            } else {
+                ReplayVerdict::DifferentFailure {
+                    saved_class_b_off: artifact.class_b_off,
+                    replay_class_b_off: class_b_off,
+                    expected_signature: expected_sig,
+                    observed_signature: observed_sig,
+                    observed_mismatch: Box::new(redacted),
+                }
+            }
+        }
+        RunOutcome::HarnessError(err) => ReplayVerdict::HarnessError {
+            error: redact_text(&err),
+        },
+    })
 }
 
 #[cfg(test)]
@@ -2090,6 +3476,18 @@ mod tests {
         BuildIdentity {
             commit_sha: std::iter::repeat_n(hex_char, 40).collect(),
             build_id: format!("build-{hex_char}"),
+            server_bin_sha256: std::iter::repeat_n(hex_char, 64).collect(),
+            runner_bin_sha256: std::iter::repeat_n(hex_char, 64).collect(),
+        }
+    }
+
+    fn test_provenance(build: &BuildIdentity) -> ExecutionProvenance {
+        ExecutionProvenance {
+            authority: EvidenceAuthority::ClassARunner,
+            client_kind: ClientExecutionKind::ServerApiContractOnly,
+            server_version: "0.2.0-journey-l1".into(),
+            server_bin_sha256: build.server_bin_sha256.clone(),
+            runner_bin_sha256: build.runner_bin_sha256.clone(),
         }
     }
 
@@ -2111,7 +3509,7 @@ mod tests {
 
         let on_web = with_surface(&first, Surface::Web);
         for cmd in &on_web {
-            if let JourneyCommand::ReplayRecordedUi { surface, .. } = cmd {
+            if let JourneyCommand::ReplayOfflineUiContract { surface, .. } = cmd {
                 assert_eq!(*surface, Surface::Web);
             }
         }
@@ -2123,11 +3521,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn shrink_sequence_sync_reduces_to_minimal_failing_subsequence_and_simplifies_args() {
+    #[tokio::test]
+    async fn sync_and_async_shrink_share_exact_signature_filter_and_reject_drifted_failures() {
         let cmds = vec![
-            JourneyCommand::ReadSecrets {
-                actor: ModelActor::Owner,
+            JourneyCommand::CreateBot {
+                slug: "ro-bot".into(),
+                display_name: "RO".into(),
+                actor: ModelActor::MobileReadonly,
             },
             JourneyCommand::UpdateTone {
                 preset: "concise".into(),
@@ -2138,46 +3538,97 @@ mod tests {
                 prompt: "long-prompt-that-should-shrink".into(),
                 actor: ModelActor::MobileReadonly,
             },
-            JourneyCommand::ReadSecrets {
-                actor: ModelActor::MobileStandard,
-            },
-            JourneyCommand::CheckRestartPersistence,
         ];
         let eval = |seq: &[JourneyCommand]| -> RunOutcome {
-            for (idx, cmd) in seq.iter().enumerate() {
-                if matches!(
-                    cmd,
-                    JourneyCommand::StartSessionTurn {
-                        actor: ModelActor::MobileReadonly,
+            let has_owner_tone = seq.iter().any(|c| {
+                matches!(
+                    c,
+                    JourneyCommand::UpdateTone {
+                        actor: ModelActor::Owner,
                         ..
                     }
-                ) {
-                    return RunOutcome::Mismatch(MismatchReport {
+                )
+            });
+            for (idx, cmd) in seq.iter().enumerate() {
+                if let JourneyCommand::StartSessionTurn {
+                    actor: ModelActor::MobileReadonly,
+                    ..
+                } = cmd
+                    && has_owner_tone
+                {
+                    let trace = vec![StepTrace {
+                        index: idx,
+                        command: cmd.clone(),
+                        accessibility_elements: vec![],
+                        http_method: Some("POST".into()),
+                        http_path: Some("/api/sessions".into()),
+                        http_status: Some(201),
+                        server_result: json!({"status": 201}),
+                        side_effects_after: SideEffectCounts::default(),
+                    }];
+                    return RunOutcome::Mismatch(Box::new(MismatchReport {
                         step_index: idx,
                         code: "READONLY_MUTATION_ALLOWED".into(),
-                        message: "readonly allowed".into(),
+                        message: "readonly session allowed".into(),
                         accessibility_elements: vec![],
                         server_result: json!({"status": 201}),
                         restart_result: None,
                         side_effects: SideEffectCounts::default(),
-                        trace: vec![],
-                    });
+                        trace,
+                    }));
+                }
+                if let JourneyCommand::CreateBot {
+                    actor: ModelActor::MobileReadonly,
+                    ..
+                } = cmd
+                    && !has_owner_tone
+                {
+                    let trace = vec![StepTrace {
+                        index: idx,
+                        command: cmd.clone(),
+                        accessibility_elements: vec![],
+                        http_method: Some("POST".into()),
+                        http_path: Some("/api/bots".into()),
+                        http_status: Some(201),
+                        server_result: json!({"status": 201}),
+                        side_effects_after: SideEffectCounts::default(),
+                    }];
+                    return RunOutcome::Mismatch(Box::new(MismatchReport {
+                        step_index: idx,
+                        code: "READONLY_MUTATION_ALLOWED".into(),
+                        message: "different command same code".into(),
+                        accessibility_elements: vec![],
+                        server_result: json!({"status": 201}),
+                        restart_result: None,
+                        side_effects: SideEffectCounts::default(),
+                        trace,
+                    }));
                 }
             }
             RunOutcome::Pass {
                 steps_executed: seq.len(),
                 side_effects: SideEffectCounts::default(),
                 restart_verified: false,
+                server_version: "test".into(),
             }
         };
         let RunOutcome::Mismatch(initial) = eval(&cmds) else {
             panic!("expected initial mismatch");
         };
-        let shrunk = shrink_sequence_sync(&cmds, initial, eval);
-        assert_eq!(shrunk.original.len(), 5);
-        assert_eq!(shrunk.minimal.len(), 1);
+        let sync_res = shrink_sequence_sync(&cmds, (*initial).clone(), eval);
+        let async_res = shrink_sequence(&cmds, *initial, |cand| async move { eval(&cand) }).await;
+        assert_eq!(sync_res.minimal, async_res.minimal);
+        assert_eq!(sync_res.shrink_attempts, async_res.shrink_attempts);
+        assert_eq!(sync_res.minimal.len(), 2);
         assert_eq!(
-            shrunk.minimal[0],
+            sync_res.minimal[0],
+            JourneyCommand::UpdateTone {
+                preset: "concise".into(),
+                actor: ModelActor::Owner,
+            }
+        );
+        assert_eq!(
+            sync_res.minimal[1],
             JourneyCommand::StartSessionTurn {
                 provider: ModelProvider::Claude,
                 prompt: "ok".into(),
@@ -2187,7 +3638,7 @@ mod tests {
     }
 
     #[test]
-    fn counterexample_rejects_exploration_mcp_authority_tampering_and_build_mismatch() {
+    fn counterexample_separates_content_from_provenance_and_redacts_commands_and_traces() {
         assert!(require_class_a_authority(EvidenceAuthority::ClassARunner).is_ok());
         assert!(
             require_class_a_authority(EvidenceAuthority::ExplorationMcp)
@@ -2197,6 +3648,7 @@ mod tests {
 
         let build_a = test_build('a');
         let build_b = test_build('b');
+        let secret = ["gh", "p_", &"k".repeat(40)].concat();
         let cfg = GeneratorConfig {
             seed: 0x855,
             surface: Surface::Android,
@@ -2205,23 +3657,35 @@ mod tests {
             build: build_a.clone(),
             class_b_off: true,
         };
-        let cmd = JourneyCommand::ReadSecrets {
+        let cmd = JourneyCommand::StartSessionTurn {
+            provider: ModelProvider::Codex,
+            prompt: format!("leak {secret} here"),
             actor: ModelActor::RevokedMobile,
         };
+        let trace = vec![StepTrace {
+            index: 0,
+            command: cmd.clone(),
+            accessibility_elements: vec![descriptor_for(
+                Surface::Android,
+                "session-prompt-input",
+                &format!("label {secret}"),
+                "textbox",
+            )],
+            http_method: Some("POST".into()),
+            http_path: Some("/api/sessions".into()),
+            http_status: Some(201),
+            server_result: json!({"echo": secret}),
+            side_effects_after: SideEffectCounts::default(),
+        }];
         let mismatch = MismatchReport {
             step_index: 0,
             code: "REVOKED_CREDENTIAL_ACCEPTED".into(),
-            message: "revoked accepted".into(),
-            accessibility_elements: vec![descriptor_for(
-                Surface::Android,
-                "settings-secrets-tab",
-                "Secrets",
-                "tab",
-            )],
-            server_result: json!({"status": 200}),
+            message: format!("revoked accepted {secret}"),
+            accessibility_elements: trace[0].accessibility_elements.clone(),
+            server_result: json!({"status": 201, "token": secret}),
             restart_result: None,
             side_effects: SideEffectCounts::default(),
-            trace: vec![],
+            trace,
         };
         let shrink = ShrinkResult {
             original: vec![cmd.clone(), JourneyCommand::CheckRestartPersistence],
@@ -2230,7 +3694,13 @@ mod tests {
             minimal_mismatch: mismatch,
             shrink_attempts: 2,
         };
-        let mut artifact = CounterexampleArtifact::from_shrink(&cfg, &shrink).expect("artifact");
+        let mut artifact =
+            CounterexampleArtifact::from_shrink(&cfg, &shrink, test_provenance(&build_a))
+                .expect("artifact");
+        let serialized = serde_json::to_string(&artifact).expect("json");
+        assert!(!serialized.contains(&secret), "secret leaked: {serialized}");
+        assert!(serialized.contains("[REDACTED"), "{serialized}");
+
         assert!(artifact.verify_for_build(&build_a).is_ok());
         assert!(
             artifact
@@ -2239,9 +3709,18 @@ mod tests {
                 .contains("UI_BUILD_MISMATCH")
         );
 
+        let mut bin_changed = build_a.clone();
+        bin_changed.server_bin_sha256 = "f".repeat(64);
+        assert!(
+            artifact
+                .verify_for_build(&bin_changed)
+                .unwrap_err()
+                .contains("UI_BUILD_MISMATCH")
+        );
+
         let mut mcp_artifact = artifact.clone();
-        mcp_artifact.authority = EvidenceAuthority::ExplorationMcp;
-        mcp_artifact.sha256 = mcp_artifact.compute_sha256().expect("sha");
+        mcp_artifact.provenance.authority = EvidenceAuthority::ExplorationMcp;
+        mcp_artifact.provenance_sha256 = mcp_artifact.compute_provenance_sha256().expect("prov");
         assert!(
             mcp_artifact
                 .verify_for_build(&build_a)
@@ -2249,12 +3728,21 @@ mod tests {
                 .contains("EVIDENCE_AUTHORITY_REJECTED")
         );
 
+        let mut bad_prov = artifact.clone();
+        bad_prov.provenance.server_version = "forged".into();
+        assert!(
+            bad_prov
+                .verify_for_build(&build_a)
+                .unwrap_err()
+                .contains("COUNTEREXAMPLE_PROVENANCE_DIGEST_MISMATCH")
+        );
+
         artifact.mismatch_message.push_str("-tampered");
         assert!(
             artifact
                 .verify_for_build(&build_a)
                 .unwrap_err()
-                .contains("COUNTEREXAMPLE_DIGEST_MISMATCH")
+                .contains("COUNTEREXAMPLE_CONTENT_DIGEST_MISMATCH")
         );
     }
 }

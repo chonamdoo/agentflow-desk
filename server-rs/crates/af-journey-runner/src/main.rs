@@ -18,8 +18,9 @@ use af_journey_runner::schema::{
 };
 use af_journey_runner::self_test::run_class_a_self_tests;
 use af_journey_runner::state_model::{
-    BuildIdentity, GeneratorConfig, GuardControl, ModelProvider, RunOutcome, StateModelRunReport,
-    execute_and_shrink_real_server, parse_surface, replay_counterexample_against_real_server,
+    BuildIdentity, GeneratorConfig, GuardControl, ModelProvider, ReplayVerdict,
+    StateModelRunReport, execute_and_shrink_real_server, parse_surface, redact_text,
+    replay_counterexample_against_real_server,
 };
 use serde_json::json;
 
@@ -42,8 +43,8 @@ struct CliOpts {
     surface: String,
     provider: String,
     length: usize,
-    commit_sha: String,
-    build_id: String,
+    commit_sha: Option<String>,
+    build_id: Option<String>,
     class_b_off: bool,
     artifact_dir: Option<PathBuf>,
     replay: Option<PathBuf>,
@@ -77,8 +78,6 @@ fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
         surface: "web".into(),
         provider: "claude".into(),
         length: 6,
-        commit_sha: "0".repeat(40),
-        build_id: "local-build".into(),
         ..CliOpts::default()
     };
     let (mut pos, mut i) = (Vec::new(), 0);
@@ -147,10 +146,10 @@ fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
                     .ok_or_else(|| format!("invalid --length: {raw}"))?;
             }
             "--commit-sha" if cmd == "state-model" => {
-                o.commit_sha = flag_val(args, &mut i, "--commit-sha")?.into();
+                o.commit_sha = Some(flag_val(args, &mut i, "--commit-sha")?.into());
             }
             "--build-id" if cmd == "state-model" => {
-                o.build_id = flag_val(args, &mut i, "--build-id")?.into();
+                o.build_id = Some(flag_val(args, &mut i, "--build-id")?.into());
             }
             "--class-b-off" if cmd == "state-model" => {
                 o.class_b_off = true;
@@ -419,52 +418,33 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
         }
         "state-model" => {
             let paths = resolve_default_paths(o.srv.as_deref(), o.mig.as_deref())?;
-            let build = BuildIdentity {
-                commit_sha: o.commit_sha,
-                build_id: o.build_id,
-            };
-            build.validate()?;
+            let build = BuildIdentity::from_runtime(
+                &paths,
+                o.commit_sha.as_deref(),
+                o.build_id.as_deref(),
+            )?;
             if let Some(replay_path) = o.replay {
-                let outcome = replay_counterexample_against_real_server(
+                let verdict = replay_counterexample_against_real_server(
                     &replay_path,
                     &build,
                     o.class_b_off,
                     GuardControl::Enforced,
                     &paths,
                 )
-                .await?;
-                return match outcome {
-                    RunOutcome::Pass {
-                        steps_executed,
-                        side_effects,
-                        restart_verified,
-                    } => {
-                        println!(
-                            "{}",
-                            json!({
-                                "status": "replayed_pass",
-                                "stepsExecuted": steps_executed,
-                                "restartVerified": restart_verified,
-                                "sideEffects": side_effects,
-                            })
-                        );
-                        Ok(ExitCode::SUCCESS)
+                .await
+                .map_err(|e| redact_text(&e))?;
+                let code = match &verdict {
+                    ReplayVerdict::FixedPass { .. } => ExitCode::SUCCESS,
+                    ReplayVerdict::Reproduced { .. } => ExitCode::from(1),
+                    ReplayVerdict::HarnessError { error } => {
+                        eprintln!("ERROR: {}", redact_text(error));
+                        return Ok(ExitCode::from(2));
                     }
-                    RunOutcome::Mismatch(mismatch) => {
-                        println!(
-                            "{}",
-                            json!({
-                                "status": "replayed_mismatch",
-                                "mismatch": mismatch,
-                            })
-                        );
-                        Ok(ExitCode::from(1))
-                    }
-                    RunOutcome::HarnessError(err) => {
-                        eprintln!("ERROR: {err}");
-                        Ok(ExitCode::from(2))
-                    }
+                    ReplayVerdict::DifferentFailure { .. } => ExitCode::from(3),
                 };
+                let raw = serde_json::to_string(&verdict).map_err(|e| e.to_string())?;
+                println!("{}", redact_text(&raw));
+                return Ok(code);
             }
             let surface = parse_surface(&o.surface)?;
             let provider = ModelProvider::parse(&o.provider)?;
@@ -482,12 +462,11 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
                 &paths,
                 o.artifact_dir.as_deref(),
             )
-            .await?;
+            .await
+            .map_err(|e| redact_text(&e))?;
             let passed = matches!(report, StateModelRunReport::Passed { .. });
-            println!(
-                "{}",
-                serde_json::to_string(&report).map_err(|e| e.to_string())?
-            );
+            let raw = serde_json::to_string(&report).map_err(|e| e.to_string())?;
+            println!("{}", redact_text(&raw));
             Ok(if passed {
                 ExitCode::SUCCESS
             } else {
@@ -627,7 +606,8 @@ mod tests {
         assert_eq!(sm.provider, "codex");
         assert_eq!(sm.length, 8);
         assert!(sm.class_b_off);
-        assert_eq!(sm.build_id, "build-855");
+        assert_eq!(sm.build_id.as_deref(), Some("build-855"));
+        assert!(sm.commit_sha.is_none());
         assert!(parse_cli("run", &v(&["--expected-commit", &"a".repeat(40)])).is_err());
         let strict_build = parse_cli(
             "run",
