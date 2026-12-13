@@ -64,20 +64,18 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
   return (
     <div
       className={cn(
-        "flex border-t border-[var(--line)] px-2.5 py-[7px]",
-        compact ? "flex-col items-center gap-1" : "items-center gap-0.5",
+        "flex border-t border-[var(--line)] px-2.5 py-1.5",
+        compact ? "flex-col items-center gap-1" : "min-h-[38px] items-center gap-0.5",
       )}
     >
       {!compact && (
         <div
-          className="flex min-w-0 flex-1 items-center gap-2 px-1.5 text-2xs text-muted-foreground"
+          className="flex min-w-0 flex-1 items-center gap-2 px-1.5 text-[12px] text-[var(--fg3)]"
           role="status"
           title={detail}
         >
           <StatusDot tone={tone} />
-          <span className={runner?.responsive === false ? "min-w-0 wrap-break-word" : "truncate"}>
-            {label}
-          </span>
+          <span className="min-w-0 truncate whitespace-nowrap">{label}</span>
           {isMockMode && (
             <span className="rounded border border-border px-1 text-3xs tracking-wide text-muted-foreground/80 uppercase">
               mock

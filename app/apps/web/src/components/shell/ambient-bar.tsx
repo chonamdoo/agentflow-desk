@@ -56,6 +56,7 @@ export function AmbientTopBar({
 }: {
   enableLiveEstopStatus?: boolean;
 }) {
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { data: snapshot } = useSnapshot();
   const { t } = useI18n();
   const queryClient = useQueryClient();
@@ -64,6 +65,20 @@ export function AmbientTopBar({
   const [releaseConfirmed, setReleaseConfirmed] = useState(false);
   const [estopBusy, setEstopBusy] = useState(false);
   const [localEstopOverride, setLocalEstopOverride] = useState<boolean | null>(null);
+
+  const routeTitle = pathname.startsWith("/bots")
+    ? t("nav.bots")
+    : pathname.startsWith("/inbox")
+      ? t("nav.inbox")
+      : pathname.startsWith("/settings")
+        ? t("footer.settings")
+        : pathname.startsWith("/projects")
+          ? t("nav.projects")
+          : pathname.startsWith("/search")
+            ? t("nav.search")
+            : pathname.startsWith("/health-studio")
+              ? t("nav.healthStudio")
+              : t("nav.home");
 
   const botsStatus = useQuery({
     queryKey: BOTS_STATUS_KEY,
@@ -122,13 +137,19 @@ export function AmbientTopBar({
         data-testid="ambient-bar"
         data-estop={estopActive ? "active" : "idle"}
         className={cn(
-          "hidden shrink-0 items-center gap-3 border-b px-5 text-[14px] sm:flex sm:h-14",
+          "hidden shrink-0 items-center gap-2 border-b pr-5 pl-4 text-[14px] sm:flex sm:h-14",
           estopActive
             ? "border-[var(--halt-line)] bg-[var(--halt-bg)]"
             : "border-[var(--line)] bg-[var(--bg)]",
         )}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-2.5 overflow-hidden">
+        <div className="flex min-w-0 flex-1 items-center gap-3 overflow-hidden">
+          <span
+            data-testid="ambient-route-title"
+            className="shrink-0 truncate text-[16px] font-bold tracking-[-0.02em] text-[var(--fg)]"
+          >
+            {routeTitle}
+          </span>
           {estopActive ? (
             <span
               data-testid="ambient-estop-latched"
@@ -138,9 +159,9 @@ export function AmbientTopBar({
               <span>{t("ambient.estopLatched")}</span>
             </span>
           ) : (
-            <span className="inline-flex items-center gap-2 text-[13px] font-medium text-[var(--fg3)] tabular-nums">
+            <span className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--fg3)] tabular-nums">
               <span
-                className="size-2 rounded-full"
+                className="size-[7px] rounded-full"
                 style={{
                   background: runningCount > 0 ? "var(--running)" : "var(--done)",
                 }}
@@ -190,9 +211,10 @@ export function AmbientTopBar({
             type="button"
             data-testid="ambient-palette-trigger"
             onClick={() => openPalette(true)}
-            className="ds-press inline-flex h-9 pointer-coarse:h-11 items-center gap-1.5 rounded-[10px] border border-[var(--line)] bg-[var(--s1)] px-[11px] text-[13px] font-medium text-[var(--fg3)] transition-colors hover:bg-[var(--s2)] hover:text-[var(--fg)]"
+            className="ds-press inline-flex h-9 pointer-coarse:h-11 items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-transparent px-2.5 text-[12px] font-medium text-[var(--fg3)] transition-colors hover:bg-[var(--s2)] hover:text-[var(--fg)]"
           >
             <Search className="size-3.5 text-[var(--fg3)]" />
+            <span>{t("nav.search")}</span>
             <Hotkey keys={formatCombo(shortcut("palette").combo)} />
           </button>
 
@@ -202,10 +224,12 @@ export function AmbientTopBar({
             onClick={openEstopDialog}
             disabled={estopBusy}
             className={cn(
-              "ds-press inline-flex h-9 pointer-coarse:h-11 items-center gap-1.5 rounded-[10px] border px-3 text-[13px] font-semibold transition-colors",
+              "ds-press inline-flex h-9 pointer-coarse:h-11 items-center gap-1.5 rounded-[9px] border px-2.5 text-[12px] font-semibold transition-colors",
               estopActive
                 ? "border-[var(--failed)] bg-[var(--failed)] text-[var(--action-ink)] hover:opacity-90"
-                : "border-[var(--halt-line)] bg-[var(--halt-bg)] text-[var(--halt-ink)] hover:brightness-105",
+                : runningCount > 0
+                  ? "border-[var(--halt-line)] bg-[var(--halt-bg)] text-[var(--halt-ink)] hover:brightness-105"
+                  : "border-transparent bg-transparent text-[var(--fg3)] hover:border-[var(--halt-line)] hover:bg-[var(--halt-bg)] hover:text-[var(--halt-ink)]",
             )}
           >
             <Square className="size-2.5 fill-current" />
@@ -345,15 +369,7 @@ function summarizeProviderQuotas(windows: readonly RateLimitWindow[]): QuotaSumm
   });
 }
 
-function footerHintKey(pathname: string) {
-  if (pathname === "/") return "ambient.hintHome" as const;
-  if (pathname.startsWith("/search")) return "ambient.hintSearch" as const;
-  if (pathname.endsWith("/new")) return "ambient.hintNew" as const;
-  return "ambient.hintDefault" as const;
-}
-
 export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boolean } = {}) {
-  const pathname = useRouterState({ select: (s) => s.location.pathname });
   const socket = useConnectionStore((s) => s.socket);
   const client = useClient();
   const usageApi = useUsageApi();
@@ -537,10 +553,7 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
         </>
       )}
 
-      <span className="hidden min-w-0 flex-1 truncate text-center text-fg4/80 xl:inline">
-        {t(footerHintKey(pathname))}
-      </span>
-      <span className="flex-1 xl:hidden" />
+      <span className="flex-1" />
 
       {openInboxCount > 0 && (
         <Link

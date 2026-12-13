@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { act, cleanup, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { AmbientStatusFooter, AmbientTopBar } from "@/components/shell/ambient-bar";
-import { MobileNavDrawer } from "@/components/shell/mobile-nav";
+import { MobileBottomNav, MobileNavDrawer } from "@/components/shell/mobile-nav";
 import { rowActive, rowBase } from "@/components/shell/sidebar/nav-row";
 import { SidebarFooter } from "@/components/shell/sidebar/sidebar-footer";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -57,6 +57,18 @@ describe("e810204d4 web common shell and global palette SSOT alignment", () => {
       "letter-spacing: -0.022em;",
       "outline: 2px solid var(--ring);",
       "box-shadow: none;",
+      "--mobile-nav-bg: #ffffff;",
+      "--mobile-nav-border: #dedbe9;",
+      "--mobile-nav-active-bg: #e2d6fc;",
+      "--mobile-nav-active-fg: #4c2e86;",
+      "--mobile-nav-bg: #27262f;",
+      "--mobile-nav-border: #393741;",
+      "--mobile-nav-active-bg: #403359;",
+      "--mobile-nav-active-fg: #c9afff;",
+      "border-radius: 35px;",
+      "height: 54px;",
+      "min-height: 44px;",
+      "env(safe-area-inset-bottom)",
     ]) {
       expect(css).toContain(token);
     }
@@ -99,10 +111,14 @@ describe("e810204d4 web common shell and global palette SSOT alignment", () => {
     expect(topbar.className).toContain("sm:h-14");
     expect(topbar.className).toContain("bg-[var(--bg)]");
     expect(topbar.className).toContain("border-[var(--line)]");
+    expect(screen.getByTestId("ambient-route-title").textContent).toBeTruthy();
+
+    const paletteTrigger = screen.getByTestId("ambient-palette-trigger");
+    expect(paletteTrigger.textContent).toMatch(/Search|검색/);
 
     const estop = screen.getByTestId("ambient-estop-btn");
-    expect(estop.className).toContain("bg-[var(--halt-bg)]");
-    expect(estop.className).toContain("text-[var(--halt-ink)]");
+    expect(estop.className).toContain("hover:bg-[var(--halt-bg)]");
+    expect(estop.className).toContain("hover:text-[var(--halt-ink)]");
 
     const footer = screen.getByTestId("ambient-footer");
     expect(footer.className).toContain("h-[30px]");
@@ -111,6 +127,49 @@ describe("e810204d4 web common shell and global palette SSOT alignment", () => {
     expect(settingsLink.className).toContain("size-8");
     expect(settingsLink.className).toContain("pointer-coarse:size-11");
     expect(settingsLink.className).toContain("rounded-[10px]");
+  });
+
+  it("renders MobileBottomNav 5-tab floating bar with real route navigation and active state updates", async () => {
+    renderWithClient(
+      <TooltipProvider>
+        <MobileBottomNav />
+      </TooltipProvider>,
+      createMockClient(),
+      { withRouter: true },
+    );
+
+    const nav = await screen.findByTestId("mobile-bottom-nav");
+    const pill = screen.getByTestId("mobile-bottom-nav-pill");
+    const tabs = pill.querySelectorAll("a");
+    expect(nav.className).toContain("md:hidden");
+    expect(tabs).toHaveLength(5);
+
+    const homeTab = screen.getByTestId("mobile-tab-home");
+    const inboxTab = screen.getByTestId("mobile-tab-inbox");
+    const workTab = screen.getByTestId("mobile-tab-work");
+    const botsTab = screen.getByTestId("mobile-tab-bots");
+    const settingsTab = screen.getByTestId("mobile-tab-settings");
+
+    expect(homeTab.getAttribute("aria-current")).toBe("page");
+    expect(homeTab.getAttribute("data-active")).toBe("true");
+    expect(workTab.getAttribute("href")).toBeTruthy();
+
+    fireEvent.click(botsTab);
+    await waitFor(() => {
+      expect(botsTab.getAttribute("aria-current")).toBe("page");
+      expect(botsTab.getAttribute("data-active")).toBe("true");
+      expect(homeTab.getAttribute("data-active")).toBe("false");
+    });
+
+    fireEvent.click(inboxTab);
+    await waitFor(() => {
+      expect(inboxTab.getAttribute("aria-current")).toBe("page");
+    });
+
+    fireEvent.click(settingsTab);
+    await waitFor(() => {
+      expect(settingsTab.getAttribute("aria-current")).toBe("page");
+    });
   });
 
   it("marks MobileNavDrawer SheetContent portal with data-e810-shell='true' so sidebar styling applies inside portal", async () => {

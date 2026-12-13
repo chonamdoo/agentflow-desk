@@ -20,7 +20,7 @@ import { CommandPalette } from "./command-palette";
 import { FirstRunAfBanner } from "./first-run-af-banner";
 import { HostDisconnectBanner, HostModeBanner } from "./host-mode-banner";
 import { LiveEffects } from "./live-effects";
-import { MobileNavDrawer } from "./mobile-nav";
+import { MobileBottomNav, MobileNavDrawer } from "./mobile-nav";
 import { RemoteDisconnectBanner, useRemoteDisconnect } from "./remote-disconnect-banner";
 import { ResizeHandle } from "./resize-handle";
 import { ShortcutsDialog, useGlobalShortcuts } from "./shortcuts";
@@ -134,10 +134,11 @@ export function AppShell() {
           <UpdateBanner />
           <AfHoldBanner globalOnly />
           <AfUnregisteredScopesBanner />
-          <div className="flex min-h-0 flex-1 flex-col">
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <Outlet />
           </div>
           <AmbientStatusFooter />
+          {viewport.phone && <MobileBottomNav />}
         </div>
       </main>
 
