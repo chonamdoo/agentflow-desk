@@ -468,7 +468,11 @@ impl StructuredMemoryDeduper {
             return None;
         }
 
-        if self.whole_prior_instruction_matches(normalized_scope.as_deref(), &clean_version) {
+        if !matches!(
+            source,
+            MemorySourceKind::BotNote | MemorySourceKind::ImportedRef(_)
+        ) && self.whole_prior_instruction_matches(normalized_scope.as_deref(), &clean_version)
+        {
             return None;
         }
 
@@ -594,6 +598,45 @@ mod tests {
                     Some("global:instructions"),
                     None,
                 ))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn matching_instruction_text_keeps_independent_notes_but_not_instruction_copies() {
+        let body = "timeout: 30s";
+        let global = prior_unit(
+            MemorySourceKind::GlobalInstructions,
+            MemorySubject::Global,
+            None,
+            body,
+        )
+        .unwrap();
+        let mut deduper = StructuredMemoryDeduper::new(&[global]);
+        for (id, title, source) in [
+            ("n1", "Notification", None),
+            ("n2", "Payment", None),
+            ("n3", "Import", Some("import:other")),
+        ] {
+            let candidate = note("bot-b", id, title, body, source, Some("project"));
+            let prepared = deduper.prepare_note(&candidate).expect("independent note");
+            assert_eq!(prepared.body, body);
+            deduper.accept_note(&prepared);
+            assert!(deduper.prepare_note(&candidate).is_none());
+        }
+        let copy = note(
+            "bot-b",
+            "n4",
+            "Copy",
+            body,
+            Some("global:instructions"),
+            Some("project"),
+        );
+        assert!(deduper.prepare_note(&copy).is_none());
+        let managed = format!("{CLI_SYNC_MANAGED_START}\n{body}\n{CLI_SYNC_MANAGED_END}");
+        assert!(
+            deduper
+                .prepare_note(&note("bot-b", "n5", "Managed", &managed, None, None))
                 .is_none()
         );
     }

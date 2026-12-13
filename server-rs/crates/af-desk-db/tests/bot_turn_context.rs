@@ -837,6 +837,13 @@ fn direct_bot_memory_enforces_structured_dedup_scope_and_config_preservation() {
             global_text,
         )
         .expect("global unit"),
+        prior_unit(
+            MemorySourceKind::BotInstructions,
+            MemorySubject::Bot("bot-b".to_string()),
+            None,
+            "timeout: 30s",
+        )
+        .expect("bot unit"),
     ];
 
     db.append_bot_memory_note_with_source(
