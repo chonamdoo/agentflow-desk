@@ -544,7 +544,7 @@ impl DeskDb {
                             && room.active_chain_id.as_deref() == Some(record.chain_id.as_str())
                         {
                             tx.execute(
-                                "UPDATE p4_rooms SET state = 'IDLE', turn_owner = NULL, turn_seq = turn_seq + 1, updated_at = ?1 WHERE room_id = ?2",
+                                "UPDATE p4_rooms SET state = 'IDLE', turn_owner = NULL, active_chain_id = NULL, turn_seq = turn_seq + 1, updated_at = ?1 WHERE room_id = ?2",
                                 params![now, room_id],
                             )?;
                             tx.execute(
@@ -571,6 +571,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn get_room_queue_launch_record(
         &self,
         room_id: &str,
@@ -579,12 +580,89 @@ impl DeskDb {
         self.with_conn(|conn| load_queue_launch_record(conn, room_id, queue_id))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn get_room_queue_launch_by_request_id(
         &self,
         room_id: &str,
         request_id: &str,
     ) -> Result<Option<QueueLaunchRecord>, DbError> {
         self.with_conn(|conn| load_queue_launch_by_request(conn, room_id, request_id))
+    }
+
+    pub fn list_room_queue_launch_records(
+        &self,
+        room_id: &str,
+    ) -> Result<Vec<QueueLaunchRecord>, DbError> {
+        let prefix = format!("room:{room_id}:queue_launch:");
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT value FROM p4_room_meta WHERE SUBSTR(key, 1, LENGTH(?1)) = ?1 ORDER BY key ASC",
+            )?;
+            let rows = stmt
+                .query_map([&prefix], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut records = Vec::with_capacity(rows.len());
+            for raw in rows {
+                if let Ok(rec) = serde_json::from_str::<QueueLaunchRecord>(&raw) {
+                    records.push(rec);
+                }
+            }
+            records.sort_by_key(|rec| rec.updated_at);
+            Ok(records)
+        })
+    }
+
+    pub fn list_all_unknown_room_queue_launches(
+        &self,
+    ) -> Result<Vec<(String, QueueLaunchRecord)>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT key, value FROM p4_room_meta WHERE key LIKE 'room:%:queue_launch:%' ORDER BY key ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut out = Vec::new();
+            for (key, raw) in rows {
+                let Some(rest) = key.strip_prefix("room:") else {
+                    continue;
+                };
+                let Some((room_id, _)) = rest.split_once(":queue_launch:") else {
+                    continue;
+                };
+                if let Ok(rec) = serde_json::from_str::<QueueLaunchRecord>(&raw)
+                    && rec.state == QueueLaunchState::Unknown
+                {
+                    out.push((room_id.to_owned(), rec));
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn room_chain_has_turn_message(
+        &self,
+        room_id: &str,
+        chain_id: &str,
+        turn_seq: i64,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT envelope_xml FROM p4_room_messages WHERE room_id = ?1 AND chain_id = ?2",
+            )?;
+            let rows = stmt.query_map(params![room_id, chain_id], |r| {
+                r.get::<_, Option<String>>(0)
+            })?;
+            for row in rows {
+                if let Some(raw) = row?
+                    && let Ok(meta) = serde_json::from_str::<RoomMessageMeta>(&raw)
+                    && meta.turn_seq == Some(turn_seq)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
     }
 
     pub fn begin_room_bot_launch(
@@ -917,6 +995,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_room_bot_launch<T>(
         &self,
         room_id: &str,

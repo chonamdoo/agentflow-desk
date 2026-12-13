@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1507,6 +1507,170 @@ async fn record_partial_chain_tokens(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomQueueLaunchReceipt {
+    pub room_id: String,
+    pub queue_id: String,
+    pub request_id: String,
+    pub chain_id: String,
+    pub bot_id: String,
+    pub turn_seq: i64,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_pid: Option<u32>,
+    pub recorded_at: i64,
+}
+
+fn sanitize_receipt_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    if !cleaned.is_empty() && cleaned == raw {
+        return cleaned;
+    }
+    let hex = af_desk_db::write::sha256_lower_hex(raw.as_bytes());
+    if cleaned.is_empty() {
+        format!("seg-{}", &hex[..12])
+    } else {
+        format!("{cleaned}-{}", &hex[..8])
+    }
+}
+
+fn room_launch_receipt_path(data_dir: &Path, room_id: &str, request_id: &str) -> PathBuf {
+    data_dir
+        .join("room-launch-receipts")
+        .join(sanitize_receipt_segment(room_id))
+        .join(format!("{}.json", sanitize_receipt_segment(request_id)))
+}
+
+pub fn write_room_queue_launch_receipt(
+    data_dir: &Path,
+    receipt: &RoomQueueLaunchReceipt,
+) -> Result<(), af_desk_db::DbError> {
+    let path = room_launch_receipt_path(data_dir, &receipt.room_id, &receipt.request_id);
+    let val = serde_json::to_value(receipt)?;
+    af_desk_db::write::write_json_atomic(&path, &val)
+}
+
+fn read_room_queue_launch_receipt(
+    data_dir: &Path,
+    room_id: &str,
+    request_id: &str,
+) -> Option<RoomQueueLaunchReceipt> {
+    let path = room_launch_receipt_path(data_dir, room_id, request_id);
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn remove_room_queue_launch_receipt(data_dir: &Path, room_id: &str, request_id: &str) {
+    let _ = std::fs::remove_file(room_launch_receipt_path(data_dir, room_id, request_id));
+}
+
+fn clear_stale_not_executed_receipt(data_dir: &Path, room_id: &str, request_id: &str) {
+    if let Some(existing) = read_room_queue_launch_receipt(data_dir, room_id, request_id)
+        && existing.outcome == "not_executed"
+    {
+        remove_room_queue_launch_receipt(data_dir, room_id, request_id);
+    }
+}
+
+fn evaluate_unknown_launch_evidence(
+    db: &DeskDb,
+    data_dir: &Path,
+    room_id: &str,
+    rec: &af_desk_db::room_summary::QueueLaunchRecord,
+) -> af_desk_db::room_summary::QueueLaunchCheckResult {
+    if let Some(receipt) = read_room_queue_launch_receipt(data_dir, room_id, &rec.request_id)
+        && receipt.room_id == room_id
+        && receipt.queue_id == rec.queue_id
+        && receipt.request_id == rec.request_id
+        && receipt.chain_id == rec.chain_id
+        && receipt.turn_seq == rec.turn_seq
+    {
+        if receipt.outcome == "accepted" {
+            return af_desk_db::room_summary::QueueLaunchCheckResult::ConfirmedExecuted {
+                external_pid: receipt.external_pid,
+            };
+        }
+        if receipt.outcome == "not_executed" {
+            if db
+                .room_chain_has_turn_message(room_id, &rec.chain_id, rec.turn_seq)
+                .unwrap_or(false)
+            {
+                return af_desk_db::room_summary::QueueLaunchCheckResult::ConfirmedExecuted {
+                    external_pid: None,
+                };
+            }
+            return af_desk_db::room_summary::QueueLaunchCheckResult::ConfirmedNotExecuted;
+        }
+    }
+    if db
+        .room_chain_has_turn_message(room_id, &rec.chain_id, rec.turn_seq)
+        .unwrap_or(false)
+    {
+        return af_desk_db::room_summary::QueueLaunchCheckResult::ConfirmedExecuted {
+            external_pid: None,
+        };
+    }
+    af_desk_db::room_summary::QueueLaunchCheckResult::StillUnknown
+}
+
+pub fn reconcile_room_unknown_queue_launches(
+    db: &DeskDb,
+    data_dir: &Path,
+    room_id: &str,
+) -> (Vec<af_desk_db::room_summary::QueueLaunchRecord>, bool) {
+    let records = match db.list_room_queue_launch_records(room_id) {
+        Ok(records) => records,
+        Err(_) => return (Vec::new(), false),
+    };
+    let mut changed = false;
+    for rec in records {
+        if rec.state != af_desk_db::room_summary::QueueLaunchState::Unknown {
+            continue;
+        }
+        let check = evaluate_unknown_launch_evidence(db, data_dir, room_id, &rec);
+        match db.recheck_room_queue_launch_status(room_id, &rec.queue_id, &rec.request_id, check) {
+            Ok(updated) => {
+                if updated.state != af_desk_db::room_summary::QueueLaunchState::Unknown {
+                    remove_room_queue_launch_receipt(data_dir, room_id, &rec.request_id);
+                    changed = true;
+                }
+            }
+            Err(DbError::Conflict {
+                code: "room_turn_active",
+                ..
+            }) => {}
+            Err(_) => {}
+        }
+    }
+    let updated = db
+        .list_room_queue_launch_records(room_id)
+        .unwrap_or_default();
+    (updated, changed)
+}
+
+pub fn reconcile_all_unknown_room_queue_launches(db: &DeskDb, data_dir: &Path) -> usize {
+    let Ok(entries) = db.list_all_unknown_room_queue_launches() else {
+        return 0;
+    };
+    let mut reconciled = 0usize;
+    for (room_id, rec) in entries {
+        let check = evaluate_unknown_launch_evidence(db, data_dir, &room_id, &rec);
+        if let Ok(updated) =
+            db.recheck_room_queue_launch_status(&room_id, &rec.queue_id, &rec.request_id, check)
+            && updated.state != af_desk_db::room_summary::QueueLaunchState::Unknown
+        {
+            remove_room_queue_launch_receipt(data_dir, &room_id, &rec.request_id);
+            reconciled += 1;
+        }
+    }
+    reconciled
+}
+
 async fn halt_room_with_guard(runtime: &RoomRunnerRuntime, room_id: &str, body: Value) {
     let rid = room_id.to_string();
     match run_db(&runtime.db, move |db| db.halt_p4_room(&rid, &body)).await {
@@ -2225,6 +2389,13 @@ async fn run_room_cli_pass(
                     }
                     af_desk_db::room_summary::RoomBotLaunchAdmission::Direct => None,
                     af_desk_db::room_summary::RoomBotLaunchAdmission::Queued(ticket) => {
+                        let data_dir = params.runtime.data_dir.clone();
+                        let rid = params.snapshot.room_id.clone();
+                        let req_id = ticket.request_id.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            clear_stale_not_executed_receipt(&data_dir, &rid, &req_id);
+                        })
+                        .await;
                         cmd.env("AF_ROOM_LAUNCH_REQUEST_ID", &ticket.request_id);
                         Some(ticket)
                     }
@@ -2233,8 +2404,25 @@ async fn run_room_cli_pass(
                     Ok(child) => child,
                     Err(err) => {
                         if let Some(ticket) = ticket {
+                            let data_dir = params.runtime.data_dir.clone();
+                            let receipt = RoomQueueLaunchReceipt {
+                                room_id: params.snapshot.room_id.clone(),
+                                queue_id: ticket.queue_id.clone(),
+                                request_id: ticket.request_id.clone(),
+                                chain_id: ticket.chain_id.clone(),
+                                bot_id: ticket.bot_id.clone(),
+                                turn_seq: ticket.turn_seq,
+                                outcome: "not_executed".to_owned(),
+                                external_pid: None,
+                                recorded_at: chrono::Utc::now().timestamp_millis(),
+                            };
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = write_room_queue_launch_receipt(&data_dir, &receipt);
+                            })
+                            .await;
                             let room_id = params.snapshot.room_id.clone();
-                            let _ = run_db(&params.runtime.db, move |db| {
+                            let req_id = ticket.request_id.clone();
+                            let abort_res = run_db(&params.runtime.db, move |db| {
                                 db.abort_unstarted_room_queue_launch(
                                     &room_id,
                                     &ticket.queue_id,
@@ -2242,13 +2430,38 @@ async fn run_room_cli_pass(
                                 )
                             })
                             .await;
+                            if abort_res.is_ok() {
+                                let data_dir = params.runtime.data_dir.clone();
+                                let rid = params.snapshot.room_id.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    remove_room_queue_launch_receipt(&data_dir, &rid, &req_id);
+                                })
+                                .await;
+                            }
                         }
                         return Err(CliTurnError::new("cli_spawn_failed", err.to_string()));
                     }
                 };
                 if let Some(ticket) = ticket {
                     let room_id = params.snapshot.room_id.clone();
+                    let req_id = ticket.request_id.clone();
                     let pid = child.id();
+                    let data_dir = params.runtime.data_dir.clone();
+                    let receipt = RoomQueueLaunchReceipt {
+                        room_id: room_id.clone(),
+                        queue_id: ticket.queue_id.clone(),
+                        request_id: ticket.request_id.clone(),
+                        chain_id: ticket.chain_id.clone(),
+                        bot_id: ticket.bot_id.clone(),
+                        turn_seq: ticket.turn_seq,
+                        outcome: "accepted".to_owned(),
+                        external_pid: pid,
+                        recorded_at: chrono::Utc::now().timestamp_millis(),
+                    };
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = write_room_queue_launch_receipt(&data_dir, &receipt);
+                    })
+                    .await;
                     if let Err(err) = run_db(&params.runtime.db, move |db| {
                         db.commit_room_queue_launch_dispatched(&room_id, &ticket, pid)
                     })
@@ -2260,6 +2473,12 @@ async fn run_room_cli_pass(
                             err.to_string(),
                         ));
                     }
+                    let data_dir = params.runtime.data_dir.clone();
+                    let rid = params.snapshot.room_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        remove_room_queue_launch_receipt(&data_dir, &rid, &req_id);
+                    })
+                    .await;
                     sync_db_events_and_notify(&params.runtime.db, &params.runtime.realtime).await;
                 }
                 Ok(child)
@@ -3630,33 +3849,37 @@ async fn execute_room_chain(
             entry_pass_id,
             entry_reserved,
         );
-        let room_id_entry_owner = req.room_id.clone();
-        let chain_for_entry_owner = expected_chain_id.clone();
-        let entry_bot_id_owned = entry_bot_id.to_owned();
-        if run_db(&runtime.db, move |db| {
-            db.set_p4_room_turn_owner(
-                &room_id_entry_owner,
-                chain_for_entry_owner.as_deref(),
-                &entry_bot_id_owned,
-            )
-        })
-        .await
-        .is_err()
-        {
-            entry_pass_guard.settle_now(0).await;
-            return;
-        }
-        sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
-        let room_id_entry_snap = req.room_id.clone();
-        let entry_snapshot = match run_db(&runtime.db, move |db| {
-            db.load_p4_room_execution_snapshot(&room_id_entry_snap)
-        })
-        .await
-        {
-            Ok(snap) => snap,
-            Err(_) => {
+        let entry_snapshot = if initial_snapshot.turn_owner.as_deref() == Some(entry_bot_id) {
+            initial_snapshot.clone()
+        } else {
+            let room_id_entry_owner = req.room_id.clone();
+            let chain_for_entry_owner = expected_chain_id.clone();
+            let entry_bot_id_owned = entry_bot_id.to_owned();
+            if run_db(&runtime.db, move |db| {
+                db.set_p4_room_turn_owner(
+                    &room_id_entry_owner,
+                    chain_for_entry_owner.as_deref(),
+                    &entry_bot_id_owned,
+                )
+            })
+            .await
+            .is_err()
+            {
                 entry_pass_guard.settle_now(0).await;
                 return;
+            }
+            sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+            let room_id_entry_snap = req.room_id.clone();
+            match run_db(&runtime.db, move |db| {
+                db.load_p4_room_execution_snapshot(&room_id_entry_snap)
+            })
+            .await
+            {
+                Ok(snap) => snap,
+                Err(_) => {
+                    entry_pass_guard.settle_now(0).await;
+                    return;
+                }
             }
         };
         match run_room_deep_drill_entry_pass1(

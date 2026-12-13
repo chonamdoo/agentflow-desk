@@ -2737,13 +2737,10 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let room = load_room_row(tx, room_id)?;
-                if matches!(
-                    room.state.as_str(),
-                    "ARCHIVED" | "ESTOPPED" | "HALTED_LOOP" | "HALTED_BUDGET"
-                ) {
+                if !matches!(room.state.as_str(), "TURN_ACTIVE" | "ROUTING") {
                     return Err(DbError::Conflict {
                         code: "room_not_active",
-                        message: format!("Room {room_id} is halted or archived ({})", room.state),
+                        message: format!("Room {room_id} is not active ({})", room.state),
                     });
                 }
                 if let Some(expected) = expected_chain_id
@@ -2753,6 +2750,21 @@ impl DeskDb {
                         code: "room_chain_superseded",
                         message: format!("Room {room_id} moved to a newer chain"),
                     });
+                }
+                if let Some(cid) = expected_chain_id.or(room.active_chain_id.as_deref()) {
+                    let status: Option<String> = tx
+                        .query_row(
+                            "SELECT status FROM p4_room_chains WHERE chain_id = ?1 LIMIT 1",
+                            [cid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if status.as_deref() != Some("open") {
+                        return Err(DbError::Conflict {
+                            code: "room_chain_superseded",
+                            message: format!("Room {room_id} chain {cid} is no longer open"),
+                        });
+                    }
                 }
                 tx.execute(
                     "UPDATE p4_rooms

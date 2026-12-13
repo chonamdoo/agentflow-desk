@@ -2521,9 +2521,19 @@ async fn handle_rooms_route(
         let rid = rest.to_string();
         return match *method {
             Method::GET => {
-                let res = run_db(ctx.db, move |db| db.get_p4_room(&rid)).await;
+                let data_dir = ctx.data_dir.to_path_buf();
+                let res = run_db(ctx.db, move |db| {
+                    let (_, reconciled) = crate::room_runner::reconcile_room_unknown_queue_launches(
+                        db, &data_dir, &rid,
+                    );
+                    Ok((db.get_p4_room(&rid)?, reconciled))
+                })
+                .await;
                 Some(match res {
-                    Ok(mut v) => {
+                    Ok((mut v, reconciled)) => {
+                        if reconciled {
+                            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        }
                         if let Some(sender) = room_sender(ctx, rest) {
                             v["roomSendScope"] = Value::String(sender.scope);
                         }

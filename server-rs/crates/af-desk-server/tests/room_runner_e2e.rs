@@ -1780,6 +1780,231 @@ async fn room_queue_all_and_auto_share_three_state_machine_and_block_leak_on_pau
 }
 
 #[tokio::test]
+async fn room_queue_unknown_reconciles_via_production_read_and_restart_without_auto_retry() {
+    use af_desk_db::room_summary::QueueLaunchState;
+    use af_desk_server::room_runner::{RoomQueueLaunchReceipt, write_room_queue_launch_receipt};
+
+    for scenario in ["still_unknown", "not_executed", "confirmed_executed"] {
+        let fixture = Fixture::start().await;
+        fixture.create_two_bots().await;
+        let room_id = format!("reconcile-{scenario}");
+        let (status, room) = fixture
+            .request(
+                Method::POST,
+                "/api/rooms",
+                json!({
+                    "roomId": room_id,
+                    "memberBotIds": ["bot-a", "bot-b"]
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{room}");
+        let url = format!("/api/bots/rooms/{room_id}/messages");
+        let queue_url = format!("/api/rooms/{room_id}/queue");
+        let (status, first) = fixture
+            .request(
+                Method::POST,
+                &url,
+                json!({
+                    "content": "QUEUE_FILES_GATE first",
+                    "replyTarget": { "mode": "bot", "botId": "bot-a" }
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        tokio::time::timeout(TIMEOUT, async {
+            while !fixture.root.join("queue.ready").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("A started");
+
+        let queued_body = json!({
+            "clientMessageId": format!("cid-rec-{scenario}"),
+            "content": "QUEUE_FILES_GATE reconcile-target",
+            "sendMode": "queue",
+            "replyTarget": { "mode": "bot", "botId": "bot-b" },
+            "attachments": [
+                { "name": "rec.txt", "mimeType": "text/plain", "dataBase64": "c2Vjb25k" }
+            ]
+        });
+        let (status, queued) = fixture
+            .request(Method::POST, &url, queued_body.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{queued}");
+        let qid = queued["queueItem"]["queueId"].as_str().unwrap().to_owned();
+        let req_id = queued["queueItem"]["requestId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let (status, halted) = fixture
+            .request(
+                Method::POST,
+                &format!("/api/rooms/{room_id}/halt"),
+                json!({ "reason": "pause_for_reconcile" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{halted}");
+        fs::write(fixture.root.join("queue.release"), "").unwrap();
+        fixture.server.shutdown().await;
+        let fixture = Fixture::start_at(fixture.root).await;
+
+        let db = fixture.open_db();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE p4_rooms SET state = 'IDLE', turn_owner = NULL WHERE room_id = ?1",
+                [&room_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let (_, claim) = db
+            .pop_next_p4_room_queued_item_and_open_turn(&room_id)
+            .unwrap()
+            .unwrap();
+        let cid = claim["room"]["activeChainId"].as_str().unwrap().to_owned();
+        let turn_seq = claim["message"]["turnSeq"].as_i64().unwrap();
+        let admission = db
+            .begin_room_bot_launch(&room_id, Some(&cid), "bot-b", |_| true)
+            .unwrap();
+        assert!(matches!(
+            admission,
+            af_desk_db::room_summary::RoomBotLaunchAdmission::Queued(_)
+        ));
+        assert!(
+            db.recover_p4_room_to_idle_on_commit_failure(&room_id, Some(&cid), "commit_failed")
+                .unwrap()
+        );
+        assert!(
+            db.pop_next_p4_room_queued_item_and_open_turn(&room_id)
+                .unwrap()
+                .is_none()
+        );
+        drop(db);
+
+        let calls_before = fixture.call_count();
+        match scenario {
+            "still_unknown" => {
+                let (st, q_view) = fixture.request(Method::GET, &queue_url, Value::Null).await;
+                assert_eq!(st, StatusCode::OK, "{q_view}");
+                assert_eq!(q_view["queue"].as_array().unwrap().len(), 1);
+                assert_eq!(q_view["launchStates"][0]["state"], "unknown");
+                let (st, dup) = fixture
+                    .request(Method::POST, &url, queued_body.clone())
+                    .await;
+                assert_eq!(st, StatusCode::CONFLICT, "{dup}");
+                assert_eq!(dup["state"], "unknown");
+                let (st, del) = fixture
+                    .request(Method::DELETE, &format!("{queue_url}/{qid}"), Value::Null)
+                    .await;
+                assert_eq!(st, StatusCode::CONFLICT, "{del}");
+                assert_eq!(del["error"]["code"], "room_queue_launch_uncertain");
+                assert_eq!(fixture.call_count(), calls_before);
+                fixture.finish().await;
+            }
+            "not_executed" => {
+                write_room_queue_launch_receipt(
+                    &fixture.data_dir(),
+                    &RoomQueueLaunchReceipt {
+                        room_id: room_id.clone(),
+                        queue_id: qid.clone(),
+                        request_id: req_id.clone(),
+                        chain_id: cid.clone(),
+                        bot_id: "bot-b".to_owned(),
+                        turn_seq,
+                        outcome: "not_executed".to_owned(),
+                        external_pid: None,
+                        recorded_at: 1,
+                    },
+                )
+                .unwrap();
+                let (st, q_view) = fixture.request(Method::GET, &queue_url, Value::Null).await;
+                assert_eq!(st, StatusCode::OK, "{q_view}");
+                assert_eq!(q_view["queue"].as_array().unwrap().len(), 1);
+                assert_eq!(q_view["launchStates"][0]["state"], "reserved");
+                assert_eq!(q_view["launchStates"][0]["requestId"], req_id);
+                assert_eq!(fixture.call_count(), calls_before);
+
+                let (st, resumed) = fixture
+                    .request(
+                        Method::POST,
+                        &url,
+                        json!({
+                            "content": "QUEUE_FILES_GATE resume",
+                            "resume": true,
+                            "replyTarget": { "mode": "bot", "botId": "bot-a" }
+                        }),
+                    )
+                    .await;
+                assert_eq!(st, StatusCode::OK, "{resumed}");
+                tokio::time::timeout(TIMEOUT, async {
+                    while fixture.call_count() < calls_before + 2 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("resumed B executed with same requestId");
+                let done = fixture.wait_for_room_state(&room_id, "COMPLETED").await;
+                assert_eq!(done["queuedCount"], 0);
+                assert_eq!(fixture.call_count(), calls_before + 2);
+                assert_eq!(fixture.invocation(calls_before + 2, "provider"), "claude");
+                assert_eq!(fixture.invocation(calls_before + 2, "request_id"), req_id);
+                assert_eq!(fixture.invocation(calls_before + 2, "bytes"), "second\n");
+                fixture.finish().await;
+            }
+            "confirmed_executed" => {
+                write_room_queue_launch_receipt(
+                    &fixture.data_dir(),
+                    &RoomQueueLaunchReceipt {
+                        room_id: room_id.clone(),
+                        queue_id: qid.clone(),
+                        request_id: req_id.clone(),
+                        chain_id: cid.clone(),
+                        bot_id: "bot-b".to_owned(),
+                        turn_seq,
+                        outcome: "accepted".to_owned(),
+                        external_pid: Some(54321),
+                        recorded_at: 1,
+                    },
+                )
+                .unwrap();
+                fixture.server.shutdown().await;
+                let fixture = Fixture::start_at(fixture.root).await;
+                let (st, q_view) = fixture.request(Method::GET, &queue_url, Value::Null).await;
+                assert_eq!(st, StatusCode::OK, "{q_view}");
+                assert!(q_view["queue"].as_array().unwrap().is_empty());
+                assert_eq!(q_view["launchStates"][0]["state"], "accepted");
+                assert_eq!(q_view["launchStates"][0]["externalPid"], 54321);
+                assert_eq!(
+                    fixture
+                        .open_db()
+                        .get_room_queue_launch_by_request_id(&room_id, &req_id)
+                        .unwrap()
+                        .unwrap()
+                        .state,
+                    QueueLaunchState::Accepted
+                );
+                assert!(
+                    fixture
+                        .open_db()
+                        .room_message_attachment_ids(&room_id, &qid)
+                        .unwrap()
+                        .is_empty()
+                );
+                let (st, dup) = fixture.request(Method::POST, &url, queued_body).await;
+                assert_eq!(st, StatusCode::OK, "{dup}");
+                assert_eq!(dup["duplicate"], true);
+                assert_eq!(fixture.call_count(), calls_before);
+                fixture.finish().await;
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test]
 async fn room_queue_holds_removed_recipients_until_explicit_resume_after_rejoin() {
     for case in ["patch", "replace", "pause", "tools", "write", "keep"] {
         let fixture = Fixture::start().await;

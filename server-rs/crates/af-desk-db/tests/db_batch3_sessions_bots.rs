@@ -1552,7 +1552,19 @@ fn room_queue_delete_blocks_unknown_cleans_reserved_and_confirmed_executed_clean
         })
         .expect("query active_queue_launch");
     assert!(active_after_del.is_none());
-    assert_eq!(db.get_p4_room("r-del").expect("room")["state"], "IDLE");
+    let room_after_del = db.get_p4_room("r-del").expect("room");
+    assert_eq!(room_after_del["state"], "IDLE");
+    assert_eq!(room_after_del["activeChainId"], serde_json::Value::Null);
+    let revive_err = db
+        .set_p4_room_turn_owner("r-del", Some(&cid_res), "bot-b")
+        .expect_err("deleted reserved chain must not be revived");
+    assert!(matches!(
+        revive_err,
+        DbError::Conflict {
+            code: "room_not_active" | "room_chain_superseded",
+            ..
+        }
+    ));
     let mut launches = 0usize;
     let denied = db
         .with_room_bot_launch(
