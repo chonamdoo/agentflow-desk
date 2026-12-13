@@ -168,12 +168,19 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     expect(pre401Snapshot.legacyLocal).toBeNull();
 
     const observed401Urls: string[] = [];
+    let postsDuring401 = 0;
     const on401Response = (res: { status(): number; url(): string }) => {
       if (res.status() === 401) {
         observed401Urls.push(res.url());
       }
     };
+    const on401Request = (req: { method(): string; url(): string }) => {
+      if (req.method() === "POST" && new URL(req.url()).pathname === "/api/sessions") {
+        postsDuring401 += 1;
+      }
+    };
     page.on("response", on401Response);
+    page.on("request", on401Request);
     await context.clearCookies();
     await page.locator("fieldset textarea").first().focus();
     await page.keyboard.press("Enter");
@@ -184,7 +191,10 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
         timeout: 10_000,
       })
       .toBeNull();
+    await page.waitForTimeout(800);
     page.off("response", on401Response);
+    page.off("request", on401Request);
+    expect(postsDuring401).toBe(1);
     const scopedAfter401 = await page.evaluate(
       (k) => ({
         session: sessionStorage.getItem(k),
@@ -217,12 +227,56 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     await expect(page.locator("main")).not.toContainText("u07-new-session.txt");
     await expect(page.locator("fieldset textarea").first()).toHaveValue("");
 
+    let reauthAutoPosts = 0;
+    const onReauthAutoPost = (req: { method(): string; url(): string }) => {
+      if (req.method() === "POST" && new URL(req.url()).pathname === "/api/sessions") {
+        reauthAutoPosts += 1;
+      }
+    };
+    page.on("request", onReauthAutoPost);
     await page.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
     await page.waitForLoadState("networkidle");
     await page.goto(`${server.url}/projects/${projectB.id}/new`);
     await page.waitForLoadState("networkidle");
+    await page.waitForTimeout(800);
+    page.off("request", onReauthAutoPost);
+    expect(reauthAutoPosts).toBe(0);
     await expect(page.locator("main")).not.toContainText("u07-new-session.txt");
     await expect(page.locator("fieldset textarea").first()).toHaveValue("");
+
+    const manualRetryText = "@README.md U08 manual retry after re-auth";
+    await page.locator('input[type="file"]').first().setInputFiles(newAttachPath);
+    await page.locator("fieldset textarea").first().fill(manualRetryText);
+    await expect(page.locator("main")).toContainText("u07-new-session.txt");
+
+    let manualRetryPosts = 0;
+    const onManualRetryPost = (req: { method(): string; url(): string }) => {
+      if (req.method() === "POST" && new URL(req.url()).pathname === "/api/sessions") {
+        manualRetryPosts += 1;
+      }
+    };
+    page.on("request", onManualRetryPost);
+    await page.locator("fieldset textarea").first().focus();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Enter");
+    await page.waitForURL(/\/sessions\/[^/?#]+/, { timeout: 20_000 });
+    const retriedSessionId = page.url().match(/\/sessions\/([^/?#]+)/)?.[1] ?? "";
+    expect(retriedSessionId).not.toBe("");
+    await page.waitForLoadState("networkidle");
+    await page.waitForTimeout(800);
+    page.off("request", onManualRetryPost);
+    expect(manualRetryPosts).toBe(1);
+
+    const detailRetried = await page.request.get(`${server.url}/api/sessions/${retriedSessionId}`, {
+      headers,
+    });
+    expect(detailRetried.ok()).toBe(true);
+    const detailRetriedBody = JSON.stringify(await detailRetried.json());
+    expect(detailRetriedBody).toContain("u07-new-session.txt");
+    expect(detailRetriedBody).toContain(manualRetryText);
+
+    await page.goto(`${server.url}/projects/${projectB.id}/new`);
+    await page.waitForLoadState("networkidle");
 
     await page.evaluate((k) => {
       const orig = Storage.prototype.setItem;
