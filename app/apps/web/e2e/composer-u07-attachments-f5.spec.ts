@@ -150,7 +150,7 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     await page.locator('input[type="file"]').first().setInputFiles(newAttachPath);
     await page.locator("fieldset textarea").first().fill("@README.md before 401 purge");
     const hasScopedBefore401 = await page.evaluate(
-      (k) => sessionStorage.getItem(k) !== null,
+      (k) => sessionStorage.getItem(k) !== null && localStorage.getItem("codeden.composer") === null,
       SCOPED_DRAFT_KEY,
     );
     expect(hasScopedBefore401).toBe(true);
@@ -158,14 +158,21 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     await context.clearCookies();
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.waitForTimeout(1000);
-    const scopedAfter401 = await page.evaluate((k) => sessionStorage.getItem(k), SCOPED_DRAFT_KEY);
-    expect(scopedAfter401).toBeNull();
+    const scopedAfter401 = await page.evaluate(
+      (k) => ({
+        session: sessionStorage.getItem(k),
+        legacyLocal: localStorage.getItem("codeden.composer"),
+      }),
+      SCOPED_DRAFT_KEY,
+    );
+    expect(scopedAfter401).toEqual({ session: null, legacyLocal: null });
 
     await page.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
     await page.waitForLoadState("networkidle");
     await page.goto(`${server.url}/projects/${projectB.id}/new`);
     await page.waitForLoadState("networkidle");
     await expect(page.locator("main")).not.toContainText("u07-new-session.txt");
+    await expect(page.locator("fieldset textarea").first()).toHaveValue("");
 
     await page.evaluate((k) => {
       const orig = Storage.prototype.setItem;

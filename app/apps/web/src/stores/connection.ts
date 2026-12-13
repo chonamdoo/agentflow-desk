@@ -19,8 +19,10 @@ interface ConnectionState {
   hostCanResume: boolean;
   headlessHost: boolean;
   hostInstanceId: string | null;
+  accountScope: string | null;
   setSocket: (socket: SocketState) => void;
   setAuth: (auth: AuthState) => void;
+  setAccountScope: (accountScope: string | null) => void;
   setSeq: (seq: number) => void;
   setRunner: (runner: RunnerConnectionStatus, runners?: RunnerRecord[]) => void;
   markHealthy: (timestampMs: number, health?: Partial<HealthResponse>) => void;
@@ -45,8 +47,14 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
   hostCanResume: false,
   headlessHost: false,
   hostInstanceId: null,
+  accountScope: null,
   setSocket: (socket) => set({ socket }),
-  setAuth: (auth) => set({ auth }),
+  setAuth: (auth) =>
+    set((state) => ({
+      auth,
+      ...(auth === "unauthorized" ? { accountScope: null } : { accountScope: state.accountScope }),
+    })),
+  setAccountScope: (accountScope) => set({ accountScope }),
   setSeq: (seq) => set({ seq }),
   setRunner: (runner, runners) => set(runners ? { runner, runners } : { runner }),
   markHealthy: (timestampMs, health) =>
@@ -104,5 +112,6 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
       hostCanResume: false,
       headlessHost: false,
       hostInstanceId: null,
+      accountScope: null,
     }),
 }));

@@ -2,6 +2,7 @@ import type { ComposerAttachment, Draft } from "./composer";
 import { useConnectionStore } from "./connection";
 
 export const COMPOSER_SCOPED_DRAFT_STORAGE_KEY = "agentflow.session-drafts";
+export const LEGACY_COMPOSER_LOCAL_STORAGE_SUFFIX = ".composer";
 export const MAX_PERSISTED_ATTACHMENT_BYTES = 512 * 1024;
 export const MAX_PERSISTED_TOTAL_ATTACHMENT_BYTES = 1024 * 1024;
 export const MAX_PERSISTED_ATTACHMENTS_PER_DRAFT = 5;
@@ -37,6 +38,24 @@ function getSessionStorage(): Storage | null {
     return typeof globalThis.sessionStorage === "undefined" ? null : globalThis.sessionStorage;
   } catch {
     return null;
+  }
+}
+
+export function isSessionStorageAvailable(): boolean {
+  return getSessionStorage() !== null;
+}
+
+export function clearLegacyComposerLocalStorage(): void {
+  try {
+    if (typeof globalThis.localStorage === "undefined") return;
+    for (let i = globalThis.localStorage.length - 1; i >= 0; i -= 1) {
+      const key = globalThis.localStorage.key(i);
+      if (key?.endsWith(LEGACY_COMPOSER_LOCAL_STORAGE_SUFFIX)) {
+        globalThis.localStorage.removeItem(key);
+      }
+    }
+  } catch {
+    return;
   }
 }
 
@@ -262,6 +281,7 @@ export function readScopedComposerDrafts(): Record<string, Draft> {
 export function clearScopedComposerDraftStorage(): void {
   draftAuthEpoch += 1;
   hydratedDraftScope = null;
+  clearLegacyComposerLocalStorage();
   const storage = getSessionStorage();
   if (!storage) return;
   try {

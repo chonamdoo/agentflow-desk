@@ -377,6 +377,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       conn().setAuth("ok");
       conn().setSeq(snap.seq);
       conn().setRunner(snap.runner, snap.runners);
+      const snapshotScope = snap.afInboxVersion?.serverId ?? snap.runner.runnerId ?? null;
+      if (snapshotScope) {
+        conn().setAccountScope(snapshotScope);
+      }
       if (snap.hostMode) {
         conn().setHostMode(snap.hostMode);
       }

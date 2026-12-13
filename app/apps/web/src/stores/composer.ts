@@ -1,10 +1,12 @@
 import type { AutonomyLevel, ImageMediaType, ReasoningEffort } from "@codeden/contracts";
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { type PersistStorage, persist } from "zustand/middleware";
 import {
+  COMPOSER_SCOPED_DRAFT_STORAGE_KEY,
   clearScopedComposerDraftStorage,
   type DraftStorageWarning,
   getHydratedDraftScope,
+  isSessionStorageAvailable,
   readScopedComposerDrafts,
   writeScopedComposerDrafts,
 } from "./composer-draft-storage";
@@ -13,6 +15,7 @@ import { useConnectionStore } from "./connection";
 export {
   COMPOSER_SCOPED_DRAFT_STORAGE_KEY,
   type DraftStorageWarning,
+  LEGACY_COMPOSER_LOCAL_STORAGE_SUFFIX,
   MAX_PERSISTED_ATTACHMENT_BYTES,
   MAX_PERSISTED_ATTACHMENTS_PER_DRAFT,
   MAX_PERSISTED_TOTAL_ATTACHMENT_BYTES,
@@ -91,6 +94,17 @@ export function persistedDrafts(drafts: Record<string, Draft>): Record<string, D
 }
 
 /** Composer drafts and per-session turn options (provider, model, effort, autonomy). */
+const unifiedComposerPersistStorage: PersistStorage<Pick<ComposerState, "drafts">> = {
+  getItem: () => {
+    if (!isSessionStorageAvailable()) return null;
+    return { state: { drafts: readScopedComposerDrafts() }, version: 1 };
+  },
+  setItem: () => {},
+  removeItem: () => {
+    clearScopedComposerDraftStorage();
+  },
+};
+
 export const useComposerStore = create<ComposerState>()(
   persist(
     (set) => ({
@@ -141,23 +155,15 @@ export const useComposerStore = create<ComposerState>()(
       focus: () => set((s) => ({ focusToken: s.focusToken + 1 })),
     }),
     {
-      name: "codeden.composer",
-      partialize: (s) => ({ drafts: persistedDrafts(s.drafts) }),
+      name: COMPOSER_SCOPED_DRAFT_STORAGE_KEY,
+      storage: unifiedComposerPersistStorage,
+      partialize: (s) => ({ drafts: s.drafts }),
       merge: (persisted, current) => {
-        const saved = (persisted as Partial<ComposerState> | undefined) ?? {};
-        const scopedDrafts = readScopedComposerDrafts();
-        const mergedDrafts: Record<string, Draft> = { ...(saved.drafts ?? {}) };
-        for (const [key, scoped] of Object.entries(scopedDrafts)) {
-          const existing = mergedDrafts[key] ?? empty;
-          mergedDrafts[key] = {
-            text: existing.text.length > 0 ? existing.text : scoped.text,
-            attachments: scoped.attachments.length > 0 ? scoped.attachments : existing.attachments,
-          };
-        }
+        const saved = persisted as Partial<Pick<ComposerState, "drafts">> | undefined;
+        if (!saved?.drafts) return current;
         return {
           ...current,
-          ...saved,
-          drafts: mergedDrafts,
+          drafts: saved.drafts,
         };
       },
     },
@@ -167,21 +173,10 @@ export const useComposerStore = create<ComposerState>()(
 export function purgePersistedComposerDrafts(): void {
   clearScopedComposerDraftStorage();
   useComposerStore.setState((state) => {
-    let changed = state.storageWarning !== null;
-    const nextDrafts: Record<string, Draft> = {};
-    for (const [key, draft] of Object.entries(state.drafts)) {
-      if (key.startsWith(NEW_SESSION_PREFIX)) {
-        if (draft.attachments.length > 0) {
-          changed = true;
-          nextDrafts[key] = { text: draft.text, attachments: [] };
-        } else {
-          nextDrafts[key] = draft;
-        }
-      } else if (draft.text.length > 0 || draft.attachments.length > 0) {
-        changed = true;
-      }
+    if (Object.keys(state.drafts).length === 0 && state.storageWarning === null) {
+      return state;
     }
-    return changed ? { drafts: nextDrafts, storageWarning: null } : state;
+    return { drafts: {}, storageWarning: null };
   });
 }
 

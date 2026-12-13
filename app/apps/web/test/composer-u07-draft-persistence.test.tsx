@@ -15,6 +15,8 @@ import {
   purgePersistedComposerDrafts,
   useComposerStore,
 } from "@/stores/composer";
+
+const LEGACY_LOCAL_KEY = "codeden.composer";
 import {
   getComposerDraftAuthEpoch,
   readScopedComposerDrafts,
@@ -68,6 +70,7 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
     expect(COMPOSER_SCOPED_DRAFT_STORAGE_KEY).toBe("agentflow.session-drafts");
     expect(sessionStorage.length).toBe(1);
     expect(sessionStorage.key(0)).toBe("agentflow.session-drafts");
+    expect(localStorage.getItem(LEGACY_LOCAL_KEY)).toBeNull();
 
     useComposerStore.setState({ drafts: {} });
     await useComposerStore.persist.rehydrate();
@@ -140,11 +143,19 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
     useComposerStore.getState().addAttachments(sessionKey, [att]);
     expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).not.toBeNull();
 
+    localStorage.setItem(
+      LEGACY_LOCAL_KEY,
+      JSON.stringify({ state: { drafts: { [newKey]: { text: "legacy-leak", attachments: [] } } } }),
+    );
     const epochBefore401 = getComposerDraftAuthEpoch();
     useConnectionStore.getState().setAuth("unauthorized");
     expect(getComposerDraftAuthEpoch()).toBeGreaterThan(epochBefore401);
     expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
-    expect(getDraft(useComposerStore.getState(), newKey).attachments).toEqual([]);
+    expect(localStorage.getItem(LEGACY_LOCAL_KEY)).toBeNull();
+    expect(getDraft(useComposerStore.getState(), newKey)).toEqual({ text: "", attachments: [] });
+    expect(getDraft(useComposerStore.getState(), sessionKey)).toEqual({ text: "", attachments: [] });
+    await useComposerStore.persist.rehydrate();
+    expect(getDraft(useComposerStore.getState(), newKey)).toEqual({ text: "", attachments: [] });
     expect(getDraft(useComposerStore.getState(), sessionKey)).toEqual({ text: "", attachments: [] });
 
     useConnectionStore.setState({
@@ -152,28 +163,40 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
       hostInstanceId: "host-alpha",
       accountScope: "acct-alpha",
     });
+    useComposerStore.getState().setText(newKey, "@doc.md new acct-alpha");
+    useComposerStore.getState().addAttachments(newKey, [att]);
     useComposerStore.getState().setText(sessionKey, "@doc.md acct-alpha");
     useComposerStore.getState().addAttachments(sessionKey, [att]);
     expect(readScopedComposerDrafts()[sessionKey]?.attachments).toHaveLength(1);
+    expect(readScopedComposerDrafts()[newKey]?.text).toBe("@doc.md new acct-alpha");
 
     useConnectionStore.getState().setAccountScope("acct-beta");
     expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+    expect(localStorage.getItem(LEGACY_LOCAL_KEY)).toBeNull();
     expect(readScopedComposerDrafts()).toEqual({});
+    expect(getDraft(useComposerStore.getState(), newKey)).toEqual({ text: "", attachments: [] });
     expect(getDraft(useComposerStore.getState(), sessionKey)).toEqual({ text: "", attachments: [] });
 
+    useComposerStore.getState().setText(newKey, "@doc.md new host-alpha");
+    useComposerStore.getState().addAttachments(newKey, [att]);
     useComposerStore.getState().setText(sessionKey, "@doc.md host-alpha");
     useComposerStore.getState().addAttachments(sessionKey, [att]);
     useConnectionStore.getState().setHostMode("normal", "host-beta");
     expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+    expect(localStorage.getItem(LEGACY_LOCAL_KEY)).toBeNull();
     expect(readScopedComposerDrafts()).toEqual({});
+    expect(getDraft(useComposerStore.getState(), newKey)).toEqual({ text: "", attachments: [] });
+    expect(getDraft(useComposerStore.getState(), sessionKey)).toEqual({ text: "", attachments: [] });
 
     useComposerStore.getState().setText(newKey, "@doc.md before signout");
     useComposerStore.getState().addAttachments(newKey, [att]);
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 204 }));
     await httpAuthApi("http://localhost:4317").signOut();
     expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
-    expect(getDraft(useComposerStore.getState(), newKey).attachments).toEqual([]);
+    expect(localStorage.getItem(LEGACY_LOCAL_KEY)).toBeNull();
+    expect(getDraft(useComposerStore.getState(), newKey)).toEqual({ text: "", attachments: [] });
 
+    useComposerStore.getState().setText(newKey, "@doc.md before signout-all");
     useComposerStore.getState().addAttachments(newKey, [att]);
     const fakeFetcher = {
       get: vi.fn(),
@@ -190,7 +213,8 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
     const netApi = httpNetworkApi(fakeFetcher as unknown as Parameters<typeof httpNetworkApi>[0]);
     await netApi.signOutAll();
     expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
-    expect(getDraft(useComposerStore.getState(), newKey).attachments).toEqual([]);
+    expect(localStorage.getItem(LEGACY_LOCAL_KEY)).toBeNull();
+    expect(getDraft(useComposerStore.getState(), newKey)).toEqual({ text: "", attachments: [] });
   });
 
   it("rejects mismatched host or account envelope during F5 hydration", () => {
@@ -266,17 +290,24 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
   });
 
   it("guarantees 0 duplicate sends on rapid double-submit and error-then-retry while clearing scoped storage after success", async () => {
-    const session = makeSession({ id: "sess-retry-1", status: "idle" });
+    const session = makeSession({
+      id: "sess-retry-1",
+      purpose: "Retry test",
+      workKey: "task:retry-1",
+      role: "agent",
+      provider: "codex",
+      status: "idle",
+    });
     const client = createMockClient();
     let attempt = 0;
-    let resolveSecond: (() => void) | null = null;
+    const resolvers: Array<() => void> = [];
     client.sendMessage = vi.fn(async () => {
       attempt += 1;
       if (attempt === 1) {
         throw new Error("Transient failure");
       }
       await new Promise<void>((resolve) => {
-        resolveSecond = resolve;
+        resolvers.push(resolve);
       });
     });
 
@@ -300,7 +331,7 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
     fireEvent.click(sendBtn);
     await waitFor(() => expect(client.sendMessage).toHaveBeenCalledTimes(2));
 
-    resolveSecond?.();
+    for (const resolve of resolvers) resolve();
     await waitFor(() => {
       expect(getDraft(useComposerStore.getState(), session.id)).toEqual({
         text: "",
