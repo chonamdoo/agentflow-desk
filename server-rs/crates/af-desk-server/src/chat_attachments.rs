@@ -1,16 +1,14 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use af_desk_db::DeskDb;
 use af_desk_db::write::new_uuid;
 use af_desk_db::write_sessions::RegisterArtifactParams;
 use http::StatusCode;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-
-use crate::routes_batch1::run_db;
 
 pub const MAX_CHAT_ATTACHMENTS: usize = 4;
 pub const MAX_SINGLE_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
@@ -523,23 +521,897 @@ pub fn ingest_chat_attachments(
     ingest_chat_attachments_segments(data_dir, &[&safe_scope_kind, &safe_scope_id], body)
 }
 
-pub fn ingest_bot_conversation_chat_attachments(
+const BOT_STAGING_ROOT: &str = ".bot-upload-staging";
+const BOT_QUARANTINE_DIR: &str = "quarantine";
+const BOT_LEGACY_PENDING: &str = ".bot-upload-pending";
+const STAGED_MANIFEST_NAME: &str = "manifest.json";
+const RESTORE_CHECKPOINT_NAME: &str = ".restore-checkpoint.json";
+
+#[derive(Debug, Clone)]
+struct BotUploadScope {
+    bot_id: String,
+    conversation_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StagedUploadEntry {
+    artifact_id: String,
+    bot_id: String,
+    conversation_id: String,
+    file_name: String,
+    rel_path: String,
+    staged_name: String,
+    size_bytes: u64,
+    sha256: String,
+    #[serde(default)]
+    dev: Option<u64>,
+    #[serde(default)]
+    ino: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StagedRequestManifest {
+    version: u32,
+    request_id: String,
+    entries: Vec<StagedUploadEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct QuarantineManifest {
+    version: u32,
+    bot_id: String,
+    conversation_id: String,
+    file_name: String,
+    #[serde(default)]
+    artifact_id: Option<String>,
+    #[serde(default)]
+    expected_size: Option<u64>,
+    #[serde(default)]
+    expected_sha256: Option<String>,
+    #[serde(default)]
+    expected_dev: Option<u64>,
+    #[serde(default)]
+    expected_ino: Option<u64>,
+    payload_name: String,
+    #[serde(default)]
+    restore_dir_dev: Option<u64>,
+    #[serde(default)]
+    restore_dir_ino: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RestoreDirCheckpoint {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+fn file_dev_ino(meta: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
+}
+
+fn write_private_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<fs::Metadata> {
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    file.metadata()
+}
+
+fn write_json_atomic<T: Serialize>(dir: &Path, file_name: &str, value: &T) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let tmp_path = dir.join(format!("{file_name}.tmp-{}", new_uuid()));
+    let final_path = dir.join(file_name);
+    if let Err(err) = write_private_new_file(&tmp_path, &bytes) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn is_single_safe_component(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+fn validate_bot_dest_parts(bot_id: &str, conv_id: &str, file_name: &str) -> bool {
+    !bot_id.is_empty()
+        && !conv_id.is_empty()
+        && sanitize_path_segment(bot_id, "") == bot_id
+        && sanitize_path_segment(conv_id, "") == conv_id
+        && is_single_safe_component(file_name)
+}
+
+fn validate_staged_entry(entry: &StagedUploadEntry) -> bool {
+    if !validate_bot_dest_parts(&entry.bot_id, &entry.conversation_id, &entry.file_name)
+        || !is_single_safe_component(&entry.staged_name)
+        || entry.staged_name == STAGED_MANIFEST_NAME
+    {
+        return false;
+    }
+    if uuid::Uuid::parse_str(&entry.artifact_id).is_err() {
+        return false;
+    }
+    let prefix = format!("{}-", entry.artifact_id);
+    if !entry.file_name.starts_with(&prefix) {
+        return false;
+    }
+    let expected_rel = format!(
+        "chat-attachments/bots/{}/{}/{}",
+        entry.bot_id, entry.conversation_id, entry.file_name
+    );
+    entry.rel_path == expected_rel && entry.sha256.len() == 64
+}
+
+fn verify_regular_file_identity(
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+    expected_dev: Option<u64>,
+    expected_ino: Option<u64>,
+) -> std::io::Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "staged attachment is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    if let (Some(dev), Some(ino)) = (expected_dev, expected_ino)
+        && file_dev_ino(&meta) != (dev, ino)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "staged attachment identity changed",
+        ));
+    }
+    #[cfg(not(unix))]
+    let _ = (expected_dev, expected_ino);
+    if meta.len() != expected_size {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "staged attachment size mismatch",
+        ));
+    }
+    if sha256_hex_file(path).as_deref() != Some(expected_sha256) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "staged attachment digest mismatch",
+        ));
+    }
+    Ok(meta)
+}
+
+fn is_same_regular_file(
+    reference_meta: &fs::Metadata,
+    candidate_path: &Path,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
+) -> std::io::Result<bool> {
+    let meta = match fs::symlink_metadata(candidate_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        if file_dev_ino(reference_meta) != file_dev_ino(&meta) {
+            return Ok(false);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = reference_meta;
+    if let Some(size) = expected_size
+        && meta.len() != size
+    {
+        return Ok(false);
+    }
+    if let Some(sha) = expected_sha256
+        && sha256_hex_file(candidate_path).as_deref() != Some(sha)
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn publish_verified_staged_file(
+    data_dir: &Path,
+    staged_path: &Path,
+    entry: &StagedUploadEntry,
+) -> std::io::Result<()> {
+    let dest_dir = data_dir
+        .join("chat-attachments/bots")
+        .join(&entry.bot_id)
+        .join(&entry.conversation_id);
+    check_attachment_directory(data_dir, &dest_dir, true)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.message))?;
+    let staged_meta = verify_regular_file_identity(
+        staged_path,
+        entry.size_bytes,
+        &entry.sha256,
+        entry.dev,
+        entry.ino,
+    )?;
+    let dest_path = dest_dir.join(&entry.file_name);
+    match fs::symlink_metadata(&dest_path) {
+        Ok(_) => {
+            if is_same_regular_file(
+                &staged_meta,
+                &dest_path,
+                Some(entry.size_bytes),
+                Some(&entry.sha256),
+            )? {
+                return Ok(());
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "destination path already occupied",
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    match fs::hard_link(staged_path, &dest_path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            if is_same_regular_file(
+                &staged_meta,
+                &dest_path,
+                Some(entry.size_bytes),
+                Some(&entry.sha256),
+            )? {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn remove_staged_request_dir(req_dir: &Path) -> std::io::Result<()> {
+    let meta = match fs::symlink_metadata(req_dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "staging request entry is not a directory",
+        ));
+    }
+    for entry in fs::read_dir(req_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let child_meta = fs::symlink_metadata(&path)?;
+        if child_meta.file_type().is_symlink() || !child_meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unexpected non-file entry inside staging request directory",
+            ));
+        }
+        fs::remove_file(&path)?;
+    }
+    fs::remove_dir(req_dir)
+}
+
+fn restore_regular_file_lossless(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let src_meta = fs::symlink_metadata(src)?;
+    match fs::hard_link(src, dest) {
+        Ok(()) => fs::remove_file(src),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            if is_same_regular_file(&src_meta, dest, None, None)? {
+                fs::remove_file(src)
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn restore_symlink_lossless(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let target = fs::read_link(src)?;
+    std::os::unix::fs::symlink(&target, dest)?;
+    fs::remove_file(src)
+}
+
+#[cfg(not(unix))]
+fn restore_symlink_lossless(_src: &Path, _dest: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "symlink restoration is unsupported on this platform",
+    ))
+}
+
+#[cfg(unix)]
+fn ensure_owner_writable_dir(path: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_owner_writable_dir(_path: &Path, _meta: &fs::Metadata) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn restore_dir_children_lossless(
+    src_dir: &Path,
+    dest_dir: &Path,
+    resuming_owned_tree: bool,
+) -> std::io::Result<()> {
+    let src_meta = fs::symlink_metadata(src_dir)?;
+    ensure_owner_writable_dir(src_dir, &src_meta)?;
+    for entry in fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let child_src = entry.path();
+        let child_dest = dest_dir.join(entry.file_name());
+        let child_meta = fs::symlink_metadata(&child_src)?;
+        let ft = child_meta.file_type();
+        if ft.is_symlink() {
+            restore_symlink_lossless(&child_src, &child_dest)?;
+        } else if ft.is_file() {
+            restore_regular_file_lossless(&child_src, &child_dest)?;
+        } else if ft.is_dir() {
+            let orig_perms = child_meta.permissions();
+            match create_private_dir(&child_dest) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if resuming_owned_tree {
+                        let existing_meta = fs::symlink_metadata(&child_dest)?;
+                        if existing_meta.file_type().is_symlink()
+                            || !existing_meta.file_type().is_dir()
+                        {
+                            return Err(err);
+                        }
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+            restore_dir_children_lossless(&child_src, &child_dest, resuming_owned_tree)?;
+            let _ = fs::set_permissions(&child_dest, orig_perms);
+            fs::remove_dir(&child_src)?;
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unsupported special file type during restoration",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn restore_quarantined_object_lossless(
+    data_dir: &Path,
+    dest_dir: &Path,
+    dest: &Path,
+    src: &Path,
+    resume_dir: Option<(u64, u64)>,
+    mut record_dir_checkpoint: impl FnMut(u64, u64) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    check_attachment_directory(data_dir, dest_dir, true)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.message))?;
+    let src_meta = fs::symlink_metadata(src)?;
+    let ft = src_meta.file_type();
+    if ft.is_symlink() {
+        return restore_symlink_lossless(src, dest);
+    }
+    if ft.is_file() {
+        return restore_regular_file_lossless(src, dest);
+    }
+    if ft.is_dir() {
+        let orig_perms = src_meta.permissions();
+        let resuming = match create_private_dir(dest) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    let dest_meta = fs::symlink_metadata(dest)?;
+                    let (dev, ino) = file_dev_ino(&dest_meta);
+                    record_dir_checkpoint(dev, ino)?;
+                }
+                #[cfg(not(unix))]
+                let _ = &mut record_dir_checkpoint;
+                false
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                #[cfg(unix)]
+                {
+                    let dest_meta = fs::symlink_metadata(dest)?;
+                    let matches_checkpoint = !dest_meta.file_type().is_symlink()
+                        && dest_meta.file_type().is_dir()
+                        && resume_dir == Some(file_dev_ino(&dest_meta));
+                    if !matches_checkpoint {
+                        return Err(err);
+                    }
+                    true
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = resume_dir;
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        restore_dir_children_lossless(src, dest, resuming)?;
+        let _ = fs::set_permissions(dest, orig_perms);
+        return fs::remove_dir(src);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "unsupported quarantined object type",
+    ))
+}
+
+fn is_artifact_committed(
+    tx: &af_desk_db::rusqlite::Connection,
+    artifact_id: &str,
+    rel_path: &str,
+) -> Result<bool, af_desk_db::DbError> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM artifacts WHERE id = ?1 AND path = ?2)",
+        [artifact_id, rel_path],
+        |row| row.get(0),
+    )?)
+}
+
+fn log_deferred_recovery(context: &str, err: &std::io::Error) {
+    eprintln!(
+        "Bot attachment recovery ({context}) deferred until next boot: {}",
+        err.kind()
+    );
+}
+
+fn recover_staged_request_dir(
+    tx: &af_desk_db::rusqlite::Connection,
+    root: &Path,
+    req_dir: &Path,
+) -> Result<(), af_desk_db::DbError> {
+    let dir_meta = fs::symlink_metadata(req_dir)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "staging entry is not a directory",
+        )
+        .into());
+    }
+    let manifest_path = req_dir.join(STAGED_MANIFEST_NAME);
+    let manifest_bytes = match fs::read(&manifest_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            remove_staged_request_dir(req_dir)?;
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let manifest: StagedRequestManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let mut all_resolved = true;
+    for entry in &manifest.entries {
+        if !validate_staged_entry(entry) {
+            all_resolved = false;
+            continue;
+        }
+        let committed = is_artifact_committed(tx, &entry.artifact_id, &entry.rel_path)?;
+        let staged_path = req_dir.join(&entry.staged_name);
+        if !committed {
+            match fs::symlink_metadata(&staged_path) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
+                    if let Err(err) = fs::remove_file(&staged_path) {
+                        log_deferred_recovery("uncommitted-staged-remove", &err);
+                        all_resolved = false;
+                    }
+                }
+                Ok(_) => {
+                    all_resolved = false;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    log_deferred_recovery("uncommitted-staged-stat", &err);
+                    all_resolved = false;
+                }
+            }
+            continue;
+        }
+        match fs::symlink_metadata(&staged_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let dest = root
+                    .join("chat-attachments/bots")
+                    .join(&entry.bot_id)
+                    .join(&entry.conversation_id)
+                    .join(&entry.file_name);
+                if verify_regular_file_identity(&dest, entry.size_bytes, &entry.sha256, None, None)
+                    .is_err()
+                {
+                    all_resolved = false;
+                }
+            }
+            Ok(_) => match publish_verified_staged_file(root, &staged_path, entry) {
+                Ok(()) => {
+                    if let Err(err) = fs::remove_file(&staged_path) {
+                        log_deferred_recovery("committed-staged-cleanup", &err);
+                        all_resolved = false;
+                    }
+                }
+                Err(err) => {
+                    log_deferred_recovery("committed-staged-publish", &err);
+                    all_resolved = false;
+                }
+            },
+            Err(err) => {
+                log_deferred_recovery("committed-staged-stat", &err);
+                all_resolved = false;
+            }
+        }
+    }
+    if all_resolved {
+        remove_staged_request_dir(req_dir)?;
+    }
+    Ok(())
+}
+
+fn recover_quarantine_entry_dir(
+    tx: &af_desk_db::rusqlite::Connection,
+    root: &Path,
+    entry_dir: &Path,
+) -> Result<(), af_desk_db::DbError> {
+    let dir_meta = fs::symlink_metadata(entry_dir)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "quarantine entry is not a directory",
+        )
+        .into());
+    }
+    let manifest_path = entry_dir.join(STAGED_MANIFEST_NAME);
+    let manifest_bytes = fs::read(&manifest_path)?;
+    let mut manifest: QuarantineManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    if !validate_bot_dest_parts(
+        &manifest.bot_id,
+        &manifest.conversation_id,
+        &manifest.file_name,
+    ) || !is_single_safe_component(&manifest.payload_name)
+        || manifest.payload_name == STAGED_MANIFEST_NAME
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid quarantine manifest",
+        )
+        .into());
+    }
+    let dest_dir = root
+        .join("chat-attachments/bots")
+        .join(&manifest.bot_id)
+        .join(&manifest.conversation_id);
+    let dest = dest_dir.join(&manifest.file_name);
+    let payload = entry_dir.join(&manifest.payload_name);
+    let payload_exists = match fs::symlink_metadata(&payload) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
+    if payload_exists {
+        let rel_path = format!(
+            "chat-attachments/bots/{}/{}/{}",
+            manifest.bot_id, manifest.conversation_id, manifest.file_name
+        );
+        let discardable_own_uncommitted = if let (Some(aid), Some(size), Some(sha)) = (
+            manifest.artifact_id.as_deref(),
+            manifest.expected_size,
+            manifest.expected_sha256.as_deref(),
+        ) {
+            !is_artifact_committed(tx, aid, &rel_path)?
+                && verify_regular_file_identity(
+                    &payload,
+                    size,
+                    sha,
+                    manifest.expected_dev,
+                    manifest.expected_ino,
+                )
+                .is_ok()
+        } else {
+            false
+        };
+        if discardable_own_uncommitted {
+            fs::remove_file(&payload)?;
+        } else {
+            let resume_dir = manifest.restore_dir_dev.zip(manifest.restore_dir_ino);
+            let mut checkpoint_manifest = manifest.clone();
+            restore_quarantined_object_lossless(
+                root,
+                &dest_dir,
+                &dest,
+                &payload,
+                resume_dir,
+                |dev, ino| {
+                    checkpoint_manifest.restore_dir_dev = Some(dev);
+                    checkpoint_manifest.restore_dir_ino = Some(ino);
+                    write_json_atomic(entry_dir, STAGED_MANIFEST_NAME, &checkpoint_manifest)
+                },
+            )?;
+            manifest = checkpoint_manifest;
+        }
+    }
+    let _ = manifest;
+    fs::remove_file(&manifest_path)?;
+    fs::remove_dir(entry_dir)?;
+    Ok(())
+}
+
+fn recover_legacy_pending_dir(
+    tx: &af_desk_db::rusqlite::Connection,
+    root: &Path,
+) -> Result<(), af_desk_db::DbError> {
+    let legacy_dir = root.join(BOT_LEGACY_PENDING);
+    if !legacy_dir.try_exists()? {
+        return Ok(());
+    }
+    check_attachment_directory(root, &legacy_dir, false)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.message))?;
+    for entry in fs::read_dir(&legacy_dir)? {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                log_deferred_recovery("legacy-read-entry", &err);
+                continue;
+            }
+        };
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) => {
+                log_deferred_recovery("legacy-stat-entry", &err);
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let mut parts = name.splitn(3, '.');
+        let (Some(bot), Some(conv), Some(file)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if !validate_bot_dest_parts(bot, conv, file)
+            || !file
+                .get(..36)
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            || file.as_bytes().get(36) != Some(&b'-')
+        {
+            continue;
+        }
+        let artifact_id = &file[..36];
+        let dest_dir = root.join("chat-attachments/bots").join(bot).join(conv);
+        let dest = dest_dir.join(file);
+        let rel = format!("chat-attachments/bots/{bot}/{conv}/{file}");
+        let committed = is_artifact_committed(tx, artifact_id, &rel)?;
+        let scope = legacy_dir.join(format!(".retire-{artifact_id}"));
+        let held = scope.join("file");
+        let checkpoint_path = scope.join(RESTORE_CHECKPOINT_NAME);
+        let step_result: std::io::Result<()> = (|| {
+            match fs::symlink_metadata(&held) {
+                Ok(held_meta) => {
+                    let same_own_regular = !committed
+                        && !held_meta.file_type().is_symlink()
+                        && held_meta.file_type().is_file()
+                        && is_same_regular_file(&meta, &held, None, None)?;
+                    if same_own_regular {
+                        fs::remove_file(&held)?;
+                    } else {
+                        let resume_dir = fs::read(&checkpoint_path)
+                            .ok()
+                            .and_then(|b| serde_json::from_slice::<RestoreDirCheckpoint>(&b).ok())
+                            .map(|c| (c.dev, c.ino));
+                        restore_quarantined_object_lossless(
+                            root,
+                            &dest_dir,
+                            &dest,
+                            &held,
+                            resume_dir,
+                            |dev, ino| {
+                                write_json_atomic(
+                                    &scope,
+                                    RESTORE_CHECKPOINT_NAME,
+                                    &RestoreDirCheckpoint { dev, ino },
+                                )
+                            },
+                        )?;
+                    }
+                    let _ = fs::remove_file(&checkpoint_path);
+                    let _ = fs::remove_dir(&scope);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if !committed && is_same_regular_file(&meta, &dest, None, None)? {
+                        check_attachment_directory(root, &dest_dir, false).map_err(|e| {
+                            std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.message)
+                        })?;
+                        let _ = fs::remove_file(&dest);
+                    }
+                    let _ = fs::remove_file(&checkpoint_path);
+                    let _ = fs::remove_dir(&scope);
+                }
+                Err(err) => return Err(err),
+            }
+            fs::remove_file(&path)
+        })();
+        if let Err(err) = step_result {
+            log_deferred_recovery("legacy-pending-entry", &err);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn recover_bot_uploads(db: &DeskDb, root: &Path) -> Result<(), af_desk_db::DbError> {
+    let root = fs::canonicalize(root)?;
+    let staging_root = root.join(BOT_STAGING_ROOT);
+    let has_staging = staging_root.try_exists()?;
+    let has_legacy = root.join(BOT_LEGACY_PENDING).try_exists()?;
+    if !has_staging && !has_legacy {
+        return Ok(());
+    }
+    if has_staging {
+        check_attachment_directory(&root, &staging_root, false).map_err(|err| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.message)
+        })?;
+    }
+    db.with_write_tx(|tx| {
+        if has_staging {
+            for entry in fs::read_dir(&staging_root)? {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(err) => {
+                        log_deferred_recovery("staging-read-entry", &err);
+                        continue;
+                    }
+                };
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if name_str == BOT_QUARANTINE_DIR {
+                    let qdir = entry.path();
+                    if let Err(err) = check_attachment_directory(&root, &qdir, false) {
+                        log_deferred_recovery(
+                            "quarantine-dir-check",
+                            &std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.message),
+                        );
+                        continue;
+                    }
+                    let q_entries = match fs::read_dir(&qdir) {
+                        Ok(iter) => iter,
+                        Err(err) => {
+                            log_deferred_recovery("quarantine-read-dir", &err);
+                            continue;
+                        }
+                    };
+                    for q_entry in q_entries {
+                        let q_entry = match q_entry {
+                            Ok(e) => e,
+                            Err(err) => {
+                                log_deferred_recovery("quarantine-read-entry", &err);
+                                continue;
+                            }
+                        };
+                        match recover_quarantine_entry_dir(tx, &root, &q_entry.path()) {
+                            Ok(()) => {}
+                            Err(af_desk_db::DbError::Io(err)) => {
+                                log_deferred_recovery("quarantine-entry", &err);
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    continue;
+                }
+                if name_str.starts_with("req-") {
+                    match recover_staged_request_dir(tx, &root, &entry.path()) {
+                        Ok(()) => {}
+                        Err(af_desk_db::DbError::Io(err)) => {
+                            log_deferred_recovery("staged-request", &err);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+        if has_legacy {
+            recover_legacy_pending_dir(tx, &root)?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn recover_bot_uploads_on_boot(
+    db: &DeskDb,
+    root: &Path,
+) -> Result<(), af_desk_db::DbError> {
+    match recover_bot_uploads(db, root) {
+        Ok(()) => Ok(()),
+        Err(af_desk_db::DbError::Io(err)) => {
+            log_deferred_recovery("boot", &err);
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn stage_bot_uploads(
     data_dir: &Path,
     bot_id: &str,
     conversation_id: &str,
     body: &Value,
-) -> Result<(Value, Vec<SavedChatAttachment>), AttachmentError> {
+) -> Result<(Value, PendingUploads), AttachmentError> {
     let safe_bot_id = sanitize_path_segment(bot_id, "default");
     let safe_conv_id = sanitize_path_segment(conversation_id, "default");
-    ingest_chat_attachments_segments(data_dir, &["bots", &safe_bot_id, &safe_conv_id], body)
+    let (sanitized, mut pending) =
+        stage_chat_attachments(data_dir, &["bots", &safe_bot_id, &safe_conv_id], body)?;
+    if pending.has_uploads() {
+        pending.bot_scope = Some(BotUploadScope {
+            bot_id: safe_bot_id,
+            conversation_id: safe_conv_id,
+        });
+    }
+    Ok((sanitized, pending))
 }
 
 #[derive(Default)]
-pub(crate) struct PendingUploads {
+pub struct PendingUploads {
     files: Vec<SavedChatAttachment>,
     contents: Vec<Vec<u8>>,
     data_dir: PathBuf,
     directory: PathBuf,
+    bot_scope: Option<BotUploadScope>,
+    staged_request_dir: Option<PathBuf>,
+    staged_manifest: Option<StagedRequestManifest>,
+    committed: bool,
     published: usize,
 }
 
@@ -575,6 +1447,150 @@ impl PendingUploads {
         }
         self.publish()?;
         Ok(self.files.iter().map(|att| att.id.clone()).collect())
+    }
+
+    pub(crate) fn stage_bot_tx(
+        &mut self,
+        tx: &af_desk_db::rusqlite::Connection,
+        owner_id: &str,
+    ) -> Result<(), af_desk_db::DbError> {
+        if !self.has_uploads() {
+            return Ok(());
+        }
+        let scope = self.bot_scope.clone().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "bot upload scope missing")
+        })?;
+        check_attachment_directory(&self.data_dir, &self.directory, false).map_err(|err| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.message)
+        })?;
+        for att in &self.files {
+            match fs::symlink_metadata(&att.path) {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "destination attachment path already exists",
+                    )
+                    .into());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let staging_root = self.data_dir.join(BOT_STAGING_ROOT);
+        check_attachment_directory(&self.data_dir, &staging_root, true).map_err(|err| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.message)
+        })?;
+        let request_id = new_uuid();
+        let req_dir = staging_root.join(format!("req-{request_id}"));
+        create_private_dir(&req_dir)?;
+        self.staged_request_dir = Some(req_dir.clone());
+
+        let stage_res: Result<StagedRequestManifest, af_desk_db::DbError> = (|| {
+            let mut entries = Vec::with_capacity(self.files.len());
+            for (index, (att, bytes)) in self.files.iter().zip(&self.contents).enumerate() {
+                let rel_path = relative_attachment_path(&self.data_dir, &att.path)
+                    .ok_or_else(|| std::io::Error::other("invalid chat attachment path"))?;
+                let file_name = att
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| std::io::Error::other("invalid attachment file name"))?
+                    .to_string();
+                let staged_name = format!("blob-{index}");
+                let staged_path = req_dir.join(&staged_name);
+                let meta = write_private_new_file(&staged_path, bytes)?;
+                let sha256 = format!("{:x}", Sha256::digest(bytes));
+                #[cfg(unix)]
+                let (dev, ino) = {
+                    let (d, i) = file_dev_ino(&meta);
+                    (Some(d), Some(i))
+                };
+                #[cfg(not(unix))]
+                let (dev, ino) = {
+                    let _ = meta;
+                    (None, None)
+                };
+                entries.push(StagedUploadEntry {
+                    artifact_id: att.id.clone(),
+                    bot_id: scope.bot_id.clone(),
+                    conversation_id: scope.conversation_id.clone(),
+                    file_name,
+                    rel_path: rel_path.clone(),
+                    staged_name,
+                    size_bytes: bytes.len() as u64,
+                    sha256: sha256.clone(),
+                    dev,
+                    ino,
+                });
+                DeskDb::register_chat_attachment_tx(
+                    tx,
+                    owner_id,
+                    &RegisterArtifactParams {
+                        id: &att.id,
+                        kind: if att.is_image { "image" } else { "file" },
+                        name: &att.name,
+                        media_type: &att.mime_type,
+                        rel_path: &rel_path,
+                        size_bytes: att.size_bytes as i64,
+                        sha256: Some(&sha256),
+                        project_id: None,
+                        session_id: None,
+                    },
+                )?;
+            }
+            let manifest = StagedRequestManifest {
+                version: 1,
+                request_id,
+                entries,
+            };
+            write_json_atomic(&req_dir, STAGED_MANIFEST_NAME, &manifest)?;
+            Ok(manifest)
+        })();
+
+        match stage_res {
+            Ok(manifest) => {
+                self.staged_manifest = Some(manifest);
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(dir) = self.staged_request_dir.take() {
+                    let _ = remove_staged_request_dir(&dir);
+                }
+                self.staged_manifest = None;
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn mark_committed(&mut self) {
+        self.committed = true;
+    }
+
+    pub(crate) fn publish_committed(mut self) -> std::io::Result<Vec<SavedChatAttachment>> {
+        if !self.has_uploads() {
+            return Ok(Vec::new());
+        }
+        self.committed = true;
+        let req_dir = self.staged_request_dir.clone().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "staged request directory missing",
+            )
+        })?;
+        let manifest = self.staged_manifest.clone().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "staged request manifest missing",
+            )
+        })?;
+        for entry in &manifest.entries {
+            let staged_path = req_dir.join(&entry.staged_name);
+            publish_verified_staged_file(&self.data_dir, &staged_path, entry)?;
+        }
+        let _ = remove_staged_request_dir(&req_dir);
+        self.staged_request_dir = None;
+        self.staged_manifest = None;
+        Ok(std::mem::take(&mut self.files))
     }
 
     pub(crate) fn has_uploads(&self) -> bool {
@@ -619,6 +1635,14 @@ impl PendingUploads {
 
 impl Drop for PendingUploads {
     fn drop(&mut self) {
+        if self.bot_scope.is_some() {
+            if !self.committed
+                && let Some(req_dir) = self.staged_request_dir.take()
+            {
+                let _ = remove_staged_request_dir(&req_dir);
+            }
+            return;
+        }
         for saved in self.files.iter().take(self.published) {
             let _ = fs::remove_file(&saved.path);
         }
@@ -686,6 +1710,10 @@ fn stage_chat_attachments(
         directory,
         contents: Vec::new(),
         files: Vec::new(),
+        bot_scope: None,
+        staged_request_dir: None,
+        staged_manifest: None,
+        committed: false,
         published: 0,
     };
     let mut metadata_values = Vec::with_capacity(prepared.len());
@@ -825,31 +1853,6 @@ pub fn register_saved_attachments_as_artifacts_on_db(
             session_id,
         });
     }
-}
-
-pub async fn register_saved_attachments_as_artifacts(
-    db: &Arc<DeskDb>,
-    data_dir: &Path,
-    project_id: Option<String>,
-    session_id: Option<String>,
-    attachments: &[SavedChatAttachment],
-) {
-    if attachments.is_empty() {
-        return;
-    }
-    let data_dir_owned = data_dir.to_path_buf();
-    let owned_attachments = attachments.to_vec();
-    let _ = run_db(db, move |d| {
-        register_saved_attachments_as_artifacts_on_db(
-            d,
-            &data_dir_owned,
-            project_id.as_deref(),
-            session_id.as_deref(),
-            &owned_attachments,
-        );
-        Ok(())
-    })
-    .await;
 }
 
 fn resolve_contained_attachment_file(data_dir: &Path, candidate: &Path) -> Option<PathBuf> {
@@ -2225,8 +3228,12 @@ mod tests {
         let conv_a = json!({
             "attachments": [{"name": "a.txt", "mimeType": "text/plain", "dataBase64": encode_base64(b"conv a")}]
         });
-        let _ = ingest_bot_conversation_chat_attachments(&root, "bot-iso", "conv-a", &conv_a)
-            .expect("ingest conv a");
+        let (_, mut pending) =
+            stage_bot_uploads(&root, "bot-iso", "conv-a", &conv_a).expect("stage conv a");
+        assert!(!pending.files()[0].path.exists());
+        pending.publish().expect("publish conv a");
+        let saved_a = pending.finish();
+        assert_eq!(fs::read(&saved_a[0].path).expect("read conv a"), b"conv a");
         assert!(bot_conversation_attachments_dir_if_exists(&root, "bot-iso", "conv-a").is_some());
         assert!(bot_conversation_attachments_dir_if_exists(&root, "bot-iso", "conv-b").is_none());
 
@@ -2364,6 +3371,566 @@ mod tests {
         assert_eq!(sanitized["attachments"][0]["mediaType"], "image/jpeg");
         let stored_bytes = fs::read(&saved[0].path).expect("read converted jpeg");
         assert!(stored_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prevention_path_private_staging_zero_public_leak_on_reject_dup_and_partial_collision() {
+        let root = std::env::temp_dir().join(format!("af-rd952-prev-{}", new_uuid()));
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open_in_memory(Some(&migrations)).unwrap();
+        db.create_bot(&json!({
+            "botId": "writer",
+            "slug": "writer",
+            "displayName": "Writer",
+            "agentHarness": "codex"
+        }))
+        .unwrap();
+
+        let stage = |key: &str| {
+            stage_bot_uploads(
+                &root,
+                "writer",
+                "conv-writer",
+                &json!({
+                    "clientMessageId": key,
+                    "content": "test",
+                    "attachments": [
+                        {"name": "a.txt", "mimeType": "text/plain", "dataBase64": encode_base64(b"alpha")},
+                        {"name": "b.txt", "mimeType": "text/plain", "dataBase64": encode_base64(b"beta")}
+                    ]
+                }),
+            )
+            .unwrap()
+        };
+
+        let (body, mut denied) = stage("denied");
+        let admission = Err(af_desk_db::DbError::Conflict {
+            code: "blocked",
+            message: "refused".into(),
+        });
+        let resp = db.upsert_checked_bot_chat_turn_with_hook(
+            "writer",
+            &body,
+            None,
+            admission,
+            |tx, owner| denied.stage_bot_tx(tx, owner),
+        );
+        assert!(matches!(
+            resp,
+            Err(af_desk_db::DbError::Conflict {
+                code: "blocked",
+                ..
+            })
+        ));
+        assert!(!denied.directory.exists());
+        assert!(!root.join(BOT_STAGING_ROOT).exists());
+
+        let (body, mut accepted) = stage("first");
+        let first = db
+            .upsert_checked_bot_chat_turn_with_hook("writer", &body, None, Ok(()), |tx, owner| {
+                accepted.stage_bot_tx(tx, owner)
+            })
+            .unwrap();
+        assert!(!accepted.files()[0].path.exists());
+        assert!(!accepted.files()[1].path.exists());
+        accepted.mark_committed();
+        let saved = accepted.publish_committed().unwrap();
+        assert_eq!(fs::read(&saved[0].path).unwrap(), b"alpha");
+        assert_eq!(fs::read(&saved[1].path).unwrap(), b"beta");
+        assert_eq!(
+            fs::read_dir(root.join(BOT_STAGING_ROOT)).unwrap().count(),
+            0
+        );
+
+        let (body, duplicate) = stage("first");
+        let replay = db
+            .upsert_checked_bot_chat_turn_with_hook("writer", &body, None, Ok(()), |_, _| {
+                panic!("duplicate must not stage or publish")
+            })
+            .unwrap();
+        assert_eq!(
+            first["userMessage"]["messageId"],
+            replay["userMessage"]["messageId"]
+        );
+        assert!(replay["duplicate"].as_bool().unwrap());
+        assert!(!duplicate.files()[0].path.exists());
+
+        let (body, mut file_coll) = stage("collision-file");
+        let partial_first = file_coll.files()[0].path.clone();
+        let collision_file = file_coll.files()[1].path.clone();
+        fs::write(&collision_file, b"pre-existing-file").unwrap();
+        let failed = db.upsert_checked_bot_chat_turn_with_hook(
+            "writer",
+            &body,
+            None,
+            Ok(()),
+            |tx, owner| file_coll.stage_bot_tx(tx, owner),
+        );
+        assert!(
+            matches!(failed, Err(af_desk_db::DbError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)
+        );
+        assert!(!partial_first.exists());
+        assert_eq!(fs::read(&collision_file).unwrap(), b"pre-existing-file");
+
+        let (body, mut dir_coll) = stage("collision-dir");
+        let partial_dir_first = dir_coll.files()[0].path.clone();
+        let collision_dir = dir_coll.files()[1].path.clone();
+        fs::create_dir(&collision_dir).unwrap();
+        fs::write(collision_dir.join("inside.txt"), b"keep-dir").unwrap();
+        let failed_dir = db.upsert_checked_bot_chat_turn_with_hook(
+            "writer",
+            &body,
+            None,
+            Ok(()),
+            |tx, owner| dir_coll.stage_bot_tx(tx, owner),
+        );
+        assert!(
+            matches!(failed_dir, Err(af_desk_db::DbError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)
+        );
+        assert!(!partial_dir_first.exists());
+        assert_eq!(
+            fs::read(collision_dir.join("inside.txt")).unwrap(),
+            b"keep-dir"
+        );
+
+        #[cfg(unix)]
+        {
+            let (body, mut sym_coll) = stage("collision-sym");
+            let partial_sym_first = sym_coll.files()[0].path.clone();
+            let collision_sym = sym_coll.files()[1].path.clone();
+            let outside = root.join("outside-target.txt");
+            fs::write(&outside, b"outside").unwrap();
+            std::os::unix::fs::symlink(&outside, &collision_sym).unwrap();
+            let failed_sym = db.upsert_checked_bot_chat_turn_with_hook(
+                "writer",
+                &body,
+                None,
+                Ok(()),
+                |tx, owner| sym_coll.stage_bot_tx(tx, owner),
+            );
+            assert!(
+                matches!(failed_sym, Err(af_desk_db::DbError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)
+            );
+            assert!(!partial_sym_first.exists());
+            assert!(fs::symlink_metadata(&collision_sym).unwrap().is_symlink());
+            assert_eq!(fs::read(&outside).unwrap(), b"outside");
+        }
+
+        let counts: (i64, i64, i64) = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT (SELECT count(*) FROM temp_blob),
+                            (SELECT count(*) FROM artifacts),
+                            (SELECT count(*) FROM blob_pin WHERE owner_id = 'conv-writer')",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(counts, (2, 2, 2));
+        assert_eq!(
+            fs::read_dir(root.join(BOT_STAGING_ROOT)).unwrap().count(),
+            0
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prevention_path_blocks_staged_file_tampering_symlink_and_directory_swap() {
+        let root = std::env::temp_dir().join(format!("af-rd952-tamper-{}", new_uuid()));
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open_in_memory(Some(&migrations)).unwrap();
+        let payload = json!({
+            "attachments": [{"name": "doc.txt", "mimeType": "text/plain", "dataBase64": encode_base64(b"original")}]
+        });
+
+        let (_, mut dir_tamper) = stage_bot_uploads(&root, "bot", "conv", &payload).unwrap();
+        db.with_write_tx(|tx| dir_tamper.stage_bot_tx(tx, "conv"))
+            .unwrap();
+        dir_tamper.mark_committed();
+        let staged_file = dir_tamper
+            .staged_request_dir
+            .as_ref()
+            .unwrap()
+            .join("blob-0");
+        let dest = dir_tamper.files()[0].path.clone();
+        fs::remove_file(&staged_file).unwrap();
+        fs::create_dir(&staged_file).unwrap();
+        assert_eq!(
+            dir_tamper.publish_committed().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(!dest.exists());
+
+        let (_, mut content_tamper) = stage_bot_uploads(&root, "bot", "conv", &payload).unwrap();
+        db.with_write_tx(|tx| content_tamper.stage_bot_tx(tx, "conv"))
+            .unwrap();
+        content_tamper.mark_committed();
+        let staged_file2 = content_tamper
+            .staged_request_dir
+            .as_ref()
+            .unwrap()
+            .join("blob-0");
+        let dest2 = content_tamper.files()[0].path.clone();
+        fs::remove_file(&staged_file2).unwrap();
+        fs::write(&staged_file2, b"tampered").unwrap();
+        assert_eq!(
+            content_tamper.publish_committed().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(!dest2.exists());
+
+        #[cfg(unix)]
+        {
+            let (_, mut sym_tamper) = stage_bot_uploads(&root, "bot", "conv", &payload).unwrap();
+            db.with_write_tx(|tx| sym_tamper.stage_bot_tx(tx, "conv"))
+                .unwrap();
+            sym_tamper.mark_committed();
+            let staged_file3 = sym_tamper
+                .staged_request_dir
+                .as_ref()
+                .unwrap()
+                .join("blob-0");
+            let dest3 = sym_tamper.files()[0].path.clone();
+            let decoy = root.join("decoy.txt");
+            fs::write(&decoy, b"original").unwrap();
+            fs::remove_file(&staged_file3).unwrap();
+            std::os::unix::fs::symlink(&decoy, &staged_file3).unwrap();
+            assert_eq!(
+                sym_tamper.publish_committed().unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+            assert!(!dest3.exists());
+        }
+
+        let (_, mut post_commit_race) = stage_bot_uploads(&root, "bot", "conv", &payload).unwrap();
+        db.with_write_tx(|tx| post_commit_race.stage_bot_tx(tx, "conv"))
+            .unwrap();
+        post_commit_race.mark_committed();
+        let race_dest = post_commit_race.files()[0].path.clone();
+        let race_req_dir = post_commit_race.staged_request_dir.clone().unwrap();
+        fs::create_dir_all(race_dest.parent().unwrap()).unwrap();
+        fs::create_dir(&race_dest).unwrap();
+        fs::write(race_dest.join("user.txt"), b"user-dir").unwrap();
+        assert_eq!(
+            post_commit_race.publish_committed().unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(race_dest.join("user.txt")).unwrap(), b"user-dir");
+        assert_eq!(fs::read(race_req_dir.join("blob-0")).unwrap(), b"original");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_path_restart_rolls_forward_committed_and_cleans_uncommitted_staging() {
+        let root = std::env::temp_dir().join(format!("af-rd952-rec-stage-{}", new_uuid()));
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open_in_memory(Some(&migrations)).unwrap();
+        let payload = json!({
+            "attachments": [{"name": "file.txt", "mimeType": "text/plain", "dataBase64": encode_base64(b"staged-body")}]
+        });
+
+        let (_, mut committed) = stage_bot_uploads(&root, "bot", "conv", &payload).unwrap();
+        db.with_write_tx(|tx| committed.stage_bot_tx(tx, "conv"))
+            .unwrap();
+        committed.mark_committed();
+        let committed_dest = committed.files()[0].path.clone();
+        drop(committed);
+        assert!(!committed_dest.exists());
+
+        let (_, mut uncommitted) = stage_bot_uploads(&root, "bot", "conv", &payload).unwrap();
+        let res = db.with_write_tx(|tx| {
+            uncommitted.stage_bot_tx(tx, "conv")?;
+            Err::<(), af_desk_db::DbError>(std::io::Error::other("crash before commit").into())
+        });
+        assert!(res.is_err());
+        let uncommitted_dest = uncommitted.files()[0].path.clone();
+        let uncommitted_req = uncommitted.staged_request_dir.clone().unwrap();
+        assert!(uncommitted_req.exists());
+        uncommitted.mark_committed();
+        drop(uncommitted);
+        fs::create_dir_all(uncommitted_dest.parent().unwrap()).unwrap();
+        fs::write(&uncommitted_dest, b"unrelated-owner-file").unwrap();
+
+        let (_, mut occupied) = stage_bot_uploads(&root, "bot", "conv", &payload).unwrap();
+        db.with_write_tx(|tx| occupied.stage_bot_tx(tx, "conv"))
+            .unwrap();
+        occupied.mark_committed();
+        let occupied_dest = occupied.files()[0].path.clone();
+        let occupied_req = occupied.staged_request_dir.clone().unwrap();
+        drop(occupied);
+        fs::write(&occupied_dest, b"newer-occupant").unwrap();
+
+        recover_bot_uploads(&db, &root).unwrap();
+
+        assert_eq!(fs::read(&committed_dest).unwrap(), b"staged-body");
+        assert_eq!(
+            fs::read(&uncommitted_dest).unwrap(),
+            b"unrelated-owner-file"
+        );
+        assert!(!uncommitted_req.exists());
+        assert_eq!(fs::read(&occupied_dest).unwrap(), b"newer-occupant");
+        assert_eq!(
+            fs::read(occupied_req.join("blob-0")).unwrap(),
+            b"staged-body"
+        );
+
+        fs::rename(&occupied_dest, root.join("moved-aside.txt")).unwrap();
+        recover_bot_uploads(&db, &root).unwrap();
+        assert_eq!(fs::read(&occupied_dest).unwrap(), b"staged-body");
+        assert!(!occupied_req.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_path_restores_quarantined_file_symlink_and_directory_without_overwriting_reoccupied_dest()
+     {
+        let root = std::env::temp_dir().join(format!("af-rd952-rec-quar-{}", new_uuid()));
+        fs::create_dir_all(&root).unwrap();
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open_in_memory(Some(&migrations)).unwrap();
+        let qroot = root.join(BOT_STAGING_ROOT).join(BOT_QUARANTINE_DIR);
+        fs::create_dir_all(&qroot).unwrap();
+        let dest_dir = root.join("chat-attachments/bots/bot/conv");
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let dir_q = qroot.join("q-dir");
+        fs::create_dir_all(dir_q.join("object/nested")).unwrap();
+        fs::write(dir_q.join("object/nested/keep.txt"), b"nested-secret").unwrap();
+        let dir_name = format!("{}-folder.txt", new_uuid());
+        let dir_dest = dest_dir.join(&dir_name);
+        write_json_atomic(
+            &dir_q,
+            STAGED_MANIFEST_NAME,
+            &QuarantineManifest {
+                version: 1,
+                bot_id: "bot".into(),
+                conversation_id: "conv".into(),
+                file_name: dir_name.clone(),
+                artifact_id: None,
+                expected_size: None,
+                expected_sha256: None,
+                expected_dev: None,
+                expected_ino: None,
+                payload_name: "object".into(),
+                restore_dir_dev: None,
+                restore_dir_ino: None,
+            },
+        )
+        .unwrap();
+
+        let file_q = qroot.join("q-file");
+        fs::create_dir_all(&file_q).unwrap();
+        fs::write(file_q.join("object"), b"original-file").unwrap();
+        let file_name = format!("{}-regular.txt", new_uuid());
+        let file_dest = dest_dir.join(&file_name);
+        write_json_atomic(
+            &file_q,
+            STAGED_MANIFEST_NAME,
+            &QuarantineManifest {
+                version: 1,
+                bot_id: "bot".into(),
+                conversation_id: "conv".into(),
+                file_name: file_name.clone(),
+                artifact_id: None,
+                expected_size: None,
+                expected_sha256: None,
+                expected_dev: None,
+                expected_ino: None,
+                payload_name: "object".into(),
+                restore_dir_dev: None,
+                restore_dir_ino: None,
+            },
+        )
+        .unwrap();
+
+        let free_q = qroot.join("q-free");
+        fs::create_dir_all(free_q.join("object/sub")).unwrap();
+        fs::write(free_q.join("object/sub/ok.txt"), b"immediate").unwrap();
+        let free_name = format!("{}-free.txt", new_uuid());
+        let free_dest = dest_dir.join(&free_name);
+        write_json_atomic(
+            &free_q,
+            STAGED_MANIFEST_NAME,
+            &QuarantineManifest {
+                version: 1,
+                bot_id: "bot".into(),
+                conversation_id: "conv".into(),
+                file_name: free_name,
+                artifact_id: None,
+                expected_size: None,
+                expected_sha256: None,
+                expected_dev: None,
+                expected_ino: None,
+                payload_name: "object".into(),
+                restore_dir_dev: None,
+                restore_dir_ino: None,
+            },
+        )
+        .unwrap();
+
+        fs::create_dir(&dir_dest).unwrap();
+        #[cfg(unix)]
+        let empty_dir_id = file_dev_ino(&fs::symlink_metadata(&dir_dest).unwrap());
+        fs::write(&file_dest, b"newer-file").unwrap();
+
+        recover_bot_uploads(&db, &root).unwrap();
+
+        assert_eq!(
+            fs::read(free_dest.join("sub/ok.txt")).unwrap(),
+            b"immediate"
+        );
+        assert!(!free_q.exists());
+        assert!(fs::symlink_metadata(&dir_dest).unwrap().is_dir());
+        assert_eq!(fs::read_dir(&dir_dest).unwrap().count(), 0);
+        #[cfg(unix)]
+        assert_eq!(
+            file_dev_ino(&fs::symlink_metadata(&dir_dest).unwrap()),
+            empty_dir_id
+        );
+        assert_eq!(
+            fs::read(dir_q.join("object/nested/keep.txt")).unwrap(),
+            b"nested-secret"
+        );
+        assert_eq!(fs::read(&file_dest).unwrap(), b"newer-file");
+        assert_eq!(fs::read(file_q.join("object")).unwrap(), b"original-file");
+
+        fs::remove_dir(&dir_dest).unwrap();
+        fs::rename(&file_dest, root.join("kept-newer.txt")).unwrap();
+        recover_bot_uploads(&db, &root).unwrap();
+
+        assert_eq!(
+            fs::read(dir_dest.join("nested/keep.txt")).unwrap(),
+            b"nested-secret"
+        );
+        assert!(!dir_q.exists());
+        assert_eq!(fs::read(&file_dest).unwrap(), b"original-file");
+        assert!(!file_q.exists());
+
+        #[cfg(unix)]
+        {
+            let sym_q = qroot.join("q-sym");
+            fs::create_dir_all(&sym_q).unwrap();
+            let sym_target = root.join("sym-target.txt");
+            fs::write(&sym_target, b"target").unwrap();
+            std::os::unix::fs::symlink(&sym_target, sym_q.join("object")).unwrap();
+            let sym_name = format!("{}-link.txt", new_uuid());
+            let sym_dest = dest_dir.join(&sym_name);
+            write_json_atomic(
+                &sym_q,
+                STAGED_MANIFEST_NAME,
+                &QuarantineManifest {
+                    version: 1,
+                    bot_id: "bot".into(),
+                    conversation_id: "conv".into(),
+                    file_name: sym_name,
+                    artifact_id: None,
+                    expected_size: None,
+                    expected_sha256: None,
+                    expected_dev: None,
+                    expected_ino: None,
+                    payload_name: "object".into(),
+                    restore_dir_dev: None,
+                    restore_dir_ino: None,
+                },
+            )
+            .unwrap();
+            fs::write(&sym_dest, b"occupant").unwrap();
+            recover_bot_uploads(&db, &root).unwrap();
+            assert_eq!(fs::read(&sym_dest).unwrap(), b"occupant");
+            assert!(
+                fs::symlink_metadata(sym_q.join("object"))
+                    .unwrap()
+                    .is_symlink()
+            );
+            fs::remove_file(&sym_dest).unwrap();
+            recover_bot_uploads(&db, &root).unwrap();
+            assert!(fs::symlink_metadata(&sym_dest).unwrap().is_symlink());
+            assert_eq!(fs::read_link(&sym_dest).unwrap(), sym_target);
+            assert!(!sym_q.exists());
+
+            let resume_q = qroot.join("q-resume");
+            fs::create_dir_all(resume_q.join("object")).unwrap();
+            fs::write(resume_q.join("object/part2.txt"), b"second-part").unwrap();
+            let resume_name = format!("{}-resume.txt", new_uuid());
+            let resume_dest = dest_dir.join(&resume_name);
+            fs::create_dir(&resume_dest).unwrap();
+            fs::write(resume_dest.join("part1.txt"), b"first-part").unwrap();
+            let (rdev, rino) = file_dev_ino(&fs::symlink_metadata(&resume_dest).unwrap());
+            write_json_atomic(
+                &resume_q,
+                STAGED_MANIFEST_NAME,
+                &QuarantineManifest {
+                    version: 1,
+                    bot_id: "bot".into(),
+                    conversation_id: "conv".into(),
+                    file_name: resume_name,
+                    artifact_id: None,
+                    expected_size: None,
+                    expected_sha256: None,
+                    expected_dev: None,
+                    expected_ino: None,
+                    payload_name: "object".into(),
+                    restore_dir_dev: Some(rdev),
+                    restore_dir_ino: Some(rino),
+                },
+            )
+            .unwrap();
+            recover_bot_uploads(&db, &root).unwrap();
+            assert_eq!(
+                fs::read(resume_dest.join("part1.txt")).unwrap(),
+                b"first-part"
+            );
+            assert_eq!(
+                fs::read(resume_dest.join("part2.txt")).unwrap(),
+                b"second-part"
+            );
+            assert!(!resume_q.exists());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_path_legacy_retire_directory_restores_losslessly_on_restart() {
+        let root = std::env::temp_dir().join(format!("af-rd952-legacy-{}", new_uuid()));
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open_in_memory(Some(&migrations)).unwrap();
+        let legacy_dir = root.join(BOT_LEGACY_PENDING);
+        let dest_dir = root.join("chat-attachments/bots/bot/conv");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let id = new_uuid();
+        let file_name = format!("{id}-dir.txt");
+        let marker = legacy_dir.join(format!("bot.conv.{file_name}"));
+        fs::write(&marker, b"original-staged").unwrap();
+        let scope = legacy_dir.join(format!(".retire-{id}"));
+        fs::create_dir_all(scope.join("file/inner")).unwrap();
+        fs::write(scope.join("file/inner/user.txt"), b"displaced-dir-data").unwrap();
+        let dest = dest_dir.join(&file_name);
+
+        fs::write(&dest, b"reoccupied-by-user").unwrap();
+        recover_bot_uploads(&db, &root).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"reoccupied-by-user");
+        assert_eq!(
+            fs::read(scope.join("file/inner/user.txt")).unwrap(),
+            b"displaced-dir-data"
+        );
+        assert!(marker.exists());
+
+        fs::rename(&dest, root.join("saved-reoccupied.txt")).unwrap();
+        recover_bot_uploads(&db, &root).unwrap();
+        assert_eq!(
+            fs::read(dest.join("inner/user.txt")).unwrap(),
+            b"displaced-dir-data"
+        );
+        assert!(!scope.exists());
+        assert!(!marker.exists());
 
         let _ = fs::remove_dir_all(&root);
     }
