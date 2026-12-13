@@ -330,19 +330,51 @@ async fn check_transcript_windows(port: u16, db: &af_desk_db::DeskDb) {
     db.with_conn(|conn| {
         conn.execute_batch(r#"
             INSERT INTO threads (session_id,id,parent_thread_id,parent_item_id,created_at)
-            VALUES ('s1','child','th1','it1','now'),('s1','nested','child',NULL,'now');
+            VALUES ('s1','child','th1','it1','now'),
+                   ('s1','nested','child','stale-parent','now'),
+                   ('s1','cyc-a','cyc-b','cyc-b-it','now'),
+                   ('s1','cyc-b','cyc-a','cyc-a-it','now'),
+                   ('s1','cyc-self',NULL,'cyc-self-it','now');
             INSERT INTO turns (session_id,id,thread_id,status,started_at)
             SELECT 's1','tu2','th1',status,started_at FROM turns WHERE session_id='s1' AND id='tu1';
             INSERT INTO turns (session_id,id,thread_id,status,started_at)
             VALUES ('s1','tu3','th1','completed','2026-11-28T00:01:03Z'),
-                   ('s1','child-turn','child','completed','now'),('s1','nested-turn','nested','completed','now');
+                   ('s1','child-turn','child','completed','now'),
+                   ('s1','nested-turn','nested','completed','now'),
+                   ('s1','cyc-a-turn','cyc-a','completed','now'),
+                   ('s1','cyc-b-turn','cyc-b','completed','now'),
+                   ('s1','cyc-self-turn','cyc-self','completed','now');
             INSERT INTO items(session_id,id,thread_id,turn_id,position,kind,status,data,created_at,updated_at)
             VALUES ('s1','bridge','child','child-turn',0,'subagent','completed','{"id":"bridge","kind":"subagent","childThreadId":"nested"}','now','now'),
-                   ('s1','deep','nested','nested-turn',0,'agent_message','completed','{"id":"deep","kind":"agent_message"}','now','now'),
-                   ('s1','latest','th1','tu3',50,'agent_message','completed','{"id":"latest","kind":"agent_message"}','now','now');
+                   ('s1','deep','nested','nested-turn',0,'assistant_message','completed','{"id":"deep","kind":"assistant_message","text":"deep-match-988"}','now','now'),
+                   ('s1','repeat','th1','tu3',51,'subagent','completed','{"id":"repeat","kind":"subagent","childThreadId":"child"}','now','now'),
+                   ('s1','latest','th1','tu3',50,'agent_message','completed','{"id":"latest","kind":"agent_message"}','now','now'),
+                   ('s1','cyc-a-it','cyc-a','cyc-a-turn',0,'assistant_message','completed','{"id":"cyc-a-it","kind":"assistant_message","text":"cyc-match-988"}','now','now'),
+                   ('s1','cyc-b-it','cyc-b','cyc-b-turn',0,'assistant_message','completed','{"id":"cyc-b-it","kind":"assistant_message"}','now','now'),
+                   ('s1','cyc-self-it','cyc-self','cyc-self-turn',0,'assistant_message','completed','{"id":"cyc-self-it","kind":"assistant_message"}','now','now');
         "#)?;
         Ok(())
     }).expect("seed transcript windows");
+    let (status, _, body) = send_get(
+        port,
+        "/api/search/transcripts?q=deep-match-988&includeArchived=true",
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let hits = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+    assert_eq!(hits["hits"][0]["itemId"], "deep");
+    assert_eq!(hits["hits"][0]["anchorItemId"], "it1");
+    let (status, _, body) = send_get(
+        port,
+        "/api/search/transcripts?q=cyc-match-988&includeArchived=true",
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cyc_hits = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+    assert_eq!(cyc_hits["hits"][0]["itemId"], "cyc-a-it");
+    assert_eq!(cyc_hits["hits"][0]["anchorItemId"], "cyc-a-it");
     let snapshot = |sid: &'static str, query: &'static str| async move {
         let path = format!("/api/sessions/{sid}/snapshot?turns=1{query}");
         let (status, _, body) = send_get(port, &path, true).await;
@@ -358,7 +390,17 @@ async fn check_transcript_windows(port: u16, db: &af_desk_db::DeskDb) {
         assert_eq!(page["hasMoreTurns"], true);
         assert_eq!(page["turns"].as_array().unwrap().len(), 1);
         assert_eq!(page["items"][0]["item"]["id"], "latest");
+        assert_eq!(page["threads"].as_array().unwrap().len(), 1);
+        assert_eq!(page["threads"][0]["id"], "th1");
+        assert_eq!(page["items"].as_array().unwrap().len(), 2);
         let focus = &page["focused"];
+        let focus_threads: Vec<&str> = focus["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert_eq!(focus_threads, vec!["th1", "child", "nested"]);
         assert_eq!(focus["turns"].as_array().unwrap().len(), 3);
         assert_eq!(focus["turns"][0]["id"], "tu1");
         assert!(
@@ -373,9 +415,34 @@ async fn check_transcript_windows(port: u16, db: &af_desk_db::DeskDb) {
         ("s1", "&item=latest"),
         ("s2", "&item=deep"),
         ("s1", "&item=missing"),
+        ("s1", "&item=cyc-a-it"),
+        ("s1", "&item=cyc-self-it"),
     ] {
-        assert!(snapshot(session, q).await.get("focused").is_none());
+        let snap = snapshot(session, q).await;
+        assert!(snap.get("focused").is_none());
+        assert!(
+            !snap["threads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["id"].as_str().is_some_and(|id| id.starts_with("cyc-")))
+        );
     }
+    let (status, _, body) =
+        send_get(port, "/api/sessions/s1/snapshot?turns=3&item=deep", true).await;
+    assert_eq!(status, StatusCode::OK);
+    let full_window = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+    assert_eq!(full_window["hasMoreTurns"], false);
+    assert_eq!(full_window["earlierTurns"], 0);
+    assert!(full_window.get("focused").is_none());
+    let (status, _, body) =
+        send_get(port, "/api/sessions/s1/snapshot?turns=2&before=tu3", true).await;
+    assert_eq!(status, StatusCode::OK);
+    let exact_prev = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+    assert_eq!(exact_prev["hasMoreTurns"], false);
+    assert_eq!(exact_prev["earlierTurns"], 0);
+    assert_eq!(exact_prev["turns"][0]["id"], "tu1");
+    assert_eq!(exact_prev["turns"][1]["id"], "tu2");
     let second = snapshot("s1", "&before=tu3").await;
     assert_eq!(second["turns"][0]["id"], "tu2");
     assert_eq!(second["earlierTurns"], 1);
@@ -386,6 +453,12 @@ async fn check_transcript_windows(port: u16, db: &af_desk_db::DeskDb) {
         snapshot("s1", "&before=tu1").await["turns"],
         serde_json::json!([])
     );
+    assert_eq!(
+        send_get(port, "/api/sessions/s2/snapshot?turns=1&before=tu2", true)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
     for q in [
         "turns=-1",
         "turns=0",
@@ -393,6 +466,10 @@ async fn check_transcript_windows(port: u16, db: &af_desk_db::DeskDb) {
         "turns=x",
         "before=tu2",
         "item=deep",
+        "turns=1&before=",
+        "turns=1&item=",
+        "turns=1&before=%20",
+        "turns=1&item=%20",
         "turns=1&item=deep&before=tu2",
         "turns=1&before=child-turn",
         "turns=1&before=missing",
