@@ -3620,7 +3620,7 @@ html[data-theme="dark"] {
   }
   .request-heading > span {
     margin: 0 auto 15px;
-    border-radius: var(--r-md);
+    border-radius: 12px;
   }
 
   .request-heading h2 {
@@ -3648,8 +3648,8 @@ html[data-theme="dark"] {
     padding: 17px 18px;
     color: var(--fg);
     border: 1px solid var(--line);
-    border-radius: var(--r-xl);
-    background: var(--s1);
+    border-radius: 17px;
+    background: color-mix(in srgb, var(--s1) 78%, var(--paper));
     font-size: 15px;
     font-weight: 515;
     line-height: 1.5;
@@ -3662,7 +3662,8 @@ html[data-theme="dark"] {
   }
 
   .request-example:hover:not(:disabled) {
-    border-color: var(--e810-accent);
+    background: var(--s1);
+    border-color: color-mix(in srgb, var(--e810-accent) 65%, var(--line));
   }
   .request-example:focus-visible {
     outline: 2px solid var(--ring);
@@ -3672,6 +3673,7 @@ html[data-theme="dark"] {
     opacity: 0.5;
     cursor: not-allowed;
   }
+
   .request-example > span:last-child {
     max-width: min(20ch, 100%);
   }
@@ -3686,7 +3688,7 @@ html[data-theme="dark"] {
     background: color-mix(in srgb, currentColor 12%, transparent);
   }
   .request-example:nth-child(2) > span:first-child {
-    color: var(--running);
+    color: light-dark(#245eaa, #93baf9);
   }
   .request-example:nth-child(3) > span:first-child {
     color: var(--good);

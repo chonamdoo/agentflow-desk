@@ -296,7 +296,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     fireEvent.click(runCard);
     fireEvent.click(runCard);
 
-    const expectedPrompt = getStarterCopy("ko").examples[0]?.prompt ?? "";
+    const expectedPrompt = "폴더별 역할과 처음 읽을 파일 세 개를 순서대로 알려 줘.";
     const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
     expect(box.value).toBe(expectedPrompt);
     expect(box.selectionStart).toBe(expectedPrompt.length);

@@ -17,11 +17,27 @@ export function RequestExample({
   className,
   children,
   ...props
-}: ComponentPropsWithoutRef<"button"> & { icon: LucideIcon }) {
+}: ComponentPropsWithoutRef<"button"> & { icon: LucideIcon | string }) {
   return (
     <button type="button" className={cn("request-example", className)} {...props}>
       <span aria-hidden="true">
-        <Icon size={18} strokeWidth={1.8} />
+        {typeof Icon === "string" ? (
+          <svg
+            aria-hidden="true"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            fill="none"
+          >
+            <path d={Icon} />
+          </svg>
+        ) : (
+          <Icon size={18} strokeWidth={1.8} />
+        )}
       </span>
       <span>{children}</span>
     </button>

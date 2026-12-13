@@ -5,10 +5,7 @@ import {
   BookOpen,
   ChevronDown,
   ChevronUp,
-  ClipboardCheck,
   EyeOff,
-  FileDiff,
-  Folder,
   Lock,
   RotateCcw,
   Sparkles,
@@ -36,6 +33,7 @@ import {
   isSameStarterPrompt,
   resolveStarterIssueNoticeKind,
   type StarterBlockKind,
+  type StarterExampleId,
   type StarterUndoSnapshot,
   shouldAutoCollapseStarters,
 } from "@/lib/new-session-starters";
@@ -43,6 +41,13 @@ import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
+
+const exampleIcons: Record<StarterExampleId, string> = {
+  project_structure: "M4 5h16v14H4zM4 10h16M9 10v9",
+  recent_changes:
+    "M6 4v12m0 0a3 3 0 1 0 .1 0M6 8a3 3 0 1 0 -.1 0M13 5h2a4 4 0 0 1 4 4v7m0 0a3 3 0 1 0 .1 0M15 2l-3 3 3 3",
+  release_checks: "M9 6h11M9 12h11M9 18h11M3 5l1 1 2-2M3 11l1 1 2-2M3 17l1 1 2-2",
+};
 
 interface PendingDraftChoice {
   readonly projectId: string;
@@ -440,18 +445,12 @@ export function NewSessionStarters({
                 <RequestExample
                   key={example.id}
                   data-testid={`starter-card-${example.id}`}
-                  icon={
-                    example.id === "project_structure"
-                      ? Folder
-                      : example.id === "recent_changes"
-                        ? FileDiff
-                        : ClipboardCheck
-                  }
+                  icon={exampleIcons[example.id]}
                   disabled={!canFillDraft}
                   onClick={() => requestStarterFill(example.prompt)}
                   className={cn(!mobileExpanded && index >= 2 && "hidden sm:flex")}
                 >
-                  {example.prompt}
+                  {example.title}
                 </RequestExample>
               ))}
             </fieldset>
