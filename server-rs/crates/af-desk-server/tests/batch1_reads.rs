@@ -346,6 +346,30 @@ async fn check_search_scope(port: u16, db: &af_desk_db::DeskDb) {
         assert_eq!(status, StatusCode::OK);
         serde_json::from_slice::<Value>(&body).expect("search response")
     };
+    db.update_session("s1", &serde_json::json!({"title":"renamed"}))
+        .expect("rename");
+    db.with_conn(|conn| {
+        conn.execute("UPDATE projects SET pinned=1 WHERE id='p1'", [])?;
+        Ok(())
+    })
+    .expect("pin");
+    let (status, _, body) = send_get(port, "/api/snapshot", true).await;
+    assert_eq!(status, StatusCode::OK);
+    let snapshot: Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        snapshot["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "p1" && p["pinned"] == true)
+    );
+    assert!(
+        snapshot["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "s1" && s["title"] == "renamed")
+    );
     let all = search(String::new()).await;
     assert_eq!(all["hits"].as_array().unwrap().len(), 20);
     assert_eq!(all["hits"][0]["sessionId"], "s2");
@@ -364,18 +388,11 @@ async fn check_search_scope(port: u16, db: &af_desk_db::DeskDb) {
         search("&sessionId=s2&includeArchived=false".into()).await["hits"],
         serde_json::json!([])
     );
-    db.with_conn(|conn| {
-        conn.execute_batch(
-            "UPDATE sessions SET title='renamed', archived_at=updated_at WHERE id='s1';
-                            UPDATE sessions SET archived_at=NULL WHERE id='s2';
-                            UPDATE projects SET pinned=1 WHERE id='p1';",
-        )?;
-        Ok(())
-    })
-    .expect("rename, archive and restore");
+    db.set_session_archived("s1", true).expect("archive");
+    db.set_session_archived("s2", false).expect("restore");
     let mut page = search(next).await;
     let mut seen = Vec::new();
-    loop {
+    for _ in 0..5 {
         for hit in page["hits"].as_array().unwrap() {
             assert_eq!(hit["sessionId"], "s2");
             seen.push(hit["itemId"].as_str().unwrap().to_owned());
@@ -383,9 +400,9 @@ async fn check_search_scope(port: u16, db: &af_desk_db::DeskDb) {
         let Some(cursor) = page["nextCursor"].as_str() else {
             break;
         };
-        assert!(seen.len() <= 9);
         page = search(format!("{filter}&cursor={cursor}")).await;
     }
+    assert_eq!(page["nextCursor"], Value::Null);
     assert_eq!(
         seen,
         (1..=9)
@@ -393,7 +410,32 @@ async fn check_search_scope(port: u16, db: &af_desk_db::DeskDb) {
             .map(|n| format!("hit{}", 2 * n))
             .collect::<Vec<_>>()
     );
-    assert_eq!(search(filter.into()).await["hits"][0]["itemId"], "hit22");
+    let restored = search("&includeArchived=false".into()).await;
+    assert_eq!(
+        restored["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["itemId"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        (1..=11)
+            .rev()
+            .map(|n| format!("hit{}", 2 * n))
+            .collect::<Vec<_>>()
+    );
+    db.with_conn(|conn| {
+        conn.execute("DELETE FROM items WHERE session_id='s2' AND id='hit22'", [])?;
+        Ok(())
+    })
+    .expect("remove latest hit");
+    assert_eq!(search(filter.into()).await["hits"][0]["itemId"], "hit20");
+    let (status, _, _) = send_get(
+        port,
+        &format!("/api/search/transcripts?q={}a", "+".repeat(10_000)),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     for invalid in [
         "cursor=",
         "cursor=-1",

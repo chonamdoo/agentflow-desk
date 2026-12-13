@@ -111,7 +111,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         }
         let Some(query_text) = q
             .remove("q")
-            .filter(|s| (1..=200).contains(&s.trim().chars().count()))
+            .filter(|s| !s.trim().is_empty() && s.chars().count() <= 200)
         else {
             return bad_request("Expected 1 to 200 characters in q");
         };
@@ -156,7 +156,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 role: q.get("role").map(String::as_str),
                 exclude_archived,
             };
-            db.search_transcripts(&query_text, scope, limit, cursor)
+            db.search_transcripts(query_text.trim(), scope, limit, cursor)
         })
         .await;
         return Some(match res {
