@@ -2588,6 +2588,18 @@ async fn handle_rooms_route(
     let room_id = rid.to_string();
     match action {
         "messages" => {
+            if let Some(resp) = crate::conversation_recall::maybe_reject_room_quote_promotion(
+                ctx.db,
+                ctx.actor,
+                &room_id,
+                &body,
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+            .await
+            {
+                return Some(resp);
+            }
             let mut body = body;
             let Some(sender) = room_sender(ctx, &room_id) else {
                 return Some(ctx.err(

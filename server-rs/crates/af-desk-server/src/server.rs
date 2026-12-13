@@ -3747,6 +3747,7 @@ async fn dispatch_authenticated(
         }
         let batch1_ctx = Batch1Context {
             grant: crate::policy_shadow::elevation_grant_for_actor(&actor),
+            actor: &actor,
             db,
             af_attach: Some(state.af_attach_read_view()),
             data_dir,
