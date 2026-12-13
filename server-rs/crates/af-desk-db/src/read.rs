@@ -46,6 +46,27 @@ fn parse_json_req(raw: String, fallback: Value) -> Value {
     serde_json::from_str(&raw).unwrap_or(fallback)
 }
 
+fn parse_started_by(raw: String) -> Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return json!({ "kind": "user" });
+    }
+    let parsed = serde_json::from_str::<Value>(trimmed)
+        .unwrap_or_else(|_| Value::String(trimmed.to_string()));
+    crate::write_sessions::normalize_started_by_value(&parsed)
+}
+
+fn parse_forked_from(raw: Option<String>) -> Option<Value> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(trimmed)
+        .unwrap_or_else(|_| Value::String(trimmed.to_string()));
+    crate::write_sessions::normalize_forked_from_value(&parsed)
+}
+
 pub(crate) fn row_to_project(row: &Row<'_>) -> rusqlite::Result<ProjectRecord> {
     let kind: String = row.get(1)?;
     let github = parse_json_opt(row.get(20)?);
@@ -153,7 +174,7 @@ pub(crate) fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
         project_id: row.get(1)?,
         role: row.get(2)?,
         parent_session_id: row.get(3)?,
-        started_by: parse_json_req(row.get(4)?, json!({})),
+        started_by: parse_started_by(row.get(4)?),
         purpose: row.get(5)?,
         work_key: row.get(6)?,
         scope: parse_json_req(row.get(7)?, json!({})),
@@ -182,7 +203,7 @@ pub(crate) fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
         ended_at: row.get(30)?,
         archived_at: row.get(31)?,
         worktree_removed_at: row.get(32)?,
-        forked_from: parse_json_opt(row.get(33)?),
+        forked_from: parse_forked_from(row.get(33)?),
         af_run: col_af_run,
         af_task: col_af_task,
         af_attempt: col_af_attempt,
@@ -1080,7 +1101,7 @@ impl DeskDb {
                     project_id: r.get(2)?,
                     status: r.get(3)?,
                     triggered_by: r.get(4)?,
-                    started_by: parse_json_req(r.get(5)?, json!({})),
+                    started_by: parse_started_by(r.get(5)?),
                     purpose: r.get(6)?,
                     work_key: r.get(7)?,
                     scope: parse_json_req(r.get(8)?, json!({})),
