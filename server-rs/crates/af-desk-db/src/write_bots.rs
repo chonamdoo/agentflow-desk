@@ -3912,6 +3912,23 @@ impl DeskDb {
         initial_assistant_content: Option<&str>,
         new_turn_admission: Result<(), DbError>,
     ) -> Result<Value, DbError> {
+        self.upsert_checked_bot_chat_turn_with_hook(
+            bot_id,
+            body,
+            initial_assistant_content,
+            new_turn_admission,
+            |_, _| Ok(()),
+        )
+    }
+
+    pub fn upsert_checked_bot_chat_turn_with_hook(
+        &self,
+        bot_id: &str,
+        body: &Value,
+        initial_assistant_content: Option<&str>,
+        new_turn_admission: Result<(), DbError>,
+        on_accept: impl FnOnce(&Connection, &str) -> Result<(), DbError>,
+    ) -> Result<Value, DbError> {
         let bot = self.get_bot(bot_id)?;
         let bid = bot
             .get("botId")
@@ -4038,6 +4055,7 @@ impl DeskDb {
                 {
                     observe_first_chat_on_conn(tx, &bid, now)?;
                 }
+                on_accept(tx, &conv_id)?;
                 Ok(build_bot_chat_turn_payload(BotChatTurnPayloadSpec {
                     bot_id: &bid,
                     conversation_id: &conv_id,
@@ -8281,9 +8299,18 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn persist_host_controlled_chat_turn(
         &self,
         input: HostChatTurnInput<'_>,
+    ) -> Result<Value, DbError> {
+        self.persist_host_controlled_chat_turn_with_hook(input, |_, _| Ok(()))
+    }
+
+    pub fn persist_host_controlled_chat_turn_with_hook(
+        &self,
+        input: HostChatTurnInput<'_>,
+        on_accept: impl FnOnce(&Connection, &str) -> Result<(), DbError>,
     ) -> Result<Value, DbError> {
         let bot = self.get_bot(input.bot_id)?;
         let bid = bot
@@ -8326,14 +8353,20 @@ impl DeskDb {
                 {
                     return Ok(dup_payload);
                 }
-                upsert_bot_conversation_with_floor_on_conn(
+                let changed = upsert_bot_conversation_with_floor_on_conn(
                     tx,
                     conversation_id,
                     &bid,
                     title,
                     now,
-                    false,
+                    true,
                 )?;
+                if changed == 0 {
+                    return Err(DbError::Conflict {
+                        code: "bot_conversation_mismatch",
+                        message: "Conversation belongs to a different bot".to_string(),
+                    });
+                }
                 let next_seq: i64 = tx.query_row(
                     "SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_chat_messages WHERE conversation_id = ?1",
                     [conversation_id],
@@ -8375,6 +8408,7 @@ impl DeskDb {
                     "bot.chat.message",
                     &json!({ "botId": bid, "conversationId": conversation_id, "messageId": user_mid }),
                 )?;
+                on_accept(tx, conversation_id)?;
                 Ok(build_bot_chat_turn_payload(BotChatTurnPayloadSpec {
                     bot_id: &bid,
                     conversation_id,
