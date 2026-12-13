@@ -388,9 +388,9 @@ impl SearchGenState {
                 self.auth_state = SearchAuthState::Revoked {
                     at_gen: response_gen,
                 };
-                self.active_query_gen = None;
-                self.active_cursor = None;
                 if is_active {
+                    self.active_query_gen = None;
+                    self.active_cursor = None;
                     SearchResponseDecision::AdoptQueryError(SearchErrorKind::AuthRevoked)
                 } else {
                     SearchResponseDecision::ApplyAuthRevokedOnly
@@ -400,7 +400,11 @@ impl SearchGenState {
                 if is_active {
                     self.active_query_gen = None;
                     self.active_cursor = None;
-                    SearchResponseDecision::AdoptQueryError(kind)
+                    if self.is_auth_revoked() {
+                        SearchResponseDecision::Ignore
+                    } else {
+                        SearchResponseDecision::AdoptQueryError(kind)
+                    }
                 } else {
                     SearchResponseDecision::Ignore
                 }
@@ -549,6 +553,7 @@ pub struct GlobalSearchModal {
     loading: bool,
     loading_more: bool,
     error: Option<String>,
+    #[cfg(any(test, feature = "test-support"))]
     error_kind: Option<SearchErrorKind>,
     selected_index: usize,
     gen_state: SearchGenState,
@@ -582,6 +587,7 @@ impl GlobalSearchModal {
             loading: false,
             loading_more: false,
             error: None,
+            #[cfg(any(test, feature = "test-support"))]
             error_kind: None,
             selected_index: 0,
             gen_state: SearchGenState::new(),
@@ -600,7 +606,7 @@ impl GlobalSearchModal {
         cx: &mut Context<Self>,
     ) {
         self.leave_directory();
-        self.invalidate_results();
+        self.clear_search_state();
         self.directory = Some(Directory {
             title,
             matches: (0..entries.len()).collect(),
@@ -710,6 +716,7 @@ impl GlobalSearchModal {
         if self.project_filter != project_id {
             self.project_filter = project_id;
             self.trigger_search(None, false, cx);
+            cx.notify();
         }
     }
 
@@ -746,7 +753,16 @@ impl GlobalSearchModal {
         Some(directory)
     }
 
-    fn clear_search_state(&mut self, preserve_auth_revoked: bool) {
+    fn set_error_kind(&mut self, kind: Option<SearchErrorKind>) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.error_kind = kind;
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = kind;
+    }
+
+    fn clear_search_state(&mut self) {
         self.debounce_task = None;
         self.gen_state.cancel_active_query();
         self.hits.clear();
@@ -755,17 +771,18 @@ impl GlobalSearchModal {
         self.next_cursor = None;
         self.loading = false;
         self.loading_more = false;
-        if !(preserve_auth_revoked && self.gen_state.is_auth_revoked()) {
+        if self.gen_state.is_auth_revoked() {
+            self.set_error_kind(Some(SearchErrorKind::AuthRevoked));
+            if self.error.is_none() {
+                self.error = Some(auth_revoked_search_error_message().to_string());
+            }
+        } else {
             self.error = None;
-            self.error_kind = None;
+            self.set_error_kind(None);
         }
         self.selected_index = 0;
         self.kind_filter = None;
         self.scroll_handle.set_offset(Point::default());
-    }
-
-    fn invalidate_results(&mut self) {
-        self.clear_search_state(false);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -774,11 +791,11 @@ impl GlobalSearchModal {
             return;
         }
         if self.gen_state.is_auth_revoked() {
-            self.clear_search_state(true);
+            self.clear_search_state();
             cx.notify();
             return;
         }
-        self.clear_search_state(false);
+        self.clear_search_state();
         self.error_kind = Some(SearchErrorKind::Offline);
         self.error = Some(offline_search_error_message().to_string());
         cx.notify();
@@ -806,7 +823,7 @@ impl GlobalSearchModal {
     pub fn reset_connection(&mut self, cx: &mut Context<Self>) {
         self.leave_directory();
         self.gen_state.reset_connection();
-        self.clear_search_state(false);
+        self.clear_search_state();
         self.query_buffer.clear();
         self.projects.clear();
         self.sessions.clear();
@@ -818,7 +835,7 @@ impl GlobalSearchModal {
 
     pub fn close_search(&mut self) {
         self.leave_directory();
-        self.clear_search_state(true);
+        self.clear_search_state();
     }
 
     fn choose_entry(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -906,14 +923,14 @@ impl GlobalSearchModal {
         self.sessions = sessions;
         let mut invalidated = false;
         if removed_session || archived_changed {
-            self.clear_search_state(true);
+            self.clear_search_state();
             invalidated = true;
         }
         if let Some(pid) = self.project_filter.as_deref()
             && !self.projects.iter().any(|p| p.id == pid)
         {
             self.project_filter = None;
-            self.clear_search_state(true);
+            self.clear_search_state();
             invalidated = true;
         }
         if invalidated && had_active_search && can_submit_search_query(self.query_buffer.text()) {
@@ -924,9 +941,14 @@ impl GlobalSearchModal {
     }
 
     pub fn open_and_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.gen_state.is_auth_revoked() {
+        if self.gen_state.is_auth_revoked() {
+            self.set_error_kind(Some(SearchErrorKind::AuthRevoked));
+            if self.error.is_none() {
+                self.error = Some(auth_revoked_search_error_message().to_string());
+            }
+        } else {
             self.error = None;
-            self.error_kind = None;
+            self.set_error_kind(None);
         }
         self.selected_index = 0;
         self.focus_handle.focus(window);
@@ -951,7 +973,7 @@ impl GlobalSearchModal {
                     self.loading = false;
                     self.loading_more = false;
                     self.error = None;
-                    self.error_kind = None;
+                    self.set_error_kind(None);
                     self.executed_query = resp.query;
                     let added_new_items = if append {
                         let mut added = 0usize;
@@ -984,7 +1006,7 @@ impl GlobalSearchModal {
                     recovered_from_revoked: true,
                 } => {
                     self.error = None;
-                    self.error_kind = None;
+                    self.set_error_kind(None);
                     cx.notify();
                 }
                 SearchResponseDecision::RecordAuthOkOnly {
@@ -1007,7 +1029,7 @@ impl GlobalSearchModal {
                         self.selected_index = 0;
                         self.kind_filter = None;
                         self.scroll_handle.set_offset(Point::default());
-                        self.error_kind = Some(applied_kind);
+                        self.set_error_kind(Some(applied_kind));
                         self.error = Some(message);
                         cx.notify();
                     }
@@ -1021,7 +1043,7 @@ impl GlobalSearchModal {
                         self.selected_index = 0;
                         self.kind_filter = None;
                         self.scroll_handle.set_offset(Point::default());
-                        self.error_kind = Some(SearchErrorKind::AuthRevoked);
+                        self.set_error_kind(Some(SearchErrorKind::AuthRevoked));
                         self.error = Some(message);
                         cx.notify();
                     }
@@ -1039,7 +1061,7 @@ impl GlobalSearchModal {
             cx.notify();
             return;
         }
-        self.clear_search_state(true);
+        self.clear_search_state();
         if self.gen_state.is_auth_revoked() || !can_submit_search_query(self.query_buffer.text()) {
             cx.notify();
             return;
@@ -1088,7 +1110,7 @@ impl GlobalSearchModal {
             self.scroll_handle.set_offset(Point::default());
         }
         self.error = None;
-        self.error_kind = None;
+        self.set_error_kind(None);
         let query = ServerTranscriptSearchQuery {
             q,
             project_id: self.project_filter.clone(),
@@ -2912,25 +2934,58 @@ mod tests {
     }
 
     #[test]
-    fn out_of_order_older_401_recovers_when_newer_same_epoch_request_succeeds() {
+    fn out_of_order_older_401_adopts_active_newer_ok_and_blocks_offline_overwrite() {
         let mut state = SearchGenState::new();
         let req1 = state.begin_query();
-        let req2 = state.begin_query();
+        let req2 = state.begin_query_with_cursor(Some("cursor-50".to_string()));
 
         assert_eq!(
             state.on_response(req1, Err(SearchErrorKind::AuthRevoked)),
             SearchResponseDecision::ApplyAuthRevokedOnly
         );
         assert_eq!(state.auth_state(), SearchAuthState::Revoked { at_gen: 1 });
+        assert_eq!(state.active_query_gen(), Some(2));
+        assert_eq!(state.active_cursor(), Some("cursor-50"));
 
         assert_eq!(
             state.on_response(req2, Ok(())),
+            SearchResponseDecision::AdoptQueryOk
+        );
+        assert_eq!(state.auth_state(), SearchAuthState::Valid);
+        assert_eq!(state.highest_auth_ok_gen(), 2);
+        assert_eq!(state.active_query_gen(), None);
+        assert_eq!(state.active_cursor(), None);
+
+        let req3 = state.begin_query();
+        let req4 = state.begin_query();
+        assert_eq!(
+            state.on_response(req3, Err(SearchErrorKind::AuthRevoked)),
+            SearchResponseDecision::ApplyAuthRevokedOnly
+        );
+        assert_eq!(state.auth_state(), SearchAuthState::Revoked { at_gen: 3 });
+        assert_eq!(
+            state.on_response(req4, Err(SearchErrorKind::Offline)),
+            SearchResponseDecision::Ignore
+        );
+        assert_eq!(state.auth_state(), SearchAuthState::Revoked { at_gen: 3 });
+        assert_eq!(state.active_query_gen(), None);
+
+        let mut cancelled = SearchGenState::new();
+        let c1 = cancelled.begin_query();
+        let c2 = cancelled.begin_query();
+        cancelled.cancel_active_query();
+        assert_eq!(
+            cancelled.on_response(c1, Err(SearchErrorKind::AuthRevoked)),
+            SearchResponseDecision::ApplyAuthRevokedOnly
+        );
+        assert_eq!(
+            cancelled.on_response(c2, Ok(())),
             SearchResponseDecision::RecordAuthOkOnly {
                 recovered_from_revoked: true
             }
         );
-        assert_eq!(state.auth_state(), SearchAuthState::Valid);
-        assert_eq!(state.highest_auth_ok_gen(), 2);
+        assert_eq!(cancelled.auth_state(), SearchAuthState::Valid);
+        assert_eq!(cancelled.highest_auth_ok_gen(), 2);
     }
 
     #[test]

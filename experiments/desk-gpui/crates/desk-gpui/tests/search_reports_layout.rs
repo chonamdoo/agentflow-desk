@@ -27,9 +27,9 @@ use gpui::{
 };
 
 use crate::global_search_modal::{
-    GlobalSearchCallbacks, GlobalSearchClickProbe, GlobalSearchModal, GlobalSearchRenderSnapshot,
-    SearchAuthState, SearchErrorKind, SearchProjectOption, SearchSessionMeta,
-    render_global_search_surface,
+    DirectoryEntry, GlobalSearchCallbacks, GlobalSearchClickProbe, GlobalSearchModal,
+    GlobalSearchRenderSnapshot, SearchAuthState, SearchErrorKind, SearchProjectOption,
+    SearchSessionMeta, render_global_search_surface,
 };
 use crate::reports_pane::{
     ReportChartMetric, ReportProjectOption, ReportRangePreset, ReportsRenderSnapshot,
@@ -1301,6 +1301,99 @@ fn verify_late_401_and_auth_epoch_modal_races(cx: &mut App) -> Result<(), String
                 ));
             }
 
+            modal.update(cx, |m, cx| {
+                m.set_snapshot_context(
+                    vec![SearchProjectOption {
+                        id: "p-revoked".to_string(),
+                        name: "Revoked Project".to_string(),
+                    }],
+                    HashMap::new(),
+                    cx,
+                );
+                m.open_directory(
+                    "검색할 프로젝트",
+                    vec![DirectoryEntry {
+                        id: "p-revoked".to_string(),
+                        title: "Revoked Project".to_string(),
+                        detail: "p-revoked".to_string(),
+                    }],
+                    None,
+                    cx,
+                );
+            });
+            window.draw(cx).clear();
+            window.dispatch_keystroke(
+                Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: "escape".to_string(),
+                    key_char: None,
+                },
+                cx,
+            );
+            window.draw(cx).clear();
+            {
+                let m = modal.read(cx);
+                if m.error_kind() != Some(SearchErrorKind::AuthRevoked)
+                    || m.error_message().is_none()
+                    || m.auth_state_for_test()
+                        != (SearchAuthState::Revoked {
+                            at_gen: req_active_401,
+                        })
+                {
+                    return Err(format!(
+                        "expected AuthRevoked preserved after cancelling project directory, got kind={:?} msg={:?} auth={:?}",
+                        m.error_kind(),
+                        m.error_message(),
+                        m.auth_state_for_test()
+                    ));
+                }
+            }
+
+            modal.update(cx, |m, cx| {
+                m.open_directory(
+                    "검색할 프로젝트",
+                    vec![DirectoryEntry {
+                        id: "p-revoked".to_string(),
+                        title: "Revoked Project".to_string(),
+                        detail: "p-revoked".to_string(),
+                    }],
+                    None,
+                    cx,
+                );
+            });
+            window.draw(cx).clear();
+            window.dispatch_keystroke(
+                Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: "enter".to_string(),
+                    key_char: None,
+                },
+                cx,
+            );
+            window.draw(cx).clear();
+            modal.update(cx, |m, cx| {
+                m.close_search();
+                m.open_and_focus(window, cx);
+            });
+            window.draw(cx).clear();
+            {
+                let m = modal.read(cx);
+                if m.error_kind() != Some(SearchErrorKind::AuthRevoked)
+                    || m.error_message().is_none()
+                    || m.auth_state_for_test()
+                        != (SearchAuthState::Revoked {
+                            at_gen: req_active_401,
+                        })
+                {
+                    return Err(format!(
+                        "expected AuthRevoked preserved after selecting project directory and reopening modal, got kind={:?} msg={:?} auth={:?}",
+                        m.error_kind(),
+                        m.error_message(),
+                        m.auth_state_for_test()
+                    ));
+                }
+            }
+
             let epoch_before_reset = modal.read(cx).auth_epoch_for_test();
             modal.update(cx, |m, cx| {
                 m.reset_connection(cx);
@@ -1381,6 +1474,79 @@ fn verify_late_401_and_auth_epoch_modal_races(cx: &mut App) -> Result<(), String
                     "expected open-modal reconnect to clear Offline and re-trigger search"
                         .to_string(),
                 );
+            }
+
+            modal.update(cx, |m, cx| {
+                m.reset_connection(cx);
+                m.open_and_focus(window, cx);
+            });
+            let rec_old = submit_query(window, cx, "rec-old")?;
+            modal.update(cx, |m, cx| {
+                m.replace_text_in_range(Some(0..7), "", window, cx);
+            });
+            let rec_new = submit_query(window, cx, "rec-new")?;
+            modal.update(cx, |m, cx| {
+                m.apply_search_result(
+                    rec_old,
+                    false,
+                    Err("http error 401: stale older 401".to_string()),
+                    cx,
+                );
+                m.apply_search_result(
+                    rec_new,
+                    false,
+                    Ok(synthetic_search_response("rec-new", "item-rec", None)),
+                    cx,
+                );
+            });
+            {
+                let m = modal.read(cx);
+                if m.visible_hit_count() != 1
+                    || m.executed_query_for_test() != "rec-new"
+                    || m.error_kind().is_some()
+                    || m.auth_state_for_test() != SearchAuthState::Valid
+                {
+                    return Err(format!(
+                        "expected newer active Ok after older 401 to recover and adopt hits, got hits={} q={} err={:?} auth={:?}",
+                        m.visible_hit_count(),
+                        m.executed_query_for_test(),
+                        m.error_kind(),
+                        m.auth_state_for_test()
+                    ));
+                }
+            }
+
+            let ov_old = {
+                modal.update(cx, |m, cx| {
+                    m.replace_text_in_range(Some(0..7), "", window, cx);
+                });
+                submit_query(window, cx, "ov-old")?
+            };
+            let ov_new = {
+                modal.update(cx, |m, cx| {
+                    m.replace_text_in_range(Some(0..6), "", window, cx);
+                });
+                submit_query(window, cx, "ov-new")?
+            };
+            modal.update(cx, |m, cx| {
+                m.apply_search_result(
+                    ov_old,
+                    false,
+                    Err("http error 401: revoked".to_string()),
+                    cx,
+                );
+                m.apply_search_result(
+                    ov_new,
+                    false,
+                    Err("transport error: disconnected".to_string()),
+                    cx,
+                );
+            });
+            if modal.read(cx).error_kind() != Some(SearchErrorKind::AuthRevoked) {
+                return Err(format!(
+                    "expected active Offline after AuthRevoked not to overwrite AuthRevoked, got {:?}",
+                    modal.read(cx).error_kind()
+                ));
             }
 
             window.remove_window();
