@@ -41,6 +41,7 @@ pub mod session_lifecycle;
 pub mod session_tool_approvals;
 pub mod settings;
 pub mod skill_release;
+pub mod starter_issues;
 pub mod storage_maintenance;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -135,6 +136,13 @@ pub use settings::{
     read_settings_schema_version, read_theme_mode, read_token_saver_level, read_ui_locale,
     read_unattended_autonomy_cap, read_worktrees_settings, resolve_default_provider_for_kind,
     resolve_enabled_provider, resolve_session_body_with_enabled_provider,
+};
+pub use starter_issues::{
+    DEFAULT_STARTER_ISSUES_LIMIT, DEFAULT_STARTER_ISSUES_STALE_AFTER_SEC,
+    MAX_STARTER_ISSUE_TITLE_CHARS, MAX_STARTER_ISSUES_LIMIT, StarterAfFailureSignal,
+    StarterIssueItem, StarterIssueLinkSource, StarterIssueReasonKind,
+    StarterIssueRevalidationResponse, StarterIssueRevalidationStatus, StarterIssuesListResponse,
+    StarterIssuesStatus, sanitize_plain_text_title,
 };
 pub use types::{BotConversationResumeLease, BotMessagePhase, BotResumeRotation};
 pub use validation::{

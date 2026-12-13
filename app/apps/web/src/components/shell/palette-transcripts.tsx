@@ -1,4 +1,4 @@
-import type { TranscriptSearchHit } from "@codeden/contracts";
+import { searchTerms, type TranscriptSearchHit } from "@codeden/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { defaultFilter } from "cmdk";
 import { TextSearch } from "lucide-react";
@@ -7,13 +7,7 @@ import { SnippetText } from "@/components/search/snippet-text";
 import { CommandGroup, CommandItem } from "@/components/ui/command";
 import { ageShort } from "@/lib/format";
 import { useProject, useSession } from "@/lib/queries";
-import {
-  canSearchTranscripts,
-  hitKindLabel,
-  hitLinkSearch,
-  roleBadge,
-  useTranscriptSearch,
-} from "@/lib/search";
+import { hitKindLabel, hitLinkSearch, roleBadge, useTranscriptSearch } from "@/lib/search";
 
 const HIT = "transcript-hit:";
 const ALL = "transcript-all:";
@@ -36,7 +30,15 @@ function Badge({ children }: { children: string }) {
   );
 }
 
-function HitRow({ hit, onSelect }: { hit: TranscriptSearchHit; onSelect: () => void }) {
+function HitRow({
+  hit,
+  terms,
+  onSelect,
+}: {
+  hit: TranscriptSearchHit;
+  terms: string[];
+  onSelect: () => void;
+}) {
   // An older archived session isn't in the snapshot: it is fetched by id.
   const session = useSession(hit.sessionId);
   const project = useProject(session?.projectId);
@@ -61,26 +63,25 @@ function HitRow({ hit, onSelect }: { hit: TranscriptSearchHit; onSelect: () => v
         {session?.archivedAt && <Badge>Archived</Badge>}
         <span className="flex-1" />
         <span className="shrink-0 text-3xs text-muted-foreground tabular-nums">
-          {ageShort(hit.ts)}
+          {ageShort(hit.createdAt)}
         </span>
       </div>
       <div className="flex min-w-0 gap-1.5 pl-6.5 text-xs text-muted-foreground">
         <span className="shrink-0 text-muted-foreground/70">{hitKindLabel(hit)}</span>
-        <SnippetText parts={hit.snippet} className="truncate" />
+        <SnippetText text={hit.snippet} terms={terms} className="truncate" />
       </div>
     </CommandItem>
   );
 }
 
-/**
- * "Transcripts" in the command palette: the newest transcript matches for what's typed (3+
- * characters), and a row that opens the full results with their filters and more pages.
- */
 export function PaletteTranscripts({ search, close }: { search: string; close: () => void }) {
   const navigate = useNavigate();
-  const { data, searching, error } = useTranscriptSearch(search, { limit: 5 });
-  if (!canSearchTranscripts(search)) return null;
+  const { data, searching, error, offline, unauthorized } = useTranscriptSearch(search, {
+    limit: 5,
+  });
   const q = search.trim();
+  if (!q || offline || unauthorized) return null;
+  const terms = searchTerms(q);
 
   const open = (hit: TranscriptSearchHit) => {
     close();
@@ -102,7 +103,12 @@ export function PaletteTranscripts({ search, close }: { search: string; close: (
   return (
     <CommandGroup heading="Transcripts">
       {data?.hits.map((hit) => (
-        <HitRow key={`${hit.sessionId}:${hit.itemId}`} hit={hit} onSelect={() => open(hit)} />
+        <HitRow
+          key={`${hit.sessionId}:${hit.itemId}`}
+          hit={hit}
+          terms={terms}
+          onSelect={() => open(hit)}
+        />
       ))}
       {note && <div className="px-2 py-1.5 pl-9 text-xs text-muted-foreground">{note}</div>}
       <CommandItem
