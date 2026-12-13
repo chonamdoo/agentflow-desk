@@ -48,6 +48,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -61,6 +62,54 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
+import kotlin.math.abs
+
+data class BorderRingCoverage(
+    val matchedColumns: Int,
+    val totalColumns: Int,
+) {
+    val ratio: Float
+        get() = if (totalColumns <= 0) 0f else matchedColumns.toFloat() / totalColumns.toFloat()
+}
+
+fun measureTopBorderRingCoverage(
+    pixels: IntArray,
+    width: Int,
+    height: Int,
+    expectedRingArgb: Int,
+    maxChannelDiff: Int = 32,
+    maxManhattanDiff: Int = 72,
+): BorderRingCoverage {
+    if (width <= 0 || height <= 0 || pixels.size < width * height) {
+        return BorderRingCoverage(matchedColumns = 0, totalColumns = 0)
+    }
+    val targetR = (expectedRingArgb shr 16) and 0xff
+    val targetG = (expectedRingArgb shr 8) and 0xff
+    val targetB = expectedRingArgb and 0xff
+    var matchedColumns = 0
+    for (x in 0 until width) {
+        var columnMatched = false
+        for (y in 0 until height) {
+            val pixel = pixels[y * width + x]
+            val dr = abs(((pixel shr 16) and 0xff) - targetR)
+            val dg = abs(((pixel shr 8) and 0xff) - targetG)
+            val db = abs((pixel and 0xff) - targetB)
+            if (
+                dr <= maxChannelDiff &&
+                dg <= maxChannelDiff &&
+                db <= maxChannelDiff &&
+                dr + dg + db <= maxManhattanDiff
+            ) {
+                columnMatched = true
+                break
+            }
+        }
+        if (columnMatched) {
+            matchedColumns += 1
+        }
+    }
+    return BorderRingCoverage(matchedColumns = matchedColumns, totalColumns = width)
+}
 
 internal enum class ComposerPrimaryActionMode {
     SENDING,
@@ -164,6 +213,7 @@ internal fun UnifiedChatComposer(
         )
         Column(
             modifier = Modifier
+                .testTag("unified-composer-card")
                 .fillMaxWidth()
                 .shadow(
                     elevation = 8.dp,

@@ -2,10 +2,12 @@ package com.agentflow.mobile.e2e
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Log
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -20,6 +22,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -31,11 +34,14 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.agentflow.mobile.MainActivity
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowDarkColors
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
+import com.agentflow.mobile.prefs.DisplayMode
+import com.agentflow.mobile.ui.components.measureTopBorderRingCoverage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -53,43 +59,61 @@ class ComposerFocusRingRealServerE2eTest {
         val density = context.resources.displayMetrics.density
         val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
 
-        ActivityScenario.launch<MainActivity>(launchIntent).use {
+        ActivityScenario.launch<MainActivity>(launchIntent).use { scenario ->
             logSafeScreen("after_launch")
             completeInitialPairing()
             logSafeScreen("after_pairing_home")
 
+            var isDarkTheme = false
+            scenario.onActivity { activity ->
+                val systemDark =
+                    (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+                isDarkTheme = when (activity.devicePrefs.state.value.displayMode) {
+                    DisplayMode.SYSTEM -> systemDark
+                    DisplayMode.LIGHT -> false
+                    DisplayMode.DARK -> true
+                }
+            }
+            val expectedRingArgb = (if (isDarkTheme) AgentFlowDarkColors.ring else AgentFlowLightColors.ring).toArgb()
+
             waitForComposer(timeoutMs = 20_000L)
+            val composerCard = composeRule.onNodeWithTag("unified-composer-card")
+            composerCard.assertIsDisplayed()
             val composer = composeRule.onNode(hasSetTextAction())
             composer.assertIsDisplayed()
             composer.assertIsNotFocused()
-            val unfocusedBounds = composer.fetchSemanticsNode().boundsInRoot
+            val unfocusedCardBounds = composerCard.fetchSemanticsNode().boundsInRoot
             val beforeBitmap = composeRule.onRoot().captureToImage().asAndroidBitmap()
-            val beforeBorderStrip = sampleTopBorderStrip(beforeBitmap, unfocusedBounds, density)
-            assertTrue("Expected non-empty unfocused border pixel sample", beforeBorderStrip.isNotEmpty())
+            val beforeStrip = captureTopBorderStrip(beforeBitmap, unfocusedCardBounds, density)
+            val unfocusedCoverage = measureTopBorderRingCoverage(
+                pixels = beforeStrip.pixels,
+                width = beforeStrip.width,
+                height = beforeStrip.height,
+                expectedRingArgb = expectedRingArgb,
+            )
+            assertTrue("Expected non-empty unfocused border pixel sample", unfocusedCoverage.totalColumns > 0)
+            assertTrue(
+                "Expected no focus ring color before focus (matched=${unfocusedCoverage.matchedColumns}/${unfocusedCoverage.totalColumns}, dark=$isDarkTheme)",
+                unfocusedCoverage.ratio < 0.05f,
+            )
 
             composer.performClick()
             composeRule.waitForIdle()
             composer.assertIsFocused()
 
-            val focusedBounds = composer.fetchSemanticsNode().boundsInRoot
+            val focusedCardBounds = composerCard.fetchSemanticsNode().boundsInRoot
             val focusedBitmap = composeRule.onRoot().captureToImage().asAndroidBitmap()
-            val focusedBorderStrip = sampleTopBorderStrip(focusedBitmap, focusedBounds, density)
-            val sampleLen = min(beforeBorderStrip.size, focusedBorderStrip.size)
-            assertTrue("Expected non-empty focused border pixel sample", sampleLen > 0)
-            var changedBorderPixels = 0
-            for (i in 0 until sampleLen) {
-                val c1 = beforeBorderStrip[i]
-                val c2 = focusedBorderStrip[i]
-                val dr = abs(((c1 shr 16) and 0xff) - ((c2 shr 16) and 0xff))
-                val dg = abs(((c1 shr 8) and 0xff) - ((c2 shr 8) and 0xff))
-                val db = abs((c1 and 0xff) - (c2 and 0xff))
-                if (dr + dg + db > 18) {
-                    changedBorderPixels += 1
-                }
-            }
+            val focusedStrip = captureTopBorderStrip(focusedBitmap, focusedCardBounds, density)
+            val focusedCoverage = measureTopBorderRingCoverage(
+                pixels = focusedStrip.pixels,
+                width = focusedStrip.width,
+                height = focusedStrip.height,
+                expectedRingArgb = expectedRingArgb,
+            )
+            assertTrue("Expected non-empty focused border pixel sample", focusedCoverage.totalColumns > 0)
             assertTrue(
-                "Expected visible composer focus ring border delta after focus (changed=$changedBorderPixels/$sampleLen)",
-                changedBorderPixels > 0,
+                "Expected active theme tokens.ring border coverage >= 60% after focus (matched=${focusedCoverage.matchedColumns}/${focusedCoverage.totalColumns}, ratio=${focusedCoverage.ratio}, dark=$isDarkTheme)",
+                focusedCoverage.ratio >= 0.60f,
             )
 
             val expectedText = "포커스 링 점검"
@@ -301,30 +325,36 @@ class ComposerFocusRingRealServerE2eTest {
         return trimmed
     }
 
-    private fun sampleTopBorderStrip(
+    private data class BorderStripSample(
+        val pixels: IntArray,
+        val width: Int,
+        val height: Int,
+    )
+
+    private fun captureTopBorderStrip(
         bitmap: Bitmap,
-        fieldBounds: androidx.compose.ui.geometry.Rect,
+        cardBounds: androidx.compose.ui.geometry.Rect,
         density: Float,
-    ): IntArray {
-        val topPadPx = (12f * density).roundToInt()
-        val bandHalfPx = max(3, (3f * density).roundToInt())
-        val insetX = max(12, (24f * density).roundToInt())
-        val left = max(0, fieldBounds.left.roundToInt() + insetX)
-        val right = min(bitmap.width - 1, fieldBounds.right.roundToInt() - insetX)
-        val borderCenterY = fieldBounds.top.roundToInt() - topPadPx
-        val yStart = max(0, borderCenterY - bandHalfPx)
-        val yEnd = min(bitmap.height - 1, borderCenterY + bandHalfPx)
+    ): BorderStripSample {
+        val insetX = max(12, (28f * density).roundToInt())
+        val bandAbovePx = max(2, (1f * density).roundToInt())
+        val bandBelowPx = max(6, (4f * density).roundToInt())
+        val left = max(0, cardBounds.left.roundToInt() + insetX)
+        val right = min(bitmap.width - 1, cardBounds.right.roundToInt() - insetX)
+        val cardTop = cardBounds.top.roundToInt()
+        val yStart = max(0, cardTop - bandAbovePx)
+        val yEnd = min(bitmap.height, cardTop + bandBelowPx)
         if (left >= right || yStart >= yEnd) {
-            return IntArray(0)
+            return BorderStripSample(IntArray(0), 0, 0)
         }
         val width = right - left
         val height = yEnd - yStart
         val pixels = IntArray(width * height)
         bitmap.getPixels(pixels, 0, width, left, yStart, width, height)
-        return pixels
+        return BorderStripSample(pixels = pixels, width = width, height = height)
     }
 
     companion object {
-        private val SENSITIVE_CODE_REGEX = Regex("[0-9A-Fa-f]{4,}|\\b\\d{3}[\\s-]\\d{3}\\b")
+        private val SENSITIVE_CODE_REGEX = Regex("[0-9A-Fa-f]{4,}|[0-9A-Fa-f]{3}\\s*[-—–]\\s*[0-9A-Fa-f]{3}")
     }
 }
