@@ -31,7 +31,7 @@ import {
   isClientDisconnected,
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
-import { useProject, useSnapshotData } from "@/lib/queries";
+import { useProject, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import {
   formatHomeProjectRequestError,
@@ -86,7 +86,9 @@ export function StartComposer({
 }) {
   const client = useClient();
   const project = useProject(projectId);
-  const projects = useSnapshotData((s) => s.projects, []);
+  const { data: snapshot } = useSnapshot();
+  const isEmptyOrchestratorProjects =
+    role === "orchestrator" && snapshot !== undefined && snapshot.projects.length === 0;
   const defaultProvider = useSnapshotData((s) => {
     const roleProvider = s.settings.providers[role].provider;
     return (roleProvider !== "auto" ? roleProvider : null) ?? s.runner.providers[0]?.id ?? null;
@@ -278,7 +280,7 @@ export function StartComposer({
       <ComposerBox
         draftKey={key}
         placeholder={t(
-          role === "orchestrator" && projects.length === 0
+          isEmptyOrchestratorProjects
             ? "composer.placeholder.orchestratorEmpty"
             : composerPlaceholderKeys[role],
         )}

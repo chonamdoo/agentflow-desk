@@ -24,7 +24,7 @@ import {
   hasExistingDraftContent,
   sameAttachmentIds,
 } from "@/lib/new-session-starters";
-import { useSnapshotData } from "@/lib/queries";
+import { useSnapshot } from "@/lib/queries";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useUiStore } from "@/stores/ui";
@@ -243,8 +243,9 @@ export function SuggestionGrid({
 function OrchestratorEmpty({ draftKey }: { draftKey: string }) {
   const setAddProject = useUiStore((s) => s.setAddProjectOpen);
   const { t } = useI18n();
-  const projects = useSnapshotData((s) => s.projects, []);
-  const hasProjects = projects.length > 0;
+  const { data: snapshot } = useSnapshot();
+  const isLoading = snapshot === undefined;
+  const hasProjects = (snapshot?.projects.length ?? 0) > 0;
   const suggestions: SuggestionItem[] = hasProjects
     ? activeSuggestionDefs.map((s) => ({
         icon: s.icon,
@@ -257,16 +258,33 @@ function OrchestratorEmpty({ draftKey }: { draftKey: string }) {
     <div className="my-auto w-full px-4 py-6 sm:px-6">
       <div className="request-guide">
         <RequestHeading title={t("home.heading")} />
-        <SuggestionGrid draftKey={draftKey} items={suggestions} />
-        <p className="request-hint">{t(hasProjects ? "home.subtitle" : "home.subtitleEmpty")}</p>
-        {!hasProjects && (
-          <button
-            type="button"
-            onClick={() => setAddProject(true)}
-            className="mt-3 inline-flex min-h-11 items-center gap-2 rounded-[var(--r-md)] bg-[var(--s2)] px-4 text-sm font-semibold"
+        {isLoading ? (
+          <div
+            role="status"
+            aria-busy="true"
+            data-testid="home-starters-loading"
+            className="request-grid"
           >
-            <FolderPlus className="size-4" /> {t("home.addProject")}
-          </button>
+            <div className="h-[68px] animate-pulse rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)]" />
+            <div className="h-[68px] animate-pulse rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)]" />
+            <div className="hidden h-[68px] animate-pulse rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] sm:block" />
+          </div>
+        ) : (
+          <>
+            <SuggestionGrid draftKey={draftKey} items={suggestions} />
+            <p className="request-hint">
+              {t(hasProjects ? "home.subtitle" : "home.subtitleEmpty")}
+            </p>
+            {!hasProjects && (
+              <button
+                type="button"
+                onClick={() => setAddProject(true)}
+                className="mt-3 inline-flex min-h-11 items-center gap-2 rounded-[var(--r-md)] bg-[var(--s2)] px-4 text-sm font-semibold"
+              >
+                <FolderPlus className="size-4" /> {t("home.addProject")}
+              </button>
+            )}
+          </>
         )}
         <div className="mt-4 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-xs text-[var(--fg3)]">
           <span

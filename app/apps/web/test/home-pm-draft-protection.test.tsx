@@ -121,6 +121,71 @@ describe("Home canonical starters and draft protection (#1170)", () => {
     expect(sendMessage).not.toHaveBeenCalled();
     expect(orchestrationSend).not.toHaveBeenCalled();
   });
+
+  it("shows loading state before snapshot resolves without flashing 0-project onboarding cards", async () => {
+    const base = createMockClient();
+    const fullSnap = await base.getSnapshot();
+    let resolveSnapshot!: (value: Awaited<ReturnType<typeof base.getSnapshot>>) => void;
+    const pendingSnapshot = new Promise<Awaited<ReturnType<typeof base.getSnapshot>>>((resolve) => {
+      resolveSnapshot = resolve;
+    });
+    const client = {
+      ...base,
+      getSnapshot: () => pendingSnapshot,
+    };
+
+    renderWithClient(<HomePage />, client, { withRouter: true });
+
+    expect(await screen.findByTestId("home-starters-loading")).toBeTruthy();
+    expect(screen.queryByText(MESSAGES.ko["home.subtitleEmpty"])).toBeNull();
+    expect(screen.queryByRole("button", { name: MESSAGES.ko["home.emptySuggestion1"] })).toBeNull();
+    expect(screen.queryByRole("button", { name: MESSAGES.ko["home.addProject"] })).toBeNull();
+    expect(screen.queryByTestId("home-starter-weekly")).toBeNull();
+
+    const box = screen.getByRole("textbox", {
+      name: MESSAGES.ko["composer.messageAria"],
+    }) as HTMLTextAreaElement;
+    expect(box.placeholder).toBe("홈 에이전트에게 요청하세요");
+
+    await act(async () => {
+      resolveSnapshot({
+        ...fullSnap,
+        sessions: fullSnap.sessions.filter((s) => s.role !== "orchestrator" && s.role !== "pm"),
+        roleSessions: { orchestrator: null, pms: {} },
+      });
+    });
+
+    expect(await screen.findByTestId("home-starter-weekly")).toBeTruthy();
+    expect(screen.queryByTestId("home-starters-loading")).toBeNull();
+    expect(screen.getByText("예시를 누르면 입력창에서 내용을 수정할 수 있어요.")).toBeTruthy();
+  });
+
+  it("keeps the real 0-project onboarding branch separated once snapshot resolves empty", async () => {
+    const base = createMockClient();
+    const client = {
+      ...base,
+      getSnapshot: async () => {
+        const snap = await base.getSnapshot();
+        return {
+          ...snap,
+          projects: [],
+          sessions: snap.sessions.filter((s) => s.role !== "orchestrator" && s.role !== "pm"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+    };
+
+    renderWithClient(<HomePage />, client, { withRouter: true });
+
+    expect(await screen.findByText(MESSAGES.ko["home.subtitleEmpty"])).toBeTruthy();
+    expect(screen.getByRole("button", { name: MESSAGES.ko["home.emptySuggestion1"] })).toBeTruthy();
+    expect(screen.getByRole("button", { name: MESSAGES.ko["home.addProject"] })).toBeTruthy();
+    expect(screen.queryByTestId("home-starter-weekly")).toBeNull();
+    const box = screen.getByRole("textbox", {
+      name: MESSAGES.ko["composer.messageAria"],
+    }) as HTMLTextAreaElement;
+    expect(box.placeholder).toBe(MESSAGES.ko["composer.placeholder.orchestratorEmpty"]);
+  });
 });
 
 describe("PM SuggestionGrid draft protection regression (#1170)", () => {
