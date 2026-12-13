@@ -1218,19 +1218,34 @@ export function BotWorkspace({
 
   const runPromptInputDisabled = estopActive || runBusy;
 
+  const prevFocusBotTriggerRef = useRef(focusBotTrigger);
+  const isComposingPromptRef = useRef(false);
+
   useEffect(() => {
-    void focusBotTrigger;
+    const triggerChanged = focusBotTrigger !== prevFocusBotTriggerRef.current;
+    prevFocusBotTriggerRef.current = focusBotTrigger;
     if (selectedView !== "bot" || !activeBotId || runPromptInputDisabled) return;
+    const scope = resolveBotDraftScope(activeBotId);
+    const saved = useBotDraftStore.getState().getDraft(scope);
+    const shouldFocus = triggerChanged || saved?.wasFocused !== false;
     const el = runPromptRef.current;
-    if (el && document.activeElement !== el) {
+    if (shouldFocus && el && document.activeElement !== el) {
       el.focus();
-      const saved = useBotDraftStore.getState().getDraft(activeBotDraftScope);
+      useBotDraftStore.getState().setDraftFocus(scope, true);
       if (saved) {
         const pos = Math.min(Math.max(0, saved.caret), el.value.length);
         el.setSelectionRange(pos, pos);
       }
     }
-  }, [selectedView, activeBotId, activeBotDraftScope, focusBotTrigger, runPromptInputDisabled]);
+    return () => {
+      if (isComposingPromptRef.current && runPromptRef.current) {
+        const domVal = runPromptRef.current.value;
+        const domCaret = runPromptRef.current.selectionStart ?? domVal.length;
+        useBotDraftStore.getState().setDraft(resolveBotDraftScope(activeBotId), domVal, domCaret);
+        isComposingPromptRef.current = false;
+      }
+    };
+  }, [selectedView, activeBotId, focusBotTrigger, runPromptInputDisabled]);
 
   const subscribeFramesRef = useRef(onSubscribeComputerFrames);
   subscribeFramesRef.current = onSubscribeComputerFrames;
@@ -2237,8 +2252,7 @@ export function BotWorkspace({
   const handlePickSlashSuggestion = (suggestion: Suggestion) => {
     if (!slashTrigger) return;
     const next = applyTrigger(runPrompt, runPromptCaret, slashTrigger, suggestion.insert);
-    setRunPrompt(next.text);
-    setRunPromptCaret(next.caret);
+    setRunPrompt(next.text, next.caret);
     setSlashDismissedAt(null);
     schedulePromptSelection(next.text, next.caret);
   };
@@ -2246,8 +2260,7 @@ export function BotWorkspace({
   const handlePickMentionCandidate = (candidate: BotMentionCandidate) => {
     if (!mentionTrigger) return;
     const next = applyAtMention(runPrompt, mentionTrigger, candidate.displayName);
-    setRunPrompt(next.text);
-    setRunPromptCaret(next.caret);
+    setRunPrompt(next.text, next.caret);
     setMentionDismissedAt(null);
     setMentionActive(0);
     schedulePromptSelection(next.text, next.caret);
@@ -2267,8 +2280,7 @@ export function BotWorkspace({
       nextText = `/${runPrompt.trimStart()}`;
       nextCaret = 1;
     }
-    setRunPrompt(nextText);
-    setRunPromptCaret(nextCaret);
+    setRunPrompt(nextText, nextCaret);
     setSlashDismissedAt(null);
     setSlashActive(0);
     schedulePromptSelection(nextText, nextCaret);
@@ -2490,8 +2502,7 @@ export function BotWorkspace({
 
   const handlePickStarterPrompt = (starter: string) => {
     if (runPromptInputDisabled) return;
-    setRunPrompt(starter);
-    setRunPromptCaret(starter.length);
+    setRunPrompt(starter, starter.length);
     setSlashDismissedAt(null);
     schedulePromptSelection(starter, starter.length);
   };
@@ -3431,17 +3442,21 @@ export function BotWorkspace({
                     onBlur={(event) => {
                       const el = event.currentTarget;
                       const scope = activeBotDraftScope;
-                      queueMicrotask(() => {
+                      if (event.relatedTarget !== null) {
+                        useBotDraftStore.getState().setDraftFocus(scope, false);
+                        return;
+                      }
+                      requestAnimationFrame(() => {
                         if (el.isConnected && document.activeElement !== el) {
                           useBotDraftStore.getState().setDraftFocus(scope, false);
                         }
                       });
                     }}
-                    onCompositionUpdate={(event) => {
-                      const target = event.currentTarget;
-                      setRunPrompt(target.value, target.selectionStart ?? target.value.length);
+                    onCompositionStart={() => {
+                      isComposingPromptRef.current = true;
                     }}
                     onCompositionEnd={(event) => {
+                      isComposingPromptRef.current = false;
                       const target = event.currentTarget;
                       setRunPrompt(target.value, target.selectionStart ?? target.value.length);
                     }}
@@ -3562,8 +3577,7 @@ export function BotWorkspace({
                           type="button"
                           disabled={runPromptInputDisabled}
                           onClick={() => {
-                            setRunPrompt(insertPrefix);
-                            setRunPromptCaret(insertPrefix.length);
+                            setRunPrompt(insertPrefix, insertPrefix.length);
                             setSlashDismissedAt(null);
                             schedulePromptSelection(insertPrefix, insertPrefix.length);
                           }}

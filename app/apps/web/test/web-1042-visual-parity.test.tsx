@@ -343,4 +343,97 @@ describe("web #1042 visual parity & auth-scoped 1:1 bot draft redesign", () => {
     expect(postLogoutInput.value).toBe("");
     view.unmount();
   });
+
+  it("does not steal focus when blurred or during background hostInstanceId updates, and blocks stale 500 failures from overwriting newer in-SPA drafts", async () => {
+    useConnectionStore.setState({ auth: "ok", hostInstanceId: null, accountScope: null });
+    installViewportMock(1280);
+
+    let resolveStaleFailure: ((res: Response) => void) | null = null;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes(`/api/bots/${SAMPLE_BOT.botId}/messages`) && init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolveStaleFailure = resolve;
+        });
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    });
+
+    const view = renderBotsWithRoutes("/bots");
+    const promptInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
+    const otherButton = screen.getByTestId("open-create-bot-btn");
+
+    fireEvent.focus(promptInput);
+    fireEvent.change(promptInput, { target: { value: "블러 유지 초안", selectionStart: 3 } });
+    fireEvent.blur(promptInput, { relatedTarget: otherButton });
+    otherButton.focus();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(document.activeElement).toBe(otherButton);
+
+    await act(async () => {
+      useConnectionStore.getState().setHostMode("normal", "host-bg-1");
+    });
+    expect(document.activeElement).toBe(otherButton);
+    expect(promptInput.value).toBe("블러 유지 초안");
+
+    await act(async () => {
+      setViewportWidth(390);
+    });
+    expect(await screen.findByTestId("mobile-bots-list")).toBeTruthy();
+    await act(async () => {
+      setViewportWidth(1280);
+    });
+    const restoredInput = (await screen.findByTestId(
+      "bot-run-prompt-input",
+    )) as HTMLTextAreaElement;
+    expect(restoredInput.value).toBe("블러 유지 초안");
+    expect(document.activeElement).not.toBe(restoredInput);
+
+    fireEvent.change(restoredInput, { target: { value: "지연 실패 예정 초안" } });
+    fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
+    await waitFor(() => {
+      expect(resolveStaleFailure).not.toBeNull();
+    });
+
+    await act(async () => {
+      await view.router.navigate({ to: "/bots/$botId", params: { botId: SAMPLE_BOT.botId } });
+    });
+    const detailInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
+    expect(detailInput.value).toBe("");
+    fireEvent.change(detailInput, { target: { value: "새로 작성 중인 다음 초안" } });
+    expect(detailInput.value).toBe("새로 작성 중인 다음 초안");
+
+    await act(async () => {
+      resolveStaleFailure?.(
+        new Response(JSON.stringify({ error: { code: "internal", message: "stale failure" } }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+    expect(detailInput.value).toBe("새로 작성 중인 다음 초안");
+
+    await act(async () => {
+      useConnectionStore.getState().setAccountScope("acct-a");
+      useConnectionStore.getState().setAccountScope("acct-b");
+    });
+    expect(detailInput.value).toBe("");
+    expect(Object.keys(useBotDraftStore.getState().entries)).toHaveLength(0);
+
+    fireEvent.change(detailInput, { target: { value: "호스트 전환 전 초안" } });
+    await act(async () => {
+      useConnectionStore.getState().setHostMode("normal", "host-bg-2");
+    });
+    expect(detailInput.value).toBe("");
+    expect(Object.keys(useBotDraftStore.getState().entries)).toHaveLength(0);
+    view.unmount();
+  });
 });

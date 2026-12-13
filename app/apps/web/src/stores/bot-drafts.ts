@@ -107,6 +107,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
   },
   setDraftCaret: (scope, caret) => {
     if (!scope?.account) return;
+    if (useConnectionStore.getState().auth === "unauthorized") return;
     const key = botDraftKey(scope);
     const prev = get().entries[key];
     const text = prev?.text ?? "";
@@ -127,6 +128,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
   },
   setDraftFocus: (scope, wasFocused) => {
     if (!scope?.account) return;
+    if (useConnectionStore.getState().auth === "unauthorized") return;
     const key = botDraftKey(scope);
     const prev = get().entries[key];
     if (!prev && !wasFocused) return;
@@ -146,6 +148,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
   },
   clearDraft: (scope) => {
     if (!scope?.account) return 0;
+    if (useConnectionStore.getState().auth === "unauthorized") return 0;
     const key = botDraftKey(scope);
     const prev = get().entries[key];
     const nextGeneration = (prev?.generation ?? 0) + 1;

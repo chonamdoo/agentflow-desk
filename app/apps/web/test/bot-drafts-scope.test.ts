@@ -67,10 +67,17 @@ describe("auth-scoped 1:1 bot memory draft store", () => {
     useConnectionStore.getState().setHostMode("normal", "host-2");
     expect(Object.keys(useBotDraftStore.getState().entries)).toHaveLength(0);
 
-    useBotDraftStore.getState().setDraft(resolveBotDraftScope("bot-a"), "로그아웃 전 초안");
+    const preLogoutScope = resolveBotDraftScope("bot-a");
+    useBotDraftStore.getState().setDraft(preLogoutScope, "로그아웃 전 초안");
     useConnectionStore.getState().setAuth("unauthorized");
     expect(Object.keys(useBotDraftStore.getState().entries)).toHaveLength(0);
     expect(resolveBotDraftScope("bot-a")).toBeNull();
+
+    useBotDraftStore.getState().setDraft(preLogoutScope, "로그아웃 후 쓰기");
+    useBotDraftStore.getState().setDraftCaret(preLogoutScope, 3);
+    useBotDraftStore.getState().setDraftFocus(preLogoutScope, true);
+    useBotDraftStore.getState().clearDraft(preLogoutScope);
+    expect(Object.keys(useBotDraftStore.getState().entries)).toHaveLength(0);
   });
 
   it("isolates stale submit failures using generation and authEpoch so newer drafts or new sessions are never overwritten", () => {

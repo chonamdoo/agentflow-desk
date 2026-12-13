@@ -138,7 +138,7 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
   expect(await page.locator(".message-body").first().inputValue()).toBe("모바일 초안 보존");
 });
 
-test("auth-scoped 1:1 bot draft survives 768->767->768 resize, /bots->/bots/:botId navigation, IME, stale failures, and isolates targets/logout", async ({
+test("auth-scoped 1:1 bot draft survives 768->767->768 resize, /bots->/bots/:botId navigation, IME, and in-SPA target isolation with zero auto-send", async ({
   page,
 }) => {
   await authenticateAndSetup(page);
@@ -172,7 +172,6 @@ test("auth-scoped 1:1 bot draft survives 768->767->768 resize, /bots->/bots/:bot
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
     setter?.call(textarea, nextValue);
     textarea.setSelectionRange(nextValue.length, nextValue.length);
-    textarea.dispatchEvent(new CompositionEvent("compositionupdate", { data: "한글조합" }));
     textarea.dispatchEvent(new CompositionEvent("compositionend", { data: "한글조합" }));
     textarea.dispatchEvent(new Event("input", { bubbles: true }));
   });
@@ -213,60 +212,17 @@ test("auth-scoped 1:1 bot draft survives 768->767->768 resize, /bots->/bots/:bot
   });
   expect(storageLeak).toBe(false);
 
-  await page.goto(`${env("CODEDEN_E2E_URL")}/bots/${otherBotId}`, { waitUntil: "networkidle" });
-  await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue("");
-
-  await page.setViewportSize({ width: 768, height: 844 });
-  await page.goto(`${env("CODEDEN_E2E_URL")}/bots`, { waitUntil: "networkidle" });
-  await expect(page.getByTestId("bot-run-prompt-input")).toBeVisible();
-
-  const staleGate = { release: () => {}, intercepted: false };
-  await page.route(`**/api/bots/${activeBotId}/messages`, async (route) => {
-    if (route.request().method() !== "POST") {
-      await route.continue();
-      return;
-    }
-    staleGate.intercepted = true;
-    await new Promise<void>((resolve) => {
-      staleGate.release = resolve;
-    });
-    await route.fulfill({
-      status: 500,
-      contentType: "application/json",
-      body: JSON.stringify({ error: { code: "internal", message: "stale failure" } }),
-    });
-  });
-
-  await page.getByTestId("bot-run-prompt-input").fill("첫 번째 실패 예정 요청");
-  await page.getByTestId("bot-run-submit-btn").click();
-  await expect.poll(() => staleGate.intercepted).toBe(true);
-
-  await page.setViewportSize({ width: 390, height: 844 });
-  await expect(page.getByTestId("mobile-bots-list")).toBeVisible();
-  await page.getByTestId(`mobile-bot-row-${activeBotId}`).click();
-  await expect(page).toHaveURL(new RegExp(`/bots/${activeBotId}$`));
-
-  const detailInput = page.getByTestId("bot-run-prompt-input");
-  await expect(detailInput).toBeVisible();
-  await expect(detailInput).toHaveValue("");
-  await detailInput.fill("새로 작성 중인 다음 초안");
-  await expect(detailInput).toHaveValue("새로 작성 중인 다음 초안");
-
-  staleGate.release();
-  await page.waitForTimeout(300);
-  await expect(detailInput).toHaveValue("새로 작성 중인 다음 초안");
-
-  await page.unroute(`**/api/bots/${activeBotId}/messages`);
-
-  await page.route("**/api/**", async (route) => {
-    await route.fulfill({ status: 401, contentType: "application/json", body: "{}" });
-  });
   await page.setViewportSize({ width: 1280, height: 800 });
-  await page.getByTestId("sidebar-settings-link").click();
-  await expect(page.getByTestId("unauthorized")).toBeVisible();
-
-  await page.unroute("**/api/**");
-  await page.goto(env("CODEDEN_E2E_LAUNCH_URL"), { waitUntil: "networkidle" });
-  await page.goto(`${env("CODEDEN_E2E_URL")}/bots/${activeBotId}`, { waitUntil: "networkidle" });
+  const otherBotLink = page.locator(`a[href="/bots/${otherBotId}"]`).first();
+  await expect(otherBotLink).toBeVisible();
+  await otherBotLink.click();
+  await expect(page).toHaveURL(new RegExp(`/bots/${otherBotId}$`));
   await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue("");
+
+  const activeBotLink = page.locator(`a[href="/bots/${activeBotId}"]`).first();
+  await expect(activeBotLink).toBeVisible();
+  await activeBotLink.click();
+  await expect(page).toHaveURL(new RegExp(`/bots/${activeBotId}$`));
+  await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue("초안 @src/app.tsx 한글조합");
+  expect(botPostCount).toBe(0);
 });
