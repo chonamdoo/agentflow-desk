@@ -466,6 +466,12 @@ pub struct TokenCountsSummary {
     pub total_tokens: i64,
     pub cost_usd: f64,
     #[serde(default)]
+    pub resolved_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cost_status: String,
+    #[serde(default)]
+    pub usage_status: String,
+    #[serde(default)]
     pub estimated_cost_usd: f64,
     #[serde(default)]
     pub unpriced_turns: i64,
@@ -507,11 +513,19 @@ pub struct UsageSeriesRecord {
     pub key: String,
     pub label: String,
     pub cost_usd: f64,
+    #[serde(default)]
+    pub resolved_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cost_status: String,
     pub estimated_cost_usd: f64,
+    #[serde(default)]
+    pub unpriced_turns: i64,
     pub tokens: i64,
     pub turns: i64,
     pub sessions: i64,
     pub daily_cost_usd: Vec<f64>,
+    #[serde(default)]
+    pub daily_resolved_cost_usd: Vec<Option<f64>>,
     pub daily_tokens: Vec<i64>,
 }
 
@@ -527,6 +541,12 @@ pub struct UsageSessionRowRecord {
     pub role: String,
     pub source: String,
     pub cost_usd: f64,
+    #[serde(default)]
+    pub resolved_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cost_status: String,
+    #[serde(default)]
+    pub unpriced_turns: i64,
     pub estimated: bool,
     pub tokens: i64,
     pub turns: i64,
@@ -540,6 +560,12 @@ pub struct AutomationSpendRecord {
     pub automation_id: String,
     pub name: String,
     pub cost_usd: f64,
+    #[serde(default)]
+    pub resolved_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cost_status: String,
+    #[serde(default)]
+    pub unpriced_turns: i64,
     pub sessions: i64,
 }
 
@@ -547,8 +573,20 @@ pub struct AutomationSpendRecord {
 #[serde(rename_all = "camelCase")]
 pub struct UsageAutomationsSummary {
     pub manual_cost_usd: f64,
+    #[serde(default)]
+    pub manual_resolved_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub manual_unpriced_turns: i64,
     pub automation_cost_usd: f64,
+    #[serde(default)]
+    pub automation_resolved_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub automation_unpriced_turns: i64,
     pub factory_cost_usd: f64,
+    #[serde(default)]
+    pub factory_resolved_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub factory_unpriced_turns: i64,
     pub by_automation: Vec<AutomationSpendRecord>,
 }
 
@@ -558,6 +596,10 @@ pub struct UsageAveragesSummary {
     pub per_session_usd: Option<f64>,
     pub per_merged_pr_usd: Option<f64>,
     pub merged_prs: i64,
+    #[serde(default)]
+    pub unpriced_turns: i64,
+    #[serde(default)]
+    pub cost_status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -585,12 +627,40 @@ pub use af_protocol::{AfRunUsageBreakdown, AfRunUsageRow, AfRunUsageSummary, AfT
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SessionCompactionPolicySummary {
+    pub owner: String,
+    pub source: String,
+    pub inherited_from: Option<String>,
+    pub threshold_percent: Option<u8>,
+    pub threshold_tokens: Option<i64>,
+    pub would_trigger: Option<bool>,
+    pub auto_compact_count: u64,
+    pub manual_compact_count: u64,
+    pub total_compact_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionContextUsageSummary {
+    pub model: Option<String>,
+    pub usage_status: String,
+    pub used_tokens: Option<i64>,
+    pub remaining_tokens: Option<i64>,
+    pub context_window_tokens: Option<i64>,
+    pub used_percent: Option<f64>,
+    pub compaction: SessionCompactionPolicySummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UsageSessionSummary {
     pub session_id: String,
     pub totals: TokenCountsSummary,
     pub turns: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_turn_context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<SessionContextUsageSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

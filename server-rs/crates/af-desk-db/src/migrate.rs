@@ -617,6 +617,13 @@ fn ensure_usage_ledger_schema(conn: &Connection) -> Result<(), DbError> {
         "INTEGER",
     )?;
     add_column_if_missing(conn, &mut cols, "usage_ledger", "started_at", "INTEGER")?;
+    add_column_if_missing(
+        conn,
+        &mut cols,
+        "usage_ledger",
+        "tokens_observed",
+        "INTEGER NOT NULL DEFAULT 1",
+    )?;
     Ok(())
 }
 
