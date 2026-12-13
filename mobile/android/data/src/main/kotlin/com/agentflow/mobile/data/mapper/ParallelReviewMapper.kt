@@ -6,6 +6,13 @@ import com.agentflow.mobile.core.model.ParallelReviewSlotStatus
 import com.agentflow.mobile.core.network.dto.AfBoardRunReviewDto
 import com.agentflow.mobile.core.network.dto.AfBoardRunReviewSlotDto
 import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
+import java.time.Instant
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.longOrNull
 
 object ParallelReviewMapper {
 
@@ -79,9 +86,17 @@ object ParallelReviewMapper {
             reviewedSha = reviewedSha,
             reason = dto.reason?.trim()?.takeIf { it.isNotEmpty() },
             nextCheckAt = dto.nextCheckAt?.trim()?.takeIf { it.isNotEmpty() }
-                ?: dto.retryAt?.trim()?.takeIf { it.isNotEmpty() },
+                ?: formatRetryAt(dto.retryAt),
             seq = dto.seq,
         )
+    }
+
+    private fun formatRetryAt(raw: JsonPrimitive?): String? {
+        if (raw == null || raw is JsonNull || raw.booleanOrNull != null) return null
+        if (raw.isString) return raw.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val epoch = raw.longOrNull ?: raw.doubleOrNull?.toLong() ?: return null
+        if (epoch <= 0L) return null
+        return Instant.ofEpochMilli(DeskMappers.normalizeEpochMs(epoch)).toString()
     }
 
     private fun resolveSlotStatus(

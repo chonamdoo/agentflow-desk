@@ -1,6 +1,7 @@
 package com.agentflow.mobile.data.mapper
 
 import com.agentflow.mobile.core.model.ParallelReviewSlotStatus
+import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.AfBoardRunReviewDto
 import com.agentflow.mobile.core.network.dto.AfBoardRunReviewSlotDto
 import com.agentflow.mobile.core.network.dto.AfPrDto
@@ -185,5 +186,29 @@ class ParallelReviewMapperTest {
         assertFalse(review.copy(independence = "cross_provider").isSingleIndependence)
         assertTrue(review.copy(independence = "single").isSingleIndependence)
         assertEquals(1, review.maxParallel)
+    }
+
+    @Test
+    fun deserializesNumericAndStringRetryAtWithoutFailingSnapshotDecode() {
+        val json = NetworkModule.provideJson()
+        val payload = """
+            {
+              "floor": "cross_provider",
+              "required": 2,
+              "max_parallel": 2,
+              "slots": [
+                {"reviewer": "codex", "status": "quota_exhausted", "retry_at": 1765588000},
+                {"reviewer": "claude", "status": "quota_exhausted", "retry_at": 1765588000000},
+                {"reviewer": "agy", "status": "quota_exhausted", "retry_at": "15:30"},
+                {"reviewer": "codex", "status": "quota_exhausted", "retry_at": null}
+              ]
+            }
+        """.trimIndent()
+        val dto = json.decodeFromString(AfBoardRunReviewDto.serializer(), payload)
+        val review = ParallelReviewMapper.mapRunReview("r-retry", "p-1", "sha1", dto, true)!!
+        assertEquals("2025-12-13T01:06:40Z", review.slots[0].nextCheckAt)
+        assertEquals("2025-12-13T01:06:40Z", review.slots[1].nextCheckAt)
+        assertEquals("15:30", review.slots[2].nextCheckAt)
+        assertNull(review.slots[3].nextCheckAt)
     }
 }

@@ -367,7 +367,7 @@ data class AfBoardRunReviewSlotDto(
     val sha: String? = null,
     @SerialName("head_sha") val headSha: String? = null,
     val reason: String? = null,
-    @SerialName("retry_at") val retryAt: String? = null,
+    @SerialName("retry_at") val retryAt: JsonPrimitive? = null,
     @SerialName("next_check_at") val nextCheckAt: String? = null,
     val invalidated: Boolean = false,
     val seq: Int? = null,
