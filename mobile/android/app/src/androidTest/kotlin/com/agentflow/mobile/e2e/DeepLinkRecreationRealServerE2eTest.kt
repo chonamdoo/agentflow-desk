@@ -2,6 +2,8 @@ package com.agentflow.mobile.e2e
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.net.Uri
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertCountEquals
@@ -22,27 +24,24 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.agentflow.mobile.MainActivity
 import com.agentflow.mobile.prefs.DisplayMode
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.FixMethodOrder
 import org.junit.Rule
 import org.junit.Test
+import org.junit.runners.MethodSorters
 
+@FixMethodOrder(MethodSorters.NAME_ASCENDING)
 class DeepLinkRecreationRealServerE2eTest {
 
     @get:Rule
     val composeRule = createEmptyComposeRule()
 
     @Test
-    fun consumedPairingDeepLinkDoesNotReopenPairingAfterActivityRecreationAgainstRealServer() {
+    fun t1_consumedPairingDeepLinkDoesNotReopenAfterThemeAndRotationRecreation() {
         val args = InstrumentationRegistry.getArguments()
         val pairUri = args.getString("afdesk_pair_uri")?.trim().orEmpty()
         require(pairUri.isNotEmpty()) {
             "Missing instrumentation argument 'afdesk_pair_uri'"
-        }
-        val newPairUri = args.getString("afdesk_new_pair_uri")?.trim().orEmpty()
-        require(newPairUri.isNotEmpty()) {
-            "Missing instrumentation argument 'afdesk_new_pair_uri'"
-        }
-        require(newPairUri != pairUri) {
-            "'afdesk_new_pair_uri' must be distinct from 'afdesk_pair_uri'"
         }
         val expectedProject = args.getString("afdesk_expected_project")?.trim().orEmpty().ifEmpty { "ux4b-demo-repo" }
         val expectedSession = args.getString("afdesk_expected_session")?.trim().orEmpty().ifEmpty { "UX4b Active Session" }
@@ -51,54 +50,91 @@ class DeepLinkRecreationRealServerE2eTest {
         val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
 
         ActivityScenario.launch<MainActivity>(launchIntent).use { scenario ->
-            completeInitialPairing()
+            try {
+                completeInitialPairing()
 
+                waitForText("프로젝트", timeoutMs = 20_000L)
+                composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
+                composeRule.waitForIdle()
+
+                waitForScrollableText(expectedProject, timeoutMs = 20_000L)
+                scrollToAndClick(expectedProject)
+
+                waitForScrollableText("작업 · PR", timeoutMs = 15_000L)
+                scrollToAndClick("작업 · PR")
+
+                waitForScrollableText(expectedSession, timeoutMs = 20_000L)
+                scrollToAndClick(expectedSession)
+
+                assertSessionPreservedWithoutPairingReentry(expectedProject, expectedSession)
+
+                val beforeRecreateId = currentActivityIdentity(scenario)
+                scenario.onActivity { activity ->
+                    activity.devicePrefs.setDisplayMode(DisplayMode.DARK)
+                }
+                composeRule.waitForIdle()
+                scenario.onActivity { activity ->
+                    activity.devicePrefs.setDisplayMode(DisplayMode.LIGHT)
+                }
+                composeRule.waitForIdle()
+
+                scenario.recreate()
+                composeRule.waitForIdle()
+
+                val afterThemeRecreateId = currentActivityIdentity(scenario)
+                assertNotEquals(beforeRecreateId, afterThemeRecreateId)
+                scenario.onActivity { activity ->
+                    assertEquals(DisplayMode.LIGHT, activity.devicePrefs.state.value.displayMode)
+                }
+                assertSessionPreservedWithoutPairingReentry(expectedProject, expectedSession)
+
+                val afterLandscapeId = rotateAndWaitForOrientation(
+                    scenario = scenario,
+                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,
+                    expectedOrientation = Configuration.ORIENTATION_LANDSCAPE,
+                    previousActivityId = afterThemeRecreateId,
+                )
+                assertNotEquals(afterThemeRecreateId, afterLandscapeId)
+                assertSessionPreservedWithoutPairingReentry(expectedProject, expectedSession)
+
+                val afterPortraitId = rotateAndWaitForOrientation(
+                    scenario = scenario,
+                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+                    expectedOrientation = Configuration.ORIENTATION_PORTRAIT,
+                    previousActivityId = afterLandscapeId,
+                )
+                assertNotEquals(afterLandscapeId, afterPortraitId)
+                assertSessionPreservedWithoutPairingReentry(expectedProject, expectedSession)
+            } finally {
+                runCatching {
+                    scenario.onActivity { activity ->
+                        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun t2_freshPairingDeepLinkViaOnNewIntentOpensPairingOnce() {
+        val args = InstrumentationRegistry.getArguments()
+        val pairUri = args.getString("afdesk_pair_uri")?.trim().orEmpty()
+        val newPairUri = args.getString("afdesk_new_pair_uri")?.trim().orEmpty()
+        require(newPairUri.isNotEmpty()) {
+            "Missing instrumentation argument 'afdesk_new_pair_uri'"
+        }
+        if (pairUri.isNotEmpty()) {
+            require(newPairUri != pairUri) {
+                "'afdesk_new_pair_uri' must be distinct from 'afdesk_pair_uri'"
+            }
+        }
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val launcherIntent = Intent(context, MainActivity::class.java)
+
+        ActivityScenario.launch<MainActivity>(launcherIntent).use { scenario ->
             waitForText("프로젝트", timeoutMs = 20_000L)
-            composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
-            composeRule.waitForIdle()
-
-            waitForScrollableText(expectedProject, timeoutMs = 20_000L)
-            scrollToAndClick(expectedProject)
-
-            waitForScrollableText("작업 · PR", timeoutMs = 15_000L)
-            scrollToAndClick("작업 · PR")
-
-            waitForScrollableText(expectedSession, timeoutMs = 20_000L)
-            scrollToAndClick(expectedSession)
-
-            waitForText(expectedSession, timeoutMs = 15_000L)
-            waitForText(expectedProject, timeoutMs = 15_000L)
-            composeRule.onAllNodesWithText(expectedSession).onFirst().assertIsDisplayed()
-            composeRule.onAllNodesWithText(expectedProject).onFirst().assertIsDisplayed()
-            composeRule.onAllNodesWithText("대화를 불러오지 못했습니다").assertCountEquals(0)
-
-            scenario.onActivity { activity ->
-                activity.devicePrefs.setDisplayMode(DisplayMode.DARK)
-            }
-            composeRule.waitForIdle()
-            scenario.onActivity { activity ->
-                activity.devicePrefs.setDisplayMode(DisplayMode.LIGHT)
-            }
-            composeRule.waitForIdle()
-
-            scenario.recreate()
-            composeRule.waitForIdle()
-
-            scenario.onActivity { activity ->
-                assertEquals(DisplayMode.LIGHT, activity.devicePrefs.state.value.displayMode)
-            }
-
-            composeRule.onAllNodesWithText("호스트 확인").assertCountEquals(0)
-            composeRule.onAllNodesWithText("코드가 같습니다").assertCountEquals(0)
-            composeRule.onAllNodesWithText("주소가 같습니다").assertCountEquals(0)
-            composeRule.onAllNodesWithText("1 / 4").assertCountEquals(0)
-
-            waitForText(expectedSession, timeoutMs = 15_000L)
-            waitForText(expectedProject, timeoutMs = 15_000L)
-            composeRule.onAllNodesWithText(expectedSession).onFirst().assertIsDisplayed()
-            composeRule.onAllNodesWithText(expectedProject).onFirst().assertIsDisplayed()
-            composeRule.onAllNodesWithText("대화를 불러오지 못했습니다").assertCountEquals(0)
-            composeRule.onAllNodesWithText("오프라인 상태에서는 메시지를 보낼 수 없습니다. 연결 후 다시 시도해 주세요.").assertCountEquals(0)
+            assertNoPairingPromptVisible()
 
             scenario.onActivity { activity ->
                 val freshIntent = Intent(Intent.ACTION_VIEW, Uri.parse(newPairUri), activity, MainActivity::class.java).apply {
@@ -111,7 +147,76 @@ class DeepLinkRecreationRealServerE2eTest {
             waitForText("호스트 확인", timeoutMs = 15_000L)
             composeRule.onAllNodesWithText("호스트 확인").onFirst().assertIsDisplayed()
             composeRule.onAllNodesWithText("1 / 4").onFirst().assertIsDisplayed()
+
+            scrollToAndClick("뒤로")
+            waitForText("프로젝트", timeoutMs = 15_000L)
+            assertNoPairingPromptVisible()
+
+            scenario.recreate()
+            composeRule.waitForIdle()
+
+            waitForText("프로젝트", timeoutMs = 15_000L)
+            assertNoPairingPromptVisible()
         }
+    }
+
+    private fun currentActivityIdentity(scenario: ActivityScenario<MainActivity>): Int {
+        var identity = 0
+        scenario.onActivity { activity ->
+            identity = System.identityHashCode(activity)
+        }
+        return identity
+    }
+
+    private fun rotateAndWaitForOrientation(
+        scenario: ActivityScenario<MainActivity>,
+        requestedOrientation: Int,
+        expectedOrientation: Int,
+        previousActivityId: Int,
+    ): Int {
+        scenario.onActivity { activity ->
+            activity.requestedOrientation = requestedOrientation
+        }
+        composeRule.waitUntil(timeoutMillis = 20_000L) {
+            runCatching {
+                var matched = false
+                scenario.onActivity { activity ->
+                    val orientationOk = activity.resources.configuration.orientation == expectedOrientation
+                    val recreated = System.identityHashCode(activity) != previousActivityId
+                    matched = orientationOk && recreated
+                }
+                matched
+            }.getOrDefault(false)
+        }
+        composeRule.waitForIdle()
+        var actualOrientation = Configuration.ORIENTATION_UNDEFINED
+        var actualIdentity = 0
+        scenario.onActivity { activity ->
+            actualOrientation = activity.resources.configuration.orientation
+            actualIdentity = System.identityHashCode(activity)
+        }
+        assertEquals(expectedOrientation, actualOrientation)
+        return actualIdentity
+    }
+
+    private fun assertNoPairingPromptVisible() {
+        composeRule.onAllNodesWithText("호스트 확인").assertCountEquals(0)
+        composeRule.onAllNodesWithText("코드가 같습니다").assertCountEquals(0)
+        composeRule.onAllNodesWithText("주소가 같습니다").assertCountEquals(0)
+        composeRule.onAllNodesWithText("1 / 4").assertCountEquals(0)
+    }
+
+    private fun assertSessionPreservedWithoutPairingReentry(
+        expectedProject: String,
+        expectedSession: String,
+    ) {
+        assertNoPairingPromptVisible()
+        waitForText(expectedSession, timeoutMs = 15_000L)
+        waitForText(expectedProject, timeoutMs = 15_000L)
+        composeRule.onAllNodesWithText(expectedSession).onFirst().assertIsDisplayed()
+        composeRule.onAllNodesWithText(expectedProject).onFirst().assertIsDisplayed()
+        composeRule.onAllNodesWithText("대화를 불러오지 못했습니다").assertCountEquals(0)
+        composeRule.onAllNodesWithText("오프라인 상태에서는 메시지를 보낼 수 없습니다. 연결 후 다시 시도해 주세요.").assertCountEquals(0)
     }
 
     private fun completeInitialPairing() {
