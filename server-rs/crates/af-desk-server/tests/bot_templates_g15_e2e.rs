@@ -90,7 +90,13 @@ impl Harness {
     }
 }
 
-async fn req_json(port: u16, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+async fn req_json_with_token(
+    port: u16,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect");
@@ -105,7 +111,7 @@ async fn req_json(port: u16, method: &str, path: &str, body: Option<Value>) -> (
         .method(Method::from_bytes(method.as_bytes()).expect("method"))
         .uri(path)
         .header("host", format!("127.0.0.1:{port}"))
-        .header("authorization", format!("Bearer {TOKEN}"));
+        .header("authorization", format!("Bearer {token}"));
     let bytes = match body {
         Some(v) => {
             builder = builder.header("content-type", "application/json");
@@ -121,6 +127,53 @@ async fn req_json(port: u16, method: &str, path: &str, body: Option<Value>) -> (
     let collected = resp.into_body().collect().await.expect("body").to_bytes();
     let parsed = serde_json::from_slice(&collected).unwrap_or(Value::Null);
     (status, parsed)
+}
+
+async fn req_json(port: u16, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+    req_json_with_token(port, TOKEN, method, path, body).await
+}
+
+async fn pair_mobile_token(port: u16, scope: &str, device_name: &str) -> String {
+    let (st, pair_code) = req_json(
+        port,
+        "POST",
+        "/api/network/mobile-pair",
+        Some(json!({ "scope": scope, "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "mobile-pair {scope}: {pair_code}");
+    let code = pair_code["code"].as_str().expect("pair code");
+    let (st, exch) = req_json(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        Some(json!({ "code": code, "deviceName": device_name, "scope": scope })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "pair exchange {scope}: {exch}");
+    exch["sessionToken"]
+        .as_str()
+        .expect("sessionToken")
+        .to_string()
+}
+
+fn bot_roster_signature(list_resp: &Value) -> Vec<(String, String, String, String, i64)> {
+    let mut rows: Vec<(String, String, String, String, i64)> = list_resp["bots"]
+        .as_array()
+        .expect("bots array")
+        .iter()
+        .map(|b| {
+            (
+                b["botId"].as_str().unwrap_or("").to_string(),
+                b["displayName"].as_str().unwrap_or("").to_string(),
+                b["state"].as_str().unwrap_or("").to_string(),
+                b["writeMode"].as_str().unwrap_or("").to_string(),
+                b["autonomyLevel"].as_i64().unwrap_or(-1),
+            )
+        })
+        .collect();
+    rows.sort();
+    rows
 }
 
 async fn spawn_mock_remote(
@@ -1085,5 +1138,659 @@ async fn bot_import_safety_guards() {
         );
     }
 
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn c09_preview_zero_side_effects_rerequest_cancel_retry_duplicate_and_reinstall_parity() {
+    let h = Harness::start("c09-reinstall-parity").await;
+    let p = h.port();
+
+    let mobile_std = pair_mobile_token(p, "mobile:standard", "PhoneStandard").await;
+    let mobile_ro = pair_mobile_token(p, "mobile:readonly", "PhoneReadonly").await;
+
+    let (st, bots_0) = req_json(p, "GET", "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK, "{bots_0}");
+    let bots_0_count = bots_0["bots"].as_array().expect("bots").len();
+    let (st, conns_0) = req_json(p, "GET", "/api/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{conns_0}");
+    let conns_0_count = conns_0["connectors"].as_array().map_or(0, Vec::len);
+    let (st, board_0) = req_json(p, "GET", "/api/bots/board", None).await;
+    assert_eq!(st, StatusCode::OK, "{board_0}");
+    let approvals_0_count = board_0["approvals"].as_array().map_or(0, Vec::len);
+
+    let (st, _) = req_json(p, "GET", "/api/bots/templates", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = req_json(p, "GET", "/api/bots/packs", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = req_json(p, "GET", "/api/bots/role-packs", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, ver_mismatch) = req_json(
+        p,
+        "POST",
+        "/api/bots/templates/pr_review/preview",
+        Some(json!({ "packVersion": 999 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{ver_mismatch}");
+    assert_eq!(ver_mismatch["error"]["code"], "template_changed");
+
+    let (st, prev_1) = req_json(
+        p,
+        "POST",
+        "/api/bots/templates/pr_review/preview",
+        Some(json!({ "packVersion": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{prev_1}");
+    let (st, _) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/preview",
+        Some(json!({ "files": [{ "relPath": "BOT.md", "contentUtf8": "# 검토 전용 봇\n읽기 전용" }] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = req_json(
+        p,
+        "POST",
+        "/api/bots/draft",
+        Some(json!({ "text": "PR 리뷰를 도와주는 봇" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, bots_after_preview) = req_json(p, "GET", "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        bots_after_preview["bots"].as_array().map(Vec::len),
+        Some(bots_0_count)
+    );
+    let (st, conns_after_preview) = req_json(p, "GET", "/api/connectors", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        conns_after_preview["connectors"]
+            .as_array()
+            .map_or(0, Vec::len),
+        conns_0_count
+    );
+    let (st, board_after_preview) = req_json(p, "GET", "/api/bots/board", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        board_after_preview["approvals"]
+            .as_array()
+            .map_or(0, Vec::len),
+        approvals_0_count
+    );
+
+    let intent_1 = prev_1["preview"]["intentId"].as_str().expect("intent_1");
+    let sha_1 = prev_1["preview"]["previewSha256"].as_str().expect("sha_1");
+    let epoch_1 = prev_1["policyEpoch"].as_i64().expect("epoch_1");
+    let files_1 = prev_1["files"].clone();
+
+    let (st, appr_1_resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/install-approvals",
+        Some(json!({
+            "intentId": intent_1,
+            "payloadSha256": sha_1,
+            "policyEpoch": epoch_1,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{appr_1_resp}");
+    let appr_1 = appr_1_resp["approval"]["approvalId"]
+        .as_str()
+        .expect("appr_1");
+
+    let (st, prev_rereq) = req_json(
+        p,
+        "POST",
+        "/api/bots/templates/pr_review/preview",
+        Some(json!({ "packVersion": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{prev_rereq}");
+    assert_eq!(prev_rereq["preview"]["intentId"], intent_1);
+
+    let (st, appr_2_resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/install-approvals",
+        Some(json!({
+            "intentId": intent_1,
+            "payloadSha256": sha_1,
+            "policyEpoch": epoch_1,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{appr_2_resp}");
+    let appr_2 = appr_2_resp["approval"]["approvalId"]
+        .as_str()
+        .expect("appr_2");
+    assert_ne!(appr_1, appr_2);
+
+    let (st, old_approve) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/packs/install-approvals/{appr_1}/approve"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{old_approve}");
+    assert_eq!(old_approve["error"]["code"], "approval_not_pending");
+
+    let (st, cancel_commit) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/commit",
+        Some(json!({
+            "intentId": intent_1,
+            "previewSha256": sha_1,
+            "approvalId": appr_2,
+            "policyEpoch": epoch_1,
+            "files": files_1,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{cancel_commit}");
+    assert_eq!(cancel_commit["error"]["code"], "approval_not_approved");
+
+    let (st, bots_after_cancel) = req_json(p, "GET", "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        bots_after_cancel["bots"].as_array().map(Vec::len),
+        Some(bots_0_count)
+    );
+
+    let (st, _) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/packs/install-approvals/{appr_2}/approve"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, appr_3_resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/install-approvals",
+        Some(json!({
+            "intentId": intent_1,
+            "payloadSha256": sha_1,
+            "policyEpoch": epoch_1,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{appr_3_resp}");
+    let appr_3 = appr_3_resp["approval"]["approvalId"]
+        .as_str()
+        .expect("appr_3");
+
+    let (st, voided_commit) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/commit",
+        Some(json!({
+            "intentId": intent_1,
+            "previewSha256": sha_1,
+            "approvalId": appr_2,
+            "policyEpoch": epoch_1,
+            "files": files_1,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{voided_commit}");
+    assert_eq!(voided_commit["error"]["code"], "approval_not_approved");
+
+    let (st, _) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/packs/install-approvals/{appr_3}/approve"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let commit_body = json!({
+        "intentId": intent_1,
+        "previewSha256": sha_1,
+        "approvalId": appr_3,
+        "policyEpoch": epoch_1,
+        "files": files_1,
+    });
+    let ((st_a, resp_a), (st_b, resp_b)) = tokio::join!(
+        req_json(
+            p,
+            "POST",
+            "/api/bots/packs/commit",
+            Some(commit_body.clone())
+        ),
+        req_json(p, "POST", "/api/bots/packs/commit", Some(commit_body)),
+    );
+    let statuses = [st_a, st_b];
+    assert_eq!(
+        statuses.iter().filter(|s| **s == StatusCode::OK).count(),
+        1,
+        "expected exactly one commit OK: ({st_a}, {resp_a}) vs ({st_b}, {resp_b})"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == StatusCode::CONFLICT)
+            .count(),
+        1,
+        "expected exactly one commit CONFLICT: ({st_a}, {resp_a}) vs ({st_b}, {resp_b})"
+    );
+    let ok_commit = if st_a == StatusCode::OK {
+        resp_a
+    } else {
+        resp_b
+    };
+    let bot_1_id = ok_commit["botId"].as_str().expect("bot_1_id").to_string();
+
+    let (st, bots_after_install) = req_json(p, "GET", "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        bots_after_install["bots"].as_array().map(Vec::len),
+        Some(bots_0_count + 1)
+    );
+    let (st, skills_resp) = req_json(p, "GET", &format!("/api/bots/{bot_1_id}/skills"), None).await;
+    assert_eq!(st, StatusCode::OK, "{skills_resp}");
+    assert_eq!(skills_resp["skills"].as_array().map_or(0, Vec::len), 0);
+
+    let (st, dup_prev) = req_json(
+        p,
+        "POST",
+        "/api/bots/templates/pr_review/preview",
+        Some(json!({ "packVersion": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{dup_prev}");
+    let (st, dup_appr) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/install-approvals",
+        Some(json!({
+            "intentId": dup_prev["preview"]["intentId"],
+            "payloadSha256": dup_prev["preview"]["previewSha256"],
+            "policyEpoch": dup_prev["policyEpoch"],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{dup_appr}");
+    assert_eq!(dup_appr["error"]["code"], "intent_not_previewed");
+
+    let (st, del_resp) = req_json(p, "DELETE", &format!("/api/bots/{bot_1_id}"), None).await;
+    assert_eq!(st, StatusCode::OK, "{del_resp}");
+    assert_eq!(del_resp["bot"]["state"], "archived");
+
+    let (st, prev_reinstall) = req_json(
+        p,
+        "POST",
+        "/api/bots/templates/pr_review/preview",
+        Some(json!({ "packVersion": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{prev_reinstall}");
+    let intent_2 = prev_reinstall["preview"]["intentId"]
+        .as_str()
+        .expect("intent_2");
+    assert_ne!(intent_2, intent_1);
+    let sha_2 = prev_reinstall["preview"]["previewSha256"]
+        .as_str()
+        .expect("sha_2");
+    let epoch_2 = prev_reinstall["policyEpoch"].as_i64().expect("epoch_2");
+    let files_2 = prev_reinstall["files"].clone();
+
+    let (st, appr_re) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/install-approvals",
+        Some(json!({
+            "intentId": intent_2,
+            "payloadSha256": sha_2,
+            "policyEpoch": epoch_2,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{appr_re}");
+    let appr_re_id = appr_re["approval"]["approvalId"]
+        .as_str()
+        .expect("appr_re_id");
+    let (st, _) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/packs/install-approvals/{appr_re_id}/approve"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, commit_re) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/commit",
+        Some(json!({
+            "intentId": intent_2,
+            "previewSha256": sha_2,
+            "approvalId": appr_re_id,
+            "policyEpoch": epoch_2,
+            "files": files_2,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{commit_re}");
+    let bot_2_id = commit_re["botId"].as_str().expect("bot_2_id");
+    assert_ne!(bot_2_id, bot_1_id);
+
+    let (st, desktop_bots) = req_json(p, "GET", "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK, "{desktop_bots}");
+    let (st, mobile_std_bots) = req_json_with_token(p, &mobile_std, "GET", "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK, "{mobile_std_bots}");
+    let (st, mobile_ro_bots) = req_json_with_token(p, &mobile_ro, "GET", "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK, "{mobile_ro_bots}");
+
+    let desktop_sig = bot_roster_signature(&desktop_bots);
+    assert_eq!(desktop_sig, bot_roster_signature(&mobile_std_bots));
+    assert_eq!(desktop_sig, bot_roster_signature(&mobile_ro_bots));
+    assert!(
+        desktop_sig
+            .iter()
+            .any(|(id, name, state, wm, level)| id == bot_2_id
+                && name == "PR 리뷰"
+                && state == "active"
+                && wm == "read_only"
+                && *level == 0)
+    );
+    assert!(
+        desktop_sig
+            .iter()
+            .any(|(id, _, state, _, _)| id == &bot_1_id && state == "archived")
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn c09_readonly_revoked_estop_and_offline_retry_zero_side_effects() {
+    let h = Harness::start("c09-guards-offline").await;
+    let p = h.port();
+
+    let mobile_std = pair_mobile_token(p, "mobile:standard", "PhoneStdGuard").await;
+    let mobile_ro = pair_mobile_token(p, "mobile:readonly", "PhoneRoGuard").await;
+
+    let (st, bots_0) = req_json(p, "GET", "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let bots_0_count = bots_0["bots"].as_array().expect("bots").len();
+
+    for token in [&mobile_ro, &mobile_std] {
+        for (path, payload) in [
+            (
+                "/api/bots/templates/pr_review/preview",
+                json!({ "packVersion": 1 }),
+            ),
+            (
+                "/api/bots/packs/preview",
+                json!({ "files": [{ "relPath": "BOT.md", "contentUtf8": "# x" }] }),
+            ),
+            (
+                "/api/bots/import/bundle/preview",
+                json!({ "rawText": "# x" }),
+            ),
+            (
+                "/api/bots/packs/install-approvals",
+                json!({ "intentId": "intent-x", "payloadSha256": "a".repeat(64) }),
+            ),
+            (
+                "/api/bots/packs/commit",
+                json!({ "intentId": "intent-x", "previewSha256": "a".repeat(64), "approvalId": "appr-x", "files": [{ "relPath": "BOT.md", "contentUtf8": "# x" }] }),
+            ),
+        ] {
+            let (st, denied) = req_json_with_token(p, token, "POST", path, Some(payload)).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{path}: {denied}");
+        }
+    }
+
+    let (st, revoke_resp) =
+        req_json_with_token(p, &mobile_ro, "DELETE", "/api/mobile/devices/current", None).await;
+    assert_eq!(st, StatusCode::OK, "{revoke_resp}");
+    let (st, after_revoke) = req_json_with_token(p, &mobile_ro, "GET", "/api/bots", None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{after_revoke}");
+
+    let (st, prev_bug) = req_json(
+        p,
+        "POST",
+        "/api/bots/templates/bug_investigation/preview",
+        Some(json!({ "packVersion": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{prev_bug}");
+    let intent_bug = prev_bug["preview"]["intentId"]
+        .as_str()
+        .expect("intent_bug");
+    let sha_bug = prev_bug["preview"]["previewSha256"]
+        .as_str()
+        .expect("sha_bug");
+    let epoch_before = prev_bug["policyEpoch"].as_i64().expect("epoch_before");
+    let files_bug = prev_bug["files"].clone();
+
+    let (st, appr_pre) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/install-approvals",
+        Some(json!({
+            "intentId": intent_bug,
+            "payloadSha256": sha_bug,
+            "policyEpoch": epoch_before,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{appr_pre}");
+    let appr_pre_id = appr_pre["approval"]["approvalId"]
+        .as_str()
+        .expect("appr_pre_id");
+    let (st, _) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/packs/install-approvals/{appr_pre_id}/approve"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, estop_on) = req_json(
+        p,
+        "POST",
+        "/api/bots/estop",
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{estop_on}");
+
+    let (st, blocked_estop) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/commit",
+        Some(json!({
+            "intentId": intent_bug,
+            "previewSha256": sha_bug,
+            "approvalId": appr_pre_id,
+            "policyEpoch": epoch_before,
+            "files": files_bug,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{blocked_estop}");
+    assert_eq!(blocked_estop["error"]["code"], "estop_active");
+
+    let (st, estop_off) = req_json(
+        p,
+        "POST",
+        "/api/bots/estop",
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{estop_off}");
+
+    let (st, stale_epoch_commit) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/commit",
+        Some(json!({
+            "intentId": intent_bug,
+            "previewSha256": sha_bug,
+            "approvalId": appr_pre_id,
+            "policyEpoch": epoch_before,
+            "files": files_bug,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_epoch_commit}");
+    assert_eq!(stale_epoch_commit["error"]["code"], "policy_epoch_mismatch");
+
+    let (st, bots_mid) = req_json(p, "GET", "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        bots_mid["bots"].as_array().map(Vec::len),
+        Some(bots_0_count)
+    );
+
+    let (st, prev_bug_2) = req_json(
+        p,
+        "POST",
+        "/api/bots/templates/bug_investigation/preview",
+        Some(json!({ "packVersion": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{prev_bug_2}");
+    let epoch_after = prev_bug_2["policyEpoch"].as_i64().expect("epoch_after");
+    assert!(epoch_after > epoch_before);
+    let (st, appr_post) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/install-approvals",
+        Some(json!({
+            "intentId": prev_bug_2["preview"]["intentId"],
+            "payloadSha256": prev_bug_2["preview"]["previewSha256"],
+            "policyEpoch": epoch_after,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{appr_post}");
+    let appr_post_id = appr_post["approval"]["approvalId"]
+        .as_str()
+        .expect("appr_post_id");
+    let (st, _) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/packs/install-approvals/{appr_post_id}/approve"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, commit_post) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/commit",
+        Some(json!({
+            "intentId": prev_bug_2["preview"]["intentId"],
+            "previewSha256": prev_bug_2["preview"]["previewSha256"],
+            "approvalId": appr_post_id,
+            "policyEpoch": epoch_after,
+            "files": prev_bug_2["files"],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{commit_post}");
+
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind closed");
+    let closed_addr = closed_listener.local_addr().expect("closed addr");
+    drop(closed_listener);
+    h.server
+        .set_connector_egress_override("offline-c09.test:80", closed_addr);
+    let remote_md = "---\nname: 오프라인 복구 봇\nrole: 오프라인 재시도 테스트\n---\n# 오프라인 복구 봇\n읽기 전용\n";
+    let remote_sha = sha256_lower_hex(remote_md.as_bytes());
+    let (st, offline_resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/templates/link/preview",
+        Some(json!({
+            "url": "http://offline-c09.test/BOT.md",
+            "expectedSha256": remote_sha,
+        })),
+    )
+    .await;
+    assert!(
+        !st.is_success(),
+        "offline preview must fail closed: ({st}, {offline_resp})"
+    );
+    let (st, bots_after_offline) = req_json(p, "GET", "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        bots_after_offline["bots"].as_array().map(Vec::len),
+        Some(bots_0_count + 1)
+    );
+
+    let (mock_addr, stop_mock) = spawn_mock_remote(remote_md).await;
+    h.server
+        .set_connector_egress_override("offline-c09.test:80", mock_addr);
+    let (st, online_prev) = req_json(
+        p,
+        "POST",
+        "/api/bots/templates/link/preview",
+        Some(json!({
+            "url": "http://offline-c09.test/BOT.md",
+            "expectedSha256": remote_sha,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{online_prev}");
+    let (st, appr_link) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/install-approvals",
+        Some(json!({
+            "intentId": online_prev["installPreview"]["intentId"],
+            "payloadSha256": online_prev["installPreview"]["previewSha256"],
+            "policyEpoch": online_prev["policyEpoch"],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{appr_link}");
+    let appr_link_id = appr_link["approval"]["approvalId"]
+        .as_str()
+        .expect("appr_link_id");
+    let (st, _) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/packs/install-approvals/{appr_link_id}/approve"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, commit_link) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/commit",
+        Some(json!({
+            "intentId": online_prev["installPreview"]["intentId"],
+            "previewSha256": online_prev["installPreview"]["previewSha256"],
+            "approvalId": appr_link_id,
+            "policyEpoch": online_prev["policyEpoch"],
+            "files": online_prev["files"],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{commit_link}");
+    let (st, bots_final) = req_json(p, "GET", "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        bots_final["bots"].as_array().map(Vec::len),
+        Some(bots_0_count + 2)
+    );
+
+    let _ = stop_mock.send(());
     h.shutdown().await;
 }

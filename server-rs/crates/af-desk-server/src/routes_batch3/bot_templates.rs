@@ -933,6 +933,7 @@ async fn handle_template_preview(
     ctx: &Batch3Context<'_>,
     b1: &Batch1Context<'_>,
 ) -> Result<Response<Full<Bytes>>, Fail> {
+    require_local_owner(ctx)?;
     let tid = try_decode_uri_component(raw_id).trim().to_string();
     if tid.is_empty() || tid.contains('/') {
         return Err(bad("invalid_template_id", "Invalid templateId"));
@@ -948,6 +949,21 @@ async fn handle_template_preview(
                 format!("Template '{tid}' not found"),
             )
         })?;
+    if ctx.body.iter().any(|b| !b.is_ascii_whitespace()) {
+        let body = ctx.parse_json()?;
+        if let Some(req_ver) = body.get("packVersion").and_then(Value::as_i64) {
+            let current_ver = tpl.listing["packVersion"].as_i64().unwrap_or(1);
+            if req_ver != current_ver {
+                return Err(api(
+                    StatusCode::CONFLICT,
+                    "template_changed",
+                    format!(
+                        "Template '{tid}' packVersion mismatch (requested {req_ver}, current {current_ver})"
+                    ),
+                ));
+            }
+        }
+    }
     let connected = connected_providers(ctx).await;
     let listing = listing_with_connected(tpl, &connected);
     let (title, summary) = (
@@ -1203,6 +1219,7 @@ async fn post_inner(
     let resp = match sub {
         "/templates/link/preview" => handle_link_preview(ctx, b1).await?,
         "/import/bundle/preview" | "/packs/preview" => {
+            require_local_owner(ctx)?;
             let body = ctx.parse_json()?;
             let (files, fmt) = parse_files(&body)?;
             let slug = jstr(&body, &["selectedAgentSlug"]);
