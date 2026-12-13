@@ -1624,6 +1624,7 @@ pub async fn spawn_server_without_af_projector(
     .await
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn spawn_server_isolated(
     config: Config,
     home: PathBuf,

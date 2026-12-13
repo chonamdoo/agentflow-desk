@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::auth::VerifiedAttachSession;
@@ -159,18 +159,15 @@ pub struct SshAttachManager {
     instance_id: String,
     version: String,
     runtime: Mutex<AttachRuntime>,
-    revoked_tx: broadcast::Sender<String>,
 }
 
 impl SshAttachManager {
     pub fn new(feature_enabled: bool, instance_id: String, version: String) -> Self {
-        let (revoked_tx, _) = broadcast::channel(64);
         Self {
             feature_enabled,
             instance_id,
             version,
             runtime: Mutex::new(AttachRuntime::default()),
-            revoked_tx,
         }
     }
 
@@ -220,17 +217,12 @@ impl SshAttachManager {
             rt.burned_until = None;
             rt.listener.take()
         });
-        let _ = self.revoked_tx.send("*".to_string());
         if let Some(mut handle) = handle {
             let _ = handle.stop_tx.send(true);
             if let Some(task) = handle.task.take() {
                 let _ = task.await;
             }
         }
-    }
-
-    pub fn subscribe_revocations(&self) -> broadcast::Receiver<String> {
-        self.revoked_tx.subscribe()
     }
 
     pub fn set_session_ttl(&self, ttl: Duration) {
@@ -533,18 +525,6 @@ impl SshAttachManager {
         matched
     }
 
-    pub fn is_session_active(&self, session_id: &str) -> bool {
-        if !self.is_enabled() {
-            return false;
-        }
-        let now = Instant::now();
-        let Ok(mut rt) = self.runtime.lock() else {
-            return false;
-        };
-        rt.sessions.retain(|_, s| s.expires_at > now);
-        rt.sessions.contains_key(session_id)
-    }
-
     pub(crate) fn session_subscription(
         &self,
         session_id: &str,
@@ -563,22 +543,16 @@ impl SshAttachManager {
     }
 
     pub fn revoke_session(&self, session_id: &str) -> bool {
-        let removed = self
-            .runtime
+        self.runtime
             .lock()
             .ok()
-            .is_some_and(|mut rt| rt.sessions.remove(session_id).is_some());
-        if removed {
-            let _ = self.revoked_tx.send(session_id.to_string());
-        }
-        removed
+            .is_some_and(|mut rt| rt.sessions.remove(session_id).is_some())
     }
 
     pub fn revoke_all_sessions(&self) {
         if let Ok(mut rt) = self.runtime.lock() {
             rt.sessions.clear();
         }
-        let _ = self.revoked_tx.send("*".to_string());
     }
 
     pub fn list_active_device_records(&self, current_session_id: Option<&str>) -> Vec<Value> {
