@@ -293,6 +293,35 @@ fn resolve_verified_backup_file(
     Ok((canon_file, meta.len()))
 }
 
+fn clear_projected_bot_memory_files(data_dir: &Path) {
+    let bots_root = data_dir.join("bots");
+    let Ok(root_meta) = fs::symlink_metadata(&bots_root) else {
+        return;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&bots_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let bot_dir = entry.path();
+        let Ok(dir_meta) = fs::symlink_metadata(&bot_dir) else {
+            continue;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            continue;
+        }
+        let memory_file = bot_dir.join("MEMORY.md");
+        if let Ok(file_meta) = fs::symlink_metadata(&memory_file)
+            && !file_meta.file_type().is_symlink()
+            && file_meta.is_file()
+        {
+            let _ = fs::remove_file(&memory_file);
+        }
+    }
+}
+
 pub(crate) async fn handle_restore_bot_backup(
     ctx: &Batch3Context<'_>,
     b1: &Batch1Context<'_>,
@@ -345,8 +374,9 @@ pub(crate) async fn handle_restore_bot_backup(
     }
 
     let restore_res = run_db(ctx.db, move |db| {
-        let report =
-            db.restore_from_verified_backup_staged(&backup_path, |live_db, staged_db| {
+        let (report, memory_report) = db.restore_from_verified_backup_staged_with_memory_report(
+            &backup_path,
+            |live_db, staged_db| {
                 let live_snapshot =
                     read_db_safety_snapshot(live_db).map_err(|err| DbError::Conflict {
                         code: "backup_restore_failed",
@@ -369,14 +399,16 @@ pub(crate) async fn handle_restore_bot_backup(
                         message: err.message,
                     },
                 })
-            })?;
+            },
+        )?;
         let (estop_active, _, estop_epoch) = db.get_estop_state()?;
-        Ok((report, estop_active, estop_epoch))
+        Ok((report, memory_report, estop_active, estop_epoch))
     })
     .await;
 
     match restore_res {
-        Ok((report, estop_active, estop_epoch)) => {
+        Ok((report, memory_report, estop_active, estop_epoch)) => {
+            clear_projected_bot_memory_files(ctx.data_dir);
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             json_response_opts(
                 StatusCode::OK,
@@ -386,6 +418,7 @@ pub(crate) async fn handle_restore_bot_backup(
                     "fileName": file_name,
                     "byteLen": byte_len,
                     "sqliteSanitization": report,
+                    "memoryTombstoneSanitization": memory_report,
                     "postRestoreState": {
                         "estopActive": estop_active,
                         "estopEpoch": estop_epoch,
@@ -790,4 +823,578 @@ pub(crate) async fn handle_register_bot_mcp_connector(
         }
     }
     json_response_opts(StatusCode::CREATED, &out, ctx.csp_host, ctx.skip_csp)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Request, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use serde_json::{Value, json};
+    use tokio::net::TcpStream;
+
+    use crate::config::{Config, HostMode};
+    use crate::server::{RunningServer, spawn_server_with_isolated_discovery};
+
+    const TOKEN: &str = "bots-817-memory-tombstone-e2e-token-0123456789abcdef";
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_root(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "af-817-e2e-{label}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir temp root");
+        dir
+    }
+
+    fn migrations_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../af-desk-db/migrations")
+    }
+
+    struct Harness {
+        server: RunningServer,
+        data_dir: PathBuf,
+        root: PathBuf,
+    }
+
+    impl Harness {
+        async fn start_at(root: PathBuf) -> Self {
+            let lock_home = root.join("home");
+            let data_dir = root.join("data");
+            let discovery_home = root.join("discovery-home");
+            let discovery_bin = root.join("discovery-bin");
+            fs::create_dir_all(&lock_home).expect("lock home");
+            fs::create_dir_all(&data_dir).expect("data dir");
+            fs::create_dir_all(&discovery_home).expect("discovery home");
+            fs::create_dir_all(&discovery_bin).expect("discovery bin");
+
+            let config = Config {
+                port: 0,
+                host: "127.0.0.1".to_string(),
+                token: TOKEN.to_string(),
+                allowed_origins: Vec::new(),
+                legacy_upstream: None,
+                shadow_log: None,
+                lock_home,
+                data_dir: Some(data_dir.clone()),
+                web_dir: None,
+                migrations_dir: Some(migrations_dir()),
+                version: "0.7.14-817".to_string(),
+                instance_id: "817-inst".to_string(),
+                attach_port: None,
+                headless_host: false,
+                host_mode: HostMode::Normal,
+                resume_cmd: None,
+            };
+            let server =
+                spawn_server_with_isolated_discovery(config, discovery_home, discovery_bin, true)
+                    .await
+                    .expect("spawn test server");
+            server.set_test_disk_free_bytes(Some(4u64 * 1024 * 1024 * 1024));
+            Self {
+                server,
+                data_dir,
+                root,
+            }
+        }
+
+        async fn start(label: &str) -> Self {
+            Self::start_at(temp_root(label)).await
+        }
+
+        fn port(&self) -> u16 {
+            self.server.local_addr.port()
+        }
+
+        async fn shutdown(self) {
+            self.server.shutdown().await;
+        }
+
+        async fn shutdown_and_cleanup(self) {
+            let root = self.root.clone();
+            self.server.shutdown().await;
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    async fn req_json_with_token(
+        port: u16,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{port}"));
+        if let Some(tok) = token {
+            builder = builder.header("authorization", format!("Bearer {tok}"));
+        }
+        let bytes = if let Some(val) = body {
+            builder = builder.header("content-type", "application/json");
+            Bytes::from(serde_json::to_vec(&val).expect("serialize body"))
+        } else {
+            Bytes::new()
+        };
+        let req = builder.body(Full::new(bytes)).expect("build request");
+        let resp = sender.send_request(req).await.expect("send request");
+        let status = resp.status();
+        let collected = resp.into_body().collect().await.expect("collect body");
+        let val: Value = serde_json::from_slice(&collected.to_bytes()).unwrap_or(Value::Null);
+        (status, val)
+    }
+
+    async fn req_json(
+        port: u16,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        req_json_with_token(port, method, path, Some(TOKEN), body).await
+    }
+
+    #[tokio::test]
+    async fn forgotten_memory_stays_absent_across_http_restore_and_restart_while_normal_memory_restores()
+     {
+        let root = temp_root("http-restore-restart");
+        let h = Harness::start_at(root.clone()).await;
+
+        let (st, bind_resp) = req_json(
+            h.port(),
+            "PUT",
+            "/api/bots/provider-bindings/bind-c55",
+            Some(json!({
+                "harness": "codex",
+                "model": "gpt-5",
+                "authMode": "host_cli_login"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{bind_resp}");
+
+        let (st, bot_resp) = req_json(
+            h.port(),
+            "POST",
+            "/api/bots",
+            Some(json!({
+                "displayName": "Memory Guard Bot",
+                "slug": "memory-guard-bot",
+                "role": "Assistant",
+                "bindingId": "bind-c55"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{bot_resp}");
+        let bot_id = bot_resp["bot"]["botId"]
+            .as_str()
+            .expect("botId")
+            .to_string();
+
+        let (st, revoked_resp) = req_json(
+            h.port(),
+            "POST",
+            &format!("/api/bots/{bot_id}/memory"),
+            Some(json!({
+                "noteId": "qax-revoked-note",
+                "title": "Revoked Canary",
+                "body": "QAXREVOKED secret memory content",
+                "pinned": true,
+                "priority": 10
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{revoked_resp}");
+
+        let (st, normal_resp) = req_json(
+            h.port(),
+            "POST",
+            &format!("/api/bots/{bot_id}/memory"),
+            Some(json!({
+                "noteId": "qax-normal-note",
+                "title": "Normal Memory",
+                "body": "QAXNORMAL retained memory content",
+                "pinned": false,
+                "priority": 5
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{normal_resp}");
+
+        let projected_dir = h.data_dir.join("bots").join(&bot_id);
+        fs::create_dir_all(&projected_dir).expect("mkdir projected bot dir");
+        let projected_memory = projected_dir.join("MEMORY.md");
+        fs::write(&projected_memory, "QAXREVOKED stale disk projection")
+            .expect("write stale memory");
+
+        let (st, prep_before) = req_json(
+            h.port(),
+            "POST",
+            &format!("/api/bots/{bot_id}/turns/prepare"),
+            Some(json!({
+                "conversationId": "conv-e2e-1",
+                "turnKey": "turn-before",
+                "userText": "remember"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{prep_before}");
+        assert!(
+            prep_before["memoryRenderedText"]
+                .as_str()
+                .unwrap_or("")
+                .contains("QAXREVOKED")
+        );
+        let cached_key_before = prep_before["cacheKey"].clone();
+
+        let (st, backup_resp) =
+            req_json(h.port(), "POST", "/api/bots/backups", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::CREATED, "{backup_resp}");
+        let file_name = backup_resp["fileName"]
+            .as_str()
+            .expect("fileName")
+            .to_string();
+
+        let (st, forget_resp) = req_json(
+            h.port(),
+            "DELETE",
+            &format!("/api/bots/{bot_id}/memory/qax-revoked-note?expectedRev=1"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{forget_resp}");
+        assert_eq!(forget_resp["ok"], true);
+
+        let (st, list_after_forget) = req_json(
+            h.port(),
+            "GET",
+            &format!("/api/bots/{bot_id}/memory?includeInactive=true"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{list_after_forget}");
+        let notes_after_forget = list_after_forget["notes"].as_array().expect("notes array");
+        assert_eq!(notes_after_forget.len(), 1);
+        assert_eq!(notes_after_forget[0]["noteId"], "qax-normal-note");
+
+        let (st, unauth_restore) = req_json_with_token(
+            h.port(),
+            "POST",
+            "/api/bots/backups/restore",
+            None,
+            Some(json!({ "fileName": file_name })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{unauth_restore}");
+        assert!(projected_memory.exists());
+
+        let (st, scoped_restore) = req_json(
+            h.port(),
+            "POST",
+            "/api/bots/backups/restore",
+            Some(json!({ "fileName": file_name, "scope": "bot" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{scoped_restore}");
+        assert_eq!(scoped_restore["error"]["code"], "invalid_restore_request");
+        assert!(projected_memory.exists());
+
+        let (st, restore_resp) = req_json(
+            h.port(),
+            "POST",
+            "/api/bots/backups/restore",
+            Some(json!({ "fileName": file_name })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{restore_resp}");
+        assert_eq!(restore_resp["ok"], true);
+        assert_eq!(restore_resp["restored"], true);
+        assert_eq!(
+            restore_resp["memoryTombstoneSanitization"]["preservedTombstones"],
+            1
+        );
+        assert_eq!(
+            restore_resp["memoryTombstoneSanitization"]["purgedMemoryNotes"],
+            1
+        );
+        assert!(!projected_memory.exists());
+
+        let (st, list_after_restore) = req_json(
+            h.port(),
+            "GET",
+            &format!("/api/bots/{bot_id}/memory?includeInactive=true"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{list_after_restore}");
+        let notes_after_restore = list_after_restore["notes"].as_array().expect("notes");
+        assert_eq!(notes_after_restore.len(), 1);
+        assert_eq!(notes_after_restore[0]["noteId"], "qax-normal-note");
+
+        let (st, pack_after_restore) = req_json(
+            h.port(),
+            "GET",
+            &format!("/api/bots/{bot_id}/memory/pack"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{pack_after_restore}");
+        let pack_rendered = pack_after_restore["renderedText"].as_str().unwrap_or("");
+        assert!(!pack_rendered.contains("QAXREVOKED"));
+        assert!(pack_rendered.contains("QAXNORMAL"));
+
+        let (st, prep_after_restore) = req_json(
+            h.port(),
+            "POST",
+            &format!("/api/bots/{bot_id}/turns/prepare"),
+            Some(json!({
+                "conversationId": "conv-e2e-1",
+                "turnKey": "turn-after-restore",
+                "userText": "remember again",
+                "cachedKey": cached_key_before
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{prep_after_restore}");
+        assert_eq!(prep_after_restore["cacheHit"], false);
+        assert!(
+            prep_after_restore["memoryGeneration"].as_i64().unwrap_or(0)
+                > prep_before["memoryGeneration"].as_i64().unwrap_or(0)
+        );
+        let turn_rendered = prep_after_restore["memoryRenderedText"]
+            .as_str()
+            .unwrap_or("");
+        assert!(!turn_rendered.contains("QAXREVOKED"));
+        assert!(turn_rendered.contains("QAXNORMAL"));
+        assert_eq!(
+            prep_after_restore["memoryNoteIds"],
+            json!(["qax-normal-note"])
+        );
+
+        let (st, readd_err) = req_json(
+            h.port(),
+            "POST",
+            &format!("/api/bots/{bot_id}/memory"),
+            Some(json!({
+                "noteId": "qax-revoked-note",
+                "title": "Attempt Resurrect",
+                "body": "QAXREVOKED retry"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{readd_err}");
+        assert_eq!(readd_err["error"]["code"], "note_forgotten");
+
+        h.shutdown().await;
+
+        let h2 = Harness::start_at(root).await;
+
+        let (st, list_restarted) = req_json(
+            h2.port(),
+            "GET",
+            &format!("/api/bots/{bot_id}/memory?includeInactive=true"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{list_restarted}");
+        let notes_restarted = list_restarted["notes"].as_array().expect("notes");
+        assert_eq!(notes_restarted.len(), 1);
+        assert_eq!(notes_restarted[0]["noteId"], "qax-normal-note");
+
+        let (st, pack_restarted) = req_json(
+            h2.port(),
+            "GET",
+            &format!("/api/bots/{bot_id}/memory/pack"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{pack_restarted}");
+        let restarted_pack = pack_restarted["renderedText"].as_str().unwrap_or("");
+        assert!(!restarted_pack.contains("QAXREVOKED"));
+        assert!(restarted_pack.contains("QAXNORMAL"));
+
+        let (st, prep_restarted) = req_json(
+            h2.port(),
+            "POST",
+            &format!("/api/bots/{bot_id}/turns/prepare"),
+            Some(json!({
+                "conversationId": "conv-e2e-1",
+                "turnKey": "turn-after-restart",
+                "userText": "remember after restart"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{prep_restarted}");
+        let restarted_prompt = prep_restarted["memoryRenderedText"].as_str().unwrap_or("");
+        assert!(!restarted_prompt.contains("QAXREVOKED"));
+        assert!(restarted_prompt.contains("QAXNORMAL"));
+        assert_eq!(prep_restarted["memoryNoteIds"], json!(["qax-normal-note"]));
+
+        h2.shutdown_and_cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn http_two_hop_restore_across_missing_bot_backup_still_blocks_revoked_memory() {
+        let h = Harness::start("two-hop-http").await;
+
+        let (st, bot1_resp) = req_json(
+            h.port(),
+            "POST",
+            "/api/bots",
+            Some(json!({
+                "displayName": "Bot One",
+                "slug": "bot-one-two-hop",
+                "role": "Assistant"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{bot1_resp}");
+
+        let (st, backup0_resp) =
+            req_json(h.port(), "POST", "/api/bots/backups", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::CREATED, "{backup0_resp}");
+        let backup0_name = backup0_resp["fileName"]
+            .as_str()
+            .expect("backup0 fileName")
+            .to_string();
+
+        let (st, bot2_resp) = req_json(
+            h.port(),
+            "POST",
+            "/api/bots",
+            Some(json!({
+                "displayName": "Bot Two",
+                "slug": "bot-two-two-hop",
+                "role": "Assistant"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{bot2_resp}");
+        let bot2_id = bot2_resp["bot"]["botId"]
+            .as_str()
+            .expect("bot2 id")
+            .to_string();
+
+        let (st, _) = req_json(
+            h.port(),
+            "POST",
+            &format!("/api/bots/{bot2_id}/memory"),
+            Some(json!({
+                "noteId": "bot2-revoked",
+                "title": "Bot2 Revoked",
+                "body": "QAXREVOKED_HTTP_HOP2"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let (st, _) = req_json(
+            h.port(),
+            "POST",
+            &format!("/api/bots/{bot2_id}/memory"),
+            Some(json!({
+                "noteId": "bot2-normal",
+                "title": "Bot2 Normal",
+                "body": "QAXNORMAL_HTTP_HOP2"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let (st, backup1_resp) =
+            req_json(h.port(), "POST", "/api/bots/backups", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::CREATED, "{backup1_resp}");
+        let backup1_name = backup1_resp["fileName"]
+            .as_str()
+            .expect("backup1 fileName")
+            .to_string();
+
+        let (st, forget_resp) = req_json(
+            h.port(),
+            "DELETE",
+            &format!("/api/bots/{bot2_id}/memory/bot2-revoked?expectedRev=1"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{forget_resp}");
+
+        let (st, hop1_resp) = req_json(
+            h.port(),
+            "POST",
+            "/api/bots/backups/restore",
+            Some(json!({ "fileName": backup0_name })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{hop1_resp}");
+        assert_eq!(
+            hop1_resp["memoryTombstoneSanitization"]["preservedTombstones"],
+            1
+        );
+
+        let (st, hop2_resp) = req_json(
+            h.port(),
+            "POST",
+            "/api/bots/backups/restore",
+            Some(json!({ "fileName": backup1_name })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{hop2_resp}");
+        assert_eq!(
+            hop2_resp["memoryTombstoneSanitization"]["preservedTombstones"],
+            1
+        );
+        assert_eq!(
+            hop2_resp["memoryTombstoneSanitization"]["purgedMemoryNotes"],
+            1
+        );
+
+        let (st, list_after) = req_json(
+            h.port(),
+            "GET",
+            &format!("/api/bots/{bot2_id}/memory?includeInactive=true"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{list_after}");
+        let notes = list_after["notes"].as_array().expect("notes");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["noteId"], "bot2-normal");
+
+        let (st, pack_after) = req_json(
+            h.port(),
+            "GET",
+            &format!("/api/bots/{bot2_id}/memory/pack"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{pack_after}");
+        let rendered = pack_after["renderedText"].as_str().unwrap_or("");
+        assert!(!rendered.contains("QAXREVOKED_HTTP_HOP2"));
+        assert!(rendered.contains("QAXNORMAL_HTTP_HOP2"));
+
+        h.shutdown_and_cleanup().await;
+    }
 }

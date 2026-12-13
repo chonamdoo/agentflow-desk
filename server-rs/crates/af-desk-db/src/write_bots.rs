@@ -6856,8 +6856,18 @@ impl DeskDb {
                      VALUES (?1, ?2, ?3, ?4) \
                      ON CONFLICT(bot_id, note_id) DO UPDATE SET \
                      rev = MAX(bot_memory_tombstones.rev, excluded.rev), \
-                     forgotten_at = excluded.forgotten_at",
+                     forgotten_at = MAX(bot_memory_tombstones.forgotten_at, excluded.forgotten_at)",
                     params![resolved_bid, nid, next_tombstone_rev, now],
+                )?;
+                tx.execute(
+                    "UPDATE bot_conversations \
+                     SET resume_token = NULL, \
+                         resume_binding_hash = NULL, \
+                         resume_epoch = resume_epoch + 1, \
+                         updated_at = ?2 \
+                     WHERE bot_id = ?1 \
+                       AND (resume_token IS NOT NULL OR resume_binding_hash IS NOT NULL)",
+                    params![resolved_bid, now],
                 )?;
                 let mem_gen = bump_memory_generation_on_conn(tx, &resolved_bid, now)?;
                 append_event_on_conn(
