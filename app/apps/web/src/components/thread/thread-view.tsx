@@ -228,6 +228,7 @@ export function ThreadView({
   return (
     <div
       className="flex min-h-0 flex-1 flex-col"
+      data-composer-surface={session.role === "orchestrator" ? "home" : "session"}
       data-retained-transcripts={retainedTranscriptCount}
     >
       <ThreadHeader session={session} running={running} />

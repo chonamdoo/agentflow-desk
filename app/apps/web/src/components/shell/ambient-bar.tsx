@@ -132,7 +132,7 @@ export function AmbientTopBar({
         data-testid="ambient-bar"
         data-estop={estopActive ? "active" : "idle"}
         className={cn(
-          "hidden shrink-0 items-center gap-2 border-b pr-5 pl-4 text-[14px] md:flex md:h-14",
+          "hidden shrink-0 items-center gap-[5px] border-b pr-5 pl-3 text-[15px] md:flex md:h-14",
           estopActive
             ? "border-[var(--halt-line)] bg-[var(--halt-bg)]"
             : "border-[var(--line)] bg-[var(--bg)]",

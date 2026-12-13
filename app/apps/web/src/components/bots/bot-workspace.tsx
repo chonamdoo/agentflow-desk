@@ -53,6 +53,13 @@ import { useCommitRoomCardMutation } from "@/lib/decision-queries";
 import { useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
+import {
+  botDraftKey,
+  resolveBotDraftAccount,
+  resolveBotDraftHost,
+  resolveBotDraftScope,
+  useBotDraftStore,
+} from "@/stores/bot-drafts";
 import { type ComposerAttachment, newSessionDraftKey, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { useNewSessionStore } from "@/stores/new-session";
@@ -1081,10 +1088,11 @@ export function BotWorkspace({
     }
   }, [streamingMessageId]);
   const storeHostMode = useConnectionStore((s) => s.hostMode);
+  const authState = useConnectionStore((s) => s.auth);
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
+  const accountScope = useConnectionStore((s) => s.accountScope);
   const bootHold = snapshotHostMode === "boot-hold" || storeHostMode === "boot-hold";
   const [liveComputerOpen, setLiveComputerOpen] = useState(false);
-  const [runPromptByBotId, setRunPromptByBotId] = useState<Record<string, string>>({});
-  const [runPromptCaret, setRunPromptCaret] = useState(0);
   const [slashDismissedAt, setSlashDismissedAt] = useState<number | null>(null);
   const [slashActive, setSlashActive] = useState(0);
   const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
@@ -1164,13 +1172,35 @@ export function BotWorkspace({
     [orderedBots, effectiveBotId],
   );
   const activeBotId = activeBot?.botId ?? null;
-  const runPrompt = activeBotId ? (runPromptByBotId[activeBotId] ?? "") : "";
+  const activeBotDraftScope = useMemo(() => {
+    if (!activeBotId) return null;
+    const account = resolveBotDraftAccount(authState, accountScope);
+    if (!account) return null;
+    return {
+      host: resolveBotDraftHost(hostInstanceId),
+      account,
+      target: `bot:${activeBotId}`,
+    };
+  }, [activeBotId, authState, hostInstanceId, accountScope]);
+  const activeBotDraftKey = activeBotDraftScope ? botDraftKey(activeBotDraftScope) : null;
+  const activeBotDraftEntry = useBotDraftStore((state) =>
+    activeBotDraftKey ? state.entries[activeBotDraftKey] : undefined,
+  );
+  const runPrompt = activeBotDraftEntry?.text ?? "";
+  const runPromptCaret = activeBotDraftEntry?.caret ?? runPrompt.length;
   const setRunPrompt = useCallback(
-    (value: string) => {
-      if (!activeBotId) return;
-      setRunPromptByBotId((prev) => ({ ...prev, [activeBotId]: value }));
+    (value: string, caret?: number) => {
+      if (!activeBotDraftScope) return;
+      useBotDraftStore.getState().setDraft(activeBotDraftScope, value, caret);
     },
-    [activeBotId],
+    [activeBotDraftScope],
+  );
+  const setRunPromptCaret = useCallback(
+    (caret: number) => {
+      if (!activeBotDraftScope) return;
+      useBotDraftStore.getState().setDraftCaret(activeBotDraftScope, caret);
+    },
+    [activeBotDraftScope],
   );
 
   const effectiveRoomId = controlledRoomId ?? internalSelectedRoomId;
@@ -1194,8 +1224,13 @@ export function BotWorkspace({
     const el = runPromptRef.current;
     if (el && document.activeElement !== el) {
       el.focus();
+      const saved = useBotDraftStore.getState().getDraft(activeBotDraftScope);
+      if (saved) {
+        const pos = Math.min(Math.max(0, saved.caret), el.value.length);
+        el.setSelectionRange(pos, pos);
+      }
     }
-  }, [selectedView, activeBotId, focusBotTrigger, runPromptInputDisabled]);
+  }, [selectedView, activeBotId, activeBotDraftScope, focusBotTrigger, runPromptInputDisabled]);
 
   const subscribeFramesRef = useRef(onSubscribeComputerFrames);
   subscribeFramesRef.current = onSubscribeComputerFrames;
@@ -1811,10 +1846,13 @@ export function BotWorkspace({
           }));
           toast.error(missingBotText);
         } else {
-          const existingDraft = (runPromptByBotId[targetBotId] ?? "").trim();
+          const targetScope = resolveBotDraftScope(targetBotId);
+          const existingDraft = (
+            useBotDraftStore.getState().getDraft(targetScope)?.text ?? ""
+          ).trim();
           const shouldPrefill = prefillPrompt.length > 0 && existingDraft.length === 0;
           if (shouldPrefill) {
-            setRunPromptByBotId((prev) => ({ ...prev, [targetBotId]: prefillPrompt }));
+            useBotDraftStore.getState().setDraft(targetScope, prefillPrompt, prefillPrompt.length);
           }
           selectBot(targetBotId);
           if (shouldPrefill) {
@@ -2237,11 +2275,10 @@ export function BotWorkspace({
   };
 
   const clearRunPromptInput = useCallback(() => {
-    setRunPrompt("");
-    setRunPromptCaret(0);
+    useBotDraftStore.getState().clearDraft(activeBotDraftScope);
     setSlashDismissedAt(null);
     setMentionDismissedAt(null);
-  }, [setRunPrompt]);
+  }, [activeBotDraftScope]);
 
   const scrollBotChatToBottom = useCallback(() => {
     const listEl = botRunsListRef.current;
@@ -2346,14 +2383,13 @@ export function BotWorkspace({
     scrollBotChatToBottom();
     requestAnimationFrame(scrollBotChatToBottom);
     const submittedBotId = activeBot.botId;
-    const submittedDraft = runPrompt;
-    setRunPromptByBotId((prev) => ({ ...prev, [submittedBotId]: "" }));
-    setRunPromptCaret(0);
+    const submitScope = resolveBotDraftScope(submittedBotId);
+    const submitToken = useBotDraftStore.getState().beginSubmit(submitScope);
     setSlashDismissedAt(null);
     const restoreSubmittedDraft = () => {
-      setRunPromptByBotId((prev) =>
-        prev[submittedBotId] ? prev : { ...prev, [submittedBotId]: submittedDraft },
-      );
+      useBotDraftStore
+        .getState()
+        .restoreFailedSubmit(resolveBotDraftScope(submittedBotId), submitToken);
     };
     const result = onRunBot(submittedBotId, trimmed);
     if (result && typeof (result as PromiseLike<unknown>).then === "function") {
@@ -3383,12 +3419,31 @@ export function BotWorkspace({
                         selectionRafRef.current = null;
                       }
                       const nextValue = event.target.value;
-                      setRunPrompt(nextValue);
-                      setRunPromptCaret(event.target.selectionStart ?? nextValue.length);
+                      setRunPrompt(nextValue, event.target.selectionStart ?? nextValue.length);
                       setMentionDismissedAt(null);
                       if (!nextValue.startsWith("/") || (nextValue === "/" && runPrompt !== "/")) {
                         setSlashDismissedAt(null);
                       }
+                    }}
+                    onFocus={() =>
+                      useBotDraftStore.getState().setDraftFocus(activeBotDraftScope, true)
+                    }
+                    onBlur={(event) => {
+                      const el = event.currentTarget;
+                      const scope = activeBotDraftScope;
+                      queueMicrotask(() => {
+                        if (el.isConnected && document.activeElement !== el) {
+                          useBotDraftStore.getState().setDraftFocus(scope, false);
+                        }
+                      });
+                    }}
+                    onCompositionUpdate={(event) => {
+                      const target = event.currentTarget;
+                      setRunPrompt(target.value, target.selectionStart ?? target.value.length);
+                    }}
+                    onCompositionEnd={(event) => {
+                      const target = event.currentTarget;
+                      setRunPrompt(target.value, target.selectionStart ?? target.value.length);
                     }}
                     onSelect={(event) =>
                       setRunPromptCaret(event.currentTarget.selectionStart ?? runPrompt.length)

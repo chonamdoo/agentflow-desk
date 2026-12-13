@@ -1,0 +1,346 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BotRoomSummary, BotRosterItem } from "@/components/bots/bot-workspace";
+import { AmbientTopBar } from "@/components/shell/ambient-bar";
+import { Transcript } from "@/components/thread/transcript";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ClientProvider } from "@/lib/api";
+import { createMockClient } from "@/lib/api/mock";
+import { emptyTranscript } from "@/lib/transcript/reducer";
+import { BotsPage } from "@/routes/bots";
+import { useBotDraftStore } from "@/stores/bot-drafts";
+import { useConnectionStore } from "@/stores/connection";
+import { renderWithClient } from "./utils";
+
+const INDEX_CSS_PATH = resolve(import.meta.dirname, "../src/index.css");
+const THREAD_VIEW_PATH = resolve(import.meta.dirname, "../src/components/thread/thread-view.tsx");
+
+const mediaListeners = new Set<() => void>();
+let currentViewportWidth = 1280;
+
+function installViewportMock(width: number) {
+  currentViewportWidth = width;
+  Object.defineProperty(window, "innerWidth", {
+    configurable: true,
+    writable: true,
+    value: width,
+  });
+  vi.spyOn(window, "matchMedia").mockImplementation(
+    (query: string) =>
+      ({
+        get matches() {
+          return (
+            (query.includes("767.98px") && currentViewportWidth < 768) ||
+            (query.includes("1023.98px") && currentViewportWidth < 1024) ||
+            (query.includes("1279.98px") && currentViewportWidth < 1280)
+          );
+        },
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: (_event: string, listener: EventListenerOrEventListenerObject) => {
+          if (typeof listener === "function")
+            mediaListeners.add(() => listener(new Event("change")));
+        },
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }) as unknown as MediaQueryList,
+  );
+}
+
+function setViewportWidth(width: number) {
+  currentViewportWidth = width;
+  Object.defineProperty(window, "innerWidth", {
+    configurable: true,
+    writable: true,
+    value: width,
+  });
+  for (const notify of mediaListeners) {
+    notify();
+  }
+  window.dispatchEvent(new Event("resize"));
+}
+
+const SAMPLE_BOT: BotRosterItem = {
+  botId: "bot-deep-drill",
+  name: "딥 드릴",
+  role: "이슈 분석 · 읽기 전용",
+  isPrimary: true,
+  status: "thinking",
+  autonomyLevel: 1,
+  writeMode: "read_only",
+  soulSha256: "a".repeat(64),
+  modelLabel: "claude",
+  harnessLabel: "default",
+  ephemeralSessions: [],
+  computerState: "idle",
+  memoryNotes: [],
+  guards: [],
+  capabilities: [],
+  routines: [],
+  deliverables: [],
+  vaultCredentialRefs: [],
+  usageSummary: { tokens24h: 0, costUsd24h: 0 },
+};
+
+const SECOND_BOT: BotRosterItem = {
+  ...SAMPLE_BOT,
+  botId: "bot-ui-design",
+  name: "UI 디자인",
+  role: "화면 구성과 사용성 검토",
+  isPrimary: false,
+  status: "idle",
+};
+
+const SAMPLE_ROOM: BotRoomSummary = {
+  roomId: "room-release",
+  name: "릴리즈 점검",
+  memberCount: 2,
+  members: [],
+  activeChainStatus: "idle",
+};
+
+function renderBotsWithRoutes(
+  initialPath: string,
+  bots: BotRosterItem[] = [SAMPLE_BOT, SECOND_BOT],
+) {
+  const rootRoute = createRootRoute({ component: () => <Outlet /> });
+  const botsListRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/bots",
+    component: () => <BotsPage initialBots={bots} initialRooms={[SAMPLE_ROOM]} />,
+  });
+  const botDetailRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/bots/$botId",
+    component: () => {
+      const { botId } = botDetailRoute.useParams();
+      return (
+        <BotsPage key={botId} routeBotId={botId} initialBots={bots} initialRooms={[SAMPLE_ROOM]} />
+      );
+    },
+  });
+  const router = createRouter({
+    routeTree: rootRoute.addChildren([botsListRoute, botDetailRoute]),
+    history: createMemoryHistory({ initialEntries: [initialPath] }),
+  });
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const view = render(
+    <ClientProvider client={createMockClient()}>
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <RouterProvider router={router} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    </ClientProvider>,
+  );
+  return { ...view, router };
+}
+
+function extractLayerBlocks(css: string, layerName: string): string[] {
+  const blocks: string[] = [];
+  const marker = `@layer ${layerName}`;
+  let searchFrom = 0;
+  while (searchFrom < css.length) {
+    const start = css.indexOf(marker, searchFrom);
+    if (start === -1) break;
+    const braceOpen = css.indexOf("{", start);
+    if (braceOpen === -1) break;
+    let depth = 0;
+    let end = braceOpen;
+    for (let i = braceOpen; i < css.length; i++) {
+      if (css[i] === "{") depth++;
+      else if (css[i] === "}") {
+        depth--;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    blocks.push(css.slice(braceOpen + 1, end));
+    searchFrom = end + 1;
+  }
+  return blocks;
+}
+
+describe("web #1042 visual parity & auth-scoped 1:1 bot draft redesign", () => {
+  afterEach(() => {
+    mediaListeners.clear();
+    vi.restoreAllMocks();
+    useConnectionStore.setState({ auth: "ok", hostInstanceId: null, accountScope: null });
+    useBotDraftStore.getState().purgeAll();
+  });
+
+  it("aligns ambient-bar, statusbar gap, starter flex-start, session 72px textarea, and mobile composer CSS layers", async () => {
+    const css = readFileSync(INDEX_CSS_PATH, "utf8");
+    const threadViewSource = readFileSync(THREAD_VIEW_PATH, "utf8");
+
+    expect(css).toContain(
+      '-apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", Arial, sans-serif;',
+    );
+    expect(css).toContain('[data-e810-shell="true"] [data-testid="ambient-footer"].statusbar {');
+    expect(css).toContain("gap: 8px;");
+    expect(css).toContain(".request-example {\n    justify-content: flex-start;");
+    expect(css).toContain(
+      '[data-composer-surface="session"] .message-body {\n    min-height: 72px;',
+    );
+    expect(css).toContain("padding: 8px 14px max(12px, env(safe-area-inset-bottom));");
+    expect(css).toContain("border-radius: 24px;");
+    expect(css).toContain("min-height: 44px;");
+
+    const utilityBlocks = extractLayerBlocks(css, "utilities");
+    expect(utilityBlocks.length).toBeGreaterThan(0);
+    for (const block of utilityBlocks) {
+      expect(block).not.toMatch(/\.message-(dock|box|body)\b/);
+    }
+
+    const mobileComposerStart = css.lastIndexOf("@media (width < 48rem)");
+    const lastLayerComponents = css.lastIndexOf("@layer components");
+    const lastLayerUtilities = css.lastIndexOf("@layer utilities");
+    expect(mobileComposerStart).toBeGreaterThan(lastLayerComponents);
+    expect(lastLayerUtilities).toBeLessThan(lastLayerComponents);
+
+    expect(threadViewSource).toContain(
+      'data-composer-surface={session.role === "orchestrator" ? "home" : "session"}',
+    );
+
+    renderWithClient(<AmbientTopBar enableLiveEstopStatus={false} />, createMockClient(), {
+      withRouter: true,
+    });
+    const bar = await screen.findByTestId("ambient-bar");
+    expect(bar.className).toContain("pl-3");
+    expect(bar.className).toContain("gap-[5px]");
+    expect(bar.className).toContain("text-[15px]");
+  });
+
+  it("lets Transcript contentClassName override default max-w-[808px] px-6 without responsive padding leakage", () => {
+    const baseState = emptyTranscript("session-1");
+    const defaultView = renderWithClient(
+      <Transcript transcript={baseState} threadId="root" sessionId="session-1" />,
+    );
+    const defaultInner = defaultView.getByTestId("transcript-scroll").firstElementChild;
+    expect(defaultInner?.className).toContain("max-w-[808px]");
+    expect(defaultInner?.className).toContain("px-6");
+    expect(defaultInner?.className).not.toContain("md:px-px");
+    defaultView.unmount();
+
+    const sidePanelView = renderWithClient(
+      <Transcript
+        transcript={baseState}
+        threadId="root"
+        sessionId="session-1"
+        contentClassName="max-w-none px-4 pt-4"
+      />,
+    );
+    const sideInner = sidePanelView.getByTestId("transcript-scroll").firstElementChild;
+    expect(sideInner?.className).toContain("max-w-none");
+    expect(sideInner?.className).toContain("px-4");
+    expect(sideInner?.className).not.toContain("px-6");
+    expect(sideInner?.className).not.toContain("max-w-[808px]");
+    sidePanelView.unmount();
+
+    const quickChatView = renderWithClient(
+      <Transcript
+        transcript={baseState}
+        threadId="root"
+        sessionId="session-1"
+        contentClassName="max-w-none px-3 pt-3 pb-2 text-[13px]"
+      />,
+    );
+    const quickInner = quickChatView.getByTestId("transcript-scroll").firstElementChild;
+    expect(quickInner?.className).toContain("max-w-none");
+    expect(quickInner?.className).toContain("px-3");
+    expect(quickInner?.className).not.toContain("px-6");
+  });
+
+  it("preserves 1:1 bot draft across /bots -> /bots/$botId, isolates other bots/logout, and keeps mobile list clean", async () => {
+    useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a", accountScope: "acct-a" });
+    installViewportMock(1280);
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/bots/templates")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              templates: [],
+              categories: [{ id: "all", labelKo: "전체" }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    });
+
+    const view = renderBotsWithRoutes("/bots");
+    const desktopInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
+    fireEvent.focus(desktopInput);
+    fireEvent.change(desktopInput, {
+      target: { value: "라우트 이동 초안 유지", selectionStart: 6 },
+    });
+    expect(desktopInput.value).toBe("라우트 이동 초안 유지");
+
+    await act(async () => {
+      setViewportWidth(390);
+    });
+    expect(await screen.findByTestId("mobile-bots-list")).toBeTruthy();
+    expect(screen.queryByTestId("bot-run-prompt-input")).toBeNull();
+
+    const botRow = screen.getByTestId(`mobile-bot-row-${SAMPLE_BOT.botId}`);
+    const roomRow = screen.getByTestId(`mobile-room-row-${SAMPLE_ROOM.roomId}`);
+    expect(botRow.querySelector("[data-bot-state]")?.getAttribute("data-bot-state")).toBe(
+      "WORKING",
+    );
+    expect(botRow.querySelector("svg.lucide-chevron-right")?.getAttribute("aria-hidden")).toBe(
+      "true",
+    );
+    for (const icon of roomRow.querySelectorAll("svg")) {
+      expect(icon.getAttribute("aria-hidden")).toBe("true");
+    }
+
+    fireEvent.click(screen.getByTestId("open-templates-gallery-btn"));
+    fireEvent.click(await screen.findByTestId("template-category-my_bots"));
+    fireEvent.click(await screen.findByTestId("picker-open-my-bot-btn"));
+
+    await waitFor(() => {
+      expect(view.router.state.location.pathname).toBe(`/bots/${SAMPLE_BOT.botId}`);
+    });
+    const detailInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
+    expect(detailInput.value).toBe("라우트 이동 초안 유지");
+
+    await act(async () => {
+      await view.router.navigate({ to: "/bots/$botId", params: { botId: SECOND_BOT.botId } });
+    });
+    const secondInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
+    expect(secondInput.value).toBe("");
+
+    await act(async () => {
+      useConnectionStore.getState().setAuth("unauthorized");
+      useConnectionStore.getState().setAuth("ok");
+      await view.router.navigate({ to: "/bots/$botId", params: { botId: SAMPLE_BOT.botId } });
+    });
+    const postLogoutInput = (await screen.findByTestId(
+      "bot-run-prompt-input",
+    )) as HTMLTextAreaElement;
+    expect(postLogoutInput.value).toBe("");
+    view.unmount();
+  });
+});
