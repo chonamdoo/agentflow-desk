@@ -30,6 +30,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
+import com.agentflow.mobile.ui.screens.AppDeviceConnectionUpdateEntryRow
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
 import com.agentflow.mobile.update.AppReleaseAvailability
@@ -408,5 +409,45 @@ class AppUpdateAndComposerRealServerE2eTest {
         assertTrue(missingStatus!! in 400..499)
         assertEquals("AVD 실패 시 초안 유지\n둘째 줄", draft)
         composeRule.onNodeWithText("note.txt").assertIsDisplayed()
+    }
+
+    @Test
+    fun deviceConnectionEntryOpensOperationalAppUpdateScreen() {
+        var openedUpdateScreen by mutableStateOf(false)
+        val build = AppReleaseInstalledBuild.current()
+        val state = AppReleaseUpdateUiState(
+            installedBuild = build,
+            phase = AppReleasePhase.Idle,
+        )
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    if (!openedUpdateScreen) {
+                        AppDeviceConnectionUpdateEntryRow(
+                            installedVersion = build.versionName,
+                            availableVersion = null,
+                            onOpenUpdates = { openedUpdateScreen = true },
+                        )
+                    } else {
+                        AppReleaseUpdateScreen(
+                            state = state,
+                            onCheckForUpdates = {},
+                            onToggleReleaseNotes = {},
+                            onOpenGuideSheet = {},
+                            onCloseGuideSheet = {},
+                            onToggleDefer = {},
+                            onToggleAlerts = {},
+                            onBack = { openedUpdateScreen = false },
+                        )
+                    }
+                }
+            }
+        }
+
+        composeRule.onNodeWithTag("app-update-device-entry").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("app-update-screen").assertIsDisplayed()
+        composeRule.onNodeWithText("현재 ${build.versionName}").assertIsDisplayed()
     }
 }

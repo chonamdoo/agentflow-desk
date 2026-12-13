@@ -223,7 +223,7 @@ internal fun UnifiedChatComposer(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         leadingActionSlot?.invoke(this)
-                        if (hasModelPicker && onLoadModels != null && onSelectModel != null) {
+                        if (showModelPicker && onLoadModels != null && onSelectModel != null) {
                             ChatModelPicker(
                                 threadId = modelTargetId,
                                 selected = selectedModel,

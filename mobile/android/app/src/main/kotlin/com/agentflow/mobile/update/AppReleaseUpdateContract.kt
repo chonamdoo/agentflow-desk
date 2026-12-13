@@ -228,7 +228,7 @@ sealed interface AppInstallerVerification {
 
 @Singleton
 class GooglePlayAppReleaseUpdateSource @Inject constructor(
-    @ApplicationContext private val context: Context,
+    @param:ApplicationContext private val context: Context,
 ) : AppReleaseUpdateSource {
 
     override fun installedBuild(): AppReleaseInstalledBuild = AppReleaseInstalledBuild.current()
