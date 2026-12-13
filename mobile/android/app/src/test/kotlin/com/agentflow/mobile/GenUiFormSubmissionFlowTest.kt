@@ -436,6 +436,92 @@ class GenUiFormSubmissionFlowTest {
     }
 
     @Test
+    fun botThreadScreenOpensBottomSheetAfterBotTransitionFromNullAndAcrossBots() {
+        val botA = sampleBot(botId = "bot-a", displayName = "Bot A")
+        val botB = sampleBot(botId = "bot-b", displayName = "Bot B")
+        fun sheetBlock(botName: String) = GenUiGateResult.Allowed(
+            id = "genui:blk-sheet",
+            botDisplayName = botName,
+            kind = GenUiAllowedKind.FORM,
+            title = "상세 배포 입력",
+            payload = GenUiPayload(
+                fields = persistentListOf(
+                    GenUiFormField(id = "f1", label = "대상", value = "staging", required = true),
+                    GenUiFormField(id = "f2", label = "리전", value = "ap-northeast-2", required = true),
+                    GenUiFormField(id = "f3", label = "버전", value = "1.0.0", required = true),
+                    GenUiFormField(id = "f4", label = "사유", value = "release", required = true),
+                ),
+            ),
+            blockId = "blk-sheet",
+            status = GenUiStatus.OPEN,
+            submitLabel = "제출",
+        )
+        var currentBot by mutableStateOf<BotSummary?>(null)
+        var currentLive by mutableStateOf(
+            BotLiveUiState(
+                bot = null,
+                streamState = AgUiStreamState(connectionStatus = AgUiConnectionStatus.LIVE),
+                genUiBlocks = persistentListOf(),
+            ),
+        )
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(modifier = Modifier.width(360.dp).height(900.dp)) {
+                    BotThreadScreen(
+                        bot = currentBot,
+                        live = currentLive,
+                        composerStateFlow = MutableStateFlow(BotChatComposerState()),
+                        approvals = persistentListOf(),
+                        inbox = InboxUiState(),
+                        nowMs = 1_765_500_000_000L,
+                        dispatchInbox = {},
+                        formStates = persistentMapOf(),
+                        onSubmitForm = { _, _ -> },
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        canToggleMcp = true,
+                        onOpenApproval = {},
+                        onBack = {},
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.runOnIdle {
+            currentBot = botA
+            currentLive = BotLiveUiState(
+                bot = botA,
+                streamState = AgUiStreamState(connectionStatus = AgUiConnectionStatus.LIVE),
+                genUiBlocks = persistentListOf(sheetBlock(botA.displayName)),
+            )
+        }
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithText("보내면 승인 카드로 올라갑니다").assertCountEquals(0)
+        composeRule.onNodeWithText("4개 항목 · 4개 채움").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("보내면 승인 카드로 올라갑니다").assertIsDisplayed()
+        composeRule.onAllNodesWithText("Bot A 봇이 그린 화면").assertCountEquals(2)
+
+        composeRule.runOnIdle {
+            currentBot = botB
+            currentLive = BotLiveUiState(
+                bot = botB,
+                streamState = AgUiStreamState(connectionStatus = AgUiConnectionStatus.LIVE),
+                genUiBlocks = persistentListOf(sheetBlock(botB.displayName)),
+            )
+        }
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithText("보내면 승인 카드로 올라갑니다").assertCountEquals(0)
+        composeRule.onNodeWithText("4개 항목 · 4개 채움").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("보내면 승인 카드로 올라갑니다").assertIsDisplayed()
+        composeRule.onAllNodesWithText("Bot B 봇이 그린 화면").assertCountEquals(2)
+    }
+
+    @Test
     fun realServerOrLoopbackHttpJourneyDecodes201Separates409AndMatchesC17ApprovalList() {
         val liveUrl = System.getenv("AF_LIVE_GENUI_BASE_URL")?.trim()?.takeIf { it.isNotEmpty() }
         val liveToken = System.getenv("AF_LIVE_GENUI_TOKEN")?.trim()?.takeIf { it.isNotEmpty() }

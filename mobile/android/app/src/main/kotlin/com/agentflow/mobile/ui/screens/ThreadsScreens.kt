@@ -500,24 +500,24 @@ fun BotThreadScreen(
                 GenUiLayout.formPlacement(it.payload.fields.size) == GenUiFormPlacement.INLINE_WITH_KEYBOARD_BAR
         }
     }
-    val inlineValues = inlineForm?.let { rememberGenUiFormValues(it.id, it.payload.fields) }
+    val inlineValues = inlineForm?.let { rememberGenUiFormValues("${bot?.botId.orEmpty()}:${it.id}", it.payload.fields) }
     var sheetFormId by remember(bot?.botId) { mutableStateOf<String?>(null) }
     val sentValues = remember(bot?.botId) { mutableStateMapOf<String, Map<String, String>>() }
-    LaunchedEffect(sentValues, formStates) {
+    LaunchedEffect(bot?.botId, sentValues, formStates) {
         formStates.forEach { (blockId, state) ->
             if (state is FormSubmitState.AlreadySubmitted || state is FormSubmitState.Failed) {
                 sentValues.remove(blockId)
             }
         }
     }
-    val submit = remember(sentValues, onSubmitForm) {
+    val submit = remember(bot?.botId, sentValues, onSubmitForm) {
         { block: GenUiGateResult.Allowed, values: Map<String, String> ->
             sentValues[block.id] = values.toMap()
             onSubmitForm(block, values.toMap())
         }
     }
     val sheetForm = openBlocks.firstOrNull { it.id == sheetFormId }
-    LaunchedEffect(sheetFormId, formStates[sheetFormId]) {
+    LaunchedEffect(bot?.botId, sheetFormId, formStates[sheetFormId]) {
         val current = formStates[sheetFormId]
         if (sheetFormId != null && (current is FormSubmitState.Accepted || current is FormSubmitState.AlreadySubmitted)) {
             sheetFormId = null
@@ -586,7 +586,7 @@ fun BotThreadScreen(
                 )
         }.toImmutableList()
     }
-    val onOpenFormSheet = remember { { id: String -> sheetFormId = id } }
+    val onOpenFormSheet = remember(bot?.botId) { { id: String -> sheetFormId = id } }
 
     val onStopWorking: (() -> Unit)? = if (canTogglePause && !live.isTogglingBotState && bot?.isPaused == false) {
         { onToggleBotPaused(true) }
@@ -710,7 +710,7 @@ fun BotThreadScreen(
     }
 
     if (sheetForm != null) {
-        val values = rememberGenUiFormValues(sheetForm.id, sheetForm.payload.fields)
+        val values = rememberGenUiFormValues("${bot?.botId.orEmpty()}:${sheetForm.id}", sheetForm.payload.fields)
         AgentFlowModalBottomSheet(onDismissRequest = { sheetFormId = null }) {
             Column(
                 modifier = Modifier
