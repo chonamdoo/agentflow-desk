@@ -1,5 +1,6 @@
+import type { Snapshot } from "@codeden/contracts";
 import { File as FileView } from "@pierre/diffs/react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronRight,
   File,
@@ -23,7 +24,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import type { FileNode } from "@/lib/api/types";
 import { buildFileTree } from "@/lib/file-tree";
-import { useProject, useSession } from "@/lib/queries";
+import { snapshotKey, useProject, useProjectArchived, useSession } from "@/lib/queries";
 import { isNotGitRepo } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
 import { getDraft, useComposerStore } from "@/stores/composer";
@@ -224,7 +225,12 @@ function matchingLines(content: string, query: string) {
   if (!query) return lines;
   let number = 1;
   let start = 0;
-  for (let index = content.indexOf(query); index !== -1; index = content.indexOf(query, start)) {
+  const literal = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
+  while (start < content.length) {
+    literal.lastIndex = start;
+    const match = literal.exec(content);
+    if (!match) break;
+    const index = match.index;
     for (let cursor = start; cursor < index; cursor++) {
       if (content[cursor] === "\n") number++;
     }
@@ -244,6 +250,9 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const theme = useResolvedTheme();
   const session = useSession(sessionId);
   const project = useProject(session?.projectId);
+  const queryClient = useQueryClient();
+  const archived = useProjectArchived(session?.projectId);
+  const canAttach = session?.role === "agent" && !archived;
   const [selected, setSelected] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [changedOnly, setChangedOnly] = useState(false);
@@ -331,9 +340,9 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     [preview, needle],
   );
   const attachPreview = async () => {
-    if (!preview || attaching || preview.truncated) return;
+    if (!canAttach || !preview || attaching || preview.truncated) return;
     const { name } = splitFilePath(preview.path);
-    const source = new window.File([preview.content], name, { type: "text/plain" });
+    const source = new window.File([preview.content], name);
     if (source.size !== preview.sizeBytes || preview.content.includes("\uFFFD")) {
       toast.error("원본 텍스트를 확인할 수 없어 첨부하지 않았습니다.");
       return;
@@ -344,6 +353,10 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
       const { attachments, errors } = await filesToAttachments([source], existing);
       if (errors.length) {
         toast.error(errors[0]);
+        return;
+      }
+      const snapshot = queryClient.getQueryData<Snapshot>(snapshotKey);
+      if (session.projectId && !snapshot?.projects.some((item) => item.id === session.projectId)) {
         return;
       }
       const store = useComposerStore.getState();
@@ -515,7 +528,11 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
           </div>
         ) : filteredTree.length === 0 ? (
           <div className="px-2 py-4 text-center text-2xs text-[var(--fg3,var(--muted-foreground))]">
-            {needle ? "일치하는 파일 이름이 없습니다" : "변경된 파일이 없습니다"}
+            {needle
+              ? "일치하는 파일 이름이 없습니다"
+              : changedOnly
+                ? "변경된 파일이 없습니다"
+                : "작업 공간에 파일이 없습니다"}
           </div>
         ) : (
           <div data-testid="files-tree">
@@ -544,23 +561,20 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
             >
               {selected}
             </span>
-            {session?.role === "agent" &&
-              preview &&
-              !preview.truncated &&
-              preview.sizeBytes > 0 && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  className="shrink-0"
-                  disabled={attaching}
-                  onClick={attachPreview}
-                  aria-label={`${selected} 첨부`}
-                >
-                  <Paperclip className="size-3.5" />
-                  첨부
-                </Button>
-              )}
+            {canAttach && preview && !preview.truncated && preview.sizeBytes > 0 && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className="shrink-0"
+                disabled={attaching}
+                onClick={attachPreview}
+                aria-label={`${selected} 첨부`}
+              >
+                <Paperclip className="size-3.5" />
+                첨부
+              </Button>
+            )}
             {isMarkdownPath(selected) && (
               <fieldset
                 aria-label="마크다운 보기 전환"

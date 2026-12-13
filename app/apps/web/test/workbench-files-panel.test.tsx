@@ -210,7 +210,7 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
 
   it("finds content on distinct lines and attaches the open text only once to its session", async () => {
     const id = IN_PLACE_SESSION.id;
-    const content = "first\nneedle needle\n\nneedle";
+    const content = "first\nNeedle needle\n\nNEEDLE";
     const client = makeClient([IN_PLACE_SESSION], { files: { "README.md": content } });
     const store = useComposerStore.getState();
     store.setText(id, "pending");
@@ -235,6 +235,23 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
     } finally {
       store.clear(id);
     }
+  });
+
+  it("keeps archived files readable without adding to an inaccessible draft", async () => {
+    const client = makeClient([IN_PLACE_SESSION]);
+    const snapshot = await client.getSnapshot();
+    client.getSnapshot = async () => ({ ...snapshot, projects: [] });
+    renderWithClient(<FilesPanel sessionId={IN_PLACE_SESSION.id} />, client);
+    fireEvent.click(within(await screen.findByTestId("files-tree")).getByText("README.md"));
+    await screen.findByTestId("files-markdown-preview");
+    expect(screen.queryByRole("button", { name: "README.md 첨부" })).toBeNull();
+  });
+
+  it("distinguishes an empty workspace from an empty change list", async () => {
+    const client = makeClient([IN_PLACE_SESSION], { entries: [] });
+    renderWithClient(<FilesPanel sessionId={IN_PLACE_SESSION.id} />, client);
+    await screen.findByText("작업 공간에 파일이 없습니다");
+    expect(screen.queryByText("변경된 파일이 없습니다")).toBeNull();
   });
 
   it("never offers a partial text preview as a complete attachment", async () => {
