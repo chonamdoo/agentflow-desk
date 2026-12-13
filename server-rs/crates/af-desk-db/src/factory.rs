@@ -2121,19 +2121,34 @@ impl DeskDb {
         attempt_token: &str,
         issue_ref: &Value,
     ) -> Result<Value, DbError> {
+        enum CompleteSpotCheckOutcome {
+            Applied(Value),
+            StaleSample,
+        }
+
         let issue_number = issue_ref.get("number").and_then(Value::as_i64);
         let issue_url = issue_ref.get("url").and_then(Value::as_str);
-        self.with_conn(|conn| {
+        let outcome = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let (stage, mut item) =
                     load_factory_item_for_spot_check_tx(tx, project_id, item_id)?;
-                let Some(spot) = item.get_mut("spotCheck").and_then(Value::as_object_mut) else {
-                    return Err(DbError::Conflict {
-                        code: "spot_check_not_problem",
-                        message: "No spot-check verdict recorded for this item".to_string(),
+                let matches_current_problem_sample = item
+                    .get("spotCheck")
+                    .and_then(Value::as_object)
+                    .is_some_and(|spot| {
+                        let current_sample_key = spot
+                            .get("sampledAt")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("");
+                        spot.get("state").and_then(Value::as_str) == Some("problem")
+                            && current_sample_key == sample_key
                     });
-                };
-                if spot.get("issue").is_some_and(|v| !v.is_null()) {
+                if matches_current_problem_sample
+                    && item["spotCheck"]
+                        .get("issue")
+                        .is_some_and(|v| !v.is_null())
+                {
                     return Err(spot_check_publication_conflict("filed"));
                 }
                 let now = now_iso();
@@ -2155,7 +2170,12 @@ impl DeskDb {
                 if changed != 1 {
                     return Err(spot_check_publication_conflict("filed"));
                 }
-                spot.insert("issue".to_string(), issue_ref.clone());
+                if !matches_current_problem_sample {
+                    return Ok(CompleteSpotCheckOutcome::StaleSample);
+                }
+                if let Some(spot) = item.get_mut("spotCheck").and_then(Value::as_object_mut) {
+                    spot.insert("issue".to_string(), issue_ref.clone());
+                }
                 tx.execute(
                     "UPDATE factory_items SET item = ?3, updated_at = ?4 \
                      WHERE id = ?1 AND project_id = ?2",
@@ -2168,9 +2188,18 @@ impl DeskDb {
                     &json!({ "projectId": project_id, "itemId": item_id, "stage": stage }),
                 )?;
                 filter_closed_unmerged_merge_checks(&mut item);
-                Ok(item)
+                Ok(CompleteSpotCheckOutcome::Applied(item))
             })
-        })
+        })?;
+        match outcome {
+            CompleteSpotCheckOutcome::Applied(item) => Ok(item),
+            CompleteSpotCheckOutcome::StaleSample => Err(DbError::Conflict {
+                code: "spot_check_not_problem",
+                message:
+                    "Spot-check sample or verdict changed before the follow-up issue was recorded"
+                        .to_string(),
+            }),
+        }
     }
 
     pub fn release_factory_spot_check_issue_filing(
@@ -4900,5 +4929,157 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn spot_check_complete_filing_does_not_contaminate_resampled_item() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+        let (proj, _) = db
+            .create_project(&json!({ "name": "Resample", "path": "/tmp/spot-resample" }))
+            .expect("create project");
+        let old_at = "2026-12-08T00:00:00Z";
+        let new_at = "2026-12-09T00:00:00Z";
+        db.upsert_factory_item(
+            &proj.id,
+            Some("item-rs"),
+            "merged",
+            "issue:rs-1",
+            &json!({
+                "id": "item-rs",
+                "spotCheck": { "state": "pending", "reason": "sampled", "sampledAt": old_at }
+            }),
+        )
+        .unwrap();
+        let res = db
+            .record_factory_spot_check_and_reserve_issue(&proj.id, "item-rs", Some("first bug"))
+            .expect("reserve old sample");
+
+        db.upsert_factory_item(
+            &proj.id,
+            Some("item-rs"),
+            "merged",
+            "issue:rs-1",
+            &json!({
+                "id": "item-rs",
+                "spotCheck": {
+                    "state": "pending",
+                    "reason": "sampled",
+                    "sampledAt": new_at,
+                    "issue": null
+                }
+            }),
+        )
+        .unwrap();
+
+        let err = db
+            .complete_factory_spot_check_issue_filing(
+                &proj.id,
+                "item-rs",
+                &res.sample_key,
+                &res.attempt_token,
+                &json!({ "number": 402, "url": "https://github.com/acme/demo/issues/402" }),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "spot_check_not_problem",
+                ..
+            }
+        ));
+
+        let current = db.get_factory_item(&proj.id, "item-rs").unwrap();
+        assert_eq!(current["item"]["spotCheck"]["state"], "pending");
+        assert_eq!(current["item"]["spotCheck"]["sampledAt"], new_at);
+        assert!(current["item"]["spotCheck"]["issue"].is_null());
+
+        let (pub_status, pub_num): (String, Option<i64>) = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT status, issue_number FROM factory_spot_check_publications \
+                     WHERE project_id = ?1 AND item_id = ?2 AND sampled_at = ?3",
+                    params![proj.id, "item-rs", old_at],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(DbError::from)
+            })
+            .unwrap();
+        assert_eq!(pub_status, "filed");
+        assert_eq!(pub_num, Some(402));
+    }
+
+    #[test]
+    fn spot_check_complete_filing_does_not_contaminate_non_problem_state() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+        let (proj, _) = db
+            .create_project(&json!({ "name": "NonProblem", "path": "/tmp/spot-np" }))
+            .expect("create project");
+        let sampled_at = "2026-12-08T00:00:00Z";
+        db.upsert_factory_item(
+            &proj.id,
+            Some("item-np"),
+            "merged",
+            "issue:np-1",
+            &json!({
+                "id": "item-np",
+                "spotCheck": { "state": "pending", "reason": "sampled", "sampledAt": sampled_at }
+            }),
+        )
+        .unwrap();
+        let res = db
+            .record_factory_spot_check_and_reserve_issue(&proj.id, "item-np", Some("transient"))
+            .expect("reserve problem");
+
+        db.upsert_factory_item(
+            &proj.id,
+            Some("item-np"),
+            "merged",
+            "issue:np-1",
+            &json!({
+                "id": "item-np",
+                "spotCheck": {
+                    "state": "looks_good",
+                    "reason": "sampled",
+                    "sampledAt": sampled_at,
+                    "issue": null
+                }
+            }),
+        )
+        .unwrap();
+
+        let err = db
+            .complete_factory_spot_check_issue_filing(
+                &proj.id,
+                "item-np",
+                &res.sample_key,
+                &res.attempt_token,
+                &json!({ "number": 403, "url": "https://github.com/acme/demo/issues/403" }),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "spot_check_not_problem",
+                ..
+            }
+        ));
+
+        let current = db.get_factory_item(&proj.id, "item-np").unwrap();
+        assert_eq!(current["item"]["spotCheck"]["state"], "looks_good");
+        assert!(current["item"]["spotCheck"]["issue"].is_null());
+
+        let (pub_status, pub_num): (String, Option<i64>) = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT status, issue_number FROM factory_spot_check_publications \
+                     WHERE project_id = ?1 AND item_id = ?2 AND sampled_at = ?3",
+                    params![proj.id, "item-np", sampled_at],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(DbError::from)
+            })
+            .unwrap();
+        assert_eq!(pub_status, "filed");
+        assert_eq!(pub_num, Some(403));
     }
 }

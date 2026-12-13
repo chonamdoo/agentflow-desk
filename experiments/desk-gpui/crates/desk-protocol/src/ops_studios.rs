@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-pub use af_protocol::factory::SpotCheckVerdict;
 use af_protocol::factory::pending_spot_check_sample;
+pub use af_protocol::factory::{SPOT_CHECK_NOTE_MAX, SpotCheckVerdict, normalize_spot_check_note};
 pub use af_protocol::{FactoryStartThrottle, FactoryThrottleReason};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};

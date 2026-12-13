@@ -510,17 +510,46 @@ pub(super) async fn handle_spot_check_file_issue(
     publish_reserved_spot_check_issue(project_id, item_id, repo, reservation, ctx).await
 }
 
+fn is_ambiguous_command_failure_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|token| matches!(token, "500" | "502" | "503" | "504" | "eof"))
+    {
+        return true;
+    }
+    [
+        "connection reset",
+        "broken pipe",
+        "context deadline exceeded",
+        "timed out",
+        "timeout",
+        "tls handshake",
+        "i/o timeout",
+        "bad gateway",
+        "service unavailable",
+        "gateway timeout",
+        "internal server error",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 fn is_definite_non_creation_error(err: &PortError) -> bool {
-    matches!(
-        err,
+    match err {
         PortError::GhNotFound
-            | PortError::GhUnauthenticated(_)
-            | PortError::AfUnavailable { .. }
-            | PortError::CommandFailed { .. }
-            | PortError::NotFound(_)
-            | PortError::Conflict(_)
-            | PortError::InvalidInput(_)
-    )
+        | PortError::GhUnauthenticated(_)
+        | PortError::AfUnavailable { .. }
+        | PortError::NotFound(_)
+        | PortError::Conflict(_)
+        | PortError::InvalidInput(_) => true,
+        PortError::CommandFailed { code: None, .. } => false,
+        PortError::CommandFailed {
+            code: Some(_),
+            message,
+        } => !is_ambiguous_command_failure_message(message),
+        PortError::TimedOut(_) | PortError::ParseError(_) | PortError::Io(_) => false,
+    }
 }
 
 pub(super) fn spot_check_response(
@@ -658,5 +687,62 @@ mod tests {
         assert_eq!(compact_title("", 10), "Factory follow-up");
         assert_eq!(compact_title("first line\nsecond", 10), "first line");
         assert_eq!(compact_title("abcdefghijkl", 5), "abcde...");
+    }
+
+    #[test]
+    fn definite_non_creation_error_classifies_ambiguous_and_client_failures() {
+        assert!(!is_definite_non_creation_error(&PortError::CommandFailed {
+            code: None,
+            message: "terminated by signal".to_string(),
+        }));
+        for ambiguous in [
+            "HTTP 500: Internal Server Error",
+            "HTTP 502: Bad Gateway",
+            "HTTP 503 Service Unavailable",
+            "HTTP 504 Gateway Timeout",
+            "Post https://api.github.com/repos/a/b/issues: unexpected EOF",
+            "read tcp: connection reset by peer",
+            "write tcp: broken pipe",
+            "context deadline exceeded",
+            "request timed out",
+            "dial tcp: i/o timeout",
+            "net/http: TLS handshake timeout",
+        ] {
+            assert!(
+                !is_definite_non_creation_error(&PortError::CommandFailed {
+                    code: Some(1),
+                    message: ambiguous.to_string(),
+                }),
+                "expected fail-closed ambiguous classification for: {ambiguous}"
+            );
+        }
+        assert!(!is_definite_non_creation_error(&PortError::TimedOut(
+            "gh timed out".to_string()
+        )));
+        assert!(!is_definite_non_creation_error(&PortError::ParseError(
+            "missing url".to_string()
+        )));
+        assert!(!is_definite_non_creation_error(&PortError::Io(
+            "broken pipe".to_string()
+        )));
+
+        for definite in [
+            "HTTP 422: Validation Failed",
+            "HTTP 403: Resource not accessible by integration",
+            "HTTP 404: Not Found",
+            "simulated gh rate limit",
+        ] {
+            assert!(
+                is_definite_non_creation_error(&PortError::CommandFailed {
+                    code: Some(1),
+                    message: definite.to_string(),
+                }),
+                "expected definite client rejection for: {definite}"
+            );
+        }
+        assert!(is_definite_non_creation_error(&PortError::GhNotFound));
+        assert!(is_definite_non_creation_error(
+            &PortError::GhUnauthenticated("auth".to_string())
+        ));
     }
 }

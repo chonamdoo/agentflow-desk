@@ -2,7 +2,9 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
-use desk_protocol::ops_studios::SpotCheckVerdict;
+use desk_protocol::ops_studios::{
+    SPOT_CHECK_NOTE_MAX, SpotCheckVerdict, normalize_spot_check_note,
+};
 use desk_protocol::{
     DeskClient, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord, FactoryLoopRecord,
     FactoryProjectState, FactoryScorecard, FactoryWorkerStatus, IncidentRecordEntry,
@@ -1694,6 +1696,19 @@ pub struct FactoryIncidentsPane {
     pub(crate) layout_probe: Option<ChildLayoutProbe>,
 }
 
+fn validate_spot_check_problem_note(raw: &str) -> Result<String, String> {
+    if normalize_spot_check_note(Some(raw)).is_none() {
+        return Err("발견한 문제를 입력해 주세요.".to_string());
+    }
+    match SpotCheckVerdict::Problem.validated_note(Some(raw)) {
+        Ok(Some(text)) => Ok(text.to_owned()),
+        Ok(None) => Err("발견한 문제를 입력해 주세요.".to_string()),
+        Err(_) => Err(format!(
+            "문제 설명은 {SPOT_CHECK_NOTE_MAX}자 이하로 입력해 주세요."
+        )),
+    }
+}
+
 impl FactoryIncidentsPane {
     pub(crate) fn new(
         cx: &mut Context<Self>,
@@ -2714,10 +2729,10 @@ impl FactoryIncidentsPane {
             return;
         };
         let note = if state == "problem" {
-            match SpotCheckVerdict::Problem.validated_note(Some(self.spot_check_note.text())) {
-                Ok(Some(text)) => Some(text.to_owned()),
-                Ok(None) | Err(_) => {
-                    self.record_error("발견한 문제를 입력해 주세요.", cx);
+            match validate_spot_check_problem_note(self.spot_check_note.text()) {
+                Ok(text) => Some(text),
+                Err(message) => {
+                    self.record_error(&message, cx);
                     return;
                 }
             }
@@ -7346,5 +7361,27 @@ mod tests {
         assert_eq!(parsed.stage_durations.len(), 1);
         assert_eq!(parsed.stage_durations[0].stage, "building");
         assert_eq!(parsed.stage_durations[0].median_duration_ms, 60_000);
+    }
+
+    #[test]
+    fn spot_check_problem_note_distinguishes_blank_bom_from_length_limit() {
+        for blank in ["", "  \t\n ", "\u{FEFF}", "\u{FEFF}\u{200B} "] {
+            assert_eq!(
+                super::validate_spot_check_problem_note(blank).unwrap_err(),
+                "발견한 문제를 입력해 주세요."
+            );
+        }
+        let too_long = "a".repeat(super::SPOT_CHECK_NOTE_MAX + 1);
+        assert_eq!(
+            super::validate_spot_check_problem_note(&too_long).unwrap_err(),
+            format!(
+                "문제 설명은 {}자 이하로 입력해 주세요.",
+                super::SPOT_CHECK_NOTE_MAX
+            )
+        );
+        assert_eq!(
+            super::validate_spot_check_problem_note("\u{FEFF} retry fails \u{FEFF}").unwrap(),
+            "retry fails"
+        );
     }
 }
