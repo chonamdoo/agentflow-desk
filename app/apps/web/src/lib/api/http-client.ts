@@ -228,7 +228,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     startSession: (input) => fetchStart(origin, input),
     sessionPolicy: {
       evaluate: (input) =>
-        post("/policy/evaluate", { ...input, surface: "session", role: "agent" }, (v) =>
+        post("/policy/evaluate", { ...input, surface: "session" }, (v) =>
           ExecutionDecision.parse(v),
         ),
       candidates: () =>

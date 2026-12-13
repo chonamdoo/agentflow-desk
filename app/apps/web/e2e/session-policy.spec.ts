@@ -78,7 +78,10 @@ fi
       });
     await allow(allowed);
     const starts: string[] = [];
+    const checks: { model: string; role?: string; projectId: string }[] = [];
     page.on("request", (req) => {
+      if (req.method() === "POST" && req.url() === `${server.url}/api/policy/evaluate`)
+        checks.push(req.postDataJSON());
       if (req.method() === "POST" && req.url() === `${server.url}/api/sessions`)
         starts.push(req.postDataJSON().model);
     });
@@ -125,7 +128,18 @@ fi
     await expect(page.getByText("model-confirmed", { exact: true }).first()).toBeVisible();
     expect(starts).toEqual([allowed, allowed]);
     const session = (await api("GET", new URL(page.url()).pathname, undefined)).session;
-    expect(session).toMatchObject({ provider: "codex", model: allowed, accountId: profile });
+    expect(session).toMatchObject({
+      provider: "codex",
+      model: allowed,
+      accountId: profile,
+      role: "pm",
+      projectId: project.id,
+    });
+    const checked = checks.filter(
+      (check) => check.projectId === project.id && check.model === allowed,
+    );
+    expect(checked.length).toBeGreaterThan(0);
+    for (const check of checked) expect(check.role ?? session.role).toBe(session.role);
     expect(readFileSync(log, "utf8")).toBe(`${allowed}:${profile}\n`);
   } finally {
     await server.stop();
