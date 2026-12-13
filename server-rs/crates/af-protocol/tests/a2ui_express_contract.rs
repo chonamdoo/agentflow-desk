@@ -1343,3 +1343,411 @@ fn revalidate_cannot_elevate_untrusted_surface_through_host_options() {
         .expect_err("merge update path also binds the surface issuer");
     assert_eq!(err.code, A2UiRejectionCode::PrivilegedActionForbidden);
 }
+
+fn wire_surface_with_data(
+    components: serde_json::Value,
+    data_model: serde_json::Value,
+) -> Vec<serde_json::Value> {
+    vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "s1",
+            "root": "root",
+            "components": components,
+            "dataModel": data_model
+        }
+    })]
+}
+
+fn live_code_with_data(
+    components: serde_json::Value,
+    data_model: serde_json::Value,
+    opts: &A2UiCompileOptions,
+) -> Option<A2UiRejectionCode> {
+    validate_wire_messages(
+        &wire_surface_with_data(components, data_model),
+        opts,
+        A2UiReplayMode::Live,
+    )
+    .err()
+    .map(|err| err.code)
+}
+
+#[test]
+fn choice_picker_dynamic_option_labels_enforce_secret_xss_and_materialize() {
+    let opts = A2UiCompileOptions::default();
+    let secret_call = json!({
+        "@call": "formatString",
+        "args": { "value": "${a}${b}", "a": "Pass", "b": "word" }
+    });
+    assert_eq!(
+        live_code(json!([{
+            "id": "root",
+            "component": "ChoicePicker",
+            "options": [{ "label": secret_call, "value": "x" }]
+        }])),
+        Some(A2UiRejectionCode::SecretFieldForbidden)
+    );
+
+    assert_eq!(
+        live_code_with_data(
+            json!([{
+                "id": "root",
+                "component": "ChoicePicker",
+                "options": [{ "label": { "@path": "/lbl" }, "value": "x" }]
+            }]),
+            json!({ "lbl": "Password" }),
+            &opts
+        ),
+        Some(A2UiRejectionCode::SecretFieldForbidden)
+    );
+
+    let xss_call = json!({
+        "@call": "formatString",
+        "args": { "value": "${a}${b}", "a": "<scr", "b": "ipt>alert(1)" }
+    });
+    assert_eq!(
+        live_code(json!([{
+            "id": "root",
+            "component": "ChoicePicker",
+            "options": [{ "label": xss_call.clone(), "value": "x" }]
+        }])),
+        Some(A2UiRejectionCode::ScriptInjectionRejected)
+    );
+
+    assert_eq!(
+        live_code(json!([{
+            "id": "root",
+            "component": "ChoicePicker",
+            "options": [{
+                "label": {
+                    "@call": "if",
+                    "args": { "condition": true, "then": "Standard", "else": "Password" }
+                },
+                "value": "x"
+            }]
+        }])),
+        Some(A2UiRejectionCode::SecretFieldForbidden)
+    );
+
+    assert_eq!(
+        live_code(json!([{
+            "id": "root",
+            "component": "ChoicePicker",
+            "options": [{
+                "label": {
+                    "@call": "if",
+                    "args": { "condition": true, "then": "Standard", "else": xss_call }
+                },
+                "value": "x"
+            }]
+        }])),
+        Some(A2UiRejectionCode::ScriptInjectionRejected)
+    );
+
+    let validated = validate_wire_messages(
+        &wire_surface_with_data(
+            json!([{
+                "id": "root",
+                "component": "ChoicePicker",
+                "options": [
+                    { "id": "a", "label": { "@path": "/seatLabel" } },
+                    { "id": "b", "label": { "@call": "upper", "args": { "value": "aisle" } } }
+                ]
+            }]),
+            json!({ "seatLabel": "Window" }),
+        ),
+        &opts,
+        A2UiReplayMode::Live,
+    )
+    .expect("safe dynamic choice labels validate");
+
+    let eval_opts = validated
+        .surface
+        .evaluated_props
+        .get("root")
+        .and_then(|props| props.get("options"))
+        .expect("evaluated options");
+    assert_eq!(eval_opts[0]["label"], json!("Window"));
+    assert_eq!(eval_opts[1]["label"], json!("AISLE"));
+
+    let mat = validated.surface.to_materialized_wire_messages();
+    let mat_picker = &mat[0].create_surface.as_ref().expect("surface").components[0];
+    assert_eq!(mat_picker.props["options"][0]["label"], json!("Window"));
+    assert_eq!(mat_picker.props["options"][1]["label"], json!("AISLE"));
+
+    let reval_err = validated
+        .surface
+        .revalidate_with_data_update(
+            &A2UiDataModelUpdate::SetPath {
+                path: "/seatLabel".to_string(),
+                value: json!("Password"),
+            },
+            &opts,
+        )
+        .expect_err("revalidation rejects secret option label");
+    assert_eq!(reval_err.code, A2UiRejectionCode::SecretFieldForbidden);
+}
+
+#[test]
+fn nested_action_context_expressions_enforce_xss_and_invalid_if() {
+    let xss_call = json!({
+        "@call": "formatString",
+        "args": { "value": "${p}${q}", "p": "<scr", "q": "ipt>alert(1)" }
+    });
+    let bad_if = json!({
+        "@call": "if",
+        "args": { "condition": "not-a-bool", "then": "a", "else": "b" }
+    });
+
+    assert_eq!(
+        live_code(json!([{
+            "id": "root",
+            "component": "Button",
+            "text": "Go",
+            "action": {
+                "event": {
+                    "name": "form.submit",
+                    "context": { "meta": { "note": xss_call.clone() } }
+                }
+            }
+        }])),
+        Some(A2UiRejectionCode::ScriptInjectionRejected)
+    );
+
+    assert_eq!(
+        live_code(json!([{
+            "id": "root",
+            "component": "Button",
+            "text": "Go",
+            "action": {
+                "event": {
+                    "name": "form.submit",
+                    "context": { "items": [{ "note": xss_call.clone() }] }
+                }
+            }
+        }])),
+        Some(A2UiRejectionCode::ScriptInjectionRejected)
+    );
+
+    assert_eq!(
+        live_code(json!([{
+            "id": "root",
+            "component": "Button",
+            "text": "Go",
+            "action": {
+                "event": {
+                    "name": "form.submit",
+                    "context": { "meta": { "flag": bad_if } }
+                }
+            }
+        }])),
+        Some(A2UiRejectionCode::UnprovableEvaluationEquivalence)
+    );
+
+    assert_eq!(
+        live_code(json!([{
+            "id": "root",
+            "component": "Button",
+            "text": "Go",
+            "action": {
+                "event": {
+                    "name": "form.submit",
+                    "context": {
+                        "meta": {
+                            "note": {
+                                "@call": "if",
+                                "args": { "condition": true, "then": "ok", "else": xss_call }
+                            }
+                        }
+                    }
+                }
+            }
+        }])),
+        Some(A2UiRejectionCode::ScriptInjectionRejected)
+    );
+
+    assert_eq!(
+        live_code_with_data(
+            json!([{
+                "id": "root",
+                "component": "Button",
+                "text": "Go",
+                "action": {
+                    "event": {
+                        "name": "form.submit",
+                        "context": {
+                            "meta": {
+                                "note": { "@call": "upper", "args": { "value": { "@path": "/tag" } } }
+                            }
+                        }
+                    }
+                }
+            }]),
+            json!({ "tag": "safe" }),
+            &A2UiCompileOptions::default()
+        ),
+        None
+    );
+}
+
+#[test]
+fn structured_nondisplay_props_walk_nested_expressions_without_breaking_flat_eq() {
+    let xss_call = json!({
+        "@call": "formatString",
+        "args": { "value": "${p}${q}", "p": "<scr", "q": "ipt>alert(1)" }
+    });
+    let bad_if = json!({
+        "@call": "if",
+        "args": { "condition": "not-a-bool", "then": true, "else": false }
+    });
+
+    for key in ["checks", "@checks"] {
+        let mut bad_cond = json!({
+            "id": "root",
+            "component": "TextField",
+            "label": "Project name"
+        });
+        bad_cond[key] = json!([{ "condition": bad_if.clone(), "message": "Invalid" }]);
+        assert_eq!(
+            live_code(json!([bad_cond])),
+            Some(A2UiRejectionCode::UnprovableEvaluationEquivalence),
+            "invalid if inside {key}"
+        );
+
+        let mut xss_msg = json!({
+            "id": "root",
+            "component": "TextField",
+            "label": "Project name"
+        });
+        xss_msg[key] = json!([{
+            "condition": { "@call": "required", "args": { "value": { "@path": "/name" } } },
+            "message": xss_call.clone()
+        }]);
+        assert_eq!(
+            live_code(json!([xss_msg])),
+            Some(A2UiRejectionCode::ScriptInjectionRejected),
+            "xss inside {key}"
+        );
+
+        let mut valid_check = json!({
+            "id": "root",
+            "component": "TextField",
+            "label": "Project name"
+        });
+        valid_check[key] = json!([{
+            "condition": { "@call": "required", "args": { "value": { "@path": "/name" } } },
+            "message": { "@call": "upper", "args": { "value": "required" } }
+        }]);
+        assert_eq!(
+            live_code_with_data(
+                json!([valid_check]),
+                json!({ "name": "agentflow" }),
+                &A2UiCompileOptions::default()
+            ),
+            None,
+            "valid {key} passes"
+        );
+    }
+
+    let ext_opts = A2UiCompileOptions {
+        catalog_profile: A2UiCatalogProfile::ExtendedV1,
+        ..A2UiCompileOptions::default()
+    };
+    assert_eq!(
+        live_code_with_data(
+            json!([{
+                "id": "root",
+                "component": "Breakdown",
+                "totalLabel": "합계",
+                "items": [{ "label": xss_call, "amount": 10 }]
+            }]),
+            json!({}),
+            &ext_opts
+        ),
+        Some(A2UiRejectionCode::ScriptInjectionRejected)
+    );
+
+    assert_eq!(
+        evaluate_a2ui_expression(
+            &json!({ "@call": "eq", "args": { "a": [{ "@path": "/x" }], "b": [1] } }),
+            &json!({ "x": 1 })
+        )
+        .expect("flat array comparison preserved"),
+        json!(false)
+    );
+}
+
+#[test]
+fn breakdown_total_label_enforces_forbidden_title_policy() {
+    let ext_opts = A2UiCompileOptions {
+        catalog_profile: A2UiCatalogProfile::ExtendedV1,
+        ..A2UiCompileOptions::default()
+    };
+
+    assert_eq!(
+        live_code_with_data(
+            json!([{
+                "id": "root",
+                "component": "Breakdown",
+                "totalLabel": "AgentFlow 검증 요약",
+                "items": [{ "label": "Compute", "amount": 10 }]
+            }]),
+            json!({}),
+            &ext_opts
+        ),
+        Some(A2UiRejectionCode::AuthorityMimicry)
+    );
+
+    assert_eq!(
+        live_code_with_data(
+            json!([{
+                "id": "root",
+                "component": "Breakdown",
+                "totalLabel": {
+                    "@call": "formatString",
+                    "args": { "value": "${a}${b}", "a": "Action", "b": "Descriptor" }
+                },
+                "items": [{ "label": "Compute", "amount": 10 }]
+            }]),
+            json!({}),
+            &ext_opts
+        ),
+        Some(A2UiRejectionCode::AuthorityMimicry)
+    );
+
+    assert_eq!(
+        live_code_with_data(
+            json!([{
+                "id": "root",
+                "component": "Breakdown",
+                "totalLabel": {
+                    "@call": "if",
+                    "args": {
+                        "condition": true,
+                        "then": "합계",
+                        "else": "AgentFlow 검증 요약"
+                    }
+                },
+                "items": [{ "label": "Compute", "amount": 10 }]
+            }]),
+            json!({}),
+            &ext_opts
+        ),
+        Some(A2UiRejectionCode::AuthorityMimicry)
+    );
+
+    assert_eq!(
+        live_code_with_data(
+            json!([{
+                "id": "root",
+                "component": "Breakdown",
+                "totalLabel": "합계",
+                "items": [{ "label": "Compute", "amount": 10 }]
+            }]),
+            json!({}),
+            &ext_opts
+        ),
+        None
+    );
+}

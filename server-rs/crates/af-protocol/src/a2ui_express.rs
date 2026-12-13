@@ -112,7 +112,7 @@ pub const A2UI_EXPRESS_EXCLUDED_SYNTAX: [&str; 7] = [
     "unprovable live expressions, script/URL injection, unsafe controls, or unsafe JSON pointers",
 ];
 
-const DISPLAY_TEXT_PROP_KEYS: [&str; 7] = [
+const DISPLAY_TEXT_PROP_KEYS: [&str; 8] = [
     "title",
     "text",
     "label",
@@ -120,6 +120,7 @@ const DISPLAY_TEXT_PROP_KEYS: [&str; 7] = [
     "description",
     "header",
     "heading",
+    "totalLabel",
 ];
 
 const MATERIALIZABLE_DISPLAY_KEYS: [&str; 12] = [
@@ -681,6 +682,15 @@ impl A2UiCompiledSurface {
                                 .insert(k.clone(), Value::String(rendered.clone()));
                         }
                     }
+                }
+                if node.component == "ChoicePicker"
+                    && let Some(options_val) = self
+                        .evaluated_props
+                        .get(&node.id)
+                        .and_then(|props| props.get("options"))
+                {
+                    next.props
+                        .insert("options".to_string(), options_val.clone());
                 }
                 next
             })
@@ -3870,90 +3880,109 @@ fn evaluate_and_validate_surface(
                 if let Some(context) = wire_action_context(prop_val) {
                     let mut entries = 0usize;
                     validate_json_value_security(context, options, 0, &mut entries)?;
-                    if let Some(fields) = context.as_object() {
-                        for field in fields.values() {
-                            validated_outcomes(
-                                field,
-                                data_model,
-                                options,
-                                &mut budget,
-                                replay_mode,
-                            )?;
-                        }
-                    }
+                    validate_container_expressions(
+                        context,
+                        data_model,
+                        options,
+                        &mut budget,
+                        replay_mode,
+                        0,
+                    )?;
                 }
                 node_eval_props.insert(prop_key.clone(), prop_val.clone());
                 continue;
             }
 
-            if is_display_key || has_dynamic_expr(prop_val) {
-                let active_eval =
-                    eval_expr_active(prop_val, data_model, 0, &options.work_limits, &mut budget);
-                let active_val = match active_eval {
-                    Ok(v) => v,
-                    Err(err) => {
-                        if replay_mode == A2UiReplayMode::ReadOnlyReplay
-                            && !is_display_key
-                            && err.code == A2UiRejectionCode::UnprovableEvaluationEquivalence
-                        {
-                            node_eval_props.insert(prop_key.clone(), prop_val.clone());
-                            continue;
-                        }
-                        return Err(err);
-                    }
-                };
-                node_eval_props.insert(prop_key.clone(), active_val.clone());
-
-                if is_display_key {
-                    let active_str = coerce_a2ui_string(Some(&active_val));
-                    budget.charge_bytes(active_str.len())?;
-                    if active_str.len() > options.input_limits.max_string_len {
-                        return Err(A2UiExpressError::new(
-                            A2UiRejectionCode::WorkBudgetExceeded,
-                            "evaluated display string exceeds expansion byte budget",
-                        ));
-                    }
-                    validate_string_security(&active_str, options.input_limits.max_string_len)?;
-                    node_display.insert(prop_key.clone(), active_str);
-
-                    let branch_vals = eval_expr_all_branches(
-                        prop_val,
-                        data_model,
-                        0,
-                        &options.work_limits,
-                        &mut budget,
-                    )?;
-                    let mut branch_strings = Vec::with_capacity(branch_vals.len());
-                    for bv in &branch_vals {
-                        let s = coerce_a2ui_string(Some(bv));
-                        budget.charge_bytes(s.len())?;
-                        if s.len() > options.input_limits.max_string_len {
-                            return Err(A2UiExpressError::new(
-                                A2UiRejectionCode::WorkBudgetExceeded,
-                                "evaluated branch string exceeds expansion byte budget",
-                            ));
-                        }
-                        validate_string_security(&s, options.input_limits.max_string_len)?;
-                        if !branch_strings.iter().any(|existing| existing == &s) {
-                            branch_strings.push(s);
-                        }
-                    }
-                    prop_outcomes.insert((node.id.as_str(), prop_key.as_str()), branch_strings);
-                } else {
-                    let outcomes = validated_outcomes(
+            if is_display_key {
+                if !is_expr_node(prop_val) && (prop_val.is_array() || prop_val.is_object()) {
+                    validate_container_expressions(
                         prop_val,
                         data_model,
                         options,
                         &mut budget,
                         replay_mode,
+                        0,
                     )?;
-                    reject_secret_option_labels(node.component.as_str(), prop_key, &outcomes)?;
                 }
-            } else {
-                node_eval_props.insert(prop_key.clone(), prop_val.clone());
+                let active_val =
+                    eval_expr_active(prop_val, data_model, 0, &options.work_limits, &mut budget)?;
+                node_eval_props.insert(prop_key.clone(), active_val.clone());
+
+                let active_str = coerce_a2ui_string(Some(&active_val));
+                budget.charge_bytes(active_str.len())?;
+                if active_str.len() > options.input_limits.max_string_len {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::WorkBudgetExceeded,
+                        "evaluated display string exceeds expansion byte budget",
+                    ));
+                }
+                validate_string_security(&active_str, options.input_limits.max_string_len)?;
+                node_display.insert(prop_key.clone(), active_str);
+
+                let branch_vals = eval_expr_all_branches(
+                    prop_val,
+                    data_model,
+                    0,
+                    &options.work_limits,
+                    &mut budget,
+                )?;
+                let mut branch_strings = Vec::with_capacity(branch_vals.len());
+                for bv in &branch_vals {
+                    let s = coerce_a2ui_string(Some(bv));
+                    budget.charge_bytes(s.len())?;
+                    if s.len() > options.input_limits.max_string_len {
+                        return Err(A2UiExpressError::new(
+                            A2UiRejectionCode::WorkBudgetExceeded,
+                            "evaluated branch string exceeds expansion byte budget",
+                        ));
+                    }
+                    validate_string_security(&s, options.input_limits.max_string_len)?;
+                    if !branch_strings.iter().any(|existing| existing == &s) {
+                        branch_strings.push(s);
+                    }
+                }
+                prop_outcomes.insert((node.id.as_str(), prop_key.as_str()), branch_strings);
+            } else if is_expr_node(prop_val) {
                 let outcomes =
                     validated_outcomes(prop_val, data_model, options, &mut budget, replay_mode)?;
-                reject_secret_option_labels(node.component.as_str(), prop_key, &outcomes)?;
+                let mut eval_val = outcomes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| prop_val.clone());
+                if let Some(materialized) = reject_secret_option_labels(
+                    node.component.as_str(),
+                    prop_key,
+                    &outcomes,
+                    data_model,
+                    options,
+                    &mut budget,
+                    replay_mode,
+                )? {
+                    eval_val = materialized;
+                }
+                node_eval_props.insert(prop_key.clone(), eval_val);
+            } else {
+                validate_container_expressions(
+                    prop_val,
+                    data_model,
+                    options,
+                    &mut budget,
+                    replay_mode,
+                    0,
+                )?;
+                let mut eval_val = prop_val.clone();
+                if let Some(materialized) = reject_secret_option_labels(
+                    node.component.as_str(),
+                    prop_key,
+                    std::slice::from_ref(prop_val),
+                    data_model,
+                    options,
+                    &mut budget,
+                    replay_mode,
+                )? {
+                    eval_val = materialized;
+                }
+                node_eval_props.insert(prop_key.clone(), eval_val);
             }
         }
 
@@ -4338,6 +4367,11 @@ fn wire_action_context(action: &Value) -> Option<&Value> {
     }
 }
 
+fn is_expr_node(val: &Value) -> bool {
+    val.as_object()
+        .is_some_and(|map| map.contains_key("@path") || map.contains_key("@call"))
+}
+
 fn validated_outcomes(
     expr: &Value,
     dm: &Value,
@@ -4345,17 +4379,8 @@ fn validated_outcomes(
     budget: &mut WorkBudget,
     replay_mode: A2UiReplayMode,
 ) -> Result<Vec<Value>, A2UiExpressError> {
-    let gathered = (|| {
-        let mut outcomes = vec![eval_expr_active(expr, dm, 0, &options.work_limits, budget)?];
-        for branch in eval_expr_all_branches(expr, dm, 0, &options.work_limits, budget)? {
-            if !outcomes.contains(&branch) {
-                outcomes.push(branch);
-            }
-        }
-        Ok::<Vec<Value>, A2UiExpressError>(outcomes)
-    })();
-    let outcomes = match gathered {
-        Ok(outcomes) => outcomes,
+    let active = match eval_expr_active(expr, dm, 0, &options.work_limits, budget) {
+        Ok(val) => val,
         Err(err)
             if replay_mode == A2UiReplayMode::ReadOnlyReplay
                 && err.code == A2UiRejectionCode::UnprovableEvaluationEquivalence =>
@@ -4364,6 +4389,20 @@ fn validated_outcomes(
         }
         Err(err) => return Err(err),
     };
+    let mut outcomes = vec![active];
+    match eval_expr_all_branches(expr, dm, 0, &options.work_limits, budget) {
+        Ok(branches) => {
+            for branch in branches {
+                if !outcomes.contains(&branch) {
+                    outcomes.push(branch);
+                }
+            }
+        }
+        Err(err)
+            if replay_mode == A2UiReplayMode::ReadOnlyReplay
+                && err.code == A2UiRejectionCode::UnprovableEvaluationEquivalence => {}
+        Err(err) => return Err(err),
+    }
     for outcome in &outcomes {
         let mut entries = 0usize;
         validate_json_value_security(outcome, options, 0, &mut entries)?;
@@ -4371,42 +4410,136 @@ fn validated_outcomes(
     Ok(outcomes)
 }
 
+fn validate_container_expressions(
+    val: &Value,
+    dm: &Value,
+    options: &A2UiCompileOptions,
+    budget: &mut WorkBudget,
+    replay_mode: A2UiReplayMode,
+    depth: usize,
+) -> Result<(), A2UiExpressError> {
+    budget.step_eval()?;
+    if depth > options.work_limits.max_data_depth {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::DepthLimitExceeded,
+            "expression container nesting depth exceeds maximum limit",
+        ));
+    }
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                validate_container_expressions(item, dm, options, budget, replay_mode, depth + 1)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            reject_forged_trust_keys_in_map(map)?;
+            for k in map.keys() {
+                reject_unsafe_object_key(k)?;
+            }
+            if map.contains_key("@path") || map.contains_key("@call") {
+                validated_outcomes(val, dm, options, budget, replay_mode)?;
+                Ok(())
+            } else {
+                for v in map.values() {
+                    validate_container_expressions(v, dm, options, budget, replay_mode, depth + 1)?;
+                }
+                Ok(())
+            }
+        }
+        Value::String(s) => validate_string_security(s, options.input_limits.max_string_len),
+        _ => Ok(()),
+    }
+}
+
+fn check_option_label_expr(
+    label_expr: &Value,
+    dm: &Value,
+    options: &A2UiCompileOptions,
+    budget: &mut WorkBudget,
+    replay_mode: A2UiReplayMode,
+) -> Result<Option<String>, A2UiExpressError> {
+    let label_outcomes = validated_outcomes(label_expr, dm, options, budget, replay_mode)?;
+    let mut active_label = None;
+    for outcome in &label_outcomes {
+        let coerced = coerce_a2ui_string(Some(outcome));
+        budget.charge_bytes(coerced.len())?;
+        validate_string_security(&coerced, options.input_limits.max_string_len)?;
+        if is_secret_field_hint(&coerced) {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::SecretFieldForbidden,
+                "evaluated choice option label requests secret credentials",
+            ));
+        }
+        if active_label.is_none() {
+            active_label = Some(coerced);
+        }
+    }
+    Ok(active_label)
+}
+
 fn reject_secret_option_labels(
     component: &str,
     prop_key: &str,
     outcomes: &[Value],
-) -> Result<(), A2UiExpressError> {
+    dm: &Value,
+    options: &A2UiCompileOptions,
+    budget: &mut WorkBudget,
+    replay_mode: A2UiReplayMode,
+) -> Result<Option<Value>, A2UiExpressError> {
     if component != "ChoicePicker" || prop_key != "options" {
-        return Ok(());
+        return Ok(None);
     }
-    for outcome in outcomes {
+    let mut materialized_active: Option<Value> = None;
+    for (outcome_idx, outcome) in outcomes.iter().enumerate() {
         let Some(items) = outcome.as_array() else {
             continue;
         };
+        let mut materialized_items = (outcome_idx == 0).then(|| Vec::with_capacity(items.len()));
         for item in items {
-            if let Some(label) = item.get("label").and_then(Value::as_str)
-                && is_secret_field_hint(label)
-            {
-                return Err(A2UiExpressError::new(
-                    A2UiRejectionCode::SecretFieldForbidden,
-                    "evaluated choice option label requests secret credentials",
-                ));
+            let item_outcomes = if is_expr_node(item) {
+                validated_outcomes(item, dm, options, budget, replay_mode)?
+            } else {
+                vec![item.clone()]
+            };
+            let mut active_item = item_outcomes
+                .first()
+                .cloned()
+                .unwrap_or_else(|| item.clone());
+            for (cand_idx, cand) in item_outcomes.iter().enumerate() {
+                if let Some(obj) = cand.as_object() {
+                    if let Some(label_expr) = obj.get("label") {
+                        let mat_label =
+                            check_option_label_expr(label_expr, dm, options, budget, replay_mode)?;
+                        if outcome_idx == 0
+                            && cand_idx == 0
+                            && let Some(rendered) = mat_label
+                            && let Some(active_obj) = active_item.as_object_mut()
+                        {
+                            active_obj.insert("label".to_string(), Value::String(rendered));
+                        }
+                    }
+                } else if cand.is_string() {
+                    let coerced = coerce_a2ui_string(Some(cand));
+                    budget.charge_bytes(coerced.len())?;
+                    validate_string_security(&coerced, options.input_limits.max_string_len)?;
+                    if is_secret_field_hint(&coerced) {
+                        return Err(A2UiExpressError::new(
+                            A2UiRejectionCode::SecretFieldForbidden,
+                            "evaluated choice option label requests secret credentials",
+                        ));
+                    }
+                }
+            }
+            if let Some(vec) = materialized_items.as_mut() {
+                vec.push(active_item);
             }
         }
-    }
-    Ok(())
-}
-
-fn has_dynamic_expr(val: &Value) -> bool {
-    match val {
-        Value::Object(map) => {
-            map.contains_key("@path")
-                || map.contains_key("@call")
-                || map.values().any(has_dynamic_expr)
+        if let Some(vec) = materialized_items {
+            materialized_active = Some(Value::Array(vec));
         }
-        Value::Array(items) => items.iter().any(has_dynamic_expr),
-        _ => false,
     }
+    Ok(materialized_active)
 }
 
 fn validate_expr_ast(
@@ -4689,7 +4822,7 @@ fn eval_expr_all_branches(
         ]);
     }
     let Some(fn_name) = map.get("@call").and_then(Value::as_str) else {
-        return Ok(vec![eval_expr_active(node, dm, depth, limits, budget)?]);
+        return Ok(vec![node.clone()]);
     };
 
     let empty = Map::new();
