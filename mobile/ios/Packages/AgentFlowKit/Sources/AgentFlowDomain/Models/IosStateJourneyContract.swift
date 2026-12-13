@@ -70,9 +70,9 @@ public enum IosJourneyCommand: Codable, Sendable, Equatable, Hashable {
         case .revokeAndAttemptStaleCredential(_, let attemptWrite):
             return attemptWrite ? "c49_revoke_stale_write" : "c49_revoke_stale_read"
         case .attemptReadonlyMutation(let target, let provider):
-            return "c50_readonly_mutation:\(target):\(provider.rawValue)"
+            return "c50_readonly_mutation:\(IosJourneyRedactor.redactTarget(target)):\(provider.rawValue)"
         case .backgroundForegroundAndDeepLink(let route):
-            return "ios_lifecycle_deeplink:\(route)"
+            return "ios_lifecycle_deeplink:\(IosJourneyRedactor.redactValue(field: "route", raw: route))"
         case .restartAndVerifyConvergence:
             return "check_restart_convergence"
         }
@@ -185,6 +185,24 @@ public struct IosCounterexampleArtifact: Codable, Sendable, Equatable {
 }
 
 public enum IosJourneyRedactor {
+    private static let allowedScopes: Set<String> = [
+        "mobile:standard",
+        "mobile:readonly",
+        "qa:node"
+    ]
+
+    private static let allowedTargets: Set<String> = [
+        "create_bot",
+        "patch_settings",
+        "read_secrets"
+    ]
+
+    private static func isAsciiHexDigit(_ byte: UInt8) -> Bool {
+        (byte >= 0x30 && byte <= 0x39)
+            || (byte >= 0x41 && byte <= 0x46)
+            || (byte >= 0x61 && byte <= 0x66)
+    }
+
     public static func shortHash(_ raw: String) -> String {
         let digest = SHA256.hash(data: Data(raw.utf8))
         return digest.prefix(6).map { String(format: "%02x", $0) }.joined()
@@ -192,10 +210,27 @@ public enum IosJourneyRedactor {
 
     public static func redactValue(field: String, raw: String) -> String {
         let prefix = "redacted-\(field)-"
-        if raw.hasPrefix(prefix), raw.count == prefix.count + 12 {
-            return raw
+        if raw.hasPrefix(prefix) {
+            let suffix = raw.dropFirst(prefix.count)
+            if suffix.utf8.count == 12, suffix.utf8.allSatisfy(isAsciiHexDigit) {
+                return raw
+            }
         }
         return "\(prefix)\(shortHash(raw))"
+    }
+
+    public static func redactScope(_ raw: String) -> String {
+        if allowedScopes.contains(raw) {
+            return raw
+        }
+        return redactValue(field: "scope", raw: raw)
+    }
+
+    public static func redactTarget(_ raw: String) -> String {
+        if allowedTargets.contains(raw) {
+            return raw
+        }
+        return redactValue(field: "target", raw: raw)
     }
 
     public static func redactCommand(_ cmd: IosJourneyCommand) -> IosJourneyCommand {
@@ -218,9 +253,15 @@ public enum IosJourneyRedactor {
                 sequenceKey: redactValue(field: "seq", raw: sequenceKey)
             )
         case .revokeAndAttemptStaleCredential(let scope, let attemptWrite):
-            return .revokeAndAttemptStaleCredential(scope: scope, attemptWrite: attemptWrite)
+            return .revokeAndAttemptStaleCredential(
+                scope: redactScope(scope),
+                attemptWrite: attemptWrite
+            )
         case .attemptReadonlyMutation(let target, let provider):
-            return .attemptReadonlyMutation(target: target, provider: provider)
+            return .attemptReadonlyMutation(
+                target: redactTarget(target),
+                provider: provider
+            )
         case .backgroundForegroundAndDeepLink(let route):
             return .backgroundForegroundAndDeepLink(route: redactValue(field: "route", raw: route))
         case .restartAndVerifyConvergence:
@@ -297,9 +338,9 @@ public enum IosCounterexampleShrinker {
     public static func shrink(
         commands: [IosJourneyCommand],
         expectedFailureCode: String,
-        evaluate: ([IosJourneyCommand]) async -> IosJourneyFailure?
-    ) async -> (minimal: [IosJourneyCommand], failure: IosJourneyFailure?) {
-        guard let initialFailure = await evaluate(commands),
+        evaluate: ([IosJourneyCommand]) async throws -> IosJourneyFailure?
+    ) async rethrows -> (minimal: [IosJourneyCommand], failure: IosJourneyFailure?) {
+        guard let initialFailure = try await evaluate(commands),
               initialFailure.failureCode == expectedFailureCode else {
             return (commands, nil)
         }
@@ -311,7 +352,7 @@ public enum IosCounterexampleShrinker {
         while low < high {
             let mid = (low + high) / 2
             let prefix = Array(current.prefix(mid))
-            if let f = await evaluate(prefix), f.failureCode == expectedFailureCode {
+            if let f = try await evaluate(prefix), f.failureCode == expectedFailureCode {
                 current = prefix
                 latestFailure = f
                 high = mid
@@ -327,7 +368,7 @@ public enum IosCounterexampleShrinker {
             while index < current.count && current.count > 1 {
                 var candidate = current
                 candidate.remove(at: index)
-                if let f = await evaluate(candidate), f.failureCode == expectedFailureCode {
+                if let f = try await evaluate(candidate), f.failureCode == expectedFailureCode {
                     current = candidate
                     latestFailure = f
                     changed = true

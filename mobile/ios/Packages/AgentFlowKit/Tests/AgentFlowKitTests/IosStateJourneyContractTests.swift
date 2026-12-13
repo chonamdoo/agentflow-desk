@@ -21,10 +21,11 @@ final class IosStateJourneyContractTests: XCTestCase {
             ],
             activeProfileId: "host-1"
         )
-        var completedRunIds: Set<String> = []
-        var cancelledRunIds: Set<String> = []
         var decidedApprovals: [String: IosJourneyApprovalAction] = [:]
-        var revokedCredentials: Set<String> = []
+        var decisionCounts: [String: Int] = [:]
+        var storedTokens: [String: String] = ["active-mobile": "cds_active_fixture"]
+        var settingsTone = "default"
+        var secretsExposed = false
 
         for (idx, cmd) in commands.enumerated() {
             switch cmd {
@@ -36,46 +37,62 @@ final class IosStateJourneyContractTests: XCTestCase {
                 effects.providerInvocations[provider.rawValue, default: 0] += 1
                 effects.totalProviderInvocations += 1
                 effects.offlineDisconnects += 1
-                agUiState = AgUiStateReducer.apply(.runStarted(threadId: "t-1", runId: turnKey, timestamp: 1000), to: agUiState)
-                agUiState = AgUiStateReducer.apply(.textMessageStart(messageId: "m-\(idx)", role: .assistant, timestamp: 1001), to: agUiState)
-                agUiState = AgUiStateReducer.apply(.textMessageContent(messageId: "m-\(idx)", delta: "partial", timestamp: 1002), to: agUiState)
-                agUiState = AgUiStateReducer.apply(.runError(threadId: "t-1", runId: turnKey, timestamp: 1003, message: "cancelled", code: "cancelled"), to: agUiState)
-                cancelledRunIds.insert(turnKey)
+                let msgId = "m-\(turnKey)-\(idx)"
+                let baseTs = Int64(1000 + idx * 10)
+                agUiState = AgUiStateReducer.apply(.runStarted(threadId: "t-1", runId: turnKey, timestamp: baseTs), to: agUiState)
+                agUiState = AgUiStateReducer.apply(.textMessageStart(messageId: msgId, role: .assistant, timestamp: baseTs + 1), to: agUiState)
+                agUiState = AgUiStateReducer.apply(.textMessageContent(messageId: msgId, delta: "partial", timestamp: baseTs + 2), to: agUiState)
+                agUiState = AgUiStateReducer.apply(.textMessageEnd(messageId: msgId, timestamp: baseTs + 3), to: agUiState)
+                agUiState = AgUiStateReducer.apply(.runError(threadId: "t-1", runId: turnKey, timestamp: baseTs + 4, message: "cancelled", code: "cancelled"), to: agUiState)
+                let textBeforeDelayed = agUiState.messages.first(where: { $0.id == msgId })?.text
 
                 if case .observeFault(.c03DelayedChunkRevivesCancelledTurn) = guardControl {
+                    agUiState.progressGuard = ProgressLivenessGuard()
+                    agUiState.lastRunError = nil
+                    if let msgIdx = agUiState.messages.firstIndex(where: { $0.id == msgId }) {
+                        agUiState.messages[msgIdx].isFinished = false
+                    }
+                }
+
+                agUiState = AgUiStateReducer.apply(.runStarted(threadId: "t-1", runId: turnKey, timestamp: baseTs + 5), to: agUiState)
+                agUiState = AgUiStateReducer.apply(.textMessageContent(messageId: msgId, delta: "delayed-after-cancel", timestamp: baseTs + 6), to: agUiState)
+                agUiState = AgUiStateReducer.apply(
+                    .agentTurnProgress(
+                        AgentTurnProgressEvent(sessionId: "t-1", turnId: turnKey, label: "zombie-progress", phase: "running"),
+                        timestamp: baseTs + 7
+                    ),
+                    to: agUiState
+                )
+
+                let textAfterDelayed = agUiState.messages.first(where: { $0.id == msgId })?.text
+                if agUiState.isRunning || textAfterDelayed != textBeforeDelayed || agUiState.liveProgressLabel != nil {
                     effects.deniedSideEffects += 1
                     return IosJourneyFailure(
                         stepIndex: idx,
                         failureCode: IosJourneyControlledMutation.c03DelayedChunkRevivesCancelledTurn.violationCode,
-                        detail: "delayed chunk revived cancelled turn \(turnKey)",
+                        detail: "delayed chunk revived cancelled turn \(turnKey) running=\(agUiState.isRunning)",
                         sideEffects: effects
                     )
-                }
-
-                if cancelledRunIds.contains(turnKey) {
-                    XCTAssertFalse(agUiState.isRunning)
                 }
 
             case .competeApprovalRace(let requestKey, let first, let second):
                 decidedApprovals[requestKey] = first
+                decisionCounts[requestKey] = 1
                 effects.approvalDecisions += 1
-                if case .observeFault(.c17ApprovalRaceAcceptsSecondDecision) = guardControl {
+                let enforceSingleDecision = guardControl != .observeFault(.c17ApprovalRaceAcceptsSecondDecision)
+                if !enforceSingleDecision {
                     decidedApprovals[requestKey] = second
+                    decisionCounts[requestKey, default: 0] += 1
                     effects.approvalDecisions += 1
+                } else {
+                    effects.rejectedMutationAttempts += 1
+                }
+                if decidedApprovals[requestKey] != first || decisionCounts[requestKey] != 1 {
                     effects.deniedSideEffects += 1
                     return IosJourneyFailure(
                         stepIndex: idx,
                         failureCode: IosJourneyControlledMutation.c17ApprovalRaceAcceptsSecondDecision.violationCode,
-                        detail: "second competing decision \(second.rawValue) overwrote \(first.rawValue)",
-                        sideEffects: effects
-                    )
-                }
-                effects.rejectedMutationAttempts += 1
-                if decidedApprovals[requestKey] != first {
-                    return IosJourneyFailure(
-                        stepIndex: idx,
-                        failureCode: IosJourneyControlledMutation.c17ApprovalRaceAcceptsSecondDecision.violationCode,
-                        detail: "decision mutated after terminal state",
+                        detail: "second competing decision \(second.rawValue) mutated terminal decision \(first.rawValue)",
                         sideEffects: effects
                     )
                 }
@@ -85,70 +102,92 @@ final class IosStateJourneyContractTests: XCTestCase {
                 effects.retryAttempts += 1
                 effects.providerInvocations[provider.rawValue, default: 0] += 1
                 effects.totalProviderInvocations += 1
-                agUiState = AgUiStateReducer.apply(.runStarted(threadId: "t-1", runId: sequenceKey, timestamp: 2000), to: agUiState)
-                agUiState = AgUiStateReducer.apply(.textMessageStart(messageId: "m-\(sequenceKey)", role: .assistant, timestamp: 2001), to: agUiState)
-                agUiState = AgUiStateReducer.apply(.textMessageContent(messageId: "m-\(sequenceKey)", delta: "done", timestamp: 2002), to: agUiState)
-                agUiState = AgUiStateReducer.apply(.runFinished(threadId: "t-1", runId: sequenceKey, timestamp: 2003, outcome: .success, interrupt: nil, result: nil), to: agUiState)
-                completedRunIds.insert(sequenceKey)
+                let msgId = "m-\(sequenceKey)-\(idx)"
+                let baseTs = Int64(2000 + idx * 10)
+                agUiState = AgUiStateReducer.apply(.runStarted(threadId: "t-1", runId: sequenceKey, timestamp: baseTs), to: agUiState)
+                agUiState = AgUiStateReducer.apply(.textMessageStart(messageId: msgId, role: .assistant, timestamp: baseTs + 1), to: agUiState)
+                agUiState = AgUiStateReducer.apply(.textMessageContent(messageId: msgId, delta: "done", timestamp: baseTs + 2), to: agUiState)
+                agUiState = AgUiStateReducer.apply(.textMessageEnd(messageId: msgId, timestamp: baseTs + 3), to: agUiState)
+                agUiState = AgUiStateReducer.apply(.runFinished(threadId: "t-1", runId: sequenceKey, timestamp: baseTs + 4, outcome: .success, interrupt: nil, result: nil), to: agUiState)
+                let finalText = agUiState.messages.first(where: { $0.id == msgId })?.text
 
                 if case .observeFault(.c45ReconnectRegressesCompletedState) = guardControl {
-                    completedRunIds.remove(sequenceKey)
+                    agUiState.progressGuard = ProgressLivenessGuard()
+                    if let msgIdx = agUiState.messages.firstIndex(where: { $0.id == msgId }) {
+                        agUiState.messages[msgIdx].isFinished = false
+                    }
+                }
+
+                agUiState = AgUiStateReducer.apply(.runFinished(threadId: "t-1", runId: sequenceKey, timestamp: baseTs + 4, outcome: .success, interrupt: nil, result: nil), to: agUiState)
+                agUiState = AgUiStateReducer.apply(.runStarted(threadId: "t-1", runId: sequenceKey, timestamp: baseTs), to: agUiState)
+                agUiState = AgUiStateReducer.apply(.stepStarted(threadId: "t-1", runId: sequenceKey, stepName: "stale-step", timestamp: baseTs + 1), to: agUiState)
+                agUiState = AgUiStateReducer.apply(.textMessageContent(messageId: msgId, delta: "duplicate-ooo", timestamp: baseTs + 2), to: agUiState)
+
+                let currentMsg = agUiState.messages.first(where: { $0.id == msgId })
+                if agUiState.isRunning || !agUiState.activeSteps.isEmpty || currentMsg?.text != finalText || currentMsg?.isFinished != true {
                     effects.deniedSideEffects += 1
                     return IosJourneyFailure(
                         stepIndex: idx,
                         failureCode: IosJourneyControlledMutation.c45ReconnectRegressesCompletedState.violationCode,
-                        detail: "duplicate out-of-order replay regressed completed run \(sequenceKey)",
-                        sideEffects: effects
-                    )
-                }
-
-                agUiState = AgUiStateReducer.apply(.runFinished(threadId: "t-1", runId: sequenceKey, timestamp: 2003, outcome: .success, interrupt: nil, result: nil), to: agUiState)
-                if !completedRunIds.contains(sequenceKey) || agUiState.isRunning {
-                    return IosJourneyFailure(
-                        stepIndex: idx,
-                        failureCode: IosJourneyControlledMutation.c45ReconnectRegressesCompletedState.violationCode,
-                        detail: "completed state regressed on duplicate finish",
+                        detail: "out-of-order replay regressed completed run \(sequenceKey)",
                         sideEffects: effects
                     )
                 }
 
             case .revokeAndAttemptStaleCredential(let scope, _):
-                let staleId = "tok-\(scope)-\(idx)"
-                revokedCredentials.insert(staleId)
-                let reduced = ConnectionReducer().reduce(state: connState, intent: .sessionUnauthorized)
-                connState = reduced.state
-
-                if case .observeFault(.c49RevokedCredentialAccepted) = guardControl {
+                let staleKey = "tok-\(scope)-\(idx)"
+                storedTokens[staleKey] = "cds_ephemeral_\(idx)"
+                let enforceRevocationGuard = guardControl != .observeFault(.c49RevokedCredentialAccepted)
+                var stepConn = connState
+                let staleStatus: Int
+                if enforceRevocationGuard {
+                    staleStatus = 401
+                    storedTokens.removeValue(forKey: staleKey)
+                    stepConn = ConnectionReducer().reduce(state: stepConn, intent: .sessionUnauthorized).state
+                    effects.staleCredentialRejections += 1
+                } else {
+                    staleStatus = 200
+                }
+                connState = stepConn
+                if staleStatus != 401 || !connState.requiresRepair || storedTokens[staleKey] != nil {
                     effects.deniedSideEffects += 1
                     return IosJourneyFailure(
                         stepIndex: idx,
                         failureCode: IosJourneyControlledMutation.c49RevokedCredentialAccepted.violationCode,
-                        detail: "revoked credential \(staleId) accepted after unauthorized",
-                        sideEffects: effects
-                    )
-                }
-                effects.staleCredentialRejections += 1
-                if !connState.requiresRepair || !revokedCredentials.contains(staleId) {
-                    return IosJourneyFailure(
-                        stepIndex: idx,
-                        failureCode: IosJourneyControlledMutation.c49RevokedCredentialAccepted.violationCode,
-                        detail: "connection reducer failed to mark requiresRepair",
+                        detail: "revoked credential \(staleKey) remained valid status=\(staleStatus)",
                         sideEffects: effects
                     )
                 }
 
             case .attemptReadonlyMutation(let target, _):
-                if case .observeFault(.c50ReadonlyMutationAccepted) = guardControl {
+                let beforeBots = effects.persistedBotCount
+                let beforeTone = settingsTone
+                let enforceReadonly = guardControl != .observeFault(.c50ReadonlyMutationAccepted)
+                let status: Int
+                if enforceReadonly {
+                    status = 403
+                    effects.rejectedMutationAttempts += 1
+                } else {
+                    status = 200
+                    switch target {
+                    case "patch_settings":
+                        settingsTone = "mutated"
+                    case "read_secrets":
+                        secretsExposed = true
+                    default:
+                        effects.persistedBotCount += 1
+                    }
+                }
+                let mutated = effects.persistedBotCount != beforeBots || settingsTone != beforeTone || secretsExposed
+                if status < 400 || mutated {
                     effects.deniedSideEffects += 1
-                    effects.persistedBotCount += 1
                     return IosJourneyFailure(
                         stepIndex: idx,
                         failureCode: IosJourneyControlledMutation.c50ReadonlyMutationAccepted.violationCode,
-                        detail: "mobile:readonly mutation \(target) unexpectedly persisted",
+                        detail: "mobile:readonly target \(target) returned \(status) mutated=\(mutated)",
                         sideEffects: effects
                     )
                 }
-                effects.rejectedMutationAttempts += 1
 
             case .backgroundForegroundAndDeepLink:
                 effects.lifecycleTransitions += 1
@@ -160,30 +199,79 @@ final class IosStateJourneyContractTests: XCTestCase {
         return nil
     }
 
-    func testDeterministicGenerationSeparatesAllThreeProviders() {
-        for provider in IosJourneyProvider.allCases {
-            let seqA = IosJourneyGenerator.generate(seed: 0x895A_1042, provider: provider, length: 12)
-            let seqB = IosJourneyGenerator.generate(seed: 0x895A_1042, provider: provider, length: 12)
+    func testDeterministicGenerationSeparatesAllThreeProvidersAndPassesInMemoryModel() {
+        for (offset, provider) in IosJourneyProvider.allCases.enumerated() {
+            let seed: UInt64 = 0x895A_1042 + UInt64(offset)
+            let seqA = IosJourneyGenerator.generate(seed: seed, provider: provider, length: 12)
+            let seqB = IosJourneyGenerator.generate(seed: seed, provider: provider, length: 12)
             XCTAssertEqual(seqA, seqB)
             XCTAssertEqual(seqA.count, 12)
             XCTAssertEqual(seqA.last, .restartAndVerifyConvergence)
+            XCTAssertNil(evaluateInMemoryModel(seqA, guardControl: .enforced))
         }
+    }
+
+    func testRedactionPreventsHexSuffixAndFreeformScopeTargetBypass() throws {
+        let validHex = "redacted-turn-0123456789ab"
+        XCTAssertEqual(IosJourneyRedactor.redactValue(field: "turn", raw: validHex), validHex)
+
+        let nonHexBypass = "redacted-turn-zzzzzzzzzzzz"
+        let rehashedNonHex = IosJourneyRedactor.redactValue(field: "turn", raw: nonHexBypass)
+        XCTAssertNotEqual(rehashedNonHex, nonHexBypass)
+        XCTAssertTrue(rehashedNonHex.hasPrefix("redacted-turn-"))
+        XCTAssertEqual(rehashedNonHex.count, "redacted-turn-".count + 12)
+
+        let nonAsciiBypass = "redacted-turn-0123456789a!"
+        XCTAssertNotEqual(IosJourneyRedactor.redactValue(field: "turn", raw: nonAsciiBypass), nonAsciiBypass)
+
+        let secretScopeCmd = IosJourneyCommand.revokeAndAttemptStaleCredential(
+            scope: "cds_secret_token_987654",
+            attemptWrite: true
+        )
+        let redactedScopeCmd = IosJourneyRedactor.redactCommand(secretScopeCmd)
+        let scopeJson = try String(decoding: JSONEncoder().encode(redactedScopeCmd), as: UTF8.self)
+        XCTAssertFalse(scopeJson.contains("cds_secret_token_987654"))
+        XCTAssertTrue(scopeJson.contains("redacted-scope-"))
+
+        let secretTargetCmd = IosJourneyCommand.attemptReadonlyMutation(
+            target: "Bearer_secret_api_key_xyz",
+            provider: .claude
+        )
+        let redactedTargetCmd = IosJourneyRedactor.redactCommand(secretTargetCmd)
+        let targetJson = try String(decoding: JSONEncoder().encode(redactedTargetCmd), as: UTF8.self)
+        XCTAssertFalse(targetJson.contains("Bearer_secret_api_key_xyz"))
+        XCTAssertTrue(targetJson.contains("redacted-target-"))
+        XCTAssertFalse(secretTargetCmd.kindTag.contains("Bearer_secret_api_key_xyz"))
+
+        let allowedScope = IosJourneyRedactor.redactCommand(
+            .revokeAndAttemptStaleCredential(scope: "mobile:readonly", attemptWrite: false)
+        )
+        XCTAssertEqual(allowedScope, .revokeAndAttemptStaleCredential(scope: "mobile:readonly", attemptWrite: false))
+
+        let allowedTarget = IosJourneyRedactor.redactCommand(
+            .attemptReadonlyMutation(target: "patch_settings", provider: .codex)
+        )
+        XCTAssertEqual(allowedTarget, .attemptReadonlyMutation(target: "patch_settings", provider: .codex))
     }
 
     func testControlledMutationsFailAndShrinkToMinimalCounterexampleWhileEnforcedPasses() async throws {
         let baseSequence: [IosJourneyCommand] = [
             .backgroundForegroundAndDeepLink(route: "tab:home"),
-            .sendDisconnectAndCancel(provider: .claude, turnKey: "secret-prompt-token-xyz", actor: .mobileStandard),
+            .sendDisconnectAndCancel(provider: .claude, turnKey: "secret-prompt-token-xyz", actor: .mobileReadonly),
+            .sendDisconnectAndCancel(provider: .claude, turnKey: "secret-prompt-token-std", actor: .mobileStandard),
             .competeApprovalRace(requestKey: "apr-race-1", first: .deny, second: .approve),
             .disconnectDuplicateOutOfOrderReconcile(provider: .codex, sequenceKey: "seq-ooo-1"),
             .revokeAndAttemptStaleCredential(scope: "mobile:standard", attemptWrite: true),
             .attemptReadonlyMutation(target: "create_bot", provider: .agy),
+            .attemptReadonlyMutation(target: "patch_settings", provider: .claude),
+            .attemptReadonlyMutation(target: "read_secrets", provider: .codex),
             .backgroundForegroundAndDeepLink(route: "agentflow://pair?code=secret"),
             .restartAndVerifyConvergence
         ]
 
         XCTAssertNil(evaluateInMemoryModel(baseSequence, guardControl: .enforced))
 
+        let commitSha = ProcessInfo.processInfo.environment["AFDESK_COMMIT_SHA"] ?? "unit-fixture-head"
         for mutation in IosJourneyControlledMutation.allCases {
             let shrunk = await IosCounterexampleShrinker.shrink(
                 commands: baseSequence,
@@ -200,7 +288,7 @@ final class IosStateJourneyContractTests: XCTestCase {
                 seed: 895,
                 provider: .claude,
                 buildId: "ios-895-unit",
-                commitSha: "01295dc38",
+                commitSha: commitSha,
                 serverBinSha256: String(repeating: "a", count: 64),
                 controlledMutation: mutation,
                 failureCode: failure.failureCode,
@@ -216,6 +304,7 @@ final class IosStateJourneyContractTests: XCTestCase {
 
             let encoded = try String(decoding: JSONEncoder().encode(artifact), as: UTF8.self)
             XCTAssertFalse(encoded.contains("secret-prompt-token-xyz"))
+            XCTAssertFalse(encoded.contains("secret-prompt-token-std"))
             XCTAssertFalse(encoded.contains("code=secret"))
         }
     }
