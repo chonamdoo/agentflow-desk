@@ -2212,14 +2212,30 @@ pub fn render_global_search_surface(
         palette,
     );
     if let Some(m) = modal_entity.clone() {
-        let next_include = !snap.include_archived;
-        archived_pill = archived_pill.on_click(move |_, _, app| {
-            m.update(app, |this, cx| {
-                this.set_include_archived(next_include, cx);
-            });
+        let toggle = make_toggle_archived_click_handler(m);
+        archived_pill = archived_pill.on_click(move |_, window, app| {
+            toggle(window, app);
         });
     }
-    provider_row = provider_row.child(archived_pill);
+    provider_row = provider_row.child(
+        div()
+            .ml(px(space::S1U))
+            .pl(px(space::S2U))
+            .border_l_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .items_center()
+            .gap(px(space::legacy::PX5))
+            .child(
+                div()
+                    .text_size(px(type_scale::legacy::T10_5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .whitespace_nowrap()
+                    .child("범위"),
+            )
+            .child(archived_pill),
+    );
 
     filter_rows = filter_rows.child(project_row).child(provider_row);
 
@@ -2672,11 +2688,17 @@ impl Render for GlobalSearchModal {
 
         if let Some(probe) = &self.click_probe {
             let mut map = probe.borrow_mut();
-            map.insert(
-                "global-search-include-archived",
-                make_toggle_archived_click_handler(cx.entity().clone()),
-            );
-            if let Some(cursor) = self.next_cursor.clone() {
+            if self.directory.is_none() {
+                map.insert(
+                    "global-search-include-archived",
+                    make_toggle_archived_click_handler(cx.entity().clone()),
+                );
+            } else {
+                map.remove("global-search-include-archived");
+            }
+            if self.directory.is_none()
+                && let Some(cursor) = self.next_cursor.clone()
+            {
                 map.insert(
                     "global-search-load-more",
                     make_load_more_click_handler(cx.entity().clone(), cursor),
