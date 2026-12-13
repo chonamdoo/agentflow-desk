@@ -126,10 +126,8 @@ export const enSettings = {
   "settings.updates.cardAria": "Update information",
   "settings.updates.productWeb": "AgentFlow Web",
   "settings.updates.sourceWebBundle": "Web bundle",
-  "settings.updates.sourceBehindServer": "Server {version}",
   "settings.updates.sourceOfficial": "Official feed",
   "settings.updates.sourceSource": "Source build",
-  "settings.updates.sourceUnverified": "Unverified",
   "settings.updates.titleAvailable": "A new version is available",
   "settings.updates.titleChecking": "Checking for updates",
   "settings.updates.titleCurrent": "You're up to date",
@@ -141,8 +139,6 @@ export const enSettings = {
   "settings.updates.copyCurrent": "Checked just now.",
   "settings.updates.copyAvailable":
     "Review what changed, save your work, and refresh this tab when ready.",
-  "settings.updates.copyBehindServer":
-    "The server is on {serverVersion} while this tab still runs web bundle {bundleVersion}.",
   "settings.updates.copyError":
     "You can keep using the current version. Check your connection and try again.",
   "settings.updates.copyDisabled": "Turn on new version notices below to check for updates.",

@@ -8,7 +8,7 @@ import { EffortGlyph } from "./effort-glyph";
 import { DEFAULT_MODEL_ID, EFFORT_NAME, modelName, type ResolvedModel, triggerText } from "./logic";
 
 export const TRIGGER_CLASS =
-  "h-[44px] min-h-[44px] border-0 gap-[7px] text-[13px] font-medium text-muted-foreground hover:text-foreground data-[state=open]:bg-accent data-[state=open]:text-foreground focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--sealed,var(--ring))]";
+  "h-[44px] min-h-[44px] border-0 gap-[7px] text-[13px] font-medium text-muted-foreground hover:text-foreground data-[state=open]:bg-accent data-[state=open]:text-foreground focus-visible:ring-0 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--sealed,var(--ring))]";
 
 /** The picker's button: provider mark, model, and the effort as bars plus its name. */
 export function PickerTrigger({

@@ -1,16 +1,19 @@
 import type { UpdateStatus } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AttachmentStrip } from "@/components/composer/attachments";
 import { ComposerBox } from "@/components/composer/composer-box";
 import { PickerTrigger } from "@/components/composer/model-picker/trigger";
 import { AutonomyPicker } from "@/components/composer/pickers";
 import { WebUpdateCard, WebUpdateSection } from "@/components/settings/web-update-card";
 import { SidebarUpdateNotice } from "@/components/shell/sidebar/sidebar-update-notice";
+import { UpdateBanner } from "@/components/shell/update-banner";
 import { createMockClient } from "@/lib/api/mock";
 import {
   createUpdateCheckCoordinator,
   evaluateWebUpdate,
   extractReleaseNoteBullets,
+  parseWebReleaseNotes,
   summarizeUnsavedWork,
   UPSTREAM_UPDATE_POLICY_DEPENDENCY,
   useUpdateNoticeStore,
@@ -45,9 +48,15 @@ function makeStatus(over: Partial<UpdateStatus> = {}): UpdateStatus {
 }
 
 beforeEach(() => {
+  localStorage.clear();
   act(() => {
     useLocaleStore.getState().setLanguage("ko");
-    useUpdateNoticeStore.setState({ deferredVersion: null });
+    useUpdateNoticeStore.setState({
+      deferredVersion: null,
+      lastSuccess: null,
+      checkFailure: null,
+      sidebarNoticeOwners: 0,
+    });
     useComposerStore.setState({ drafts: {}, options: {}, focusToken: 0 });
   });
 });
@@ -100,6 +109,14 @@ describe("web-update-policy", () => {
     expect(disabled.phase).toBe("disabled");
     expect(disabled.canShowSidebarNotice).toBe(false);
 
+    const disabledByToggle = evaluateWebUpdate({
+      webBundleVersion: "0.7.14",
+      status: makeStatus({ enabled: true, mode: "notify", latest: "0.7.15" }),
+      noticesEnabled: false,
+    });
+    expect(disabledByToggle.phase).toBe("disabled");
+    expect(disabledByToggle.canShowSidebarNotice).toBe(false);
+
     const offline = evaluateWebUpdate({
       webBundleVersion: "0.7.14",
       status: makeStatus({ current: "0.7.14", latest: "0.7.14", updateAvailable: false }),
@@ -112,6 +129,33 @@ describe("web-update-policy", () => {
     });
     expect(offline.phase).toBe("error");
     expect(offline.lastKnownLatest).toBe("0.7.14");
+
+    const statusFallbackError = evaluateWebUpdate({
+      webBundleVersion: "0.7.14",
+      status: makeStatus({
+        current: "0.7.14",
+        latest: "0.7.15",
+        updateAvailable: false,
+        error: "timeout",
+      }),
+    });
+    expect(statusFallbackError.phase).toBe("error");
+    expect(statusFallbackError.lastKnownLatest).toBe("0.7.15");
+
+    const clearedFailure = evaluateWebUpdate({
+      webBundleVersion: "0.7.14",
+      status: makeStatus({
+        current: "0.7.14",
+        latest: "0.7.15",
+        checkedAt: "2026-12-13T04:00:00.000Z",
+      }),
+      checkFailure: {
+        message: "old network error",
+        atCheckedAt: "2026-12-13T03:00:00.000Z",
+      },
+    });
+    expect(clearedFailure.phase).toBe("available");
+    expect(clearedFailure.errorMessage).toBeNull();
   });
 
   it("blocks duplicate concurrent checks and drops stale responses", () => {
@@ -128,10 +172,24 @@ describe("web-update-policy", () => {
     expect(coord.isInFlight()).toBe(false);
   });
 
-  it("extracts release note bullets and summarizes unsaved drafts and attachments", () => {
+  it("extracts release note bullets from markdown or notes array and summarizes unsaved work", () => {
     expect(extractReleaseNoteBullets("## 0.7.15\n- 첫 번째 변경\n* 두 번째 변경\n")).toEqual([
       "첫 번째 변경",
       "두 번째 변경",
+    ]);
+    const parsed = parseWebReleaseNotes(
+      {
+        version: "0.7.15",
+        body: null,
+        notes: ["답장 칸 개선", "사이드바 정리"],
+        url: "",
+      },
+      "0.7.15",
+    );
+    expect(parsed.notes).toEqual(["답장 칸 개선", "사이드바 정리"]);
+    expect(extractReleaseNoteBullets(parsed.body, parsed.notes)).toEqual([
+      "답장 칸 개선",
+      "사이드바 정리",
     ]);
     expect(
       summarizeUnsavedWork({
@@ -265,6 +323,119 @@ describe("WebUpdateCard, WebUpdateSection, and SidebarUpdateNotice", () => {
     expect(screen.queryByTestId("web-update-guide-btn")).toBeNull();
     expect(screen.getByTestId("web-update-check-btn").textContent).toBe("업데이트 확인");
   });
+
+  it("invalidates updates query when toggling notices back on from disabled", async () => {
+    const client = createMockClient();
+    const initialSnapshot = await client.getSnapshot();
+    const disabledSnapshot = {
+      ...initialSnapshot,
+      settings: {
+        ...initialSnapshot.settings,
+        updates: { ...initialSnapshot.settings.updates, mode: "off" as const },
+      },
+    };
+    let currentMode: "off" | "notify" = "off";
+    vi.spyOn(client, "getSnapshot").mockImplementation(async () => ({
+      ...disabledSnapshot,
+      settings: {
+        ...disabledSnapshot.settings,
+        updates: { ...disabledSnapshot.settings.updates, mode: currentMode },
+      },
+    }));
+    vi.spyOn(client, "updateSettings").mockImplementation(async (patch) => {
+      if (patch.updates?.mode === "notify" || patch.updates?.mode === "off") {
+        currentMode = patch.updates.mode;
+      }
+      return {
+        ...disabledSnapshot.settings,
+        updates: { ...disabledSnapshot.settings.updates, mode: currentMode },
+      };
+    });
+    const getUpdatesSpy = vi
+      .spyOn(client, "getUpdates")
+      .mockImplementation(async () =>
+        currentMode === "off"
+          ? makeStatus({ enabled: false, mode: "off", latest: null, updateAvailable: false })
+          : makeStatus({ enabled: true, mode: "notify", latest: "0.7.15", updateAvailable: true }),
+      );
+
+    renderWithClient(
+      <>
+        <SidebarUpdateNotice webBundleVersion="0.7.14" />
+        <WebUpdateSection />
+      </>,
+      client,
+      { withRouter: true },
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("web-update-card").dataset.phase).toBe("disabled");
+    });
+    expect(screen.queryByTestId("sidebar-update-notice")).toBeNull();
+    const toggle = screen.getByTestId("web-update-notice-toggle");
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+
+    fireEvent.click(toggle);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("web-update-card").dataset.phase).toBe("available");
+    });
+    expect(getUpdatesSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(await screen.findByTestId("sidebar-update-notice")).toBeTruthy();
+  });
+
+  it("shows checking while initial updates query is pending and suppresses duplicate UpdateBanner when sidebar notice is mounted", async () => {
+    const client = createMockClient();
+    let resolveInitial: ((value: UpdateStatus) => void) | null = null;
+    vi.spyOn(client, "getUpdates").mockImplementationOnce(
+      () =>
+        new Promise<UpdateStatus>((resolve) => {
+          resolveInitial = resolve;
+        }),
+    );
+
+    renderWithClient(
+      <>
+        <UpdateBanner />
+        <SidebarUpdateNotice webBundleVersion="0.7.14" />
+        <WebUpdateCard webBundleVersion="0.7.14" />
+      </>,
+      client,
+      { withRouter: true },
+    );
+
+    const pendingCard = await screen.findByTestId("web-update-card");
+    expect(pendingCard.dataset.phase).toBe("checking");
+    expect(screen.getByTestId("web-update-checking")).toBeTruthy();
+
+    await act(async () => {
+      resolveInitial?.(makeStatus({ current: "0.7.14", latest: "0.7.15", updateAvailable: true }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("web-update-card").dataset.phase).toBe("available");
+    });
+    expect(screen.getByTestId("sidebar-update-notice")).toBeTruthy();
+    expect(screen.queryByTestId("update-banner")).toBeNull();
+  });
+
+  it("hides SidebarUpdateNotice when browser is offline", async () => {
+    const client = createMockClient();
+    vi.spyOn(client, "getUpdates").mockResolvedValue(
+      makeStatus({ current: "0.7.14", latest: "0.7.15", updateAvailable: true }),
+    );
+    const onLineSpy = vi.spyOn(window.navigator, "onLine", "get").mockReturnValue(false);
+    try {
+      renderWithClient(<SidebarUpdateNotice webBundleVersion="0.7.14" />, client, {
+        withRouter: true,
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId("sidebar-update-notice")).toBeNull();
+      });
+    } finally {
+      onLineSpy.mockRestore();
+    }
+  });
 });
 
 describe("Composer focus border, arrow padding, and alignment tokens", () => {
@@ -312,5 +483,19 @@ describe("Composer focus border, arrow padding, and alignment tokens", () => {
     const permBtn = permChevron.closest("button");
     expect(permBtn?.className).toContain("px-[length:var(--s3u)]");
     expect(permBtn?.className).toContain("border-0");
+    expect(modelBtn?.className).toContain("focus-visible:ring-0");
+  });
+
+  it("removes transition lag and double ring on attachment remove button focus-visible", () => {
+    renderWithClient(
+      <AttachmentStrip
+        items={[{ id: "a1", type: "file", name: "login.ts", path: "app/login.ts" }]}
+        onRemove={() => {}}
+      />,
+    );
+    const removeBtn = screen.getByRole("button", { name: "Remove login.ts" });
+    expect(removeBtn.className).toContain("focus-visible:opacity-100");
+    expect(removeBtn.className).toContain("focus-visible:transition-none");
+    expect(removeBtn.className).toContain("focus-visible:ring-0");
   });
 });

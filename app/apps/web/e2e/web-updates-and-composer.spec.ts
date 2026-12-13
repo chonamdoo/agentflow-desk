@@ -118,6 +118,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     const notice = page.getByTestId("sidebar-update-notice");
     await expect(notice).toBeVisible();
     await expect(notice).toContainText(`새 버전 ${feedState.latest}`);
+    await expect(page.getByTestId("update-banner")).toHaveCount(0);
 
     const noticeMetrics = await notice.evaluate((el) => {
       const rect = el.getBoundingClientRect();
@@ -148,12 +149,14 @@ test.describe("Web update flow and reply composer (#1045)", () => {
         matchesFocusVisible: btn.matches(":focus-visible"),
         outlineStyle: cs.outlineStyle,
         outlineWidth: cs.outlineWidth,
+        boxShadow: cs.boxShadow,
       };
     });
     expect(attachFocused).not.toBeNull();
     expect(attachFocused?.matchesFocusVisible).toBe(true);
     expect(attachFocused?.outlineStyle).toBe("solid");
     expect(attachFocused?.outlineWidth).toBe("2px");
+    expect(attachFocused?.boxShadow ?? "none").not.toMatch(/[1-9]\d*(?:\.\d+)?px/);
     await textarea.focus();
 
     const beforeAttach = await page.evaluate(() => {
@@ -230,6 +233,26 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     expect(afterAttach?.taTextLeft).toBe(afterAttach?.chipLeft);
     expect(afterAttach?.taTextLeft).toBe(afterAttach?.attachSvgLeft);
 
+    await textarea.focus();
+    await page.keyboard.press("Tab");
+    const removeFocused = await page.evaluate(() => {
+      const btn = document.activeElement;
+      if (!btn || !(btn instanceof HTMLElement)) return null;
+      const cs = getComputedStyle(btn);
+      return {
+        ariaLabel: btn.getAttribute("aria-label"),
+        focusVisible: btn.matches(":focus-visible"),
+        opacity: cs.opacity,
+        outlineStyle: cs.outlineStyle,
+        outlineWidth: cs.outlineWidth,
+      };
+    });
+    expect(removeFocused?.ariaLabel).toBe("Remove login.ts");
+    expect(removeFocused?.focusVisible).toBe(true);
+    expect(removeFocused?.opacity).toBe("1");
+    expect(removeFocused?.outlineStyle).toBe("solid");
+    expect(removeFocused?.outlineWidth).toBe("2px");
+
     await page.evaluate(() => {
       (window as unknown as { __noReloadToken: string }).__noReloadToken = "alive";
     });
@@ -237,9 +260,16 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     await page.getByTestId("sidebar-update-notice").click();
     await expect(page.getByTestId("web-update-card")).toBeVisible();
     await expect(page.getByTestId("web-update-title")).toHaveText("새 버전이 있습니다");
+    await expect(page.getByTestId("update-banner")).toHaveCount(0);
 
     await page.getByTestId("web-update-notes-details").locator("summary").click();
     await expect(page.getByTestId("web-update-notes-details")).toHaveAttribute("open", "");
+    await expect(page.getByTestId("web-update-notes-list")).toContainText(
+      "답장 칸에 커서를 놓으면 바깥 테두리만 강조됩니다.",
+    );
+    await expect(page.getByTestId("web-update-notes-list")).toContainText(
+      "프로젝트를 펼쳐 대화를 바로 찾을 수 있습니다.",
+    );
 
     await page.getByTestId("web-update-guide-btn").click();
     await expect(page.getByTestId("web-refresh-guide-dialog")).toBeVisible();
@@ -256,6 +286,14 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     await expect(page.getByTestId("sidebar-update-notice")).toBeHidden();
     await expect(page.getByTestId("web-update-deferred-note")).toBeVisible();
     await page.getByTestId("web-update-later-btn").click();
+    await expect(page.getByTestId("sidebar-update-notice")).toBeVisible();
+
+    const noticeToggle = page.getByTestId("web-update-notice-toggle");
+    await noticeToggle.click();
+    await expect(page.getByTestId("web-update-card")).toHaveAttribute("data-phase", "disabled");
+    await expect(page.getByTestId("sidebar-update-notice")).toBeHidden();
+    await noticeToggle.click();
+    await expect(page.getByTestId("web-update-card")).toHaveAttribute("data-phase", "available");
     await expect(page.getByTestId("sidebar-update-notice")).toBeVisible();
 
     await page.goBack();

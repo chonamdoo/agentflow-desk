@@ -213,7 +213,7 @@ export function ComposerBox({
                   variant="ghost"
                   size="icon-sm"
                   data-testid="composer-attach-btn"
-                  className="size-[44px] border-0 text-muted-foreground focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--sealed,var(--ring))]"
+                  className="size-[44px] border-0 text-muted-foreground focus-visible:ring-0 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--sealed,var(--ring))]"
                   onClick={() => fileInput.current?.click()}
                   aria-label={t("composer.attachAria")}
                 >

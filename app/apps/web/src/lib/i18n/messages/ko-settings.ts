@@ -128,10 +128,8 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.updates.cardAria": "업데이트 정보",
   "settings.updates.productWeb": "AgentFlow 웹",
   "settings.updates.sourceWebBundle": "웹 번들",
-  "settings.updates.sourceBehindServer": "서버 {version}",
   "settings.updates.sourceOfficial": "공식 배포",
   "settings.updates.sourceSource": "소스 빌드",
-  "settings.updates.sourceUnverified": "확인 필요",
   "settings.updates.titleAvailable": "새 버전이 있습니다",
   "settings.updates.titleChecking": "새 버전을 확인하고 있어요",
   "settings.updates.titleCurrent": "최신 버전입니다",
@@ -143,8 +141,6 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.updates.copyCurrent": "방금 확인했어요.",
   "settings.updates.copyAvailable":
     "변경 내용을 확인한 뒤 작업을 보관하고 준비되면 새로고침하세요.",
-  "settings.updates.copyBehindServer":
-    "서버는 {serverVersion}이지만 이 탭은 아직 웹 번들 {bundleVersion}을 실행하고 있어요.",
   "settings.updates.copyError":
     "현재 버전을 계속 사용할 수 있어요. 연결을 확인하고 다시 시도하세요.",
   "settings.updates.copyDisabled": "아래에서 새 버전 알림을 켜면 업데이트를 확인할 수 있어요.",

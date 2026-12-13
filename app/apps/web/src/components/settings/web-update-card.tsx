@@ -1,40 +1,23 @@
 import { CODEDEN_VERSION, type UpdateStatus } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Check, ChevronRight, Download, ExternalLink } from "lucide-react";
-import { useCallback, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useRef, useState } from "react";
 import { useSettings } from "@/components/settings/settings-ui";
 import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
-import { updatesKey, useUpdates } from "@/lib/updates";
+import { clearDismissedUpdate, updatesKey, useUpdates } from "@/lib/updates";
 import { cn } from "@/lib/utils";
 import {
   createUpdateCheckCoordinator,
   evaluateWebUpdate,
   extractReleaseNoteBullets,
+  fetchWebReleaseNotes,
+  useBrowserOnline,
   useUpdateNoticeStore,
-  type WebUpdateLastSuccess,
 } from "@/lib/web-update-policy";
 import { WebRefreshGuideDialog } from "./web-refresh-guide-dialog";
-
-function subscribeOnline(onStoreChange: () => void): () => void {
-  if (typeof window === "undefined") return () => {};
-  window.addEventListener("online", onStoreChange);
-  window.addEventListener("offline", onStoreChange);
-  return () => {
-    window.removeEventListener("online", onStoreChange);
-    window.removeEventListener("offline", onStoreChange);
-  };
-}
-
-function getOnlineSnapshot(): boolean {
-  return typeof navigator === "undefined" ? true : navigator.onLine;
-}
-
-function getServerOnlineSnapshot(): boolean {
-  return true;
-}
 
 export function WebUpdateCard({
   webBundleVersion = CODEDEN_VERSION,
@@ -46,29 +29,24 @@ export function WebUpdateCard({
   const client = useClient();
   const queryClient = useQueryClient();
   const { t } = useI18n();
-  const { data: status } = useUpdates();
+  const { data: status, isPending, error: queryError } = useUpdates();
   const snapshotServerVersion = useOptionalSnapshotData((s) => s.serverVersion, null);
   const settingsMode = useOptionalSnapshotData((s) => s.settings.updates.mode, "notify");
-  const online = useSyncExternalStore(subscribeOnline, getOnlineSnapshot, getServerOnlineSnapshot);
+  const online = useBrowserOnline();
   const deferredVersion = useUpdateNoticeStore((s) => s.deferredVersion);
+  const lastSuccess = useUpdateNoticeStore((s) => s.lastSuccess);
+  const checkFailure = useUpdateNoticeStore((s) => s.checkFailure);
   const deferVersion = useUpdateNoticeStore((s) => s.deferVersion);
   const clearDeferral = useUpdateNoticeStore((s) => s.clearDeferral);
+  const recordSuccess = useUpdateNoticeStore((s) => s.recordSuccess);
+  const recordFailure = useUpdateNoticeStore((s) => s.recordFailure);
+  const clearFailure = useUpdateNoticeStore((s) => s.clearFailure);
 
   const coordinatorRef = useRef(createUpdateCheckCoordinator());
   const statusBodyRef = useRef<HTMLDivElement>(null);
-  const lastSuccessRef = useRef<WebUpdateLastSuccess | null>(null);
   const [isChecking, setIsChecking] = useState(false);
-  const [checkError, setCheckError] = useState<string | null>(null);
   const [notesOpen, setNotesOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
-
-  if (status && !status.error && status.latest !== null) {
-    lastSuccessRef.current = {
-      latest: status.latest,
-      checkedAt: status.checkedAt,
-      serverVersion: status.current,
-    };
-  }
 
   const cardMountRef = useCallback((_node: HTMLElement | null) => {
     const coordinator = coordinatorRef.current;
@@ -77,13 +55,17 @@ export function WebUpdateCard({
     };
   }, []);
 
+  const queryErrorMessage =
+    queryError instanceof Error ? queryError.message : queryError ? String(queryError) : null;
+
   const evaluation = evaluateWebUpdate({
     webBundleVersion,
     snapshotServerVersion,
     status,
-    lastSuccess: lastSuccessRef.current,
-    checkError,
-    isChecking,
+    lastSuccess,
+    checkError: queryErrorMessage,
+    checkFailure,
+    isChecking: isChecking || isPending,
     online,
     deferredVersion,
     noticesEnabled: settingsMode !== "off",
@@ -91,8 +73,8 @@ export function WebUpdateCard({
 
   const targetVersion = evaluation.targetVersion;
   const notesQuery = useQuery({
-    queryKey: ["update-notes", targetVersion ?? ""],
-    queryFn: () => client.updates.notes(targetVersion as string),
+    queryKey: ["web-update-notes", targetVersion ?? ""],
+    queryFn: () => fetchWebReleaseNotes(client.updates, targetVersion as string),
     enabled: notesOpen && targetVersion !== null,
     staleTime: Number.POSITIVE_INFINITY,
     retry: false,
@@ -105,26 +87,31 @@ export function WebUpdateCard({
   };
 
   const handleCheckUpdates = async () => {
+    if (isPending) return;
     const token = coordinatorRef.current.start();
     if (token === null) return;
     setIsChecking(true);
-    setCheckError(null);
+    clearFailure();
     focusStatusBody();
     try {
+      await queryClient.cancelQueries({ queryKey: updatesKey });
       const next: UpdateStatus = await client.getUpdates({ refresh: true });
       if (!coordinatorRef.current.finish(token)) return;
       queryClient.setQueryData(updatesKey, next);
       if (!next.error && next.latest !== null) {
-        lastSuccessRef.current = {
+        recordSuccess({
           latest: next.latest,
           checkedAt: next.checkedAt,
           serverVersion: next.current,
-        };
+        });
       }
       setIsChecking(false);
     } catch (error) {
       if (!coordinatorRef.current.finish(token)) return;
-      setCheckError(error instanceof Error ? error.message : String(error));
+      recordFailure(
+        error instanceof Error ? error.message : String(error),
+        status?.checkedAt ?? null,
+      );
       setIsChecking(false);
     }
   };
@@ -133,6 +120,7 @@ export function WebUpdateCard({
     if (!targetVersion) return;
     if (evaluation.isDeferred) {
       clearDeferral();
+      clearDismissedUpdate();
       focusStatusBody();
       return;
     }
@@ -174,7 +162,7 @@ export function WebUpdateCard({
         ? t("settings.updates.sourceOfficial")
         : t("settings.updates.sourceWebBundle");
 
-  const bullets = extractReleaseNoteBullets(notesQuery.data?.body);
+  const bullets = extractReleaseNoteBullets(notesQuery.data?.body, notesQuery.data?.notes);
 
   return (
     <>
@@ -387,9 +375,16 @@ export function WebUpdateCard({
 }
 
 export function WebUpdateSection() {
-  const { settings, update } = useSettings();
+  const { settings, updateAsync, isPending: savingSettings } = useSettings();
+  const queryClient = useQueryClient();
   const { t } = useI18n();
   const noticesOn = settings.updates.mode !== "off";
+
+  const handleNoticeToggle = (checked: boolean) => {
+    void updateAsync({ updates: { mode: checked ? "notify" : "off" } })
+      .then(() => queryClient.invalidateQueries({ queryKey: updatesKey }))
+      .catch(() => {});
+  };
 
   return (
     <div data-testid="web-update-section" className="pb-[var(--s5u)]">
@@ -410,7 +405,8 @@ export function WebUpdateSection() {
           aria-label={t("settings.updates.noticeToggleLabel")}
           data-testid="web-update-notice-toggle"
           checked={noticesOn}
-          onCheckedChange={(checked) => update({ updates: { mode: checked ? "notify" : "off" } })}
+          disabled={savingSettings}
+          onCheckedChange={handleNoticeToggle}
         />
       </div>
     </div>
