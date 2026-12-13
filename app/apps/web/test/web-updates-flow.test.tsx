@@ -436,6 +436,17 @@ describe("WebUpdateCard, WebUpdateSection, and SidebarUpdateNotice", () => {
       onLineSpy.mockRestore();
     }
   });
+
+  it("hides SidebarUpdateNotice when updates query fails with queryError", async () => {
+    const client = createMockClient();
+    vi.spyOn(client, "getUpdates").mockRejectedValue(new Error("network failed"));
+    renderWithClient(<SidebarUpdateNotice webBundleVersion="0.7.14" />, client, {
+      withRouter: true,
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("sidebar-update-notice")).toBeNull();
+    });
+  });
 });
 
 describe("Composer focus border, arrow padding, and alignment tokens", () => {

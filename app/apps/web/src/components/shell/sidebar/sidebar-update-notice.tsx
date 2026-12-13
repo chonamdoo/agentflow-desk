@@ -16,7 +16,7 @@ export function SidebarUpdateNotice({
   webBundleVersion?: string;
 }) {
   const { t } = useI18n();
-  const { data: status, isPending } = useUpdates();
+  const { data: status, isPending, error: queryError } = useUpdates();
   const snapshotServerVersion = useOptionalSnapshotData((s) => s.serverVersion, null);
   const settingsMode = useOptionalSnapshotData((s) => s.settings.updates.mode, "notify");
   const online = useBrowserOnline();
@@ -33,11 +33,15 @@ export function SidebarUpdateNotice({
     [registerSidebarNoticeOwner],
   );
 
+  const queryErrorMessage =
+    queryError instanceof Error ? queryError.message : queryError ? String(queryError) : null;
+
   const evaluation = evaluateWebUpdate({
     webBundleVersion,
     snapshotServerVersion,
     status,
     lastSuccess,
+    checkError: queryErrorMessage,
     checkFailure,
     isChecking: isPending,
     online,
