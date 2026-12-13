@@ -4,7 +4,7 @@ import {
   importBotSkillZip,
   unpinBotSkill,
 } from "@/components/agents/skill-sync-api";
-import { AF_BTN_SECONDARY, AF_SURFACE_LIST, ToneBadge } from "./bot-design-tokens";
+import { AF_BTN_SECONDARY, AF_INPUT_CLASS, AF_SURFACE_LIST, ToneBadge } from "./bot-design-tokens";
 
 export interface RecommendedSkillEntry {
   readonly name: string;
@@ -53,6 +53,9 @@ export function BotPinnedSkillsSection({
     readonly text: string;
   } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const activeBotIdRef = useRef(botId);
+  activeBotIdRef.current = botId;
+  const mutationGenRef = useRef(0);
 
   const mutationsDisabled = estopActive || bootHold || importing || busySkillId !== null;
   const pinnedKeySet = new Set(
@@ -63,9 +66,12 @@ export function BotPinnedSkillsSection({
   );
 
   const handleUnpin = async (skillId: string) => {
+    const targetBotId = botId;
+    const gen = ++mutationGenRef.current;
     setBusySkillId(skillId);
     setFeedback(null);
-    const res = await unpinBotSkill(botId, skillId);
+    const res = await unpinBotSkill(targetBotId, skillId);
+    if (activeBotIdRef.current !== targetBotId || gen !== mutationGenRef.current) return;
     setBusySkillId(null);
     if (!res.ok) {
       setFeedback({ tone: "error", text: `${res.error} (${res.code})` });
@@ -76,6 +82,7 @@ export function BotPinnedSkillsSection({
       text: `${skillId} 고정을 해제했습니다. 이전 실행 승인은 무효화되었습니다.`,
     });
     await onRefreshSkills();
+    if (activeBotIdRef.current !== targetBotId || gen !== mutationGenRef.current) return;
     onMutationCompleted?.();
   };
 
@@ -85,17 +92,21 @@ export function BotPinnedSkillsSection({
       setFeedback({ tone: "error", text: "먼저 SKILL.md가 포함된 .zip 파일을 선택하세요." });
       return;
     }
+    const targetBotId = botId;
+    const gen = ++mutationGenRef.current;
     setImporting(true);
     setFeedback(null);
     try {
       const buf = await selectedFile.arrayBuffer();
+      if (activeBotIdRef.current !== targetBotId || gen !== mutationGenRef.current) return;
       const zipBase64 = bytesToBase64(new Uint8Array(buf));
       const trimmedId = skillIdOverride.trim();
-      const res = await importBotSkillZip(botId, {
+      const res = await importBotSkillZip(targetBotId, {
         zipBase64,
         fileName: selectedFile.name,
         ...(trimmedId ? { skillId: trimmedId } : {}),
       });
+      if (activeBotIdRef.current !== targetBotId || gen !== mutationGenRef.current) return;
       if (!res.ok) {
         setFeedback({ tone: "error", text: `${res.error} (${res.code})` });
         return;
@@ -110,16 +121,20 @@ export function BotPinnedSkillsSection({
         text: `${res.skill?.skillId ?? selectedFile.name} 스킬을 고정했습니다. 이전 실행 승인은 무효화되었습니다.`,
       });
       await onRefreshSkills();
+      if (activeBotIdRef.current !== targetBotId || gen !== mutationGenRef.current) return;
       onMutationCompleted?.();
     } catch {
+      if (activeBotIdRef.current !== targetBotId || gen !== mutationGenRef.current) return;
       setFeedback({ tone: "error", text: "선택한 ZIP 파일을 읽지 못했습니다." });
     } finally {
-      setImporting(false);
+      if (activeBotIdRef.current === targetBotId && gen === mutationGenRef.current) {
+        setImporting(false);
+      }
     }
   };
 
   return (
-    <div data-testid="inspector-panel-skills" className="flex flex-col gap-2.5 text-[11.5px]">
+    <div data-testid="inspector-panel-skills" className="flex flex-col gap-2 text-2xs">
       <div className="flex items-center justify-between gap-2">
         <span className="font-semibold text-foreground">명시적 고정 ({pinnedSkills.length})</span>
         <button
@@ -138,14 +153,14 @@ export function BotPinnedSkillsSection({
 
       <p
         data-testid="bot-skills-catalog-guard-note"
-        className="rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1.5 text-[11px] text-muted-foreground"
+        className="rounded-md border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3 py-2 text-2xs text-muted-foreground"
       >
         카탈로그 공개만으로 실행되지 않습니다. 명시적으로 고정한 스킬만 실행할 수 있으며, 버전
         교체·해제 시 이전 실행 승인은 자동 무효화됩니다.
       </p>
 
       {loadError ? (
-        <p data-testid="bot-skills-load-error" className="text-[11px] text-[var(--failed)]">
+        <p data-testid="bot-skills-load-error" className="text-2xs text-[var(--failed)]">
           {loadError}
         </p>
       ) : null}
@@ -157,8 +172,8 @@ export function BotPinnedSkillsSection({
           }
           className={
             feedback.tone === "error"
-              ? "text-[11px] text-[var(--failed)]"
-              : "text-[11px] text-[var(--done,var(--foreground))]"
+              ? "text-2xs text-[var(--failed)]"
+              : "text-2xs text-[var(--done,var(--foreground))]"
           }
         >
           {feedback.text}
@@ -170,7 +185,7 @@ export function BotPinnedSkillsSection({
         className={`${AF_SURFACE_LIST} divide-y divide-[var(--line,var(--border))]`}
       >
         {pinnedSkills.length === 0 ? (
-          <li className="p-2.5 text-center text-[11px] text-muted-foreground">
+          <li className="p-3 text-center text-2xs text-muted-foreground">
             고정된 스킬이 없습니다.
           </li>
         ) : (
@@ -178,10 +193,10 @@ export function BotPinnedSkillsSection({
             <li
               key={skill.skillId}
               data-testid={`bot-pinned-skill-${skill.skillId}`}
-              className="flex flex-col gap-1 p-2.5"
+              className="flex flex-col gap-1 p-3"
             >
               <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-1.5">
+                <div className="flex min-w-0 items-center gap-2">
                   <span className="truncate font-mono font-semibold text-foreground">
                     {skill.name}
                   </span>
@@ -200,11 +215,11 @@ export function BotPinnedSkillsSection({
                 </button>
               </div>
               {skill.description ? (
-                <p className="text-[11px] text-muted-foreground">{skill.description}</p>
+                <p className="text-2xs text-muted-foreground">{skill.description}</p>
               ) : null}
               <div
                 data-testid={`bot-pinned-skill-meta-${skill.skillId}`}
-                className="font-mono text-[10.5px] text-muted-foreground"
+                className="font-mono text-3xs text-muted-foreground"
               >
                 id: {skill.skillId}
                 {skill.version ? ` · v${skill.version}` : ""}
@@ -219,7 +234,7 @@ export function BotPinnedSkillsSection({
       <form
         data-testid="bot-skill-import-form"
         onSubmit={(event) => void handleImportZip(event)}
-        className="flex flex-col gap-1.5 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-2.5"
+        className="flex flex-col gap-2 rounded-md border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
       >
         <span className="font-semibold text-foreground">스킬 ZIP 고정 · 버전 교체</span>
         <input
@@ -229,9 +244,9 @@ export function BotPinnedSkillsSection({
           data-testid="bot-skill-zip-input"
           disabled={mutationsDisabled}
           onChange={(event) => setSelectedFile(event.currentTarget.files?.[0] ?? null)}
-          className="text-[11px] text-foreground file:mr-2 file:rounded file:border file:border-[var(--line,var(--border))] file:bg-[var(--s2,var(--secondary))] file:px-2 file:py-1 file:text-[11px]"
+          className="text-2xs text-foreground file:mr-2 file:rounded-sm file:border file:border-[var(--line,var(--border))] file:bg-[var(--s2,var(--secondary))] file:px-2 file:py-1 file:text-2xs"
         />
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-2">
           <input
             type="text"
             value={skillIdOverride}
@@ -239,7 +254,7 @@ export function BotPinnedSkillsSection({
             placeholder="스킬 ID (선택, 예: release-check)"
             data-testid="bot-skill-id-input"
             disabled={mutationsDisabled}
-            className="min-w-0 flex-1 rounded-[6px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-1 font-mono text-[11px] text-foreground"
+            className={`${AF_INPUT_CLASS} min-w-0 flex-1 font-mono text-2xs`}
           />
           <button
             type="submit"
@@ -261,7 +276,7 @@ export function BotPinnedSkillsSection({
           className={`${AF_SURFACE_LIST} divide-y divide-[var(--line,var(--border))]`}
         >
           {unpinnedRecommended.length === 0 ? (
-            <li className="p-2 text-center text-[11px] text-muted-foreground">
+            <li className="p-2 text-center text-2xs text-muted-foreground">
               미고정 추천 스킬이 없습니다.
             </li>
           ) : (
@@ -272,7 +287,7 @@ export function BotPinnedSkillsSection({
                 className="flex flex-col gap-1 p-2"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-[11px] font-semibold text-muted-foreground">
+                  <span className="font-mono text-2xs font-semibold text-muted-foreground">
                     /skill:{skill.name}
                   </span>
                   <span data-testid="skill-origin-recommended">
@@ -280,7 +295,7 @@ export function BotPinnedSkillsSection({
                   </span>
                 </div>
                 {skill.description ? (
-                  <p className="text-[11px] text-muted-foreground">{skill.description}</p>
+                  <p className="text-2xs text-muted-foreground">{skill.description}</p>
                 ) : null}
               </li>
             ))

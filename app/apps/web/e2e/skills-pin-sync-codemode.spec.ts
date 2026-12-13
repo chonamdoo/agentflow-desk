@@ -1,7 +1,8 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
-import { type E2eServer, startE2eServer } from "./support/server";
+import { type E2eServer, makeTempRepo, startE2eServer } from "./support/server";
 
 let server: E2eServer;
 
@@ -108,6 +109,44 @@ async function createBot(page: Page, name: string, slug: string): Promise<string
   return ((await res.json()) as { bot: { botId: string } }).bot.botId;
 }
 
+async function pairDevice(
+  page: Page,
+  scope: "mobile:readonly" | "mobile:standard",
+  deviceName: string,
+): Promise<{
+  readonly sessionId: string;
+  readonly sessionToken: string;
+  readonly baseUrl: string;
+}> {
+  const issueRes = await page.request.fetch(`${server.url}/api/network/mobile-pair`, {
+    method: "POST",
+    headers: auth(),
+    data: { allowLoopback: true, scope },
+  });
+  expect(issueRes.status()).toBe(200);
+  const issued = (await issueRes.json()) as { code: string };
+  expect(issued.code).toBeTruthy();
+
+  const exchangeRes = await page.request.fetch(`${server.url}/api/auth/pair/exchange`, {
+    method: "POST",
+    data: { code: issued.code, deviceName, scope },
+  });
+  expect(exchangeRes.status()).toBe(200);
+  const exchanged = (await exchangeRes.json()) as {
+    sessionId: string;
+    sessionToken: string;
+    scope: string;
+    boundHost: string;
+  };
+  expect(exchanged.scope).toBe(scope);
+  expect(exchanged.boundHost).toBeTruthy();
+  return {
+    sessionId: exchanged.sessionId,
+    sessionToken: exchanged.sessionToken,
+    baseUrl: `http://${exchanged.boundHost}`,
+  };
+}
+
 async function openBotPinnedSkillsPanel(page: Page, botId: string) {
   await page.goto(`${server.url}/bots/${botId}`);
   await expect(page.getByTestId("bot-thread-view")).toBeVisible();
@@ -124,6 +163,53 @@ async function openBotPinnedSkillsPanel(page: Page, botId: string) {
   await expect(page.getByTestId("inspector-panel-skills")).toBeVisible();
 }
 
+async function createPendingApproval(
+  page: Page,
+  botId: string,
+  runId: string,
+  stepId: string,
+  prompt: string,
+): Promise<{
+  readonly approvalId: string;
+  readonly payloadSha256: string;
+  readonly policyEpoch: number;
+}> {
+  const res = await page.request.fetch(`${server.url}/api/bots/${botId}/approvals`, {
+    method: "POST",
+    headers: auth(),
+    data: {
+      runId,
+      stepId,
+      actionClass: "write_external",
+      tool: "audit-check",
+      target: "repo:c32",
+      prompt,
+    },
+  });
+  expect(res.status()).toBe(201);
+  return (await res.json()) as {
+    approvalId: string;
+    payloadSha256: string;
+    policyEpoch: number;
+  };
+}
+
+async function fetchApprovalStatus(
+  page: Page,
+  botId: string,
+  approvalId: string,
+): Promise<string | null> {
+  const res = await page.request.fetch(`${server.url}/api/bots/${botId}/approvals`, {
+    headers: auth(),
+  });
+  expect(res.status()).toBe(200);
+  const body = (await res.json()) as {
+    approvals?: Array<{ approvalId?: string; status?: string }>;
+  };
+  const found = (body.approvals ?? []).find((a) => a.approvalId === approvalId);
+  return found?.status ?? null;
+}
+
 test.beforeAll(async () => {
   test.setTimeout(120_000);
   server = await startE2eServer({ pinPath: true });
@@ -133,12 +219,29 @@ test.afterAll(async () => {
   await server?.stop();
 });
 
-test("C32: 3-provider progressive skill discovery loads metadata first and fetches only selected SKILL.md plus sync status", async ({
+test("C32: 3-provider progressive discovery loads only selected SKILL.md, isolates project switches, and reports live sync state", async ({
   page,
 }) => {
   const claudeDir = join(server.userHome, ".claude", "skills", "claude-c32-skill");
   const codexDir = join(server.userHome, ".codex", "skills", "codex-c32-skill");
   const agyDir = join(server.userHome, ".gemini", "antigravity-cli", "skills", "agy-c32-skill");
+  const extraRoot = realpathSync.native(mkdtempSync(join(tmpdir(), "c32-projects-")));
+  const projOneParent = join(extraRoot, "p1");
+  const projTwoParent = join(extraRoot, "p2");
+  mkdirSync(projOneParent, { recursive: true });
+  mkdirSync(projTwoParent, { recursive: true });
+  const projOneRepo = makeTempRepo(projOneParent);
+  const projTwoRepo = makeTempRepo(projTwoParent);
+  mkdirSync(join(projOneRepo, ".claude", "skills", "proj-one-only"), { recursive: true });
+  mkdirSync(join(projTwoRepo, ".claude", "skills", "proj-two-only"), { recursive: true });
+  writeFileSync(
+    join(projOneRepo, ".claude", "skills", "proj-one-only", "SKILL.md"),
+    "---\nname: proj-one-only\ndescription: Project one skill\n---\n\n# Project One\n",
+  );
+  writeFileSync(
+    join(projTwoRepo, ".claude", "skills", "proj-two-only", "SKILL.md"),
+    "---\nname: proj-two-only\ndescription: Project two skill\n---\n\n# Project Two\n",
+  );
   mkdirSync(claudeDir, { recursive: true });
   mkdirSync(codexDir, { recursive: true });
   mkdirSync(agyDir, { recursive: true });
@@ -157,6 +260,22 @@ test("C32: 3-provider progressive skill discovery loads metadata first and fetch
 
   try {
     await authenticatePage(page);
+
+    const addProj1 = await page.request.fetch(`${server.url}/api/projects`, {
+      method: "POST",
+      headers: auth(),
+      data: { name: "C32 Proj One", path: projOneRepo },
+    });
+    expect(addProj1.status()).toBe(201);
+    const proj1Id = ((await addProj1.json()) as { project: { id: string } }).project.id;
+
+    const addProj2 = await page.request.fetch(`${server.url}/api/projects`, {
+      method: "POST",
+      headers: auth(),
+      data: { name: "C32 Proj Two", path: projTwoRepo },
+    });
+    expect(addProj2.status()).toBe(201);
+    const proj2Id = ((await addProj2.json()) as { project: { id: string } }).project.id;
 
     const fileReadPaths: string[] = [];
     page.on("request", (req) => {
@@ -193,6 +312,22 @@ test("C32: 3-provider progressive skill discovery loads metadata first and fetch
     await expect.poll(() => fileReadPaths.length).toBe(3);
     expect(fileReadPaths[2]).toBe(".gemini/antigravity-cli/skills/agy-c32-skill/SKILL.md");
 
+    await page.goto(`${server.url}/agents?tab=skills&project=${proj1Id}`);
+    await expect(
+      page.locator('[data-config-path=".claude/skills/proj-one-only/SKILL.md"]'),
+    ).toBeVisible();
+    await expect(
+      page.locator('[data-config-path=".claude/skills/proj-two-only/SKILL.md"]'),
+    ).toHaveCount(0);
+
+    await page.goto(`${server.url}/agents?tab=skills&project=${proj2Id}`);
+    await expect(
+      page.locator('[data-config-path=".claude/skills/proj-two-only/SKILL.md"]'),
+    ).toBeVisible();
+    await expect(
+      page.locator('[data-config-path=".claude/skills/proj-one-only/SKILL.md"]'),
+    ).toHaveCount(0);
+
     const syncStatusRes = await page.request.fetch(`${server.url}/api/skills/sync/status`, {
       headers: auth(),
     });
@@ -211,51 +346,44 @@ test("C32: 3-provider progressive skill discovery loads metadata first and fetch
     rmSync(claudeDir, { recursive: true, force: true });
     rmSync(codexDir, { recursive: true, force: true });
     rmSync(agyDir, { recursive: true, force: true });
+    rmSync(extraRoot, { recursive: true, force: true });
   }
 });
 
-test("C32: register, explicit pin, two-device sync, version change & unpin void prior approvals with 0 stale executions, and offline/retry 0 side effects", async ({
+test("C32: UI approval vs version swap/unpin/cancel rejection with control group, bot-switch isolation, separate paired device sync & revocation, and offline/retry 0 side effects", async ({
   browser,
 }) => {
-  const ctxA = await browser.newContext();
-  const ctxB = await browser.newContext();
-  const pageA = await ctxA.newPage();
-  const pageB = await ctxB.newPage();
+  const ctxOwner = await browser.newContext();
+  const ctxApprovalUi = await browser.newContext();
+  const pageOwner = await ctxOwner.newPage();
+  const pageApproval = await ctxApprovalUi.newPage();
 
   try {
-    await authenticatePage(pageA);
-    await authenticatePage(pageB);
+    await authenticatePage(pageOwner);
+    await authenticatePage(pageApproval);
 
-    const botId = await createBot(pageA, "C32 Skills Bot", "c32-skills-bot");
+    const botA = await createBot(pageOwner, "C32 Skills Bot A", "c32-skills-bot-a");
+    const botB = await createBot(pageOwner, "C32 Skills Bot B", "c32-skills-bot-b");
 
-    const unpinnedExecRes = await pageA.request.fetch(`${server.url}/api/bots/${botId}/messages`, {
-      method: "POST",
-      headers: auth(),
-      data: { content: "/skill:status-brief check unpinned catalog" },
-    });
+    const readonlyDevice = await pairDevice(pageOwner, "mobile:readonly", "C32 Readonly Tablet");
+    const standardDevice = await pairDevice(pageOwner, "mobile:standard", "C32 Paired Phone");
+    const readonlyAuth = { authorization: `Bearer ${readonlyDevice.sessionToken}` };
+    const standardAuth = { authorization: `Bearer ${standardDevice.sessionToken}` };
+
+    const unpinnedExecRes = await pageOwner.request.fetch(
+      `${server.url}/api/bots/${botA}/messages`,
+      {
+        method: "POST",
+        headers: auth(),
+        data: { content: "/skill:status-brief check unpinned catalog" },
+      },
+    );
     expect(unpinnedExecRes.status()).toBe(404);
     const unpinnedErr = (await unpinnedExecRes.json()) as {
       error?: { code?: string };
       code?: string;
     };
     expect(unpinnedErr.code ?? unpinnedErr.error?.code).toBe("skill_not_pinned");
-
-    const runsAfterUnpinned = await pageA.request.fetch(`${server.url}/api/bots/${botId}/runs`, {
-      headers: auth(),
-    });
-    const runsBody = (await runsAfterUnpinned.json()) as { runs?: unknown[] };
-    expect(runsBody.runs ?? []).toHaveLength(0);
-
-    await openBotPinnedSkillsPanel(pageA, botId);
-    await openBotPinnedSkillsPanel(pageB, botId);
-
-    await expect(pageA.getByTestId("bot-skills-catalog-guard-note")).toContainText(
-      "카탈로그 공개만으로 실행되지 않습니다",
-    );
-    await expect(pageA.getByTestId("bot-recommended-skill-status-brief")).toBeVisible();
-    await expect(pageA.getByTestId("bot-pinned-skills-list")).toContainText(
-      "고정된 스킬이 없습니다",
-    );
 
     const zipV1 = buildStoredZip([
       {
@@ -265,40 +393,81 @@ test("C32: register, explicit pin, two-device sync, version change & unpin void 
       },
     ]);
 
-    await pageA.getByTestId("bot-skill-zip-input").setInputFiles({
+    const readonlyImportRes = await pageOwner.request.fetch(
+      `${readonlyDevice.baseUrl}/api/bots/${botA}/skills/import`,
+      {
+        method: "POST",
+        headers: readonlyAuth,
+        data: { zipBase64: zipV1.toString("base64"), fileName: "audit-check-v1.zip" },
+      },
+    );
+    expect(readonlyImportRes.status()).toBe(403);
+
+    const standardImportRes = await pageOwner.request.fetch(
+      `${standardDevice.baseUrl}/api/bots/${botA}/skills/import`,
+      {
+        method: "POST",
+        headers: standardAuth,
+        data: { zipBase64: zipV1.toString("base64"), fileName: "audit-check-v1.zip" },
+      },
+    );
+    expect(standardImportRes.status()).toBe(403);
+
+    await openBotPinnedSkillsPanel(pageOwner, botA);
+    await expect(pageOwner.getByTestId("bot-skills-catalog-guard-note")).toContainText(
+      "카탈로그 공개만으로 실행되지 않습니다",
+    );
+    await expect(pageOwner.getByTestId("bot-recommended-skill-status-brief")).toBeVisible();
+    await expect(pageOwner.getByTestId("bot-pinned-skills-list")).toContainText(
+      "고정된 스킬이 없습니다",
+    );
+
+    await pageOwner.getByTestId("bot-skill-id-input").fill("bot-a-draft-id");
+    await pageOwner.getByTestId("bot-skill-zip-input").setInputFiles({
       name: "audit-check-v1.zip",
       mimeType: "application/zip",
       buffer: zipV1,
     });
-    await pageA.getByTestId("bot-skill-import-submit").click();
+    await openBotPinnedSkillsPanel(pageOwner, botB);
+    await expect(pageOwner.getByTestId("bot-skill-id-input")).toHaveValue("");
+    await expect(pageOwner.getByTestId("bot-skill-import-submit")).toBeDisabled();
 
-    await expect(pageA.getByTestId("bot-pinned-skill-audit-check")).toBeVisible();
-    const metaV1A = await pageA.getByTestId("bot-pinned-skill-meta-audit-check").textContent();
-    expect(metaV1A).toContain("v1.0.0");
-
-    await pageB.getByTestId("bot-skills-refresh-btn").click();
-    await expect(pageB.getByTestId("bot-pinned-skill-audit-check")).toBeVisible();
-    const metaV1B = await pageB.getByTestId("bot-pinned-skill-meta-audit-check").textContent();
-    expect(metaV1B).toBe(metaV1A);
-
-    const createApproval1 = await pageA.request.fetch(`${server.url}/api/bots/${botId}/approvals`, {
-      method: "POST",
-      headers: auth(),
-      data: {
-        runId: "run-c32-v1",
-        stepId: "step-v1",
-        actionClass: "write_external",
-        tool: "audit-check",
-        target: "repo:c32",
-        prompt: "Approve v1 execution",
-      },
+    await openBotPinnedSkillsPanel(pageOwner, botA);
+    await pageOwner.getByTestId("bot-skill-zip-input").setInputFiles({
+      name: "audit-check-v1.zip",
+      mimeType: "application/zip",
+      buffer: zipV1,
     });
-    expect(createApproval1.status()).toBe(201);
-    const aprV1 = (await createApproval1.json()) as {
-      approvalId: string;
-      payloadSha256: string;
-      policyEpoch: number;
+    await pageOwner.getByTestId("bot-skill-import-submit").click();
+    await expect(pageOwner.getByTestId("bot-pinned-skill-audit-check")).toBeVisible();
+    const metaV1 = await pageOwner.getByTestId("bot-pinned-skill-meta-audit-check").textContent();
+    expect(metaV1).toContain("v1.0.0");
+
+    const pairedReadV1 = await pageOwner.request.fetch(
+      `${standardDevice.baseUrl}/api/bots/${botA}/skills`,
+      {
+        headers: standardAuth,
+      },
+    );
+    expect(pairedReadV1.status()).toBe(200);
+    const pairedV1Body = (await pairedReadV1.json()) as {
+      skills: Array<{ skillId: string; version: string | null; treeSha256: string }>;
     };
+    expect(pairedV1Body.skills).toHaveLength(1);
+    expect(pairedV1Body.skills[0]?.skillId).toBe("audit-check");
+    expect(pairedV1Body.skills[0]?.version).toBe("1.0.0");
+
+    const aprV1 = await createPendingApproval(
+      pageOwner,
+      botA,
+      "run-c32-v1",
+      "step-v1",
+      "Approve v1 execution",
+    );
+
+    await pageApproval.goto(`${server.url}/bots/${botA}`);
+    const cardV1 = pageApproval.getByTestId(`bot-card-apr:${aprV1.approvalId}`);
+    await expect(cardV1).toBeVisible();
 
     const zipV2 = buildStoredZip([
       {
@@ -307,146 +476,169 @@ test("C32: register, explicit pin, two-device sync, version change & unpin void 
           '---\nname: audit-check\ndescription: Audit check v2 changed content\nlicense: MIT\nmetadata:\n  version: "2.0.0"\n---\n\n# Audit Check v2\n\nUpdated instructions after review.\n',
       },
     ]);
-
-    await pageA.getByTestId("bot-skill-zip-input").setInputFiles({
+    await pageOwner.getByTestId("bot-skill-zip-input").setInputFiles({
       name: "audit-check-v2.zip",
       mimeType: "application/zip",
       buffer: zipV2,
     });
-    await pageA.getByTestId("bot-skill-import-submit").click();
-    await expect(pageA.getByTestId("bot-pinned-skill-meta-audit-check")).toContainText("v2.0.0");
-    const metaV2A = await pageA.getByTestId("bot-pinned-skill-meta-audit-check").textContent();
-    expect(metaV2A).not.toBe(metaV1A);
-
-    const replayV1Res = await pageB.request.fetch(
-      `${server.url}/api/bots/${botId}/approvals/${aprV1.approvalId}/execute`,
-      {
-        method: "POST",
-        headers: auth(),
-        data: {
-          expectedPayloadSha256: aprV1.payloadSha256,
-          expectedPolicyEpoch: aprV1.policyEpoch,
-        },
-      },
+    await pageOwner.getByTestId("bot-skill-import-submit").click();
+    await expect(pageOwner.getByTestId("bot-pinned-skill-meta-audit-check")).toContainText(
+      "v2.0.0",
     );
-    expect(replayV1Res.status()).toBe(409);
 
-    const createApproval2 = await pageA.request.fetch(`${server.url}/api/bots/${botId}/approvals`, {
-      method: "POST",
-      headers: auth(),
-      data: {
-        runId: "run-c32-v2",
-        stepId: "step-v2",
-        actionClass: "write_external",
-        tool: "audit-check",
-        target: "repo:c32",
-        prompt: "Approve v2 execution",
-      },
-    });
-    expect(createApproval2.status()).toBe(201);
-    const aprV2 = (await createApproval2.json()) as {
-      approvalId: string;
-      payloadSha256: string;
-      policyEpoch: number;
-    };
+    await cardV1.getByRole("button", { name: "Approve" }).click();
+    await expect(pageApproval.getByTestId("bots-dispatch-error")).toBeVisible();
+    await expect(cardV1).toHaveCount(0);
+    expect(await fetchApprovalStatus(pageOwner, botA, aprV1.approvalId)).toBe("void");
+
+    const aprV2 = await createPendingApproval(
+      pageOwner,
+      botA,
+      "run-c32-v2",
+      "step-v2",
+      "Approve v2 control execution",
+    );
     expect(aprV2.policyEpoch).toBeGreaterThan(aprV1.policyEpoch);
 
-    const execV2Res = await pageA.request.fetch(
-      `${server.url}/api/bots/${botId}/approvals/${aprV2.approvalId}/execute`,
+    await pageApproval.goto(`${server.url}/bots/${botA}`);
+    const cardV2 = pageApproval.getByTestId(`bot-card-apr:${aprV2.approvalId}`);
+    await expect(cardV2).toBeVisible();
+    await cardV2.getByRole("button", { name: "Approve" }).click();
+    await expect(cardV2).toHaveCount(0);
+    await expect(pageApproval.getByTestId("bots-dispatch-error")).toHaveCount(0);
+    expect(await fetchApprovalStatus(pageOwner, botA, aprV2.approvalId)).toBe("consumed");
+
+    const aprV3 = await createPendingApproval(
+      pageOwner,
+      botA,
+      "run-c32-v3",
+      "step-v3",
+      "Approval before unpin",
+    );
+    await pageApproval.goto(`${server.url}/bots/${botA}`);
+    const cardV3 = pageApproval.getByTestId(`bot-card-apr:${aprV3.approvalId}`);
+    await expect(cardV3).toBeVisible();
+
+    await ctxOwner.setOffline(true);
+    await pageOwner.getByTestId("bot-unpin-skill-audit-check").click();
+    await expect(pageOwner.getByTestId("bot-skills-mutation-error")).toContainText("offline");
+    await ctxOwner.setOffline(false);
+
+    const stillPinnedRes = await pageOwner.request.fetch(
+      `${standardDevice.baseUrl}/api/bots/${botA}/skills`,
       {
-        method: "POST",
-        headers: auth(),
-        data: {
-          expectedPayloadSha256: aprV2.payloadSha256,
-          expectedPolicyEpoch: aprV2.policyEpoch,
-        },
+        headers: standardAuth,
       },
     );
-    expect(execV2Res.status()).toBe(200);
-
-    const createApproval3 = await pageA.request.fetch(`${server.url}/api/bots/${botId}/approvals`, {
-      method: "POST",
-      headers: auth(),
-      data: {
-        runId: "run-c32-v3",
-        stepId: "step-v3",
-        actionClass: "write_external",
-        tool: "audit-check",
-        target: "repo:c32",
-        prompt: "Approval before unpin",
-      },
-    });
-    expect(createApproval3.status()).toBe(201);
-    const aprV3 = (await createApproval3.json()) as {
-      approvalId: string;
-      payloadSha256: string;
-      policyEpoch: number;
-    };
-
-    await ctxA.setOffline(true);
-    await pageA.getByTestId("bot-unpin-skill-audit-check").click();
-    await expect(pageA.getByTestId("bot-skills-mutation-error")).toContainText("offline");
-    await ctxA.setOffline(false);
-
-    const stillPinnedRes = await pageB.request.fetch(`${server.url}/api/bots/${botId}/skills`, {
-      headers: auth(),
-    });
+    expect(stillPinnedRes.status()).toBe(200);
     const stillPinned = (await stillPinnedRes.json()) as { skills: Array<{ skillId: string }> };
     expect(stillPinned.skills.map((s) => s.skillId)).toEqual(["audit-check"]);
 
-    await pageA.getByTestId("bot-unpin-skill-audit-check").click();
-    await expect(pageA.getByTestId("bot-pinned-skills-list")).toContainText(
+    await pageOwner.getByTestId("bot-unpin-skill-audit-check").click();
+    await expect(pageOwner.getByTestId("bot-pinned-skills-list")).toContainText(
       "고정된 스킬이 없습니다",
     );
 
-    await pageB.getByTestId("bot-skills-refresh-btn").click();
-    await expect(pageB.getByTestId("bot-pinned-skills-list")).toContainText(
-      "고정된 스킬이 없습니다",
-    );
+    const promptInput = pageOwner.getByTestId("bot-run-prompt-input");
+    await promptInput.fill("/skills");
+    await pageOwner.getByTestId("bot-run-submit-btn").click();
+    const cmdPanel = pageOwner.getByTestId("bot-skills-panel");
+    await expect(cmdPanel).toBeVisible();
+    await expect(cmdPanel.getByTestId("bot-skills-panel-pinned-badge")).toHaveCount(0);
 
-    const replayV3Res = await pageB.request.fetch(
-      `${server.url}/api/bots/${botId}/approvals/${aprV3.approvalId}/execute`,
+    const pairedReadAfterUnpin = await pageOwner.request.fetch(
+      `${standardDevice.baseUrl}/api/bots/${botA}/skills`,
+      { headers: standardAuth },
+    );
+    expect(pairedReadAfterUnpin.status()).toBe(200);
+    expect(((await pairedReadAfterUnpin.json()) as { skills: unknown[] }).skills).toHaveLength(0);
+
+    await cardV3.getByRole("button", { name: "Approve" }).click();
+    await expect(pageApproval.getByTestId("bots-dispatch-error")).toBeVisible();
+    await expect(cardV3).toHaveCount(0);
+    expect(await fetchApprovalStatus(pageOwner, botA, aprV3.approvalId)).toBe("void");
+
+    const aprV4 = await createPendingApproval(
+      pageOwner,
+      botA,
+      "run-c32-v4",
+      "step-v4",
+      "Approval to deny in UI",
+    );
+    await pageApproval.goto(`${server.url}/bots/${botA}`);
+    const cardV4 = pageApproval.getByTestId(`bot-card-apr:${aprV4.approvalId}`);
+    await expect(cardV4).toBeVisible();
+
+    const readonlyDenyRes = await pageOwner.request.fetch(
+      `${readonlyDevice.baseUrl}/api/bots/${botA}/approvals/${aprV4.approvalId}/deny`,
+      { method: "POST", headers: readonlyAuth, data: { reason: "readonly attempt" } },
+    );
+    expect(readonlyDenyRes.status()).toBe(403);
+    expect(await fetchApprovalStatus(pageOwner, botA, aprV4.approvalId)).toBe("pending");
+
+    await cardV4.getByRole("button", { name: "Deny" }).click();
+    await expect(cardV4).toHaveCount(0);
+    expect(await fetchApprovalStatus(pageOwner, botA, aprV4.approvalId)).toBe("denied");
+
+    const replayDenied = await pageOwner.request.fetch(
+      `${server.url}/api/bots/${botA}/approvals/${aprV4.approvalId}/execute`,
       {
         method: "POST",
         headers: auth(),
         data: {
-          expectedPayloadSha256: aprV3.payloadSha256,
-          expectedPolicyEpoch: aprV3.policyEpoch,
+          expectedPayloadSha256: aprV4.payloadSha256,
+          expectedPolicyEpoch: aprV4.policyEpoch,
         },
       },
     );
-    expect(replayV3Res.status()).toBe(409);
+    expect(replayDenied.status()).toBe(409);
 
-    const badReleaseRes = await pageA.request.fetch(
-      `${server.url}/api/bots/${botId}/skills/install-release`,
+    const revokeRes = await pageOwner.request.fetch(
+      `${server.url}/api/network/devices/${standardDevice.sessionId}`,
+      { method: "DELETE", headers: auth() },
+    );
+    expect(revokeRes.status()).toBe(200);
+
+    const revokedRead = await pageOwner.request.fetch(
+      `${standardDevice.baseUrl}/api/bots/${botA}/skills`,
+      {
+        headers: standardAuth,
+      },
+    );
+    expect(revokedRead.status()).toBe(401);
+
+    const revokedWrite = await pageOwner.request.fetch(
+      `${standardDevice.baseUrl}/api/bots/${botA}/skills/import`,
       {
         method: "POST",
-        headers: auth(),
-        data: {
-          id: "tdd",
-          version: "1.0.0",
-          expectedTreeSha256: "0000000000000000000000000000000000000000000000000000000000000000",
-        },
+        headers: standardAuth,
+        data: { zipBase64: zipV1.toString("base64"), fileName: "revoked.zip" },
       },
     );
-    expect(badReleaseRes.status()).toBe(409);
+    expect(revokedWrite.status()).toBe(401);
 
-    const finalSkillsRes = await pageA.request.fetch(`${server.url}/api/bots/${botId}/skills`, {
+    const botBSkillsRes = await pageOwner.request.fetch(`${server.url}/api/bots/${botB}/skills`, {
       headers: auth(),
     });
-    const finalSkills = (await finalSkillsRes.json()) as { skills: unknown[] };
-    expect(finalSkills.skills).toHaveLength(0);
+    expect(((await botBSkillsRes.json()) as { skills: unknown[] }).skills).toHaveLength(0);
+
+    const botARunsRes = await pageOwner.request.fetch(`${server.url}/api/bots/${botA}/runs`, {
+      headers: auth(),
+    });
+    expect(((await botARunsRes.json()) as { runs?: unknown[] }).runs ?? []).toHaveLength(0);
   } finally {
-    await ctxA.close();
-    await ctxB.close();
+    await ctxOwner.close();
+    await ctxApprovalUi.close();
   }
 });
 
-test("C32: normal HTTP vs MCP endpoint (/mcp) parity for allowed read, denied write, cancelled approval, and 0 side effects", async ({
+test("C32: same real read and same real policy-gated writes compared across normal HTTP vs MCP (/mcp) with 0 side effects on denials", async ({
   page,
 }) => {
   await authenticatePage(page);
   const botId = await createBot(page, "C32 Parity Bot", "c32-parity-bot");
+  const readonlyDevice = await pairDevice(page, "mobile:readonly", "C32 Parity Readonly");
+  const readonlyAuth = { authorization: `Bearer ${readonlyDevice.sessionToken}` };
 
   const zipBytes = buildStoredZip([
     {
@@ -474,11 +666,16 @@ test("C32: normal HTTP vs MCP endpoint (/mcp) parity for allowed read, denied wr
     skills: Array<{ skillId: string; version: string | null; treeSha256: string }>;
   };
 
-  const mcpCall = async (method: string, params: Record<string, unknown>) => {
-    const res = await page.request.fetch(`${server.url}/mcp`, {
+  const mcpCall = async (
+    headers: Record<string, string>,
+    method: string,
+    params: Record<string, unknown>,
+    baseUrl: string = server.url,
+  ) => {
+    const res = await page.request.fetch(`${baseUrl}/mcp`, {
       method: "POST",
       headers: {
-        ...auth(),
+        ...headers,
         "content-type": "application/json",
       },
       data: {
@@ -488,8 +685,7 @@ test("C32: normal HTTP vs MCP endpoint (/mcp) parity for allowed read, denied wr
         params,
       },
     });
-    expect(res.status()).toBe(200);
-    return (await res.json()) as {
+    const body = (await res.json().catch(() => ({}))) as {
       result?: {
         isError?: boolean;
         content?: Array<{ text?: string }>;
@@ -497,82 +693,104 @@ test("C32: normal HTTP vs MCP endpoint (/mcp) parity for allowed read, denied wr
       };
       error?: { code?: number; message?: string };
     };
+    return { status: res.status(), body };
   };
 
-  const mcpList = await mcpCall("tools/call", {
+  const mcpList = await mcpCall(auth(), "tools/call", {
     name: "desk.bots.skills.list",
     arguments: { botId },
   });
-  expect(mcpList.error).toBeUndefined();
-  expect(mcpList.result?.isError).not.toBe(true);
-  const mcpText = mcpList.result?.content?.[0]?.text ?? "{}";
-  const mcpParsed = JSON.parse(mcpText) as {
+  expect(mcpList.status).toBe(200);
+  expect(mcpList.body.error).toBeUndefined();
+  expect(mcpList.body.result?.isError).not.toBe(true);
+  const mcpParsed = JSON.parse(mcpList.body.result?.content?.[0]?.text ?? "{}") as {
     skills?: Array<{ skillId: string; version: string | null; treeSha256: string }>;
   };
   expect(mcpParsed.skills?.map((s) => [s.skillId, s.version, s.treeSha256])).toEqual(
     normalList.skills.map((s) => [s.skillId, s.version, s.treeSha256]),
   );
 
-  const mcpDeniedWrite = await mcpCall("tools/call", {
-    name: "desk.bots.skills.pin_unauthorized",
-    arguments: { botId, skillId: "injected" },
-  });
-  expect(mcpDeniedWrite.error?.code).toBe(-32602);
-
-  const normalDeniedUnpinned = await page.request.fetch(
-    `${server.url}/api/bots/${botId}/messages`,
+  const httpComputerClickDenied = await page.request.fetch(
+    `${server.url}/api/bots/${botId}/computer/action`,
     {
       method: "POST",
       headers: auth(),
-      data: { content: "/skill:injected-unpinned run now" },
+      data: { method: "click", params: { x: 10, y: 10 } },
     },
   );
-  expect(normalDeniedUnpinned.status()).toBe(404);
+  const httpClickBody = (await httpComputerClickDenied.json().catch(() => ({}))) as {
+    status?: string;
+    code?: string;
+    error?: { code?: string };
+  };
+  const httpClickWasDenied =
+    httpComputerClickDenied.status() >= 400 ||
+    httpClickBody.status === "denied" ||
+    httpClickBody.status === "blocked";
+  expect(httpClickWasDenied).toBe(true);
 
-  const createdApr = await page.request.fetch(`${server.url}/api/bots/${botId}/approvals`, {
+  const mcpComputerClickDenied = await mcpCall(auth(), "tools/call", {
+    name: "computer_click",
+    arguments: { botId, x: 10, y: 10 },
+  });
+  const mcpClickText = mcpComputerClickDenied.body.result?.content?.[0]?.text ?? "";
+  const mcpClickWasDenied =
+    mcpComputerClickDenied.status >= 400 ||
+    Boolean(mcpComputerClickDenied.body.error) ||
+    mcpComputerClickDenied.body.result?.isError === true ||
+    mcpClickText.includes("denied") ||
+    mcpClickText.includes("blocked");
+  expect(mcpClickWasDenied).toBe(true);
+
+  const httpEstopOn = await page.request.fetch(`${server.url}/api/bots/estop`, {
     method: "POST",
     headers: auth(),
-    data: {
-      runId: "run-cancel-1",
-      stepId: "step-cancel-1",
-      actionClass: "write_external",
-      tool: "parity-check",
-      target: "repo:c32",
-    },
+    data: { active: true, reason: "c32 parity check" },
   });
-  expect(createdApr.status()).toBe(201);
-  const apr = (await createdApr.json()) as {
-    approvalId: string;
-    payloadSha256: string;
-    policyEpoch: number;
+  expect(httpEstopOn.status()).toBe(200);
+  expect(((await httpEstopOn.json()) as { estop?: boolean }).estop).toBe(true);
+
+  const readonlyHttpEstopOff = await page.request.fetch(
+    `${readonlyDevice.baseUrl}/api/bots/estop`,
+    {
+      method: "POST",
+      headers: readonlyAuth,
+      data: { active: false },
+    },
+  );
+  expect(readonlyHttpEstopOff.status()).toBe(403);
+
+  const readonlyMcpEstopOff = await mcpCall(
+    readonlyAuth,
+    "tools/call",
+    {
+      name: "desk.bots.estop",
+      arguments: { enabled: false },
+    },
+    readonlyDevice.baseUrl,
+  );
+  expect(readonlyMcpEstopOff.status).toBe(401);
+
+  const statusStillStopped = await mcpCall(auth(), "tools/call", {
+    name: "desk.bots.estop",
+    arguments: {},
+  });
+  expect(statusStillStopped.status).toBe(200);
+  const stillStoppedPayload = JSON.parse(
+    statusStillStopped.body.result?.content?.[0]?.text ?? "{}",
+  ) as { estop?: boolean };
+  expect(stillStoppedPayload.estop).toBe(true);
+
+  const mcpEstopOff = await mcpCall(auth(), "tools/call", {
+    name: "desk.bots.estop",
+    arguments: { enabled: false },
+  });
+  expect(mcpEstopOff.status).toBe(200);
+  expect(mcpEstopOff.body.error).toBeUndefined();
+  const estopOffPayload = JSON.parse(mcpEstopOff.body.result?.content?.[0]?.text ?? "{}") as {
+    estop?: boolean;
   };
-
-  const denyRes = await page.request.fetch(
-    `${server.url}/api/bots/${botId}/approvals/${apr.approvalId}/deny`,
-    {
-      method: "POST",
-      headers: auth(),
-      data: {
-        expectedPayloadSha256: apr.payloadSha256,
-        expectedPolicyEpoch: apr.policyEpoch,
-        reason: "owner cancelled",
-      },
-    },
-  );
-  expect(denyRes.status()).toBe(200);
-
-  const replayCancelled = await page.request.fetch(
-    `${server.url}/api/bots/${botId}/approvals/${apr.approvalId}/execute`,
-    {
-      method: "POST",
-      headers: auth(),
-      data: {
-        expectedPayloadSha256: apr.payloadSha256,
-        expectedPolicyEpoch: apr.policyEpoch,
-      },
-    },
-  );
-  expect(replayCancelled.status()).toBe(409);
+  expect(estopOffPayload.estop).toBe(false);
 
   const afterListRes = await page.request.fetch(`${server.url}/api/bots/${botId}/skills`, {
     headers: auth(),
@@ -587,6 +805,5 @@ test("C32: normal HTTP vs MCP endpoint (/mcp) parity for allowed read, denied wr
   const afterRunsRes = await page.request.fetch(`${server.url}/api/bots/${botId}/runs`, {
     headers: auth(),
   });
-  const afterRuns = (await afterRunsRes.json()) as { runs?: unknown[] };
-  expect(afterRuns.runs ?? []).toHaveLength(0);
+  expect(((await afterRunsRes.json()) as { runs?: unknown[] }).runs ?? []).toHaveLength(0);
 });

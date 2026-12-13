@@ -31,7 +31,8 @@ export function SkillsView({ projectId }: { projectId: string | null }) {
         selectOnClickOnly
         addonsPending={switches.isPending}
         placeholder="Describe when the skill applies and the steps to follow…"
-        emptyText="Select a skill from the list to load its SKILL.md, or create a new skill."
+        emptyText="No skills yet. Create one to teach agents a repeatable workflow."
+        unselectedText="Select a skill from the list to load its SKILL.md."
         rowAddon={switches.addon}
         onFilesChanged={() => void switches.refetch()}
       />

@@ -1093,8 +1093,12 @@ export function BotWorkspace({
   const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
   const [mentionActive, setMentionActive] = useState(0);
   const [pinnedBotSkills, setPinnedBotSkills] = useState<BotPinnedSkill[]>([]);
+  const [botSkillsLoadedBotId, setBotSkillsLoadedBotId] = useState<string | null>(null);
   const [botSkillsLoading, setBotSkillsLoading] = useState(false);
   const [botSkillsError, setBotSkillsError] = useState<string | null>(null);
+  const botSkillsReqGenRef = useRef(0);
+  const botSkillsAbortRef = useRef<AbortController | null>(null);
+  const activeBotIdRef = useRef<string | null>(null);
   const [localCommandView, setLocalCommandView] = useState<{
     readonly kind: "status" | "skills";
     readonly botId: string;
@@ -1993,25 +1997,58 @@ export function BotWorkspace({
       ? liveComputerFrame.arbiterOwner
       : (activeComputerMeta?.owner ?? "none");
 
+  activeBotIdRef.current = selectedView === "bot" ? activeBotId : null;
+
   const refreshBotSkills = useCallback(
     async (signal?: AbortSignal) => {
-      if (selectedView !== "bot" || !activeBotId) {
+      const reqGen = ++botSkillsReqGenRef.current;
+      botSkillsAbortRef.current?.abort();
+      const targetBotId = selectedView === "bot" ? activeBotId : null;
+      if (!targetBotId) {
+        botSkillsAbortRef.current = null;
         setPinnedBotSkills([]);
+        setBotSkillsLoadedBotId(null);
         setBotSkillsError(null);
         setBotSkillsLoading(false);
         return;
       }
-      setBotSkillsLoading(true);
-      const res = await fetchBotPinnedSkills(activeBotId, signal);
-      if (signal?.aborted) return;
-      if (res.ok) {
-        setPinnedBotSkills(res.skills);
-        setBotSkillsError(null);
-      } else {
-        setPinnedBotSkills([]);
-        setBotSkillsError(res.error);
+      const controller = new AbortController();
+      botSkillsAbortRef.current = controller;
+      const forwardAbort = () => controller.abort();
+      if (signal) {
+        if (signal.aborted) {
+          controller.abort();
+          return;
+        }
+        signal.addEventListener("abort", forwardAbort, { once: true });
       }
-      setBotSkillsLoading(false);
+      setPinnedBotSkills((prev) => (prev.some((skill) => skill.botId !== targetBotId) ? [] : prev));
+      setBotSkillsLoadedBotId((prev) => (prev === targetBotId ? prev : null));
+      setBotSkillsError(null);
+      setBotSkillsLoading(true);
+      try {
+        const res = await fetchBotPinnedSkills(targetBotId, controller.signal);
+        if (
+          controller.signal.aborted ||
+          reqGen !== botSkillsReqGenRef.current ||
+          activeBotIdRef.current !== targetBotId
+        ) {
+          return;
+        }
+        if (res.ok) {
+          setPinnedBotSkills(res.skills);
+          setBotSkillsLoadedBotId(targetBotId);
+          setBotSkillsError(null);
+        } else {
+          setPinnedBotSkills((prev) =>
+            prev.some((skill) => skill.botId !== targetBotId) ? [] : prev,
+          );
+          setBotSkillsError(res.error);
+        }
+        setBotSkillsLoading(false);
+      } finally {
+        signal?.removeEventListener("abort", forwardAbort);
+      }
     },
     [selectedView, activeBotId],
   );
@@ -2037,6 +2074,7 @@ export function BotWorkspace({
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       controller.abort();
+      botSkillsAbortRef.current?.abort();
       offSkillLive();
       window.removeEventListener("focus", onWindowFocus);
       document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -2070,34 +2108,50 @@ export function BotWorkspace({
     }
   }, [slashResetKey]);
 
+  const authoritativePinnedSkills = useMemo<BotPinnedSkill[]>(() => {
+    if (!activeBotId) return [];
+    if (botSkillsLoadedBotId === activeBotId) {
+      return pinnedBotSkills;
+    }
+    return (activeBot?.skills ?? [])
+      .map((skill): BotPinnedSkill | null => {
+        const skillId = (skill.skillId || skill.name).trim();
+        const name = (skill.name || skill.skillId).trim();
+        if (!skillId || !name) return null;
+        return {
+          botId: activeBotId,
+          skillId,
+          name,
+          description: skill.description ?? "",
+          ...(skill.argumentHint ? { argumentHint: skill.argumentHint } : {}),
+          gitCommit: "",
+          treeSha256: "",
+          version: null,
+          origin: "owner",
+          pinnedBy: "owner",
+          pinnedAt: null,
+          triggers: [],
+          allowedTools: [],
+          instructionsBytes: 0,
+        };
+      })
+      .filter((skill): skill is BotPinnedSkill => skill !== null);
+  }, [activeBotId, activeBot?.skills, botSkillsLoadedBotId, pinnedBotSkills]);
+
   const pinnedSkillNameSet = useMemo(() => {
     const names = new Set<string>();
-    for (const skill of activeBot?.skills ?? []) {
-      const name = (skill.name || skill.skillId).trim();
-      if (name) names.add(name);
-    }
-    for (const skill of pinnedBotSkills) {
+    for (const skill of authoritativePinnedSkills) {
       const name = skill.name.trim();
       if (name) names.add(name);
       const id = skill.skillId.trim();
       if (id) names.add(id);
     }
     return names;
-  }, [activeBot?.skills, pinnedBotSkills]);
+  }, [authoritativePinnedSkills]);
 
-  const availableBotSkills = useMemo<BotSlashEntry[]>(() => {
+  const commandPanelSkills = useMemo<BotSlashEntry[]>(() => {
     const skillMap = new Map<string, BotSlashEntry>();
-    for (const skill of activeBot?.skills ?? []) {
-      const name = (skill.name || skill.skillId).trim();
-      if (!name) continue;
-      skillMap.set(name, {
-        name,
-        description: skill.description ?? "",
-        argumentHint: skill.argumentHint,
-        kind: "skill",
-      });
-    }
-    for (const skill of pinnedBotSkills) {
+    for (const skill of authoritativePinnedSkills) {
       if (!skillMap.has(skill.name)) {
         skillMap.set(skill.name, {
           name: skill.name,
@@ -2113,7 +2167,36 @@ export function BotWorkspace({
       }
     }
     return [...skillMap.values()];
-  }, [activeBot?.skills, pinnedBotSkills]);
+  }, [authoritativePinnedSkills]);
+
+  const availableBotSkills = useMemo<BotSlashEntry[]>(() => {
+    const skillMap = new Map<string, BotSlashEntry>();
+    const includePropFallback = botSkillsLoadedBotId !== activeBotId || pinnedBotSkills.length > 0;
+    if (includePropFallback) {
+      for (const skill of activeBot?.skills ?? []) {
+        const name = (skill.name || skill.skillId).trim();
+        if (!name || skillMap.has(name)) continue;
+        skillMap.set(name, {
+          name,
+          description: skill.description ?? "",
+          argumentHint: skill.argumentHint,
+          kind: "skill",
+        });
+      }
+    }
+    for (const skill of commandPanelSkills) {
+      if (!skillMap.has(skill.name)) {
+        skillMap.set(skill.name, skill);
+      }
+    }
+    return [...skillMap.values()];
+  }, [
+    activeBot?.skills,
+    activeBotId,
+    botSkillsLoadedBotId,
+    pinnedBotSkills.length,
+    commandPanelSkills,
+  ]);
 
   const slashSuggestions: Suggestion[] = useMemo(() => {
     if (!slashTrigger) return [];
@@ -3493,7 +3576,7 @@ export function BotWorkspace({
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-foreground">
-                    사용 가능한 스킬 ({availableBotSkills.length})
+                    사용 가능한 스킬 ({commandPanelSkills.length})
                   </span>
                   <button
                     type="button"
@@ -3504,7 +3587,7 @@ export function BotWorkspace({
                   </button>
                 </div>
                 <ul className="flex flex-col gap-1.5">
-                  {availableBotSkills.map((skill) => {
+                  {commandPanelSkills.map((skill) => {
                     const insertPrefix = skill.name.startsWith("skill:")
                       ? `/${skill.name} `
                       : `/skill:${skill.name} `;
@@ -3515,7 +3598,7 @@ export function BotWorkspace({
                         className="flex items-center justify-between gap-2 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1.5"
                       >
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5 font-mono text-[11.5px] font-semibold text-foreground">
+                          <div className="flex items-center gap-2 font-mono text-2xs font-semibold text-foreground">
                             <span>{insertPrefix.trim()}</span>
                             <span
                               data-testid={
@@ -4560,18 +4643,19 @@ export function BotWorkspace({
                   open={skillsDisclosureOpen}
                   onToggle={(event) => setSkillsDisclosureOpen(event.currentTarget.open)}
                   data-testid="inspector-disclosure-skills"
-                  className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
+                  className={`${AF_SURFACE_WELL} px-3 py-2`}
                 >
-                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[11.5px] font-semibold text-foreground">
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-2xs font-semibold text-foreground">
                     <span>고정 스킬</span>
-                    <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
-                      {pinnedBotSkills.length}
+                    <span className="font-mono text-3xs text-muted-foreground tabular-nums">
+                      {authoritativePinnedSkills.length}
                     </span>
                   </summary>
-                  <div className="mt-2.5">
+                  <div className="mt-2">
                     <BotPinnedSkillsSection
+                      key={activeBot.botId}
                       botId={activeBot.botId}
-                      pinnedSkills={pinnedBotSkills}
+                      pinnedSkills={authoritativePinnedSkills}
                       recommendedSkills={BOT_BUILTIN_SKILLS}
                       loading={botSkillsLoading}
                       loadError={botSkillsError}

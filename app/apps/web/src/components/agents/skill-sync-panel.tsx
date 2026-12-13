@@ -64,9 +64,29 @@ export function SkillSyncPanel({ onSynced }: { readonly onSynced?: () => void })
       setRunFeedback({ tone: "error", text: `${res.error} (${res.code})` });
       return;
     }
+    const fault = res.report.fault?.trim() || null;
+    const rejectedCount = res.report.rejected.length;
+    const statusError = res.status.lastError;
+    const statusNotOk = res.status.state !== "ok" || statusError !== null;
+    if (fault || rejectedCount > 0 || statusNotOk) {
+      const reasons = [
+        fault ? `오류: ${fault}` : null,
+        rejectedCount > 0 ? `차단 ${rejectedCount}건 (${res.report.rejected.join(", ")})` : null,
+        statusError ? `${statusError.code}: ${statusError.message}` : null,
+        !fault && rejectedCount === 0 && !statusError && res.status.state !== "ok"
+          ? `상태: ${res.status.state}`
+          : null,
+      ].filter((part): part is string => part !== null);
+      setRunFeedback({
+        tone: "error",
+        text: `동기화 거절·실패 · ${reasons.join(" · ")}`,
+      });
+      await Promise.all([statusQuery.refetch(), proposalsQuery.refetch()]);
+      return;
+    }
     setRunFeedback({
       tone: "ok",
-      text: `동기화 완료 · 적용 ${res.report.applied.length}건 · 제거 ${res.report.removed.length}건 · 차단 ${res.report.rejected.length}건`,
+      text: `동기화 완료 · 적용 ${res.report.applied.length}건 · 제거 ${res.report.removed.length}건 · 차단 0건`,
     });
     await Promise.all([statusQuery.refetch(), proposalsQuery.refetch()]);
     onSynced?.();
@@ -75,18 +95,16 @@ export function SkillSyncPanel({ onSynced }: { readonly onSynced?: () => void })
   return (
     <section
       data-testid="skills-sync-panel"
-      className="card flex shrink-0 flex-col gap-2 px-4 py-2.5 text-2xs"
+      className="card flex shrink-0 flex-col gap-2 px-4 py-3 text-2xs"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-semibold text-fg">스킬 동기화</span>
           {loading ? (
-            <Chip className="px-2 py-px text-3xs">확인 중</Chip>
+            <Chip>확인 중</Chip>
           ) : status ? (
             <>
-              <Chip className="px-2 py-px text-3xs" data-testid="skills-sync-state">
-                {status.state}
-              </Chip>
+              <Chip data-testid="skills-sync-state">{status.state}</Chip>
               {status.channel ? (
                 <span className="font-mono text-3xs text-fg3">
                   채널 {status.channel}
@@ -101,12 +119,12 @@ export function SkillSyncPanel({ onSynced }: { readonly onSynced?: () => void })
               </span>
             </>
           ) : (
-            <Chip className="px-2 py-px text-3xs" data-testid="skills-sync-state">
+            <Chip data-testid="skills-sync-state">
               {statusFailureCode === "feature_disabled" ? "빌드 미지원" : "연결 안 됨"}
             </Chip>
           )}
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-2">
           <Button
             type="button"
             size="sm"

@@ -131,6 +131,41 @@ function asStringArray(value: unknown): string[] {
   return value.filter((item): item is string => typeof item === "string");
 }
 
+function normalizeErrorView(raw: unknown): SkillsSyncErrorView | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.code !== "string" || typeof obj.message !== "string") return null;
+  return {
+    code: obj.code,
+    message: obj.message,
+    at: typeof obj.at === "string" ? obj.at : "",
+  };
+}
+
+function normalizeSkillsSyncStatus(raw: unknown): SkillsSyncStatus | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const state = typeof obj.state === "string" ? obj.state.trim() : "";
+  if (!state) return null;
+  return {
+    enabled: obj.enabled === true,
+    server: typeof obj.server === "string" ? obj.server : null,
+    channel: typeof obj.channel === "string" ? obj.channel : null,
+    lastAcceptedRevision:
+      typeof obj.lastAcceptedRevision === "number" ? obj.lastAcceptedRevision : null,
+    lastSigner: typeof obj.lastSigner === "string" ? obj.lastSigner : null,
+    lastSyncAt: typeof obj.lastSyncAt === "string" ? obj.lastSyncAt : null,
+    state,
+    reason: typeof obj.reason === "string" ? obj.reason : null,
+    lastError: normalizeErrorView(obj.lastError),
+    ttlMs: typeof obj.ttlMs === "number" ? obj.ttlMs : null,
+    trustedKeys: asStringArray(obj.trustedKeys),
+    applied: Array.isArray(obj.applied) ? (obj.applied as SkillsSyncAppliedItem[]) : [],
+    removed: Array.isArray(obj.removed) ? (obj.removed as SkillsSyncRemovedItem[]) : [],
+    rejected: Array.isArray(obj.rejected) ? (obj.rejected as SkillsSyncRejectedItem[]) : [],
+  };
+}
+
 function normalizeBotPinnedSkill(raw: unknown, fallbackBotId: string): BotPinnedSkill | null {
   if (!raw || typeof raw !== "object") return null;
   const row = raw as Record<string, unknown>;
@@ -172,27 +207,17 @@ export async function fetchSkillsSyncStatus(
       const parsed = await readErrorPayload(res, "스킬 동기화 상태를 불러오지 못했습니다.");
       return { ok: false, status: res.status, ...parsed };
     }
-    const raw = (await res.json()) as Partial<SkillsSyncStatus>;
-    return {
-      ok: true,
-      status: {
-        enabled: raw.enabled === true,
-        server: typeof raw.server === "string" ? raw.server : null,
-        channel: typeof raw.channel === "string" ? raw.channel : null,
-        lastAcceptedRevision:
-          typeof raw.lastAcceptedRevision === "number" ? raw.lastAcceptedRevision : null,
-        lastSigner: typeof raw.lastSigner === "string" ? raw.lastSigner : null,
-        lastSyncAt: typeof raw.lastSyncAt === "string" ? raw.lastSyncAt : null,
-        state: typeof raw.state === "string" ? raw.state : "disabled",
-        reason: typeof raw.reason === "string" ? raw.reason : null,
-        lastError: raw.lastError ?? null,
-        ttlMs: typeof raw.ttlMs === "number" ? raw.ttlMs : null,
-        trustedKeys: asStringArray(raw.trustedKeys),
-        applied: Array.isArray(raw.applied) ? raw.applied : [],
-        removed: Array.isArray(raw.removed) ? raw.removed : [],
-        rejected: Array.isArray(raw.rejected) ? raw.rejected : [],
-      },
-    };
+    const raw = await res.json().catch(() => null);
+    const status = normalizeSkillsSyncStatus(raw);
+    if (!status) {
+      return {
+        ok: false,
+        status: res.status,
+        code: "invalid_status_payload",
+        error: "스킬 동기화 상태 응답 형식이 올바르지 않습니다.",
+      };
+    }
+    return { ok: true, status };
   } catch {
     return { ok: false, status: 0, code: "offline", error: OFFLINE_ERROR };
   }
@@ -210,14 +235,14 @@ export async function fetchSkillsSyncProposals(
       const parsed = await readErrorPayload(res, "스킬 교체 제안을 불러오지 못했습니다.");
       return { ok: false, status: res.status, ...parsed };
     }
-    const raw = (await res.json()) as Partial<SkillsSyncProposalsPayload>;
+    const raw = (await res.json().catch(() => null)) as Partial<SkillsSyncProposalsPayload> | null;
     return {
       ok: true,
       data: {
-        channel: typeof raw.channel === "string" ? raw.channel : null,
+        channel: typeof raw?.channel === "string" ? raw.channel : null,
         lastAcceptedRevision:
-          typeof raw.lastAcceptedRevision === "number" ? raw.lastAcceptedRevision : null,
-        proposals: Array.isArray(raw.proposals) ? raw.proposals : [],
+          typeof raw?.lastAcceptedRevision === "number" ? raw.lastAcceptedRevision : null,
+        proposals: Array.isArray(raw?.proposals) ? raw.proposals : [],
       },
     };
   } catch {
@@ -244,35 +269,29 @@ export async function runSkillsSyncNow(): Promise<
       const parsed = await readErrorPayload(res, "스킬 동기화를 실행하지 못했습니다.");
       return { ok: false, status: res.status, ...parsed };
     }
-    const raw = (await res.json()) as {
+    const raw = (await res.json().catch(() => null)) as {
       report?: Partial<SkillsSyncRunReport>;
-      status?: SkillsSyncStatus;
-    };
+      status?: unknown;
+    } | null;
+    const status = normalizeSkillsSyncStatus(raw?.status);
+    if (!status) {
+      return {
+        ok: false,
+        status: res.status,
+        code: "invalid_status_payload",
+        error: "스킬 동기화 실행 응답에 유효한 상태가 없습니다.",
+      };
+    }
     return {
       ok: true,
       report: {
-        revision: typeof raw.report?.revision === "number" ? raw.report.revision : null,
-        applied: asStringArray(raw.report?.applied),
-        removed: asStringArray(raw.report?.removed),
-        rejected: asStringArray(raw.report?.rejected),
-        fault: typeof raw.report?.fault === "string" ? raw.report.fault : null,
+        revision: typeof raw?.report?.revision === "number" ? raw.report.revision : null,
+        applied: asStringArray(raw?.report?.applied),
+        removed: asStringArray(raw?.report?.removed),
+        rejected: asStringArray(raw?.report?.rejected),
+        fault: typeof raw?.report?.fault === "string" ? raw.report.fault : null,
       },
-      status: raw.status ?? {
-        enabled: false,
-        server: null,
-        channel: null,
-        lastAcceptedRevision: null,
-        lastSigner: null,
-        lastSyncAt: null,
-        state: "disabled",
-        reason: null,
-        lastError: null,
-        ttlMs: null,
-        trustedKeys: [],
-        applied: [],
-        removed: [],
-        rejected: [],
-      },
+      status,
     };
   } catch {
     return { ok: false, status: 0, code: "offline", error: OFFLINE_ERROR };

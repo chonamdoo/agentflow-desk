@@ -60,6 +60,7 @@ export function ConfigFilesView({
   create,
   placeholder,
   emptyText,
+  unselectedText,
   rowAddon,
   onFilesChanged,
   selectOnClickOnly = false,
@@ -70,6 +71,7 @@ export function ConfigFilesView({
   create?: NewConfigKind;
   placeholder?: string;
   emptyText: string;
+  unselectedText?: string;
   rowAddon?: (file: AgentConfigFile) => RowAddon | undefined;
   onFilesChanged?: () => void;
   selectOnClickOnly?: boolean;
@@ -214,7 +216,7 @@ export function ConfigFilesView({
       ) : (
         <div hidden={!showFile} className="flex flex-1 items-center justify-center">
           <EmptyState icon={<FileText />} title="Nothing selected">
-            {emptyText}
+            {list.length > 0 ? (unselectedText ?? emptyText) : emptyText}
           </EmptyState>
         </div>
       )}
