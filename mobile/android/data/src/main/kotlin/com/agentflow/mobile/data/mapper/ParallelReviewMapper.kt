@@ -38,7 +38,7 @@ object ParallelReviewMapper {
             mapSlot(slot, idx, resolvedHeadSha)
         }
         val maxParallel = dto.maxParallel?.takeIf { it > 0 }
-            ?: slots.size.coerceAtLeast(1)
+            ?: 1
         return ParallelReviewProgress(
             runId = runId,
             projectId = projectId,
@@ -112,9 +112,9 @@ object ParallelReviewMapper {
     }
 
     private fun classifyToken(token: String): ParallelReviewSlotStatus? = when (token) {
-        "" -> null
+        "", "completed", "done" -> null
         "pass", "approved", "approve", "ok" -> ParallelReviewSlotStatus.APPROVED
-        "changes", "changes_requested", "reject", "rejected", "fail_changes" -> ParallelReviewSlotStatus.CHANGES_REQUESTED
+        "changes", "changes_requested", "request-changes", "request_changes", "reject", "rejected", "fail_changes" -> ParallelReviewSlotStatus.CHANGES_REQUESTED
         "requested", "queued", "pending" -> ParallelReviewSlotStatus.REQUESTED
         "running", "in_progress", "reviewing", "active" -> ParallelReviewSlotStatus.IN_PROGRESS
         "quota_exhausted", "rate_limited", "limit_exhausted", "exhausted", "provider_backoff" -> ParallelReviewSlotStatus.QUOTA_EXHAUSTED

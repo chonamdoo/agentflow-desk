@@ -79,7 +79,7 @@ data class ParallelReviewProgress(
         get() = slots
             .filter { it.effectiveStatus(headSha).countsAsApproval }
             .map { it.provider.trim().lowercase() }
-            .filter { it.isNotEmpty() }
+            .filter { it.isNotEmpty() && it != "unknown" }
             .distinct()
             .size
 
@@ -99,7 +99,7 @@ data class ParallelReviewProgress(
         get() = slots.any { it.effectiveStatus(headSha) == ParallelReviewSlotStatus.INVALIDATED_AUTH_REVOKED }
 
     val isSingleIndependence: Boolean
-        get() = independence.equals("single", ignoreCase = true) || floor.equals("single", ignoreCase = true)
+        get() = independence.equals("single", ignoreCase = true)
 
     val isQuorumSatisfied: Boolean
         get() = requiredQuorum >= 1 &&
@@ -118,6 +118,7 @@ data class ParallelReviewProgress(
 
     fun concurrencyLabel(): String {
         val roundPart = if (round != null && maxRounds != null) " · 라운드 $round/$maxRounds" else ""
-        return "설정 동시 $maxParallel · 활성 슬롯 ${slots.size}$roundPart"
+        val running = slots.count { it.effectiveStatus(headSha) == ParallelReviewSlotStatus.IN_PROGRESS }
+        return "동시 한도 $maxParallel · 진행 중 $running/${slots.size}$roundPart"
     }
 }

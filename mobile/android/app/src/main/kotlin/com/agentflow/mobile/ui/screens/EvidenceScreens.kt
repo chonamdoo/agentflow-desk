@@ -54,7 +54,6 @@ import com.agentflow.mobile.core.model.DiffLineKind
 import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.ParallelReviewProgress
-import com.agentflow.mobile.core.model.ParallelReviewSlotStatus
 import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
@@ -246,10 +245,8 @@ fun EvidenceListScreen(
                         target.actions.firstOrNull()?.let { MonoTag(it.label) }
                     }
                     target.parallelReview?.let { review ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            MonoTag(review.quorumSummaryLabel())
-                            if (review.isSingleIndependence) MonoTag("단일 리뷰")
-                        }
+                        Text(review.quorumSummaryLabel(), style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
+                        if (review.isSingleIndependence) MonoTag("단일 리뷰")
                     }
                 }
             }
@@ -267,10 +264,8 @@ fun EvidenceListScreen(
                         target.actions.firstOrNull()?.let { MonoTag(it.label) }
                     }
                     target.parallelReview?.let { review ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            MonoTag(review.quorumSummaryLabel())
-                            if (review.isSingleIndependence) MonoTag("단일 리뷰")
-                        }
+                        Text(review.quorumSummaryLabel(), style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
+                        if (review.isSingleIndependence) MonoTag("단일 리뷰")
                     }
                 }
             }
@@ -557,11 +552,7 @@ private fun Modifier.androidxWidth(dp: Int): Modifier = this.then(Modifier.width
 private fun ParallelReviewProgressCard(review: ParallelReviewProgress) {
     val tokens = AgentFlowTokens.colors
     DsCard {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("병렬 리뷰 · 정족수", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
             StatusPill(
                 text = review.quorumSummaryLabel(),
@@ -587,6 +578,13 @@ private fun ParallelReviewProgressCard(review: ParallelReviewProgress) {
                 tone = NoticeTone.WARN,
             )
         }
+        if (review.hasAuthRevocation) {
+            NoticeBox(
+                title = "리뷰 권한이 철회됐습니다",
+                body = "해당 승인은 제외됩니다. 계정 권한을 확인하고 다시 검토해 주세요.",
+                tone = NoticeTone.WARN,
+            )
+        }
         if (review.hasQuotaExhaustion) {
             NoticeBox(
                 title = "사용량 소진 슬롯 보류",
@@ -598,29 +596,12 @@ private fun ParallelReviewProgressCard(review: ParallelReviewProgress) {
             Text("기록된 리뷰 슬롯이 없습니다", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
         } else {
             review.slots.forEach { slot ->
-                val eff = slot.effectiveStatus(review.headSha)
-                val tone = when (eff) {
-                    ParallelReviewSlotStatus.APPROVED -> StatusTone.DONE
-                    ParallelReviewSlotStatus.CHANGES_REQUESTED,
-                    ParallelReviewSlotStatus.INVALIDATED_STALE_SHA,
-                    ParallelReviewSlotStatus.INVALIDATED_AUTH_REVOKED,
-                    ParallelReviewSlotStatus.FAILED,
-                    -> StatusTone.FAILED
-                    else -> StatusTone.NEEDS
-                }
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            slot.displayChipLabel(review.headSha),
-                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                            color = tokens.fg,
-                        )
-                        StatusPill(eff.labelKo, tone)
-                    }
+                    Text(
+                        slot.displayChipLabel(review.headSha),
+                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                        color = tokens.fg,
+                    )
                     val detailParts = listOfNotNull(
                         slot.accountId?.let { "계정 $it" },
                         slot.reviewedSha?.let { "SHA ${it.take(7)}" },

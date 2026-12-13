@@ -192,9 +192,11 @@ class ParallelReviewEntryFlowTest {
         composeRule.waitForIdle()
 
         composeRule.onNodeWithText("병렬 리뷰 · 정족수").assertIsDisplayed()
-        composeRule.onNodeWithText("설정 동시 3 · 활성 슬롯 3 · 라운드 1/3").assertIsDisplayed()
+        composeRule.onNodeWithText("동시 한도 3 · 진행 중 1/3 · 라운드 1/3").assertIsDisplayed()
         composeRule.onNodeWithText("커밋 변경으로 이전 리뷰 무효").assertIsDisplayed()
         composeRule.onNodeWithText("사용량 소진 슬롯 보류").assertIsDisplayed()
+        composeRule.onNodeWithText("claude opus-5.5: 커밋 변경 무효").assertExists()
+        composeRule.onNodeWithText("커밋 변경 무효").assertDoesNotExist()
     }
 
     @Test

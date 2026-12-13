@@ -101,6 +101,7 @@ class ParallelReviewMapperTest {
         )!!
 
         assertEquals(3, mixed.slots.size)
+        assertEquals("동시 한도 3 · 진행 중 1/3 · 라운드 2/3", mixed.concurrencyLabel())
         assertEquals(ParallelReviewSlotStatus.INVALIDATED_STALE_SHA, mixed.slots[0].effectiveStatus(mixed.headSha))
         assertEquals(ParallelReviewSlotStatus.QUOTA_EXHAUSTED, mixed.slots[1].effectiveStatus(mixed.headSha))
         assertEquals(ParallelReviewSlotStatus.IN_PROGRESS, mixed.slots[2].effectiveStatus(mixed.headSha))
@@ -145,5 +146,44 @@ class ParallelReviewMapperTest {
         assertEquals(ParallelReviewSlotStatus.UNAVAILABLE, revokedAndUnavailable.slots[1].effectiveStatus("sha3333"))
         assertEquals(0, revokedAndUnavailable.distinctApprovedProviders)
         assertFalse(revokedAndUnavailable.isQuorumSatisfied)
+    }
+
+    @Test
+    fun respectsExplicitChangesAndCompletedVerdicts() {
+        val dto = AfBoardRunReviewDto(
+            floor = "single",
+            slots = listOf(
+                AfBoardRunReviewSlotDto(reviewer = "a", status = "completed", verdict = "request-changes"),
+                AfBoardRunReviewSlotDto(reviewer = "b", status = "request_changes"),
+                AfBoardRunReviewSlotDto(reviewer = "c", status = "done", verdict = "pass"),
+                AfBoardRunReviewSlotDto(reviewer = "d", status = "failed", verdict = "pass"),
+                AfBoardRunReviewSlotDto(reviewer = "e", status = "unexpected", verdict = "pass"),
+            ),
+        )
+        val review = ParallelReviewMapper.mapRunReview("r", "p", "head", dto, true)!!
+        assertEquals(ParallelReviewSlotStatus.CHANGES_REQUESTED, review.slots[0].status)
+        assertEquals(ParallelReviewSlotStatus.CHANGES_REQUESTED, review.slots[1].status)
+        assertEquals(ParallelReviewSlotStatus.APPROVED, review.slots[2].status)
+        assertEquals(ParallelReviewSlotStatus.FAILED, review.slots[3].status)
+        assertEquals(ParallelReviewSlotStatus.UNAVAILABLE, review.slots[4].status)
+        assertFalse(review.isQuorumSatisfied)
+    }
+
+    @Test
+    fun missingProviderNeverContributesToQuorum() {
+        val dto = AfBoardRunReviewDto(
+            floor = "single",
+            slots = listOf(
+                AfBoardRunReviewSlotDto(reviewer = "", verdict = "pass"),
+                AfBoardRunReviewSlotDto(reviewer = "Unknown", verdict = "pass"),
+            ),
+        )
+        val review = ParallelReviewMapper.mapRunReview("r", "p", "head", dto, true)!!
+        assertEquals(0, review.distinctApprovedProviders)
+        assertFalse(review.isQuorumSatisfied)
+        assertFalse(review.isSingleIndependence)
+        assertFalse(review.copy(independence = "cross_provider").isSingleIndependence)
+        assertTrue(review.copy(independence = "single").isSingleIndependence)
+        assertEquals(1, review.maxParallel)
     }
 }
