@@ -563,6 +563,14 @@ fn compute_toolset_sha256(
     Ok((computed, canon_payload.len()))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectBotMemoryPack {
+    pub rendered_text: String,
+    pub memory_pack_sha256: String,
+    pub rendered_sha256: String,
+    pub note_ids: Vec<String>,
+}
+
 struct ScopedMemorySummary {
     memory_pack_sha256: String,
     rendered_sha256: String,
@@ -620,13 +628,16 @@ fn build_scoped_memory_pack_on_conn(
     now: i64,
     allowed_scopes: Option<&HashSet<String>>,
     effective_cap: Option<i64>,
+    prior_units: &[crate::memory_scope::PriorInstructionUnit],
 ) -> Result<ScopedMemorySummary, DbError> {
     struct MemoryCandidate {
         note_id: String,
+        rev: i64,
         title: String,
         body: String,
         body_sha256: String,
         provenance: String,
+        source_ref: Option<String>,
         pinned: bool,
         priority: i64,
         updated_at: i64,
@@ -634,8 +645,8 @@ fn build_scoped_memory_pack_on_conn(
     }
 
     let mut stmt = conn.prepare(
-        "SELECT n.note_id, n.title, n.body, n.body_sha256, n.provenance, n.pinned, \
-         n.priority, n.updated_at, n.scope_ref \
+        "SELECT n.note_id, n.rev, n.title, n.body, n.body_sha256, n.provenance, n.source_ref, \
+         n.pinned, n.priority, n.updated_at, n.scope_ref \
          FROM p4_bot_memory_notes n \
          LEFT JOIN bot_memory_tombstones t ON t.bot_id = n.bot_id AND t.note_id = n.note_id \
          WHERE n.bot_id = ?1 AND t.note_id IS NULL \
@@ -646,14 +657,16 @@ fn build_scoped_memory_pack_on_conn(
         .query_map(params![bot_id, now], |r| {
             Ok(MemoryCandidate {
                 note_id: r.get(0)?,
-                title: r.get(1)?,
-                body: r.get(2)?,
-                body_sha256: r.get(3)?,
-                provenance: r.get(4)?,
-                pinned: r.get::<_, i64>(5)? != 0,
-                priority: r.get(6)?,
-                updated_at: r.get(7)?,
-                scope_ref: r.get(8)?,
+                rev: r.get(1)?,
+                title: r.get(2)?,
+                body: r.get(3)?,
+                body_sha256: r.get(4)?,
+                provenance: r.get(5)?,
+                source_ref: r.get(6)?,
+                pinned: r.get::<_, i64>(7)? != 0,
+                priority: r.get(8)?,
+                updated_at: r.get(9)?,
+                scope_ref: r.get(10)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -675,16 +688,30 @@ fn build_scoped_memory_pack_on_conn(
     let mut pack_seeds = Vec::new();
     let mut note_ids = Vec::new();
     let mut total_bytes = 0usize;
+    let mut deduper = crate::memory_scope::StructuredMemoryDeduper::new(prior_units);
 
     for cand in candidates {
         if note_ids.len() >= MEMORY_INJECT_MAX_NOTES {
             break;
         }
+        let Some(prepared) = deduper.prepare_note(&crate::memory_scope::MemoryNoteCandidate {
+            bot_id,
+            note_id: &cand.note_id,
+            rev: cand.rev,
+            title: &cand.title,
+            body: &cand.body,
+            body_sha256: &cand.body_sha256,
+            provenance: &cand.provenance,
+            source_ref: cand.source_ref.as_deref(),
+            scope_ref: cand.scope_ref.as_deref(),
+        }) else {
+            continue;
+        };
         let entry = crate::read_bots::format_memory_pack_entry(
             &cand.note_id,
             &cand.provenance,
-            &cand.title,
-            &cand.body,
+            &prepared.title,
+            &prepared.body,
         );
         let entry_bytes = entry.len();
         let next_entries_bytes = total_bytes + entry_bytes;
@@ -701,6 +728,7 @@ fn build_scoped_memory_pack_on_conn(
         }
         total_bytes = next_entries_bytes;
         entries.push_str(&entry);
+        deduper.accept_note(&prepared);
         pack_seeds.push(format!("{}:{}", cand.note_id, cand.body_sha256));
         note_ids.push(cand.note_id);
     }
@@ -820,6 +848,53 @@ fn evaluate_cache_match(
 }
 
 impl DeskDb {
+    pub fn direct_bot_memory(
+        &self,
+        bot_id: &str,
+        project: Option<(&str, &std::path::Path)>,
+        prior_units: &[crate::memory_scope::PriorInstructionUnit],
+    ) -> Result<Option<DirectBotMemoryPack>, DbError> {
+        self.with_conn(|conn| {
+            let cap: Option<i64> = conn.query_row(
+                "SELECT memory_token_cap FROM bots WHERE bot_id = ?1",
+                [bot_id],
+                |row| row.get(0),
+            )?;
+            let mut allowed = HashSet::new();
+            if let Some((id, cwd)) = project
+                && crate::read_bots::bot_flag_on_conn(conn, "bot_project_id", bot_id)?
+                    .as_deref()
+                    .map(str::trim)
+                    == Some(id)
+                && let Some(path) = conn
+                    .query_row(
+                        "SELECT path FROM projects WHERE id = ?1 AND archived_at IS NULL",
+                        [id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                && std::path::Path::new(&path) == cwd
+                && cwd.is_dir()
+            {
+                allowed.insert(id.to_owned());
+            }
+            let pack = build_scoped_memory_pack_on_conn(
+                conn,
+                bot_id,
+                now_millis(),
+                Some(&allowed),
+                cap,
+                prior_units,
+            )?;
+            Ok((!pack.note_ids.is_empty()).then_some(DirectBotMemoryPack {
+                rendered_text: pack.rendered_text,
+                memory_pack_sha256: pack.memory_pack_sha256,
+                rendered_sha256: pack.rendered_sha256,
+                note_ids: pack.note_ids,
+            }))
+        })
+    }
+
     /// Prepares a deterministic turn context, evaluates native session cache validity,
     /// reconstructs provider-neutral chat history on cache miss, and persists hashes to `bot_turn_contexts`.
     pub fn prepare_bot_turn_context(&self, bot_id: &str, input: &Value) -> Result<Value, DbError> {
@@ -990,6 +1065,7 @@ impl DeskDb {
                     now,
                     allowed_scopes.as_ref(),
                     effective_cap,
+                    &[],
                 )?;
                 let (toolset_sha256, toolset_bytes) =
                     compute_toolset_sha256(tx, &meta.bot_id, input)?;

@@ -1230,6 +1230,18 @@ impl DirectDelegation {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryInjectionBoundary {
+    DirectOwner,
+    Forbidden,
+}
+
+#[derive(Debug, Clone)]
+enum BoundDirectMemory {
+    Forbidden,
+    DirectLoaded(Option<af_desk_db::bot_turn_context::DirectBotMemoryPack>),
+}
+
 pub struct BotChatTurn {
     pub(crate) model_selection: Option<ChatTurnModel>,
     pub(crate) subscription_only: bool,
@@ -1240,6 +1252,7 @@ pub struct BotChatTurn {
     pub(crate) pinned_skill: Option<(String, String)>,
     pub(crate) elevation_grant: af_protocol::policy::ElevationGrant,
     direct_cwd: Option<PathBuf>,
+    memory_boundary: MemoryInjectionBoundary,
     delegation: Option<DirectDelegation>,
     bot: Value,
     pub(crate) conversation_id: String,
@@ -1296,6 +1309,7 @@ impl BotChatTurn {
             file_sink: Arc::clone(&self.file_sink),
             pinned_skill: self.pinned_skill.clone(),
             direct_cwd: self.direct_cwd.clone(),
+            memory_boundary: MemoryInjectionBoundary::Forbidden,
             bot: self.bot.clone(),
             conversation_id: self.conversation_id.clone(),
             message_id: self.message_id.clone(),
@@ -1368,6 +1382,34 @@ fn prepare_chat_turn(
         .or_else(|| body.get("message"))
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let memory_boundary = if matches!(origin, BotChatOrigin::Direct)
+        && matches!(
+            direct,
+            Some((
+                af_protocol::policy::ElevationGrant::Owner
+                    | af_protocol::policy::ElevationGrant::MobileStandard,
+                _
+            ))
+        )
+        && body
+            .get("originClass")
+            .is_none_or(|v| v.is_null() || v == "owner")
+        && [
+            "senderBotId",
+            "authorBotId",
+            "handoff",
+            "completionId",
+            "parentInvocationId",
+            "delegatedBy",
+            "delegationId",
+        ]
+        .iter()
+        .all(|key| body.get(key).is_none_or(Value::is_null))
+    {
+        MemoryInjectionBoundary::DirectOwner
+    } else {
+        MemoryInjectionBoundary::Forbidden
+    };
     let (delegation, admission) = if let Some((actor, files)) = direct
         && text.contains('@')
     {
@@ -1382,23 +1424,7 @@ fn prepare_chat_turn(
                 let Some((bot, task)) = target else {
                     return Ok(None);
                 };
-                if !matches!(
-                    actor,
-                    af_protocol::policy::ElevationGrant::Owner
-                        | af_protocol::policy::ElevationGrant::MobileStandard
-                ) || body
-                    .get("originClass")
-                    .is_some_and(|v| !v.is_null() && v != "owner")
-                    || [
-                        "senderBotId",
-                        "authorBotId",
-                        "handoff",
-                        "completionId",
-                        "parentInvocationId",
-                    ]
-                    .iter()
-                    .any(|key| body.get(key).is_some_and(|v| !v.is_null()))
-                {
+                if memory_boundary != MemoryInjectionBoundary::DirectOwner {
                     return Err(DbError::Forbidden {
                         code: "delegation_origin",
                         message:
@@ -1564,6 +1590,7 @@ fn prepare_chat_turn(
         pinned_skill: None,
         elevation_grant,
         direct_cwd,
+        memory_boundary,
         delegation,
         bot,
         conversation_id: conversation_id.to_owned(),
@@ -2296,8 +2323,42 @@ struct PendingTurnUsageState {
     managed_by_registry: bool,
 }
 
+struct DirectMemoryQuery {
+    bot_id: String,
+    project: Option<(String, PathBuf)>,
+    prior_units: Vec<af_desk_db::memory_scope::PriorInstructionUnit>,
+}
+
+impl DirectMemoryQuery {
+    fn for_turn(turn: &BotChatTurn, cli: &BotCliTurn) -> Option<Self> {
+        (turn.memory_boundary == MemoryInjectionBoundary::DirectOwner
+            && turn.bot_id() == cli.bot_id)
+            .then(|| Self {
+                bot_id: cli.bot_id.clone(),
+                project: turn.bot["projectId"]
+                    .as_str()
+                    .zip(turn.direct_cwd.as_ref())
+                    .map(|(id, path)| (id.to_owned(), path.clone())),
+                prior_units: cli.prior_instruction_units.clone(),
+            })
+    }
+
+    fn load(
+        &self,
+        db: &DeskDb,
+    ) -> Result<Option<af_desk_db::bot_turn_context::DirectBotMemoryPack>, DbError> {
+        let project = self
+            .project
+            .as_ref()
+            .map(|(id, path)| (id.as_str(), path.as_path()));
+        db.direct_bot_memory(&self.bot_id, project, &self.prior_units)
+    }
+}
+
 struct BotCliTurn {
     db: Arc<DeskDb>,
+    bound_memory: BoundDirectMemory,
+    prior_instruction_units: Vec<af_desk_db::memory_scope::PriorInstructionUnit>,
     bot_id: String,
     cli: ProviderCli,
     provider: String,
@@ -2665,6 +2726,7 @@ struct BotCliSpec<'a> {
     subscription_only: bool,
     context: Option<String>,
     instructions: Option<String>,
+    bound_memory: BoundDirectMemory,
     skill_events: Vec<Value>,
     trace: InvocationTrace,
     usage_attribution: BotUsageAttribution,
@@ -2744,16 +2806,37 @@ impl BotCliTurn {
         } else {
             None
         };
+        let bot_project_id = spec
+            .bot
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let shared_instructions = resolve_bot_shared_instructions(
             &runtime.data_dir,
             spec.cwd,
             spec.is_bound_project,
+            bot_project_id,
             project_read_dir.as_deref(),
         );
         let bot_id = spec.bot["botId"].as_str().unwrap_or_default().to_string();
+        let mut deduper = af_desk_db::memory_scope::StructuredMemoryDeduper::new(
+            shared_instructions.prior_units(),
+        );
+        let deduped_instructions = spec.instructions.and_then(|raw| {
+            deduper.dedup_instruction_document(
+                &raw,
+                af_desk_db::memory_scope::MemorySourceKind::BotInstructions,
+                af_desk_db::memory_scope::MemorySubject::Bot(bot_id.clone()),
+                None,
+            )
+        });
+        let prior_instruction_units = deduper.prior_units().to_vec();
         let write_mode = BotWriteMode::from_bot(spec.bot);
         Ok(Self {
             db: Arc::clone(&runtime.db),
+            bound_memory: spec.bound_memory,
+            prior_instruction_units,
             bot_id,
             cli,
             provider: spec.provider,
@@ -2764,7 +2847,7 @@ impl BotCliTurn {
             extra_env_remove: runtime_env.env_remove,
             agy_env,
             context: spec.context,
-            instructions: spec.instructions,
+            instructions: deduped_instructions,
             shared_instructions,
             skill_events: spec.skill_events,
             tool_profile: tool_profile_for_bot(spec.bot),
@@ -2907,6 +2990,7 @@ impl BotCliTurn {
                 subscription_only: explicit_subscription,
                 context,
                 instructions,
+                bound_memory: BoundDirectMemory::Forbidden,
                 skill_events,
                 trace,
                 usage_attribution,
@@ -3147,7 +3231,15 @@ impl BotCliTurn {
         }
         let (thread_id, turn_id) = (pass.thread_id, pass.turn_id);
         let roster = subagent_roster.filter(|slots| !slots.is_empty());
-        let effective_prompt = format_bot_turn_prompt(pass.prompt, &self.provider, roster);
+        let memory = if resume_requested || pass.pass_context == BotTurnContext::Subagent {
+            None
+        } else {
+            match &self.bound_memory {
+                BoundDirectMemory::DirectLoaded(Some(pack)) => Some(pack.rendered_text.as_str()),
+                BoundDirectMemory::DirectLoaded(None) | BoundDirectMemory::Forbidden => None,
+            }
+        };
+        let effective_prompt = format_bot_turn_prompt(pass.prompt, &self.provider, roster, memory);
         let prefix_sha256 = compute_static_prefix_sha256(pass.instructions.as_deref());
         let mut account_env = ProviderAccountRuntimeEnv::default();
         if let Some(agy) = &self.agy_env {
@@ -3747,7 +3839,10 @@ impl BotCliTurn {
                 }
                 Ok(BotPassOutput {
                     text: output.parsed.text,
-                    resume_token: output.parsed.resume_token,
+                    resume_token: output.parsed.resume_token.filter(|_| {
+                        memory.is_none()
+                            || matches!(self.bound_memory, BoundDirectMemory::DirectLoaded(_))
+                    }),
                     tool_events: output.parsed.tool_events,
                     routing_call: output.routing_call.map(|call| *call),
                 })
@@ -3804,6 +3899,7 @@ fn format_bot_turn_prompt_for_date(
     provider: &str,
     subagent_roster: Option<&[ResolvedSubagentSlot]>,
     utc_date: chrono::NaiveDate,
+    memory: Option<&str>,
 ) -> String {
     let mut sections = vec![format!(
         "[Turn Context]\n{}",
@@ -3813,6 +3909,9 @@ fn format_bot_turn_prompt_for_date(
         let uses_mcp_routing = SupportedProvider::from_id(provider)
             .is_ok_and(|p| p.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools);
         sections.push(build_subagent_roster_prompt(slots, uses_mcp_routing));
+    }
+    if let Some(pack) = memory.filter(|m| !m.trim().is_empty()) {
+        sections.push(pack.to_owned());
     }
     let dynamic_head = sections.join("\n\n");
     if prompt.trim().is_empty() {
@@ -3826,12 +3925,14 @@ fn format_bot_turn_prompt(
     prompt: &str,
     provider: &str,
     subagent_roster: Option<&[ResolvedSubagentSlot]>,
+    memory: Option<&str>,
 ) -> String {
     format_bot_turn_prompt_for_date(
         prompt,
         provider,
         subagent_roster,
         chrono::Utc::now().date_naive(),
+        memory,
     )
 }
 
@@ -5490,21 +5591,20 @@ fn resolve_bot_shared_instructions(
     data_dir: &Path,
     cwd: &Path,
     is_bound_project: bool,
+    project_id: Option<&str>,
     project_read_dir: Option<&Path>,
 ) -> EffectiveInstructions {
     if !is_bound_project {
         return EffectiveInstructions::load(data_dir, None);
     }
     let effective_project_dir = project_read_dir.unwrap_or(cwd);
-    if is_outside_project_read_dir(cwd, effective_project_dir) {
-        EffectiveInstructions::load_for_project_outside_checkout(
-            data_dir,
-            Some(effective_project_dir),
-            false,
-        )
-    } else {
-        EffectiveInstructions::load(data_dir, Some(effective_project_dir))
-    }
+    let outside = is_outside_project_read_dir(cwd, effective_project_dir);
+    EffectiveInstructions::load_for_bot_project(
+        data_dir,
+        Some(effective_project_dir),
+        project_id,
+        outside,
+    )
 }
 
 fn turn_extra_readable_dirs(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Vec<PathBuf> {
@@ -5578,6 +5678,7 @@ fn turn_cwd(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Result<(PathBuf, bo
 struct SlotCliContext {
     context: Option<String>,
     instructions: Option<String>,
+    bound_memory: BoundDirectMemory,
     skill_events: Vec<Value>,
 }
 
@@ -5608,6 +5709,7 @@ async fn resolve_cli_for_slot(
             subscription_only: false,
             context: shared.context,
             instructions: shared.instructions,
+            bound_memory: shared.bound_memory,
             skill_events: shared.skill_events,
             trace,
             usage_attribution,
@@ -5895,6 +5997,11 @@ async fn run_pass_with_failover_and_evidence(
             SlotCliContext {
                 context: backup_context.clone(),
                 instructions: primary_cli.instructions.clone(),
+                bound_memory: if req.pass_context == BotTurnContext::Subagent {
+                    BoundDirectMemory::Forbidden
+                } else {
+                    primary_cli.bound_memory.clone()
+                },
                 skill_events: primary_cli.skill_events.clone(),
             },
             primary_cli.trace.clone(),
@@ -6078,6 +6185,7 @@ async fn run_single_subagent_task(
         &runtime.data_dir,
         &cwd,
         is_bound_project,
+        turn.bot["projectId"].as_str(),
         turn.origin.project_read_dir(),
     );
     let instructions = base_instructions.as_deref().unwrap_or_default();
@@ -6104,6 +6212,7 @@ async fn run_single_subagent_task(
         SlotCliContext {
             context: None,
             instructions: base_instructions.clone(),
+            bound_memory: BoundDirectMemory::Forbidden,
             skill_events: skill_events.clone(),
         },
         sub_trace.clone(),
@@ -6272,6 +6381,7 @@ async fn run_single_subagent_task(
                         SlotCliContext {
                             context: None,
                             instructions: base_instructions.clone(),
+                            bound_memory: BoundDirectMemory::Forbidden,
                             skill_events: skill_events.clone(),
                         },
                         sub_trace.clone(),
@@ -6678,7 +6788,7 @@ fn build_binding_hash_for_cli(
             cwd_kind: cli.cwd_kind,
         })
         .permission;
-    Some(compute_bot_resume_binding_hash(&BotResumeBindingInput {
+    let binding = compute_bot_resume_binding_hash(&BotResumeBindingInput {
         provider: provider.id(),
         account: cli.account_id.as_deref(),
         model: cli.model.as_deref(),
@@ -6693,7 +6803,13 @@ fn build_binding_hash_for_cli(
         instructions: base_instructions.as_deref(),
         execution_mode,
         through_seq,
-    }))
+    });
+    Some(match &cli.bound_memory {
+        BoundDirectMemory::DirectLoaded(Some(pack)) => {
+            af_redact::sha256_hex(format!("{binding}:memory:{}", pack.rendered_sha256).as_bytes())
+        }
+        BoundDirectMemory::DirectLoaded(None) | BoundDirectMemory::Forbidden => binding,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6844,6 +6960,7 @@ async fn run_bot_passes(
                 SlotCliContext {
                     context: None,
                     instructions: cli.instructions.clone(),
+                    bound_memory: BoundDirectMemory::Forbidden,
                     skill_events: cli.skill_events.clone(),
                 },
                 cli.trace.clone(),
@@ -6904,11 +7021,19 @@ async fn run_bot_passes(
             check_bot_active(runtime, turn).await?;
             let bot_id_for_p = turn.bot_id().to_owned();
             let conv_id_for_p = turn.conversation_id.clone();
-            let lease = run_db(&runtime.db, move |db| {
-                db.consume_bot_conversation_resume_token(&bot_id_for_p, &conv_id_for_p)
+            let memory_query = DirectMemoryQuery::for_turn(turn, &cli);
+            let (lease, snapshot) = run_db(&runtime.db, move |db| {
+                let snapshot = memory_query.map(|q| q.load(db)).transpose()?;
+                let lease =
+                    db.consume_bot_conversation_resume_token(&bot_id_for_p, &conv_id_for_p)?;
+                Ok((lease, snapshot))
             })
             .await
             .map_err(bot_db_error)?;
+            cli.bound_memory = match snapshot {
+                Some(pack) => BoundDirectMemory::DirectLoaded(pack),
+                None => BoundDirectMemory::Forbidden,
+            };
             lease_epoch = Some(lease.resume_epoch);
 
             let can_resume_isolated = SupportedProvider::from_id(&cli.provider)
@@ -8243,14 +8368,24 @@ mod tests {
         ];
         let degraded_roster = vec![full_roster[0].clone()];
 
-        let prompt_day1_full =
-            format_bot_turn_prompt_for_date("Inspect diff", "claude", Some(&full_roster), day1);
-        let prompt_day2_degraded =
-            format_bot_turn_prompt_for_date("Inspect diff", "claude", Some(&degraded_roster), day2);
+        let prompt_day1_full = format_bot_turn_prompt_for_date(
+            "Inspect diff",
+            "claude",
+            Some(&full_roster),
+            day1,
+            None,
+        );
+        let prompt_day2_degraded = format_bot_turn_prompt_for_date(
+            "Inspect diff",
+            "claude",
+            Some(&degraded_roster),
+            day2,
+            None,
+        );
         let prompt_day2_empty =
-            format_bot_turn_prompt_for_date("Inspect diff", "claude", None, day2);
+            format_bot_turn_prompt_for_date("Inspect diff", "claude", None, day2, None);
         let prompt_agy_full =
-            format_bot_turn_prompt_for_date("Inspect diff", "agy", Some(&full_roster), day1);
+            format_bot_turn_prompt_for_date("Inspect diff", "agy", Some(&full_roster), day1, None);
 
         let env = ProviderAccountRuntimeEnv::default();
         let launch_claude = |prompt: &str| {
@@ -11698,6 +11833,132 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
             db.list_bot_chat_messages(bot_id, None)
                 .expect("list messages")
                 .is_empty()
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_injection_boundary_isolates_direct_owner_from_delegation_subagent_and_non_owner() {
+        let dir = std::env::temp_dir().join(format!("mem-boundary-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
+        db.create_bot(&json!({
+            "botId": "bot-bound",
+            "slug": "bot-bound",
+            "displayName": "Boundary Bot"
+        }))
+        .expect("create bot");
+
+        let (_, owner_turn) = prepare_direct_chat_turn(
+            &db,
+            "bot-bound",
+            &json!({"content": "direct owner", "clientMessageId": "b-owner"}),
+            &[],
+            af_protocol::policy::ElevationGrant::Owner,
+        )
+        .expect("owner turn");
+        let owner_turn = owner_turn.expect("scheduled owner turn");
+        assert_eq!(
+            owner_turn.memory_boundary,
+            MemoryInjectionBoundary::DirectOwner
+        );
+        assert_eq!(
+            owner_turn.clone_for_subagent().memory_boundary,
+            MemoryInjectionBoundary::Forbidden
+        );
+
+        let (_, mobile_turn) = prepare_direct_chat_turn(
+            &db,
+            "bot-bound",
+            &json!({"content": "direct mobile", "clientMessageId": "b-mobile"}),
+            &[],
+            af_protocol::policy::ElevationGrant::MobileStandard,
+        )
+        .expect("mobile turn");
+        assert_eq!(
+            mobile_turn.expect("mobile").memory_boundary,
+            MemoryInjectionBoundary::DirectOwner
+        );
+
+        let (_, absent_turn) = prepare_direct_chat_turn(
+            &db,
+            "bot-bound",
+            &json!({"content": "readonly or absent", "clientMessageId": "b-absent"}),
+            &[],
+            af_protocol::policy::ElevationGrant::Absent,
+        )
+        .expect("absent grant turn");
+        assert_eq!(
+            absent_turn.expect("absent").memory_boundary,
+            MemoryInjectionBoundary::Forbidden
+        );
+
+        for (idx, payload) in [
+            json!({"content": "spoof origin", "clientMessageId": "b-s1", "originClass": "system"}),
+            json!({"content": "spoof sender", "clientMessageId": "b-s2", "senderBotId": "bot-x"}),
+            json!({"content": "spoof author", "clientMessageId": "b-s3", "authorBotId": "bot-x"}),
+            json!({"content": "spoof handoff", "clientMessageId": "b-s4", "handoff": true}),
+            json!({"content": "spoof completion", "clientMessageId": "b-s5", "completionId": "c1"}),
+            json!({"content": "spoof parent", "clientMessageId": "b-s6", "parentInvocationId": "p1"}),
+            json!({"content": "spoof delegatedBy", "clientMessageId": "b-s7", "delegatedBy": "bot-x"}),
+            json!({"content": "spoof delegationId", "clientMessageId": "b-s8", "delegationId": "d1"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (_, turn) = prepare_direct_chat_turn(
+                &db,
+                "bot-bound",
+                &payload,
+                &[],
+                af_protocol::policy::ElevationGrant::Owner,
+            )
+            .expect("spoofed turn");
+            assert_eq!(
+                turn.expect("turn").memory_boundary,
+                MemoryInjectionBoundary::Forbidden,
+                "spoof case {idx} must forbid personal memory injection"
+            );
+        }
+
+        let (_, routine_turn) = prepare_bot_chat_turn(
+            &db,
+            "bot-bound",
+            &json!({"content": "scheduled run", "clientMessageId": "b-routine"}),
+            BotChatOrigin::Routine,
+        )
+        .expect("routine turn");
+        assert_eq!(
+            routine_turn.expect("routine").memory_boundary,
+            MemoryInjectionBoundary::Forbidden
+        );
+
+        let (_, session_turn) = prepare_bot_chat_turn(
+            &db,
+            "bot-bound",
+            &json!({"content": "session mention", "clientMessageId": "b-session"}),
+            BotChatOrigin::Session {
+                session_id: "sess-1".to_string(),
+                project_id: None,
+                thread_id: "thread-1".to_string(),
+                turn_id: "turn-1".to_string(),
+                cwd: dir.clone(),
+                cwd_kind: BotCwdKind::Isolated,
+                project_read_dir: None,
+                is_bound_project: false,
+                session_permission: ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),
+                plan_mode: false,
+                context: None,
+                parent_invocation_id: "inv-1".to_string(),
+            },
+        )
+        .expect("session turn");
+        assert_eq!(
+            session_turn.expect("session").memory_boundary,
+            MemoryInjectionBoundary::Forbidden
         );
 
         drop(db);

@@ -1463,12 +1463,13 @@ impl ResolvedPermission {
     }
 }
 
-/// Shared global + project `INSTRUCTIONS.md` loaded from disk (or built-in 10+8 baseline).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EffectiveInstructions(Option<String>);
+pub struct EffectiveInstructions {
+    rendered: Option<String>,
+    prior_units: Vec<af_desk_db::memory_scope::PriorInstructionUnit>,
+}
 
 impl EffectiveInstructions {
-    /// Loads effective instructions with symlink guards and 10+8 baseline fallback.
     pub fn load(data_dir: &Path, project_dir: Option<&Path>) -> Self {
         Self::load_for_project(data_dir, project_dir, false)
     }
@@ -1478,13 +1479,36 @@ impl EffectiveInstructions {
         project_dir: Option<&Path>,
         no_comment_policy: bool,
     ) -> Self {
-        Self(
-            crate::agent_instructions::load_effective_instructions_with_options(
-                data_dir,
-                project_dir,
-                no_comment_policy,
-            ),
-        )
+        let loaded = crate::agent_instructions::load_effective_instructions_structured_with_options(
+            data_dir,
+            project_dir,
+            None,
+            no_comment_policy,
+            false,
+        );
+        Self {
+            rendered: loaded.rendered,
+            prior_units: loaded.prior_units,
+        }
+    }
+
+    pub fn load_for_bot_project(
+        data_dir: &Path,
+        project_dir: Option<&Path>,
+        project_id: Option<&str>,
+        outside_checkout: bool,
+    ) -> Self {
+        let loaded = crate::agent_instructions::load_effective_instructions_structured_with_options(
+            data_dir,
+            project_dir,
+            project_id,
+            false,
+            outside_checkout,
+        );
+        Self {
+            rendered: loaded.rendered,
+            prior_units: loaded.prior_units,
+        }
     }
 
     pub fn load_for_project_outside_checkout(
@@ -1492,13 +1516,17 @@ impl EffectiveInstructions {
         project_dir: Option<&Path>,
         no_comment_policy: bool,
     ) -> Self {
-        Self(
-            crate::agent_instructions::load_effective_instructions_outside_checkout(
-                data_dir,
-                project_dir,
-                no_comment_policy,
-            ),
-        )
+        let loaded = crate::agent_instructions::load_effective_instructions_structured_with_options(
+            data_dir,
+            project_dir,
+            None,
+            no_comment_policy,
+            true,
+        );
+        Self {
+            rendered: loaded.rendered,
+            prior_units: loaded.prior_units,
+        }
     }
 
     pub fn load_for_session(
@@ -1509,38 +1537,45 @@ impl EffectiveInstructions {
         role: &str,
         project_id: Option<&str>,
     ) -> Self {
-        Self(
-            crate::agent_instructions::load_effective_instructions_for_session(
-                data_dir,
-                project_dir,
-                no_comment_policy,
-                outside_checkout,
-                role,
-                project_id,
-            ),
-        )
+        let loaded = crate::agent_instructions::load_effective_instructions_structured_for_session(
+            data_dir,
+            project_dir,
+            no_comment_policy,
+            outside_checkout,
+            role,
+            project_id,
+        );
+        Self {
+            rendered: loaded.rendered,
+            prior_units: loaded.prior_units,
+        }
     }
 
     pub(crate) fn empty_for_compat() -> Self {
-        Self(None)
+        Self {
+            rendered: None,
+            prior_units: Vec::new(),
+        }
     }
 
     pub fn as_deref(&self) -> Option<&str> {
-        self.0.as_deref()
+        self.rendered.as_deref()
+    }
+
+    pub fn prior_units(&self) -> &[af_desk_db::memory_scope::PriorInstructionUnit] {
+        &self.prior_units
     }
 }
 
-/// Combined role prompt and shared `INSTRUCTIONS.md` text carried into `TurnRequest`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnInstructions {
     role_and_shared: Option<String>,
 }
 
 impl TurnInstructions {
-    /// Combines optional role prompt and loaded shared instructions without mutating DB content.
     pub fn compose(role_prompt: Option<String>, shared: EffectiveInstructions) -> Self {
         let role = role_prompt.filter(|s| !s.trim().is_empty());
-        let inst = shared.0.filter(|s| !s.trim().is_empty());
+        let inst = shared.rendered.filter(|s| !s.trim().is_empty());
         let combined = match (role, inst) {
             (Some(r), Some(i)) => Some(format!("{r}\n\n{i}")),
             (Some(r), None) => Some(r),

@@ -782,3 +782,228 @@ fn bot_memory_pack_wraps_in_untrusted_fence_escapes_breakout_and_strips_bidi() {
     assert!(!pack_rendered.contains('\x1b'));
     assert!(pack_rendered.contains("Safe fact."));
 }
+
+#[test]
+fn direct_bot_memory_enforces_structured_dedup_scope_and_config_preservation() {
+    use af_desk_db::memory_scope::{
+        CLI_SYNC_MANAGED_END, CLI_SYNC_MANAGED_START, LEGACY_AGENT_FLOW_END,
+        LEGACY_AGENT_FLOW_START, MemorySourceKind, MemorySubject, prior_unit,
+    };
+
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    seed_bot_with_binding(&db, "bot-a");
+    seed_bot_with_binding(&db, "bot-b");
+
+    let root = std::env::temp_dir().join(format!("db-mem-scope-{}", uuid::Uuid::new_v4()));
+    let bound_dir = root.join("proj-bound");
+    std::fs::create_dir_all(&bound_dir).expect("create bound project dir");
+
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "Bound Project",
+            "path": bound_dir.to_string_lossy()
+        }))
+        .expect("create bound project");
+    let bound_project_id = proj.id;
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT OR REPLACE INTO desk_flags (key, value, updated_at) \
+             VALUES ('bot_project_id:bot-b', ?1, 1)",
+            [&bound_project_id],
+        )?;
+        Ok(())
+    })
+    .expect("bind project to bot-b");
+
+    db.append_bot_memory_note(AppendMemoryNoteInput {
+        bot_id: "bot-a",
+        note_id: "foreign",
+        title: "Foreign",
+        body: "FOREIGN54",
+        pinned: true,
+        priority: 10,
+        expires_at: None,
+        scope_ref: None,
+    })
+    .expect("append foreign note");
+
+    let global_text = "GLOBAL54\n\nPayment\ntimeout: 30s\nretry: 3";
+    let prior_units = vec![
+        prior_unit(
+            MemorySourceKind::GlobalInstructions,
+            MemorySubject::Global,
+            None,
+            global_text,
+        )
+        .expect("global unit"),
+    ];
+
+    db.append_bot_memory_note_with_source(
+        AppendMemoryNoteInput {
+            bot_id: "bot-b",
+            note_id: "global-import",
+            title: "Imported Global",
+            body: "GLOBAL54\r\n\r\nPayment  \r\ntimeout: 30s\r\nretry: 3\r\n",
+            pinned: true,
+            priority: 20,
+            expires_at: None,
+            scope_ref: None,
+        },
+        Some("global:instructions"),
+    )
+    .expect("append global import");
+
+    let managed_mixed =
+        format!("{CLI_SYNC_MANAGED_START}\n{global_text}\n{CLI_SYNC_MANAGED_END}\n\nOWN54");
+    db.append_bot_memory_note(AppendMemoryNoteInput {
+        bot_id: "bot-b",
+        note_id: "managed-mix",
+        title: "Personal",
+        body: &managed_mixed,
+        pinned: true,
+        priority: 15,
+        expires_at: None,
+        scope_ref: None,
+    })
+    .expect("append managed mix");
+
+    db.append_bot_memory_note(AppendMemoryNoteInput {
+        bot_id: "bot-b",
+        note_id: "notif",
+        title: "Notification",
+        body: "timeout: 30s",
+        pinned: false,
+        priority: 10,
+        expires_at: None,
+        scope_ref: None,
+    })
+    .expect("append notification");
+
+    let json_cfg = "{\n  \"config\": {\n    \"enabled\": true\n  }\n}";
+    db.append_bot_memory_note(AppendMemoryNoteInput {
+        bot_id: "bot-b",
+        note_id: "json-cfg",
+        title: "JSON Config",
+        body: json_cfg,
+        pinned: false,
+        priority: 9,
+        expires_at: None,
+        scope_ref: None,
+    })
+    .expect("append json config");
+
+    let fenced_cfg = "```\nstep one\nstep two\nstep one\n```";
+    db.append_bot_memory_note(AppendMemoryNoteInput {
+        bot_id: "bot-b",
+        note_id: "fenced-cfg",
+        title: "Fenced Steps",
+        body: fenced_cfg,
+        pinned: false,
+        priority: 9,
+        expires_at: None,
+        scope_ref: None,
+    })
+    .expect("append fenced config");
+
+    db.append_bot_memory_note_with_source(
+        AppendMemoryNoteInput {
+            bot_id: "bot-b",
+            note_id: "src-1",
+            title: "Source One",
+            body: "SAME_SRC54",
+            pinned: false,
+            priority: 8,
+            expires_at: None,
+            scope_ref: Some(bound_project_id.as_str()),
+        },
+        Some("import:shared-doc"),
+    )
+    .expect("append src-1");
+
+    db.append_bot_memory_note_with_source(
+        AppendMemoryNoteInput {
+            bot_id: "bot-b",
+            note_id: "src-2",
+            title: "Source Two",
+            body: "SAME_SRC54  \r\n",
+            pinned: false,
+            priority: 7,
+            expires_at: None,
+            scope_ref: Some(bound_project_id.as_str()),
+        },
+        Some("import:shared-doc"),
+    )
+    .expect("append src-2");
+
+    db.append_bot_memory_note(AppendMemoryNoteInput {
+        bot_id: "bot-b",
+        note_id: "other-scope",
+        title: "Other Scope",
+        body: "OTHER_SCOPE54",
+        pinned: false,
+        priority: 6,
+        expires_at: None,
+        scope_ref: Some("proj-other"),
+    })
+    .expect("append other scope");
+
+    let wrapped_own = format!("{LEGACY_AGENT_FLOW_START}\nOWN54\n{LEGACY_AGENT_FLOW_END}");
+    db.append_bot_memory_note(AppendMemoryNoteInput {
+        bot_id: "bot-b",
+        note_id: "own-dup",
+        title: "Personal",
+        body: &wrapped_own,
+        pinned: false,
+        priority: 5,
+        expires_at: None,
+        scope_ref: None,
+    })
+    .expect("append own dup");
+
+    let pack = db
+        .direct_bot_memory(
+            "bot-b",
+            Some((bound_project_id.as_str(), bound_dir.as_path())),
+            &prior_units,
+        )
+        .expect("direct bot memory")
+        .expect("non-empty memory pack");
+
+    assert_eq!(pack.rendered_text.matches("OWN54").count(), 1);
+    assert_eq!(pack.rendered_text.matches("SAME_SRC54").count(), 1);
+    assert!(
+        pack.rendered_text
+            .contains("title=\"Notification\">timeout: 30s</memory_note>")
+    );
+    assert!(pack.rendered_text.contains(json_cfg));
+    assert!(pack.rendered_text.contains(fenced_cfg));
+    assert!(!pack.rendered_text.contains("GLOBAL54"));
+    assert!(!pack.rendered_text.contains("FOREIGN54"));
+    assert!(!pack.rendered_text.contains("OTHER_SCOPE54"));
+    assert!(!pack.rendered_text.contains("agentflow-desk:managed:"));
+    assert!(!pack.rendered_text.contains("agent-flow:"));
+
+    let unbound_pack = db
+        .direct_bot_memory("bot-b", None, &prior_units)
+        .expect("unbound direct memory")
+        .expect("bot-wide notes survive");
+    assert!(!unbound_pack.rendered_text.contains("SAME_SRC54"));
+    assert!(unbound_pack.rendered_text.contains("OWN54"));
+
+    db.forget_bot_memory_note("bot-b", "managed-mix", 1)
+        .expect("forget managed-mix");
+    db.forget_bot_memory_note("bot-b", "own-dup", 1)
+        .expect("forget own-dup");
+    let after_forget = db
+        .direct_bot_memory(
+            "bot-b",
+            Some((bound_project_id.as_str(), bound_dir.as_path())),
+            &prior_units,
+        )
+        .expect("after forget")
+        .expect("remaining notes");
+    assert!(!after_forget.rendered_text.contains("OWN54"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
