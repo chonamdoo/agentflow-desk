@@ -1712,7 +1712,7 @@ pub(crate) fn room_opening_rejection(
     {
         return Ok(Some(err));
     }
-    for id in targets {
+    for &id in &targets {
         let bot =
             bots.iter()
                 .find(|bot| bot["botId"] == id)
@@ -1740,6 +1740,7 @@ pub(crate) fn room_opening_rejection(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|id| !id.is_empty())
+        && targets.contains(&coord_id)
         && let Some(coord_bot) = bots.iter().find(|bot| bot["botId"] == coord_id)
         && let Some(err) = room_target_rejection(
             db,
