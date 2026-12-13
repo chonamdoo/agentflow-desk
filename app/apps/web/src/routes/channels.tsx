@@ -14,6 +14,7 @@ import {
   fetchChannelPairings,
   fetchChannelTickets,
   fetchUnifiedConnectors,
+  isMessengerAdapterStatus,
   issueChannelTicket,
   type McpConnectorSummary,
   type MessengerAdapterStatus,
@@ -84,7 +85,11 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
         fetchUnifiedConnectors(signal).catch(() => null),
       ]);
       if (signal?.aborted) return;
-      setConnectors(Array.isArray(connectorData.connectors) ? connectorData.connectors : []);
+      setConnectors(
+        Array.isArray(connectorData.connectors)
+          ? connectorData.connectors.filter(isMessengerAdapterStatus)
+          : [],
+      );
       setRecentEvents(Array.isArray(connectorData.recentEvents) ? connectorData.recentEvents : []);
       if (unifiedData) {
         setUnifiedConnectors(Array.isArray(unifiedData.connectors) ? unifiedData.connectors : []);

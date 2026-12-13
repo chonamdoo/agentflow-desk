@@ -133,6 +133,19 @@ export function ConnectorCards({
   };
 
   const handleSave = async (provider: MessengerProvider) => {
+    if (provider === "whatsapp") {
+      if (!draft.accessToken.trim() || !draft.phoneNumberId.trim() || !draft.appSecret.trim()) {
+        setCardError(
+          isKo
+            ? "Access Token, Phone Number ID, App Secret를 모두 입력하세요"
+            : "Access Token, Phone Number ID, and App Secret are required",
+        );
+        return;
+      }
+    } else if (!draft.botToken.trim()) {
+      setCardError(isKo ? "Bot Token을 입력하세요" : "Bot Token is required");
+      return;
+    }
     setCardError(null);
     setBusyProvider(provider);
     try {
@@ -219,15 +232,19 @@ export function ConnectorCards({
                     </h2>
                     <Badge
                       data-testid={`connector-status-${connector.provider}`}
-                      tone={connector.configured ? "done" : "idle"}
-                      icon={connector.configured ? "check" : "idle"}
+                      tone={connector.configured ? (connector.enabled ? "done" : "needs") : "idle"}
+                      icon={connector.configured && connector.enabled ? "check" : "idle"}
                     >
                       {isKo
                         ? connector.configured
-                          ? `연결됨 (${connector.mode})`
+                          ? connector.enabled
+                            ? `연결됨 (${connector.mode})`
+                            : "일시 멈춤"
                           : "미연결"
                         : connector.configured
-                          ? `Connected (${connector.mode})`
+                          ? connector.enabled
+                            ? `Connected (${connector.mode})`
+                            : "Paused"
                           : "Not configured"}
                     </Badge>
                     <span className="rounded-full border border-line px-2 py-0.5 font-mono text-[10px] text-fg3">

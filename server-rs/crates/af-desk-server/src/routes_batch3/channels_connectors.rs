@@ -2,14 +2,15 @@ use std::fmt::Write as _;
 
 use af_desk_db::write::{new_uuid, sha256_lower_hex};
 use af_desk_db::{
-    ConfirmChannelPairingInput, CreateChannelPairingRequestInput, is_valid_connector_id,
+    ConfirmChannelPairingInput, ConnectorRuntimeRecord, CreateChannelPairingRequestInput,
+    is_valid_connector_id,
 };
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, HeaderValue};
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::auth::IngressMode;
 use crate::routes_batch1::{db_error_response, run_db};
@@ -21,9 +22,176 @@ use crate::routes_batch3::connectors_runtime::{
     require_connector_gate_open, resolve_vault, store_connector_secrets,
 };
 use crate::routes_wave0::json_response_opts;
+use crate::vault::ServerVault;
 
 const PAIRING_CODE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const CHANNEL_TOKEN_PREFIX: &str = "cdc_";
+const MESSENGER_PROVIDERS: [&str; 4] = ["telegram", "slack", "discord", "whatsapp"];
+const CHANNEL_WEBHOOK_SIGNATURE_HEADER: &str = "x-agentflow-signature";
+const CHANNEL_WEBHOOK_SIGNATURE_ALGORITHM: &str = "HMAC-SHA256 (timestamp + rawBody)";
+const FLAT_CHANNEL_SECRET_KEYS: [&str; 9] = [
+    "botToken",
+    "webhookSecret",
+    "webhookSecretToken",
+    "signingSecret",
+    "appToken",
+    "publicKeyHex",
+    "accessToken",
+    "appSecret",
+    "verifyToken",
+];
+
+fn default_messenger_mode(provider: &str) -> &'static str {
+    match provider {
+        "slack" | "discord" => "socket",
+        "telegram" => "polling",
+        _ => "webhook",
+    }
+}
+
+fn normalize_messenger_mode(provider: &str, transport_mode: &str) -> &'static str {
+    match transport_mode {
+        "webhook" => "webhook",
+        "polling" => "polling",
+        "socket" => "socket",
+        _ => default_messenger_mode(provider),
+    }
+}
+
+fn has_vault_credentials(vault: &ServerVault, connector_id: &str) -> bool {
+    connectors_runtime::connector_vault_key(connector_id)
+        .ok()
+        .is_some_and(|key| vault.get_secret(&key).is_some())
+}
+
+fn select_messenger_record<'a>(
+    list: &'a [ConnectorRuntimeRecord],
+    vault: &ServerVault,
+    provider: &str,
+) -> Option<&'a ConnectorRuntimeRecord> {
+    list.iter()
+        .find(|rec| rec.id == provider && rec.kind.eq_ignore_ascii_case(provider))
+        .or_else(|| {
+            list.iter().find(|rec| {
+                rec.kind.eq_ignore_ascii_case(provider) && has_vault_credentials(vault, &rec.id)
+            })
+        })
+        .or_else(|| {
+            list.iter()
+                .find(|rec| rec.kind.eq_ignore_ascii_case(provider))
+        })
+}
+
+fn build_messenger_adapter_status(
+    provider: &str,
+    rec: Option<&ConnectorRuntimeRecord>,
+    vault: &ServerVault,
+) -> Value {
+    let webhook_path = format!("/api/channels/connectors/{provider}/webhook");
+    let Some(rec) = rec else {
+        return json!({
+            "provider": provider,
+            "configured": false,
+            "enabled": false,
+            "mode": default_messenger_mode(provider),
+            "webhookPath": webhook_path,
+            "signatureAlgorithm": CHANNEL_WEBHOOK_SIGNATURE_ALGORITHM,
+            "signatureHeader": CHANNEL_WEBHOOK_SIGNATURE_HEADER,
+            "signatureVerified": false,
+            "hasCredentials": false,
+            "credentialFingerprint": Value::Null,
+            "lastInboundAt": Value::Null,
+            "lastOutboundAt": Value::Null,
+            "lastError": Value::Null,
+            "pollingActive": false,
+        });
+    };
+
+    let mut status = hydrate_connector_status(vault, rec);
+    let has_credentials = status
+        .get("hasCredentials")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let configured = has_credentials;
+    let enabled = configured && rec.state != "paused";
+    let mode = normalize_messenger_mode(provider, &rec.transport_mode);
+    if let Some(obj) = status.as_object_mut() {
+        obj.insert("provider".to_string(), Value::String(provider.to_string()));
+        obj.insert("configured".to_string(), Value::Bool(configured));
+        obj.insert("enabled".to_string(), Value::Bool(enabled));
+        obj.insert("mode".to_string(), Value::String(mode.to_string()));
+        obj.insert("webhookPath".to_string(), Value::String(webhook_path));
+        obj.insert(
+            "signatureAlgorithm".to_string(),
+            Value::String(CHANNEL_WEBHOOK_SIGNATURE_ALGORITHM.to_string()),
+        );
+        obj.insert(
+            "signatureHeader".to_string(),
+            Value::String(CHANNEL_WEBHOOK_SIGNATURE_HEADER.to_string()),
+        );
+        obj.insert("signatureVerified".to_string(), Value::Bool(false));
+        obj.insert("pollingActive".to_string(), Value::Bool(false));
+    }
+    status
+}
+
+fn build_channel_connectors_list(
+    list: &[ConnectorRuntimeRecord],
+    vault: &ServerVault,
+) -> Vec<Value> {
+    MESSENGER_PROVIDERS
+        .iter()
+        .map(|provider| {
+            let rec = select_messenger_record(list, vault, provider);
+            build_messenger_adapter_status(provider, rec, vault)
+        })
+        .collect()
+}
+
+fn normalize_channel_connector_upsert_body(provider: &str, body: &mut Value) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    obj.entry("id")
+        .or_insert_with(|| Value::String(provider.to_string()));
+    obj.entry("kind")
+        .or_insert_with(|| Value::String(provider.to_string()));
+    if !MESSENGER_PROVIDERS.contains(&provider) {
+        return;
+    }
+    let missing_transport_mode = match obj.get("transportMode") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.trim().is_empty(),
+        Some(_) => false,
+    };
+    if missing_transport_mode
+        && let Some(mode_str) = obj
+            .remove("mode")
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+    {
+        obj.insert("transportMode".to_string(), Value::String(mode_str));
+    }
+    let missing_secrets = matches!(obj.get("secrets"), None | Some(Value::Null));
+    if missing_secrets {
+        let mut secrets_map = Map::new();
+        for key in FLAT_CHANNEL_SECRET_KEYS {
+            if let Some(val) = obj.remove(key)
+                && let Some(trimmed) = val.as_str().map(str::trim).filter(|s| !s.is_empty())
+            {
+                secrets_map.insert(key.to_string(), Value::String(trimmed.to_string()));
+            }
+        }
+        if let Some(tg_secret) = secrets_map.get("webhookSecretToken").cloned() {
+            secrets_map
+                .entry("webhookSecret".to_string())
+                .or_insert(tg_secret);
+        }
+        if !secrets_map.is_empty() {
+            obj.insert("secrets".to_string(), Value::Object(secrets_map));
+        }
+    }
+}
 
 fn generate_confirmation_code() -> Result<String, &'static str> {
     let mut raw = [0u8; 8];
@@ -170,13 +338,10 @@ async fn handle_channels(
             let res = run_db(ctx.db, |db| db.list_connectors_rich()).await;
             return Some(match res {
                 Ok(list) => {
-                    let hydrated: Vec<Value> = list
-                        .iter()
-                        .map(|rec| hydrate_connector_status(&vault, rec))
-                        .collect();
+                    let adapters = build_channel_connectors_list(&list, &vault);
                     json_response_opts(
                         StatusCode::OK,
-                        &json!({ "connectors": hydrated, "recentEvents": [] }),
+                        &json!({ "connectors": adapters, "recentEvents": [] }),
                         ctx.csp_host,
                         ctx.skip_csp,
                     )
@@ -458,12 +623,13 @@ async fn handle_channels(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            if let Some(obj) = body.as_object_mut() {
-                obj.entry("id")
-                    .or_insert_with(|| Value::String(provider.clone()));
-                obj.entry("kind").or_insert_with(|| Value::String(provider));
-            }
-            return Some(upsert_connector_with_vault(body, StatusCode::OK, ctx).await);
+            normalize_channel_connector_upsert_body(&provider, &mut body);
+            let channel_provider = MESSENGER_PROVIDERS
+                .contains(&provider.as_str())
+                .then_some(provider.as_str());
+            return Some(
+                upsert_connector_with_vault(body, StatusCode::OK, channel_provider, ctx).await,
+            );
         }
         if action.is_none() && *method == Method::DELETE {
             if let Err((st, code, msg)) = require_local_pairing_ingress(
@@ -492,12 +658,29 @@ async fn handle_channels(
                     if deleted {
                         delete_connector_secrets(&vault, &provider);
                     }
-                    json_response_opts(
-                        StatusCode::OK,
-                        &json!({ "ok": deleted }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    )
+                    if MESSENGER_PROVIDERS.contains(&provider.as_str()) {
+                        let remaining = run_db(ctx.db, |db| db.list_connectors_rich()).await;
+                        let adapter = match remaining {
+                            Ok(list) => {
+                                let rec = select_messenger_record(&list, &vault, &provider);
+                                build_messenger_adapter_status(&provider, rec, &vault)
+                            }
+                            Err(_) => build_messenger_adapter_status(&provider, None, &vault),
+                        };
+                        json_response_opts(
+                            StatusCode::OK,
+                            &json!({ "ok": deleted, "connector": adapter }),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        )
+                    } else {
+                        json_response_opts(
+                            StatusCode::OK,
+                            &json!({ "ok": deleted }),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        )
+                    }
                 }
                 Err(err) => db_error_response(err, &b1),
             });
@@ -526,6 +709,7 @@ const CONNECTOR_SSRF_KEYS: &[&str] = &[
 async fn upsert_connector_with_vault(
     mut body: Value,
     ok_status: StatusCode,
+    channel_provider: Option<&str>,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
@@ -600,7 +784,10 @@ async fn upsert_connector_with_vault(
 
     match res {
         Ok(rec) => {
-            let status_json = hydrate_connector_status(&vault, &rec);
+            let status_json = match channel_provider {
+                Some(provider) => build_messenger_adapter_status(provider, Some(&rec), &vault),
+                None => hydrate_connector_status(&vault, &rec),
+            };
             let mut envelope = json!({
                 "connector": status_json,
                 "id": rec.id,
@@ -683,7 +870,7 @@ async fn handle_connectors(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            return Some(upsert_connector_with_vault(body, StatusCode::CREATED, ctx).await);
+            return Some(upsert_connector_with_vault(body, StatusCode::CREATED, None, ctx).await);
         }
     }
 
@@ -955,5 +1142,72 @@ mod tests {
             assert_eq!(st, StatusCode::FORBIDDEN);
             assert_eq!(code, "local_confirmation_required");
         }
+    }
+
+    #[test]
+    fn channel_connectors_list_always_emits_four_honest_messenger_adapters() {
+        let vault = ServerVault::new_for_runtime(None);
+        let adapters = build_channel_connectors_list(&[], &vault);
+        assert_eq!(adapters.len(), 4);
+        let expected = [
+            ("telegram", "polling"),
+            ("slack", "socket"),
+            ("discord", "socket"),
+            ("whatsapp", "webhook"),
+        ];
+        for (item, (provider, mode)) in adapters.iter().zip(expected) {
+            assert_eq!(item["provider"], provider);
+            assert_eq!(item["configured"], false);
+            assert_eq!(item["enabled"], false);
+            assert_eq!(item["hasCredentials"], false);
+            assert_eq!(item["signatureVerified"], false);
+            assert_eq!(item["pollingActive"], false);
+            assert_eq!(item["mode"], mode);
+            assert_eq!(
+                item["webhookPath"],
+                format!("/api/channels/connectors/{provider}/webhook")
+            );
+            assert_eq!(item["signatureHeader"], CHANNEL_WEBHOOK_SIGNATURE_HEADER);
+            assert_eq!(
+                item["signatureAlgorithm"],
+                CHANNEL_WEBHOOK_SIGNATURE_ALGORITHM
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_channel_upsert_body_maps_flat_messenger_fields_without_breaking_structured_input()
+    {
+        let mut flat = json!({
+            "botToken": "123456:synthetic-token",
+            "mode": "polling",
+            "webhookSecretToken": "whsec_tg_synthetic"
+        });
+        normalize_channel_connector_upsert_body("telegram", &mut flat);
+        assert_eq!(flat["id"], "telegram");
+        assert_eq!(flat["kind"], "telegram");
+        assert_eq!(flat["transportMode"], "polling");
+        assert!(flat.get("mode").is_none());
+        assert!(flat.get("botToken").is_none());
+        assert!(flat.get("webhookSecretToken").is_none());
+        assert_eq!(flat["secrets"]["botToken"], "123456:synthetic-token");
+        assert_eq!(flat["secrets"]["webhookSecretToken"], "whsec_tg_synthetic");
+        assert_eq!(flat["secrets"]["webhookSecret"], "whsec_tg_synthetic");
+
+        let mut structured = json!({
+            "label": "Slack Structured",
+            "transportMode": "webhook",
+            "secrets": { "botToken": "xoxb-structured" }
+        });
+        normalize_channel_connector_upsert_body("slack", &mut structured);
+        assert_eq!(structured["id"], "slack");
+        assert_eq!(structured["kind"], "slack");
+        assert_eq!(structured["transportMode"], "webhook");
+        assert_eq!(structured["secrets"]["botToken"], "xoxb-structured");
+
+        let mut pause_only = json!({ "label": "Slack Paused", "state": "paused" });
+        normalize_channel_connector_upsert_body("slack", &mut pause_only);
+        assert!(pause_only.get("secrets").is_none());
+        assert_eq!(pause_only["state"], "paused");
     }
 }

@@ -4145,3 +4145,173 @@ async fn c16_r3_estop_lock_race_failure_classification_unbound_policy_and_webhoo
 
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn channels_connectors_messenger_adapter_contract_e2e() {
+    let data_root = temp_data_dir("channels-connectors-contract");
+    let h = Harness::start_with_dir(data_root.clone(), true).await;
+    let p = h.port();
+
+    let (st, _, initial) = req_json(p, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{initial}");
+    let initial_list = initial["connectors"].as_array().expect("connectors array");
+    assert_eq!(initial_list.len(), 4, "{initial}");
+    let expected_defaults = [
+        ("telegram", "polling"),
+        ("slack", "socket"),
+        ("discord", "socket"),
+        ("whatsapp", "webhook"),
+    ];
+    for (entry, (provider, mode)) in initial_list.iter().zip(expected_defaults) {
+        assert_eq!(entry["provider"], provider, "{entry}");
+        assert_eq!(entry["configured"], false, "{entry}");
+        assert_eq!(entry["enabled"], false, "{entry}");
+        assert_eq!(entry["hasCredentials"], false, "{entry}");
+        assert_eq!(entry["signatureVerified"], false, "{entry}");
+        assert_eq!(entry["pollingActive"], false, "{entry}");
+        assert_eq!(entry["mode"], mode, "{entry}");
+        assert_eq!(
+            entry["webhookPath"],
+            format!("/api/channels/connectors/{provider}/webhook"),
+            "{entry}"
+        );
+        assert_eq!(entry["signatureHeader"], "x-agentflow-signature", "{entry}");
+        assert!(
+            entry["signatureAlgorithm"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "{entry}"
+        );
+    }
+
+    let (st, _, put_tg) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({
+            "botToken": "123456789:synthetic-e2e-telegram-token",
+            "mode": "polling",
+            "webhookSecretToken": "whsec_telegram_e2e_secret_0001",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{put_tg}");
+    assert_eq!(put_tg["connector"]["provider"], "telegram");
+    assert_eq!(put_tg["connector"]["configured"], true);
+    assert_eq!(put_tg["connector"]["enabled"], true);
+    assert_eq!(put_tg["connector"]["hasCredentials"], true);
+    assert_eq!(put_tg["connector"]["mode"], "polling");
+    assert!(
+        put_tg["connector"]["credentialFingerprint"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{put_tg}"
+    );
+    let raw_put_tg = put_tg.to_string();
+    assert!(!raw_put_tg.contains("synthetic-e2e-telegram-token"));
+    assert!(!raw_put_tg.contains("whsec_telegram_e2e_secret_0001"));
+
+    let (st, _, after_tg) = req_json(p, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{after_tg}");
+    let after_tg_list = after_tg["connectors"].as_array().expect("connectors array");
+    assert_eq!(after_tg_list.len(), 4);
+    assert_eq!(after_tg_list[0]["provider"], "telegram");
+    assert_eq!(after_tg_list[0]["configured"], true);
+    assert_eq!(after_tg_list[0]["enabled"], true);
+    assert_eq!(after_tg_list[0]["hasCredentials"], true);
+    assert_eq!(after_tg_list[0]["signatureVerified"], false);
+    assert_eq!(after_tg_list[0]["pollingActive"], false);
+    for other in &after_tg_list[1..] {
+        assert_eq!(other["configured"], false, "{other}");
+        assert_eq!(other["enabled"], false, "{other}");
+    }
+
+    let (st, _, paused_tg) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({ "state": "paused" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{paused_tg}");
+    assert_eq!(paused_tg["connector"]["provider"], "telegram");
+    assert_eq!(paused_tg["connector"]["configured"], true);
+    assert_eq!(paused_tg["connector"]["enabled"], false);
+    assert_eq!(paused_tg["connector"]["hasCredentials"], true);
+
+    let (st, _, gmail_created) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "gmail-ops",
+            "kind": "gmail",
+            "label": "Gmail Ops",
+            "transportMode": "oauth_polling",
+            "secrets": { "accessToken": "ya29-synthetic-gmail" },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{gmail_created}");
+
+    let (st, _, slack_custom) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-team-ops",
+            "kind": "slack",
+            "label": "Slack Team Ops",
+            "transportMode": "webhook",
+            "secrets": { "botToken": "xoxb-synthetic-team" },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{slack_custom}");
+
+    let (st, _, with_unified) = req_json(p, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{with_unified}");
+    let with_unified_list = with_unified["connectors"]
+        .as_array()
+        .expect("connectors array");
+    assert_eq!(with_unified_list.len(), 4, "{with_unified}");
+    assert_eq!(with_unified_list[1]["provider"], "slack");
+    assert_eq!(with_unified_list[1]["id"], "slack-team-ops");
+    assert_eq!(with_unified_list[1]["configured"], true);
+    assert_eq!(with_unified_list[1]["enabled"], true);
+    assert_eq!(with_unified_list[1]["mode"], "webhook");
+    assert!(
+        with_unified_list
+            .iter()
+            .all(|entry| entry["provider"] != "gmail"),
+        "{with_unified}"
+    );
+
+    let (st, _, del_tg) = req_json(p, "DELETE", "/api/channels/connectors/telegram", None).await;
+    assert_eq!(st, StatusCode::OK, "{del_tg}");
+    assert_eq!(del_tg["ok"], true);
+    assert_eq!(del_tg["connector"]["provider"], "telegram");
+    assert_eq!(del_tg["connector"]["configured"], false);
+    assert_eq!(del_tg["connector"]["enabled"], false);
+    assert_eq!(del_tg["connector"]["hasCredentials"], false);
+
+    h.shutdown().await;
+
+    let h2 = Harness::start_with_dir(data_root, false).await;
+    let p2 = h2.port();
+    let (st, _, after_restart) = req_json(p2, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{after_restart}");
+    let restart_list = after_restart["connectors"]
+        .as_array()
+        .expect("connectors array");
+    assert_eq!(restart_list.len(), 4);
+    for entry in restart_list {
+        assert_eq!(entry["configured"], false, "{entry}");
+        assert_eq!(entry["enabled"], false, "{entry}");
+        assert_eq!(entry["hasCredentials"], false, "{entry}");
+    }
+
+    h2.shutdown().await;
+}

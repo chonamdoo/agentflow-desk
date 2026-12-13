@@ -345,4 +345,81 @@ describe("ChannelsPage Web UI", () => {
     fireEvent.click(screen.getByTestId("inbound-test-run-btn"));
     expect((await screen.findByTestId("inbound-test-verdict")).textContent).toBe("Would Allow");
   });
+
+  it("renders honest unconfigured and paused adapter states and ignores malformed entries without fabricating cards", async () => {
+    const fetchMock = vi.fn(async (rawUrl: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof rawUrl === "string" ? rawUrl : rawUrl instanceof URL ? rawUrl.href : rawUrl.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/api/channels/connectors") && method === "GET") {
+        return jsonResponse({
+          connectors: [
+            {
+              provider: "telegram",
+              configured: false,
+              enabled: false,
+              mode: "polling",
+              webhookPath: "/api/channels/connectors/telegram/webhook",
+              signatureAlgorithm: "HMAC-SHA256 (timestamp + rawBody)",
+              signatureHeader: "x-agentflow-signature",
+              signatureVerified: false,
+              hasCredentials: false,
+              credentialFingerprint: null,
+              lastInboundAt: null,
+              lastOutboundAt: null,
+              lastError: null,
+              pollingActive: false,
+            },
+            {
+              provider: "slack",
+              configured: true,
+              enabled: false,
+              mode: "socket",
+              webhookPath: "/api/channels/connectors/slack/webhook",
+              signatureAlgorithm: "HMAC-SHA256 (timestamp + rawBody)",
+              signatureHeader: "x-agentflow-signature",
+              signatureVerified: false,
+              hasCredentials: true,
+              credentialFingerprint: "abc123def456",
+              lastInboundAt: null,
+              lastOutboundAt: null,
+              lastError: null,
+              pollingActive: false,
+            },
+            {
+              id: "legacy-row-without-provider",
+              kind: "gmail",
+              state: "disconnected",
+            },
+          ],
+          recentEvents: [],
+        });
+      }
+      if (url.endsWith("/api/channels/pairings") && method === "GET") {
+        return jsonResponse({ pairings: [], pending: [] });
+      }
+      if (url.endsWith("/api/channels/tickets") && method === "GET") {
+        return jsonResponse({ tickets: [] });
+      }
+      if (url.endsWith("/api/connectors") && method === "GET") {
+        return jsonResponse({
+          connectors: [],
+          gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+          mcpConnectors: [],
+          oauthConfiguredProviders: [],
+        });
+      }
+      return jsonResponse({ error: { message: `Unhandled ${method} ${url}` } }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithClient(<ChannelsPage />);
+
+    expect(await screen.findByTestId("connector-card-telegram")).toBeTruthy();
+    expect(screen.getByTestId("connector-status-telegram").textContent).toContain("Not configured");
+    expect(screen.getByTestId("connector-card-slack")).toBeTruthy();
+    expect(screen.getByTestId("connector-status-slack").textContent).toContain("Paused");
+    expect(screen.queryByTestId("connector-card-undefined")).toBeNull();
+    expect(screen.queryByTestId("connector-card-discord")).toBeNull();
+  });
 });

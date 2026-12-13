@@ -11,12 +11,37 @@ export const CHANNEL_SCOPES: readonly ChannelScope[] = [
   "run:abort",
 ];
 
+export const MESSENGER_PROVIDERS: readonly MessengerProvider[] = [
+  "telegram",
+  "slack",
+  "discord",
+  "whatsapp",
+];
+
 export const MESSENGER_PROVIDER_LABELS: Readonly<Record<MessengerProvider, string>> = {
   telegram: "Telegram",
   slack: "Slack",
   discord: "Discord",
   whatsapp: "WhatsApp",
 };
+
+export function isMessengerProvider(value: unknown): value is MessengerProvider {
+  return typeof value === "string" && (MESSENGER_PROVIDERS as readonly string[]).includes(value);
+}
+
+export function isMessengerAdapterStatus(value: unknown): value is MessengerAdapterStatus {
+  if (!value || typeof value !== "object") return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    isMessengerProvider(rec.provider) &&
+    typeof rec.configured === "boolean" &&
+    typeof rec.enabled === "boolean" &&
+    (rec.mode === "webhook" || rec.mode === "polling" || rec.mode === "socket") &&
+    typeof rec.webhookPath === "string" &&
+    typeof rec.signatureAlgorithm === "string" &&
+    typeof rec.signatureHeader === "string"
+  );
+}
 
 export interface MessengerAdapterStatus {
   readonly provider: MessengerProvider;
