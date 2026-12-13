@@ -469,4 +469,49 @@ class AndroidE2eDefectFixesTest {
         composeRule.onAllNodesWithText("v0.1.0").assertCountEquals(0)
         composeRule.onNodeWithText("코드가 같습니다").assertIsDisplayed()
     }
+
+    @Test
+    fun offlineProjectSessionRetryInvokesCoordinatedRefreshCallback() {
+        val offlineEmptyState = ProjectSessionUiState(
+            sessionId = "s-1",
+            projectName = "Alpha Mobile E2E",
+            session = ProjectSessionSummary(
+                sessionId = "s-1",
+                projectId = "p-1",
+                title = "Android E2E Session",
+                status = "idle",
+            ),
+            errorMessage = "Failed to connect to /10.0.2.2:19122",
+            isConnectionLost = true,
+        )
+        var homeRetried = 0
+        var sessionRetried = 0
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(360.dp).height(740.dp)) {
+                    ProjectSessionScreen(
+                        state = offlineEmptyState,
+                        scope = MobileScope.MOBILE_READONLY.wire,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        isOffline = true,
+                        onEditInput = {},
+                        onSendMessage = {},
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        onRetry = {
+                            homeRetried += 1
+                            sessionRetried += 1
+                        },
+                        onBack = {},
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithText("다시 시도").assertIsDisplayed().performClick()
+        assertEquals(1, homeRetried)
+        assertEquals(1, sessionRetried)
+    }
 }

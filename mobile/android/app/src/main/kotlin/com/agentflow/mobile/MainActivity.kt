@@ -12,7 +12,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -78,10 +77,6 @@ class MainActivity : FragmentActivity() {
             DisposableEffect(darkTheme, view) {
                 applyEdgeToEdgeAppearance(darkTheme, view)
                 onDispose {}
-            }
-            SideEffect {
-                lastDarkTheme = darkTheme
-                syncSystemBarAppearance(window, view, darkTheme)
             }
             AgentFlowTheme(darkTheme = darkTheme) {
                 AgentFlowAppShell(

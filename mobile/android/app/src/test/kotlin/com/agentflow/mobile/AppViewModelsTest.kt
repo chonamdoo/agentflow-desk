@@ -54,12 +54,15 @@ import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
+import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
 import com.agentflow.mobile.domain.usecase.LoadHomeDashboardUseCase
 import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
 import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
 import com.agentflow.mobile.ui.screens.QrScanDebouncer
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
+import com.agentflow.mobile.viewmodel.ConnectionViewModel
 import com.agentflow.mobile.viewmodel.HomeViewModel
+import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -825,6 +828,116 @@ class AppViewModelsTest {
             assertEquals("p-b", vm.state.value.selectedProjectId)
         } finally {
             vmNormal.setVisible(false)
+            vm.setVisible(false)
+            runCurrent()
+        }
+    }
+
+    @Test
+    fun connectionViewModelPreviewCancelsStaleResponseAndGuardsAgainstOverwrite() = runTest(mainDispatcher) {
+        val qr1Deferred = CompletableDeferred<HostPreview>()
+        val qr2Deferred = CompletableDeferred<HostPreview>()
+        val requestedUrls = mutableListOf<String>()
+        val repo = object : HostConnectionRepository {
+            override val profiles = MutableStateFlow(emptyList<HostProfile>())
+            override val activeProfile = MutableStateFlow<HostProfile?>(null)
+            override val vpnState = MutableStateFlow(VpnTransportState())
+            override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) = Unit
+            override suspend fun switchActiveHost(profileId: String): HostProfile? = null
+            override suspend fun removeProfile(profileId: String) = Unit
+            override suspend fun pairFromPayload(payload: PairingPayload, deviceLabel: String) =
+                Result.failure<HostProfile>(UnsupportedOperationException())
+            override suspend fun probeHost(baseUrl: String, bearerToken: String?) = HostProbeResult(reachable = true)
+            override suspend fun activeBearerToken(): String? = null
+            override suspend fun signOutActiveDevice() = Result.success(Unit)
+            override suspend fun previewHost(baseUrl: String): HostPreview {
+                requestedUrls += baseUrl
+                return when (baseUrl) {
+                    "http://10.0.2.2:19121" -> qr1Deferred.await()
+                    else -> qr2Deferred.await()
+                }
+            }
+        }
+        val vm = ConnectionViewModel(repo, ConnectRemoteHostUseCase(repo))
+        val qr1 = "agentflow://pair?host=http%3A%2F%2F10.0.2.2%3A19121&code=afp_one_0123456789abcdef&env=env-1&version=0.1.0&scope=mobile%3Astandard"
+        val qr2 = "agentflow://pair?host=http%3A%2F%2F10.0.2.2%3A19122&code=afp_two_0123456789abcdef&env=env-2&version=0.1.0&scope=mobile%3Astandard"
+
+        vm.stagePairingPayload(qr1)
+        runCurrent()
+        assertEquals(listOf("http://10.0.2.2:19121"), requestedUrls)
+
+        vm.stagePairingPayload(qr2)
+        runCurrent()
+        assertEquals(listOf("http://10.0.2.2:19121", "http://10.0.2.2:19122"), requestedUrls)
+
+        qr2Deferred.complete(HostPreview(environmentId = "env-2", serverVersion = "0.7.14"))
+        runCurrent()
+        assertEquals("0.7.14", vm.state.value.hostPreview?.serverVersion)
+        assertEquals("env-2", vm.state.value.hostPreview?.environmentId)
+
+        qr1Deferred.complete(HostPreview(environmentId = "env-1", serverVersion = "0.7.10"))
+        runCurrent()
+        assertEquals("0.7.14", vm.state.value.hostPreview?.serverVersion)
+        assertEquals("env-2", vm.state.value.hostPreview?.environmentId)
+
+        vm.restartPairing()
+        runCurrent()
+        assertEquals(null, vm.state.value.hostPreview)
+    }
+
+    @Test
+    fun briefingViewModelMarksConnectionLostWhenResolveSessionFailsWithIoError() = runTest(mainDispatcher) {
+        var shouldFail = true
+        val repo = object : QuickInstructionRepository {
+            override suspend fun resolveSession(): Result<ProjectSessionSummary> =
+                if (shouldFail) {
+                    Result.failure(IOException("Failed to connect to /10.0.2.2:19122"))
+                } else {
+                    Result.success(
+                        ProjectSessionSummary(
+                            sessionId = "orch-1",
+                            projectId = "home",
+                            title = "홈 대화",
+                            status = "idle",
+                        ),
+                    )
+                }
+
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
+                Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary(
+                            sessionId = sessionId,
+                            projectId = "home",
+                            title = "홈 대화",
+                            status = "idle",
+                        ),
+                        messages = emptyList<ProjectSessionMessage>().toImmutableList(),
+                    ),
+                )
+
+            override suspend fun send(
+                sessionId: String?,
+                text: String,
+                selection: ChatModelOption?,
+            ): Result<HomeInstructionReceipt> = Result.success(HomeInstructionReceipt(status = "running", sessionId = sessionId))
+        }
+        val vm = BriefingViewModel(repo)
+        try {
+            vm.setVisible(true)
+            vm.syncSession(connected = true, snapshotSessionId = null)
+            runCurrent()
+
+            assertTrue(vm.state.value.resultIsError)
+            assertTrue(vm.state.value.connectionLost)
+
+            shouldFail = false
+            vm.refresh()
+            runCurrent()
+
+            assertFalse(vm.state.value.connectionLost)
+            assertFalse(vm.state.value.resultIsError)
+        } finally {
             vm.setVisible(false)
             runCurrent()
         }

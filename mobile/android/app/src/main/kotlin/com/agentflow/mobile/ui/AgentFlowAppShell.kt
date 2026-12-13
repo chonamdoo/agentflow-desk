@@ -677,6 +677,11 @@ fun AgentFlowAppShell(
                     val sessionOffline = homeState.isHostOffline ||
                         projectSessionState.isConnectionLost ||
                         (!homeState.authExpired && HomeBriefingHelpers.isConnectivityError(projectSessionState.errorMessage))
+                    LaunchedEffect(projectSessionState.isConnectionLost) {
+                        if (!projectSessionState.isConnectionLost && homeState.isHostOffline) {
+                            homeViewModel.refresh()
+                        }
+                    }
                     ProjectSessionScreen(
                         state = projectSessionState,
                         scope = if (allowEdit && sessionSynced) actionScope else MobileScope.MOBILE_READONLY.wire,
@@ -694,7 +699,10 @@ fun AgentFlowAppShell(
                         onInterrupt = projectSessionViewModel::interruptTurn,
                         onLoadModels = projectSessionViewModel::loadModels,
                         onSelectModel = projectSessionViewModel::selectModel,
-                        onRetry = projectSessionViewModel::refresh,
+                        onRetry = {
+                            homeViewModel.refresh()
+                            projectSessionViewModel.refresh()
+                        },
                         onBack = ::pop,
                     )
                 }

@@ -397,6 +397,7 @@ class ProjectSessionViewModel internal constructor(
                             turnStartedAtEpochMs = clockMs(),
                             scrollToLatestSignal = latest.scrollToLatestSignal + 1,
                             errorMessage = null,
+                            isConnectionLost = false,
                         )
                         if (visibleSessionId == sentSessionId) {
                             expectActivePollsRemaining = POST_SEND_EXPECT_ACTIVE_POLLS
@@ -414,10 +415,12 @@ class ProjectSessionViewModel internal constructor(
                     if (latest.sessionId == sentSessionId && activeSendId == sendId) {
                         activeSendId = null
                         val msg = error.message ?: "메시지를 보내지 못했습니다"
+                        val offlineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
                         mutableState.value = latest.copy(
                             isSending = false,
                             sendingAttachmentCount = 0,
                             errorMessage = msg,
+                            isConnectionLost = offlineError,
                         )
                         effectChannel.trySend(msg)
                     }

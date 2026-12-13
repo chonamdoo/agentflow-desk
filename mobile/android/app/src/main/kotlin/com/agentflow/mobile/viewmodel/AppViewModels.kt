@@ -1488,6 +1488,7 @@ class ConnectionViewModel @Inject constructor(
     val effects: Flow<ConnectionUiEffect> = effectChannel.receiveAsFlow()
 
     private var lastAutoProbedHostUrl: String? = null
+    private var previewJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -1516,13 +1517,20 @@ class ConnectionViewModel @Inject constructor(
         mutableState.value = reduction.state
         reduction.effects.forEach { effectChannel.trySend(it) }
         val url = reduction.state.pendingPairingConfirmation?.payload?.primaryBaseUrl
+        if (url == null) {
+            previewJob?.cancel()
+            previewJob = null
+            return
+        }
         val shouldLoadPreview = intent !is ConnectionUiIntent.HostPreviewLoaded &&
-            url != null &&
-            (url != previousUrl || reduction.state.hostPreview == null)
+            (url != previousUrl || intent is ConnectionUiIntent.IncomingPairingDeepLink)
         if (shouldLoadPreview) {
-            viewModelScope.launch {
+            previewJob?.cancel()
+            previewJob = viewModelScope.launch {
                 val preview = hostRepository.previewHost(url)
-                dispatch(ConnectionUiIntent.HostPreviewLoaded(preview))
+                if (mutableState.value.pendingPairingConfirmation?.payload?.primaryBaseUrl == url) {
+                    dispatch(ConnectionUiIntent.HostPreviewLoaded(preview))
+                }
             }
         }
     }
@@ -2237,10 +2245,13 @@ class BriefingViewModel internal constructor(
                     loadSessionInternal(session.sessionId, forcePoll = session.isActiveTurn)
                 }
                 .onFailure { error ->
+                    if (error is kotlinx.coroutines.CancellationException) throw error
                     if (!isVisible || !isConnected) return@onFailure
+                    val isOfflineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
                     mutableState.value = BriefingReducer.failed(
                         mutableState.value,
                         error.message ?: "홈 대화를 불러오지 못했습니다",
+                        connectionLost = isOfflineError,
                     )
                 }
         }
