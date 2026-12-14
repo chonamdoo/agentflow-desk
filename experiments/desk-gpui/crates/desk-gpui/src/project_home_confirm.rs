@@ -82,7 +82,11 @@ pub fn build_home_target_summary(
                 project_id: project_id.to_string(),
                 stale_epoch,
             },
-            recipient_label: project_name.to_string(),
+            recipient_label: if stale_epoch {
+                format!("다시 선택하세요 · {project_name}")
+            } else {
+                project_name.to_string()
+            },
             audience_label: format!("{project_name} 프로젝트 대화"),
             replier_label: "답장: 프로젝트 담당자".to_string(),
             scope_note: if stale_epoch {
@@ -269,17 +273,18 @@ pub fn evaluate_pre_send_readiness(
     PreSendReadiness::Ready
 }
 
-pub type PreSendWindowAction = Arc<dyn Fn(&mut Window, &mut App)>;
+pub(crate) type PreSendWindowAction = Arc<dyn Fn(&mut Window, &mut App)>;
 
-pub struct PreSendBarCallbacks {
+pub(crate) struct PreSendBarCallbacks {
     pub on_change_target: Option<PreSendWindowAction>,
     pub on_clear_target: Option<PreSendWindowAction>,
+    pub on_add_project: Option<PreSendWindowAction>,
     pub on_toggle_evidence_panel: Option<PreSendWindowAction>,
     pub on_apply_suggestion: Option<PreSendWindowAction>,
     pub on_dismiss_suggestion: Option<PreSendWindowAction>,
 }
 
-pub fn render_pre_send_target_bar(
+pub(crate) fn render_pre_send_target_bar(
     summary: &PreSendTargetSummary,
     readiness: PreSendReadiness,
     suggestion: Option<&TargetSuggestion>,
@@ -371,6 +376,13 @@ pub fn render_pre_send_target_bar(
         badges_row = badges_row.child(
             render_secondary_button("pre-send-clear-target", "대상 해제", palette)
                 .on_click(move |_, window, cx| on_clear(window, cx)),
+        );
+    }
+
+    if let Some(on_add_project) = callbacks.on_add_project {
+        badges_row = badges_row.child(
+            render_secondary_button("home-add-project", "프로젝트 추가", palette)
+                .on_click(move |_, window, cx| on_add_project(window, cx)),
         );
     }
 
@@ -604,6 +616,7 @@ mod tests {
         );
 
         let stale = build_home_target_summary(Some(("p1", "새 작업 공간", true)));
+        assert_eq!(stale.recipient_label, "다시 선택하세요 · 새 작업 공간");
         assert!(stale.can_clear_target);
         assert_eq!(
             evaluate_pre_send_readiness(true, true, false, &stale),

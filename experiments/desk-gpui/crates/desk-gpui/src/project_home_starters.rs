@@ -6,6 +6,9 @@ use gpui::{
     ParentElement, SharedString, Styled, Window, div, prelude::*, px, rgb, rgba,
 };
 
+#[cfg(feature = "test-support")]
+pub use crate::composer::{ComposerAttachment, ComposerAttachmentKind, ComposerBuffer};
+#[cfg(not(feature = "test-support"))]
 use crate::composer::{ComposerAttachment, ComposerBuffer};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
@@ -52,7 +55,7 @@ pub enum StarterAction {
 pub struct StarterCardSpec {
     pub id: &'static str,
     pub title: &'static str,
-    pub icon: IconName,
+    pub(crate) icon: IconName,
     pub action: StarterAction,
 }
 
@@ -120,8 +123,26 @@ pub fn project_neutral_starter_cards() -> &'static [StarterCardSpec; 3] {
 pub enum DraftTargetKey {
     Home,
     Project(String),
+    Session(String),
     Bot(String),
     Room(String),
+}
+
+pub fn resolve_project_thread_target(
+    project_id: Option<&str>,
+    active_session_id: Option<&str>,
+    orchestrator_session_id: Option<&str>,
+    new_task_draft_mode: bool,
+) -> DraftTargetKey {
+    if !new_task_draft_mode
+        && let Some(sid) = active_session_id
+        && orchestrator_session_id != Some(sid)
+    {
+        return DraftTargetKey::Session(sid.to_string());
+    }
+    project_id
+        .map(|pid| DraftTargetKey::Project(pid.to_string()))
+        .unwrap_or(DraftTargetKey::Home)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,15 +152,64 @@ pub struct IsolatedComposerDraft {
     pub attachments: Vec<ComposerAttachment>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct IsolatedDraftStore {
     drafts: HashMap<DraftTargetKey, IsolatedComposerDraft>,
     active_target: Option<DraftTargetKey>,
 }
 
+impl Default for IsolatedDraftStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl IsolatedDraftStore {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_active_target(DraftTargetKey::Home)
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            drafts: HashMap::new(),
+            active_target: None,
+        }
+    }
+
+    pub fn with_active_target(target: DraftTargetKey) -> Self {
+        Self {
+            drafts: HashMap::new(),
+            active_target: Some(target),
+        }
+    }
+
+    pub fn active_target(&self) -> Option<&DraftTargetKey> {
+        self.active_target.as_ref()
+    }
+
+    pub fn adopt_prefilled_target(&mut self, next: DraftTargetKey) {
+        self.drafts.remove(&next);
+        self.active_target = Some(next);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn prepare_prefill_target(
+        &mut self,
+        next: DraftTargetKey,
+        composer: &ComposerBuffer,
+        attachments: &[ComposerAttachment],
+    ) -> bool {
+        if composer.is_composing() {
+            return false;
+        }
+        if let Some(prev) = self.active_target.take()
+            && prev != next
+        {
+            self.save_current(prev, composer, attachments);
+        }
+        self.drafts.remove(&next);
+        self.active_target = Some(next);
+        true
     }
 
     pub fn save_current(
@@ -201,13 +271,42 @@ impl IsolatedDraftStore {
     }
 }
 
+pub fn attachment_fingerprints(attachments: &[ComposerAttachment]) -> Vec<String> {
+    attachments
+        .iter()
+        .map(|att| {
+            format!(
+                "{}:{}:{}",
+                att.path.display(),
+                att.size_bytes,
+                att.media_type
+            )
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftUndoSnapshot {
     pub target: DraftTargetKey,
     pub previous_text: String,
     pub previous_cursor_utf8: usize,
     pub previous_attachment_count: usize,
+    pub applied_text: String,
+    pub applied_attachment_ids: Vec<String>,
     pub applied_starter_title: &'static str,
+}
+
+impl DraftUndoSnapshot {
+    pub fn matches_current_draft(
+        &self,
+        target: &DraftTargetKey,
+        composer_text: &str,
+        attachments: &[ComposerAttachment],
+    ) -> bool {
+        &self.target == target
+            && composer_text == self.applied_text
+            && attachment_fingerprints(attachments) == self.applied_attachment_ids
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +317,10 @@ pub struct PendingStarterPrompt {
     pub existing_draft_preview: String,
     pub existing_text_empty: bool,
     pub attachment_count: usize,
+}
+
+pub fn should_show_append_action(pending: &PendingStarterPrompt) -> bool {
+    !pending.existing_text_empty
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +335,15 @@ pub enum StarterTapOutcome {
 pub enum StarterResolutionMode {
     Append,
     Overwrite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarterModalResolveOutcome {
+    NoPending,
+    Cancelled,
+    DiscardedTargetMismatch,
+    KeptOpenForImeComposition,
+    Applied,
 }
 
 pub fn format_draft_preview(text: &str, max_chars: usize) -> String {
@@ -275,13 +387,13 @@ pub fn handle_starter_tap(
     attachments: &[ComposerAttachment],
     undo_slot: &mut Option<DraftUndoSnapshot>,
 ) -> StarterTapOutcome {
+    if composer.is_composing() {
+        return StarterTapOutcome::BlockedByImeComposition;
+    }
     let prompt = match starter.action {
         StarterAction::OpenProjectResumePicker => return StarterTapOutcome::OpenProjectPicker,
         StarterAction::FillDraft { prompt } => prompt,
     };
-    if composer.is_composing() {
-        return StarterTapOutcome::BlockedByImeComposition;
-    }
     let existing = composer.text();
     if !existing.is_empty() || !attachments.is_empty() {
         return StarterTapOutcome::NeedsProtectionConfirm(PendingStarterPrompt {
@@ -298,6 +410,8 @@ pub fn handle_starter_tap(
         previous_text: String::new(),
         previous_cursor_utf8: 0,
         previous_attachment_count: 0,
+        applied_text: prompt.to_string(),
+        applied_attachment_ids: attachment_fingerprints(attachments),
         applied_starter_title: starter.title,
     });
     set_composer_text_cursor_end(composer, prompt);
@@ -325,24 +439,62 @@ pub fn resolve_pending_starter(
         previous_text,
         previous_cursor_utf8,
         previous_attachment_count: attachments.len(),
+        applied_text: next_text.clone(),
+        applied_attachment_ids: attachment_fingerprints(attachments),
         applied_starter_title: pending.starter_title,
     });
     set_composer_text_cursor_end(composer, &next_text);
     true
 }
 
+pub fn resolve_pending_starter_slot(
+    pending_slot: &mut Option<PendingStarterPrompt>,
+    current_target: &DraftTargetKey,
+    mode: Option<StarterResolutionMode>,
+    composer: &mut ComposerBuffer,
+    attachments: &[ComposerAttachment],
+    undo_slot: &mut Option<DraftUndoSnapshot>,
+) -> StarterModalResolveOutcome {
+    let Some(pending) = pending_slot.as_ref() else {
+        return StarterModalResolveOutcome::NoPending;
+    };
+    let Some(resolution) = mode else {
+        *pending_slot = None;
+        return StarterModalResolveOutcome::Cancelled;
+    };
+    if &pending.target != current_target {
+        *pending_slot = None;
+        return StarterModalResolveOutcome::DiscardedTargetMismatch;
+    }
+    if composer.is_composing() {
+        return StarterModalResolveOutcome::KeptOpenForImeComposition;
+    }
+    let applied = resolve_pending_starter(pending, resolution, composer, attachments, undo_slot);
+    if applied {
+        *pending_slot = None;
+        StarterModalResolveOutcome::Applied
+    } else {
+        StarterModalResolveOutcome::KeptOpenForImeComposition
+    }
+}
+
 pub fn undo_last_starter_apply(
     target: &DraftTargetKey,
     composer: &mut ComposerBuffer,
+    attachments: &[ComposerAttachment],
     undo_slot: &mut Option<DraftUndoSnapshot>,
 ) -> bool {
     if composer.is_composing() {
         return false;
     }
-    if undo_slot
-        .as_ref()
-        .is_none_or(|snapshot| &snapshot.target != target)
-    {
+    let Some(snapshot) = undo_slot.as_ref() else {
+        return false;
+    };
+    if &snapshot.target != target {
+        return false;
+    }
+    if !snapshot.matches_current_draft(target, composer.text(), attachments) {
+        *undo_slot = None;
         return false;
     }
     let Some(snapshot) = undo_slot.take() else {
@@ -363,17 +515,17 @@ pub struct ResumeSessionHint {
     pub subtitle: String,
 }
 
-pub type StarterSelectAction = Arc<dyn Fn(&'static StarterCardSpec, &mut Window, &mut App)>;
-pub type ResumeSessionAction = Arc<dyn Fn(String, &mut Window, &mut App)>;
-pub type SimpleWindowAction = Arc<dyn Fn(&mut Window, &mut App)>;
+pub(crate) type StarterSelectAction = Arc<dyn Fn(&'static StarterCardSpec, &mut Window, &mut App)>;
+pub(crate) type ResumeSessionAction = Arc<dyn Fn(String, &mut Window, &mut App)>;
+pub(crate) type SimpleWindowAction = Arc<dyn Fn(&mut Window, &mut App)>;
 
-pub struct StarterSurfaceCallbacks {
+pub(crate) struct StarterSurfaceCallbacks {
     pub on_select_starter: StarterSelectAction,
     pub on_resume_session: Option<ResumeSessionAction>,
     pub on_undo_starter: Option<SimpleWindowAction>,
 }
 
-pub struct DraftProtectionCallbacks {
+pub(crate) struct DraftProtectionCallbacks {
     pub on_append: SimpleWindowAction,
     pub on_overwrite: SimpleWindowAction,
     pub on_cancel: SimpleWindowAction,
@@ -502,7 +654,7 @@ fn render_undo_banner(
     row
 }
 
-pub fn render_home_starter_surface(
+pub(crate) fn render_home_starter_surface(
     workspace_width: f32,
     resume_hint: Option<&ResumeSessionHint>,
     undo_snapshot: Option<&DraftUndoSnapshot>,
@@ -659,8 +811,8 @@ pub fn render_home_starter_surface(
         .child(inner)
 }
 
-pub fn render_project_starter_surface(
-    project_id: &str,
+pub(crate) fn render_project_starter_surface(
+    target: &DraftTargetKey,
     project_name: &str,
     workspace_width: f32,
     undo_snapshot: Option<&DraftUndoSnapshot>,
@@ -668,7 +820,6 @@ pub fn render_project_starter_surface(
     callbacks: StarterSurfaceCallbacks,
 ) -> Div {
     let layout = resolve_starter_grid_layout(workspace_width);
-    let target = DraftTargetKey::Project(project_id.to_string());
     let mut inner = div()
         .w_full()
         .max_w(px(thread_layout::READING_MAX_WIDTH_PX))
@@ -735,7 +886,7 @@ pub fn render_project_starter_surface(
         );
 
     if let Some(snapshot) = undo_snapshot
-        && snapshot.target == target
+        && &snapshot.target == target
     {
         inner = inner.child(render_undo_banner(
             snapshot,
@@ -755,7 +906,7 @@ pub fn render_project_starter_surface(
         .child(inner)
 }
 
-pub fn render_draft_protection_modal(
+pub(crate) fn render_draft_protection_modal(
     pending: &PendingStarterPrompt,
     focus_handle: &FocusHandle,
     palette: &'static ThemePalette,
@@ -841,7 +992,19 @@ pub fn render_draft_protection_modal(
         );
     }
 
+    let show_append = should_show_append_action(pending);
     if pending.attachment_count > 0 {
+        let attachment_copy = if show_append {
+            format!(
+                "첨부 파일 {}개는 이어 붙이기·덮어쓰기·되돌리기 모두에서 그대로 유지돼요.",
+                pending.attachment_count
+            )
+        } else {
+            format!(
+                "첨부 파일 {}개는 초안 채우기·되돌리기 모두에서 그대로 유지돼요.",
+                pending.attachment_count
+            )
+        };
         dialog = dialog.child(
             div()
                 .w_full()
@@ -855,26 +1018,24 @@ pub fn render_draft_protection_modal(
                 .line_height(px(type_scale::LH_XS2))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(badge_fg)
-                .child(format!(
-                    "첨부 파일 {}개는 이어 붙이기·덮어쓰기·되돌리기 모두에서 그대로 유지돼요.",
-                    pending.attachment_count
-                )),
+                .child(attachment_copy),
         );
     }
 
-    dialog = dialog.child(
-        div()
-            .w_full()
-            .pt(px(space::S1U))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_end()
-            .gap(px(space::S2U))
-            .child(
-                render_secondary_button("starter-draft-cancel", "취소", palette)
-                    .on_click(move |_, window, cx| cancel_on_click(window, cx)),
-            )
+    let mut actions = div()
+        .w_full()
+        .pt(px(space::S1U))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(space::S2U))
+        .child(
+            render_secondary_button("starter-draft-cancel", "취소", palette)
+                .on_click(move |_, window, cx| cancel_on_click(window, cx)),
+        );
+    if show_append {
+        actions = actions
             .child(
                 render_secondary_button("starter-draft-overwrite", "덮어쓰기", palette)
                     .on_click(move |_, window, cx| overwrite_on_click(window, cx)),
@@ -896,8 +1057,28 @@ pub fn render_draft_protection_modal(
                     .cursor_pointer()
                     .on_click(move |_, window, cx| append_on_click(window, cx))
                     .child("이어 붙이기"),
-            ),
-    );
+            );
+    } else {
+        actions = actions.child(
+            div()
+                .id("starter-draft-overwrite")
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px(px(space::S3_5U))
+                .py(px(space::S1_5U))
+                .rounded(px(radius::MD))
+                .bg(action_bg)
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(action_fg)
+                .shadow(palette.lift_1())
+                .cursor_pointer()
+                .on_click(move |_, window, cx| overwrite_on_click(window, cx))
+                .child("초안 채우기"),
+        );
+    }
+    dialog = dialog.child(actions);
 
     render_modal_scrim(palette, dialog)
 }
@@ -1003,7 +1184,12 @@ mod tests {
         assert_eq!(composer.cursor_utf8(), expected.len());
         assert_eq!(attachments.len(), 2);
 
-        let undone = undo_last_starter_apply(&DraftTargetKey::Home, &mut composer, &mut undo_slot);
+        let undone = undo_last_starter_apply(
+            &DraftTargetKey::Home,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
         assert!(undone);
         assert_eq!(composer.text(), existing);
         assert_eq!(composer.cursor_utf8(), 2);
@@ -1029,6 +1215,7 @@ mod tests {
             other => panic!("expected protection confirm for attachment-only draft, got {other:?}"),
         };
         assert!(pending.existing_text_empty);
+        assert!(!should_show_append_action(&pending));
         assert_eq!(pending.attachment_count, 1);
 
         let applied = resolve_pending_starter(
@@ -1043,13 +1230,18 @@ mod tests {
         assert_eq!(composer.cursor_utf8(), pending.prompt.len());
         assert_eq!(attachments.len(), 1);
 
-        let wrong_target_undo =
-            undo_last_starter_apply(&DraftTargetKey::Home, &mut composer, &mut undo_slot);
+        let wrong_target_undo = undo_last_starter_apply(
+            &DraftTargetKey::Home,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
         assert!(!wrong_target_undo);
 
         let undone = undo_last_starter_apply(
             &DraftTargetKey::Project("proj-1".to_string()),
             &mut composer,
+            &attachments,
             &mut undo_slot,
         );
         assert!(undone);
@@ -1068,6 +1260,8 @@ mod tests {
             previous_text: "이전".to_string(),
             previous_cursor_utf8: 0,
             previous_attachment_count: 1,
+            applied_text: "한".to_string(),
+            applied_attachment_ids: attachment_fingerprints(&attachments),
             applied_starter_title: "글 다듬기",
         });
 
@@ -1080,6 +1274,15 @@ mod tests {
         );
         assert_eq!(outcome, StarterTapOutcome::BlockedByImeComposition);
         assert_eq!(composer.text(), "한");
+
+        let picker_outcome = handle_starter_tap(
+            DraftTargetKey::Home,
+            &home_starter_cards()[2],
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        assert_eq!(picker_outcome, StarterTapOutcome::BlockedByImeComposition);
 
         let pending = PendingStarterPrompt {
             target: DraftTargetKey::Home,
@@ -1099,6 +1302,7 @@ mod tests {
         assert!(!undo_last_starter_apply(
             &DraftTargetKey::Home,
             &mut composer,
+            &attachments,
             &mut undo_slot,
         ));
 
@@ -1113,7 +1317,181 @@ mod tests {
     }
 
     #[test]
-    fn isolated_draft_store_separates_home_projects_bots_and_rooms() {
+    fn initial_home_draft_is_preserved_on_first_switch_without_prior_selection() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments = vec![sample_attachment("initial.txt")];
+        composer.replace_text_in_range(None, "첫 홈 초안");
+
+        assert!(store.switch_target(
+            DraftTargetKey::Project("proj-first".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        assert!(attachments.is_empty());
+
+        assert!(store.switch_target(DraftTargetKey::Home, &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "첫 홈 초안");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].name, "initial.txt");
+    }
+
+    #[test]
+    fn explicit_prefill_updates_active_target_without_corrupting_previous_target() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+        composer.replace_text_in_range(None, "홈 기존 초안");
+
+        assert!(store.prepare_prefill_target(
+            DraftTargetKey::Project("proj-prefill".to_string()),
+            &composer,
+            &attachments,
+        ));
+        assert_eq!(
+            store.active_target(),
+            Some(&DraftTargetKey::Project("proj-prefill".to_string()))
+        );
+        set_composer_text_cursor_end(&mut composer, "명시적 프리필 문구");
+
+        assert!(store.switch_target(DraftTargetKey::Home, &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "홈 기존 초안");
+
+        assert!(store.switch_target(
+            DraftTargetKey::Project("proj-prefill".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "명시적 프리필 문구");
+    }
+
+    #[test]
+    fn pending_starter_modal_rejects_target_mismatch_and_keeps_open_during_ime() {
+        let mut composer = ComposerBuffer::new();
+        composer.replace_text_in_range(None, "기존 메모");
+        let attachments: Vec<ComposerAttachment> = Vec::new();
+        let mut undo_slot = None;
+        let starter = &home_starter_cards()[0];
+        let pending = match handle_starter_tap(
+            DraftTargetKey::Home,
+            starter,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        ) {
+            StarterTapOutcome::NeedsProtectionConfirm(p) => p,
+            other => panic!("expected protection confirm, got {other:?}"),
+        };
+        assert!(should_show_append_action(&pending));
+
+        let mut mismatch_slot = Some(pending.clone());
+        let mismatch = resolve_pending_starter_slot(
+            &mut mismatch_slot,
+            &DraftTargetKey::Project("proj-other".to_string()),
+            Some(StarterResolutionMode::Append),
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        assert_eq!(
+            mismatch,
+            StarterModalResolveOutcome::DiscardedTargetMismatch
+        );
+        assert!(mismatch_slot.is_none());
+        assert_eq!(composer.text(), "기존 메모");
+        assert!(undo_slot.is_none());
+
+        composer.replace_and_mark_text_in_range(None, "가", None);
+        assert!(composer.is_composing());
+        let mut ime_slot = Some(pending);
+        let kept = resolve_pending_starter_slot(
+            &mut ime_slot,
+            &DraftTargetKey::Home,
+            Some(StarterResolutionMode::Append),
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        assert_eq!(kept, StarterModalResolveOutcome::KeptOpenForImeComposition);
+        assert!(ime_slot.is_some());
+        assert_eq!(composer.text(), "기존 메모가");
+
+        composer.unmark_text();
+        let applied = resolve_pending_starter_slot(
+            &mut ime_slot,
+            &DraftTargetKey::Home,
+            Some(StarterResolutionMode::Append),
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        assert_eq!(applied, StarterModalResolveOutcome::Applied);
+        assert!(ime_slot.is_none());
+        assert!(composer.text().starts_with("기존 메모가\n"));
+    }
+
+    #[test]
+    fn undo_never_clobbers_subsequent_user_text_or_attachment_edits() {
+        let mut composer = ComposerBuffer::new();
+        let mut attachments = vec![sample_attachment("a.txt")];
+        let mut undo_slot = None;
+        let starter = &home_starter_cards()[0];
+
+        let outcome = handle_starter_tap(
+            DraftTargetKey::Home,
+            starter,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        let pending = match outcome {
+            StarterTapOutcome::NeedsProtectionConfirm(p) => p,
+            other => panic!("expected protection confirm, got {other:?}"),
+        };
+        assert!(resolve_pending_starter(
+            &pending,
+            StarterResolutionMode::Overwrite,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        ));
+        let applied_text = composer.text().to_string();
+
+        composer.replace_text_in_range(None, " 추가 수정");
+        let edited_text = composer.text().to_string();
+        assert_ne!(edited_text, applied_text);
+
+        assert!(!undo_last_starter_apply(
+            &DraftTargetKey::Home,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        ));
+        assert_eq!(composer.text(), edited_text);
+        assert!(undo_slot.is_none());
+
+        composer.clear();
+        assert!(resolve_pending_starter(
+            &pending,
+            StarterResolutionMode::Overwrite,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        ));
+        attachments.push(sample_attachment("b.txt"));
+        assert!(!undo_last_starter_apply(
+            &DraftTargetKey::Home,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        ));
+        assert_eq!(composer.text(), pending.prompt);
+        assert!(undo_slot.is_none());
+    }
+
+    #[test]
+    fn isolated_draft_store_separates_home_projects_sessions_bots_and_rooms() {
         let mut store = IsolatedDraftStore::new();
         let mut composer = ComposerBuffer::new();
         let mut attachments: Vec<ComposerAttachment> = Vec::new();
@@ -1130,6 +1508,14 @@ mod tests {
         assert_eq!(composer.text(), "");
         assert!(attachments.is_empty());
         composer.replace_text_in_range(None, "프로젝트 초안");
+
+        assert!(store.switch_target(
+            DraftTargetKey::Session("sess-1".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        composer.replace_text_in_range(None, "세션 초안");
 
         assert!(store.switch_target(
             DraftTargetKey::Bot("bot-1".to_string()),
@@ -1161,6 +1547,13 @@ mod tests {
         assert!(attachments.is_empty());
 
         assert!(store.switch_target(
+            DraftTargetKey::Session("sess-1".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "세션 초안");
+
+        assert!(store.switch_target(
             DraftTargetKey::Bot("bot-1".to_string()),
             &mut composer,
             &mut attachments,
@@ -1173,6 +1566,45 @@ mod tests {
             &mut attachments,
         ));
         assert_eq!(composer.text(), "그룹 초안");
+    }
+
+    #[test]
+    fn switching_between_two_sessions_in_same_project_preserves_each_draft() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+
+        let task_a = resolve_project_thread_target(Some("proj-same"), Some("sess-a"), None, false);
+        let task_b = resolve_project_thread_target(Some("proj-same"), Some("sess-b"), None, false);
+        let new_draft = resolve_project_thread_target(Some("proj-same"), None, None, true);
+        assert_ne!(task_a, task_b);
+        assert_ne!(task_a, new_draft);
+        assert_ne!(task_b, new_draft);
+
+        assert!(store.switch_target(task_a.clone(), &mut composer, &mut attachments));
+        composer.replace_text_in_range(None, "첫 번째 작업 초안");
+        attachments.push(sample_attachment("task-a.txt"));
+
+        assert!(store.switch_target(task_b.clone(), &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "");
+        assert!(attachments.is_empty());
+        composer.replace_text_in_range(None, "두 번째 작업 초안");
+
+        assert!(store.switch_target(new_draft.clone(), &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "");
+        composer.replace_text_in_range(None, "같은 프로젝트 새 작업 초안");
+
+        assert!(store.switch_target(task_a, &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "첫 번째 작업 초안");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].name, "task-a.txt");
+
+        assert!(store.switch_target(task_b, &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "두 번째 작업 초안");
+        assert!(attachments.is_empty());
+
+        assert!(store.switch_target(new_draft, &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "같은 프로젝트 새 작업 초안");
     }
 
     #[test]
