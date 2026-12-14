@@ -440,6 +440,20 @@ public struct BriefingView: View {
 
             Spacer(minLength: AgentFlowSpace.u3)
 
+            if isConnected,
+               let latest = HomeRecentSessionResolver.latestNonArchived(
+                   in: projects?.state.projects ?? [],
+                   selectedProjectId: orchestratorState.selectedProjectId
+               ) {
+                HomeRecentConversationCard(
+                    project: latest.project,
+                    session: latest.session,
+                    onOpen: {
+                        onOpenProjectSession(latest.project.id, latest.project.name, latest.session.id)
+                    }
+                )
+            }
+
             if isConnected && !boardState.attentionCards.isEmpty {
                 HomeAttentionCardsSection(
                     cards: boardState.attentionCards,

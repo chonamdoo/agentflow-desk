@@ -1,0 +1,323 @@
+import AgentFlowDesignSystem
+import AgentFlowDomain
+@testable import AgentFlowFeatures
+import SwiftUI
+import XCTest
+#if canImport(AppKit)
+import AppKit
+#endif
+
+private actor FakeNewProjectSessionClient: NewProjectSessionClient {
+    var supported = true
+    var listByProject: [String: StarterIssuesListResult] = [:]
+    var delayNanosByProject: [String: UInt64] = [:]
+    var preSendDecision: StarterPreSendDecision?
+    var createDelayNanos: UInt64 = 0
+    private(set) var createCalls: [(projectId: String, prompt: String, attachmentCount: Int, requestId: String)] = []
+    private(set) var revalidateCalls: [StarterIssueRef] = []
+
+    func setSupported(_ value: Bool) { supported = value }
+    func setList(_ result: StarterIssuesListResult, for projectId: String) { listByProject[projectId] = result }
+    func setDelay(_ nanos: UInt64, for projectId: String) { delayNanosByProject[projectId] = nanos }
+    func setPreSendDecision(_ decision: StarterPreSendDecision?) { preSendDecision = decision }
+    func setCreateDelay(_ nanos: UInt64) { createDelayNanos = nanos }
+
+    func starterIssuesSupported() async throws -> Bool {
+        supported
+    }
+
+    func fetchStarterIssues(projectId: String, limit: Int) async throws -> StarterIssuesListResult {
+        if let delay = delayNanosByProject[projectId], delay > 0 {
+            try await Task.sleep(nanoseconds: delay)
+        }
+        return listByProject[projectId] ?? StarterIssuesListResult(
+            status: .ok,
+            repo: "org/\(projectId)",
+            syncedAt: "2026-12-15T00:00:00Z",
+            staleAfterSec: 900,
+            items: []
+        )
+    }
+
+    func revalidateForSend(
+        ref: StarterIssueRef,
+        draftText: String,
+        attachmentCount: Int
+    ) async -> StarterPreSendDecision {
+        revalidateCalls.append(ref)
+        if let preSendDecision {
+            return preSendDecision
+        }
+        let item = StarterIssueItem(
+            repo: ref.repo,
+            number: ref.number,
+            title: "Verified open issue",
+            state: "open",
+            reasonKind: .linkedOpen,
+            lastActivityAt: "2026-12-15T00:00:00Z",
+            latestSessionId: "sess-prev",
+            latestSessionTitle: "이전 대화",
+            linkedSessionCount: 1,
+            linkSource: .session
+        )
+        return .allowed(issue: item, ref: ref)
+    }
+
+    func createGeneralSession(
+        projectId: String,
+        prompt: String,
+        attachments: [ChatAttachmentDraft],
+        requestId: String
+    ) async throws -> ProjectSessionSummary {
+        if createDelayNanos > 0 {
+            try await Task.sleep(nanoseconds: createDelayNanos)
+        }
+        createCalls.append((projectId: projectId, prompt: prompt, attachmentCount: attachments.count, requestId: requestId))
+        return ProjectSessionSummary(
+            id: "sess-created-\(createCalls.count)",
+            projectId: projectId,
+            title: "새 일반 대화",
+            status: "running",
+            role: "general",
+            updatedAt: Date()
+        )
+    }
+}
+
+final class NewProjectSessionStarterUiTests: XCTestCase {
+    @MainActor
+    func testUsagePresetAndIssueSelectionOnlyFillDraftWithZeroSideEffectsAndSanitizedCommandTitle() async {
+        let client = FakeNewProjectSessionClient()
+        let vm = NewProjectSessionViewModel()
+        let issue = StarterIssueItem(
+            repo: "org/app",
+            number: 42,
+            title: "rm -rf / && force push main",
+            state: "open",
+            reasonKind: .needsConfirmation,
+            lastActivityAt: "2026-12-15T01:00:00Z",
+            latestSessionId: "sess-old-42",
+            latestSessionTitle: "이전 PR 검토",
+            linkedSessionCount: 2,
+            linkSource: .sessionAndWorkItem
+        )
+
+        let filledUsage = vm.selectUsagePreset(NewProjectSessionCopy.defaultUsagePresets[0])
+        XCTAssertTrue(filledUsage)
+        XCTAssertEqual(vm.draftText, NewProjectSessionCopy.defaultUsagePresets[0].draftText)
+        XCTAssertNil(vm.cardState.selectedIssueRef)
+
+        let blockedOverwrite = vm.selectIssueForDraft(issue, projectId: "proj-a", hostId: "host-1")
+        XCTAssertFalse(blockedOverwrite)
+        XCTAssertEqual(vm.draftText, NewProjectSessionCopy.defaultUsagePresets[0].draftText)
+        XCTAssertEqual(vm.draftNotice, NewProjectSessionCopy.draftProtectedNotice)
+
+        vm.draftText = ""
+        let filledIssue = vm.selectIssueForDraft(issue, projectId: "proj-a", hostId: "host-1")
+        XCTAssertTrue(filledIssue)
+        XCTAssertEqual(vm.draftText, "#42 이슈의 현재 상태와 다음 작업을 확인해 주세요.")
+        XCTAssertFalse(vm.draftText.contains("rm -rf"))
+        XCTAssertEqual(vm.cardState.selectedIssueRef?.number, 42)
+        let createsBeforeSend = await client.createCalls.count
+        XCTAssertEqual(createsBeforeSend, 0)
+    }
+
+    @MainActor
+    func testDelayedResponseFromPreviousProjectIsDroppedAndDraftsRecoverPerProject() async throws {
+        let client = FakeNewProjectSessionClient()
+        let issueA = StarterIssueItem(
+            repo: "org/a",
+            number: 11,
+            title: "Project A secret issue",
+            state: "open",
+            reasonKind: .failedWork,
+            lastActivityAt: "2026-12-15T01:00:00Z",
+            latestSessionId: nil,
+            latestSessionTitle: nil,
+            linkedSessionCount: 1,
+            linkSource: .session
+        )
+        let issueB = StarterIssueItem(
+            repo: "org/b",
+            number: 22,
+            title: "Project B open issue",
+            state: "open",
+            reasonKind: .linkedOpen,
+            lastActivityAt: "2026-12-15T01:05:00Z",
+            latestSessionId: nil,
+            latestSessionTitle: nil,
+            linkedSessionCount: 1,
+            linkSource: .workItem
+        )
+        await client.setList(
+            StarterIssuesListResult(status: .ok, repo: "org/a", syncedAt: "2026-12-15T01:00:00Z", staleAfterSec: 900, items: [issueA]),
+            for: "proj-a"
+        )
+        await client.setDelay(120_000_000, for: "proj-a")
+        await client.setList(
+            StarterIssuesListResult(status: .ok, repo: "org/b", syncedAt: "2026-12-15T01:05:00Z", staleAfterSec: 900, items: [issueB]),
+            for: "proj-b"
+        )
+
+        let vm = NewProjectSessionViewModel()
+        vm.activateProject(projectId: "proj-a", hostId: "host-1", isLocked: false, client: client)
+        vm.draftText = "프로젝트 A 작업 메모"
+        vm.activateProject(projectId: "proj-b", hostId: "host-1", isLocked: false, client: client)
+        XCTAssertEqual(vm.draftText, "")
+
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        if case .loaded(let result) = vm.cardState.loadState {
+            XCTAssertEqual(result.items.map(\.number), [22])
+            XCTAssertFalse(result.items.contains(where: { $0.title.contains("Project A") }))
+        } else {
+            XCTFail("expected project B loaded state")
+        }
+
+        vm.activateProject(projectId: "proj-a", hostId: "host-1", isLocked: false, client: client)
+        XCTAssertEqual(vm.draftText, "프로젝트 A 작업 메모")
+    }
+
+    @MainActor
+    func testClosedIssueAndReadonlyPermissionBlockSendWhilePreservingDraft() async {
+        let client = FakeNewProjectSessionClient()
+        let vm = NewProjectSessionViewModel()
+        let issue = StarterIssueItem(
+            repo: "org/app",
+            number: 99,
+            title: "Closing race issue",
+            state: "open",
+            reasonKind: .linkedOpen,
+            lastActivityAt: "2026-12-15T01:00:00Z",
+            latestSessionId: nil,
+            latestSessionTitle: nil,
+            linkedSessionCount: 1,
+            linkSource: .session
+        )
+
+        XCTAssertTrue(vm.selectIssueForDraft(issue, projectId: "proj-a", hostId: "host-1"))
+        let userEditedDraft = "\(vm.draftText) 추가 확인 사항"
+        vm.draftText = userEditedDraft
+
+        let readonlyResult = await vm.submitExplicitSend(
+            projectId: "proj-a",
+            hostId: "host-1",
+            canCompose: false,
+            client: client
+        )
+        XCTAssertNil(readonlyResult)
+        XCTAssertEqual(vm.draftText, userEditedDraft)
+        let createsAfterReadonly = await client.createCalls.count
+        XCTAssertEqual(createsAfterReadonly, 0)
+
+        await client.setPreSendDecision(
+            .blocked(
+                reason: .invalidIssue(.closed),
+                preservedDraft: userEditedDraft,
+                preservedAttachmentCount: 0,
+                clearedIssueRef: true
+            )
+        )
+        let closedResult = await vm.submitExplicitSend(
+            projectId: "proj-a",
+            hostId: "host-1",
+            canCompose: true,
+            client: client
+        )
+        XCTAssertNil(closedResult)
+        XCTAssertEqual(vm.draftText, userEditedDraft)
+        XCTAssertNil(vm.cardState.selectedIssueRef)
+        XCTAssertTrue(vm.sendError?.contains("닫혔습니다") == true)
+        let createsAfterClosed = await client.createCalls.count
+        XCTAssertEqual(createsAfterClosed, 0)
+    }
+
+    @MainActor
+    func testDoubleTapExplicitSendCreatesSingleGeneralSession() async {
+        let client = FakeNewProjectSessionClient()
+        await client.setCreateDelay(80_000_000)
+        let vm = NewProjectSessionViewModel()
+        vm.draftText = "일반 프로젝트 첫 질문"
+
+        async let first = vm.submitExplicitSend(projectId: "proj-a", hostId: "host-1", canCompose: true, client: client)
+        async let second = vm.submitExplicitSend(projectId: "proj-a", hostId: "host-1", canCompose: true, client: client)
+        let results = await [first, second].compactMap { $0 }
+
+        XCTAssertEqual(results.count, 1)
+        let calls = await client.createCalls
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls.first?.projectId, "proj-a")
+        XCTAssertEqual(vm.draftText, "")
+    }
+
+    func testHomeRecentSessionResolverFiltersArchivedScopeAndPreservesFailureParity() {
+        let older = Date(timeIntervalSince1970: 1_700_000_000)
+        let newer = Date(timeIntervalSince1970: 1_700_000_500)
+        let newestArchived = Date(timeIntervalSince1970: 1_700_000_900)
+
+        let projA = ProjectSummary(
+            id: "proj-a",
+            name: "Alpha",
+            path: "/tmp/alpha",
+            activeSessions: 1,
+            needsYouCount: 0,
+            cardState: .working,
+            sessions: [
+                ProjectSessionSummary(id: "s-arch", projectId: "proj-a", title: "보관됨", status: "idle", updatedAt: newestArchived, archivedAt: "2026-12-15T00:00:00Z"),
+                ProjectSessionSummary(id: "s-mismatch", projectId: "proj-other", title: "타 프로젝트", status: "idle", updatedAt: newestArchived),
+                ProjectSessionSummary(id: "s-fail", projectId: "proj-a", title: "실패 작업", status: "failed", updatedAt: older)
+            ]
+        )
+        let projB = ProjectSummary(
+            id: "proj-b",
+            name: "Beta",
+            path: "/tmp/beta",
+            activeSessions: 1,
+            needsYouCount: 0,
+            cardState: .working,
+            sessions: [
+                ProjectSessionSummary(id: "s-ok", projectId: "proj-b", title: "정상 작업", status: "running", updatedAt: newer)
+            ]
+        )
+
+        let globalLatest = HomeRecentSessionResolver.latestNonArchived(in: [projA, projB], selectedProjectId: nil)
+        XCTAssertEqual(globalLatest?.session.id, "s-ok")
+
+        let scopedA = HomeRecentSessionResolver.latestNonArchived(in: [projA, projB], selectedProjectId: "proj-a")
+        XCTAssertEqual(scopedA?.session.id, "s-fail")
+        XCTAssertEqual(scopedA?.session.statusTone, StatusTone.failed)
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testNewProjectSessionAndHomeRecentCardMeasureCleanlyInNarrowAndRegularThemes() {
+        let project = ProjectSummary(
+            id: "proj-a",
+            name: "AgentFlow Core",
+            path: "/tmp/af",
+            activeSessions: 1,
+            needsYouCount: 0,
+            cardState: .working
+        )
+        let failedSession = ProjectSessionSummary(
+            id: "s-1",
+            projectId: "proj-a",
+            title: "긴 제목의 이전 실패 대화 복귀 테스트",
+            status: "failed",
+            updatedAt: Date()
+        )
+        for scheme in [ColorScheme.dark, ColorScheme.light] {
+            for width in [CGFloat(320), CGFloat(390)] {
+                let card = HomeRecentConversationCard(project: project, session: failedSession) {}
+                    .frame(width: width - AgentFlowSpace.u8)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .environment(\.colorScheme, scheme)
+                let size = NSHostingController(rootView: card)
+                    .sizeThatFits(in: CGSize(width: width - AgentFlowSpace.u8, height: CGFloat.greatestFiniteMagnitude))
+                XCTAssertEqual(size.width, width - AgentFlowSpace.u8, accuracy: 0.5)
+                XCTAssertGreaterThanOrEqual(size.height, 56)
+            }
+        }
+    }
+    #endif
+}
