@@ -567,11 +567,16 @@ pub fn delete_room_queue_grant_db(db: &DeskDb, room_id: &str, queue_item_id: &st
     }
 }
 
-pub fn take_room_queue_grant_db(db: &DeskDb, room_id: &str, queue_item_id: &str) -> ElevationGrant {
+pub fn room_queue_grant_db(
+    db: &DeskDb,
+    room_id: &str,
+    queue_item_id: &str,
+    pending_launch: bool,
+) -> ElevationGrant {
     let key = format!("{ROOM_QUEUE_GRANT_PREFIX}{room_id}:{queue_item_id}");
     let raw = db.get_policy_flag(&key).ok().flatten();
-    if let Err(err) = db.delete_policy_flag(&key) {
-        eprintln!("policy_shadow: failed to delete room queue grant '{key}': {err}");
+    if !pending_launch {
+        delete_room_queue_grant_db(db, room_id, queue_item_id);
     }
     raw.as_deref()
         .and_then(|s| elevation_grant_from_str(Some(s)))
