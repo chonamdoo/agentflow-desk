@@ -2995,10 +2995,10 @@ async fn wait_for_queued_routine_promotion(
                     "bot_archived".to_string(),
                 ));
             }
-            if bot_state == "paused" {
+            if bot_state != "active" {
                 return Ok(QueuedPromotionStep::Cancel(
                     "CANCELLED",
-                    "bot_paused".to_string(),
+                    "bot_not_active".to_string(),
                 ));
             }
             let Ok(routine) = find_owned_bot_routine(d, &bid, &rid) else {

@@ -215,6 +215,7 @@ fn expire_stale_pending_rows(conn: &Connection, now_rfc3339: &str) -> Result<(),
 }
 
 impl DeskDb {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn create_session_tool_approval(
         &self,
         input: &CreateSessionToolApprovalInput<'_>,
@@ -264,6 +265,93 @@ impl DeskDb {
                 message: "Created tool approval could not be reloaded".to_string(),
             })
         })
+    }
+
+    pub fn create_session_tool_approval_unless_estopped(
+        &self,
+        input: &CreateSessionToolApprovalInput<'_>,
+    ) -> Result<(SessionToolApprovalRecord, i64), DbError> {
+        let approval_id = input.approval_id.trim();
+        let session_id = input.session_id.trim();
+        let turn_id = input.turn_id.trim();
+        let provider = input.provider.trim();
+        let request_id = input.request_id.trim();
+        let tool_name = input.tool_name.trim();
+        if approval_id.is_empty()
+            || session_id.is_empty()
+            || turn_id.is_empty()
+            || provider.is_empty()
+            || request_id.is_empty()
+            || tool_name.is_empty()
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_tool_approval",
+                message: "Tool approval identifiers and toolName must not be empty".to_string(),
+            });
+        }
+        if !is_valid_hex_64(input.action_hash) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_action_hash",
+                message: "actionHash must be a 64-character hex SHA-256 digest".to_string(),
+            });
+        }
+        let tool_input_json = serde_json::to_string(&canonicalize_json(input.tool_input))?;
+        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        self.touch_access_time();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let estop_raw: Option<String> = tx
+            .query_row(
+                "SELECT value FROM desk_flags WHERE key = 'estop' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let estop_active = estop_raw
+            .as_deref()
+            .is_some_and(|v| matches!(v, "1" | "true" | "on"));
+        let created_estop_epoch = crate::write_bots::estop_epoch_on_conn(&tx)?;
+        let af_bound = crate::read::get_session_on_conn(&tx, session_id)
+            .map(|s| s.is_af_bound())
+            .unwrap_or(false);
+        if !af_bound && estop_active {
+            return Err(DbError::Forbidden {
+                code: "estop_active",
+                message: "Emergency stop is active; new tool approvals are blocked".to_string(),
+            });
+        }
+        tx.execute(
+            "INSERT INTO session_tool_approvals \
+             (approval_id, session_id, turn_id, provider, request_id, tool_name, \
+              tool_input_json, risk_level, action_hash, status, created_at, expires_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                approval_id,
+                session_id,
+                turn_id,
+                provider,
+                request_id,
+                tool_name,
+                tool_input_json,
+                input.risk_level.as_str(),
+                input.action_hash.to_ascii_lowercase(),
+                TOOL_APPROVAL_STATUS_PENDING,
+                input.created_at,
+                input.expires_at,
+            ],
+        )?;
+        let rec = select_by_id(&tx, approval_id)?.ok_or_else(|| DbError::NotFound {
+            code: "tool_approval_not_found",
+            message: "Created tool approval could not be reloaded".to_string(),
+        })?;
+        let payload = session_tool_approval_requested_event_payload(&rec);
+        crate::write::append_event_on_conn(
+            &tx,
+            Some(session_id),
+            "session.tool_approval.requested",
+            &payload,
+        )?;
+        tx.commit()?;
+        Ok((rec, created_estop_epoch))
     }
 
     pub fn get_session_tool_approval(
@@ -565,6 +653,24 @@ impl DeskDb {
         tx.commit()?;
         Ok(expired)
     }
+}
+
+fn session_tool_approval_requested_event_payload(rec: &SessionToolApprovalRecord) -> Value {
+    json!({
+        "approvalId": rec.approval_id,
+        "sessionId": rec.session_id,
+        "turnId": rec.turn_id,
+        "provider": rec.provider,
+        "requestId": rec.request_id,
+        "toolName": rec.tool_name,
+        "toolInput": rec.tool_input,
+        "riskLevel": rec.risk_level,
+        "mobileApprovable": rec.mobile_approvable,
+        "actionHash": rec.action_hash,
+        "status": rec.status,
+        "createdAt": rec.created_at,
+        "expiresAt": rec.expires_at,
+    })
 }
 
 pub(crate) fn session_tool_approval_resolved_event_payload(
@@ -877,5 +983,98 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn create_unless_estopped_blocks_non_af_and_allows_af_bound_atomically() {
+        let db = test_db();
+        let (non_af_sess, _) = db
+            .create_session(&json!({
+                "role": "agent",
+                "provider": "claude",
+                "title": "Desk Session",
+                "cwd": "/tmp"
+            }))
+            .expect("create non-af session");
+        let (af_sess, _) = db
+            .create_session(&json!({
+                "role": "worker",
+                "provider": "claude",
+                "title": "AF Session",
+                "cwd": "/tmp"
+            }))
+            .expect("create af session");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET af_run = 'run-af-1' WHERE id = ?1",
+                params![af_sess.id],
+            )?;
+            Ok(())
+        })
+        .expect("mark af session");
+
+        db.set_estop_with_expired_approvals(true)
+            .expect("enable estop");
+        let epoch = db.get_estop_epoch().expect("estop epoch");
+
+        let non_af_hash = compute_tool_action_hash(
+            &non_af_sess.id,
+            "t1",
+            "claude",
+            "req-e1",
+            "Bash",
+            &json!({}),
+        );
+        let blocked =
+            db.create_session_tool_approval_unless_estopped(&CreateSessionToolApprovalInput {
+                approval_id: "appr-blocked",
+                session_id: &non_af_sess.id,
+                turn_id: "t1",
+                provider: "claude",
+                request_id: "req-e1",
+                tool_name: "Bash",
+                tool_input: &json!({}),
+                risk_level: ToolApprovalRiskLevel::High,
+                action_hash: &non_af_hash,
+                created_at: "2026-12-07T10:00:00Z",
+                expires_at: "2026-12-07T10:05:00Z",
+            });
+        assert!(matches!(
+            blocked,
+            Err(DbError::Forbidden {
+                code: "estop_active",
+                ..
+            })
+        ));
+        assert!(
+            db.list_session_tool_approvals(
+                Some(&non_af_sess.id),
+                Some("pending"),
+                "2026-12-07T10:00:01Z"
+            )
+            .expect("list non-af")
+            .is_empty()
+        );
+
+        let af_hash =
+            compute_tool_action_hash(&af_sess.id, "t1", "claude", "req-e2", "Bash", &json!({}));
+        let (rec, rec_epoch) = db
+            .create_session_tool_approval_unless_estopped(&CreateSessionToolApprovalInput {
+                approval_id: "appr-af-ok",
+                session_id: &af_sess.id,
+                turn_id: "t1",
+                provider: "claude",
+                request_id: "req-e2",
+                tool_name: "Bash",
+                tool_input: &json!({}),
+                risk_level: ToolApprovalRiskLevel::High,
+                action_hash: &af_hash,
+                created_at: "2026-12-07T10:00:00Z",
+                expires_at: "2026-12-07T10:05:00Z",
+            })
+            .expect("af-bound session allowed under estop");
+        assert_eq!(rec.approval_id, "appr-af-ok");
+        assert_eq!(rec.status, TOOL_APPROVAL_STATUS_PENDING);
+        assert_eq!(rec_epoch, epoch);
     }
 }
