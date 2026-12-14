@@ -1,10 +1,13 @@
 import type {
   GitHubIssueRef,
+  InboxItem,
   Project,
+  Session,
   StarterIssueReasonKind,
   StarterIssueRevalidationResponse,
   StarterIssueRevalidationStatus,
   StarterIssuesStatus,
+  Turn,
   UiLanguage,
 } from "@codeden/contracts";
 import type { Draft } from "@/stores/composer";
@@ -138,6 +141,8 @@ export interface StarterCopy {
   readonly actionKindDraft: string;
   readonly actionKindGuide: string;
   readonly actionKindReadOnly: string;
+  readonly previousFailureBadge: string;
+  readonly previousFailureAction: string;
 }
 
 const KO_COPY: StarterCopy = {
@@ -259,6 +264,8 @@ const KO_COPY: StarterCopy = {
   actionKindDraft: "초안 채우기",
   actionKindGuide: "도움말",
   actionKindReadOnly: "읽기 전용",
+  previousFailureBadge: "이전 작업 실패",
+  previousFailureAction: "대화 열기",
 };
 
 const EN_COPY: StarterCopy = {
@@ -385,7 +392,107 @@ const EN_COPY: StarterCopy = {
   actionKindDraft: "Fill draft",
   actionKindGuide: "Guide",
   actionKindReadOnly: "Read-only",
+  previousFailureBadge: "Previous task failed",
+  previousFailureAction: "Open conversation",
 };
+
+export interface ProjectFailedSessionGuard {
+  readonly draftsLocked: boolean;
+  readonly hostHeld: boolean;
+  readonly draftAccessAllowed: boolean;
+  readonly blockKind: StarterBlockKind | null;
+}
+
+export function selectLatestProjectAgentSession(
+  sessions: readonly Session[],
+  project: Pick<Project, "id" | "archivedAt" | "killSwitch">,
+  guard: ProjectFailedSessionGuard,
+): Session | null {
+  if (
+    guard.draftsLocked ||
+    guard.hostHeld ||
+    !guard.draftAccessAllowed ||
+    project.archivedAt !== null ||
+    project.killSwitch ||
+    guard.blockKind === "auth_locked" ||
+    guard.blockKind === "policy_blocked" ||
+    guard.blockKind === "stopped_or_paused"
+  ) {
+    return null;
+  }
+  let latest: Session | null = null;
+  let latestTime = Number.NEGATIVE_INFINITY;
+  for (const session of sessions) {
+    if (
+      session.projectId !== project.id ||
+      session.archivedAt !== null ||
+      session.role !== "agent"
+    ) {
+      continue;
+    }
+    const parsed = Date.parse(session.updatedAt);
+    const updated = Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+    if (
+      latest === null ||
+      updated > latestTime ||
+      (updated === latestTime && session.id > latest.id)
+    ) {
+      latest = session;
+      latestTime = updated;
+    }
+  }
+  return latest;
+}
+
+export function isSessionDirectlyFailed(
+  session: Session,
+  inbox: readonly InboxItem[] = [],
+): boolean {
+  if (session.status === "failed" || session.startError != null) {
+    return true;
+  }
+  return inbox.some(
+    (item) =>
+      item.status === "open" &&
+      item.sessionId === session.id &&
+      item.projectId === session.projectId &&
+      (item.kind === "run_failed" ||
+        item.kind === "attach_failed" ||
+        item.kind === "attach_stalled"),
+  );
+}
+
+export function hasLatestTurnFailed(turns: readonly Turn[]): boolean {
+  if (turns.length === 0) return false;
+  let latest = turns[0];
+  for (let i = 1; i < turns.length; i += 1) {
+    const candidate = turns[i];
+    if (!candidate || !latest) continue;
+    const latestRow = latest.rowId ?? -1;
+    const candidateRow = candidate.rowId ?? -1;
+    if (candidateRow !== latestRow) {
+      if (candidateRow > latestRow) latest = candidate;
+      continue;
+    }
+    const latestTs = Date.parse(latest.startedAt);
+    const candidateTs = Date.parse(candidate.startedAt);
+    if (!Number.isNaN(candidateTs) && (Number.isNaN(latestTs) || candidateTs >= latestTs)) {
+      latest = candidate;
+    }
+  }
+  return latest?.status === "failed";
+}
+
+export function selectProjectFailedSession(
+  sessions: readonly Session[],
+  project: Pick<Project, "id" | "archivedAt" | "killSwitch">,
+  guard: ProjectFailedSessionGuard,
+  inbox: readonly InboxItem[] = [],
+): Session | null {
+  const latest = selectLatestProjectAgentSession(sessions, project, guard);
+  if (!latest) return null;
+  return isSessionDirectlyFailed(latest, inbox) ? latest : null;
+}
 
 export function getStarterCopy(lang: UiLanguage): StarterCopy {
   return lang === "ko" ? KO_COPY : EN_COPY;
