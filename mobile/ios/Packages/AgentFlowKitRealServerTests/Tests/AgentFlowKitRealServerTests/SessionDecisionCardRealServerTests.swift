@@ -77,7 +77,7 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
         return "예산 기준안을 정리했습니다.\n```a2ui\n\(json)\n```"
     }
 
-    private static func roomProposalReply() throws -> String {
+    private static func roomProposalArguments() throws -> String {
         let proposal: [String: Any] = [
             "reason": "예산 기준 확인",
             "prompt": "적용 방식을 선택하세요.",
@@ -112,8 +112,7 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
             ]
         ]
         let data = try JSONSerialization.data(withJSONObject: proposal, options: [.sortedKeys, .withoutEscapingSlashes])
-        let json = String(decoding: data, as: UTF8.self)
-        return "제안합니다.\n<action_proposal>\(json)</action_proposal>\n<room_control action=\"complete\"/>"
+        return String(decoding: data, as: UTF8.self)
     }
 
     private static func triangulationVoteReply() throws -> String {
@@ -132,26 +131,11 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
         return String(decoding: data, as: UTF8.self)
     }
 
-    private static func providerScript(reply: String, triangulationReply: String? = nil) throws -> String {
+    private static func providerScript(reply: String) throws -> String {
         let thread = try codexLine(["type": "thread.started", "thread_id": "ios-dc3-thread"])
         let message = try codexLine(["type": "item.completed", "item": ["id": "m1", "type": "agent_message", "text": reply]])
         let done = try codexLine(["type": "turn.completed", "usage": ["input_tokens": 1, "output_tokens": 1]])
         let result = try codexLine(["type": "result", "subtype": "success", "session_id": "ios-dc3-session", "result": reply])
-        let triBranch: String
-        if let triangulationReply {
-            let triMessage = try codexLine(["type": "item.completed", "item": ["id": "m2", "type": "agent_message", "text": triangulationReply]])
-            triBranch = """
-                  *"skeptical refuter stance"*)
-            cat <<'AFDC4TRIEOF'
-            \(thread)
-            \(triMessage)
-            \(done)
-            AFDC4TRIEOF
-                    ;;
-            """
-        } else {
-            triBranch = ""
-        }
         return """
         #!/bin/sh
         set -eu
@@ -159,16 +143,11 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
         cat >/dev/null 2>&1 || true
         case "$CLI_ARGS" in
           *exec*)
-            case "$CLI_ARGS" in
-        \(triBranch)
-              *)
         cat <<'AFDC3EOF'
         \(thread)
         \(message)
         \(done)
         AFDC3EOF
-                ;;
-            esac
             ;;
           *)
         cat <<'AFDC3EOF'
@@ -176,6 +155,47 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
         AFDC3EOF
             ;;
         esac
+        """
+    }
+
+    private func roomProposalProviderScript() throws -> String {
+        let nativeTool = try String(
+            contentsOf: repoRootFromTestFile().appendingPathComponent("server-rs/crates/af-desk-server/tests/fixtures/room_native_tool.sh"),
+            encoding: .utf8
+        )
+        let proposal = try Self.roomProposalArguments()
+        let vote = try Self.triangulationVoteReply()
+        let thread = try Self.codexLine(["type": "thread.started", "thread_id": "ios-dc4-thread"])
+        let message = try Self.codexLine(["type": "item.completed", "item": ["id": "m1", "type": "agent_message", "text": "제안합니다."]])
+        let triMessage = try Self.codexLine(["type": "item.completed", "item": ["id": "m2", "type": "agent_message", "text": vote]])
+        let done = try Self.codexLine(["type": "turn.completed", "usage": ["input_tokens": 1, "output_tokens": 1]])
+        return """
+        #!/bin/sh
+        set -eu
+        CLI_ARGS="$*"
+        cat >/dev/null 2>&1 || true
+        case "$CLI_ARGS" in
+          *"skeptical refuter stance"*)
+        cat <<'AFDC4TRIEOF'
+        \(thread)
+        \(triMessage)
+        \(done)
+        AFDC4TRIEOF
+            exit 0
+            ;;
+        esac
+        \(nativeTool)
+        [ -n "$route_url" ] || { echo "afdesk MCP url missing" >&2; exit 1; }
+        proposal=$(cat <<'AFDC4CALLEOF'
+        \(proposal)
+        AFDC4CALLEOF
+        )
+        native_tool propose_next_actions "$proposal" 2>/dev/null || { echo "room proposal failed" >&2; exit 1; }
+        cat <<'AFDC4EOF'
+        \(thread)
+        \(message)
+        \(done)
+        AFDC4EOF
         """
     }
 
@@ -450,10 +470,7 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
     @MainActor
     func testRealServerRoomTriangulationDisplaysConversationRefLabel() async throws {
         try await withRealServer(
-            providerScript: try Self.providerScript(
-                reply: try Self.roomProposalReply(),
-                triangulationReply: try Self.triangulationVoteReply()
-            ),
+            providerScript: try roomProposalProviderScript(),
             label: "RealDc4RoomTriangulation"
         ) { server, repo in
             _ = try await Self.postJSON(

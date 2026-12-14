@@ -346,6 +346,10 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
     const secondChip = screen.getByTestId("bot-starter-chip-1");
     expect(secondChip.textContent).toBe(translate("en", "bots.pack.coding_coordinator.starter2"));
     fireEvent.click(secondChip);
+    expect(textarea.value).toBe(translate("ko", "bots.pack.coding_coordinator.starter1"));
+    fireEvent.click(screen.getByTestId("starter-overwrite-keep"));
+    fireEvent.click(secondChip);
+    fireEvent.click(screen.getByTestId("starter-overwrite-replace"));
     expect(textarea.value).toBe(translate("en", "bots.pack.coding_coordinator.starter2"));
     expect(onRunBot).not.toHaveBeenCalled();
 

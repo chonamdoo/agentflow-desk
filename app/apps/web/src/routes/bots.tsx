@@ -8,7 +8,6 @@ import {
 } from "@codeden/contracts";
 import type {
   BotLibraryEntry,
-  CompiledPageBundle,
   ImportBundleFile,
   PackInstallPreview,
   ScenarioPackV1,
@@ -60,7 +59,6 @@ import {
   dispatchCardTicket,
   fetchBotGenUiBlocks,
   fetchBotMessages,
-  fetchBotPageBundle,
   fetchBotRoomDetail,
   fetchBotRuns,
   fetchBotScopedData,
@@ -83,9 +81,11 @@ import {
 import { BotLibraryPanel } from "@/components/bots/p45-pages/BotLibraryPanel";
 import { BotPackInstallerModal } from "@/components/bots/p45-pages/BotPackInstallerModal";
 import { BotPagesViewer, PreviewBlobLru } from "@/components/bots/p45-pages/BotPagesViewer";
+import { usePagePreview } from "@/components/bots/p45-pages/use-page-preview";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { useI18n } from "@/lib/i18n";
 import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 
 const LIVE_BOT_EVENT_DEDUP_MS = 1_000;
@@ -134,12 +134,16 @@ export interface BotsPageProps {
   readonly initialAfProjects?: WorkspaceLinkItem[];
   readonly initialPacks?: ScenarioPackV1[];
   readonly initialLibrary?: readonly BotLibraryEntry[];
-  readonly initialPageBundle?: CompiledPageBundle | null;
   readonly initialInstallPreview?: PackInstallPreview | null;
   readonly onTicketDispatched?: (ticket: CardTicketDispatch) => void;
 }
 
-export function BotsPage({
+export function BotsPage(props: BotsPageProps = {}) {
+  const epoch = useComposerDraftAuthEpoch();
+  return <ScopedBotsPage key={epoch} {...props} />;
+}
+
+function ScopedBotsPage({
   routeBotId,
   routeRoomId,
   initialOpenCreate = false,
@@ -150,10 +154,9 @@ export function BotsPage({
   initialAfProjects = [],
   initialPacks = [],
   initialLibrary = [],
-  initialPageBundle = null,
   initialInstallPreview = null,
   onTicketDispatched,
-}: BotsPageProps = {}) {
+}: BotsPageProps) {
   const { lang } = useI18n();
   const [bots, setBots] = useState<BotRosterItem[]>(initialBots);
   const [selectedBotId, setSelectedBotId] = useState<string>(
@@ -177,7 +180,6 @@ export function BotsPage({
   const [pendingPreviewPack, setPendingPreviewPack] = useState<ScenarioPackV1 | null>(null);
   const [pendingPackFiles, setPendingPackFiles] = useState<ImportBundleFile[] | null>(null);
   const [installingPackId, setInstallingPackId] = useState<string | null>(null);
-  const [activeBundle, setActiveBundle] = useState<CompiledPageBundle | null>(initialPageBundle);
   const [lastDispatchedTicket, setLastDispatchedTicket] = useState<string | null>(null);
   const [dispatchError, setDispatchError] = useState<string | null>(null);
   const [createModalOpen, setCreateModalOpen] = useState(initialOpenCreate);
@@ -334,9 +336,14 @@ export function BotsPage({
   selectedRoomIdRef.current = selectedRoomId;
   const needsYouCardsRef = useRef(needsYouCards);
   needsYouCardsRef.current = needsYouCards;
-  const activeBundleRef = useRef(activeBundle);
-  activeBundleRef.current = activeBundle;
   const effectiveSelectedBotId = selectedBotId || bots[0]?.botId || "";
+  const {
+    bundle: activeBundle,
+    error: pageError,
+    open: openPage,
+    close: closePage,
+    changed: pageChanged,
+  } = usePagePreview(selectedRoomId ? `room:${selectedRoomId}` : `bot:${effectiveSelectedBotId}`);
   const effectiveSelectedBotIdRef = useRef(effectiveSelectedBotId);
   effectiveSelectedBotIdRef.current = effectiveSelectedBotId;
   const recentBotEventsRef = useRef(new Map<string, number>());
@@ -696,20 +703,10 @@ export function BotsPage({
           );
           break;
         case "bot.page_updated":
-          if (activeBundleRef.current?.pageId === event.payload.pageId) {
-            if (event.payload.action === "revoked" || event.payload.action === "deleted") {
-              setActiveBundle(null);
-            } else {
-              void fetchBotPageBundle(event.payload.botId, event.payload.pageId).then((res) => {
-                if (!mountedRef.current) return;
-                if (res.ok) {
-                  setActiveBundle(res.bundle);
-                } else {
-                  setActiveBundle(null);
-                }
-              });
-            }
-          }
+          pageChanged(
+            event.payload,
+            event.payload.action === "revoked" || event.payload.action === "deleted",
+          );
           break;
         case "bot.chat.delta": {
           const { botId, conversationId, messageId, seq, delta } = event.payload;
@@ -809,7 +806,7 @@ export function BotsPage({
 
       scheduleLiveRefresh();
     },
-    [commitTranscript, scheduleLiveRefresh],
+    [commitTranscript, pageChanged, scheduleLiveRefresh],
   );
 
   const handleBotChatMessageEvent = useCallback(
@@ -858,10 +855,24 @@ export function BotsPage({
         ts: env.ts,
       } as BotRealtimeEvent);
     });
+    const handleFocus = () => {
+      if (mountedRef.current) {
+        scheduleLiveRefresh();
+      }
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible" && mountedRef.current) {
+        scheduleLiveRefresh();
+      }
+    };
+    window.addEventListener("focus", handleFocus);
+    document.addEventListener("visibilitychange", handleVisibility);
     return () => {
       offBot();
       offBotChatMessage();
       offLive();
+      window.removeEventListener("focus", handleFocus);
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, [handleBotChatMessageEvent, handleLiveBotEvent, loadRoomDetail, scheduleLiveRefresh]);
 
@@ -938,6 +949,7 @@ export function BotsPage({
           return;
         }
         setDispatchError(result.error);
+        triggerRefresh();
       });
     },
     [onTicketDispatched, triggerRefresh],
@@ -1379,17 +1391,12 @@ export function BotsPage({
     ],
   );
 
-  const handleSelectLibraryEntry = useCallback((entry: BotLibraryEntry) => {
-    if (entry.category !== "pages") return;
-    setDispatchError(null);
-    void fetchBotPageBundle(entry.botId, entry.id).then((result) => {
-      if (!result.ok) {
-        setDispatchError(result.error);
-        return;
-      }
-      setActiveBundle(result.bundle);
-    });
-  }, []);
+  const handleSelectLibraryEntry = useCallback(
+    (entry: BotLibraryEntry) => {
+      if (entry.category === "pages") openPage(entry.botId, entry.id);
+    },
+    [openPage],
+  );
 
   return (
     <div
@@ -1618,19 +1625,23 @@ export function BotsPage({
           <BotLibraryPanel entries={libraryEntries} onSelectEntry={handleSelectLibraryEntry} />
         ) : null}
 
+        {pageError ? <p role="alert">{pageError}</p> : null}
         {activeBundle ? (
           <div className="flex flex-col gap-2">
             <div className="flex justify-end">
               <button
                 type="button"
                 data-testid="close-page-viewer-btn"
-                onClick={() => setActiveBundle(null)}
+                onClick={closePage}
                 className="rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent"
               >
                 Close Page Viewer
               </button>
             </div>
-            <BotPagesViewer bundle={activeBundle} />
+            <BotPagesViewer
+              key={`${activeBundle.botId}:${activeBundle.pageId}:${activeBundle.version}`}
+              bundle={activeBundle}
+            />
           </div>
         ) : null}
 

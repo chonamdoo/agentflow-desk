@@ -18,8 +18,9 @@ export interface ConnectorCardsProps {
   readonly onConfigure: (
     provider: MessengerProvider,
     config: Record<string, unknown>,
+    connectorId: string | null,
   ) => Promise<void>;
-  readonly onDisconnect: (provider: MessengerProvider) => Promise<void>;
+  readonly onDisconnect: (provider: MessengerProvider, connectorId: string | null) => Promise<void>;
   readonly onTestDelivery: (
     provider: MessengerProvider,
     input: { channelId: string; text?: string; dryRun: boolean },
@@ -132,11 +133,24 @@ export function ConnectorCards({
     setDraft(emptyDraft(provider));
   };
 
-  const handleSave = async (provider: MessengerProvider) => {
+  const handleSave = async (provider: MessengerProvider, connectorId: string | null) => {
+    if (provider === "whatsapp") {
+      if (!draft.accessToken.trim() || !draft.phoneNumberId.trim() || !draft.appSecret.trim()) {
+        setCardError(
+          isKo
+            ? "Access Token, Phone Number ID, App Secret를 모두 입력하세요"
+            : "Access Token, Phone Number ID, and App Secret are required",
+        );
+        return;
+      }
+    } else if (!draft.botToken.trim()) {
+      setCardError(isKo ? "Bot Token을 입력하세요" : "Bot Token is required");
+      return;
+    }
     setCardError(null);
     setBusyProvider(provider);
     try {
-      await onConfigure(provider, buildConfigPayload(provider, draft));
+      await onConfigure(provider, buildConfigPayload(provider, draft), connectorId);
       setDraft(emptyDraft());
       setEditingProvider(null);
     } catch (error) {
@@ -146,11 +160,11 @@ export function ConnectorCards({
     }
   };
 
-  const handleDisconnect = async (provider: MessengerProvider) => {
+  const handleDisconnect = async (provider: MessengerProvider, connectorId: string | null) => {
     setCardError(null);
     setBusyProvider(provider);
     try {
-      await onDisconnect(provider);
+      await onDisconnect(provider, connectorId);
       if (editingProvider === provider) setEditingProvider(null);
       if (testingProvider === provider) setTestingProvider(null);
     } catch (error) {
@@ -211,23 +225,27 @@ export function ConnectorCards({
               data-testid={`connector-card-${connector.provider}`}
               className="card flex flex-col gap-3 p-4"
             >
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex flex-col gap-1">
-                  <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex min-w-0 flex-col gap-1">
+                  <div className="flex flex-wrap items-center gap-2">
                     <h2 className="t-ui font-semibold text-fg">
                       {MESSENGER_PROVIDER_LABELS[connector.provider]}
                     </h2>
                     <Badge
                       data-testid={`connector-status-${connector.provider}`}
-                      tone={connector.configured ? "done" : "idle"}
-                      icon={connector.configured ? "check" : "idle"}
+                      tone={connector.configured ? (connector.enabled ? "done" : "needs") : "idle"}
+                      icon={connector.configured && connector.enabled ? "check" : "idle"}
                     >
                       {isKo
                         ? connector.configured
-                          ? `연결됨 (${connector.mode})`
+                          ? connector.enabled
+                            ? `연결됨 (${connector.mode})`
+                            : "일시 멈춤"
                           : "미연결"
                         : connector.configured
-                          ? `Connected (${connector.mode})`
+                          ? connector.enabled
+                            ? `Connected (${connector.mode})`
+                            : "Paused"
                           : "Not configured"}
                     </Badge>
                     <span className="rounded-full border border-line px-2 py-0.5 font-mono text-[10px] text-fg3">
@@ -266,8 +284,11 @@ export function ConnectorCards({
                       type="button"
                       size="sm"
                       variant="ghost"
+                      aria-label={`${MESSENGER_PROVIDER_LABELS[connector.provider]} ${isKo ? "연결 해제" : "Disconnect"}`}
                       data-testid={`connector-disconnect-btn-${connector.provider}`}
-                      onClick={() => void handleDisconnect(connector.provider)}
+                      onClick={() =>
+                        void handleDisconnect(connector.provider, connector.connectorId)
+                      }
                       disabled={isBusy}
                     >
                       <Unplug className="size-3.5 text-fg3" />
@@ -313,6 +334,7 @@ export function ConnectorCards({
                     type="button"
                     size="xs"
                     variant="ghost"
+                    aria-label={`${MESSENGER_PROVIDER_LABELS[connector.provider]} ${isKo ? "웹훅 주소 복사" : "Copy webhook URL"}`}
                     onClick={() => void copyWebhookUrl(connector.provider, connector.webhookPath)}
                   >
                     {copiedProvider === connector.provider ? (
@@ -643,7 +665,7 @@ export function ConnectorCards({
                       type="button"
                       size="sm"
                       data-testid={`connector-save-btn-${connector.provider}`}
-                      onClick={() => void handleSave(connector.provider)}
+                      onClick={() => void handleSave(connector.provider, connector.connectorId)}
                       disabled={isBusy}
                     >
                       Save Credentials

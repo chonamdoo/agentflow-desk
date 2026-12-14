@@ -27,7 +27,7 @@ beforeEach(() => {
 });
 
 function StaleConfirmHarness() {
-  const ctrl = useHomeProjectRequestController();
+  const ctrl = useHomeProjectRequestController(roleDraftKey("orchestrator", null));
   return (
     <div>
       <span data-testid="phase">
@@ -531,6 +531,52 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     const keptDraft = getDraft(useComposerStore.getState(), key);
     expect(keptDraft.text).toBe("Inspect attached screenshot");
     expect(keptDraft.attachments).toHaveLength(1);
+  });
+
+  it("keeps the chosen project with the draft across navigation and rejects a reused id", async () => {
+    const base = createMockClient();
+    const send = vi.fn(base.orchestration.send);
+    const sendHomeProjectRequest = vi.fn(base.orchestration.sendHomeProjectRequest);
+    const client = {
+      ...base,
+      orchestration: { ...base.orchestration, send, sendHomeProjectRequest },
+      getSnapshot: async () => {
+        const snapshot = await base.getSnapshot();
+        return {
+          ...snapshot,
+          sessions: snapshot.sessions.filter((item) => item.role === "agent"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+    };
+    const view = <RoleChat kind="orchestrator" projectId={null} empty={() => null} />;
+    const first = renderWithClient(view, client);
+    const picker = await screen.findByTestId("home-project-target-select");
+    fireEvent.change(picker, { target: { value: "p-storefront" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Message" }), {
+      target: { value: "Check this release" },
+    });
+    first.unmount();
+    renderWithClient(view, {
+      ...client,
+      getSnapshot: async () => {
+        const snapshot = await client.getSnapshot();
+        return {
+          ...snapshot,
+          projects: snapshot.projects.map((item) =>
+            item.id === "p-storefront" ? { ...item, createdAt: "2026-12-13T00:00:00Z" } : item,
+          ),
+        };
+      },
+    });
+    const input = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect((await screen.findByTestId("home-project-request-error")).textContent).toContain(
+      "대상을 다시 선택",
+    );
+    expect(send).not.toHaveBeenCalled();
+    expect(sendHomeProjectRequest).not.toHaveBeenCalled();
+    expect((input as HTMLTextAreaElement).value).toBe("Check this release");
   });
 
   it("disables project target selector while confirm is in flight and re-enables for subsequent requests", async () => {

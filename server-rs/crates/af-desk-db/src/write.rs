@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::migrate::{DbError, DeskDb};
-use crate::models::{AutomationRecord, AutomationRunRecord, ProjectRecord};
+use crate::models::{AutomationRecord, AutomationRunRecord, PROJECT_SLUG_LIMIT, ProjectRecord};
 use crate::qa_nodes_leases::{
     is_any_qa_node_online_for_request, now_mono_ms, sweep_expired_qa_leases_on_conn,
 };
@@ -210,23 +210,18 @@ pub(crate) fn with_write_tx<T>(
 }
 
 fn unique_project_slug(conn: &Connection, base_slug: &str) -> Result<String, DbError> {
-    let mut candidate = base_slug.to_string();
-    for suffix in 0usize..500 {
-        if suffix > 0 {
-            candidate = format!("{base_slug}-{suffix}");
-        }
-        let hit: Option<String> = conn
-            .query_row(
-                "SELECT id FROM projects WHERE slug = ?1 LIMIT 1",
-                [&candidate],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if hit.is_none() {
-            return Ok(candidate);
-        }
+    let stem = |limit: usize| base_slug[..base_slug.len().min(limit)].trim_end_matches('-');
+    let mut candidate = stem(PROJECT_SLUG_LIMIT).to_owned();
+    let mut exists = conn.prepare("SELECT 1 FROM projects WHERE slug = ?1 LIMIT 1")?;
+    let mut suffixes = 1..500;
+    while exists.exists([&candidate])? {
+        let suffix = match suffixes.next() {
+            Some(index) => index.to_string(),
+            None => new_uuid()[..8].to_owned(),
+        };
+        candidate = format!("{}-{suffix}", stem(PROJECT_SLUG_LIMIT - suffix.len() - 1));
     }
-    Ok(format!("{base_slug}-{}", &new_uuid()[..8]))
+    Ok(candidate)
 }
 
 pub fn strip_remote_url_credentials(url: &str) -> String {
@@ -333,19 +328,7 @@ impl DeskDb {
             })?
             .to_string();
 
-        let existing_id: Option<String> = self.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT id FROM projects WHERE path = ?1 LIMIT 1",
-                    [&path_str],
-                    |r| r.get(0),
-                )
-                .optional()?)
-        })?;
-        if let Some(eid) = existing_id {
-            let existing = self.get_project(&eid)?;
-            return Ok((existing, false));
-        }
+        let canonical_path = fs::canonicalize(&path_str).ok();
 
         let name = input
             .get("name")
@@ -376,9 +359,22 @@ impl DeskDb {
         let now = now_iso();
         let base_slug = slugify(&name);
 
-        let proj_id = id.clone();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
+        self.with_write_tx(|tx| {
+                let existing: Option<String> = tx
+                    .query_row("SELECT id FROM projects WHERE path = ?1", [&path_str], |r| r.get(0))
+                    .optional()?;
+                if let Some(existing) = existing {
+                    return Ok((get_project_on_conn(tx, &existing)?, false));
+                }
+                if let Some(canonical_path) = canonical_path {
+                    let mut stmt = tx.prepare("SELECT id, path FROM projects")?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        if fs::canonicalize(row.get::<_, String>(1)?).is_ok_and(|p| p == canonical_path) {
+                            return Ok((get_project_on_conn(tx, &row.get::<_, String>(0)?)?, false));
+                        }
+                    }
+                }
                 let slug = unique_project_slug(tx, &base_slug)?;
                 let max_sort: i64 = tx.query_row(
                     "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM projects",
@@ -406,7 +402,7 @@ impl DeskDb {
                         no_comment_policy
                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'assisted', '.agent-flow/VISION.md', NULL, 0, NULL, ?12, ?13, 0, ?14, ?15, NULL, ?16, ?16, NULL, ?17)",
                     params![
-                        proj_id,
+                        id,
                         kind,
                         name,
                         slug,
@@ -425,17 +421,23 @@ impl DeskDb {
                         i64::from(no_comment_policy),
                     ],
                 )?;
-                let proj = get_project_on_conn(tx, &proj_id)?;
-                let _ = append_event_on_conn(
-                    tx,
-                    None,
-                    "project.created",
-                    &json!({ "project": proj }),
-                )?;
-                Ok(())
-            })
-        })?;
-        Ok((self.get_project(&id)?, true))
+                let proj = get_project_on_conn(tx, &id)?;
+                append_event_on_conn(tx, None, "project.created", &json!({ "project": proj }))?;
+                Ok((proj, true))
+        })
+    }
+
+    pub fn restore_registered_project(&self, id: &str) -> Result<(), DbError> {
+        self.with_write_tx(|tx| {
+            if tx.execute(
+                "UPDATE projects SET archived_at = NULL, updated_at = ?1 WHERE id = ?2 AND archived_at IS NOT NULL",
+                params![now_iso(), id],
+            )? > 0 {
+                let project = get_project_on_conn(tx, id)?;
+                append_event_on_conn(tx, None, "project.updated", &json!({ "project": project }))?;
+            }
+            Ok(())
+        })
     }
 
     pub fn update_project(&self, id: &str, patch: &Value) -> Result<ProjectRecord, DbError> {

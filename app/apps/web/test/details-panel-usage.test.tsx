@@ -1,4 +1,4 @@
-import type { Session, SessionUsage, Usage, UsageTotals } from "@codeden/contracts";
+import { type Session, SessionUsage, type Usage, type UsageTotals } from "@codeden/contracts";
 import { screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mockUsageApi } from "@/components/usage/mock-data";
@@ -120,5 +120,185 @@ describe("DetailsPanel context window (§12.6: cost sources are labelled honestl
     for (const figure of MADE_UP) expect(text).not.toContain(figure);
     expect(barWidth).toBeNull();
     expect((await screen.findByTestId("session-cost")).textContent).toBe("Not priced·4k tok");
+  });
+
+  it("hydrates unknown context usage from live Rust REST wire JSON without showing false 0%", async () => {
+    const parsed = SessionUsage.parse({
+      sessionId: ID,
+      totals: {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 0,
+        costUsd: 0,
+        resolvedCostUsd: null,
+        costStatus: "no_data",
+        usageStatus: "no_data",
+        estimatedCostUsd: 0,
+        unpricedTurns: 0,
+        turns: 0,
+        sessions: 0,
+        cacheHitRate: null,
+      },
+      turns: 0,
+      contextUsage: {
+        model: "claude-sonnet-4-6",
+        usageStatus: "unknown",
+        usedTokens: null,
+        remainingTokens: null,
+        contextWindowTokens: 200_000,
+        usedPercent: null,
+        compaction: {
+          owner: "provider",
+          source: "provider_default",
+          inheritedFrom: "provider",
+          thresholdPercent: null,
+          thresholdTokens: null,
+          wouldTrigger: null,
+          autoCompactCount: 0,
+          manualCompactCount: 0,
+          totalCompactCount: 0,
+        },
+      },
+    });
+    vi.spyOn(mockUsageApi, "session").mockResolvedValue(parsed);
+    renderWithClient(
+      <>
+        <SessionCostChip sessionId={ID} />
+        <DetailsPanel session={session({ provider: "claude", model: "claude-sonnet-4-6" })} />
+      </>,
+      undefined,
+      { withRouter: true },
+    );
+    const { text, barWidth } = await contextWindow("No usage yet");
+    const reading = await screen.findByTestId("context-window-reading");
+    expect(reading.textContent).toBe("— / 200K tokens");
+    expect(reading.getAttribute("data-usage-status")).toBe("unknown");
+    expect(text).not.toMatch(/\b0%/);
+    expect(text).not.toMatch(/\b0\s*\/\s*\d/);
+    expect(barWidth).toBeNull();
+    expect(screen.queryByTestId("session-cost")).toBeNull();
+  });
+
+  it("hydrates observed 0 tokens from live Rust REST wire JSON distinctly from unknown", async () => {
+    const parsed = SessionUsage.parse({
+      sessionId: ID,
+      totals: {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 0,
+        costUsd: 0,
+        resolvedCostUsd: 0,
+        costStatus: "reported",
+        usageStatus: "observed",
+        estimatedCostUsd: 0,
+        unpricedTurns: 0,
+        turns: 1,
+        sessions: 1,
+        cacheHitRate: null,
+      },
+      turns: 1,
+      contextUsage: {
+        model: "claude-sonnet-4-6",
+        usageStatus: "observed",
+        usedTokens: 0,
+        remainingTokens: 200_000,
+        contextWindowTokens: 200_000,
+        usedPercent: 0,
+        compaction: {
+          owner: "provider",
+          source: "provider_default",
+          inheritedFrom: "provider",
+          thresholdPercent: null,
+          thresholdTokens: null,
+          wouldTrigger: null,
+          autoCompactCount: 0,
+          manualCompactCount: 0,
+          totalCompactCount: 0,
+        },
+      },
+    });
+    vi.spyOn(mockUsageApi, "session").mockResolvedValue(parsed);
+    renderWithClient(
+      <>
+        <SessionCostChip sessionId={ID} />
+        <DetailsPanel session={session({ provider: "claude", model: "claude-sonnet-4-6" })} />
+      </>,
+      undefined,
+      { withRouter: true },
+    );
+    const { text, barWidth } = await contextWindow("$0.00 this session");
+    const reading = await screen.findByTestId("context-window-reading");
+    expect(reading.textContent).toBe("0 / 200K tokens · 0%");
+    expect(reading.getAttribute("data-usage-status")).toBe("observed");
+    expect(text).not.toContain("No usage yet");
+    expect(barWidth).toBe("0%");
+    expect((await screen.findByTestId("session-cost")).textContent).toBe("$0.00·0 tok");
+  });
+
+  it("hydrates observed positive tokens and compaction policy after model switch", async () => {
+    const parsed = SessionUsage.parse({
+      sessionId: ID,
+      totals: {
+        inputTokens: 140_000,
+        outputTokens: 10_000,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 150_000,
+        costUsd: 0.85,
+        resolvedCostUsd: 0.85,
+        costStatus: "estimated",
+        usageStatus: "observed",
+        estimatedCostUsd: 0.85,
+        unpricedTurns: 0,
+        turns: 2,
+        sessions: 1,
+        cacheHitRate: null,
+      },
+      turns: 2,
+      latestTurnContextTokens: 150_000,
+      contextUsage: {
+        model: "claude-opus-4-6",
+        usageStatus: "observed",
+        usedTokens: 150_000,
+        remainingTokens: 50_000,
+        contextWindowTokens: 200_000,
+        usedPercent: 75,
+        compaction: {
+          owner: "user",
+          source: "user_setting",
+          inheritedFrom: "global",
+          thresholdPercent: 70,
+          thresholdTokens: 140_000,
+          wouldTrigger: true,
+          autoCompactCount: 1,
+          manualCompactCount: 0,
+          totalCompactCount: 1,
+        },
+      },
+    });
+    vi.spyOn(mockUsageApi, "session").mockResolvedValue(parsed);
+    renderWithClient(
+      <>
+        <SessionCostChip sessionId={ID} />
+        <DetailsPanel session={session({ provider: "claude", model: "claude-opus-4-6" })} />
+      </>,
+      undefined,
+      { withRouter: true },
+    );
+    const { barWidth } = await contextWindow("≈ $0.85 this session");
+    const reading = await screen.findByTestId("context-window-reading");
+    expect(reading.textContent).toBe("150K / 200K tokens · 75%");
+    expect(reading.getAttribute("data-usage-status")).toBe("observed");
+    expect(barWidth).toBe("75%");
+    const policy = await screen.findByTestId("context-compaction-policy");
+    expect(policy.textContent).toBe("Auto-compact at 70% (140K tokens) · threshold reached");
+    expect((await screen.findByTestId("session-cost")).textContent).toBe("≈ $0.85·150k tok");
   });
 });

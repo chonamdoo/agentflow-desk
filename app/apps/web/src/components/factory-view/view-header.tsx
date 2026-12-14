@@ -9,11 +9,12 @@ import { DrainChip } from "@/components/factory/drain-chip";
 import { FactoryRunButtons } from "@/components/factory/factory-actions";
 import { FactoryGuideButton } from "@/components/factory/factory-guide";
 import { KillSwitchButton } from "@/components/factory/kill-switch";
-import { LOOP_LABEL, MODE_LABEL } from "@/components/factory/meta";
+import { LOOP_LABEL } from "@/components/factory/meta";
 import { WipChip } from "@/components/factory/wip-chip";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { factoryKeys } from "@/lib/factory";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { ViewMode } from "./view-mode";
 import { ViewModeToggle } from "./view-mode-toggle";
@@ -110,6 +111,7 @@ export function ViewHeader({
   view: ViewMode;
   storeys?: ReactNode;
 }) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const full = useFullscreen();
@@ -134,7 +136,7 @@ export function ViewHeader({
         <div className="min-w-0">
           <h1 className="t truncate leading-tight">{project.name}</h1>
           <div className="m flex min-w-0 items-center gap-1.5">
-            <span className="shrink-0">{MODE_LABEL[f.mode]}</span>
+            <span className="shrink-0">{t(`project.mode.${f.mode}`)}</span>
             {f.experimental && <ExperimentalBadge />}
           </div>
         </div>
