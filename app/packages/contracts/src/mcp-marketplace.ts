@@ -1,7 +1,19 @@
 import { z } from "zod";
 import { McpServerSpec } from "./agent-config";
 import { McpServerTestResult, McpTestTool } from "./agent-config-mcp-test";
-import { ActionClassSchema } from "./bots/schemas";
+import { CANONICAL_ACTION_CLASSES } from "./bots/schemas";
+
+export const MCP_CATALOG_DISPLAY_EXTRA_ACTION_CLASSES = [
+  "send_message",
+  "browser_read",
+  "browser_interact",
+] as const;
+
+export const McpCatalogDisplayActionClass = z.enum([
+  ...CANONICAL_ACTION_CLASSES,
+  ...MCP_CATALOG_DISPLAY_EXTRA_ACTION_CLASSES,
+]);
+export type McpCatalogDisplayActionClass = z.infer<typeof McpCatalogDisplayActionClass>;
 
 const SHELL_METACHAR_RE = /(?:[;|&`<>]|\$\(|\$(?!\{[A-Za-z_][A-Za-z0-9_]*\})|\r|\n|\0)/;
 const UNPINNED_VERSION_RE = /^(?:latest|next|canary|beta|alpha|rc|\*|x)$/i;
@@ -64,7 +76,7 @@ export function containsShellMetacharacters(value: string): boolean {
 
 export const McpMarketplacePinnedPackage = z
   .object({
-    registry: z.enum(["npm", "pypi", "oci"]),
+    registry: z.enum(["npm", "pypi", "oci", "remote"]),
     name: z
       .string()
       .min(1)
@@ -82,6 +94,7 @@ export const McpMarketplacePinnedPackage = z
     integritySha256: z
       .string()
       .regex(/^[0-9a-f]{64}$/)
+      .nullable()
       .optional(),
   })
   .strict();
@@ -96,9 +109,9 @@ export const McpMarketplaceRequiredSecret = z
       .regex(/^[A-Za-z_][A-Za-z0-9_-]*$/),
     labelKo: z.string().min(1).max(120),
     kind: z.enum(["env", "bearer", "header"]),
-    headerName: z.string().min(1).max(100).optional(),
+    headerName: z.string().min(1).max(100).nullable().optional(),
     required: z.boolean(),
-    helpUrl: z.url().optional(),
+    helpUrl: z.url().nullable().optional(),
   })
   .strict();
 export type McpMarketplaceRequiredSecret = z.infer<typeof McpMarketplaceRequiredSecret>;
@@ -112,7 +125,7 @@ export const McpMarketplaceConfigField = z
       .regex(/^[A-Za-z_][A-Za-z0-9_]*$/),
     labelKo: z.string().min(1).max(120),
     placeholder: z.string().max(200).optional(),
-    defaultValue: z.string().max(400).optional(),
+    defaultValue: z.string().max(400).nullable().optional(),
     required: z.boolean(),
     kind: z.enum(["text", "path", "url"]),
   })
@@ -138,7 +151,7 @@ export const McpMarketplaceCommandTemplate = z
           }),
       )
       .max(32),
-    env: z.record(z.string(), z.string()).optional(),
+    env: z.record(z.string(), z.string()).nullable().optional(),
   })
   .strict();
 export type McpMarketplaceCommandTemplate = z.infer<typeof McpMarketplaceCommandTemplate>;
@@ -155,14 +168,15 @@ export const McpCatalogEntrySchema = z
     transport: McpMarketplaceTransport,
     hostCompat: McpMarketplaceHostCompat,
     riskTier: McpMarketplaceRiskTier,
-    defaultActionClasses: z.array(ActionClassSchema).min(1).max(12),
+    defaultActionClasses: z.array(McpCatalogDisplayActionClass).min(1).max(12),
     pinnedPackage: McpMarketplacePinnedPackage.optional(),
-    commandTemplate: McpMarketplaceCommandTemplate.optional(),
+    commandTemplate: McpMarketplaceCommandTemplate.nullable().optional(),
     urlTemplate: z
       .url()
       .refine((v) => v.startsWith("https://"), {
         message: "Remote MCP endpoint must use https://",
       })
+      .nullable()
       .optional(),
     requiredSecrets: z.array(McpMarketplaceRequiredSecret).max(16),
     configFields: z.array(McpMarketplaceConfigField).max(16),
@@ -184,6 +198,12 @@ export const McpCatalogEntrySchema = z
           code: "custom",
           path: ["pinnedPackage"],
           message: "stdio entry requires pinnedPackage with exactVersion",
+        });
+      } else if (entry.pinnedPackage.registry === "remote") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["pinnedPackage", "registry"],
+          message: "stdio entry cannot use remote pinnedPackage registry",
         });
       }
     } else if (!entry.urlTemplate) {
@@ -239,7 +259,7 @@ export const McpMarketplacePreviewResponse = z
     currentHostKind: McpMarketplaceHostKind,
     hostCompatible: z.boolean(),
     riskTier: McpMarketplaceRiskTier,
-    defaultActionClasses: z.array(ActionClassSchema),
+    defaultActionClasses: z.array(McpCatalogDisplayActionClass),
     resolvedSpecWithoutSecrets: McpServerSpec,
     requiredSecrets: z.array(McpMarketplaceRequiredSecret),
     targetProviders: z.array(McpMarketplaceProviderTarget),

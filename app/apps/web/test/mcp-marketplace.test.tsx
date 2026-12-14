@@ -167,10 +167,7 @@ describe("McpMarketplaceView & McpInstallDrawer", () => {
 
   it("enforces masked write-only secrets and 2-step CAS owner confirmation before install", async () => {
     const { client, previewSpy, installSpy } = setupMockClient();
-    renderWithClient(
-      <McpMarketplaceView bots={[{ botId: "bot-1", name: "코딩" }]} />,
-      client,
-    );
+    renderWithClient(<McpMarketplaceView bots={[{ botId: "bot-1", name: "코딩" }]} />, client);
 
     await waitFor(() => {
       expect(screen.getByTestId("mcp-install-open-github")).toBeTruthy();
@@ -365,5 +362,83 @@ describe("McpMarketplaceView & McpInstallDrawer", () => {
     expect(
       (within(threadsModal).getByTestId("wizard-label-input") as HTMLInputElement).placeholder,
     ).toBe("Threads 연결");
+  });
+
+  it("renders catalog and installs query errors separately without hiding installs 503 and recovers on refresh (#840)", async () => {
+    vi.spyOn(channelsApi, "fetchUnifiedConnectors").mockResolvedValue({
+      connectors: [],
+      gate: { blocked: false, code: null, hostMode: "local_mac", estop: false },
+      mcpConnectors: [],
+      oauthConfiguredProviders: [],
+    });
+    const { client } = setupMockClient();
+    client.mcpMarketplace.catalog = vi.fn(async () => {
+      throw new Error("catalog 500 failure");
+    });
+    client.mcpMarketplace.installs = vi.fn(async () => {
+      throw new Error("installs 503 unavailable");
+    });
+
+    renderWithClient(<McpMarketplaceView />, client);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("mcp-marketplace-catalog-error").textContent).toContain(
+        "catalog 500 failure",
+      );
+      expect(screen.getByTestId("mcp-marketplace-installs-error").textContent).toContain(
+        "installs 503 unavailable",
+      );
+    });
+
+    client.mcpMarketplace.catalog = vi.fn(async () => ({
+      entries: [GITHUB_ENTRY, POSTGRES_ENTRY],
+      source: "builtin" as const,
+      currentHostKind: "local_mac" as const,
+      remoteUpdatedAt: null,
+    }));
+    client.mcpMarketplace.installs = vi.fn(async () => ({ installs: [] }));
+
+    const refreshBtn = screen.getByRole("button", { name: "새로고침" }) as HTMLButtonElement;
+    await waitFor(() => expect(refreshBtn.disabled).toBe(false));
+    fireEvent.click(refreshBtn);
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("mcp-marketplace-error")).toBeNull();
+      expect(screen.getByTestId("mcp-card-github")).toBeTruthy();
+      expect(screen.getByTestId("mcp-card-postgres")).toBeTruthy();
+    });
+  });
+
+  it("handles null config field defaultValue cleanly when opening install drawer (#840)", async () => {
+    const { client } = setupMockClient();
+    const entryWithNullDefault: McpCatalogEntry = {
+      ...POSTGRES_ENTRY,
+      configFields: [
+        {
+          key: "rootDir",
+          labelKo: "허용 폴더 경로",
+          placeholder: "/Users/me/workspace",
+          defaultValue: null,
+          required: true,
+          kind: "path",
+        },
+      ],
+    };
+    client.mcpMarketplace.catalog = vi.fn(async () => ({
+      entries: [entryWithNullDefault],
+      source: "builtin" as const,
+      currentHostKind: "local_mac" as const,
+      remoteUpdatedAt: null,
+    }));
+
+    renderWithClient(<McpMarketplaceView />, client);
+    await waitFor(() => {
+      expect(screen.getByTestId("mcp-install-open-postgres")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("mcp-install-open-postgres"));
+    const input = screen.getByTestId("mcp-cfg-rootDir") as HTMLInputElement;
+    expect(input.value).toBe("");
+    expect(input.placeholder).toBe("/Users/me/workspace");
   });
 });
