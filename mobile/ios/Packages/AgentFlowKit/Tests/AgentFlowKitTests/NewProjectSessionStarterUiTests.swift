@@ -78,7 +78,7 @@ private actor FakeNewProjectSessionClient: NewProjectSessionClient {
             projectId: projectId,
             title: "새 일반 대화",
             status: "running",
-            role: "general",
+            role: "worker",
             updatedAt: Date()
         )
     }

@@ -264,7 +264,7 @@ package struct WorkspaceClient: Sendable {
 
     private struct CreateGeneralSessionRequest: Encodable {
         let projectId: String
-        let sessionMode: String
+        let role: String
         let prompt: String
         let requestId: String
         let attachments: [ChatAttachmentUploadDTO]?
@@ -287,7 +287,7 @@ package struct WorkspaceClient: Sendable {
         let encodedAttachments = attachments.isEmpty ? nil : attachments.map(ChatAttachmentUploadDTO.init)
         let requestBody = CreateGeneralSessionRequest(
             projectId: projectId,
-            sessionMode: "general",
+            role: "worker",
             prompt: trimmedPrompt,
             requestId: requestId,
             attachments: encodedAttachments
