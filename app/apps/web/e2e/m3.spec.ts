@@ -1,4 +1,13 @@
-import { expect, type Page, test } from "@playwright/test";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  ArchivedSessionsPage,
+  SessionSnapshot,
+  Snapshot,
+  UiServerMessage,
+} from "@codeden/contracts";
+import { expect, type Page, test, type WebSocket } from "@playwright/test";
+import { startE2eServer } from "./support/server";
 
 const env = (name: string) => {
   const value = process.env[name];
@@ -39,15 +48,16 @@ async function automationFor(page: Page, project: string, templateId: string): P
   return found;
 }
 
-test.beforeEach(async ({ page }) => {
+async function setupAutomations(page: Page) {
   await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
   await api(page, "POST", "/setup/complete", {});
   await api(page, "PATCH", "/settings", { automations: { enabled: true } });
-});
+}
 
 test("a template added on a project runs now on the Fake provider and shows in history", async ({
   page,
 }) => {
+  await setupAutomations(page);
   const project = await projectId(page);
   const base = env("CODEDEN_E2E_URL");
 
@@ -108,6 +118,7 @@ test("a template added on a project runs now on the Fake provider and shows in h
 });
 
 test("skip the next scheduled run from Now / Next, and see PM skips live", async ({ page }) => {
+  await setupAutomations(page);
   const project = await projectId(page);
   const audit = await automationFor(page, project, "security-audit");
   const deps = await automationFor(page, project, "dependency-updates");
@@ -144,3 +155,266 @@ test("skip the next scheduled run from Now / Next, and see PM skips live", async
     await api(page, "POST", `/automations/${item.automation.id}/disable`, {});
   }
 });
+
+function installCountingProvider(base: string) {
+  const bin = join(base, "automation-provider.mjs");
+  const calls = join(base, "calls");
+  writeFileSync(calls, "");
+  writeFileSync(
+    bin,
+    `#!${process.execPath}
+import { appendFileSync, readFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const calls = ${JSON.stringify(calls)};
+const emit = (frame) => console.log(JSON.stringify(frame));
+function reply(provider) {
+  appendFileSync(calls, provider + "\\n");
+  return "C45 reply " + readFileSync(calls, "utf8").trim().split("\\n").length;
+}
+if (process.argv.includes("acp")) {
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method, params } = JSON.parse(line);
+    if (id == null) continue;
+    let result = {};
+    if (method === "initialize") result = { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } };
+    if (method === "session/new") result = { sessionId: "agy-" + process.pid };
+    if (method === "session/prompt") {
+      emit({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: reply("agy") } } } });
+      result = { stopReason: "end_turn" };
+    }
+    emit({ jsonrpc: "2.0", id, result });
+    if (method === "session/close") break;
+  }
+} else if (process.argv.includes("exec")) {
+  emit({ type: "thread.started", thread_id: "thread-" + process.pid });
+  emit({ type: "item.completed", item: { type: "agent_message", id: "item-" + process.pid, text: reply("codex") } });
+  emit({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } });
+} else if (process.argv.includes("-p") || process.argv.includes("--print")) {
+  emit({ type: "result", subtype: "success", session_id: "session-" + process.pid, result: reply("claude") });
+}
+`,
+    { mode: 0o755 },
+  );
+  return bin;
+}
+
+for (const hasTouch of [false, true]) {
+  test.describe(`C45 ${hasTouch ? "touch" : "wide"}`, () => {
+    test.use({
+      hasTouch,
+      viewport: hasTouch ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+    });
+
+    for (const provider of ["claude", "codex", "agy"]) {
+      test(`${provider}: a manual worker preserves the open session, archived worker view, and role guards`, async ({
+        page,
+        request: unauthenticated,
+      }) => {
+        const server = await startE2eServer({
+          pinPath: true,
+          env: (base, serverEnv) => ({
+            ...serverEnv,
+            AFDESK_TEST_PROVIDER_BIN: installCountingProvider(base),
+          }),
+        });
+        try {
+          const headers = { authorization: `Bearer ${server.token}` };
+          const request = async (method: string, path: string, data?: unknown) => {
+            const response = await page.request.fetch(`${server.url}/api${path}`, {
+              method,
+              headers,
+              data,
+            });
+            expect(response.ok(), `${method} ${path}: ${response.status()}`).toBe(true);
+            return response;
+          };
+          const errors: string[] = [];
+          page.on("pageerror", (error) => errors.push(error.message));
+          await page.goto(server.launchUrl);
+          await request("POST", "/setup/complete", {});
+          await request("PATCH", "/settings", { automations: { enabled: true } });
+          const project = await request("POST", "/projects", {
+            source: { type: "local", path: server.repo },
+          });
+          const projectId = (await project.json()).project.id;
+          if (provider === "agy") {
+            const readOnly = await page.request.post(`${server.url}/api/sessions`, {
+              headers,
+              data: { projectId, provider, role: "pm", input: { text: "Read-only request" } },
+            });
+            expect(readOnly.status()).toBe(503);
+            expect((await readOnly.json()).error.code).toBe("capability_unavailable");
+          }
+          for (const badRole of ["unknown", "explorer"]) {
+            const rejectedCreate = await page.request.post(`${server.url}/api/sessions`, {
+              headers,
+              data: { projectId, provider, role: badRole, title: "Rejected Role" },
+            });
+            expect(rejectedCreate.status()).toBe(400);
+            expect((await rejectedCreate.json()).error.code).toBe("invalid_session_role");
+          }
+          const start = await request("POST", "/sessions", {
+            projectId,
+            provider,
+            role: "agent",
+            title: "C45 Primary Session",
+            purpose: "C45 conversation",
+            input: { text: "First request" },
+          });
+          const { sessionId } = await start.json();
+          const beforeRejectedPatch = Snapshot.parse(await (await request("GET", "/snapshot")).json());
+          const rejectedPatch = await page.request.patch(`${server.url}/api/sessions/${sessionId}`, {
+            headers,
+            data: { role: "unknown", title: "Should Not Mutate" },
+          });
+          expect(rejectedPatch.status()).toBe(400);
+          expect((await rejectedPatch.json()).error.code).toBe("invalid_session_role");
+          const afterRejectedPatch = Snapshot.parse(await (await request("GET", "/snapshot")).json());
+          expect(afterRejectedPatch.seq).toBe(beforeRejectedPatch.seq);
+          expect(afterRejectedPatch.sessions.find((s) => s.id === sessionId)?.title).toBe(
+            "C45 Primary Session",
+          );
+
+          const url = `${server.url}/sessions/${sessionId}`;
+          const subscriptions = new Set<WebSocket>();
+          let updatedSeq = 0;
+          let documentId = 0;
+          page.on("websocket", (socket) => {
+            if (new URL(socket.url()).pathname !== "/ws") return;
+            const openedIn = documentId;
+            socket.on("close", () => subscriptions.delete(socket));
+            socket.on("framesent", ({ payload }) => {
+              const frame = JSON.parse(payload.toString());
+              if (frame.type === "subscribe" && frame.agentEvents === false) {
+                subscriptions.add(socket);
+              }
+              if (frame.type === "unsubscribe") subscriptions.delete(socket);
+            });
+            socket.on("framereceived", ({ payload }) => {
+              if (openedIn !== documentId || !subscriptions.has(socket)) return;
+              const message = UiServerMessage.safeParse(JSON.parse(payload.toString()));
+              if (!message.success || message.data.type !== "events") return;
+              for (const event of message.data.events) {
+                if (event.sessionId === sessionId && event.type === "session.updated") {
+                  updatedSeq = Math.max(updatedSeq, event.seq);
+                }
+              }
+            });
+          });
+          await page.goto(url);
+          const thread = page.locator("[data-retained-transcripts]");
+          const first = thread.getByText("C45 reply 1", { exact: true });
+          await expect(first).toBeVisible();
+          await expect.poll(() => subscriptions.size).toBeGreaterThan(0);
+          const before = Snapshot.parse(await (await request("GET", "/snapshot")).json());
+          expect(before.sessions.filter((s) => s.role === "worker")).toHaveLength(0);
+
+          const created = await request("POST", "/automations", {
+            name: "C45 manual",
+            trigger: { type: "manual" },
+            enabled: true,
+            action: { type: "start_session", provider, prompt: "Check the project" },
+            target: { type: "project", projectId },
+          });
+          expect(created.status()).toBe(201);
+          const { id } = await created.json();
+          const denied = await unauthenticated.post(`${server.url}/api/automations/${id}/run`, {
+            data: { projectId },
+          });
+          expect(denied.status()).toBe(401);
+          const calls = join(server.home, "..", "calls");
+          expect(readFileSync(calls, "utf8").trim().split("\n")).toEqual([provider]);
+          const run = await request("POST", `/automations/${id}/run`, { projectId });
+          expect(run.status()).toBe(200);
+          const { sessionId: workerId } = await run.json();
+          await expect
+            .poll(async () => {
+              const response = await request("GET", `/sessions/${workerId}/snapshot`);
+              return SessionSnapshot.parse(await response.json()).session.status;
+            })
+            .toMatch(/^(idle|completed)$/);
+          await expect(first).toBeVisible();
+
+          expect(readFileSync(calls, "utf8").trim().split("\n")).toEqual([provider, provider]);
+          const originalSockets = new Set(subscriptions);
+          await page.goto("about:blank");
+          documentId++;
+          const loading = page.waitForResponse(`${server.url}/api/snapshot`);
+          await page.goto(url);
+          const snapshot = await loading;
+          expect(snapshot.status()).toBe(200);
+          const decoded = Snapshot.parse(await snapshot.json());
+          expect(decoded.automations).toEqual([
+            expect.objectContaining({ id, source: "database" }),
+          ]);
+          expect(decoded.scheduled).toEqual([]);
+          expect(decoded.sessions.filter((s) => s.role === "worker")).toEqual([
+            expect.objectContaining({ id: workerId, provider }),
+          ]);
+          await expect(first).toBeVisible();
+          await expect
+            .poll(() => [...subscriptions].some((socket) => !originalSockets.has(socket)))
+            .toBe(true);
+          await request("POST", `/sessions/${sessionId}/messages`, {
+            input: { text: "Follow-up request" },
+          });
+          await expect.poll(() => updatedSeq).toBeGreaterThan(decoded.seq);
+          const reply = thread.getByText("C45 reply 3", { exact: true });
+          await expect(reply).toBeVisible();
+          await expect(first).toHaveCount(1);
+          await page.context().setOffline(true);
+          try {
+            await expect(first).toHaveCount(1);
+            await expect(reply).toHaveCount(1);
+          } finally {
+            await page.context().setOffline(false);
+          }
+          await page.reload();
+          await expect(first).toHaveCount(1);
+          await expect(reply).toHaveCount(1);
+          await expect
+            .poll(async () => {
+              const final = await request("GET", `/sessions/${sessionId}/snapshot`);
+              const transcript = SessionSnapshot.parse(await final.json());
+              return transcript.turns.map((turn) => turn.status);
+            })
+            .toEqual(["completed", "completed"]);
+
+          await page.goto(`${server.url}/sessions/${workerId}`);
+          await expect(page.locator('header [data-role="worker"]')).toBeVisible();
+          await expect(thread.getByText("C45 reply 2", { exact: true })).toBeVisible();
+          await expect(page.getByTestId("read-only-badge")).toHaveCount(0);
+
+          const badSearchRole = await page.request.get(
+            `${server.url}/api/search/transcripts?q=C45&role=worker`,
+            { headers },
+          );
+          expect(badSearchRole.status()).toBe(400);
+
+          await request("POST", `/sessions/${workerId}/archive`, {});
+          const snapAfterArchive = Snapshot.parse(await (await request("GET", "/snapshot")).json());
+          expect(snapAfterArchive.archivedSessionCounts[projectId]).toBe(1);
+          const archivedPage = ArchivedSessionsPage.parse(
+            await (await request("GET", `/projects/${projectId}/sessions/archived`)).json(),
+          );
+          expect(archivedPage.sessions).toEqual([
+            expect.objectContaining({ id: workerId, role: "worker" }),
+          ]);
+          await page.goto(`${server.url}/projects/${projectId}?tab=work&archived=true`);
+          await expect(page.locator(`a[href="/sessions/${workerId}"]`)).toBeVisible();
+
+          expect(readFileSync(calls, "utf8").trim().split("\n")).toEqual([
+            provider,
+            provider,
+            provider,
+          ]);
+          expect(errors).toEqual([]);
+        } finally {
+          await server.stop();
+        }
+      });
+    }
+  });
+}
