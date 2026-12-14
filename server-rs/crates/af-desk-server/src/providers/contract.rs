@@ -3,8 +3,8 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::{
-    BotRouting, Capabilities, ReadOnlySupport, ResolvedPermission, StructuredProgressSupport,
-    SupportedProvider, UsageMode, read_only_supported,
+    BotRouting, Capabilities, ReadOnlySupport, ResolvedPermission, SkillTransport,
+    StructuredProgressSupport, SupportedProvider, UsageMode, read_only_supported,
 };
 use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
 
@@ -74,6 +74,21 @@ pub struct UsageContract {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkillDeliveryContract {
+    pub transport: SkillTransport,
+    pub host_body_and_event_verified: bool,
+}
+
+pub const fn skill_transport_name(transport: SkillTransport) -> &'static str {
+    match transport {
+        SkillTransport::Host => "host",
+        SkillTransport::Stdio => "stdio",
+        SkillTransport::StdioConfig => "stdio_config",
+        SkillTransport::SandboxedStdio => "sandboxed_stdio",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderContractSpec {
     pub id: &'static str,
     pub aliases: &'static [&'static str],
@@ -89,6 +104,7 @@ pub struct ProviderContractSpec {
     pub delegation: DelegationContract,
     pub cancel_recovery: CancelRecoveryContract,
     pub usage: UsageContract,
+    pub skill_delivery: SkillDeliveryContract,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +117,7 @@ pub enum ContractFeature {
     LiveTodoStream,
     LiveSubagentStream,
     IsolatedBotResume,
+    SkillDelivery,
 }
 
 impl ContractFeature {
@@ -114,6 +131,7 @@ impl ContractFeature {
             Self::LiveTodoStream => "live_todo_stream",
             Self::LiveSubagentStream => "live_subagent_stream",
             Self::IsolatedBotResume => "isolated_bot_resume",
+            Self::SkillDelivery => "skill_delivery",
         }
     }
 }
@@ -218,6 +236,10 @@ const EXTERNAL_LOCAL_PROVIDER_CONTRACTS: &[ProviderContractSpec] = &[
             unknown_distinct_from_zero: true,
             deduplicates_replayed_events: true,
         },
+        skill_delivery: SkillDeliveryContract {
+            transport: SkillTransport::Host,
+            host_body_and_event_verified: false,
+        },
     },
     ProviderContractSpec {
         id: "lmstudio",
@@ -266,6 +288,10 @@ const EXTERNAL_LOCAL_PROVIDER_CONTRACTS: &[ProviderContractSpec] = &[
             usage_mode: None,
             unknown_distinct_from_zero: true,
             deduplicates_replayed_events: true,
+        },
+        skill_delivery: SkillDeliveryContract {
+            transport: SkillTransport::Host,
+            host_body_and_event_verified: false,
         },
     },
     ProviderContractSpec {
@@ -316,6 +342,10 @@ const EXTERNAL_LOCAL_PROVIDER_CONTRACTS: &[ProviderContractSpec] = &[
             unknown_distinct_from_zero: true,
             deduplicates_replayed_events: true,
         },
+        skill_delivery: SkillDeliveryContract {
+            transport: SkillTransport::Host,
+            host_body_and_event_verified: false,
+        },
     },
     ProviderContractSpec {
         id: "http-media",
@@ -365,6 +395,10 @@ const EXTERNAL_LOCAL_PROVIDER_CONTRACTS: &[ProviderContractSpec] = &[
             unknown_distinct_from_zero: true,
             deduplicates_replayed_events: true,
         },
+        skill_delivery: SkillDeliveryContract {
+            transport: SkillTransport::Host,
+            host_body_and_event_verified: false,
+        },
     },
     ProviderContractSpec {
         id: "acp",
@@ -413,6 +447,10 @@ const EXTERNAL_LOCAL_PROVIDER_CONTRACTS: &[ProviderContractSpec] = &[
             usage_mode: None,
             unknown_distinct_from_zero: true,
             deduplicates_replayed_events: true,
+        },
+        skill_delivery: SkillDeliveryContract {
+            transport: SkillTransport::Host,
+            host_body_and_event_verified: false,
         },
     },
 ];
@@ -476,6 +514,10 @@ pub fn contract_for_official_provider(provider: SupportedProvider) -> ProviderCo
             usage_mode: Some(usage_mode),
             unknown_distinct_from_zero: true,
             deduplicates_replayed_events: true,
+        },
+        skill_delivery: SkillDeliveryContract {
+            transport: provider.skill_transport(),
+            host_body_and_event_verified: true,
         },
     }
 }
@@ -622,6 +664,9 @@ pub fn evaluate_provider_contract_action(
         ContractFeature::LiveTodoStream => spec.checklist.live_todo_stream.is_supported(),
         ContractFeature::LiveSubagentStream => spec.delegation.live_subagent_stream.is_supported(),
         ContractFeature::IsolatedBotResume => spec.cancel_recovery.supports_isolated_resume,
+        ContractFeature::SkillDelivery => {
+            spec.supports_chat_turns && spec.skill_delivery.host_body_and_event_verified
+        }
     };
 
     if !supported {
@@ -662,4 +707,22 @@ pub fn contract_invariants_valid(spec: &ProviderContractSpec) -> bool {
         && spec.cancel_recovery.disabled_provider_forbids_resume
         && spec.usage.unknown_distinct_from_zero
         && spec.usage.deduplicates_replayed_events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_transport_contracts_align_with_provider_adapter_defaults() {
+        for provider in SupportedProvider::ALL {
+            let spec = contract_for_official_provider(provider);
+            assert_eq!(spec.skill_delivery.transport, provider.skill_transport());
+            assert!(spec.skill_delivery.host_body_and_event_verified);
+        }
+        for spec in EXTERNAL_LOCAL_PROVIDER_CONTRACTS {
+            assert_eq!(spec.skill_delivery.transport, SkillTransport::Host);
+            assert!(!spec.skill_delivery.host_body_and_event_verified);
+        }
+    }
 }

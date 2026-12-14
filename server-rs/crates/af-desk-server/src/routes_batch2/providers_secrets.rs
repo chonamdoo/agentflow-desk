@@ -835,6 +835,22 @@ pub async fn handle(
                     },
                 )
                 .is_ok();
+                let skill_delivery_ok =
+                    crate::providers::contract::evaluate_provider_contract_action(
+                        Some(ctx.data_dir),
+                        &disabled_list,
+                        &crate::providers::contract::ProviderContractAction {
+                            provider_id: spec.id,
+                            feature: crate::providers::contract::ContractFeature::SkillDelivery,
+                            requested_permission: None,
+                            parent_permission_ceiling: None,
+                            requested_owner_id: None,
+                            actual_parent_owner_id: None,
+                            forwards_credentials: false,
+                            claims_coding_done_from_provider_signal: false,
+                        },
+                    )
+                    .is_ok();
                 json!({
                     "id": spec.id,
                     "aliases": spec.aliases,
@@ -885,6 +901,13 @@ pub async fn handle(
                         "unknownDistinctFromZero": spec.usage.unknown_distinct_from_zero,
                         "deduplicatesReplayedEvents": spec.usage.deduplicates_replayed_events,
                     },
+                    "skillDelivery": {
+                        "transport": crate::providers::contract::skill_transport_name(
+                            spec.skill_delivery.transport,
+                        ),
+                        "hostBodyAndEventVerified": spec.skill_delivery.host_body_and_event_verified,
+                        "supported": skill_delivery_ok,
+                    },
                 })
             })
             .collect();
@@ -893,6 +916,9 @@ pub async fn handle(
             &json!({
                 "contracts": contracts,
                 "knownProviderIds": KNOWN_PROVIDER_IDS,
+                "defaultSkillTransport": crate::providers::contract::skill_transport_name(
+                    crate::providers::SkillTransport::Host,
+                ),
             }),
             ctx.csp_host,
             ctx.skip_csp,

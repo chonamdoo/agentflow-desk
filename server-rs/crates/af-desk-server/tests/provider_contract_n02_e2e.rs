@@ -14,7 +14,7 @@ use af_desk_server::providers::contract::{
 };
 use af_desk_server::providers::{
     DeliveredResponseStyle, ResolvedPermission, ResponseStyleDelivery, ResponseStyleTurnInput,
-    SupportedProvider,
+    SkillTransport, SupportedProvider,
 };
 use af_desk_server::routes_batch2::providers_secrets::probe_http_endpoint_auth_state;
 use af_desk_server::server::{RunningServer, spawn_server};
@@ -120,7 +120,11 @@ fn n02_registry_enforces_uniform_contract_invariants_across_official_local_and_e
         );
 
         let disabled = vec![spec.id.to_string()];
-        for feature in [ContractFeature::ChatTurn, ContractFeature::ResumeTurn] {
+        for feature in [
+            ContractFeature::ChatTurn,
+            ContractFeature::ResumeTurn,
+            ContractFeature::SkillDelivery,
+        ] {
             let err = evaluate_provider_contract_action(
                 None,
                 &disabled,
@@ -256,6 +260,36 @@ fn n02_registry_enforces_uniform_contract_invariants_across_official_local_and_e
             assert_eq!(
                 af_res
                     .expect_err("unsupported af delegation must reject")
+                    .code(),
+                "capability_unavailable"
+            );
+        }
+
+        let skill_res = evaluate_provider_contract_action(
+            None,
+            &[],
+            &ProviderContractAction {
+                provider_id: spec.id,
+                feature: ContractFeature::SkillDelivery,
+                requested_permission: None,
+                parent_permission_ceiling: None,
+                requested_owner_id: None,
+                actual_parent_owner_id: None,
+                forwards_credentials: false,
+                claims_coding_done_from_provider_signal: false,
+            },
+        );
+        if spec.class == ProviderClass::OfficialCli {
+            let official = SupportedProvider::from_id(spec.id).expect("official provider");
+            assert_eq!(spec.skill_delivery.transport, official.skill_transport());
+            assert!(spec.skill_delivery.host_body_and_event_verified);
+            assert!(skill_res.is_ok());
+        } else {
+            assert_eq!(spec.skill_delivery.transport, SkillTransport::Host);
+            assert!(!spec.skill_delivery.host_body_and_event_verified);
+            assert_eq!(
+                skill_res
+                    .expect_err("unverified host skill delivery must reject")
                     .code(),
                 "capability_unavailable"
             );
@@ -444,41 +478,47 @@ async fn n02_https_probe_never_succeeds_on_raw_tcp_connect_and_contracts_endpoin
     assert_eq!(st, StatusCode::OK, "{body}");
     let items = body["contracts"].as_array().expect("contracts array");
     assert!(body["knownProviderIds"].is_array());
-    assert!(
-        items
-            .iter()
-            .any(|c| c["id"] == "claude" && c["class"] == "official_cli")
-    );
-    assert!(
-        items
-            .iter()
-            .any(|c| c["id"] == "codex" && c["class"] == "official_cli")
-    );
-    assert!(
-        items
-            .iter()
-            .any(|c| c["id"] == "agy" && c["class"] == "official_cli")
-    );
-    assert!(
-        items
-            .iter()
-            .any(|c| c["id"] == "ollama" && c["class"] == "local_http")
-    );
-    assert!(
-        items
-            .iter()
-            .any(|c| c["id"] == "lmstudio" && c["class"] == "local_http")
-    );
-    assert!(
-        items
-            .iter()
-            .any(|c| c["id"] == "openai-compat" && c["class"] == "external_http")
-    );
-    assert!(
-        items
-            .iter()
-            .any(|c| c["id"] == "http-media" && c["class"] == "external_http")
-    );
+    assert_eq!(body["defaultSkillTransport"], "host");
+    assert!(items.iter().any(|c| c["id"] == "claude"
+        && c["class"] == "official_cli"
+        && c["skillDelivery"]["transport"] == "stdio_config"
+        && c["skillDelivery"]["hostBodyAndEventVerified"] == true
+        && c["skillDelivery"]["supported"] == true));
+    assert!(items.iter().any(|c| c["id"] == "codex"
+        && c["class"] == "official_cli"
+        && c["skillDelivery"]["transport"] == "stdio"
+        && c["skillDelivery"]["hostBodyAndEventVerified"] == true
+        && c["skillDelivery"]["supported"] == true));
+    assert!(items.iter().any(|c| c["id"] == "agy"
+        && c["class"] == "official_cli"
+        && c["skillDelivery"]["transport"] == "sandboxed_stdio"
+        && c["skillDelivery"]["hostBodyAndEventVerified"] == true
+        && c["skillDelivery"]["supported"] == true));
+    assert!(items.iter().any(|c| c["id"] == "ollama"
+        && c["class"] == "local_http"
+        && c["skillDelivery"]["transport"] == "host"
+        && c["skillDelivery"]["hostBodyAndEventVerified"] == false
+        && c["skillDelivery"]["supported"] == false));
+    assert!(items.iter().any(|c| c["id"] == "lmstudio"
+        && c["class"] == "local_http"
+        && c["skillDelivery"]["transport"] == "host"
+        && c["skillDelivery"]["hostBodyAndEventVerified"] == false
+        && c["skillDelivery"]["supported"] == false));
+    assert!(items.iter().any(|c| c["id"] == "openai-compat"
+        && c["class"] == "external_http"
+        && c["skillDelivery"]["transport"] == "host"
+        && c["skillDelivery"]["hostBodyAndEventVerified"] == false
+        && c["skillDelivery"]["supported"] == false));
+    assert!(items.iter().any(|c| c["id"] == "http-media"
+        && c["class"] == "external_http"
+        && c["skillDelivery"]["transport"] == "host"
+        && c["skillDelivery"]["hostBodyAndEventVerified"] == false
+        && c["skillDelivery"]["supported"] == false));
+    assert!(items.iter().any(|c| c["id"] == "acp"
+        && c["class"] == "external_bridge"
+        && c["skillDelivery"]["transport"] == "host"
+        && c["skillDelivery"]["hostBodyAndEventVerified"] == false
+        && c["skillDelivery"]["supported"] == false));
     for c in items {
         assert_eq!(c["invariantsValid"], true);
         assert_eq!(c["auth"]["allowsCredentialForwarding"], false);
