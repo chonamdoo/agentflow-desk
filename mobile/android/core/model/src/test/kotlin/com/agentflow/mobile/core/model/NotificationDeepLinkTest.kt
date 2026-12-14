@@ -508,13 +508,27 @@ class NotificationDeepLinkTest {
         )
         assertEquals(relockedA, afterOldGenSameDelivery)
 
-        val afterFreshGen = NotificationDeepLinkGateReducer.onBiometricResult(
-            current = relockedA,
+        val relockedAgainWhileLocked = NotificationDeepLinkGateReducer.onScreenOffOrBackground(relockedA)
+        val relockedAgainGate = relockedAgainWhileLocked.gate as NotificationDeepLinkGateState.LockedPendingAuth
+        assertEquals(relockedGate.authGeneration + 1L, relockedAgainGate.authGeneration)
+
+        val afterPreBackgroundLockedGen = NotificationDeepLinkGateReducer.onBiometricResult(
+            current = relockedAgainWhileLocked,
             succeeded = true,
             biometricAvailable = true,
             hostContext = ctx,
             expectedDeliveryId = relockedGate.request.deliveryId,
             expectedAuthGeneration = relockedGate.authGeneration,
+        )
+        assertEquals(relockedAgainWhileLocked, afterPreBackgroundLockedGen)
+
+        val afterFreshGen = NotificationDeepLinkGateReducer.onBiometricResult(
+            current = relockedAgainWhileLocked,
+            succeeded = true,
+            biometricAvailable = true,
+            hostContext = ctx,
+            expectedDeliveryId = relockedAgainGate.request.deliveryId,
+            expectedAuthGeneration = relockedAgainGate.authGeneration,
         )
         assertTrue(afterFreshGen.gate is NotificationDeepLinkGateState.ReadyToRoute)
     }

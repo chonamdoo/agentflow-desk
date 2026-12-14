@@ -29,7 +29,7 @@ import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.core.view.WindowCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.agentflow.mobile.biometric.ActivityBiometricSigner
+import com.agentflow.mobile.biometric.ActivityBiometricCoordinator
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.NotificationDeepLinkGateState
 import com.agentflow.mobile.core.model.NotificationDeepLinkParser
@@ -64,7 +64,7 @@ internal fun syncSystemBarAppearance(window: Window, view: View, darkTheme: Bool
 @AndroidEntryPoint
 class MainActivity : FragmentActivity() {
 
-    @Inject lateinit var biometricSigner: ActivityBiometricSigner
+    @Inject lateinit var biometricCoordinator: ActivityBiometricCoordinator
     @Inject lateinit var devicePrefs: DevicePrefs
     @Inject lateinit var pendingPairingDraftStore: PendingPairingDraftStore
 
@@ -81,7 +81,18 @@ class MainActivity : FragmentActivity() {
             systemDark = isSystemNightMode(resources.configuration),
         )
         applyEdgeToEdgeAppearance(initialDarkTheme, window.decorView)
-        biometricSigner.activity = this
+        biometricCoordinator.attachHost(
+            hostToken = this,
+            channelFactory = BiometricAuthGate.createChannelFactory(this),
+            onDeepLinkResult = { succeeded, available, deliveryId, authGeneration ->
+                notificationDeepLinkViewModel.onBiometricResult(
+                    succeeded = succeeded,
+                    biometricAvailable = available,
+                    expectedDeliveryId = deliveryId,
+                    expectedAuthGeneration = authGeneration,
+                )
+            },
+        )
 
         deepLinkGate.restoreState(savedInstanceState)
         val launchLink = deepLinkGate.onLaunchIntent(intent, restoredFromSavedState = savedInstanceState != null)
@@ -117,6 +128,8 @@ class MainActivity : FragmentActivity() {
                         title = gate.promptTitle,
                         subtitle = gate.promptSubtitle,
                     )
+                } else {
+                    biometricCoordinator.clearDeepLinkAuth()
                 }
             }
 
@@ -154,8 +167,7 @@ class MainActivity : FragmentActivity() {
                                 readyRoute?.let { notificationDeepLinkViewModel.onRouteConsumed(it.request.deliveryId) }
                             },
                             onRequestBiometric = { title, subtitle, onResult ->
-                                BiometricAuthGate.authenticate(
-                                    activity = this@MainActivity,
+                                biometricCoordinator.requestShellAuth(
                                     title = title,
                                     subtitle = subtitle,
                                     onResult = onResult,
@@ -185,7 +197,10 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStop() {
-        notificationDeepLinkViewModel.onBackgroundOrScreenOff()
+        if (!isChangingConfigurations) {
+            biometricCoordinator.onHostBackgrounded()
+            notificationDeepLinkViewModel.onBackgroundOrScreenOff()
+        }
         super.onStop()
     }
 
@@ -224,7 +239,10 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onDestroy() {
-        if (biometricSigner.activity === this) biometricSigner.activity = null
+        biometricCoordinator.detachHost(
+            hostToken = this,
+            changingConfigurations = isChangingConfigurations,
+        )
         super.onDestroy()
     }
 
@@ -246,28 +264,11 @@ class MainActivity : FragmentActivity() {
         title: String,
         subtitle: String,
     ) {
-        val available = BiometricAuthGate.isStrongAvailable(this)
-        if (!available) {
-            notificationDeepLinkViewModel.onBiometricResult(
-                succeeded = false,
-                biometricAvailable = false,
-                expectedDeliveryId = deliveryId,
-                expectedAuthGeneration = authGeneration,
-            )
-            return
-        }
-        BiometricAuthGate.authenticate(
-            activity = this,
+        biometricCoordinator.requestDeepLinkAuth(
+            deliveryId = deliveryId,
+            authGeneration = authGeneration,
             title = title,
             subtitle = subtitle,
-            onResult = { verified ->
-                notificationDeepLinkViewModel.onBiometricResult(
-                    succeeded = verified,
-                    biometricAvailable = true,
-                    expectedDeliveryId = deliveryId,
-                    expectedAuthGeneration = authGeneration,
-                )
-            },
         )
     }
 

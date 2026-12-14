@@ -915,6 +915,18 @@ object NotificationDeepLinkGateReducer {
                     gate
                 }
             }
+            is NotificationDeepLinkGateState.LockedPendingAuth -> {
+                nextCounter += 1L
+                gate.copy(authGeneration = nextCounter)
+            }
+            is NotificationDeepLinkGateState.Blocked -> {
+                if (gate.canRetryAuth) {
+                    nextCounter += 1L
+                    gate.copy(authGeneration = nextCounter)
+                } else {
+                    gate
+                }
+            }
             else -> gate
         }
         return current.copy(
