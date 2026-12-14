@@ -3575,26 +3575,38 @@ export function BotWorkspace({
                           testId="bot-chat-streaming-card"
                         />
                       </li>
-                    ) : runBusy || liveBotProgress ? (
+                    ) : liveBotProgress ? (
                       <li
-                        key={`working-${activeBot.botId}-${liveBotProgress?.messageId ?? "busy"}`}
-                        data-testid={liveBotProgress ? "bot-chat-progress" : "bot-chat-working"}
-                        data-progress-phase={liveBotProgress?.phase ?? "thinking"}
+                        key={`working-${activeBot.botId}-${liveBotProgress.messageId ?? "busy"}`}
+                        data-testid="bot-chat-progress"
+                        data-progress-phase={liveBotProgress.phase ?? "thinking"}
                         className="flex flex-col"
                       >
                         <WorkingCard
                           bot={{ id: activeBot.botId, name: activeBot.name }}
                           stage={
-                            liveBotProgress?.phase === "pass2" || liveBotProgress?.hasOutput
+                            liveBotProgress.phase === "pass2" || liveBotProgress.hasOutput
                               ? "writing"
                               : "thinking"
                           }
-                          startedAt={
-                            liveBotProgress?.startedAt ?? runBusyStartedAt ?? roomStartedAt
-                          }
-                          lastActivityAt={liveBotProgress?.updatedAt}
-                          liveText={liveBotProgress?.label}
-                          statusText={liveBotProgress?.label}
+                          startedAt={liveBotProgress.startedAt ?? runBusyStartedAt ?? roomStartedAt}
+                          lastActivityAt={liveBotProgress.updatedAt}
+                          liveText={liveBotProgress.label}
+                          statusText={liveBotProgress.label}
+                          testId="bot-chat-working-card"
+                        />
+                      </li>
+                    ) : runBusy ? (
+                      <li
+                        key={`working-${activeBot.botId}-busy`}
+                        data-testid="bot-chat-working"
+                        data-progress-phase="thinking"
+                        className="flex flex-col"
+                      >
+                        <WorkingCard
+                          bot={{ id: activeBot.botId, name: activeBot.name }}
+                          stage="thinking"
+                          startedAt={runBusyStartedAt ?? roomStartedAt}
                           testId="bot-chat-working-card"
                         />
                       </li>
