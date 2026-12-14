@@ -10,9 +10,13 @@ import {
 } from "@/components/thread/session-decision-surface";
 import { hasChoiceOptions } from "@/components/ui/core-choice-surface";
 import { createMockClient } from "@/lib/api/mock";
+import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
-afterEach(cleanup);
+afterEach(() => {
+  useConnectionStore.setState({ auth: "unknown", disconnected: false });
+  cleanup();
+});
 
 type Rec = Record<string, unknown>;
 
@@ -344,5 +348,447 @@ describe("session inline decision surface from core genuiBlocks", () => {
     const surface = screen.getByTestId("session-inline-decision");
     const option = within(surface).getByRole("button", { name: /안 A/ }) as HTMLButtonElement;
     await waitFor(() => expect(option.disabled).toBe(true));
+  });
+
+  it("separates display selection from explicit confirm for active Express ChoicePicker and locks or retries cleanly", async () => {
+    const expressText = [
+      "후보를 정리했습니다.",
+      "<a2ui>",
+      '$/selected = ""',
+      "root = Card(Column([",
+      '  Text("배포 전략 선택", "h2"),',
+      '  ChoicePicker([{ id: "canary", label: "카나리 배포" }, { id: "bluegreen", label: "블루그린 배포" }], $/selected),',
+      '  Button(Text("계속"), action=Event("choice.submit", { selected: $/selected }))',
+      "]))",
+      "</a2ui>",
+      "선택 후 진행합니다.",
+    ].join("\n");
+    const expressSurface: Rec = {
+      version: "1.0",
+      surfaceId: "it-1:0",
+      catalogId: "agentflow.a2ui.v1",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["t0", "cp0", "btn0"] },
+        { id: "t0", component: "Text", text: "배포 전략 선택", variant: "h2" },
+        {
+          id: "cp0",
+          component: "ChoicePicker",
+          options: [
+            { id: "canary", label: "카나리 배포" },
+            { id: "bluegreen", label: "블루그린 배포" },
+          ],
+          value: { "@path": "/selected" },
+        },
+        {
+          id: "btn0",
+          component: "Button",
+          child: "btn0_lbl",
+          action: {
+            event: { name: "choice.submit", context: { selected: { "@path": "/selected" } } },
+          },
+        },
+        { id: "btn0_lbl", component: "Text", text: "계속" },
+      ],
+      dataModel: { selected: "" },
+    };
+    const blocks = [
+      { blockId: "it-1:0", fenceIndex: 0, a2ui: expressSurface, block: expressSurface },
+    ];
+
+    let release: (() => void) | undefined;
+    let fail = true;
+    const { sendMessage, surface } = mount(blocks, {
+      text: expressText,
+      sendMessage: () =>
+        new Promise<void>((resolveSend, rejectSend) => {
+          release = () => (fail ? rejectSend(new Error("network")) : resolveSend());
+        }),
+    });
+    const container = surface.parentElement as HTMLElement;
+    expect(surface.querySelectorAll('[data-slot="genui-frame"]')).toHaveLength(1);
+    expect(container.textContent).toContain("후보를 정리했습니다.");
+    expect(container.textContent).toContain("선택 후 진행합니다.");
+    expect(container.textContent).not.toContain("<a2ui>");
+    expect(container.textContent).not.toContain("ChoicePicker(");
+
+    const confirm = within(surface).getByRole("button", { name: "계속" }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true);
+
+    const canaryBtn = within(surface).getByRole("button", { name: /카나리 배포/ });
+    const blueGreenBtn = within(surface).getByRole("button", { name: /블루그린 배포/ });
+    fireEvent.click(canaryBtn);
+    fireEvent.click(blueGreenBtn);
+    fireEvent.click(canaryBtn);
+    expect(canaryBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(confirm.disabled).toBe(false);
+    expect(sendMessage).not.toHaveBeenCalled();
+
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    await waitFor(() =>
+      expect(sendMessage).toHaveBeenCalledWith("s-1", { text: "카나리 배포" }, "send"),
+    );
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(confirm.disabled).toBe(true);
+
+    release?.();
+    await waitFor(() => expect(surface.textContent).toContain("전송하지 못했습니다"));
+    expect(confirm.disabled).toBe(false);
+
+    fail = false;
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(2));
+    release?.();
+    await waitFor(() => expect(surface.textContent).toContain("전송됨"));
+    expect(confirm.disabled).toBe(true);
+    fireEvent.click(confirm);
+    expect(sendMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it("separates typing from explicit submit for active Express Form and locks or retries cleanly", async () => {
+    const expressFormText = [
+      "<a2ui>",
+      '$/env = ""',
+      'root = Card(Column([Text("배포 정보"), TextField("환경", $/env), Button(Text("보내기"), action=Event("form.submit"))]))',
+      "</a2ui>",
+    ].join("\n");
+    const expressFormSurface: Rec = {
+      version: "1.0",
+      surfaceId: "it-1:0",
+      catalogId: "agentflow.a2ui.v1",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["t0", "tf0", "btn0"] },
+        { id: "t0", component: "Text", text: "배포 정보" },
+        { id: "tf0", component: "TextField", label: "환경", value: { "@path": "/env" } },
+        {
+          id: "btn0",
+          component: "Button",
+          child: "btn0_lbl",
+          action: { event: { name: "form.submit" } },
+        },
+        { id: "btn0_lbl", component: "Text", text: "보내기" },
+      ],
+      dataModel: { env: "" },
+    };
+    const blocks = [
+      { blockId: "it-1:0", fenceIndex: 0, a2ui: expressFormSurface, block: expressFormSurface },
+    ];
+
+    let release: (() => void) | undefined;
+    let fail = true;
+    const { sendMessage, surface } = mount(blocks, {
+      text: expressFormText,
+      sendMessage: () =>
+        new Promise<void>((resolveSend, rejectSend) => {
+          release = () => (fail ? rejectSend(new Error("timeout")) : resolveSend());
+        }),
+    });
+
+    const input = within(surface).getByRole("textbox") as HTMLInputElement;
+    const submit = within(surface).getByRole("button", { name: "보내기" }) as HTMLButtonElement;
+    fireEvent.change(input, { target: { value: "staging" } });
+    fireEvent.change(input, { target: { value: "staging-eu" } });
+    expect(sendMessage).not.toHaveBeenCalled();
+
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+    await waitFor(() =>
+      expect(sendMessage).toHaveBeenCalledWith(
+        "s-1",
+        { text: "배포 정보\n환경: staging-eu" },
+        "send",
+      ),
+    );
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(input.disabled).toBe(true);
+    expect(submit.disabled).toBe(true);
+
+    release?.();
+    await waitFor(() => expect(surface.textContent).toContain("전송하지 못했습니다"));
+    expect(input.disabled).toBe(false);
+    expect(submit.disabled).toBe(false);
+
+    fail = false;
+    fireEvent.click(submit);
+    await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(2));
+    release?.();
+    await waitFor(() => expect(surface.textContent).toContain("전송됨"));
+    expect(input.disabled).toBe(true);
+    expect(submit.disabled).toBe(true);
+  });
+
+  it("renders session toggle_group strictly read-only and non-mutating", () => {
+    const toggleSurface: Rec = {
+      version: "1.0",
+      surfaceId: "it-1:0",
+      catalogId: "agentflow.a2ui.v1",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["t0", "cb0"] },
+        { id: "t0", component: "Text", text: "체크리스트" },
+        { id: "cb0", component: "CheckBox", label: "사전 점검", value: { "@path": "/checked" } },
+      ],
+      dataModel: { checked: false },
+    };
+    const blocks = [
+      { blockId: "it-1:0", fenceIndex: 0, a2ui: toggleSurface, block: toggleSurface },
+    ];
+    const { sendMessage, surface } = mount(blocks, {
+      text: '<a2ui>\n$/checked = false\nroot = Card(Column([Text("체크리스트"), CheckBox("사전 점검", $/checked)]))\n</a2ui>',
+      current: true,
+    });
+    const frame = surface.querySelector('[data-slot="genui-frame"]') as HTMLElement;
+    expect(frame.getAttribute("data-readonly")).toBe("true");
+    const toggle = within(surface).getByRole("switch", { name: "사전 점검" }) as HTMLButtonElement;
+    expect(toggle.disabled).toBe(true);
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("locks Express surfaces read-only on historical replay, unauthorized auth, and disconnected state", () => {
+    const expressChoiceSurface: Rec = {
+      version: "1.0",
+      surfaceId: "it-1:0",
+      catalogId: "agentflow.a2ui.v1",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["t0", "cp0", "btn0"] },
+        { id: "t0", component: "Text", text: "배포 방식" },
+        {
+          id: "cp0",
+          component: "ChoicePicker",
+          options: [{ id: "canary", label: "카나리" }],
+          value: { "@path": "/selected" },
+        },
+        { id: "btn0", component: "Button", child: "btn0_lbl", action: { event: { name: "next" } } },
+        { id: "btn0_lbl", component: "Text", text: "계속" },
+      ],
+      dataModel: { selected: "canary" },
+    };
+    const blocks = [
+      { blockId: "it-1:0", fenceIndex: 0, a2ui: expressChoiceSurface, block: expressChoiceSurface },
+    ];
+    const expressText =
+      '<a2ui>\n$/selected = "canary"\nroot = Card(Column([Text("배포 방식"), ChoicePicker([{ id: "canary", label: "카나리" }], $/selected), Button(Text("계속"), action=Event("next"))]))\n</a2ui>';
+
+    const hist = mount(blocks, { text: expressText, current: false });
+    const histFrame = hist.surface.querySelector('[data-slot="genui-frame"]') as HTMLElement;
+    expect(histFrame.getAttribute("data-readonly")).toBe("true");
+    const histConfirm = within(hist.surface).getByRole("button", {
+      name: "계속",
+    }) as HTMLButtonElement;
+    expect(histConfirm.disabled).toBe(true);
+    fireEvent.click(histConfirm);
+    expect(hist.sendMessage).not.toHaveBeenCalled();
+    cleanup();
+
+    useConnectionStore.setState({ auth: "unauthorized" });
+    const unauth = mount(blocks, { text: expressText, current: true });
+    const unauthFrame = unauth.surface.querySelector('[data-slot="genui-frame"]') as HTMLElement;
+    expect(unauthFrame.getAttribute("data-readonly")).toBe("true");
+    const unauthConfirm = within(unauth.surface).getByRole("button", {
+      name: "계속",
+    }) as HTMLButtonElement;
+    expect(unauthConfirm.disabled).toBe(true);
+    fireEvent.click(unauthConfirm);
+    expect(unauth.sendMessage).not.toHaveBeenCalled();
+    cleanup();
+
+    useConnectionStore.setState({ auth: "ok", disconnected: true });
+    const offline = mount(blocks, { text: expressText, current: true });
+    const offlineFrame = offline.surface.querySelector('[data-slot="genui-frame"]') as HTMLElement;
+    expect(offlineFrame.getAttribute("data-readonly")).toBe("true");
+    const offlineConfirm = within(offline.surface).getByRole("button", {
+      name: "계속",
+    }) as HTMLButtonElement;
+    expect(offlineConfirm.disabled).toBe(true);
+    fireEvent.click(offlineConfirm);
+    expect(offline.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("does not strip <a2ui> inside a Markdown code fence", () => {
+    const fencedText = [
+      "예시 코드입니다.",
+      "```rust",
+      'let dsl = "<a2ui>root = Card(Text(\\"코드 안\\"))</a2ui>";',
+      "```",
+    ].join("\n");
+    const summarySurface: Rec = {
+      version: "1.0",
+      surfaceId: "it-1:0",
+      catalogId: "agentflow.a2ui.v1",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "t0" },
+        { id: "t0", component: "Text", text: "요약 카드" },
+      ],
+      dataModel: {},
+    };
+    const rendered = renderableDecisionEntries(
+      item(
+        [{ blockId: "it-1:0", fenceIndex: 0, a2ui: summarySurface, block: summarySurface }],
+        fencedText,
+      ).genuiBlocks,
+    );
+    expect(stripRenderedA2UiFences(fencedText, rendered)).toBe(fencedText);
+  });
+
+  it("renders 0 cards when rejected Express input has no genuiBlocks entry", () => {
+    const rejectedText = [
+      "앞",
+      "<a2ui>",
+      'root = Card(Modal(Text("blocked")))',
+      "</a2ui>",
+      "뒤",
+    ].join("\n");
+    const client = createMockClient();
+    renderWithClient(
+      <AssistantMessage item={item([], rejectedText)} streaming={false} sessionId="s-1" current />,
+      client,
+    );
+    expect(screen.queryByTestId("session-inline-decision")).toBeNull();
+    expect(stripRenderedA2UiFences(rejectedText, [])).toBe(rejectedText);
+  });
+
+  it("preserves both indices when a legacy a2ui fence and an Express sentinel coexist", () => {
+    const mixedText = [
+      "```a2ui",
+      '{"kind":"choice_list","title":"레거시 선택","content":{"options":[{"id":"a","title":"안 A"}]}}',
+      "```",
+      "중간 설명",
+      "<a2ui>",
+      'root = Card(Text("익스프레스 요약 카드"))',
+      "</a2ui>",
+    ].join("\n");
+    const expressSummary: Rec = {
+      version: "1.0",
+      surfaceId: "it-1:1",
+      catalogId: "agentflow.a2ui.v1",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "t0" },
+        { id: "t0", component: "Text", text: "익스프레스 요약 카드" },
+      ],
+      dataModel: {},
+    };
+    const blocks = [
+      ...wire(),
+      { blockId: "it-1:1", fenceIndex: 1, a2ui: expressSummary, block: expressSummary },
+    ];
+
+    const { surface } = mount(blocks, { text: mixedText });
+    const container = surface.parentElement as HTMLElement;
+    expect(surface.textContent).toContain("안 A");
+    expect(surface.textContent).toContain("익스프레스 요약 카드");
+    expect(container.textContent).toContain("중간 설명");
+    expect(container.textContent).not.toContain("레거시 선택");
+    expect(container.textContent).not.toContain("<a2ui>");
+    expect(container.textContent).not.toContain("root = Card(");
+  });
+
+  it("renders multi-Text Express ChoicePicker heading, warning, and live dataModel note in order, separates option click from explicit confirm, and replays read-only", async () => {
+    const tpl = (raw: string) => raw.replaceAll("#{", "$" + "{");
+    const expressText = [
+      "<a2ui>",
+      '$/selected = ""',
+      '$/target = "prod-kr"',
+      "root = Card(Column([",
+      '  Text("배포 전략 선택", "h2"),',
+      '  Text("주의: 프로덕션 트래픽에 즉시 반영됩니다."),',
+      tpl('  Text(formatString("현재 선택: #{/selected}")),'),
+      '  ChoicePicker([{ id: "canary", label: "카나리 배포" }, { id: "bluegreen", label: "블루그린 배포" }], $/selected),',
+      '  Button(Text("계속"), action=Event("choice.submit", { selected: $/selected }))',
+      "]))",
+      "</a2ui>",
+    ].join("\n");
+    const multiTextSurface: Rec = {
+      version: "1.0",
+      surfaceId: "it-multi:0",
+      catalogId: "agentflow.a2ui.v1",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["t0", "t1", "t2", "cp0", "btn0"] },
+        { id: "t0", component: "Text", text: "배포 전략 선택", variant: "h2" },
+        { id: "t1", component: "Text", text: "주의: 프로덕션 트래픽에 즉시 반영됩니다." },
+        {
+          id: "t2",
+          component: "Text",
+          text: {
+            "@call": "formatString",
+            args: { value: tpl("대상: #{/target} / 선택: #{/selected}") },
+          },
+        },
+        {
+          id: "cp0",
+          component: "ChoicePicker",
+          options: [
+            { id: "canary", label: "카나리 배포" },
+            { id: "bluegreen", label: "블루그린 배포" },
+          ],
+          value: { "@path": "/selected" },
+        },
+        {
+          id: "btn0",
+          component: "Button",
+          child: "btn0_lbl",
+          action: {
+            event: { name: "choice.submit", context: { selected: { "@path": "/selected" } } },
+          },
+        },
+        { id: "btn0_lbl", component: "Text", text: "계속" },
+      ],
+      dataModel: { target: "prod-kr", selected: "" },
+    };
+    const blocks = [
+      { blockId: "it-multi:0", fenceIndex: 0, a2ui: multiTextSurface, block: multiTextSurface },
+    ];
+
+    const active = mount(blocks, { text: expressText, current: true });
+    const textBefore = active.surface.textContent ?? "";
+    const titlePos = textBefore.indexOf("배포 전략 선택");
+    const warningPos = textBefore.indexOf("주의: 프로덕션 트래픽에 즉시 반영됩니다.");
+    const notePos = textBefore.indexOf("대상: prod-kr / 선택:");
+    expect(titlePos).toBeGreaterThanOrEqual(0);
+    expect(warningPos).toBeGreaterThan(titlePos);
+    expect(notePos).toBeGreaterThan(warningPos);
+
+    const canaryBtn = within(active.surface).getByRole("button", { name: /카나리 배포/ });
+    fireEvent.click(canaryBtn);
+    expect(active.sendMessage).not.toHaveBeenCalled();
+    expect(active.surface.textContent).toContain("대상: prod-kr / 선택: canary");
+
+    const confirmBtn = within(active.surface).getByRole("button", { name: "계속" });
+    fireEvent.click(confirmBtn);
+    await waitFor(() =>
+      expect(active.sendMessage).toHaveBeenCalledWith("s-1", { text: "카나리 배포" }, "send"),
+    );
+    expect(active.sendMessage).toHaveBeenCalledTimes(1);
+    cleanup();
+
+    const replay = mount(blocks, { text: expressText, current: false });
+    const replayFrame = replay.surface.querySelector('[data-slot="genui-frame"]') as HTMLElement;
+    expect(replayFrame.getAttribute("data-readonly")).toBe("true");
+    const replayText = replay.surface.textContent ?? "";
+    const replayTitlePos = replayText.indexOf("배포 전략 선택");
+    const replayWarningPos = replayText.indexOf("주의: 프로덕션 트래픽에 즉시 반영됩니다.");
+    const replayNotePos = replayText.indexOf("대상: prod-kr / 선택:");
+    expect(replayTitlePos).toBeGreaterThanOrEqual(0);
+    expect(replayWarningPos).toBeGreaterThan(replayTitlePos);
+    expect(replayNotePos).toBeGreaterThan(replayWarningPos);
+    const replayCanary = within(replay.surface).getByRole("button", {
+      name: /카나리 배포/,
+    }) as HTMLButtonElement;
+    expect(replayCanary.disabled).toBe(true);
+    expect(replay.sendMessage).not.toHaveBeenCalled();
   });
 });

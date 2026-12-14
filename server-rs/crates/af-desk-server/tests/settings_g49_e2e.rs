@@ -172,7 +172,7 @@ async fn g49_providers_default_and_roles_mutation_controls_created_session() {
             "providers": {
                 "default": SupportedProvider::Codex.id(),
                 "roles": {
-                    "reviewer": {
+                    "worker": {
                         "provider": SupportedProvider::Claude.id(),
                         "model": "claude-sonnet-4-5",
                         "effort": "low"
@@ -201,10 +201,11 @@ async fn g49_providers_default_and_roles_mutation_controls_created_session() {
         port,
         Method::POST,
         "/api/sessions",
-        Some(json!({ "cwd": repo_dir.display().to_string(), "role": "reviewer" })),
+        Some(json!({ "cwd": repo_dir.display().to_string(), "role": "worker" })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{s_reviewer_claude}");
+    assert_eq!(s_reviewer_claude["session"]["role"], "worker");
     assert_eq!(
         s_reviewer_claude["session"]["provider"],
         SupportedProvider::Claude.id()
@@ -220,7 +221,7 @@ async fn g49_providers_default_and_roles_mutation_controls_created_session() {
             "providers": {
                 "default": SupportedProvider::Claude.id(),
                 "roles": {
-                    "reviewer": {
+                    "worker": {
                         "provider": SupportedProvider::Codex.id(),
                         "model": "gpt-5.4",
                         "effort": "high"
@@ -249,7 +250,7 @@ async fn g49_providers_default_and_roles_mutation_controls_created_session() {
         port,
         Method::POST,
         "/api/sessions",
-        Some(json!({ "cwd": repo_dir.display().to_string(), "role": "reviewer" })),
+        Some(json!({ "cwd": repo_dir.display().to_string(), "role": "worker" })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{s_reviewer_codex}");

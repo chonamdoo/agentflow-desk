@@ -4,7 +4,7 @@ on:
   pull_request:
     paths:
       - "docs/qa/desk-feature-map.md"
-      - "skills/desk/control-desk/1.0.4/references/desk-feature-map.md"
+      - "skills/desk/control-desk/1.0.5/references/desk-feature-map.md"
       - "server-rs/Cargo.toml"
       - "server-rs/Cargo.lock"
       - "server-rs/crates/af-desk-tools/**"
@@ -23,7 +23,7 @@ on:
       - main
     paths:
       - "docs/qa/desk-feature-map.md"
-      - "skills/desk/control-desk/1.0.4/references/desk-feature-map.md"
+      - "skills/desk/control-desk/1.0.5/references/desk-feature-map.md"
       - "server-rs/Cargo.toml"
       - "server-rs/Cargo.lock"
       - "server-rs/crates/af-desk-tools/**"
@@ -70,5 +70,5 @@ jobs:
         run: |
           cargo build --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-feature-map-check
           ./server-rs/target/debug/af-feature-map-check --repo-root .
-          ./server-rs/target/debug/af-feature-map-check --repo-root . --feature-map skills/desk/control-desk/1.0.4/references/desk-feature-map.md
+          ./server-rs/target/debug/af-feature-map-check --repo-root . --feature-map skills/desk/control-desk/1.0.5/references/desk-feature-map.md
           ./server-rs/target/debug/af-feature-map-check --repo-root . --self-test

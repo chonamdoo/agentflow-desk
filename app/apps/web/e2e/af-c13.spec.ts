@@ -111,26 +111,17 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
       ],
     });
 
-    await openPage(page, "/projects/proj-c13");
-
-    const sidebarKit = page.getByTestId("sidebar-af-kit-version");
-    await expect(sidebarKit).toBeVisible();
-    await expect(sidebarKit).toHaveText("v0.1.0");
-
-    const sidebarDiffers = page.getByTestId("sidebar-af-kit-differs");
-    await expect(sidebarDiffers).toBeVisible();
-    await expect(sidebarDiffers).toHaveText("업데이트 필요");
+    await openPage(page, "/projects/proj-c13?tab=settings");
 
     const kitVersion = page.getByTestId("af-kit-version");
     await expect(kitVersion).toBeVisible();
-    await expect(kitVersion).toHaveText("kit v0.1.0");
+    await expect(kitVersion).toHaveText("v0.1.0");
 
     const kitDiffers = page.getByTestId("af-kit-differs");
     await expect(kitDiffers).toBeVisible();
     await expect(kitDiffers).toHaveText("업데이트 필요");
 
-    await expect(page.getByTestId("af-kit-install")).toBeVisible();
-    const kitInstallBtn = page.getByTestId("sidebar-af-kit-install");
+    const kitInstallBtn = page.getByTestId("af-kit-install");
     await expect(kitInstallBtn).toBeVisible();
     const [installRes] = await Promise.all([
       page.waitForResponse((res) => res.url().includes("/api/af/install") && res.status() === 200),
@@ -139,10 +130,10 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     expect(installRes.status()).toBe(200);
 
     await expectHumanCall(["install", "--project", "proj-c13"]);
-    await expect(sidebarKit).toHaveText("v0.2.0");
-    await expect(kitVersion).toHaveText("kit v0.2.0");
-    await expect(sidebarDiffers).toHaveCount(0);
+    await expect(kitVersion).toHaveText("v0.2.0");
     await expect(kitDiffers).toHaveCount(0);
+
+    await page.getByTestId("project-tab-work").click();
 
     const orphanCard = page.getByTestId("af-card-run:orphan-term");
     await expect(orphanCard).toHaveCount(0);
@@ -151,7 +142,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
       "--title",
       "터미널 직접 실행",
       "--provider",
-      "fake",
+      "claude",
       "terminal work",
     ];
     const terminalOutput = execFileSync(server.afBin, terminalStart, {
@@ -221,7 +212,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     };
     expect(origin).toMatch(/^card:/);
     expect(requested).toMatch(/^[0-9a-f-]{36}$/);
-    expect(run).toBe("run-e2e");
+    expect(run).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
 
     await expectHumanCall([
       "start",
@@ -252,7 +243,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     ]);
     expect(abortRes.status()).toBe(200);
 
-    await expectHumanCall(["abort", "--origin", origin]);
+    await expectHumanCall(["abort", "--run", run]);
 
     const cancelledCard = page.getByTestId(`af-card-${origin}`);
     await expect(cancelledCard.getByTestId("af-card-state")).toHaveText("CANCELLED");
@@ -306,7 +297,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
       ],
     });
 
-    await openPage(page, "/projects/proj-pause-resume");
+    await openPage(page, "/projects/proj-pause-resume?tab=work");
 
     const card = page.getByTestId("af-card-card-p-r");
     await expect(card.getByTestId("af-card-state")).toHaveText("WORKING");
@@ -359,7 +350,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
       global: { hold: null },
     });
 
-    await openPage(page, "/projects/proj-hold");
+    await openPage(page, "/projects/proj-hold?tab=work");
 
     const holdTrigger = page.getByTestId("af-hold-button-cancel-trigger");
     await expect(holdTrigger).toBeVisible();
@@ -367,7 +358,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
 
     const dialog = page.getByTestId("af-cancel-hold-dialog");
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByText("저장소 중단 · 보류 확인")).toBeVisible();
+    await expect(dialog.getByText("저장소 작업 끝내기 · 잠금 확인")).toBeVisible();
 
     const confirmBtn = page.getByTestId("af-cancel-hold-confirm");
     const [holdRes] = await Promise.all([
@@ -380,7 +371,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
 
     const banner = page.getByTestId("af-hold-banner");
     await expect(banner).toBeVisible();
-    await expect(banner.getByText("저장소 보류 중 (취소)")).toBeVisible();
+    await expect(banner.getByText("자동 작업 잠김 (작업 끝내기)")).toBeVisible();
 
     const clearBtn = page.getByTestId("af-hold-clear");
     await expect(clearBtn).toBeVisible();
@@ -537,7 +528,9 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     });
     try {
       await page.goto(new URL(`/inbox?item=${encodeURIComponent(decisionId)}`, page.url()).href);
-      await expect(page.getByRole("status", { name: "Loading the inbox" })).toBeVisible();
+      await expect(
+        page.getByRole("status", { name: /^(확인 항목 불러오는 중|Loading confirmations)$/ }),
+      ).toBeVisible();
     } finally {
       snapshotGate.resolve();
     }

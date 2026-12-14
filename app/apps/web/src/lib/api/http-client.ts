@@ -53,6 +53,8 @@ import {
   SlashCommandList,
   Snapshot,
   SpeechSummaryResponse,
+  StarterIssueRevalidationResponse,
+  StarterIssuesListResponse,
   StartSessionResponse,
   StartSideChatResponse,
   ToolOutputResponse,
@@ -68,10 +70,11 @@ import {
   parseSetupCompleteResponse,
   parseSetupStatus,
 } from "@/lib/setup-compat";
+import { useConnectionStore } from "@/stores/connection";
 import { httpAutomationsApi } from "./automations-api";
 import type { BotRouteStepRecord, CodeDenClient, SendMode } from "./client";
 import { httpFactoryApi } from "./factory-api";
-import { ApiRequestError, createFetcher } from "./http";
+import { ApiRequestError, createFetcher, type Fetcher } from "./http";
 import {
   httpAfCompositionsApi,
   httpAgentConfigApi,
@@ -83,7 +86,7 @@ import {
 } from "./http-features";
 import { httpGithubApi, httpOrchestrationApi, httpSessionConflictApi } from "./http-orchestration";
 import { httpIncidentsApi } from "./incidents-api";
-import { httpAuthApi, httpNetworkApi } from "./network-api";
+import { httpAuthApi, httpDraftIdentity, httpNetworkApi } from "./network-api";
 import { createHttpProviderAccountsApi } from "./provider-accounts-api";
 import { httpQaApi } from "./qa-api";
 import { httpQueueApi } from "./queue-api";
@@ -148,11 +151,12 @@ function readStartReceipt(result: AfOperationResult) {
  * Request and response shapes come from `@codeden/contracts`; responses are validated.
  */
 export function createHttpClient(origin: string, opts: HttpClientOptions = {}): CodeDenClient {
-  const http = createFetcher(origin, opts.onUnauthorized ?? (() => {}));
+  const http = createFetcher(origin, opts.onUnauthorized);
   const { get, post, call } = http;
   const wsBase = origin.replace(/^http/, "ws");
   const socket = new RealtimeSocket(`${wsBase}/ws`, {
-    onAuthRevoked: (reason) => opts.onUnauthorized?.(reason),
+    onAuthRevoked:
+      opts.onUnauthorized ?? (() => useConnectionStore.getState().setAuth("unauthorized")),
   });
   const enc = encodeURIComponent;
   const parseFileList = (raw: unknown): SessionFileList => {
@@ -183,6 +187,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
 
   return {
     kind: "http",
+    draftIdentity: httpDraftIdentity(origin),
     getSnapshot: () => get("/snapshot", (v) => Snapshot.parse(v)),
     getSessionSnapshot: (id, query = {}) => {
       const params = new URLSearchParams();
@@ -225,7 +230,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       await post(`/sessions/${enc(id)}/respond`, { requestId, response });
     },
     // A 409 conflict is persisted by the server (`conflictId`) and listed by `listConflicts`.
-    startSession: (input) => fetchStart(origin, input),
+    startSession: (input) => fetchStart(http, input),
     sessionPolicy: {
       evaluate: (input) =>
         post("/policy/evaluate", { ...input, surface: "session" }, (v) =>
@@ -245,6 +250,25 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
               })
               .parse(v).providers.allowlist,
         ),
+    },
+    starterIssues: {
+      list: (projectId, opts = {}) => {
+        const params = new URLSearchParams();
+        if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+        const qs = params.size ? `?${params}` : "";
+        return get(`/projects/${enc(projectId)}/starter-issues${qs}`, (v) =>
+          StarterIssuesListResponse.parse(v),
+        );
+      },
+      revalidate: (projectId, issueNumber, opts = {}) => {
+        const params = new URLSearchParams();
+        if (opts.repo) params.set("repo", opts.repo);
+        if (opts.forSend !== undefined) params.set("forSend", opts.forSend ? "true" : "false");
+        const qs = params.size ? `?${params}` : "";
+        return get(`/projects/${enc(projectId)}/starter-issues/${issueNumber}${qs}`, (v) =>
+          StarterIssueRevalidationResponse.parse(v),
+        );
+      },
     },
     async stopSession(id) {
       const response = await http.raw("POST", `/sessions/${enc(id)}/stop`);
@@ -513,18 +537,19 @@ export function rankMentions(list: SessionFileList, query: string): MentionCandi
 }
 
 /** `POST /api/sessions` answers 409 for a conflict; that body is a result, not an error. */
-async function fetchStart(origin: string, input: unknown): Promise<StartSessionResponse> {
-  const res = await fetch(`${origin}/api/sessions`, {
-    method: "POST",
-    credentials: "include",
-    headers: { "content-type": "application/json", accept: "application/json" },
+async function fetchStart(http: Fetcher, input: unknown): Promise<StartSessionResponse> {
+  const res = await http.raw("POST", "/sessions", {
+    contentType: "application/json",
     body: JSON.stringify(input),
+    acceptConflict: true,
   });
   const json: unknown = await res.json().catch(() => null);
   const parsed = StartSessionResponse.safeParse(json);
-  if (parsed.success) return parsed.data;
-  const message =
-    (json as { error?: { message?: string } } | null)?.error?.message ??
-    `Couldn't start the session (${res.status})`;
-  throw new Error(message);
+  if (parsed.success && (res.ok || parsed.data.status === "conflict")) return parsed.data;
+  const error = (json as { error?: { code?: string; message?: string } } | null)?.error;
+  throw new ApiRequestError(
+    res.status,
+    error?.code ?? "invalid_start_response",
+    error?.message ?? `Couldn't start the session (${res.status})`,
+  );
 }
