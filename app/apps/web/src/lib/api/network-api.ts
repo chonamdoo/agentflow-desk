@@ -65,6 +65,14 @@ export function httpDraftIdentity(origin: string): NonNullable<CodeDenClient["dr
         if (!res.ok) throw new ApiRequestError(res.status, "identity", res.statusText);
         return res.json();
       };
+      const readOptionalNetwork = async () => {
+        try {
+          return NetworkStatus.parse(await read("/api/network"));
+        } catch (error) {
+          if (error instanceof ApiRequestError && error.status === 403) return null;
+          throw error;
+        }
+      };
       const [environment, session, network] = await Promise.all([
         read("/.well-known/afdesk/environment").then(DeskEnvironment.parse),
         read("/api/auth/status").then((value) => {
@@ -75,8 +83,9 @@ export function httpDraftIdentity(origin: string): NonNullable<CodeDenClient["dr
           }
           return status;
         }),
-        read("/api/network").then(NetworkStatus.parse),
+        readOptionalNetwork(),
       ]);
+      if (!network) return null;
       const remote = session.remote ?? session.mode !== "loopback";
       if (
         remote !== network.remote ||

@@ -62,6 +62,19 @@ export type HomeProjectRequestUiState =
       canRetry?: boolean;
     };
 
+const DEFAULT_PROJECT_ROLE_LABEL = "프로젝트 담당자";
+
+function formatHomeTargetLabel(label: string): string {
+  const trimmed = label.trim();
+  if (!trimmed || trimmed === DEFAULT_PROJECT_ROLE_LABEL) {
+    return DEFAULT_PROJECT_ROLE_LABEL;
+  }
+  if (trimmed.endsWith(DEFAULT_PROJECT_ROLE_LABEL)) {
+    return trimmed;
+  }
+  return `${trimmed} ${DEFAULT_PROJECT_ROLE_LABEL}`;
+}
+
 function formatHomeProvenanceLabel(provenance?: string | null): string {
   switch (provenance?.trim().toLowerCase()) {
     case "user":
@@ -69,13 +82,13 @@ function formatHomeProvenanceLabel(provenance?: string | null): string {
     case "transition_notice":
       return "작업 상태 전환 알림";
     case "relay":
-      return "오케스트레이터 전달";
+      return "홈에서 전달";
     case "system":
       return "시스템";
     case "orchestrator":
-      return "오케스트레이터";
+      return "홈에서 전달";
     case "pm":
-      return "PM";
+      return "프로젝트 담당자";
     case "scheduler":
       return "자동화";
     default:
@@ -185,7 +198,7 @@ export function HomeProjectTargetPicker({
           )}
           {projects.map((project) => (
             <option key={project.id} value={project.id}>
-              {project.name} · PM 직접 요청
+              {project.name} · 프로젝트 담당자
             </option>
           ))}
         </select>
@@ -231,15 +244,15 @@ export function HomeProjectRequestCard({
   if (state.phase === "sending") {
     return (
       <div
-        className="mx-auto w-full max-w-[46rem] px-3 pb-2.5 sm:px-6"
+        className="mx-auto w-full max-w-[46rem] shrink-0 border-t border-[var(--line,var(--border))] bg-[var(--bg,var(--background))] px-[var(--s3u)] pt-[var(--s2_5u)] pb-[var(--s2_5u)] sm:border-t-0 sm:bg-transparent sm:px-[var(--s6u)] sm:pt-0"
         data-testid="home-project-request-sending"
         role="status"
       >
         <div className="flex items-start gap-2.5 rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-2.5 shadow-[var(--lift-1)]">
           <Loader2 className="mt-0.5 size-4 shrink-0 animate-spin text-[var(--running,var(--status-running))]" />
           <div className="min-w-0 flex-1 space-y-0.5">
-            <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-[var(--fg,var(--foreground))]">
-              <span>{state.targetLabel} PM에게 요청 전달 중</span>
+            <div className="flex flex-wrap items-center gap-[var(--s1_5u)] text-[length:var(--t-ui)] font-semibold text-[var(--fg,var(--foreground))]">
+              <span>{formatHomeTargetLabel(state.targetLabel)}에게 요청 전달 중</span>
             </div>
             <p className="truncate text-2xs text-[var(--fg3,var(--muted-foreground))]">
               {state.content}
@@ -269,7 +282,7 @@ export function HomeProjectRequestCard({
     };
     return (
       <section
-        className="mx-auto w-full max-w-[46rem] px-3 pb-2.5 sm:px-6"
+        className="mx-auto w-full max-w-[46rem] shrink-0 border-t border-[var(--line,var(--border))] bg-[var(--bg,var(--background))] px-[var(--s3u)] pt-[var(--s2_5u)] pb-[var(--s2_5u)] sm:border-t-0 sm:bg-transparent sm:px-[var(--s6u)] sm:pt-0"
         data-testid="home-project-ambiguity-card"
         aria-label="프로젝트 선택 확인"
       >
@@ -389,7 +402,7 @@ export function HomeProjectRequestCard({
     };
     return (
       <div
-        className="mx-auto w-full max-w-[46rem] px-3 pb-2.5 sm:px-6"
+        className="mx-auto w-full max-w-[46rem] shrink-0 border-t border-[var(--line,var(--border))] bg-[var(--bg,var(--background))] px-[var(--s3u)] pt-[var(--s2_5u)] pb-[var(--s2_5u)] sm:border-t-0 sm:bg-transparent sm:px-[var(--s6u)] sm:pt-0"
         data-testid="home-project-request-delivered"
         data-project-id={state.projectId}
         data-session-id={state.sessionId}
@@ -397,40 +410,76 @@ export function HomeProjectRequestCard({
         data-provenance={state.provenance ?? "unknown"}
         role="status"
       >
-        <div className="flex items-start justify-between gap-[var(--s3u)] rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--done,var(--status-done))_36%,transparent)] bg-[var(--s1,var(--card))] px-3.5 py-2.5 shadow-[var(--lift-1)]">
+        <div className="flex items-start justify-between gap-[var(--s2u)] rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--done,var(--status-done))_36%,transparent)] bg-[var(--s1,var(--card))] px-[var(--s3_5u)] py-[var(--s2_5u)] shadow-[var(--lift-1)]">
           <div className="flex min-w-0 flex-1 items-start gap-[var(--s2u)]">
-            <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-[var(--done,var(--status-done))]" />
+            <CheckCircle2 className="mt-[var(--s0_5u)] size-4 shrink-0 text-[var(--done,var(--status-done))]" />
             <div className="min-w-0 flex-1 space-y-[var(--s1u)]">
-              <div className="flex flex-wrap items-center gap-[var(--s2u)] text-xs font-semibold text-[var(--fg,var(--foreground))]">
-                <span>{state.projectName} PM에게 요청을 전달했어요</span>
+              <div className="flex flex-wrap items-center justify-between gap-x-[var(--s2u)] gap-y-[var(--s1u)]">
+                <div className="min-w-0 text-[length:var(--t-ui)] font-semibold text-[var(--fg,var(--foreground))]">
+                  <span>{formatHomeTargetLabel(state.projectName)}에게 요청을 전달했어요</span>
+                </div>
+                {onOpenSession && hasSafeProjectId && hasSafeSessionId ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    data-testid="home-project-evidence-link"
+                    data-project-id={state.projectId}
+                    data-session-id={state.sessionId}
+                    data-binding-id={state.bindingId}
+                    onClick={() => {
+                      if (canAct()) onOpenSession(state.projectId, state.sessionId);
+                    }}
+                    className="h-[var(--sz-control-sm)] shrink-0 px-[var(--s2_5u)] text-[length:var(--t-2xs)] text-[var(--fg2,var(--foreground))]"
+                  >
+                    담당자 대화 보기
+                  </Button>
+                ) : sessionHref ? (
+                  <a
+                    href={sessionHref}
+                    onClick={handleSessionLinkClick}
+                    data-testid="home-project-evidence-link"
+                    data-project-id={state.projectId}
+                    data-session-id={state.sessionId}
+                    data-binding-id={state.bindingId}
+                    className="inline-flex h-[var(--sz-control-sm)] shrink-0 items-center gap-[var(--s1u)] rounded-[var(--r-md)] px-[var(--s2u)] text-[length:var(--t-2xs)] font-medium text-[var(--fg2,var(--foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))]"
+                  >
+                    <span>담당자 대화 보기</span>
+                    <ExternalLink className="size-3" />
+                  </a>
+                ) : null}
               </div>
-              <p className="truncate text-2xs text-[var(--fg3,var(--muted-foreground))]">
+              <p className="truncate text-[length:var(--t-2xs)] text-[var(--fg3,var(--muted-foreground))]">
                 {state.content}
               </p>
-              <div className="flex flex-wrap items-center gap-[var(--s2u)] text-3xs text-[var(--fg3,var(--muted-foreground))]">
+              <div className="flex flex-wrap items-center gap-[var(--s1_5u)] text-[length:var(--t-3xs)] text-[var(--fg3,var(--muted-foreground))]">
                 {pmHref ? (
                   <a
                     href={pmHref}
                     onClick={handleProjectLinkClick}
                     data-testid="home-project-delivered-project"
                     data-project-id={state.projectId}
-                    className="inline-flex items-center gap-[var(--s1u)] rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-[var(--s2u)] py-0.5 font-medium text-[var(--fg2,var(--foreground))] hover:underline"
+                    className="inline-flex max-w-full items-center gap-[var(--s1u)] rounded-[var(--r-pill)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-[var(--s2u)] py-[var(--s0_5u)] font-medium text-[var(--fg2,var(--foreground))] hover:underline"
                   >
-                    프로젝트: {state.projectName}
+                    <span className="truncate">
+                      수신: {formatHomeTargetLabel(state.projectName)}
+                    </span>
                   </a>
                 ) : (
                   <span
                     data-testid="home-project-delivered-project"
                     data-project-id={state.projectId}
-                    className="inline-flex items-center gap-[var(--s1u)] rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-[var(--s2u)] py-0.5 font-medium text-[var(--fg2,var(--foreground))]"
+                    className="inline-flex max-w-full items-center gap-[var(--s1u)] rounded-[var(--r-pill)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-[var(--s2u)] py-[var(--s0_5u)] font-medium text-[var(--fg2,var(--foreground))]"
                   >
-                    프로젝트: {state.projectName}
+                    <span className="truncate">
+                      수신: {formatHomeTargetLabel(state.projectName)}
+                    </span>
                   </span>
                 )}
                 <span
                   data-testid="home-project-delivered-provenance"
                   data-provenance={state.provenance ?? "unknown"}
-                  className="inline-flex items-center rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-[var(--s2u)] py-0.5"
+                  className="inline-flex max-w-full items-center rounded-[var(--r-pill)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-[var(--s2u)] py-[var(--s0_5u)]"
                 >
                   발신: {formatHomeProvenanceLabel(state.provenance)}
                 </span>
@@ -446,46 +495,14 @@ export function HomeProjectRequestCard({
               </div>
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-[var(--s2u)]">
-            {onOpenSession && hasSafeProjectId && hasSafeSessionId ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                data-testid="home-project-evidence-link"
-                data-project-id={state.projectId}
-                data-session-id={state.sessionId}
-                data-binding-id={state.bindingId}
-                onClick={() => {
-                  if (canAct()) onOpenSession(state.projectId, state.sessionId);
-                }}
-                className="h-7 px-2.5 text-2xs text-[var(--fg2,var(--foreground))]"
-              >
-                PM 대화 보기
-              </Button>
-            ) : sessionHref ? (
-              <a
-                href={sessionHref}
-                onClick={handleSessionLinkClick}
-                data-testid="home-project-evidence-link"
-                data-project-id={state.projectId}
-                data-session-id={state.sessionId}
-                data-binding-id={state.bindingId}
-                className="inline-flex h-7 items-center gap-[var(--s1u)] rounded-[var(--r-md,9px)] px-[var(--s2u)] text-2xs font-medium text-[var(--fg2,var(--foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))]"
-              >
-                <span>PM 대화 보기</span>
-                <ExternalLink className="size-3" />
-              </a>
-            ) : null}
-            <button
-              type="button"
-              aria-label="결과 닫기"
-              onClick={onDismiss}
-              className="inline-flex size-6 items-center justify-center rounded-md text-[var(--fg3,var(--muted-foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))]"
-            >
-              <X className="size-3.5" />
-            </button>
-          </div>
+          <button
+            type="button"
+            aria-label="결과 닫기"
+            onClick={onDismiss}
+            className="inline-flex size-6 shrink-0 items-center justify-center rounded-[var(--r-sm)] text-[var(--fg3,var(--muted-foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))]"
+          >
+            <X className="size-3.5" />
+          </button>
         </div>
       </div>
     );
@@ -493,7 +510,7 @@ export function HomeProjectRequestCard({
 
   return (
     <div
-      className="mx-auto w-full max-w-[46rem] px-3 pb-2.5 sm:px-6"
+      className="mx-auto w-full max-w-[46rem] shrink-0 border-t border-[var(--line,var(--border))] bg-[var(--bg,var(--background))] px-[var(--s3u)] pt-[var(--s2_5u)] pb-[var(--s2_5u)] sm:border-t-0 sm:bg-transparent sm:px-[var(--s6u)] sm:pt-0"
       data-testid="home-project-request-error"
       data-error-code={state.errorCode ?? ""}
       data-failed-at={state.failedAt ?? ""}
@@ -503,8 +520,8 @@ export function HomeProjectRequestCard({
         <div className="flex min-w-0 flex-1 items-start gap-[var(--s2u)]">
           <AlertCircle className="mt-0.5 size-4 shrink-0 text-[var(--failed,var(--destructive))]" />
           <div className="min-w-0 flex-1 space-y-[var(--s1u)]">
-            <div className="flex flex-wrap items-center gap-[var(--s2u)] text-xs font-semibold text-[var(--fg,var(--foreground))]">
-              <span>{state.targetLabel} 요청을 전달하지 못했어요</span>
+            <div className="flex flex-wrap items-center gap-[var(--s2u)] text-[length:var(--t-ui)] font-semibold text-[var(--fg,var(--foreground))]">
+              <span>{formatHomeTargetLabel(state.targetLabel)} 요청을 전달하지 못했어요</span>
               {state.failedAt ? (
                 <time
                   dateTime={state.failedAt}
