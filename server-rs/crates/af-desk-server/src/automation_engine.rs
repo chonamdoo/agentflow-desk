@@ -459,41 +459,74 @@ pub(crate) fn automation_to_contract(auto: &AutomationRecord) -> Value {
     auto_json
 }
 
-fn automation_to_list_item_with_context(
-    auto: &AutomationRecord,
-    last_run: Option<&AutomationRunRecord>,
-    scope_project_id: Option<&str>,
-    snap: &AutomationScheduleSnapshot,
-    active_project_ids: &[String],
-    project_tz: &HashMap<String, Option<String>>,
+struct AutomationListContext {
+    snap: AutomationScheduleSnapshot,
+    active_project_ids: Vec<String>,
+    project_tz: HashMap<String, Option<String>>,
     automations_enabled: bool,
     now_ms: i64,
-) -> Value {
-    let source = match auto.source.as_str() {
-        "builtin" | "global_file" | "project_file" | "database" => auto.source.as_str(),
-        _ => "database",
-    };
-    let target_pid = target_project_id(&auto.target);
-    let state_pids: Vec<&str> = if let Some(pid) = target_pid {
-        vec![pid]
-    } else if let Some(pid) = scope_project_id {
-        vec![pid]
-    } else {
-        active_project_ids.iter().map(String::as_str).collect()
-    };
-    let states: Vec<Value> = state_pids
-        .into_iter()
-        .map(|pid| {
-            build_project_state_value(auto, pid, snap, project_tz, automations_enabled, now_ms)
+}
+
+impl AutomationListContext {
+    fn load(db: &DeskDb, data_dir: Option<&Path>) -> Result<Self, DbError> {
+        let snap = db.load_automation_schedule_snapshot()?;
+        let all_projects = db.list_projects(true)?;
+        let mut active_project_ids = Vec::new();
+        let mut project_tz: HashMap<String, Option<String>> = HashMap::new();
+        for proj in all_projects {
+            if proj.archived_at.is_none() {
+                project_tz.insert(proj.id.clone(), proj.timezone);
+                active_project_ids.push(proj.id);
+            }
+        }
+        Ok(Self {
+            snap,
+            active_project_ids,
+            project_tz,
+            automations_enabled: data_dir
+                .is_none_or(|dir| read_automations_enabled(&read_settings_json(dir))),
+            now_ms: chrono::Utc::now().timestamp_millis(),
         })
-        .collect();
-    json!({
-        "automation": automation_to_contract(auto),
-        "states": states,
-        "lastRun": last_run.map(run_to_contract),
-        "path": Value::Null,
-        "readOnly": source != "database",
-    })
+    }
+    fn list_item(
+        &self,
+        auto: &AutomationRecord,
+        last_run: Option<&AutomationRunRecord>,
+        scope_project_id: Option<&str>,
+    ) -> Value {
+        let source = match auto.source.as_str() {
+            "builtin" | "global_file" | "project_file" | "database" => auto.source.as_str(),
+            _ => "database",
+        };
+        let target_pid = target_project_id(&auto.target);
+        let state_pids: Vec<&str> = if let Some(pid) = target_pid {
+            vec![pid]
+        } else if let Some(pid) = scope_project_id {
+            vec![pid]
+        } else {
+            self.active_project_ids.iter().map(String::as_str).collect()
+        };
+        let states: Vec<Value> = state_pids
+            .into_iter()
+            .map(|pid| {
+                build_project_state_value(
+                    auto,
+                    pid,
+                    &self.snap,
+                    &self.project_tz,
+                    self.automations_enabled,
+                    self.now_ms,
+                )
+            })
+            .collect();
+        json!({
+            "automation": automation_to_contract(auto),
+            "states": states,
+            "lastRun": last_run.map(run_to_contract),
+            "path": Value::Null,
+            "readOnly": source != "database",
+        })
+    }
 }
 
 pub fn automation_to_list_item(
@@ -501,31 +534,8 @@ pub fn automation_to_list_item(
     auto: &AutomationRecord,
     last_run: Option<&AutomationRunRecord>,
 ) -> Result<Value, DbError> {
-    let snap = db.load_automation_schedule_snapshot()?;
-    let all_projects = db.list_projects(true)?;
-    let mut active_project_ids = Vec::new();
-    let mut project_tz: HashMap<String, Option<String>> = HashMap::new();
-    for proj in all_projects {
-        if proj.archived_at.is_none() {
-            project_tz.insert(proj.id.clone(), proj.timezone);
-            active_project_ids.push(proj.id);
-        }
-    }
-    let automations_enabled = db
-        .db_path()
-        .and_then(|p| p.parent())
-        .is_none_or(|dir| read_automations_enabled(&read_settings_json(dir)));
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    Ok(automation_to_list_item_with_context(
-        auto,
-        last_run,
-        None,
-        &snap,
-        &active_project_ids,
-        &project_tz,
-        automations_enabled,
-        now_ms,
-    ))
+    let context = AutomationListContext::load(db, db.db_path().and_then(|p| p.parent()))?;
+    Ok(context.list_item(auto, last_run, None))
 }
 
 pub(crate) fn automation_matches_project(auto: &AutomationRecord, project_id: &str) -> bool {
@@ -563,31 +573,10 @@ pub(crate) fn build_automation_list_items(
         }
         latest.entry(r.automation_id.clone()).or_insert(r);
     }
-    let snap = db.load_automation_schedule_snapshot()?;
-    let all_projects = db.list_projects(true)?;
-    let mut active_project_ids = Vec::new();
-    let mut project_tz: HashMap<String, Option<String>> = HashMap::new();
-    for proj in all_projects {
-        if proj.archived_at.is_none() {
-            project_tz.insert(proj.id.clone(), proj.timezone);
-            active_project_ids.push(proj.id);
-        }
-    }
-    let automations_enabled =
-        data_dir.is_none_or(|dir| read_automations_enabled(&read_settings_json(dir)));
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let context = AutomationListContext::load(db, data_dir)?;
     let mut items = Vec::with_capacity(list.len());
     for auto in list {
-        items.push(automation_to_list_item_with_context(
-            auto,
-            latest.get(&auto.id).copied(),
-            scope_project_id,
-            &snap,
-            &active_project_ids,
-            &project_tz,
-            automations_enabled,
-            now_ms,
-        ));
+        items.push(context.list_item(auto, latest.get(&auto.id).copied(), scope_project_id));
     }
     Ok(items)
 }

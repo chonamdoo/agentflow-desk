@@ -1365,9 +1365,9 @@ fn recover_legacy_pending_dir(
             continue;
         };
         if !validate_bot_dest_parts(bot, conv, file)
-            || !file
+            || file
                 .get(..36)
-                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                .is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
             || file.as_bytes().get(36) != Some(&b'-')
         {
             continue;

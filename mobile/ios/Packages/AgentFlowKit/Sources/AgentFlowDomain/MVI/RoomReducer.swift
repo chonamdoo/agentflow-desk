@@ -538,7 +538,8 @@ public struct RoomDetailReducer: MviReducer {
             }
             let useDraft = explicitPrompt.isEmpty
             let rawText = useDraft ? next.composerText : explicitPrompt
-            let hasText = !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasText = !trimmed.isEmpty
             let attachments = useDraft ? next.attachments : []
             let attachedMaterialRef = useDraft ? next.attachedMaterial?.ref : nil
             guard resume || hasText || !attachments.isEmpty else { return ReduceResult(state: next) }
@@ -571,9 +572,9 @@ public struct RoomDetailReducer: MviReducer {
             next.errorMessage = nil
             next.progressStartedAt = now
             next.lastProgressAt = now
-            let resolvedContent = resume && !hasText ? "계속 진행해 주세요." : rawText
             let effect: RoomDetailEffect
             if let attachedMaterialRef {
+                let resolvedContent = resume && !hasText ? "계속 진행해 주세요." : rawText
                 effect = .postMessageWithMaterial(
                     roomId: roomId,
                     content: resolvedContent,
@@ -587,6 +588,7 @@ public struct RoomDetailReducer: MviReducer {
                     materialRef: attachedMaterialRef
                 )
             } else {
+                let resolvedContent = resume && !hasText ? "계속 진행해 주세요." : trimmed
                 effect = .postMessage(
                     roomId: roomId,
                     content: resolvedContent,

@@ -11,6 +11,7 @@ public struct BriefingView: View {
     private let connection: ConnectionStore
     private let projects: ProjectsStore?
     private let modelRepository: (any ComposerModelRepository)?
+    private let appUpdates: AppUpdateStore?
     private let unreadCount: Int
     private let qaPendingCount: Int
     private let estopActive: Bool
@@ -22,11 +23,21 @@ public struct BriefingView: View {
     private let onOpenNotifications: () -> Void
     private let onOpenHalt: () -> Void
     private let onOpenSettings: () -> Void
+    private let onOpenAppUpdates: () -> Void
     private let onPair: () -> Void
+
+    private enum PendingDeviceUpdateAction {
+        case openUpdates
+        case openPair
+        case openSettings
+    }
 
     @FocusState private var composerFocused: Bool
     @AccessibilityFocusState private var targetButtonFocused: Bool
     @State private var quickAccessPresented = false
+    @State private var deviceUpdateMenuPresented = false
+    @State private var pendingDeviceUpdateAction: PendingDeviceUpdateAction?
+    @State private var pendingOpenUpdatesAfterQuickAccess = false
     @State private var choosingTarget = false
     @State private var browsingMaterials = false
     @State private var focusComposerAfterTargetDismiss = false
@@ -42,6 +53,7 @@ public struct BriefingView: View {
         connection: ConnectionStore,
         projects: ProjectsStore? = nil,
         modelRepository: (any ComposerModelRepository)? = nil,
+        appUpdates: AppUpdateStore? = nil,
         unreadCount: Int = 0,
         qaPendingCount: Int = 0,
         estopActive: Bool = false,
@@ -53,6 +65,7 @@ public struct BriefingView: View {
         onOpenNotifications: @escaping () -> Void = {},
         onOpenHalt: @escaping () -> Void = {},
         onOpenSettings: @escaping () -> Void = {},
+        onOpenAppUpdates: @escaping () -> Void = {},
         onPair: @escaping () -> Void = {}
     ) {
         self.board = board
@@ -60,6 +73,7 @@ public struct BriefingView: View {
         self.connection = connection
         self.projects = projects
         self.modelRepository = modelRepository
+        self.appUpdates = appUpdates
         self.unreadCount = unreadCount
         self.qaPendingCount = qaPendingCount
         self.estopActive = estopActive
@@ -71,6 +85,7 @@ public struct BriefingView: View {
         self.onOpenNotifications = onOpenNotifications
         self.onOpenHalt = onOpenHalt
         self.onOpenSettings = onOpenSettings
+        self.onOpenAppUpdates = onOpenAppUpdates
         self.onPair = onPair
     }
 
@@ -237,6 +252,12 @@ public struct BriefingView: View {
                     }
                 }
 
+                let allowsHomeAttachments = HomeComposerStateHelper.allowsHomeAttachments(
+                    selectedProjectId: state.selectedProjectId,
+                    composerText: state.composerText,
+                    attachments: state.attachments
+                )
+
                 UnifiedChatComposer(
                     text: Binding(
                         get: { state.composerText },
@@ -256,11 +277,11 @@ public struct BriefingView: View {
                         return true
                     },
                     onQuickAction: handleComposerQuickAction,
-                    attachments: Binding(
+                    attachments: allowsHomeAttachments ? Binding(
                         get: { orchestrator.state.attachments },
                         set: { orchestrator.send(.updateAttachments($0)) }
-                    ),
-                    onAttachmentError: { orchestrator.send(.reportAttachmentError($0)) },
+                    ) : nil,
+                    onAttachmentError: allowsHomeAttachments ? { orchestrator.send(.reportAttachmentError($0)) } : nil,
                     modelConfig: state.selectedProjectId == nil && parseHomeProjectDirective(state.composerText) == nil ? modelRepository.map { repo in
                         let target: ComposerModelTarget? = state.sessionId.flatMap { id in
                             id.isEmpty ? nil : .session(id)
@@ -350,6 +371,8 @@ public struct BriefingView: View {
         }
         .onChange(of: connection.state.activeProfile?.id) { _, _ in
             quickAccessPresented = false
+            deviceUpdateMenuPresented = false
+            pendingDeviceUpdateAction = nil
             choosingTarget = false
             browsingMaterials = false
             focusComposerAfterTargetDismiss = false
@@ -390,12 +413,45 @@ public struct BriefingView: View {
                     target(project)
                     quickAccessPresented = false
                     composerFocused = true
+                },
+                installedVersion: appUpdates?.state.installed.version ?? InstalledAppIdentity.current().version,
+                availableUpdateVersion: appUpdates?.state.availableSnapshot?.latestVersion,
+                onOpenAppUpdates: {
+                    pendingOpenUpdatesAfterQuickAccess = true
+                    quickAccessPresented = false
                 }
             )
             .presentationDetents([.fraction(0.75), .large])
             .presentationContentInteraction(.scrolls)
             .presentationDragIndicator(.visible)
             .presentationCornerRadius(AgentFlowRadius.xl2)
+        }
+        .sheet(isPresented: $deviceUpdateMenuPresented, onDismiss: executePendingDeviceUpdateAction) {
+            DeviceUpdateMenuSheet(
+                installed: appUpdates?.state.installed ?? InstalledAppIdentity.current(),
+                availableVersion: appUpdates?.state.availableSnapshot?.latestVersion,
+                activeHostLabel: connection.state.activeProfile?.label,
+                isConnected: isConnected,
+                onOpenUpdates: {
+                    pendingDeviceUpdateAction = .openUpdates
+                    deviceUpdateMenuPresented = false
+                },
+                onOpenPair: {
+                    pendingDeviceUpdateAction = .openPair
+                    deviceUpdateMenuPresented = false
+                },
+                onOpenSettings: {
+                    pendingDeviceUpdateAction = .openSettings
+                    deviceUpdateMenuPresented = false
+                },
+                onClose: {
+                    pendingDeviceUpdateAction = nil
+                    deviceUpdateMenuPresented = false
+                }
+            )
+            .presentationDetents([.medium])
+            .presentationDragIndicator(.hidden)
+            .presentationCornerRadius(28)
         }
         #if os(iOS)
         .toolbar(.hidden, for: .navigationBar)
@@ -423,6 +479,15 @@ public struct BriefingView: View {
                 onTapPill: handlePillAction,
                 onSelectStarter: handleStarterItem
             )
+
+            if let appUpdates,
+               appUpdates.state.showsHomeNotice,
+               let latestVersion = appUpdates.state.availableSnapshot?.latestVersion {
+                AppUpdateNoticeBanner(version: latestVersion) {
+                    composerFocused = false
+                    onOpenAppUpdates()
+                }
+            }
 
             if let error = orchestratorState.errorMessage {
                 RefusalNoticeBanner(title: "지시를 보내지 못했습니다", detail: error)
@@ -455,6 +520,14 @@ public struct BriefingView: View {
         let choiceBlocked = !canSubmit || orchestratorState.isSending || orchestratorState.showsThinkingIndicator
 
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
+            if let appUpdates,
+               appUpdates.state.showsHomeNotice,
+               let latestVersion = appUpdates.state.availableSnapshot?.latestVersion {
+                AppUpdateNoticeBanner(version: latestVersion) {
+                    composerFocused = false
+                    onOpenAppUpdates()
+                }
+            }
             if isConnected && !boardState.attentionCards.isEmpty {
                 HomeAttentionCardsSection(
                     cards: boardState.attentionCards,
@@ -610,11 +683,29 @@ public struct BriefingView: View {
         case .openConfirmations:
             onOpenConfirmations()
         case .openSettings:
+            deviceUpdateMenuPresented = true
+        }
+    }
+
+    private func executePendingDeviceUpdateAction() {
+        guard let action = pendingDeviceUpdateAction else { return }
+        pendingDeviceUpdateAction = nil
+        switch action {
+        case .openUpdates:
+            onOpenAppUpdates()
+        case .openPair:
+            onPair()
+        case .openSettings:
             onOpenSettings()
         }
     }
 
     private func executePendingQuickAccess() {
+        if pendingOpenUpdatesAfterQuickAccess {
+            pendingOpenUpdatesAfterQuickAccess = false
+            onOpenAppUpdates()
+            return
+        }
         guard let action = pendingQuickAccessAction else { return }
         pendingQuickAccessAction = nil
         switch action {

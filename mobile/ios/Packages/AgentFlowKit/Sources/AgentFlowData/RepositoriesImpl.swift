@@ -1373,6 +1373,13 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
                 message: MaterialSendRefusalKind.readonlyForbidden.userFacingMessageKo
             )
         }
+        guard !materialId.isEmpty,
+              !materialId.contains("/"),
+              !materialId.contains("\\"),
+              !materialId.contains(".."),
+              !materialId.contains("\0") else {
+            throw DomainError.invalidInput("Invalid materialId.")
+        }
         let encodedProject = try encodedSegment(projectId, field: "projectId")
         let encodedMaterial = try encodedSegment(materialId, field: "materialId")
         let dto: ProjectMaterialPreviewResponseDTO = try await apiClient.get(
@@ -1482,16 +1489,17 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 대화에 메시지를 보낼 수 없습니다.")
         }
-        let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        guard hasText || !attachments.isEmpty else {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !attachments.isEmpty else {
             throw DomainError.invalidInput("메시지를 입력하세요.")
         }
         let encodedSession = try encodedSegment(sessionId, field: "sessionId")
+        let effectiveText = materialRef == nil ? trimmed : text
         let response: SendSessionMessageResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/sessions/\(encodedSession)/messages",
             body: SendSessionMessageRequestDTO(
-                text: text,
+                text: effectiveText,
                 model: model,
                 attachments: attachments,
                 materialRef: materialRef
@@ -1610,6 +1618,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         return OrchestratorPromptReceipt(
             sessionId: response.sessionId,
             turnId: response.turnId,
+            itemId: response.itemId,
+            clientMessageId: response.clientMessageId,
             status: response.status ?? "sent"
         )
     }

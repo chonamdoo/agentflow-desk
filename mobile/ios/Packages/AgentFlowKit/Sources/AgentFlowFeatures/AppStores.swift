@@ -44,6 +44,8 @@ public final class AppStores {
     public let qa: QaStore
     public let healthStudio: HealthStudioStore
     public let accountFailover: AccountFailoverStore
+    public let appUpdates: AppUpdateStore
+    public let networkReachability: NetworkReachabilityObserver
 
     public var onQaPushNavigation: ((QaPushNotificationPayload) -> Void)?
 
@@ -144,6 +146,8 @@ public final class AppStores {
         self.evidenceRepo = evidenceRepo
         self.pushRepo = pushRepo
         self.qaRepo = qaRepo
+        self.appUpdates = AppUpdateStoreFactory.make()
+        self.networkReachability = NetworkReachabilityObserver()
         let readStore = ReadNotificationStore()
         let qaAnchorStore = QaResumeAnchorStore()
         let approvalAlerts = ApprovalAlertService()
@@ -786,7 +790,17 @@ public final class AppStores {
                                 attachments: attachments
                             )
                         }
-                        dispatch(.promptAccepted(sessionId: receipt.sessionId, status: receipt.status, sentText: text, sendToken: sendToken))
+                        dispatch(
+                            .promptAccepted(
+                                sessionId: receipt.sessionId,
+                                status: receipt.status,
+                                sentText: text,
+                                sendToken: sendToken,
+                                turnId: receipt.turnId,
+                                itemId: receipt.itemId,
+                                clientMessageId: receipt.clientMessageId
+                            )
+                        )
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.sendFailed(message: Self.errorMessage(error), sentText: text, sendToken: sendToken, refusal: MaterialSendRefusalKind.parse(error: error)))

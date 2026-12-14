@@ -677,7 +677,7 @@ final class HomeProjectStartPhaseBTests: XCTestCase {
             XCTAssertEqual(body?["checked"] as? Bool, true)
             XCTAssertEqual(body?["conversationId"] as? String, "conv-event-1")
             XCTAssertNil(body?["label"])
-            XCTAssertEqual(Set(body?.keys ?? []), ["checked", "conversationId"])
+            XCTAssertEqual(Set(body.map { Array($0.keys) } ?? []), ["checked", "conversationId"])
             let json = #"""
             {
               "botId": "bot-event",

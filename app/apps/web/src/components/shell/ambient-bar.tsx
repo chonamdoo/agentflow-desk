@@ -213,7 +213,7 @@ export function AmbientTopBar({
           <button
             type="button"
             data-testid="ambient-palette-trigger"
-            onClick={() => openPalette(true)}
+            onClick={(event) => openPalette(true, event.currentTarget)}
             className="ds-press inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--s2,var(--secondary))] px-2.5 text-2xs font-medium text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line-2,var(--border)),var(--lift-1)] hover:bg-[var(--s3,var(--accent))] hover:shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),inset_0_0_0_1px_var(--line-2,var(--border)),var(--lift-2)]"
           >
             <Search className="size-3 text-muted-foreground" />

@@ -1342,7 +1342,7 @@ public struct RoomDetailView: View {
                     isDisabled: !canCompose || store.state.isSending,
                     onSelect: { store.send(.selectReplyTarget($0)) }
                 ),
-                footerLabel: room?.displayWorkspaceLabel,
+                footerLabel: Self.resolvedFooterLabel(for: room),
                 textFieldIdentifier: "room-composer-field",
                 sendButtonIdentifier: "room-composer-send",
                 voiceButtonIdentifier: "room-composer-voice-mic",
@@ -1353,6 +1353,36 @@ public struct RoomDetailView: View {
                 }
             )
         }
+    }
+
+    public nonisolated static func resolvedFooterLabel(for room: RoomSummary?) -> String? {
+        if let workspace = room?.displayWorkspaceLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !workspace.isEmpty,
+           !isRawRoomIdentifier(workspace) {
+            return workspace
+        }
+        if let name = room?.name.trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty,
+           !isRawRoomIdentifier(name) {
+            return name
+        }
+        return nil
+    }
+
+    public nonisolated static func isRawRoomIdentifier(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("room_") || lower.hasPrefix("room-") {
+            let suffix = String(lower.dropFirst(5))
+            if UUID(uuidString: suffix) != nil {
+                return true
+            }
+            if suffix.count >= 8 && suffix.allSatisfy({ $0.isHexDigit || $0 == "-" }) {
+                return true
+            }
+        }
+        return UUID(uuidString: trimmed) != nil
     }
 
     private func resolvedMemberDetails(for room: RoomSummary) -> [RoomMemberDetail] {

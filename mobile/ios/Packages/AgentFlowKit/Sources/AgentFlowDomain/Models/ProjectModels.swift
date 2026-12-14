@@ -120,28 +120,116 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
     }
 }
 
+public struct SessionMessageAttachment: Codable, Sendable, Equatable, Hashable {
+    public let name: String?
+    public let mimeType: String?
+    public let sizeBytes: Int?
+    public let kind: String?
+
+    public init(
+        name: String? = nil,
+        mimeType: String? = nil,
+        sizeBytes: Int? = nil,
+        kind: String? = nil
+    ) {
+        let cleanName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanMime = mimeType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanKind = kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.name = (cleanName?.isEmpty == false) ? cleanName : nil
+        self.mimeType = (cleanMime?.isEmpty == false) ? cleanMime : nil
+        self.sizeBytes = sizeBytes
+        self.kind = (cleanKind?.isEmpty == false) ? cleanKind : nil
+    }
+
+    public var isImage: Bool {
+        if kind == "image" { return true }
+        if let mimeType, mimeType.hasPrefix("image/") { return true }
+        return false
+    }
+
+    private static func fileStem(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let dot = trimmed.lastIndex(of: "."), dot != trimmed.startIndex else {
+            return trimmed.lowercased()
+        }
+        return String(trimmed[..<dot]).lowercased()
+    }
+
+    public func matches(_ other: SessionMessageAttachment) -> Bool {
+        let bothImages = isImage && other.isImage
+        if let lhsName = name, let rhsName = other.name {
+            if lhsName != rhsName {
+                guard bothImages && Self.fileStem(lhsName) == Self.fileStem(rhsName) else {
+                    return false
+                }
+            }
+        } else if name != nil || other.name != nil {
+            return false
+        }
+
+        if let lhsMime = mimeType, let rhsMime = other.mimeType {
+            if lhsMime != rhsMime && !bothImages {
+                return false
+            }
+        } else if let lhsKind = kind, let rhsKind = other.kind, lhsKind != rhsKind {
+            return false
+        }
+
+        if let lhsSize = sizeBytes, let rhsSize = other.sizeBytes {
+            let mimeChangedOnImage = bothImages && mimeType != other.mimeType
+            if !mimeChangedOnImage && lhsSize != rhsSize {
+                return false
+            }
+        }
+        return true
+    }
+
+    public static func matchesList(
+        _ lhs: [SessionMessageAttachment],
+        _ rhs: [SessionMessageAttachment]
+    ) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for (left, right) in zip(lhs, rhs) where !left.matches(right) {
+            return false
+        }
+        return true
+    }
+}
+
 public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
+    public let turnId: String?
+    public let clientMessageId: String?
     public let role: BotChatRole
     public let content: String
+    public let rawText: String
+    public let attachments: [SessionMessageAttachment]
     public let createdAt: Date?
     public let isError: Bool
     public let genuiBlocksJson: String?
 
     public init(
         id: String,
+        turnId: String? = nil,
+        clientMessageId: String? = nil,
         role: BotChatRole,
         content: String,
+        rawText: String? = nil,
+        attachments: [SessionMessageAttachment] = [],
         createdAt: Date? = nil,
         isError: Bool = false,
         genuiBlocksJson: String? = nil
     ) {
-        self.genuiBlocksJson = genuiBlocksJson
         self.id = id
+        self.turnId = turnId
+        self.clientMessageId = clientMessageId
         self.role = role
         self.content = content
+        self.rawText = rawText ?? content
+        self.attachments = attachments
         self.createdAt = createdAt
         self.isError = isError
+        self.genuiBlocksJson = genuiBlocksJson
     }
 }
 
@@ -245,11 +333,21 @@ public struct EstopState: Codable, Sendable, Equatable, Hashable {
 public struct OrchestratorPromptReceipt: Sendable, Equatable, Hashable {
     public let sessionId: String?
     public let turnId: String?
+    public let itemId: String?
+    public let clientMessageId: String?
     public let status: String
 
-    public init(sessionId: String?, turnId: String? = nil, status: String) {
+    public init(
+        sessionId: String?,
+        turnId: String? = nil,
+        itemId: String? = nil,
+        clientMessageId: String? = nil,
+        status: String
+    ) {
         self.sessionId = sessionId
         self.turnId = turnId
+        self.itemId = itemId
+        self.clientMessageId = clientMessageId
         self.status = status
     }
 }
@@ -262,23 +360,35 @@ public struct OrchestratorMessage: Identifiable, Codable, Sendable, Equatable, H
     }
 
     public let id: String
+    public let turnId: String?
+    public let clientMessageId: String?
     public let role: Role
     public let text: String
+    public let rawText: String
+    public let attachments: [SessionMessageAttachment]
     public let timestamp: Date
     public let isError: Bool
     public let genuiBlocksJson: String?
 
     public init(
         id: String,
+        turnId: String? = nil,
+        clientMessageId: String? = nil,
         role: Role,
         text: String,
+        rawText: String? = nil,
+        attachments: [SessionMessageAttachment] = [],
         timestamp: Date,
         isError: Bool = false,
         genuiBlocksJson: String? = nil
     ) {
         self.id = id
+        self.turnId = turnId
+        self.clientMessageId = clientMessageId
         self.role = role
         self.text = text
+        self.rawText = rawText ?? text
+        self.attachments = attachments
         self.timestamp = timestamp
         self.isError = isError
         self.genuiBlocksJson = genuiBlocksJson

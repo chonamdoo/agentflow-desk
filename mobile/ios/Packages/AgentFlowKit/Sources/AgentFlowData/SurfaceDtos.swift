@@ -881,6 +881,8 @@ public struct OrchestratorMessageRequestDTO: Encodable, Sendable {
 public struct OrchestratorMessageResponseDTO: Decodable, Sendable {
     public let sessionId: String?
     public let turnId: String?
+    public let itemId: String?
+    public let clientMessageId: String?
     public let status: String?
 }
 

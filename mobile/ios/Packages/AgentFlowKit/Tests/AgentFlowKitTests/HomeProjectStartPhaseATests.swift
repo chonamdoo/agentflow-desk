@@ -1,4 +1,5 @@
 import AgentFlowAGUI
+@testable import AgentFlowData
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import Foundation
@@ -417,6 +418,61 @@ final class HomeProjectStartPhaseATests: XCTestCase {
             blockedDirective.state.errorMessage,
             "프로젝트 담당자에게는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼거나 홈에서 먼저 보내 주세요."
         )
+
+        XCTAssertTrue(
+            HomeComposerStateHelper.allowsHomeAttachments(
+                selectedProjectId: nil,
+                composerText: "일반 질문",
+                attachments: []
+            )
+        )
+        XCTAssertFalse(
+            HomeComposerStateHelper.allowsHomeAttachments(
+                selectedProjectId: "p-alpha",
+                composerText: "이슈 확인해 줘",
+                attachments: []
+            )
+        )
+        XCTAssertFalse(
+            HomeComposerStateHelper.allowsHomeAttachments(
+                selectedProjectId: nil,
+                composerText: "/pm Alpha 이슈 확인해 줘",
+                attachments: []
+            )
+        )
+        XCTAssertTrue(
+            HomeComposerStateHelper.allowsHomeAttachments(
+                selectedProjectId: "p-alpha",
+                composerText: "이슈 확인해 줘",
+                attachments: [att1]
+            )
+        )
+
+        let encodedWithAttachment = try? JSONEncoder().encode(
+            OrchestratorMessageRequestDTO(
+                input: OrchestratorInput(text: "첨부 확인", attachments: [att1]),
+                whenBusy: "queue",
+                model: nil
+            )
+        )
+        let decodedObj = encodedWithAttachment.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let encodedInput = decodedObj?["input"] as? [String: Any]
+        let encodedAttachments = encodedInput?["attachments"] as? [[String: Any]]
+        XCTAssertEqual(encodedAttachments?.count, 1)
+        XCTAssertEqual(encodedAttachments?.first?["name"] as? String, "spec.md")
+        XCTAssertEqual(encodedAttachments?.first?["mimeType"] as? String, "text/plain")
+        XCTAssertEqual(encodedAttachments?.first?["dataBase64"] as? String, att1.dataBase64)
+
+        let encodedWithoutAttachment = try? JSONEncoder().encode(
+            OrchestratorMessageRequestDTO(
+                input: OrchestratorInput(text: "텍스트만", attachments: []),
+                whenBusy: "queue",
+                model: nil
+            )
+        )
+        let decodedEmptyObj = encodedWithoutAttachment.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let encodedEmptyInput = decodedEmptyObj?["input"] as? [String: Any]
+        XCTAssertNil(encodedEmptyInput?["attachments"])
     }
 
     func testBotsResetForConnectionChangePurgesDraftsAndPerHostState() {
@@ -599,6 +655,39 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         XCTAssertEqual(state.draftsBySessionId["s-1"]?.text, "후속 메모")
         XCTAssertEqual(state.draftsBySessionId["s-1"]?.attachments, [att2])
         XCTAssertTrue(state.pendingSubmissionsBySessionId.isEmpty)
+
+        state = reducer.reduce(
+            state: state,
+            intent: .open(sessionId: "s-1", projectName: "Alpha", cachedSession: nil)
+        ).state
+        let send4 = reducer.reduce(state: state, intent: .sendMessage)
+        guard case .postMessage(_, _, let token4, _, _)? = send4.effects.first else {
+            return XCTFail("Expected fourth postMessage effect for s-1")
+        }
+        state = reducer.reduce(
+            state: send4.state,
+            intent: .open(sessionId: "s-2", projectName: "Beta", cachedSession: nil)
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .open(sessionId: "s-1", projectName: "Alpha", cachedSession: nil)
+        ).state
+        XCTAssertNil(state.activeSendToken)
+        XCTAssertEqual(state.composerText, "후속 메모")
+        XCTAssertEqual(state.attachments, [att2])
+
+        let returnedAccept = reducer.reduce(
+            state: state,
+            intent: .messageSent(sessionId: "s-1", sentText: "후속 메모", sendToken: token4)
+        )
+        XCTAssertEqual(returnedAccept.state.composerText, "")
+        XCTAssertTrue(returnedAccept.state.attachments.isEmpty)
+        XCTAssertNil(returnedAccept.state.draftsBySessionId["s-1"])
+        XCTAssertTrue(returnedAccept.state.isAwaitingReply)
+        XCTAssertTrue(returnedAccept.effects.contains { effect in
+            if case .fetchSession(sessionId: "s-1", generation: _) = effect { return true }
+            return false
+        })
     }
 
     func testBotSwitchMidSendReconcilesCachedDraftWithoutMountedViewAndPreservesNewerEdits() {
@@ -667,6 +756,27 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         XCTAssertEqual(state.draftsByBotId["bot-1"]?.text, "후속 지시")
         XCTAssertEqual(state.draftsByBotId["bot-1"]?.attachments, [att2])
         XCTAssertNil(state.pendingSubmissionsByBotId["bot-1"])
+
+        let remountCleared = BotLiveRunView.reconciledDraftAfterSend(
+            currentDraft: "봇 1 전송",
+            currentAttachments: [att1],
+            storedDraft: .empty,
+            usesStoredDraft: true,
+            lastSubmittedPrompt: "",
+            lastSubmittedAttachments: []
+        )
+        XCTAssertEqual(remountCleared, .empty)
+
+        let remountPreserved = BotLiveRunView.reconciledDraftAfterSend(
+            currentDraft: "후속 지시",
+            currentAttachments: [att1, att2],
+            storedDraft: ComposerDraftSnapshot(text: "후속 지시", attachments: [att2]),
+            usesStoredDraft: true,
+            lastSubmittedPrompt: "",
+            lastSubmittedAttachments: []
+        )
+        XCTAssertEqual(remountPreserved.text, "후속 지시")
+        XCTAssertEqual(remountPreserved.attachments, [att2])
     }
 
     func testA2UiRejectedCatalogComponentsEnforceSixComponentParityFailClosed() {
@@ -727,5 +837,431 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         XCTAssertNotNil(draftSheet.body)
         XCTAssertNotNil(undoStrip.body)
         XCTAssertNotNil(proseWithGenUi.body)
+    }
+
+    func testHomePhotoAndKoreanTextReconcilesToSingleBubbleAndClearsWaitingViaDtoMapping() throws {
+        let reducer = OrchestratorReducer()
+        let photoData = Data(repeating: 0xAB, count: 1234)
+        let photo = ChatAttachmentDraft(
+            id: "att-photo-1",
+            name: "photo_1700_1.jpg",
+            mimeType: "image/jpeg",
+            dataBase64: photoData.base64EncodedString(),
+            sizeBytes: photoData.count
+        )
+        let koreanPrompt = "이 사진 속 메모를 핵심만 정리해 줘"
+
+        let receiptJson = Data(#"""
+        {"ok":true,"sessionId":"orch-1","turnId":"turn-1","itemId":"item-1","status":"running"}
+        """#.utf8)
+        let receiptDto = try JSONDecoder().decode(OrchestratorMessageResponseDTO.self, from: receiptJson)
+        XCTAssertEqual(receiptDto.sessionId, "orch-1")
+        XCTAssertEqual(receiptDto.turnId, "turn-1")
+        XCTAssertEqual(receiptDto.itemId, "item-1")
+
+        let detailJson = Data(#"""
+        {
+          "session": {
+            "id": "orch-1",
+            "projectId": "",
+            "title": "홈 대화",
+            "status": "idle",
+            "role": "orchestrator"
+          },
+          "items": [
+            {
+              "sessionId": "orch-1",
+              "turnId": "turn-1",
+              "position": 0,
+              "item": {
+                "id": "item-1",
+                "kind": "user_message",
+                "status": "completed",
+                "input": {
+                  "text": "이 사진 속 메모를 핵심만 정리해 줘",
+                  "attachments": [
+                    {
+                      "id": "art-1",
+                      "type": "image",
+                      "kind": "image",
+                      "name": "photo_1700_1.jpg",
+                      "mimeType": "image/jpeg",
+                      "mediaType": "image/jpeg",
+                      "sizeBytes": 1234,
+                      "path": "/tmp/chat-attachments/sessions/orch-1/photo_1700_1.jpg"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "sessionId": "orch-1",
+              "turnId": "turn-1",
+              "position": 1,
+              "item": {
+                "id": "item-2",
+                "kind": "assistant_message",
+                "text": "핵심 3가지를 정리했어요."
+              }
+            }
+          ]
+        }
+        """#.utf8)
+        let detailDto = try JSONDecoder().decode(SessionDetailResponseDTO.self, from: detailJson)
+        let detail = DtoMapper.mapSessionDetail(detailDto, fallbackSessionId: "orch-1")
+        let mappedUser = try XCTUnwrap(detail.messages.first)
+        XCTAssertEqual(mappedUser.id, "item-1")
+        XCTAssertEqual(mappedUser.turnId, "turn-1")
+        XCTAssertEqual(mappedUser.rawText, koreanPrompt)
+        XCTAssertTrue(mappedUser.content.contains("첨부 파일: photo_1700_1.jpg"))
+        XCTAssertEqual(mappedUser.attachments.count, 1)
+        XCTAssertEqual(mappedUser.attachments[0].name, "photo_1700_1.jpg")
+        XCTAssertEqual(mappedUser.attachments[0].mimeType, "image/jpeg")
+        XCTAssertEqual(mappedUser.attachments[0].sizeBytes, 1234)
+
+        var state = OrchestratorState(sessionId: "orch-1", sessionStatus: "idle")
+        state = reducer.reduce(state: state, intent: .updateComposer(koreanPrompt)).state
+        state = reducer.reduce(state: state, intent: .updateAttachments([photo])).state
+        state = reducer.reduce(state: state, intent: .submitPrompt).state
+        XCTAssertEqual(state.pendingMessages.count, 1)
+        XCTAssertTrue(state.showsThinkingIndicator)
+
+        let accepted = reducer.reduce(
+            state: state,
+            intent: .promptAccepted(
+                sessionId: receiptDto.sessionId,
+                status: receiptDto.status,
+                sentText: koreanPrompt,
+                sendToken: 1,
+                turnId: receiptDto.turnId,
+                itemId: receiptDto.itemId
+            )
+        ).state
+        XCTAssertEqual(accepted.pendingMessages.first?.serverItemId, "item-1")
+        XCTAssertEqual(accepted.pendingMessages.first?.serverTurnId, "turn-1")
+
+        let settledById = reducer.reduce(
+            state: accepted,
+            intent: .sessionLoaded(detail, generation: accepted.loadGeneration)
+        ).state
+        XCTAssertTrue(settledById.pendingMessages.isEmpty)
+        XCTAssertEqual(settledById.messages.filter { $0.role == .user }.count, 1)
+        XCTAssertEqual(settledById.messages.count, 2)
+        XCTAssertFalse(settledById.isAwaitingReply)
+        XCTAssertFalse(settledById.showsThinkingIndicator)
+
+        let heicPhoto = ChatAttachmentDraft(
+            id: "att-heic-1",
+            name: "photo_1700_1.heic",
+            mimeType: "image/heic",
+            dataBase64: Data(repeating: 0xCD, count: 2048).base64EncodedString(),
+            sizeBytes: 2048
+        )
+        var preAcceptState = OrchestratorState(sessionId: "orch-1", sessionStatus: "idle")
+        preAcceptState = reducer.reduce(state: preAcceptState, intent: .updateComposer(koreanPrompt)).state
+        preAcceptState = reducer.reduce(state: preAcceptState, intent: .updateAttachments([heicPhoto])).state
+        preAcceptState = reducer.reduce(state: preAcceptState, intent: .submitPrompt).state
+        preAcceptState = reducer.reduce(
+            state: preAcceptState,
+            intent: .promptAccepted(sessionId: "orch-1", status: "running", sentText: koreanPrompt, sendToken: 1)
+        ).state
+        let settledStructured = reducer.reduce(
+            state: preAcceptState,
+            intent: .sessionLoaded(detail, generation: preAcceptState.loadGeneration)
+        ).state
+        XCTAssertTrue(settledStructured.pendingMessages.isEmpty)
+        XCTAssertEqual(settledStructured.messages.filter { $0.role == .user }.count, 1)
+        XCTAssertFalse(settledStructured.showsThinkingIndicator)
+    }
+
+    func testHomeAttachmentOnlyPendingNeverMatchesUnrelatedTextOrDifferentAttachment() {
+        let reducer = OrchestratorReducer()
+        let photoA = ChatAttachmentDraft(
+            id: "att-a",
+            name: "photo_a.jpg",
+            mimeType: "image/jpeg",
+            dataBase64: Data(repeating: 0x11, count: 32).base64EncodedString(),
+            sizeBytes: 32
+        )
+
+        var state = OrchestratorState(sessionId: "orch-1", sessionStatus: "idle")
+        state = reducer.reduce(state: state, intent: .updateAttachments([photoA])).state
+        state = reducer.reduce(state: state, intent: .submitPrompt).state
+        state = reducer.reduce(
+            state: state,
+            intent: .promptAccepted(sessionId: "orch-1", status: "running", sentText: "", sendToken: 1)
+        ).state
+
+        let unrelatedTextDetail = ProjectSessionDetail(
+            session: ProjectSessionSummary(id: "orch-1", projectId: "", title: "홈", status: "running"),
+            messages: [
+                ProjectSessionMessage(
+                    id: "u-text-only",
+                    role: .user,
+                    content: "관련 없는 텍스트 메시지",
+                    rawText: "관련 없는 텍스트 메시지",
+                    attachments: []
+                )
+            ]
+        )
+        let afterTextOnly = reducer.reduce(
+            state: state,
+            intent: .sessionLoaded(unrelatedTextDetail, generation: state.loadGeneration)
+        ).state
+        XCTAssertEqual(afterTextOnly.pendingMessages.count, 1)
+        XCTAssertEqual(afterTextOnly.messages.count, 2)
+
+        let refreshedForDiffAtt = reducer.reduce(state: afterTextOnly, intent: .refresh).state
+        let differentAttachmentDetail = ProjectSessionDetail(
+            session: ProjectSessionSummary(id: "orch-1", projectId: "", title: "홈", status: "running"),
+            messages: [
+                ProjectSessionMessage(
+                    id: "u-text-only",
+                    role: .user,
+                    content: "관련 없는 텍스트 메시지",
+                    rawText: "관련 없는 텍스트 메시지",
+                    attachments: []
+                ),
+                ProjectSessionMessage(
+                    id: "u-other-pdf",
+                    role: .user,
+                    content: "첨부 파일: report.pdf",
+                    rawText: "",
+                    attachments: [SessionMessageAttachment(name: "report.pdf", mimeType: "application/pdf", sizeBytes: 90, kind: "file")]
+                )
+            ]
+        )
+        let afterDiffAtt = reducer.reduce(
+            state: refreshedForDiffAtt,
+            intent: .sessionLoaded(differentAttachmentDetail, generation: refreshedForDiffAtt.loadGeneration)
+        ).state
+        XCTAssertEqual(afterDiffAtt.pendingMessages.count, 1)
+        XCTAssertEqual(afterDiffAtt.messages.count, 3)
+
+        let refreshedForMatch = reducer.reduce(state: afterDiffAtt, intent: .refresh).state
+        let matchingDetail = ProjectSessionDetail(
+            session: ProjectSessionSummary(id: "orch-1", projectId: "", title: "홈", status: "idle"),
+            messages: differentAttachmentDetail.messages + [
+                ProjectSessionMessage(
+                    id: "u-photo-a",
+                    role: .user,
+                    content: "첨부 파일: photo_a.jpg",
+                    rawText: "",
+                    attachments: [SessionMessageAttachment(name: "photo_a.jpg", mimeType: "image/jpeg", sizeBytes: 32, kind: "image")]
+                )
+            ]
+        )
+        let afterMatch = reducer.reduce(
+            state: refreshedForMatch,
+            intent: .sessionLoaded(matchingDetail, generation: refreshedForMatch.loadGeneration)
+        ).state
+        XCTAssertTrue(afterMatch.pendingMessages.isEmpty)
+        XCTAssertEqual(afterMatch.messages.count, 3)
+        XCTAssertFalse(afterMatch.showsThinkingIndicator)
+    }
+
+    func testHomeIdenticalBodySentTwiceMatchesOneToOneWithoutCollapsingSecondSend() {
+        let reducer = OrchestratorReducer()
+        let repeatedText = "현재 상태 다시 확인해 줘"
+
+        var state = OrchestratorState(sessionId: "orch-1", sessionStatus: "idle")
+        state = reducer.reduce(state: state, intent: .updateComposer(repeatedText)).state
+        state = reducer.reduce(state: state, intent: .submitPrompt).state
+        state = reducer.reduce(
+            state: state,
+            intent: .promptAccepted(sessionId: "orch-1", status: "running", sentText: repeatedText, sendToken: 1)
+        ).state
+
+        state = reducer.reduce(state: state, intent: .updateComposer(repeatedText)).state
+        state = reducer.reduce(state: state, intent: .submitPrompt).state
+        state = reducer.reduce(
+            state: state,
+            intent: .promptAccepted(sessionId: "orch-1", status: "running", sentText: repeatedText, sendToken: 2)
+        ).state
+        XCTAssertEqual(state.pendingMessages.count, 2)
+        XCTAssertEqual(state.pendingMessages.map(\.baselineCount), [0, 1])
+
+        let onlyFirstPersisted = ProjectSessionDetail(
+            session: ProjectSessionSummary(id: "orch-1", projectId: "", title: "홈", status: "running"),
+            messages: [
+                ProjectSessionMessage(id: "u-1", role: .user, content: repeatedText, rawText: repeatedText)
+            ]
+        )
+        let afterPoll1 = reducer.reduce(
+            state: state,
+            intent: .sessionLoaded(onlyFirstPersisted, generation: state.loadGeneration)
+        ).state
+        XCTAssertEqual(afterPoll1.pendingMessages.count, 1)
+        XCTAssertEqual(afterPoll1.pendingMessages.first?.sendToken, 2)
+        XCTAssertEqual(afterPoll1.messages.count, 2)
+
+        let poll2 = reducer.reduce(state: afterPoll1, intent: .refresh).state
+        let stillOnlyFirst = reducer.reduce(
+            state: poll2,
+            intent: .sessionLoaded(onlyFirstPersisted, generation: poll2.loadGeneration)
+        ).state
+        XCTAssertEqual(stillOnlyFirst.pendingMessages.count, 1)
+        XCTAssertEqual(stillOnlyFirst.pendingMessages.first?.sendToken, 2)
+        XCTAssertEqual(stillOnlyFirst.messages.count, 2)
+
+        let poll3 = reducer.reduce(state: stillOnlyFirst, intent: .refresh).state
+        let bothPersisted = ProjectSessionDetail(
+            session: ProjectSessionSummary(id: "orch-1", projectId: "", title: "홈", status: "idle"),
+            messages: [
+                ProjectSessionMessage(id: "u-1", role: .user, content: repeatedText, rawText: repeatedText),
+                ProjectSessionMessage(id: "u-2", role: .user, content: repeatedText, rawText: repeatedText)
+            ]
+        )
+        let afterBoth = reducer.reduce(
+            state: poll3,
+            intent: .sessionLoaded(bothPersisted, generation: poll3.loadGeneration)
+        ).state
+        XCTAssertTrue(afterBoth.pendingMessages.isEmpty)
+        XCTAssertEqual(afterBoth.messages.count, 2)
+        XCTAssertFalse(afterBoth.showsThinkingIndicator)
+    }
+
+    func testHomePendingPromptIsolatedAcrossOtherSessionLoads() {
+        let reducer = OrchestratorReducer()
+        let att = sampleAttachment(id: "iso-att", name: "notes.txt")
+        let body = "동일한 요청 문구"
+
+        var state = OrchestratorState(sessionId: "orch-1", sessionStatus: "idle")
+        state = reducer.reduce(state: state, intent: .updateComposer(body)).state
+        state = reducer.reduce(state: state, intent: .updateAttachments([att])).state
+        state = reducer.reduce(state: state, intent: .submitPrompt).state
+        state = reducer.reduce(
+            state: state,
+            intent: .promptAccepted(
+                sessionId: "orch-1",
+                status: "running",
+                sentText: body,
+                sendToken: 1,
+                turnId: "turn-orch-1",
+                itemId: "item-orch-1"
+            )
+        ).state
+
+        let otherSessionDetail = ProjectSessionDetail(
+            session: ProjectSessionSummary(id: "orch-2", projectId: "", title: "다른 세션", status: "idle"),
+            messages: [
+                ProjectSessionMessage(
+                    id: "item-orch-2",
+                    turnId: "turn-orch-2",
+                    role: .user,
+                    content: "\(body)\n\n첨부 파일: notes.txt",
+                    rawText: body,
+                    attachments: [SessionMessageAttachment(name: "notes.txt", mimeType: "text/plain", sizeBytes: 5, kind: "file")]
+                )
+            ]
+        )
+        let afterOtherSession = reducer.reduce(
+            state: state,
+            intent: .sessionLoaded(otherSessionDetail, generation: state.loadGeneration)
+        ).state
+        XCTAssertEqual(afterOtherSession.pendingMessages.count, 1)
+        XCTAssertEqual(afterOtherSession.pendingMessages.first?.sessionId, "orch-1")
+        XCTAssertEqual(afterOtherSession.messages.count, 1)
+        XCTAssertEqual(afterOtherSession.messages.first?.id, "item-orch-2")
+        XCTAssertFalse(afterOtherSession.showsThinkingIndicator)
+
+        let reloadOriginal = reducer.reduce(state: afterOtherSession, intent: .refresh).state
+        let originalSessionDetail = ProjectSessionDetail(
+            session: ProjectSessionSummary(id: "orch-1", projectId: "", title: "홈", status: "idle"),
+            messages: [
+                ProjectSessionMessage(
+                    id: "item-orch-1",
+                    turnId: "turn-orch-1",
+                    role: .user,
+                    content: "\(body)\n\n첨부 파일: notes.txt",
+                    rawText: body,
+                    attachments: [SessionMessageAttachment(name: "notes.txt", mimeType: "text/plain", sizeBytes: 5, kind: "file")]
+                )
+            ]
+        )
+        let afterOriginal = reducer.reduce(
+            state: reloadOriginal,
+            intent: .sessionLoaded(originalSessionDetail, generation: reloadOriginal.loadGeneration)
+        ).state
+        XCTAssertTrue(afterOriginal.pendingMessages.isEmpty)
+        XCTAssertEqual(afterOriginal.messages.count, 1)
+        XCTAssertEqual(afterOriginal.messages.first?.id, "item-orch-1")
+        XCTAssertFalse(afterOriginal.showsThinkingIndicator)
+    }
+
+    func testHomeDelayedResponseAndSendFailurePreservePendingWithoutGhostWaitingState() {
+        let reducer = OrchestratorReducer()
+        let att = sampleAttachment(id: "delay-att", name: "photo.jpg")
+        let prompt = "지연 응답 테스트"
+
+        var state = OrchestratorState(sessionId: "orch-1", sessionStatus: "idle")
+        state = reducer.reduce(state: state, intent: .updateComposer(prompt)).state
+        state = reducer.reduce(state: state, intent: .updateAttachments([att])).state
+        state = reducer.reduce(state: state, intent: .submitPrompt).state
+        state = reducer.reduce(
+            state: state,
+            intent: .promptAccepted(
+                sessionId: "orch-1",
+                status: "running",
+                sentText: prompt,
+                sendToken: 1,
+                turnId: "turn-delayed",
+                itemId: "item-delayed"
+            )
+        ).state
+
+        let emptyPoll = ProjectSessionDetail(
+            session: ProjectSessionSummary(id: "orch-1", projectId: "", title: "홈", status: "idle"),
+            messages: []
+        )
+        let whileDelayed = reducer.reduce(
+            state: state,
+            intent: .sessionLoaded(emptyPoll, generation: state.loadGeneration)
+        ).state
+        XCTAssertEqual(whileDelayed.pendingMessages.count, 1)
+        XCTAssertEqual(whileDelayed.messages.count, 1)
+        XCTAssertTrue(whileDelayed.showsThinkingIndicator)
+
+        let nextPoll = reducer.reduce(state: whileDelayed, intent: .refresh).state
+        let arrivedDetail = ProjectSessionDetail(
+            session: ProjectSessionSummary(id: "orch-1", projectId: "", title: "홈", status: "idle"),
+            messages: [
+                ProjectSessionMessage(
+                    id: "item-delayed",
+                    turnId: "turn-delayed",
+                    role: .user,
+                    content: "\(prompt)\n\n첨부 파일: photo.jpg",
+                    rawText: prompt,
+                    attachments: [SessionMessageAttachment(name: "photo.jpg", mimeType: "text/plain", sizeBytes: 5, kind: "file")]
+                ),
+                ProjectSessionMessage(id: "reply-1", turnId: "turn-delayed", role: .assistant, content: "확인했어요.")
+            ]
+        )
+        let settled = reducer.reduce(
+            state: nextPoll,
+            intent: .sessionLoaded(arrivedDetail, generation: nextPoll.loadGeneration)
+        ).state
+        XCTAssertTrue(settled.pendingMessages.isEmpty)
+        XCTAssertEqual(settled.messages.count, 2)
+        XCTAssertFalse(settled.showsThinkingIndicator)
+
+        var failState = OrchestratorState(sessionId: "orch-1", sessionStatus: "idle")
+        failState = reducer.reduce(state: failState, intent: .updateComposer("실패 복구 테스트")).state
+        failState = reducer.reduce(state: failState, intent: .updateAttachments([att])).state
+        failState = reducer.reduce(state: failState, intent: .submitPrompt).state
+        XCTAssertEqual(failState.pendingMessages.count, 1)
+        XCTAssertTrue(failState.showsThinkingIndicator)
+
+        let failed = reducer.reduce(
+            state: failState,
+            intent: .sendFailed(message: "서버 오류", sentText: "실패 복구 테스트", sendToken: 1)
+        ).state
+        XCTAssertTrue(failed.pendingMessages.isEmpty)
+        XCTAssertTrue(failed.messages.isEmpty)
+        XCTAssertEqual(failed.composerText, "실패 복구 테스트")
+        XCTAssertEqual(failed.attachments, [att])
+        XCTAssertFalse(failed.isAwaitingReply)
+        XCTAssertFalse(failed.showsThinkingIndicator)
+        XCTAssertEqual(failed.errorMessage, "서버 오류")
     }
 }
