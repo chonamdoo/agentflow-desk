@@ -855,10 +855,24 @@ function ScopedBotsPage({
         ts: env.ts,
       } as BotRealtimeEvent);
     });
+    const handleFocus = () => {
+      if (mountedRef.current) {
+        scheduleLiveRefresh();
+      }
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible" && mountedRef.current) {
+        scheduleLiveRefresh();
+      }
+    };
+    window.addEventListener("focus", handleFocus);
+    document.addEventListener("visibilitychange", handleVisibility);
     return () => {
       offBot();
       offBotChatMessage();
       offLive();
+      window.removeEventListener("focus", handleFocus);
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, [handleBotChatMessageEvent, handleLiveBotEvent, loadRoomDetail, scheduleLiveRefresh]);
 
@@ -935,6 +949,7 @@ function ScopedBotsPage({
           return;
         }
         setDispatchError(result.error);
+        triggerRefresh();
       });
     },
     [onTicketDispatched, triggerRefresh],

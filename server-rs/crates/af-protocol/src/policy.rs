@@ -473,6 +473,18 @@ mod tests {
         assert!(is_allowed_home_config_relative_path(
             ".gemini/antigravity-cli/settings.json"
         ));
+        assert!(is_allowed_home_config_relative_path(
+            ".gemini/config/skills/agy-plan/SKILL.md"
+        ));
+        assert!(!is_allowed_home_config_relative_path(
+            ".gemini/config/settings.json"
+        ));
+        assert!(!is_allowed_home_config_relative_path(
+            ".gemini/config/secrets.json"
+        ));
+        assert!(!is_allowed_home_config_relative_path(
+            ".gemini/config/skills"
+        ));
         assert!(is_allowed_home_config_relative_path(".agents/rules.md"));
         assert!(!is_allowed_home_config_relative_path(".ssh/config"));
         assert!(!is_allowed_home_config_relative_path(".claude"));
