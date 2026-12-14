@@ -25,6 +25,9 @@ pub mod composer_real_server_journey;
 #[cfg(unix)]
 #[path = "../ds3_spacing_real_server_journey.rs"]
 pub mod ds3_spacing_real_server_journey;
+#[cfg(unix)]
+#[path = "../ds6_common_tokens_real_server_journey.rs"]
+pub mod ds6_common_tokens_real_server_journey;
 #[path = "../evidence_decision_card_layout.rs"]
 pub mod evidence_decision_card_layout;
 #[cfg(unix)]
