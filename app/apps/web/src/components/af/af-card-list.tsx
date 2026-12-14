@@ -1,4 +1,4 @@
-import type { AfCard, Snapshot } from "@codeden/contracts";
+import type { AfCard, AfProjectState, Snapshot } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, GitBranch, Plus, Search, ShieldAlert, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -49,12 +49,14 @@ const BOARD_LIVE_SYNC_INTERVAL_MS = 1_500;
 
 export function AfCardList({
   projectId,
+  diagnosedScope,
   selectedRunId,
   onSelectRun,
   onFilterChange,
   abortDeadlineMs = DEFAULT_ABORT_REQUEST_DEADLINE_MS,
 }: {
   projectId: string;
+  diagnosedScope?: AfProjectState["scope"];
   selectedRunId?: string | null;
   onSelectRun?: (runId: string | null, trigger?: TaskDetailTrigger) => void;
   onFilterChange?: () => void;
@@ -371,7 +373,8 @@ export function AfCardList({
   const scopeGrade =
     project?.scope?.grade ??
     runs.find((run) => run.scope?.grade)?.scope?.grade ??
-    afState?.scope?.grade;
+    afState?.scope?.grade ??
+    diagnosedScope?.grade;
   const bestEffortEnv = isBestEffortGrade(scopeGrade);
 
   useEffect(() => {
@@ -850,8 +853,18 @@ export function AfCardList({
                     matchingPr={pr}
                     attachBlocked={attachBlocked}
                     capacity={capacity}
-                    grade={run?.scope?.grade ?? project?.scope?.grade ?? afState?.scope?.grade}
-                    containment={project?.scope?.containment ?? afState?.scope?.containment}
+                    grade={
+                      run?.scope?.grade ??
+                      project?.scope?.grade ??
+                      afState?.scope?.grade ??
+                      diagnosedScope?.grade
+                    }
+                    containment={
+                      run?.scope?.containment ??
+                      project?.scope?.containment ??
+                      afState?.scope?.containment ??
+                      diagnosedScope?.containment
+                    }
                     selectedRunId={selectedRunId}
                     onSelectRun={onSelectRun}
                     onNavKeyDown={handleRowsKeyDown}

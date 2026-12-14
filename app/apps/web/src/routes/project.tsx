@@ -31,7 +31,11 @@ import { AfCardList } from "@/components/af/af-card-list";
 import { AfHoldBanner, AfHoldButton } from "@/components/af/af-hold-banner";
 import { AfKitInstallButton } from "@/components/af/af-kit-install-button";
 import { AfRunPanel } from "@/components/af/af-run-panel";
-import { AfScopeHeaderBadge, resolveAfScopeHeader } from "@/components/af/af-scope-badge";
+import {
+  AfScopeHeaderBadge,
+  resolveAfScopeHeader,
+  useAfScopeDiagnostics,
+} from "@/components/af/af-scope-badge";
 import {
   getProjectWorkNavState,
   isImeComposingEvent,
@@ -188,6 +192,7 @@ export function ProjectPage({
       p.id === projectId || Boolean(project?.path && normPath(p.path) === normPath(project.path)),
   );
   const effectiveAfProjId = afProject?.id ?? projectId;
+  const diagnostics = useAfScopeDiagnostics(data?.af, afProject, disconnected);
 
   if (trackedScope.projectId !== projectId || trackedScope.tab !== tab) {
     setTrackedScope({ projectId, tab });
@@ -580,6 +585,11 @@ export function ProjectPage({
   const selectedRun = selectedRunId ? runs.find((r) => r.run === selectedRunId) : null;
   const selectedCard = selectedRunId ? cards.find((c) => c.run === selectedRunId) : null;
   const scopeHeaderInfo = resolveAfScopeHeader(data.af, afProject, runs, selectedRun);
+  const needsDiagnostics =
+    !scopeHeaderInfo.grade || !scopeHeaderInfo.containment || scopeHeaderInfo.timer === null;
+  scopeHeaderInfo.grade ??= diagnostics.report?.scope?.grade ?? null;
+  scopeHeaderInfo.containment ??= diagnostics.report?.scope?.containment ?? null;
+  scopeHeaderInfo.timer ??= diagnostics.report?.recovery?.timer ?? null;
 
   const handleSelectRun = (runId: string | null, trigger?: TaskDetailTrigger) => {
     if (!runId) {
@@ -621,13 +631,33 @@ export function ProjectPage({
     <>
       <PageHeader
         icon={<ProjectTile project={project} className="size-5 text-2xs" />}
-        title={project.name}
-        badges={<AfScopeHeaderBadge info={scopeHeaderInfo} />}
-        meta={
-          <span className="flex items-center gap-2">
-            {project.kind === "github" ? (
-              <span className="flex items-center gap-1" data-testid="project-github-repo">
-                <GitBranch className="size-3" /> {project.github.owner}/{project.github.repo}
+        title={
+          <span className="block whitespace-normal [overflow-wrap:anywhere]">{project.name}</span>
+        }
+        badges={
+          <>
+            <AfScopeHeaderBadge info={scopeHeaderInfo} />
+            {needsDiagnostics && diagnostics.check && (
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={diagnostics.checking}
+                pending={diagnostics.checking}
+                onClick={() => void diagnostics.check?.()}
+              >
+                <RotateCcw />
+                {t(diagnostics.failed ? "project.retryScope" : "project.checkScope")}
+              </Button>
+            )}
+            {project.kind === "github" && (
+              <span
+                className="flex min-w-0 items-center gap-1 font-mono text-2xs text-fg3"
+                data-testid="project-github-repo"
+              >
+                <GitBranch className="size-3 shrink-0" />
+                <span className="[overflow-wrap:anywhere]">
+                  {project.github.owner}/{project.github.repo}
+                </span>
                 {project.remoteWarning && (
                   <button
                     type="button"
@@ -640,7 +670,12 @@ export function ProjectPage({
                   </button>
                 )}
               </span>
-            ) : (
+            )}
+          </>
+        }
+        meta={
+          <span className="flex items-center gap-2">
+            {project.kind !== "github" && (
               <span className="flex items-center gap-1">
                 <FolderGit2 className="size-3" /> {t("project.localFolder")}
               </span>
@@ -921,6 +956,7 @@ export function ProjectPage({
                       <AfCardList
                         key={effectiveAfProjId}
                         projectId={effectiveAfProjId}
+                        diagnosedScope={diagnostics.report?.scope}
                         selectedRunId={selectedRunId}
                         onSelectRun={handleSelectRun}
                         onFilterChange={() => {

@@ -1,5 +1,5 @@
 import { type AfProjectState, InboxItem, type Snapshot } from "@codeden/contracts";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
@@ -8,6 +8,7 @@ import { AfInboxCard } from "@/components/af/af-inbox-card";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { ProjectPage } from "@/routes/project";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 function ProjectSwitchHarness({ initial, next }: { initial: string; next: string }) {
@@ -120,7 +121,14 @@ describe("M4 C23 screen grade and best-effort notices", () => {
     expect(header).not.toBeNull();
     expect(within(badge).getByTestId("af-header-grade").textContent).toContain("C");
     expect(within(badge).getByTestId("af-header-containment").textContent).toContain("none");
-    expect(within(badge).getByTestId("af-header-recovery-timer").textContent).toMatch(/off|false/i);
+    const timer = within(badge).getByTestId("af-header-recovery-timer");
+    expect(timer.getAttribute("data-recovery-timer")).toBe("false");
+    expect(timer.textContent).toBe("Recovery timer: Off");
+    act(() => useLocaleStore.getState().setLanguage("ko"));
+    expect(within(badge).getByTestId("af-header-grade").textContent).toContain("격리 등급: C");
+    expect(within(badge).getByTestId("af-header-containment").textContent).toBe("격리 방식: none");
+    expect(timer.textContent).toBe("복구 타이머: 꺼짐");
+    expect(timer.getAttribute("data-recovery-timer")).toBe("false");
   });
 
   it("grade-badge-always-visible even when af metadata is pending", async () => {
@@ -149,9 +157,66 @@ describe("M4 C23 screen grade and best-effort notices", () => {
     );
 
     const badge = await screen.findByTestId("af-scope-header-badge");
-    expect(within(badge).getByTestId("af-header-grade").textContent).toContain("미확인");
-    expect(within(badge).getByTestId("af-header-containment").textContent).toContain("미확인");
-    expect(within(badge).getByTestId("af-header-recovery-timer").textContent).toContain("미확인");
+    const grade = within(badge).getByTestId("af-header-grade");
+    const containment = within(badge).getByTestId("af-header-containment");
+    const timer = within(badge).getByTestId("af-header-recovery-timer");
+    expect(grade.textContent).toContain("Scope grade: Unknown");
+    expect(containment.textContent).toBe("Containment: Unknown");
+    expect(timer.textContent).toBe("Recovery timer: Unknown");
+    expect(timer.getAttribute("data-recovery-timer")).toBe("");
+    act(() => useLocaleStore.getState().setLanguage("ko"));
+    expect(grade.textContent).toContain("격리 등급: 미확인");
+    expect(containment.textContent).toBe("격리 방식: 미확인");
+    expect(timer.textContent).toBe("복구 타이머: 미확인");
+  });
+
+  it("only checks isolation on request and rejects another project or state root", async () => {
+    const project = {
+      id: "proj-c",
+      path: "/repos/proj-c",
+      state_root: "/state/c",
+      cards: [],
+      runs: [],
+      scope: { grade: "C" },
+    };
+    const snapshot = await buildSnapshot(project.id, project);
+    const checks: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+        if (!url.endsWith("/api/af/doctor")) return Response.json(CLI_OK);
+        checks.push(JSON.parse(String(init?.body)).argv[1]);
+        const doctor = {
+          project: { id: checks.length === 1 ? "other" : project.id, registered: true },
+          state_root: {
+            mismatch: false,
+            resolved: checks.length === 2 ? "/state/other" : project.state_root,
+          },
+          scope: { grade: "C", containment: "none" },
+          recovery: { timer: false },
+        };
+        return Response.json({ ...CLI_OK, stdout: JSON.stringify({ doctor }) });
+      }),
+    );
+    renderWithClient(
+      <ProjectPage projectId={project.id} tab="overview" />,
+      createHttpClient("http://desk"),
+      { withRouter: true },
+    );
+    const check = await screen.findByRole("button", { name: "Check isolation" });
+    const timer = screen.getByTestId("af-header-recovery-timer");
+    expect(checks).toEqual([]);
+    fireEvent.click(check);
+    const retry = await screen.findByRole("button", { name: "Retry isolation check" });
+    expect(timer.textContent).toBe("Recovery timer: Unknown");
+    fireEvent.click(retry);
+    await waitFor(() => expect(checks).toHaveLength(2));
+    await waitFor(() => expect(retry.hasAttribute("disabled")).toBe(false));
+    expect(timer.textContent).toBe("Recovery timer: Unknown");
+    fireEvent.click(retry);
+    await waitFor(() => expect(timer.textContent).toBe("Recovery timer: Off"));
+    expect(checks).toEqual([project.id, project.id, project.id]);
   });
 
   it("best-effort-notice-after-cancel", async () => {
@@ -313,7 +378,11 @@ describe("M4 C23 screen grade and best-effort notices", () => {
     const badge = await screen.findByTestId("af-scope-header-badge");
     expect(within(badge).getByTestId("af-header-grade").textContent).toContain("A");
     expect(within(badge).getByTestId("af-header-containment").textContent).toContain("landlock");
-    expect(within(badge).getByTestId("af-header-recovery-timer").textContent).toMatch(/on|true/i);
+    const timer = within(badge).getByTestId("af-header-recovery-timer");
+    expect(timer.getAttribute("data-recovery-timer")).toBe("true");
+    expect(timer.textContent).toBe("Recovery timer: On");
+    act(() => useLocaleStore.getState().setLanguage("ko"));
+    expect(timer.textContent).toBe("복구 타이머: 켜짐");
 
     fireEvent.click(screen.getByTestId("af-action-new-task"));
     expect(screen.queryByTestId("af-start-best-effort-notice")).toBeNull();
