@@ -11,6 +11,7 @@ use gpui::{
 
 use crate::composer::floor_char_boundary;
 use crate::theme::{MONO_FONT_FAMILY, ThemePalette, bot_slash_popup, radius, space, type_scale};
+use crate::ui_components::{render_mono_tag_chip, render_popover_panel};
 
 pub type SlashSkillHoverHandler = Arc<dyn Fn(usize, &mut App) + Send + Sync>;
 pub type SlashSkillPickHandler = Arc<dyn Fn(BotSkillItem, &mut Window, &mut App) + Send + Sync>;
@@ -158,18 +159,7 @@ pub fn render_bot_slash_skill_popup(
                     .child(slash_label),
             );
         if let Some(ver) = version_badge {
-            top_row = top_row.child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(space::S1_5U))
-                    .py(px(space::legacy::PX1_5))
-                    .rounded(px(radius::SM))
-                    .bg(rgb(palette.s3))
-                    .font_family(MONO_FONT_FAMILY)
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg3))
-                    .child(ver),
-            );
+            top_row = top_row.child(render_mono_tag_chip(ver, palette));
         }
 
         let mut cell = div()
@@ -179,7 +169,7 @@ pub fn render_bot_slash_skill_popup(
             .flex_col()
             .gap(px(space::S0_5U))
             .px(px(space::S2_5U))
-            .py(px(space::legacy::PX7))
+            .py(px(space::S2U))
             .rounded(px(radius::MD))
             .bg(if is_active {
                 rgb(palette.s2)
@@ -222,31 +212,13 @@ pub fn render_bot_slash_skill_popup(
         rows = rows.child(cell);
     }
 
-    let popup = div()
-        .id((id_prefix, 999usize))
-        .w(px(bot_slash_popup::POPUP_WIDTH_PX))
-        .max_w_full()
-        .p(px(space::S1_5U))
-        .rounded(px(radius::XL))
-        .bg(rgb(palette.surface_popover))
-        .border_1()
-        .border_color(rgba(palette.border_strong))
-        .shadow(palette.lift_2())
-        .flex()
-        .flex_col()
-        .gap(px(space::S1U))
-        .child(
-            div()
-                .px(px(space::S2_5U))
-                .py(px(space::legacy::PX5))
-                .border_b_1()
-                .border_color(rgba(palette.border_subtle))
-                .text_size(px(type_scale::XS2))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.text_tertiary))
-                .child("고정 스킬 · /skill:<이름>"),
-        )
-        .child(rows);
+    let popup = render_popover_panel(
+        (id_prefix, 999usize),
+        bot_slash_popup::POPUP_WIDTH_PX,
+        "고정 스킬 · /skill:<이름>",
+        rows,
+        palette,
+    );
 
     if let Some(bounds) = composer_bounds {
         deferred(
