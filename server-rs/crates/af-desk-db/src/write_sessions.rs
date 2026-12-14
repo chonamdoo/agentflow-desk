@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
-use crate::models::{InboxItemRecord, QueuedMessageRecord, SessionRecord};
+use crate::models::{
+    InboxItemRecord, QueuedMessageRecord, SessionRecord, serialize_session_record_value,
+};
 use crate::read::{
     extract_item_search_text, extract_item_search_text_from_raw, get_inbox_item_on_conn,
     get_session_on_conn,
@@ -1083,12 +1085,14 @@ pub fn repair_duplicate_empty_role_sessions_on_conn(
             if changed > 0 {
                 archived_count += changed;
                 if let Ok(updated) = get_session_on_conn(conn, &dup_id) {
-                    let _ = append_event_on_conn(
-                        conn,
-                        Some(&dup_id),
-                        "session.updated",
-                        &json!({ "session": updated, "archived": true }),
-                    );
+                    if let Ok(updated_val) = serialize_session_record_value(&updated) {
+                        let _ = append_event_on_conn(
+                            conn,
+                            Some(&dup_id),
+                            "session.updated",
+                            &json!({ "session": updated_val, "archived": true }),
+                        );
+                    }
                 }
             }
         }
@@ -1763,11 +1767,12 @@ pub(crate) fn create_session_on_conn_with_data_dir(
         params![id, root_thread_id, now],
     )?;
     let created = get_session_on_conn(tx, &id)?;
+    let created_val = serialize_session_record_value(&created)?;
     let seq = append_event_on_conn(
         tx,
         Some(&id),
         "session.created",
-        &json!({ "session": created }),
+        &json!({ "session": created_val }),
     )?;
     Ok((created, seq))
 }
@@ -1776,6 +1781,7 @@ fn append_session_archived_on_conn(
     tx: &Connection,
     session: &SessionRecord,
 ) -> Result<i64, DbError> {
+    let session_val = serialize_session_record_value(session)?;
     append_event_on_conn(
         tx,
         Some(&session.id),
@@ -1783,7 +1789,7 @@ fn append_session_archived_on_conn(
         &json!({
             "sessionId": session.id,
             "projectId": session.project_id,
-            "session": session,
+            "session": session_val,
         }),
     )
 }
@@ -1988,11 +1994,12 @@ impl DeskDb {
                     )?;
                 }
                 let updated = get_session_on_conn(tx, &sid)?;
+                let updated_val = serialize_session_record_value(&updated)?;
                 append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.updated",
-                    &json!({ "session": updated }),
+                    &json!({ "session": updated_val }),
                 )
             })
         })?;
@@ -2056,11 +2063,12 @@ impl DeskDb {
                     params![sid, archived_val, ended_val, status, now],
                 )?;
                 let updated = get_session_on_conn(tx, &sid)?;
+                let updated_val = serialize_session_record_value(&updated)?;
                 let seq = append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.updated",
-                    &json!({ "session": updated, "archived": archived }),
+                    &json!({ "session": updated_val, "archived": archived }),
                 )?;
                 if archived {
                     return append_session_archived_on_conn(tx, &updated);
@@ -2129,11 +2137,12 @@ impl DeskDb {
                     params![sid, now],
                 )?;
                 let updated = get_session_on_conn(tx, &sid)?;
+                let updated_val = serialize_session_record_value(&updated)?;
                 append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.updated",
-                    &json!({ "session": updated }),
+                    &json!({ "session": updated_val }),
                 )?;
                 Ok(updated)
             })
@@ -2261,21 +2270,23 @@ impl DeskDb {
                     if updated_peer > 0 {
                         let peer_updated = get_session_on_conn(tx, &peer_id)?;
                         if peer_updated.validate_wire_role().is_ok() {
+                            let peer_updated_val = serialize_session_record_value(&peer_updated)?;
                             append_event_on_conn(
                                 tx,
                                 Some(&peer_id),
                                 "session.updated",
-                                &json!({ "session": peer_updated }),
+                                &json!({ "session": peer_updated_val }),
                             )?;
                         }
                     }
                 }
                 let updated = get_session_on_conn(tx, &sid)?;
+                let updated_val = serialize_session_record_value(&updated)?;
                 append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.updated",
-                    &json!({ "session": updated }),
+                    &json!({ "session": updated_val }),
                 )?;
                 Ok(updated)
             })
@@ -2576,11 +2587,12 @@ impl DeskDb {
                         "agent.turn.completed",
                         &completed_payload,
                     )?;
+                    let updated_val = serialize_session_record_value(&updated)?;
                     let seq = append_event_on_conn(
                         tx,
                         Some(&sid),
                         "session.updated",
-                        &json!({ "session": updated }),
+                        &json!({ "session": updated_val }),
                     )?;
                     return Ok(json!({
                         "ok": true,
@@ -2649,11 +2661,12 @@ impl DeskDb {
                         )?;
                     }
                     let updated = get_session_on_conn(tx, &sid)?;
+                    let updated_val = serialize_session_record_value(&updated)?;
                     let seq = append_event_on_conn(
                         tx,
                         Some(&sid),
                         "session.updated",
-                        &json!({ "session": updated }),
+                        &json!({ "session": updated_val }),
                     )?;
                     return Ok(json!({
                         "ok": true,
@@ -2871,11 +2884,12 @@ impl DeskDb {
                         "item": item_json
                     }),
                 )?;
+                let updated_val = serialize_session_record_value(&updated)?;
                 let seq = append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.updated",
-                    &json!({ "session": updated }),
+                    &json!({ "session": updated_val }),
                 )?;
                 let mut response = json!({
                     "ok": true,
@@ -3112,11 +3126,12 @@ impl DeskDb {
                         }
                     }),
                 )?;
+                let updated_val = serialize_session_record_value(&updated)?;
                 append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.updated",
-                    &json!({ "session": updated }),
+                    &json!({ "session": updated_val }),
                 )?;
                 Ok(true)
             })
@@ -3302,11 +3317,12 @@ impl DeskDb {
                         }
                     }),
                 )?;
+                let updated_val = serialize_session_record_value(&updated)?;
                 let seq = append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.updated",
-                    &json!({ "session": updated }),
+                    &json!({ "session": updated_val }),
                 )?;
                 Ok(json!({
                     "ok": true,
@@ -3483,11 +3499,12 @@ impl DeskDb {
                         "error": error_val
                     }),
                 )?;
+                let updated_val = serialize_session_record_value(&updated)?;
                 let seq = append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.updated",
-                    &json!({ "session": updated }),
+                    &json!({ "session": updated_val }),
                 )?;
                 Ok(json!({
                     "ok": true,
@@ -3521,11 +3538,12 @@ impl DeskDb {
                 )?;
                 if changed > 0 {
                     let updated = get_session_on_conn(tx, &sid)?;
+                    let updated_val = serialize_session_record_value(&updated)?;
                     append_event_on_conn(
                         tx,
                         Some(&sid),
                         "session.updated",
-                        &json!({ "session": updated }),
+                        &json!({ "session": updated_val }),
                     )?;
                 }
                 Ok(changed > 0)
@@ -4423,11 +4441,12 @@ impl DeskDb {
                         params![sid, now],
                     )?;
                     let updated = get_session_on_conn(tx, &sid)?;
+                    let updated_val = serialize_session_record_value(&updated)?;
                     append_event_on_conn(
                         tx,
                         Some(&sid),
                         "session.updated",
-                        &json!({ "session": updated, "archived": true }),
+                        &json!({ "session": updated_val, "archived": true }),
                     )?;
                     append_session_archived_on_conn(tx, &updated)?;
                 }

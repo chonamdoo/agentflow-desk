@@ -2,7 +2,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
 use crate::migrate::{DbError, DeskDb};
-use crate::models::{InboxItemRecord, SessionRecord};
+use crate::models::{
+    InboxItemRecord, SessionRecord, serialize_session_record_value, validate_session_role,
+};
 use crate::read::{SESSION_SELECT, get_inbox_item_on_conn, get_session_on_conn, row_to_session};
 use crate::write::{append_event_on_conn, now_iso, with_write_tx};
 use crate::write_sessions::create_session_on_conn;
@@ -876,14 +878,14 @@ impl DeskDb {
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let current: Option<(String, Option<String>)> = tx
+                let current: Option<(String, Option<String>, String)> = tx
                     .query_row(
-                        "SELECT status, archived_at FROM sessions WHERE id = ?1 LIMIT 1",
+                        "SELECT status, archived_at, role FROM sessions WHERE id = ?1 LIMIT 1",
                         [session_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
-                let Some((current_status, archived_at)) = current else {
+                let Some((current_status, archived_at, current_role)) = current else {
                     return Ok(None);
                 };
                 if archived_at.is_some()
@@ -894,6 +896,7 @@ impl DeskDb {
                 {
                     return Ok(None);
                 }
+                validate_session_role(&current_role)?;
 
                 if set_ended_at {
                     tx.execute(
@@ -928,12 +931,13 @@ impl DeskDb {
                 }
 
                 let updated = get_session_on_conn(tx, session_id)?;
+                let updated_value = serialize_session_record_value(&updated)?;
                 let seq = append_event_on_conn(
                     tx,
                     Some(session_id),
                     "session.updated",
                     &json!({
-                        "session": updated,
+                        "session": updated_value,
                         "lifecycleEvent": event_kind,
                     }),
                 )?;
@@ -1035,5 +1039,93 @@ mod tests {
             Ok(())
         })
         .expect("project isolation check");
+    }
+
+    #[test]
+    fn apply_runner_session_lifecycle_event_rejects_legacy_role_before_writes_without_poisoning_db()
+    {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+                 VALUES ('p-lc', 'local', 'LC', 'lc', '/tmp/lc', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, title, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+                 VALUES ('s-legacy-run', 'p-lc', 'coder', '{\"kind\":\"user\"}', 'Legacy', 'Legacy', 'legacy:1', '{\"kind\":\"repo\"}', 'claude', 'auto', 'running', '/tmp/lc', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO turns (id, session_id, seq, kind, prompt, status, created_at)
+                 VALUES ('t-legacy-run', 's-legacy-run', 1, 'user', 'hi', 'running', '2026-12-01T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, title, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+                 VALUES ('s-normal-run', 'p-lc', 'agent', '{\"kind\":\"user\"}', 'Normal', 'Normal', 'normal:1', '{\"kind\":\"repo\"}', 'claude', 'auto', 'running', '/tmp/lc', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO turns (id, session_id, seq, kind, prompt, status, created_at)
+                 VALUES ('t-normal-run', 's-normal-run', 1, 'user', 'hi', 'running', '2026-12-01T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed lifecycle sessions");
+
+        for event_kind in ["turn.completed", "session.idle"] {
+            let err = db
+                .apply_runner_session_lifecycle_event(
+                    event_kind,
+                    &json!({ "sessionId": "s-legacy-run", "turnId": "t-legacy-run" }),
+                )
+                .expect_err("legacy role must be rejected before writes");
+            assert!(
+                matches!(
+                    err,
+                    DbError::InvalidInput {
+                        code: "invalid_session_role",
+                        ..
+                    }
+                ),
+                "unexpected error for {event_kind}: {err:?}"
+            );
+        }
+
+        db.with_conn(|conn| {
+            let s_status: String = conn.query_row(
+                "SELECT status FROM sessions WHERE id = 's-legacy-run'",
+                [],
+                |r| r.get(0),
+            )?;
+            let t_status: String = conn.query_row(
+                "SELECT status FROM turns WHERE id = 't-legacy-run'",
+                [],
+                |r| r.get(0),
+            )?;
+            let ev_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE session_id = 's-legacy-run'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(s_status, "running");
+            assert_eq!(t_status, "running");
+            assert_eq!(ev_count, 0);
+            Ok(())
+        })
+        .expect("verify zero mutation and healthy db mutex");
+
+        let (normal, seq) = db
+            .apply_runner_session_lifecycle_event(
+                "turn.completed",
+                &json!({ "sessionId": "s-normal-run", "turnId": "t-normal-run" }),
+            )
+            .expect("normal session lifecycle must succeed after legacy rejection")
+            .expect("normal session lifecycle recorded");
+        assert_eq!(normal.id, "s-normal-run");
+        assert_eq!(normal.status, "idle");
+        assert!(seq > 0);
     }
 }

@@ -102,7 +102,14 @@ async fn http_req(
 async fn connect_ws(
     port: u16,
 ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>> {
-    let url = format!("ws://127.0.0.1:{port}/ws");
+    connect_ws_path(port, "/ws").await
+}
+
+async fn connect_ws_path(
+    port: u16,
+    path: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>> {
+    let url = format!("ws://127.0.0.1:{port}{path}");
     let mut req = url.into_client_request().expect("client req");
     req.headers_mut().insert(
         "authorization",
@@ -889,6 +896,165 @@ async fn single_session_role_policy_enforced_across_read_write_ws_and_sse() {
     assert_eq!(st, StatusCode::OK, "{page2}");
     assert_eq!(page2["sessions"].as_array().expect("page2").len(), 1);
     assert!(page2["nextCursor"].is_null(), "{page2}");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn runner_lifecycle_rejects_legacy_role_before_writes_and_keeps_normal_sessions_healthy() {
+    let root = unique_temp_dir("runner-lifecycle-legacy");
+    let data_dir = root.join("data");
+    let lock_home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&lock_home).expect("lock home");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_home))
+        .await
+        .expect("spawn server");
+    let port = srv.addr.port();
+
+    let (st, proj, _) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "source": { "type": "local", "path": repo_dir.display().to_string() },
+            "name": "RunnerLifecycleLegacy"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st, created, _) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "agent",
+            "provider": "claude",
+            "autonomy": "ask",
+            "purpose": "Normal runner lifecycle regression"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let normal_id = created["session"]["id"]
+        .as_str()
+        .expect("normal session id")
+        .to_string();
+
+    let db =
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let ts = "2026-12-14T00:00:00.000Z";
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO sessions (
+                id, project_id, role, started_by, purpose, title, scope, work_key,
+                provider, autonomy, status, cwd, created_at, updated_at
+            ) VALUES (
+                'legacy-runner-running', ?1, 'coder', '{\"kind\":\"user\"}', 'legacy', 'legacy',
+                '{\"kind\":\"repo\"}', 'legacy:runner:1', 'claude', 'ask', 'running', ?2, ?3, ?3
+            )",
+            af_desk_db::rusqlite::params![&project_id, repo_dir.display().to_string(), ts],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (id, session_id, seq, kind, prompt, status, created_at)
+             VALUES ('legacy-runner-turn-1', 'legacy-runner-running', 1, 'user', 'hi', 'running', ?1)",
+            af_desk_db::rusqlite::params![ts],
+        )?;
+        conn.execute(
+            "UPDATE sessions SET status = 'running', updated_at = ?2 WHERE id = ?1",
+            af_desk_db::rusqlite::params![&normal_id, ts],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (id, session_id, seq, kind, prompt, status, created_at)
+             VALUES ('normal-runner-turn-1', ?1, 1, 'user', 'hi', 'running', ?2)",
+            af_desk_db::rusqlite::params![&normal_id, ts],
+        )?;
+        Ok(())
+    })
+    .expect("seed runner lifecycle sessions");
+
+    let mut runner_ws = connect_ws_path(port, "/runner").await;
+
+    for ev_type in ["turn.completed", "session.idle"] {
+        runner_ws
+            .send(Message::Text(
+                json!({
+                    "type": ev_type,
+                    "sessionId": "legacy-runner-running",
+                    "turnId": "legacy-runner-turn-1"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send legacy lifecycle");
+        let reply = next_ws_json(&mut runner_ws).await;
+        assert_eq!(reply["type"], "lifecycle_error", "{reply}");
+        assert_eq!(reply["code"], "invalid_session_role", "{reply}");
+    }
+
+    db.with_conn(|conn| {
+        let s_status: String = conn.query_row(
+            "SELECT status FROM sessions WHERE id = 'legacy-runner-running'",
+            [],
+            |r| r.get(0),
+        )?;
+        let t_status: String = conn.query_row(
+            "SELECT status FROM turns WHERE id = 'legacy-runner-turn-1'",
+            [],
+            |r| r.get(0),
+        )?;
+        let ev_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE session_id = 'legacy-runner-running'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(s_status, "running");
+        assert_eq!(t_status, "running");
+        assert_eq!(ev_count, 0);
+        Ok(())
+    })
+    .expect("verify zero partial write on legacy runner lifecycle");
+
+    runner_ws
+        .send(Message::Text(
+            json!({
+                "type": "turn.completed",
+                "sessionId": normal_id,
+                "turnId": "normal-runner-turn-1"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send normal lifecycle");
+    let normal_reply = next_ws_json(&mut runner_ws).await;
+    assert_eq!(normal_reply["type"], "lifecycle_recorded", "{normal_reply}");
+    assert_eq!(normal_reply["recorded"], true, "{normal_reply}");
+    assert_eq!(normal_reply["status"], "idle", "{normal_reply}");
+    assert_eq!(normal_reply["sessionId"], normal_id, "{normal_reply}");
+
+    let (st, snap, _) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK, "{snap}");
+    let (st, detail, _) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{normal_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    assert_eq!(detail["session"]["status"], "idle", "{detail}");
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

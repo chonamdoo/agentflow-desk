@@ -91,6 +91,14 @@ pub fn validate_session_role(role: &str) -> Result<SessionWireRole, crate::DbErr
     })
 }
 
+pub fn serialize_session_record_value(session: &SessionRecord) -> Result<Value, crate::DbError> {
+    validate_session_role(&session.role)?;
+    serde_json::to_value(session).map_err(|e| crate::DbError::InvalidInput {
+        code: "invalid_session_role",
+        message: e.to_string(),
+    })
+}
+
 pub fn normalize_session_event_payload(event_type: &str, payload: &mut Value) -> bool {
     let is_session_lifecycle = matches!(
         event_type,
