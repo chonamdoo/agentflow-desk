@@ -250,7 +250,9 @@ pub enum MaterialSendTarget<'a> {
     },
     RoomMessage {
         room_id: &'a str,
-        explicit_bot_id: Option<&'a str>,
+        reply_target_bot_id: Option<&'a str>,
+        explicit_target_bot_id: Option<&'a str>,
+        deep_drill: bool,
         body_project_id: Option<&'a str>,
     },
 }
@@ -1556,7 +1558,9 @@ fn verify_recipient_match_on_db(
         }
         MaterialSendTarget::RoomMessage {
             room_id,
-            explicit_bot_id,
+            reply_target_bot_id,
+            explicit_target_bot_id,
+            deep_drill,
             body_project_id,
         } => {
             if let Some(bp) = body_project_id.map(str::trim).filter(|s| !s.is_empty())
@@ -1596,7 +1600,7 @@ fn verify_recipient_match_on_db(
             if active_members.is_empty() {
                 return Err(mismatch("Target room has no active member bots."));
             }
-            if let Some(target_bid) = explicit_bot_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let validate_room_bot = |target_bid: &str| {
                 let Some((_, bound_pid)) = active_members.iter().find(|(id, _)| id == target_bid)
                 else {
                     return Err(mismatch(
@@ -1610,7 +1614,27 @@ fn verify_recipient_match_on_db(
                         "materialRef.projectId does not match the targeted room bot's project.",
                     ));
                 }
-                return Ok(());
+                Ok(())
+            };
+            let reply_bot = reply_target_bot_id.map(str::trim).filter(|s| !s.is_empty());
+            let explicit_bot = explicit_target_bot_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(eb) = explicit_bot {
+                validate_room_bot(eb)?;
+            }
+            if let Some(rb) = reply_bot {
+                validate_room_bot(rb)?;
+                if let Some(eb) = explicit_bot
+                    && eb != rb
+                {
+                    return Err(mismatch(
+                        "Conflicting room target bots cannot both receive this materialRef.",
+                    ));
+                }
+                if !deep_drill {
+                    return Ok(());
+                }
             }
             if let Some(coord_id) = snap.coordinator_bot_id.as_deref()
                 && let Some((_, Some(coord_pid))) =
@@ -1865,7 +1889,9 @@ enum OwnedSendTarget {
     },
     RoomMessage {
         room_id: String,
-        explicit_bot_id: Option<String>,
+        reply_target_bot_id: Option<String>,
+        explicit_target_bot_id: Option<String>,
+        deep_drill: bool,
         body_project_id: Option<String>,
     },
 }
@@ -1899,11 +1925,15 @@ impl OwnedSendTarget {
             },
             MaterialSendTarget::RoomMessage {
                 room_id,
-                explicit_bot_id,
+                reply_target_bot_id,
+                explicit_target_bot_id,
+                deep_drill,
                 body_project_id,
             } => Self::RoomMessage {
                 room_id: room_id.to_string(),
-                explicit_bot_id: explicit_bot_id.map(ToString::to_string),
+                reply_target_bot_id: reply_target_bot_id.map(ToString::to_string),
+                explicit_target_bot_id: explicit_target_bot_id.map(ToString::to_string),
+                deep_drill,
                 body_project_id: body_project_id.map(ToString::to_string),
             },
         }
@@ -1937,11 +1967,15 @@ impl OwnedSendTarget {
             },
             Self::RoomMessage {
                 room_id,
-                explicit_bot_id,
+                reply_target_bot_id,
+                explicit_target_bot_id,
+                deep_drill,
                 body_project_id,
             } => MaterialSendTarget::RoomMessage {
                 room_id,
-                explicit_bot_id: explicit_bot_id.as_deref(),
+                reply_target_bot_id: reply_target_bot_id.as_deref(),
+                explicit_target_bot_id: explicit_target_bot_id.as_deref(),
+                deep_drill: *deep_drill,
                 body_project_id: body_project_id.as_deref(),
             },
         }

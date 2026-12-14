@@ -1108,6 +1108,54 @@ async fn b3_material_ref_guard_enforces_five_step_verification_across_all_five_r
                 "materialRef": valid_ref
             }),
         ),
+        (
+            "/api/bots/rooms/room-mixed/messages".to_string(),
+            json!({
+                "content": "요약해줘",
+                "autoRun": false,
+                "replyTarget": { "mode": "all" },
+                "targetBotId": "bot-a",
+                "materialRef": valid_ref
+            }),
+        ),
+        (
+            "/api/bots/rooms/room-mixed/messages".to_string(),
+            json!({
+                "content": "@bot-b 요약해줘",
+                "autoRun": false,
+                "targetBotId": "bot-a",
+                "materialRef": valid_ref
+            }),
+        ),
+        (
+            "/api/bots/rooms/room-mixed/messages".to_string(),
+            json!({
+                "content": "요약해줘",
+                "autoRun": false,
+                "handoffToBotId": "bot-a",
+                "materialRef": valid_ref
+            }),
+        ),
+        (
+            "/api/bots/rooms/room-mixed/messages".to_string(),
+            json!({
+                "content": "요약해줘",
+                "autoRun": false,
+                "replyTarget": { "mode": "bot", "botId": "bot-a" },
+                "deepDrill": true,
+                "materialRef": valid_ref
+            }),
+        ),
+        (
+            "/api/bots/rooms/room-mixed/messages".to_string(),
+            json!({
+                "content": "요약해줘",
+                "autoRun": false,
+                "replyTarget": { "mode": "bot", "botId": "bot-a" },
+                "targetBotId": "bot-b",
+                "materialRef": valid_ref
+            }),
+        ),
     ] {
         let (st, _, resp) = request_with_body(
             harness.port(),
@@ -1200,6 +1248,15 @@ async fn b3_material_ref_guard_enforces_five_step_verification_across_all_five_r
         (
             "/api/rooms/room-a/messages".to_string(),
             json!({ "content": "별칭 경로로 초안 검토해줘", "autoRun": false, "materialRef": fresh_ref }),
+        ),
+        (
+            "/api/bots/rooms/room-mixed/messages".to_string(),
+            json!({
+                "content": "단일 봇 지정으로 초안 검토해줘",
+                "autoRun": false,
+                "replyTarget": { "mode": "bot", "botId": "bot-a" },
+                "materialRef": fresh_ref
+            }),
         ),
     ] {
         let (st, _, resp) = request_with_body(

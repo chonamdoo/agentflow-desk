@@ -2646,6 +2646,10 @@ async fn handle_rooms_route(
                 ));
             }
             let guard_ctx = ctx.as_material_guard();
+            let deep_drill = body
+                .get("deepDrill")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let reply_target_bot_id = body
                 .get("replyTarget")
                 .and_then(Value::as_object)
@@ -2654,14 +2658,13 @@ async fn handle_rooms_route(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let explicit_room_bot_id = reply_target_bot_id.or_else(|| {
-                body.get("handoffToBotId")
-                    .or_else(|| body.get("toBotId"))
-                    .or_else(|| body.get("targetBotId"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            });
+            let explicit_target_bot_id = body
+                .get("handoffToBotId")
+                .or_else(|| body.get("toBotId"))
+                .or_else(|| body.get("targetBotId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let body_project_id = body
                 .get("projectId")
                 .and_then(Value::as_str)
@@ -2672,7 +2675,9 @@ async fn handle_rooms_route(
                 &body,
                 crate::project_materials::MaterialSendTarget::RoomMessage {
                     room_id: &room_id,
-                    explicit_bot_id: explicit_room_bot_id,
+                    reply_target_bot_id,
+                    explicit_target_bot_id,
+                    deep_drill,
                     body_project_id,
                 },
             )
