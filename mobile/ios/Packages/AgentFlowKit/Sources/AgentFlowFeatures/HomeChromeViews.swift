@@ -445,7 +445,7 @@ struct HomeQuickAccessSheet: View {
                                             .font(.system(size: 14, weight: .semibold))
                                             .foregroundStyle(palette.merged)
                                     }
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                                     Text("앱 업데이트")
                                         .font(AgentFlowFont.ui.weight(.semibold))
                                         .foregroundStyle(palette.fg)
@@ -463,7 +463,7 @@ struct HomeQuickAccessSheet: View {
                                         .font(AgentFlowFont.xxs.weight(.bold))
                                         .foregroundStyle(palette.merged)
                                         .padding(.horizontal, AgentFlowSpace.u2)
-                                        .padding(.vertical, 3)
+                                        .padding(.vertical, AgentFlowSpace.u1)
                                         .background(Capsule(style: .continuous).fill(palette.merged.opacity(0.15)))
                                 }
                                 Image(systemName: "chevron.right")
@@ -471,7 +471,7 @@ struct HomeQuickAccessSheet: View {
                                     .foregroundStyle(palette.fg4)
                             }
                             .padding(.horizontal, AgentFlowSpace.u3)
-                            .padding(.vertical, 10)
+                            .padding(.vertical, AgentFlowSpace.u3)
                             .frame(minHeight: 56)
                             .contentShape(Rectangle())
                         }

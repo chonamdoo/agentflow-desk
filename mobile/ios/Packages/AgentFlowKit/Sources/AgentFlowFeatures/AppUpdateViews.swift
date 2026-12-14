@@ -18,7 +18,7 @@ public struct AppUpdateNoticeBanner: View {
         let wash = accent.opacity(0.15)
 
         Button(action: action) {
-            HStack(alignment: .center, spacing: 9) {
+            HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
                 Image(systemName: "arrow.down.to.line")
                     .font(.system(size: 16, weight: .semibold))
                     .frame(width: AgentFlowSpace.u5, height: AgentFlowSpace.u5)
@@ -69,7 +69,7 @@ public struct AppUpdateView: View {
         let state = store.state
 
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u5) {
                 AppUpdateCardView(
                     state: state,
                     onToggleReleaseNotes: { store.send(.toggleReleaseNotes) },
@@ -164,7 +164,7 @@ public struct AppUpdateCardView: View {
         let shape = RoundedRectangle(cornerRadius: AgentFlowSpace.u5, style: .continuous)
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
-            HStack(alignment: .center, spacing: 10) {
+            HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
                 Text("AgentFlow · iOS")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(palette.fg)
@@ -175,7 +175,7 @@ public struct AppUpdateCardView: View {
                     .accessibilityIdentifier("app-update-channel-badge")
             }
 
-            HStack(alignment: .center, spacing: 14) {
+            HStack(alignment: .center, spacing: AgentFlowSpace.u4) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 15, style: .continuous)
                         .fill(isProblemPhase ? soft : wash)
@@ -199,7 +199,7 @@ public struct AppUpdateCardView: View {
                         .accessibilityAddTraits(.isHeader)
                         .accessibilityIdentifier("app-update-headline")
 
-                    HStack(alignment: .center, spacing: 10) {
+                    HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
                         Text("현재 \(state.installed.version)")
                             .font(.system(size: 14, weight: .regular).monospacedDigit())
                             .foregroundStyle(palette.fg2)
@@ -229,7 +229,7 @@ public struct AppUpdateCardView: View {
                     Image(systemName: "info.circle")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(palette.fg2)
-                        .padding(.top, 2)
+                        .padding(.top, AgentFlowSpace.u1)
                     Text("\(partialLabel) · \(snapshot.storeAvailability.guidanceNoteKo)")
                         .font(.system(size: 12.5, weight: .medium))
                         .lineSpacing(4)
@@ -255,7 +255,7 @@ public struct AppUpdateCardView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     Rectangle().fill(palette.line2).frame(height: 1)
                     Button(action: onToggleReleaseNotes) {
-                        HStack(alignment: .center, spacing: 10) {
+                        HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
                             Text("변경 내용")
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(palette.fg)
@@ -265,7 +265,7 @@ public struct AppUpdateCardView: View {
                                 .foregroundStyle(palette.fg2)
                                 .rotationEffect(.degrees(state.releaseNotesExpanded ? 90 : 0))
                         }
-                        .padding(.trailing, 6)
+                        .padding(.trailing, AgentFlowSpace.u2)
                         .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
                         .contentShape(Rectangle())
                     }
@@ -396,7 +396,7 @@ public struct AppUpdateCardView: View {
                 }
             }
         }
-        .padding(18)
+        .padding(AgentFlowSpace.u5)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(shape.fill(palette.s1))
         .overlay(shape.strokeBorder(palette.line2, lineWidth: 1))
@@ -482,7 +482,7 @@ public struct AppUpdateAlertToggleCard: View {
         let shape = RoundedRectangle(cornerRadius: AgentFlowSpace.u5, style: .continuous)
 
         Button(action: onToggle) {
-            HStack(alignment: .center, spacing: 11) {
+            HStack(alignment: .center, spacing: AgentFlowSpace.u3) {
                 RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
                     .fill(accent.opacity(0.15))
                     .frame(width: 34, height: 34)
@@ -493,7 +493,7 @@ public struct AppUpdateAlertToggleCard: View {
                     }
                     .accessibilityHidden(true)
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                     Text("새 버전 알림")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(palette.fg)
@@ -507,15 +507,15 @@ public struct AppUpdateAlertToggleCard: View {
                 Text(alertsEnabled ? "켬" : "끔")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(alertsEnabled ? accent : palette.fg2)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, AgentFlowSpace.u2)
+                    .padding(.vertical, AgentFlowSpace.u1)
                     .background(
                         RoundedRectangle(cornerRadius: AgentFlowSpace.u2, style: .continuous)
                             .fill(alertsEnabled ? accent.opacity(0.18) : palette.s2)
                     )
             }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 11)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.vertical, AgentFlowSpace.u3)
             .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
             .background(shape.fill(palette.s1))
             .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
@@ -715,7 +715,7 @@ public struct DeviceUpdateMenuSheet: View {
                                 .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(accent)
                         }
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                         Text("앱 업데이트")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(palette.fg)
@@ -731,7 +731,7 @@ public struct DeviceUpdateMenuSheet: View {
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(palette.fg3)
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, AgentFlowSpace.u4)
                 .padding(.vertical, AgentFlowSpace.u3)
                 .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
                 .background(rowShape.fill(palette.s2))
