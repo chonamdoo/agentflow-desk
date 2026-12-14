@@ -3325,6 +3325,14 @@
     margin-left: auto;
     gap: var(--control-gap);
   }
+
+  @container writing (width <= 760px) {
+    .message-box {
+      --box-inset: var(--s3u);
+      padding: var(--box-inset);
+      gap: var(--s2u);
+    }
+  }
 }
 
 @layer utilities {
@@ -3373,29 +3381,47 @@
     font-weight: 590;
   }
 
-  @container writing (width <= 760px) {
-    .message-box {
-      --box-inset: var(--s3u);
-      padding: var(--box-inset);
-      gap: var(--s2u);
-    }
-  }
-
   @media (width < 48rem) {
-    .message-dock {
-      padding: var(--s2u) var(--s3u) max(var(--s3u), env(safe-area-inset-bottom));
-    }
-    .message-body {
-      min-height: var(--s8u);
-      max-height: calc(var(--s8u) * 2);
-      padding-block: 0;
-    }
     .message-send button:has(.message-submit-label) {
       width: var(--sz-control-lg);
       padding-inline: 0;
     }
     .message-submit-label {
       display: none;
+    }
+  }
+}
+
+@layer components {
+  [data-e810-shell="true"] [data-testid="ambient-footer"].statusbar {
+    gap: var(--s2u);
+  }
+
+  .request-example {
+    justify-content: flex-start;
+  }
+
+  [data-composer-surface="session"] .message-body {
+    min-height: var(--s9u);
+  }
+
+  @media (width < 48rem) {
+    .message-dock {
+      padding: var(--s2u) var(--s3_5u) max(var(--s3u), env(safe-area-inset-bottom));
+    }
+
+    .message-box {
+      padding: var(--s2u) var(--s2_5u);
+      gap: var(--s1_5u);
+      border-radius: var(--r-composer);
+    }
+
+    .message-body,
+    [data-composer-surface="session"] .message-body {
+      min-height: var(--s8u);
+      max-height: calc(var(--s8u) * 2);
+      padding-block: 0;
+      line-height: var(--s6u);
     }
   }
 }

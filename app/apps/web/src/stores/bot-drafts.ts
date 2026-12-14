@@ -1,0 +1,501 @@
+import { create } from "zustand";
+import { serverOrigin } from "@/lib/api";
+import { useConnectionStore } from "./connection";
+
+export interface BotDraftHandle {
+  readonly scopeKey: string;
+  readonly botId: string;
+  readonly authEpoch: number;
+  readonly editGen: number;
+}
+
+export interface BotDraftEntry {
+  readonly text: string;
+  readonly caret: number;
+  readonly wasFocused: boolean;
+  readonly attachments: readonly string[];
+  readonly generation: number;
+}
+
+export interface BotDraftSubmitToken {
+  readonly handle: BotDraftHandle;
+  readonly generation: number;
+  readonly text: string;
+  readonly caret: number;
+  readonly attachments: readonly string[];
+}
+
+interface ComposingSlot {
+  readonly handle: BotDraftHandle;
+  readonly text: string;
+  readonly caret: number;
+}
+
+const EMPTY_ATTACHMENTS: readonly string[] = Object.freeze([]);
+
+let nextEditGen = 1;
+let composingSlot: ComposingSlot | null = null;
+let focusedHandle: BotDraftHandle | null = null;
+const activeEditGenByBot = new Map<string, number>();
+const rekeyedScopeMap = new Map<string, string>();
+
+function buildBotDraftScopeKey(host: string, account: string, botId: string): string {
+  return JSON.stringify([host, account, `bot:${botId}`]);
+}
+
+function resolveBotDraftHost(hostInstanceId?: string | null, origin = serverOrigin): string {
+  return `${origin}|${hostInstanceId ?? "local"}`;
+}
+
+function resolveCurrentAccount(auth: string, accountScope: string | null): string | null {
+  if (auth === "unauthorized") return null;
+  return accountScope ?? "default";
+}
+
+function resolveCurrentScopeKey(scopeKey: string): string {
+  let cursor = scopeKey;
+  let hops = 0;
+  while (rekeyedScopeMap.has(cursor) && hops < 4) {
+    const next = rekeyedScopeMap.get(cursor);
+    if (!next || next === cursor) break;
+    cursor = next;
+    hops++;
+  }
+  return cursor;
+}
+
+function resolveValidHandleKey(
+  handle: BotDraftHandle | null,
+  state: Pick<BotDraftStoreState, "authEpoch">,
+  requireActiveEditGen = true,
+): string | null {
+  if (!handle) return null;
+  if (useConnectionStore.getState().auth === "unauthorized") return null;
+  if (handle.authEpoch !== state.authEpoch) return null;
+  if (requireActiveEditGen && activeEditGenByBot.get(handle.botId) !== handle.editGen) {
+    return null;
+  }
+  return resolveCurrentScopeKey(handle.scopeKey);
+}
+
+interface BotDraftStoreState {
+  authEpoch: number;
+  entries: Record<string, BotDraftEntry>;
+  issueHandle: (botId: string) => BotDraftHandle | null;
+  resolveHandleKey: (handle: BotDraftHandle | null) => string | null;
+  readDraft: (handle: BotDraftHandle | null) => BotDraftEntry | undefined;
+  writeDraft: (
+    handle: BotDraftHandle | null,
+    text: string,
+    caret?: number,
+    attachments?: readonly string[],
+  ) => number;
+  writeCaret: (handle: BotDraftHandle | null, caret: number) => void;
+  writeFocus: (handle: BotDraftHandle | null, wasFocused: boolean) => void;
+  clearDraftWithHandle: (handle: BotDraftHandle | null) => number;
+  beginComposition: (handle: BotDraftHandle | null, text: string, caret: number) => boolean;
+  updateComposition: (handle: BotDraftHandle | null, text: string, caret: number) => boolean;
+  endComposition: (handle: BotDraftHandle | null, text: string, caret: number) => boolean;
+  flushComposition: (handle: BotDraftHandle | null) => boolean;
+  beginSubmit: (handle: BotDraftHandle | null) => BotDraftSubmitToken | null;
+  restoreFailedSubmit: (token: BotDraftSubmitToken | null) => boolean;
+  prefillIfEmpty: (
+    callerHandle: BotDraftHandle | null,
+    targetBotId: string,
+    text: string,
+  ) => { readonly applied: boolean; readonly existingNonEmpty: boolean };
+  hasPendingComposition: () => boolean;
+  rekeyScopeSegment: (
+    segment: "host" | "account",
+    fromValue: string,
+    toValue: string,
+    peerValue?: string,
+  ) => void;
+  purgeAll: () => void;
+}
+
+export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
+  authEpoch: 1,
+  entries: {},
+  issueHandle: (botId) => {
+    const conn = useConnectionStore.getState();
+    const account = resolveCurrentAccount(conn.auth, conn.accountScope);
+    if (!account) return null;
+    const host = resolveBotDraftHost(conn.hostInstanceId);
+    const editGen = nextEditGen++;
+    activeEditGenByBot.set(botId, editGen);
+    if (focusedHandle?.botId === botId) {
+      focusedHandle = null;
+    }
+    return Object.freeze({
+      scopeKey: buildBotDraftScopeKey(host, account, botId),
+      botId,
+      authEpoch: get().authEpoch,
+      editGen,
+    });
+  },
+  resolveHandleKey: (handle) => resolveValidHandleKey(handle, get(), true),
+  readDraft: (handle) => {
+    const state = get();
+    const key = resolveValidHandleKey(handle, state, true);
+    if (!key) return undefined;
+    return state.entries[key];
+  },
+  writeDraft: (handle, text, caret, attachments) => {
+    const state = get();
+    const key = resolveValidHandleKey(handle, state, true);
+    if (!key || !handle) return 0;
+    if (composingSlot && composingSlot.handle === handle) {
+      composingSlot = null;
+    }
+    const prev = state.entries[key];
+    const nextGeneration = (prev?.generation ?? 0) + 1;
+    const nextCaret = caret ?? prev?.caret ?? text.length;
+    const nextAttachments = attachments ?? prev?.attachments ?? EMPTY_ATTACHMENTS;
+    set((current) => ({
+      entries: {
+        ...current.entries,
+        [key]: {
+          text,
+          caret: Math.min(Math.max(0, nextCaret), text.length),
+          wasFocused: prev ? prev.wasFocused : focusedHandle === handle,
+          attachments: nextAttachments,
+          generation: nextGeneration,
+        },
+      },
+    }));
+    return nextGeneration;
+  },
+  writeCaret: (handle, caret) => {
+    const state = get();
+    const key = resolveValidHandleKey(handle, state, true);
+    if (!key) return;
+    const prev = state.entries[key];
+    if (!prev) return;
+    const clamped = Math.min(Math.max(0, caret), prev.text.length);
+    if (prev.caret === clamped) return;
+    set((current) => ({
+      entries: {
+        ...current.entries,
+        [key]: {
+          text: prev.text,
+          caret: clamped,
+          wasFocused: prev.wasFocused,
+          attachments: prev.attachments,
+          generation: prev.generation,
+        },
+      },
+    }));
+  },
+  writeFocus: (handle, wasFocused) => {
+    const state = get();
+    const key = resolveValidHandleKey(handle, state, true);
+    if (!key || !handle) return;
+    if (wasFocused) {
+      focusedHandle = handle;
+    } else if (focusedHandle === handle) {
+      focusedHandle = null;
+    }
+    const prev = state.entries[key];
+    if (!prev) return;
+    if (prev.wasFocused === wasFocused) return;
+    set((current) => ({
+      entries: {
+        ...current.entries,
+        [key]: {
+          text: prev.text,
+          caret: prev.caret,
+          wasFocused,
+          attachments: prev.attachments,
+          generation: prev.generation,
+        },
+      },
+    }));
+  },
+  clearDraftWithHandle: (handle) => {
+    const state = get();
+    const key = resolveValidHandleKey(handle, state, true);
+    if (!key || !handle) return 0;
+    if (composingSlot && composingSlot.handle === handle) {
+      composingSlot = null;
+    }
+    const prev = state.entries[key];
+    const nextGeneration = (prev?.generation ?? 0) + 1;
+    set((current) => ({
+      entries: {
+        ...current.entries,
+        [key]: {
+          text: "",
+          caret: 0,
+          wasFocused: prev?.wasFocused ?? false,
+          attachments: EMPTY_ATTACHMENTS,
+          generation: nextGeneration,
+        },
+      },
+    }));
+    return nextGeneration;
+  },
+  beginComposition: (handle, text, caret) => {
+    const key = resolveValidHandleKey(handle, get(), true);
+    if (!key || !handle) return false;
+    composingSlot = {
+      handle,
+      text,
+      caret: Math.min(Math.max(0, caret), text.length),
+    };
+    return true;
+  },
+  updateComposition: (handle, text, caret) => {
+    const key = resolveValidHandleKey(handle, get(), true);
+    if (!key || !handle) return false;
+    composingSlot = {
+      handle,
+      text,
+      caret: Math.min(Math.max(0, caret), text.length),
+    };
+    return true;
+  },
+  endComposition: (handle, text, caret) => {
+    const state = get();
+    const key = resolveValidHandleKey(handle, state, true);
+    if (!key || !handle) {
+      if (composingSlot && composingSlot.handle === handle) {
+        composingSlot = null;
+      }
+      return false;
+    }
+    if (composingSlot && composingSlot.handle === handle) {
+      composingSlot = null;
+    }
+    const prev = state.entries[key];
+    const nextGeneration = (prev?.generation ?? 0) + 1;
+    set((current) => ({
+      entries: {
+        ...current.entries,
+        [key]: {
+          text,
+          caret: Math.min(Math.max(0, caret), text.length),
+          wasFocused: prev ? prev.wasFocused : focusedHandle === handle,
+          attachments: prev?.attachments ?? EMPTY_ATTACHMENTS,
+          generation: nextGeneration,
+        },
+      },
+    }));
+    return true;
+  },
+  flushComposition: (handle) => {
+    if (!handle || !composingSlot || composingSlot.handle !== handle) return false;
+    const pending = composingSlot;
+    composingSlot = null;
+    const state = get();
+    const key = resolveValidHandleKey(handle, state, true);
+    if (!key) return false;
+    const prev = state.entries[key];
+    const nextGeneration = (prev?.generation ?? 0) + 1;
+    set((current) => ({
+      entries: {
+        ...current.entries,
+        [key]: {
+          text: pending.text,
+          caret: Math.min(Math.max(0, pending.caret), pending.text.length),
+          wasFocused: prev ? prev.wasFocused : focusedHandle === handle,
+          attachments: prev?.attachments ?? EMPTY_ATTACHMENTS,
+          generation: nextGeneration,
+        },
+      },
+    }));
+    return true;
+  },
+  beginSubmit: (handle) => {
+    const state = get();
+    const key = resolveValidHandleKey(handle, state, true);
+    if (!key || !handle) return null;
+    if (composingSlot && composingSlot.handle === handle) {
+      composingSlot = null;
+    }
+    const prev = state.entries[key];
+    const text = prev?.text ?? "";
+    const caret = prev?.caret ?? text.length;
+    const attachments = prev?.attachments ?? EMPTY_ATTACHMENTS;
+    const nextGeneration = (prev?.generation ?? 0) + 1;
+    set((current) => ({
+      entries: {
+        ...current.entries,
+        [key]: {
+          text: "",
+          caret: 0,
+          wasFocused: prev?.wasFocused ?? false,
+          attachments: EMPTY_ATTACHMENTS,
+          generation: nextGeneration,
+        },
+      },
+    }));
+    return {
+      handle,
+      generation: nextGeneration,
+      text,
+      caret,
+      attachments,
+    };
+  },
+  restoreFailedSubmit: (token) => {
+    if (!token) return false;
+    const state = get();
+    const key = resolveValidHandleKey(token.handle, state, false);
+    if (!key) return false;
+    const current = state.entries[key];
+    if (!current || current.generation !== token.generation) return false;
+    if (current.text.length > 0 || current.attachments.length > 0) return false;
+    const restoredGeneration = current.generation + 1;
+    set((latest) => ({
+      entries: {
+        ...latest.entries,
+        [key]: {
+          text: token.text,
+          caret: Math.min(Math.max(0, token.caret), token.text.length),
+          wasFocused: current.wasFocused,
+          attachments: token.attachments,
+          generation: restoredGeneration,
+        },
+      },
+    }));
+    return true;
+  },
+  prefillIfEmpty: (callerHandle, targetBotId, text) => {
+    const state = get();
+    const callerKey = resolveValidHandleKey(callerHandle, state, true);
+    if (!callerKey || !callerHandle) return { applied: false, existingNonEmpty: false };
+    const [host, account] = JSON.parse(callerKey) as [string, string, string];
+    const targetKey = buildBotDraftScopeKey(host, account, targetBotId);
+    const prev = state.entries[targetKey];
+    const hasExistingText = (prev?.text ?? "").length > 0;
+    const hasExistingAttachments = (prev?.attachments.length ?? 0) > 0;
+    if (hasExistingText || hasExistingAttachments) {
+      return { applied: false, existingNonEmpty: true };
+    }
+    if (text.length === 0) {
+      return { applied: false, existingNonEmpty: false };
+    }
+    const nextGeneration = (prev?.generation ?? 0) + 1;
+    set((current) => ({
+      entries: {
+        ...current.entries,
+        [targetKey]: {
+          text,
+          caret: text.length,
+          wasFocused: prev?.wasFocused ?? false,
+          attachments: prev?.attachments ?? EMPTY_ATTACHMENTS,
+          generation: nextGeneration,
+        },
+      },
+    }));
+    return { applied: true, existingNonEmpty: false };
+  },
+  hasPendingComposition: () => composingSlot !== null,
+  rekeyScopeSegment: (segment, fromValue, toValue, peerValue) => {
+    if (fromValue === toValue) return;
+    const current = get().entries;
+    const next: Record<string, BotDraftEntry> = {};
+    const idx = segment === "host" ? 0 : 1;
+    let changed = false;
+    for (const [rawKey, entry] of Object.entries(current)) {
+      const parsed = JSON.parse(rawKey) as [string, string, string];
+      if (parsed[idx] === fromValue) {
+        parsed[idx] = toValue;
+        const targetKey = JSON.stringify(parsed);
+        next[targetKey] = current[targetKey] ?? entry;
+        rekeyedScopeMap.set(rawKey, targetKey);
+        changed = true;
+      } else {
+        next[rawKey] = entry;
+      }
+    }
+    if (composingSlot) {
+      const resolvedCompKey = resolveCurrentScopeKey(composingSlot.handle.scopeKey);
+      const parsedComp = JSON.parse(resolvedCompKey) as [string, string, string];
+      if (parsedComp[idx] === fromValue) {
+        parsedComp[idx] = toValue;
+        const targetCompKey = JSON.stringify(parsedComp);
+        rekeyedScopeMap.set(resolvedCompKey, targetCompKey);
+      }
+    }
+    const conn = useConnectionStore.getState();
+    const currentAccount = resolveCurrentAccount(conn.auth, conn.accountScope);
+    if (currentAccount) {
+      const resolvedHost =
+        segment === "account"
+          ? (peerValue ?? resolveBotDraftHost(conn.hostInstanceId))
+          : resolveBotDraftHost(conn.hostInstanceId);
+      const resolvedAccount = segment === "host" ? (peerValue ?? currentAccount) : currentAccount;
+      for (const botId of activeEditGenByBot.keys()) {
+        const oldHost = segment === "host" ? fromValue : resolvedHost;
+        const newHost = segment === "host" ? toValue : resolvedHost;
+        const oldAccount = segment === "account" ? fromValue : resolvedAccount;
+        const newAccount = segment === "account" ? toValue : resolvedAccount;
+        const oldKey = buildBotDraftScopeKey(oldHost, oldAccount, botId);
+        const newKey = buildBotDraftScopeKey(newHost, newAccount, botId);
+        if (oldKey !== newKey) {
+          rekeyedScopeMap.set(oldKey, newKey);
+        }
+      }
+    }
+    if (changed) {
+      set({ entries: next });
+    }
+  },
+  purgeAll: () => {
+    composingSlot = null;
+    focusedHandle = null;
+    activeEditGenByBot.clear();
+    rekeyedScopeMap.clear();
+    set((state) => ({
+      authEpoch: state.authEpoch + 1,
+      entries: {},
+    }));
+  },
+}));
+
+useConnectionStore.subscribe((next, prev) => {
+  if (next.auth === "unauthorized") {
+    useBotDraftStore.getState().purgeAll();
+    return;
+  }
+  if (prev.auth === "unauthorized") {
+    useBotDraftStore.getState().purgeAll();
+    return;
+  }
+  if (prev.auth === "ok" && next.auth !== "ok") {
+    useBotDraftStore.getState().purgeAll();
+    return;
+  }
+  const hostChanged = prev.hostInstanceId !== next.hostInstanceId;
+  const accountChanged = prev.accountScope !== next.accountScope;
+  if (
+    (hostChanged && (prev.hostInstanceId !== null || next.hostInstanceId === null)) ||
+    (accountChanged && (prev.accountScope !== null || next.accountScope === null))
+  ) {
+    useBotDraftStore.getState().purgeAll();
+    return;
+  }
+  if (hostChanged && next.hostInstanceId !== null) {
+    const prevAccount = resolveCurrentAccount(prev.auth, prev.accountScope);
+    useBotDraftStore
+      .getState()
+      .rekeyScopeSegment(
+        "host",
+        resolveBotDraftHost(null),
+        resolveBotDraftHost(next.hostInstanceId),
+        prevAccount ?? undefined,
+      );
+  }
+  if (accountChanged && next.accountScope !== null) {
+    useBotDraftStore
+      .getState()
+      .rekeyScopeSegment(
+        "account",
+        "default",
+        next.accountScope,
+        resolveBotDraftHost(next.hostInstanceId),
+      );
+  }
+});
