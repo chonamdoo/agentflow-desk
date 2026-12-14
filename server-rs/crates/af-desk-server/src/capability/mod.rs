@@ -2,9 +2,13 @@ mod bots;
 mod channels;
 mod github;
 mod misc;
+pub use misc::UNSHIP_TRIGGER as LSP_CAPABILITY_UNSHIP_TRIGGER;
+pub(crate) use misc::lsp_bridge_state_for_turn;
 mod mobile;
 mod sessions;
 mod studio;
+
+pub(crate) use sessions::{conversation_quote_state, conversation_quote_state_for_data_dir};
 
 pub use af_protocol::capabilities::{
     CAPABILITIES_SCHEMA, CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId as Capability,
@@ -47,6 +51,7 @@ pub enum Verb {
     Get,
     Post,
     GetPost,
+    GetPatch,
     Any,
 }
 
@@ -58,6 +63,9 @@ impl Verb {
             Verb::Post => *method == Method::POST,
             Verb::GetPost => {
                 *method == Method::GET || *method == Method::HEAD || *method == Method::POST
+            }
+            Verb::GetPatch => {
+                *method == Method::GET || *method == Method::HEAD || *method == Method::PATCH
             }
         }
     }
@@ -86,6 +94,7 @@ pub struct ProbeCtx<'a> {
     computer_use: Option<&'a (dyn ComputerUseHelper + Sync)>,
     qa_browser: Option<&'a QaBrowserManager>,
     live_browser: Option<&'a LiveBrowserManager>,
+    lsp_runtime_disabled: Option<bool>,
 }
 
 impl<'a> ProbeCtx<'a> {
@@ -96,6 +105,7 @@ impl<'a> ProbeCtx<'a> {
             computer_use,
             qa_browser: None,
             live_browser: None,
+            lsp_runtime_disabled: None,
         }
     }
 
@@ -119,6 +129,21 @@ impl<'a> ProbeCtx<'a> {
             live_browser,
             ..self
         }
+    }
+
+    pub(crate) fn with_lsp_runtime_disabled(self, disabled: bool) -> Self {
+        Self {
+            lsp_runtime_disabled: Some(disabled),
+            ..self
+        }
+    }
+
+    pub(crate) fn data_dir_path(&self) -> Option<&'a std::path::Path> {
+        self.data_dir
+    }
+
+    pub(crate) fn settings_value(&self) -> Option<&'a serde_json::Value> {
+        self.settings
     }
 
     fn computer_use_helper_installed(&self) -> bool {
@@ -461,6 +486,16 @@ mod tests {
         assert!(Verb::GetPost.accepts(&Method::POST));
         for method in [Method::PUT, Method::PATCH, Method::DELETE, Method::OPTIONS] {
             assert!(!Verb::GetPost.accepts(&method), "{method}");
+        }
+    }
+
+    #[test]
+    fn get_patch_verb_accepts_exactly_get_head_patch() {
+        assert!(Verb::GetPatch.accepts(&Method::GET));
+        assert!(Verb::GetPatch.accepts(&Method::HEAD));
+        assert!(Verb::GetPatch.accepts(&Method::PATCH));
+        for method in [Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS] {
+            assert!(!Verb::GetPatch.accepts(&method), "{method}");
         }
     }
 

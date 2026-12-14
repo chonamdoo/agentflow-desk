@@ -20,6 +20,7 @@ use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemePalette, dashed_unfilled_pill, genui, neutral_chip, radius,
     space, status_pill, type_scale, well_surface,
 };
+use crate::ui_components::render_accent_pill_badge;
 
 pub type GenUiLayoutProbe = Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>;
 
@@ -789,16 +790,7 @@ fn flex_mono(s: String, c: u32) -> Div {
 }
 
 pub fn render_recommendation_badge(p: &ThemePalette) -> Div {
-    tbox(RECOMMENDATION_BADGE_KO.into(), Tone::Xs2, p.fg)
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .px(px(space::S1_5U))
-        .py(px(space::S0_5U))
-        .rounded(px(radius::PILL))
-        .bg(p.tint_bg(p.ember))
-        .border_1()
-        .border_color(p.tint_border(p.ember))
-        .font_weight(FontWeight::SEMIBOLD)
+    render_accent_pill_badge(RECOMMENDATION_BADGE_KO, p)
 }
 
 pub fn render_split_choice_badge(p: &ThemePalette) -> Div {

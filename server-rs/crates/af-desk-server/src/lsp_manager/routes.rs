@@ -68,6 +68,20 @@ pub async fn try_handle_lsp(
                 ctx.skip_csp,
             ))
         }
+        (&Method::POST, "rediscover") => {
+            if matches!(ctx.host_mode, HostMode::BootHold) {
+                return Some(boot_hold_response(ctx.csp_host, ctx.skip_csp));
+            }
+            match ctx.manager.rediscover().await {
+                Ok(snapshot) => Some(json_response_opts(
+                    StatusCode::OK,
+                    &snapshot,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )),
+                Err(err) => Some(error_response(err, ctx.csp_host, ctx.skip_csp)),
+            }
+        }
         (&Method::POST, "query") => {
             if matches!(ctx.host_mode, HostMode::BootHold) {
                 return Some(boot_hold_response(ctx.csp_host, ctx.skip_csp));
@@ -95,16 +109,11 @@ pub async fn try_handle_lsp(
             }
         }
         (&Method::POST, "install/preview") => {
-            if ctx.manager.is_disabled() {
-                return Some(error_response(
-                    LspError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "lsp_disabled",
-                        "LSP manager is disabled",
-                    ),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
+            if matches!(ctx.host_mode, HostMode::BootHold) {
+                return Some(boot_hold_response(ctx.csp_host, ctx.skip_csp));
+            }
+            if let Err(err) = ctx.manager.ensure_operational_for_route().await {
+                return Some(error_response(err, ctx.csp_host, ctx.skip_csp));
             }
             let input: InstallPreviewInput = match serde_json::from_slice(ctx.body) {
                 Ok(parsed) => parsed,
@@ -133,25 +142,8 @@ pub async fn try_handle_lsp(
             if matches!(ctx.host_mode, HostMode::BootHold) {
                 return Some(boot_hold_response(ctx.csp_host, ctx.skip_csp));
             }
-            if ctx.manager.is_disabled() {
-                return Some(error_response(
-                    LspError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "lsp_disabled",
-                        "LSP manager is disabled",
-                    ),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            }
-            if ctx.manager.check_estop_active() {
-                return Some(json_error_opts(
-                    StatusCode::FORBIDDEN,
-                    "estop_active",
-                    "Emergency stop is active; LSP installation is blocked",
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
+            if let Err(err) = ctx.manager.ensure_operational_for_route().await {
+                return Some(error_response(err, ctx.csp_host, ctx.skip_csp));
             }
             let req: InstallApprovalRequest = match serde_json::from_slice(ctx.body) {
                 Ok(parsed) => parsed,

@@ -1,11 +1,20 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
-export type RightTab = "diff" | "files" | "browser" | "github" | "details" | "thread" | "side-chat";
+export type RightTab =
+  | "diff"
+  | "files"
+  | "work-items"
+  | "browser"
+  | "github"
+  | "details"
+  | "thread"
+  | "side-chat";
 
 const PERSISTABLE_RIGHT_TABS: ReadonlySet<RightTab> = new Set([
   "diff",
   "files",
+  "work-items",
   "browser",
   "github",
   "details",

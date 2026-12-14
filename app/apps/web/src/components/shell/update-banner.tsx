@@ -7,7 +7,7 @@ import { useClient } from "@/lib/api";
 import { installSelfUpdate, restartSelfUpdate } from "@/lib/api/updates-api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
-import { useSnapshotData } from "@/lib/queries";
+import { useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
 import {
   dismissUpdate,
   updateDismissed,
@@ -18,6 +18,7 @@ import {
   useUpdates,
 } from "@/lib/updates";
 import { cn } from "@/lib/utils";
+import { useUpdateNoticeStore } from "@/lib/web-update-policy";
 import { WhatsNewDialog } from "./whats-new-dialog";
 
 type Tone = "info" | "busy" | "done" | "warn";
@@ -201,10 +202,14 @@ function AvailableSelfUpdateBanner({
 export function UpdateBanner() {
   const { data } = useUpdates();
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
+  const settingsMode = useOptionalSnapshotData((s) => s.settings.updates.mode, "notify");
   const selfUpdateAvailable = isCapabilityAvailable(capabilities, "app.self_update");
   const { t } = useI18n();
   const phase = useHandoverStore((s) => s.phase);
   const handoverTarget = useHandoverStore((s) => s.target);
+  const deferredVersion = useUpdateNoticeStore((s) => s.deferredVersion);
+  const deferVersion = useUpdateNoticeStore((s) => s.deferVersion);
+  const sidebarOwned = useUpdateNoticeStore((s) => s.sidebarNoticeOwners > 0);
   const [notesOpen, setNotesOpen] = useState(false);
   const [hidden, setHidden] = useState<string | null>(null);
   useHandover(data);
@@ -212,8 +217,18 @@ export function UpdateBanner() {
 
   const view = bannerView(data, phase, handoverTarget);
   if (!view || hidden === view.key) return null;
+  if (
+    view.kind === "available" &&
+    (sidebarOwned || settingsMode === "off" || deferredVersion === view.version)
+  ) {
+    return null;
+  }
   const later = () => {
-    if (data.latest) dismissUpdate(data.latest);
+    if (data.latest) {
+      deferVersion(data.latest);
+      dismissUpdate(data.latest);
+      return;
+    }
     setHidden(view.key);
   };
 

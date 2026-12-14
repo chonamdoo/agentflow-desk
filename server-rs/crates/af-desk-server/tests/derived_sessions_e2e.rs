@@ -192,6 +192,70 @@ printf '{{"type":"result","result":"%s","session_id":"claude-s-1","usage":{{"inp
         (status, val)
     }
 
+    async fn restart(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.shutdown().await;
+        }
+        let home_dir = self.root.join("home");
+        let lock_home = self.root.join("lock");
+        let config = Config {
+            port: 0,
+            host: "127.0.0.1".to_string(),
+            token: TEST_TOKEN.to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            lock_home,
+            data_dir: Some(self.data_dir.clone()),
+            web_dir: None,
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+            version: "0.0.0-derived-e2e".to_string(),
+            instance_id: "derived-e2e-restart".to_string(),
+            attach_port: None,
+            headless_host: false,
+            host_mode: HostMode::Normal,
+            resume_cmd: None,
+        };
+        let server = spawn_server_with_isolated_discovery(
+            config,
+            home_dir.clone(),
+            self.bin_dir.clone(),
+            true,
+        )
+        .await
+        .expect("respawn server");
+        let mut child_env = BTreeMap::new();
+        child_env.insert("PATH".to_string(), self.bin_dir.display().to_string());
+        child_env.insert("HOME".to_string(), home_dir.display().to_string());
+        child_env.insert(
+            "AFDESK_DATA_DIR".to_string(),
+            self.data_dir.display().to_string(),
+        );
+        server.set_test_setup_probe_env(
+            Some(SetupProbeEnv::for_isolated_path(
+                self.bin_dir.clone(),
+                home_dir.clone(),
+                Duration::from_millis(600),
+            )),
+            Some(Duration::from_secs(60)),
+        );
+        server.set_test_provider_exec_env(Some(TestProviderExecEnv {
+            bin_dir: self.bin_dir.clone(),
+            home_dir,
+            child_env,
+            stripped_env_prefixes: vec![
+                "ANTHROPIC_".to_string(),
+                "OPENAI_".to_string(),
+                "GEMINI_".to_string(),
+                "GOOGLE_".to_string(),
+                "CLAUDE_".to_string(),
+                "CODEX_".to_string(),
+                "AGY_".to_string(),
+            ],
+        }));
+        self.server = Some(server);
+    }
+
     async fn shutdown(mut self) {
         if let Some(server) = self.server.take() {
             server.shutdown().await;
@@ -1153,6 +1217,7 @@ exit 1
             "provider": "codex",
             "purpose": "Missing branch",
             "cwd": target_neg,
+            "worktreePath": target_neg,
             "branch": "nonexistent-branch-for-test",
         }))?;
         db_neg.with_write_tx(|tx| {
@@ -2395,5 +2460,426 @@ async fn c56_parent_abort_archive_and_budget_exhaustion_preserve_detached_handof
     ));
 
     fs::write(harness.root.join("release-review"), b"go").expect("release any trailing hook");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn c04_session_branch_persists_across_restart_for_git_detached_non_git_and_derived_sessions()
+{
+    let mut harness = DerivedHarness::start("c04-branch-802").await;
+    harness.install_provider(SupportedProvider::Claude);
+    harness.install_provider(SupportedProvider::Codex);
+    harness.install_provider(SupportedProvider::Agy);
+    init_git_repo(&harness.repo_dir);
+    let orig_git_branch = run_git_sync(&harness.repo_dir, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    assert_eq!(orig_git_branch, "main");
+
+    let detached_repo = harness.root.join("detached-repo");
+    fs::create_dir_all(&detached_repo).expect("create detached repo");
+    init_git_repo(&detached_repo);
+    let detached_head_sha = run_git_sync(&detached_repo, &["rev-parse", "HEAD"]);
+    run_git_sync(&detached_repo, &["checkout", "--detach", "HEAD"]);
+
+    let non_git_dir = harness.root.join("non-git-dir");
+    fs::create_dir_all(&non_git_dir).expect("create non-git dir");
+
+    let (st_orig, orig_created) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "role": "agent",
+                "cwd": harness.repo_dir.to_string_lossy(),
+                "title": "C04 git original",
+                "branch": "forged/client-branch",
+                "baseBranch": "forged/client-base"
+            })),
+        )
+        .await;
+    assert_eq!(st_orig, StatusCode::CREATED, "{orig_created}");
+    let orig_sid = orig_created["session"]["id"]
+        .as_str()
+        .expect("orig session id")
+        .to_string();
+    assert_eq!(
+        orig_created["session"]["branch"].as_str(),
+        Some(orig_git_branch.as_str()),
+        "public create must derive branch from cwd and ignore forged client branch: {orig_created}"
+    );
+    assert!(
+        orig_created["session"]["baseBranch"].is_null(),
+        "public create must ignore forged client baseBranch: {orig_created}"
+    );
+
+    let (st_empty_rev, empty_rev_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{orig_sid}/review"),
+            Some(json!({ "provider": "codex" })),
+        )
+        .await;
+    assert_eq!(st_empty_rev, StatusCode::CONFLICT, "{empty_rev_err}");
+    assert_eq!(empty_rev_err["error"]["code"], "nothing_to_review");
+
+    let (st_orig_turn, orig_turn) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{orig_sid}/messages"),
+            Some(json!({ "text": "C04 initial git work" })),
+        )
+        .await;
+    assert_eq!(st_orig_turn, StatusCode::OK, "{orig_turn}");
+    let _ = wait_for_session_idle(&harness, &orig_sid).await;
+
+    let (st_rev, rev_resp) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{orig_sid}/review"),
+            Some(json!({ "provider": "codex", "note": "C04 review branch check" })),
+        )
+        .await;
+    assert_eq!(st_rev, StatusCode::OK, "{rev_resp}");
+    let rev_sid = rev_resp["sessionId"]
+        .as_str()
+        .expect("review sessionId")
+        .to_string();
+    let rev_sess = wait_for_session_idle(&harness, &rev_sid).await;
+    let rev_wt = PathBuf::from(
+        rev_sess["worktreePath"]
+            .as_str()
+            .expect("review worktreePath"),
+    );
+    let rev_wt_branch = run_git_sync(&rev_wt, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    assert_eq!(
+        rev_sess["branch"].as_str(),
+        Some(rev_wt_branch.as_str()),
+        "review child branch must match child worktree HEAD: {rev_sess}"
+    );
+    assert_eq!(
+        rev_sess["baseBranch"].as_str(),
+        Some(orig_git_branch.as_str()),
+        "review child baseBranch must persist source branch: {rev_sess}"
+    );
+
+    let (st_ho, ho_resp) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{orig_sid}/handoff"),
+            Some(json!({ "provider": "codex", "note": "C04 handoff branch check" })),
+        )
+        .await;
+    assert_eq!(st_ho, StatusCode::OK, "{ho_resp}");
+    let ho_sid = ho_resp["sessionId"]
+        .as_str()
+        .expect("handoff sessionId")
+        .to_string();
+    let ho_sess = wait_for_session_idle(&harness, &ho_sid).await;
+    let ho_wt = PathBuf::from(
+        ho_sess["worktreePath"]
+            .as_str()
+            .expect("handoff worktreePath"),
+    );
+    let ho_wt_branch = run_git_sync(&ho_wt, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    assert_eq!(
+        ho_sess["branch"].as_str(),
+        Some(ho_wt_branch.as_str()),
+        "handoff child branch must match child worktree HEAD: {ho_sess}"
+    );
+    assert_eq!(
+        ho_sess["baseBranch"].as_str(),
+        Some(orig_git_branch.as_str()),
+        "handoff child baseBranch must persist source branch: {ho_sess}"
+    );
+
+    run_git_sync(&harness.repo_dir, &["checkout", "-b", "feat/live-switch"]);
+    let (st_sw_rev, sw_rev_resp) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{orig_sid}/review"),
+            Some(json!({ "provider": "codex", "note": "Review after live branch switch" })),
+        )
+        .await;
+    assert_eq!(st_sw_rev, StatusCode::OK, "{sw_rev_resp}");
+    let sw_rev_sid = sw_rev_resp["sessionId"]
+        .as_str()
+        .expect("switched review sessionId")
+        .to_string();
+    let sw_rev_sess = wait_for_session_idle(&harness, &sw_rev_sid).await;
+    let sw_rev_wt = PathBuf::from(
+        sw_rev_sess["worktreePath"]
+            .as_str()
+            .expect("switched review worktree"),
+    );
+    let sw_rev_wt_branch = run_git_sync(&sw_rev_wt, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    assert_eq!(
+        sw_rev_sess["branch"].as_str(),
+        Some(sw_rev_wt_branch.as_str())
+    );
+    assert_eq!(
+        sw_rev_sess["baseBranch"].as_str(),
+        Some("feat/live-switch"),
+        "review after live branch switch must target live HEAD: {sw_rev_sess}"
+    );
+
+    run_git_sync(
+        &harness.repo_dir,
+        &["branch", "-m", "feat/live-switch", "feat/renamed-live"],
+    );
+    let (st_rn_ho, rn_ho_resp) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{orig_sid}/handoff"),
+            Some(json!({ "provider": "codex", "note": "Handoff after live branch rename" })),
+        )
+        .await;
+    assert_eq!(st_rn_ho, StatusCode::OK, "{rn_ho_resp}");
+    let rn_ho_sid = rn_ho_resp["sessionId"]
+        .as_str()
+        .expect("renamed handoff sessionId")
+        .to_string();
+    let rn_ho_sess = wait_for_session_idle(&harness, &rn_ho_sid).await;
+    let rn_ho_wt = PathBuf::from(
+        rn_ho_sess["worktreePath"]
+            .as_str()
+            .expect("renamed handoff worktree"),
+    );
+    let rn_ho_wt_branch = run_git_sync(&rn_ho_wt, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    assert_eq!(
+        rn_ho_sess["branch"].as_str(),
+        Some(rn_ho_wt_branch.as_str())
+    );
+    assert_eq!(
+        rn_ho_sess["baseBranch"].as_str(),
+        Some("feat/renamed-live"),
+        "handoff after branch rename must target renamed live HEAD: {rn_ho_sess}"
+    );
+
+    let (st_det, det_created) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "role": "agent",
+                "cwd": detached_repo.to_string_lossy(),
+                "title": "C04 detached head",
+                "branch": "forged/detached"
+            })),
+        )
+        .await;
+    assert_eq!(st_det, StatusCode::CREATED, "{det_created}");
+    let det_sid = det_created["session"]["id"]
+        .as_str()
+        .expect("detached session id")
+        .to_string();
+    assert_eq!(
+        det_created["session"]["branch"].as_str(),
+        Some(detached_head_sha.as_str()),
+        "detached HEAD must preserve commit-SHA fallback: {det_created}"
+    );
+    assert!(det_created["session"]["baseBranch"].is_null());
+
+    let (st_det_turn, det_turn) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{det_sid}/messages"),
+            Some(json!({ "text": "C04 detached HEAD work" })),
+        )
+        .await;
+    assert_eq!(st_det_turn, StatusCode::OK, "{det_turn}");
+    let _ = wait_for_session_idle(&harness, &det_sid).await;
+
+    let (st_det_rev, det_rev_resp) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{det_sid}/review"),
+            Some(json!({ "provider": "codex", "note": "Detached HEAD review" })),
+        )
+        .await;
+    assert_eq!(st_det_rev, StatusCode::OK, "{det_rev_resp}");
+    let det_rev_sid = det_rev_resp["sessionId"]
+        .as_str()
+        .expect("detached review sessionId")
+        .to_string();
+    let det_rev_sess = wait_for_session_idle(&harness, &det_rev_sid).await;
+    let det_rev_wt = PathBuf::from(
+        det_rev_sess["worktreePath"]
+            .as_str()
+            .expect("detached review worktree"),
+    );
+    let det_rev_wt_branch = run_git_sync(&det_rev_wt, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    assert_eq!(
+        det_rev_sess["branch"].as_str(),
+        Some(det_rev_wt_branch.as_str())
+    );
+    assert_eq!(
+        det_rev_sess["baseBranch"].as_str(),
+        Some(detached_head_sha.as_str())
+    );
+
+    let (st_ng, ng_created) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "role": "agent",
+                "cwd": non_git_dir.to_string_lossy(),
+                "title": "C04 non-git",
+                "branch": "forged/non-git",
+                "baseBranch": "forged/non-git-base"
+            })),
+        )
+        .await;
+    assert_eq!(st_ng, StatusCode::CREATED, "{ng_created}");
+    let ng_sid = ng_created["session"]["id"]
+        .as_str()
+        .expect("non-git session id")
+        .to_string();
+    assert!(
+        ng_created["session"]["branch"].is_null(),
+        "non-git cwd must keep branch null even with forged input: {ng_created}"
+    );
+    assert!(ng_created["session"]["baseBranch"].is_null());
+
+    let (st_ng_turn, ng_turn) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{ng_sid}/messages"),
+            Some(json!({ "text": "C04 non-git work" })),
+        )
+        .await;
+    assert_eq!(st_ng_turn, StatusCode::OK, "{ng_turn}");
+    let _ = wait_for_session_idle(&harness, &ng_sid).await;
+
+    let (st_ng_rev, ng_rev_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{ng_sid}/review"),
+            Some(json!({ "provider": "codex" })),
+        )
+        .await;
+    assert_eq!(st_ng_rev, StatusCode::BAD_REQUEST, "{ng_rev_err}");
+    assert_eq!(ng_rev_err["error"]["code"], "review_unsupported");
+
+    let (st_ng_ho, ng_ho_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{ng_sid}/handoff"),
+            Some(json!({ "provider": "codex" })),
+        )
+        .await;
+    assert_eq!(st_ng_ho, StatusCode::BAD_REQUEST, "{ng_ho_err}");
+    assert_eq!(ng_ho_err["error"]["code"], "fork_unsupported");
+
+    harness.restart().await;
+
+    let (st_snap, snap) = harness.call(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st_snap, StatusCode::OK, "{snap}");
+    let runner_providers = snap["runner"]["providers"]
+        .as_array()
+        .expect("runner.providers array");
+    assert!(
+        !runner_providers.is_empty(),
+        "expected runner.providers in snapshot: {snap}"
+    );
+    let provider_ids: Vec<&str> = runner_providers
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    for expected_id in ["claude", "codex", "agy"] {
+        assert!(
+            provider_ids.contains(&expected_id),
+            "missing {expected_id} in runner.providers: {provider_ids:?}"
+        );
+    }
+    for prov in runner_providers {
+        assert_eq!(
+            prov["capabilities"]["fork"],
+            json!(false),
+            "UI fork capability must remain false: {prov}"
+        );
+    }
+    let sessions = snap["sessions"].as_array().expect("sessions array");
+    let find_sess = |id: &str| {
+        sessions
+            .iter()
+            .find(|s| s["id"] == id)
+            .unwrap_or_else(|| panic!("missing session {id} in snapshot"))
+    };
+
+    let orig_after = find_sess(&orig_sid);
+    assert_eq!(orig_after["branch"].as_str(), Some("feat/renamed-live"));
+    assert!(orig_after["baseBranch"].is_null());
+
+    let sw_rev_after = find_sess(&sw_rev_sid);
+    assert_eq!(
+        sw_rev_after["branch"].as_str(),
+        Some(sw_rev_wt_branch.as_str())
+    );
+    assert_eq!(
+        sw_rev_after["baseBranch"].as_str(),
+        Some("feat/live-switch")
+    );
+
+    let rn_ho_after = find_sess(&rn_ho_sid);
+    assert_eq!(
+        rn_ho_after["branch"].as_str(),
+        Some(rn_ho_wt_branch.as_str())
+    );
+    assert_eq!(
+        rn_ho_after["baseBranch"].as_str(),
+        Some("feat/renamed-live")
+    );
+
+    let rev_after = find_sess(&rev_sid);
+    assert_eq!(rev_after["branch"].as_str(), Some(rev_wt_branch.as_str()));
+    assert_eq!(
+        rev_after["baseBranch"].as_str(),
+        Some(orig_git_branch.as_str())
+    );
+
+    let ho_after = find_sess(&ho_sid);
+    assert_eq!(ho_after["branch"].as_str(), Some(ho_wt_branch.as_str()));
+    assert_eq!(
+        ho_after["baseBranch"].as_str(),
+        Some(orig_git_branch.as_str())
+    );
+
+    let det_after = find_sess(&det_sid);
+    assert_eq!(
+        det_after["branch"].as_str(),
+        Some(detached_head_sha.as_str())
+    );
+    assert!(det_after["baseBranch"].is_null());
+
+    let det_rev_after = find_sess(&det_rev_sid);
+    assert_eq!(
+        det_rev_after["branch"].as_str(),
+        Some(det_rev_wt_branch.as_str())
+    );
+    assert_eq!(
+        det_rev_after["baseBranch"].as_str(),
+        Some(detached_head_sha.as_str())
+    );
+
+    let ng_after = find_sess(&ng_sid);
+    assert!(ng_after["branch"].is_null());
+    assert!(ng_after["baseBranch"].is_null());
+
+    let (st_orig_detail, orig_detail) = harness
+        .call(
+            Method::GET,
+            &format!("/api/sessions/{orig_sid}/snapshot"),
+            None,
+        )
+        .await;
+    assert_eq!(st_orig_detail, StatusCode::OK, "{orig_detail}");
+    assert_eq!(
+        orig_detail["session"]["branch"].as_str(),
+        Some("feat/renamed-live")
+    );
+
     harness.shutdown().await;
 }

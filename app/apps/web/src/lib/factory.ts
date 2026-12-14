@@ -4,11 +4,13 @@ import type {
   FactoryStatus,
   GlobalStopSetting,
   ScorecardDays,
+  VisionResponse,
 } from "@codeden/contracts";
-import { type QueryClient, useQuery } from "@tanstack/react-query";
+import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useClient } from "./api";
 import { FactoryNotConnectedError } from "./api/factory-api";
 import { ApiRequestError } from "./api/http";
+import { latestVisionResponse } from "./vision-editor-state";
 
 /** Query keys of the factory views (§10.1); all start with `factory`. */
 export const factoryKeys = {
@@ -28,7 +30,8 @@ export function latestGlobalStopSetting(
   if (
     previous?.killSwitchRevision !== undefined &&
     (next.killSwitchRevision === undefined || previous.killSwitchRevision > next.killSwitchRevision)
-  ) return previous;
+  )
+    return previous;
   return next;
 }
 
@@ -158,11 +161,31 @@ export function useFactoryScorecard(projectId: string, days: ScorecardDays, enab
   });
 }
 
+const visionReadGenerations = new Map<string, number>();
+
+export function advanceProjectVisionGeneration(projectId: string): number {
+  const next = (visionReadGenerations.get(projectId) ?? 0) + 1;
+  visionReadGenerations.set(projectId, next);
+  return next;
+}
+
 export function useVision(projectId: string) {
   const client = useClient();
+  const queryClient = useQueryClient();
   return useQuery({
     queryKey: factoryKeys.vision(projectId),
-    queryFn: () => client.factory.vision(projectId),
+    queryFn: async ({ signal }) => {
+      const readGen = advanceProjectVisionGeneration(projectId);
+      const doc = await client.factory.vision(projectId, { signal });
+      const cached = queryClient.getQueryData<VisionResponse>(factoryKeys.vision(projectId));
+      if (visionReadGenerations.get(projectId) !== readGen && cached) {
+        return cached;
+      }
+      return cached ? latestVisionResponse(cached, doc) : doc;
+    },
+    structuralSharing: (previous, next) =>
+      latestVisionResponse(previous as VisionResponse | undefined, next as VisionResponse),
+    refetchOnReconnect: "always",
   });
 }
 

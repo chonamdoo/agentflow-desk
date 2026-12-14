@@ -57,6 +57,17 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="agentflow" android:host="approval" />
+                <data android:scheme="agentflow" android:host="bot" />
+                <data android:scheme="agentflow" android:host="session" />
+                <data android:scheme="agentflow" android:host="room" />
+                <data android:scheme="agentflow" android:host="notifications" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="afdesk-pair" android:host="v1" />
             </intent-filter>
         </activity>

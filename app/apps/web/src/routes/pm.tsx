@@ -21,6 +21,7 @@ import {
 } from "react";
 import { ReadOnlyBadge } from "@/components/orchestration/role-badge";
 import { RoleChat, roleDraftKey, useRoleSession } from "@/components/orchestration/role-chat";
+import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import { RequestHeading } from "@/components/request-example";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
@@ -33,14 +34,15 @@ import {
   applySuggestionDraftText,
   attachmentIdsOf,
   buildStarterIssueDraftPrompt,
-  starterIssueFailure,
   getStarterCopy,
   hasExistingDraftContent,
   resolveStarterIssueNoticeKind,
   type StarterIssueSendBlockReason,
   sameAttachmentIds,
+  starterIssueFailure,
 } from "@/lib/new-session-starters";
 import { isClientDisconnected } from "@/lib/offline-guard";
+import type { BlockedMaterialSend, MaterialDraftRef } from "@/lib/project-materials";
 import { useProject, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import {
@@ -197,7 +199,9 @@ function PmGitHubStarterIssues({
     matchesIssue(pendingChoice.issue)
       ? pendingChoice
       : null;
+  const queryScopeRef = useRef("");
   useLayoutEffect(() => {
+    queryScopeRef.current = `${project.id}:${String(shouldQuery)}`;
     return () => {
       reqSeqRef.current += 1;
     };
@@ -650,24 +654,41 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
   const session = useRoleSession("pm", projectId);
   const key = session?.id ?? roleDraftKey("pm", projectId);
   const epoch = useComposerDraftAuthEpoch();
+  const [selectedMaterialsByProject, setSelectedMaterialsByProject] = useState<
+    Record<string, MaterialDraftRef | null>
+  >({});
   const [blockedSend, setBlockedSend] = useState<PmBlockedIssueSend | null>(null);
+  const [blockedMaterialSend, setBlockedMaterialSend] = useState<BlockedMaterialSend | null>(null);
 
   const selectedIssue = useComposerStore((s) => getDraft(s, key).pmIssue ?? null);
+  const selectedMaterial = selectedMaterialsByProject[projectId] ?? null;
   const activeBlocked =
     blockedSend?.projectId === projectId && blockedSend.issue === selectedIssue
       ? blockedSend
       : null;
+  const activeMaterialBlocked =
+    blockedMaterialSend?.projectId === projectId ? blockedMaterialSend : null;
   const starterIssuesSupported =
     Boolean(client.starterIssues) && isCapabilityAvailable(capabilities, "sessions.starter_issues");
   const locked = useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal");
   const blocked = locked || !project || Boolean(project.archivedAt || project.killSwitch);
   const visit = useRef(0);
+  const visitScopeRef = useRef<readonly unknown[] | null>(null);
   useLayoutEffect(() => {
+    visitScopeRef.current = [
+      projectId,
+      key,
+      selectedIssue,
+      selectedMaterial,
+      blocked,
+      starterIssuesSupported,
+      epoch,
+    ];
     visit.current += 1;
     return () => {
       visit.current += 1;
     };
-  }, [projectId, key, selectedIssue, blocked, starterIssuesSupported, epoch]);
+  }, [projectId, key, selectedIssue, selectedMaterial, blocked, starterIssuesSupported, epoch]);
 
   const setProjectIssue = useCallback(
     (issue: StarterIssueDraftRef | null) => {
@@ -677,13 +698,25 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
     [key, projectId],
   );
 
+  const setProjectMaterial = useCallback(
+    (material: MaterialDraftRef | null) => {
+      setSelectedMaterialsByProject((prev) => ({ ...prev, [projectId]: material }));
+      setBlockedMaterialSend((prev) => (prev?.projectId === projectId ? null : prev));
+    },
+    [projectId],
+  );
+
   const handleSendSuccess = useCallback(
     (sentProjectId: string | null) => {
       if (!sentProjectId) return;
       if (selectedIssue) clearDeliveredIssue(key, selectedIssue);
+      setSelectedMaterialsByProject((prev) =>
+        prev[sentProjectId] == null ? prev : { ...prev, [sentProjectId]: null },
+      );
       setBlockedSend((prev) =>
         prev?.projectId === sentProjectId && prev.issue === selectedIssue ? null : prev,
       );
+      setBlockedMaterialSend((prev) => (prev?.projectId === sentProjectId ? null : prev));
     },
     [key, selectedIssue],
   );
@@ -691,53 +724,80 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
   const beforeSend = useCallback(async (): Promise<boolean> => {
     const capturedProjectId = projectId;
     const capturedIssue = selectedIssue;
+    const capturedMaterial = selectedMaterial;
     const generation = visit.current;
     if (blocked || !draftActionAllowed(epoch)) return false;
-    if (!capturedIssue) return true;
-    if (
-      isClientDisconnected() ||
-      (typeof navigator !== "undefined" && navigator.onLine === false)
-    ) {
-      setBlockedSend({ projectId: capturedProjectId, reason: "offline", issue: capturedIssue });
-      return false;
-    }
-    if (!starterIssuesSupported || !client.starterIssues) {
-      setBlockedSend({ projectId: capturedProjectId, reason: "unsupported", issue: capturedIssue });
-      return false;
-    }
-    try {
-      const reval = await client.starterIssues.revalidate(capturedProjectId, capturedIssue.number, {
-        repo: capturedIssue.repo,
-        forSend: true,
-      });
-      if (generation !== visit.current || !draftActionAllowed(epoch)) {
+    if (!capturedIssue && !capturedMaterial) return true;
+    if (capturedIssue) {
+      if (
+        isClientDisconnected() ||
+        (typeof navigator !== "undefined" && navigator.onLine === false)
+      ) {
+        setBlockedSend({ projectId: capturedProjectId, reason: "offline", issue: capturedIssue });
         return false;
       }
-      const reason = starterIssueFailure(capturedIssue, reval);
-      if (reason) {
+      if (!starterIssuesSupported || !client.starterIssues) {
         setBlockedSend({
           projectId: capturedProjectId,
-          reason,
+          reason: "unsupported",
           issue: capturedIssue,
         });
         return false;
       }
-      setBlockedSend((prev) => (prev?.projectId === capturedProjectId ? null : prev));
-      return true;
-    } catch (error) {
-      if (generation !== visit.current || !draftActionAllowed(epoch)) {
+      try {
+        const reval = await client.starterIssues.revalidate(
+          capturedProjectId,
+          capturedIssue.number,
+          {
+            repo: capturedIssue.repo,
+            forSend: true,
+          },
+        );
+        if (generation !== visit.current || !draftActionAllowed(epoch)) {
+          return false;
+        }
+        const reason = starterIssueFailure(capturedIssue, reval);
+        if (reason) {
+          setBlockedSend({
+            projectId: capturedProjectId,
+            reason,
+            issue: capturedIssue,
+          });
+          return false;
+        }
+        setBlockedSend((prev) => (prev?.projectId === capturedProjectId ? null : prev));
+      } catch (error) {
+        if (generation !== visit.current || !draftActionAllowed(epoch)) {
+          return false;
+        }
+        let reason: StarterIssueSendBlockReason = "request_failed";
+        if (error instanceof ApiRequestError) {
+          if (error.status === 403) reason = "permission_denied";
+          else if (isUnsupportedStarterIssuesError(error)) reason = "unsupported";
+          else if (error.status === 0) reason = "offline";
+        }
+        setBlockedSend({ projectId: capturedProjectId, reason, issue: capturedIssue });
         return false;
       }
-      let reason: StarterIssueSendBlockReason = "request_failed";
-      if (error instanceof ApiRequestError) {
-        if (error.status === 403) reason = "permission_denied";
-        else if (isUnsupportedStarterIssuesError(error)) reason = "unsupported";
-        else if (error.status === 0) reason = "offline";
-      }
-      setBlockedSend({ projectId: capturedProjectId, reason, issue: capturedIssue });
+    }
+    if (capturedMaterial) {
+      setBlockedMaterialSend({
+        projectId: capturedProjectId,
+        reason: "route_unsupported",
+        material: capturedMaterial,
+      });
       return false;
     }
-  }, [blocked, client.starterIssues, projectId, selectedIssue, starterIssuesSupported, epoch]);
+    return true;
+  }, [
+    blocked,
+    client.starterIssues,
+    epoch,
+    projectId,
+    selectedIssue,
+    selectedMaterial,
+    starterIssuesSupported,
+  ]);
 
   if (!project) return null;
 
@@ -763,7 +823,7 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
   ];
 
   const pinnedBanner =
-    activeBlocked || selectedIssue ? (
+    activeBlocked || selectedIssue || activeMaterialBlocked || selectedMaterial ? (
       <div className="flex flex-col divide-y divide-[var(--line)]">
         {activeBlocked ? (
           <div
@@ -809,6 +869,13 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
             </button>
           </div>
         ) : null}
+        <MaterialDraftBanner
+          lang={lang}
+          material={selectedMaterial}
+          blocked={activeMaterialBlocked}
+          onUnlink={() => setProjectMaterial(null)}
+          testIdPrefix="pm-material"
+        />
       </div>
     ) : null;
 
@@ -818,7 +885,7 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
       projectId={projectId}
       hideHeader={embedded}
       pinnedBanner={pinnedBanner}
-      beforeSend={selectedIssue ? beforeSend : undefined}
+      beforeSend={selectedIssue || selectedMaterial ? beforeSend : undefined}
       onSendSuccess={handleSendSuccess}
       empty={(draftKey, isComposing) => (
         <div className="my-auto w-full shrink-0 px-4 py-2 sm:p-6">
@@ -853,6 +920,15 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
               isComposing={isComposing}
               selectedIssueRef={selectedIssue}
               onSelectIssueRef={setProjectIssue}
+            />
+            <ProjectMaterialsPanel
+              project={project}
+              draftKey={draftKey || roleDraftKey("pm", projectId)}
+              lang={lang}
+              isComposing={isComposing}
+              selectedMaterial={selectedMaterial}
+              onSelectMaterial={setProjectMaterial}
+              testIdPrefix="pm-materials"
             />
             <SuggestionGrid
               draftKey={draftKey}

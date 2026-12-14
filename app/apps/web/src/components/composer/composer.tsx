@@ -1,6 +1,7 @@
 import {
   isEverydaySession,
   isSideChatSession,
+  type MaterialRef,
   type Session,
   type UserInputInit,
 } from "@codeden/contracts";
@@ -29,6 +30,7 @@ import { toast } from "sonner";
 import {
   formatHomeProjectRequestError,
   type HomeProjectInterceptDecision,
+  wasHomeProjectErrorShownInline,
 } from "@/components/orchestration/home-project-request-controller";
 import { Button } from "@/components/ui/button";
 import { type SendMode, useClient } from "@/lib/api";
@@ -353,10 +355,13 @@ export function SessionComposer({
   onMessageSent,
   beforeSend,
   onSendSuccess,
+  onSendError,
+  materialRef,
   checkInterceptSend,
   onInterceptBlocked,
   onInterceptSend,
   interceptSending = false,
+  deferClearOnIntercept = false,
 }: {
   session: Session;
   running: boolean;
@@ -368,10 +373,13 @@ export function SessionComposer({
   onMessageSent?: () => void;
   beforeSend?: (input: UserInputInit) => Promise<boolean>;
   onSendSuccess?: (projectId: string | null) => void;
+  onSendError?: (error: unknown) => void;
+  materialRef?: MaterialRef | null;
   checkInterceptSend?: (input: UserInputInit) => HomeProjectInterceptDecision;
   onInterceptBlocked?: (targetLabel: string, content: string, message: string) => void;
   onInterceptSend?: (input: UserInputInit) => Promise<unknown>;
   interceptSending?: boolean;
+  deferClearOnIntercept?: boolean;
 }) {
   const client = useClient();
   const { lang, t } = useI18n();
@@ -412,6 +420,8 @@ export function SessionComposer({
   activeSessionIdRef.current = session.id;
   const activeProjectIdRef = useRef(session.projectId);
   activeProjectIdRef.current = session.projectId;
+  const onSendErrorRef = useRef(onSendError);
+  onSendErrorRef.current = onSendError;
   const inFlightSendSessionsRef = useRef<Set<string>>(new Set());
   const inFlightStopSessionsRef = useRef<Set<string>>(new Set());
   const provider = providers.find((p) => p.id === session.provider);
@@ -432,6 +442,7 @@ export function SessionComposer({
       sendMode,
       input,
       targetSession,
+      attachedMaterialRef,
     }: {
       sendMode: SendMode;
       input: UserInputInit;
@@ -441,22 +452,45 @@ export function SessionComposer({
       targetSession: Session;
       epoch: number;
       submittedDraft: Draft;
+      attachedMaterialRef?: MaterialRef | null;
+      deferClear: boolean;
     }) => {
       if (!draftActionAllowed(epoch) || isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return sendToSession(client, targetSession, input, sendMode);
+      return sendToSession(
+        client,
+        targetSession,
+        input,
+        sendMode,
+        attachedMaterialRef ? { materialRef: attachedMaterialRef } : undefined,
+      );
     },
-    onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch }) =>
-      clearSubmittedDraft(targetSessionId, submittedDraft, epoch),
-    onSuccess: (_d, { sendMode, targetProjectId, delivered, epoch }) => {
+    onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch, deferClear }) =>
+      deferClear ? undefined : clearSubmittedDraft(targetSessionId, submittedDraft, epoch),
+    onSuccess: (
+      _d,
+      {
+        sendMode,
+        targetProjectId,
+        sessionId: targetSessionId,
+        submittedDraft,
+        delivered,
+        epoch,
+        deferClear,
+      },
+    ) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
+      if (deferClear) {
+        clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
+      }
       if (sendMode === "steer") toast(t("composer.sentToRunningTurn"));
       delivered?.(targetProjectId);
     },
-    onError: (e, { epoch }, restore) => {
+    onError: (e, { epoch, deferClear }, restore) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
-      restore?.(e);
+      if (!deferClear) restore?.(e);
+      onSendErrorRef.current?.(e);
       toast.error(t("role.sendError"), { description: e.message });
     },
     onSettled: (_d, _e, { sessionId: targetSessionId }) => {
@@ -478,6 +512,7 @@ export function SessionComposer({
       delivered: typeof onSendSuccess;
       epoch: number;
       submittedDraft: Draft;
+      deferClear: boolean;
     }) => {
       if (!draftActionAllowed(epoch) || isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
@@ -487,16 +522,25 @@ export function SessionComposer({
         return result;
       });
     },
-    onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch }) =>
-      clearSubmittedDraft(targetSessionId, submittedDraft, epoch),
-    onSuccess: (_d, { targetProjectId, delivered, epoch }) => {
+    onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch, deferClear }) =>
+      deferClear ? undefined : clearSubmittedDraft(targetSessionId, submittedDraft, epoch),
+    onSuccess: (
+      _d,
+      { targetProjectId, sessionId: targetSessionId, submittedDraft, delivered, epoch, deferClear },
+    ) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
+      if (deferClear) {
+        clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
+      }
       delivered?.(targetProjectId);
     },
-    onError: (e, { epoch }, restore) => {
+    onError: (e, { epoch, deferClear }, restore) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
-      restore?.(e);
-      toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
+      if (!deferClear) restore?.(e);
+      onSendErrorRef.current?.(e);
+      if (!wasHomeProjectErrorShownInline(e)) {
+        toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
+      }
     },
     onSettled: (_d, _e, { sessionId: targetSessionId }) => {
       inFlightSendSessionsRef.current.delete(targetSessionId);
@@ -630,6 +674,7 @@ export function SessionComposer({
         delivered: onSendSuccess,
         epoch,
         submittedDraft,
+        deferClear: deferClearOnIntercept,
       });
       return;
     }
@@ -643,6 +688,8 @@ export function SessionComposer({
       targetSession,
       epoch,
       submittedDraft,
+      attachedMaterialRef: materialRef ?? null,
+      deferClear: Boolean(materialRef),
     });
   };
 

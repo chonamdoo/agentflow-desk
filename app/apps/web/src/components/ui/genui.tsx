@@ -1319,18 +1319,31 @@ function GenUiToggleGroupRenderer({
   readOnly = false,
   onToggle,
   onA2UiAction,
+  toggleStates,
+  toggleDisabled = false,
+  togglePendingItemId = null,
+  toggleStatusNote,
+  toggleError,
+  toggleMeta,
 }: {
   block: GenUiToggleGroupBlock;
   locale: "ko" | "en";
   readOnly?: boolean;
   onToggle?: (toggleId: string, enabled: boolean, blockId?: string) => void;
   onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
+  toggleStates?: Readonly<Record<string, boolean>>;
+  toggleDisabled?: boolean;
+  togglePendingItemId?: string | null;
+  toggleStatusNote?: string;
+  toggleError?: { readonly code?: string; readonly message: string } | null;
+  toggleMeta?: { readonly isRunDoneTruth: false; readonly createsApproval: false };
 }) {
   const items = resolveToggleItems(block);
   const resolvedBlockId = block.id ?? block.blockId;
-  const [states, setStates] = React.useState<Record<string, boolean>>(() =>
+  const [localStates, setLocalStates] = React.useState<Record<string, boolean>>(() =>
     Object.fromEntries(items.map((item) => [item.id, item.enabled])),
   );
+  const states = toggleStates ?? localStates;
   const [dataModel, setDataModel] = React.useState<Record<string, unknown>>(() => ({
     ...(block.a2uiDataModel ?? {}),
   }));
@@ -1340,7 +1353,12 @@ function GenUiToggleGroupRenderer({
   const liveSubtitleKeys = uniqueKeys(liveSubtitles);
 
   return (
-    <div data-slot="genui-toggle-group">
+    <div
+      data-slot="genui-toggle-group"
+      data-block-id={resolvedBlockId}
+      data-is-run-done-truth={toggleMeta ? String(toggleMeta.isRunDoneTruth) : undefined}
+      data-creates-approval={toggleMeta ? String(toggleMeta.createsApproval) : undefined}
+    >
       {liveTitle && (
         <div className="mb-1.5 flex items-center gap-[var(--s2u)]">
           <span className="flex-1 t-ui text-fg">{liveTitle}</span>
@@ -1364,20 +1382,24 @@ function GenUiToggleGroupRenderer({
       {items.map((item) => {
         const checked = states[item.id] ?? item.enabled;
         const detailText = item.detail ?? item.schedule;
+        const itemDisabled = readOnly || toggleDisabled || togglePendingItemId === item.id;
         return (
           <div key={item.id} className="genui-toggle-row">
-            <span className="grid min-w-0 flex-1 gap-0.5">
+            <span className="grid min-w-0 flex-1 gap-[var(--s0_5u)]">
               <span className="t-2xs text-fg">{item.label}</span>
               {detailText && <span className="t-3xs text-fg4">{detailText}</span>}
             </span>
             <Switch
               size="sm"
-              disabled={readOnly}
+              disabled={itemDisabled}
               checked={checked}
               aria-label={item.label}
+              data-checklist-item-id={item.id}
               onCheckedChange={(next) => {
-                if (readOnly) return;
-                setStates((prev) => ({ ...prev, [item.id]: next }));
+                if (itemDisabled) return;
+                if (!toggleStates) {
+                  setLocalStates((prev) => ({ ...prev, [item.id]: next }));
+                }
                 const nextModel = item.bindingPath
                   ? setJsonPointer(dataModel, item.bindingPath, next)
                   : dataModel;
@@ -1398,6 +1420,24 @@ function GenUiToggleGroupRenderer({
           </div>
         );
       })}
+      {toggleStatusNote && (
+        <p
+          data-testid="bot-checklist-non-truth-note"
+          className="mt-[var(--s2u)] border-t border-[var(--line)] pt-[var(--s1_5u)] t-3xs text-fg4"
+        >
+          {toggleStatusNote}
+        </p>
+      )}
+      {toggleError && (
+        <p
+          role="alert"
+          data-testid="bot-checklist-error"
+          data-error-code={toggleError.code}
+          className="mt-[var(--s1_5u)] t-3xs text-failed"
+        >
+          {toggleError.message}
+        </p>
+      )}
     </div>
   );
 }
@@ -1423,6 +1463,12 @@ export interface GenUiSurfaceProps
   }) => void;
   onToggle?: (toggleId: string, enabled: boolean, blockId?: string) => void;
   onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
+  toggleStates?: Readonly<Record<string, boolean>>;
+  toggleDisabled?: boolean;
+  togglePendingItemId?: string | null;
+  toggleStatusNote?: string;
+  toggleError?: { readonly code?: string; readonly message: string } | null;
+  toggleMeta?: { readonly isRunDoneTruth: false; readonly createsApproval: false };
 }
 
 export function GenUiSurface({
@@ -1441,6 +1487,12 @@ export function GenUiSurface({
   onConfirmChoice,
   onToggle,
   onA2UiAction,
+  toggleStates,
+  toggleDisabled,
+  togglePendingItemId,
+  toggleStatusNote,
+  toggleError,
+  toggleMeta,
   ...props
 }: GenUiSurfaceProps) {
   if (!isAllowedBlock(block)) {
@@ -1515,6 +1567,12 @@ export function GenUiSurface({
           readOnly={readOnly}
           onToggle={onToggle}
           onA2UiAction={onA2UiAction}
+          toggleStates={toggleStates}
+          toggleDisabled={toggleDisabled}
+          togglePendingItemId={togglePendingItemId}
+          toggleStatusNote={toggleStatusNote}
+          toggleError={toggleError}
+          toggleMeta={toggleMeta}
         />
       )}
     </GenUiFrame>

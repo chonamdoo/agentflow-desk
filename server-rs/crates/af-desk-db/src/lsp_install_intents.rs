@@ -155,4 +155,23 @@ impl DeskDb {
             })
         })
     }
+
+    pub fn get_lsp_install_intent(
+        &self,
+        approval_id: &str,
+    ) -> Result<Option<StoredLspInstallIntent>, DbError> {
+        let key = format!("{LSP_INSTALL_INTENT_KEY_PREFIX}{approval_id}");
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+                    params![&key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(raw
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<StoredLspInstallIntent>(json).ok()))
+        })
+    }
 }

@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import {
   Activity,
+  Calendar,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -25,7 +26,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
 import type { BotApiSummaryRow } from "@/components/bots/bots-api";
-import { SectionLabel } from "@/components/common/bits";
+import { Hotkey, SectionLabel } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
 import { DsContextMenu, type DsContextMenuEntry } from "@/components/ui/context-menu";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -43,6 +44,7 @@ import { Logo } from "../logo";
 import { NavRow, rowBase } from "./nav-row";
 import { SortableProjectGroup } from "./project-list";
 import { SidebarFooter } from "./sidebar-footer";
+import { SidebarUpdateNotice } from "./sidebar-update-notice";
 
 const SIDEBAR_BOTS_QUERY_KEY = ["shell", "sidebar-bots"] as const;
 const NON_ACTIONABLE_INBOX_KINDS = new Set(["message", "automation_result"]);
@@ -363,11 +365,16 @@ export function Sidebar({
         </button>
         <input
           type="search"
+          data-testid="sidebar-filter-input"
           className="h-[var(--sz-control-lg)] min-w-0 flex-1 bg-transparent pr-[var(--s2u)] text-[length:var(--t-ui)] outline-none"
           aria-label={t("nav.filterProjects")}
           placeholder={t("nav.filterProjects")}
           value={filter}
           onChange={(event) => setFilter(event.target.value)}
+        />
+        <Hotkey
+          keys={formatCombo(shortcut("filterSidebar").combo)}
+          className="mr-[var(--s2_5u)] shrink-0"
         />
       </div>
       <nav className="flex flex-col px-2.5 pt-3" data-testid="sidebar-tree-root">
@@ -400,6 +407,13 @@ export function Sidebar({
             data-testid="sidebar-workflows"
           />
           <span className="min-w-0 flex-1 truncate font-medium">작업 흐름</span>
+        </NavRow>
+        <NavRow href="/schedules" link={{ to: "/schedules" }}>
+          <Calendar
+            className="size-4 shrink-0 text-muted-foreground"
+            data-testid="sidebar-schedules"
+          />
+          <span className="min-w-0 flex-1 truncate font-medium">{t("nav.schedules")}</span>
         </NavRow>
         <NavRow href="/health-studio" link={{ to: "/health-studio" }}>
           <Activity
@@ -633,6 +647,8 @@ export function Sidebar({
           </section>
         </div>
       </ScrollArea>
+
+      <SidebarUpdateNotice />
 
       <div className="flex flex-col gap-[var(--s0_5u)] border-t border-[var(--line,var(--sidebar-border))] px-[var(--s3u)] py-[var(--s2u)]">
         <NavRow

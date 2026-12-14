@@ -3,15 +3,25 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { create } from "zustand";
 import { useClient } from "@/lib/api";
+import { isStrictSemver, useUpdateNoticeStore } from "@/lib/web-update-policy";
 
 export const updatesKey = ["updates"] as const;
 
-/** The update check and self-update state; pushed live over the WebSocket (`update` messages). */
 export function useUpdates() {
   const client = useClient();
   return useQuery({
     queryKey: updatesKey,
-    queryFn: () => client.getUpdates(),
+    queryFn: async () => {
+      const next = await client.getUpdates();
+      if (!next.error && next.latest !== null && isStrictSemver(next.latest)) {
+        useUpdateNoticeStore.getState().recordSuccess({
+          latest: next.latest,
+          checkedAt: next.checkedAt,
+          serverVersion: next.current,
+        });
+      }
+      return next;
+    },
     staleTime: 6 * 3600_000,
     refetchInterval: 6 * 3600_000,
     retry: false,
@@ -113,6 +123,14 @@ export function updateDismissed(version: string): boolean {
 export function dismissUpdate(version: string): void {
   try {
     localStorage.setItem(DISMISSED_KEY, version);
+  } catch (error) {
+    console.debug("localStorage unavailable", error);
+  }
+}
+
+export function clearDismissedUpdate(): void {
+  try {
+    localStorage.removeItem(DISMISSED_KEY);
   } catch (error) {
     console.debug("localStorage unavailable", error);
   }

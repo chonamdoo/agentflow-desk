@@ -11,11 +11,12 @@ use af_desk_db::bot_skill_health::{
 };
 use af_desk_db::history_paging::{parse_decimal_cursor, parse_history_page_limit};
 use af_desk_db::rooms::attach_room_workspace_fields;
-use af_desk_db::write::{new_uuid, now_millis, write_json_atomic};
+use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::write_bots::{
     AppendMemoryNoteInput, ApproveMemoryProposalInput, ConsumeBotApprovalInput,
     CreateBotApprovalBoundInput, PinBotSkillInput, ProposeBotToolInput, ProposeMemoryNoteInput,
-    RecordToolReceiptInput, UpdateMemoryNoteInput,
+    RecordToolReceiptInput, UpdateMemoryNoteInput, compute_bot_page_hashes_from_stored_bundle,
+    legacy_bot_page_metadata_sha256, validate_stored_bot_page_bundle_for_legacy_upgrade,
 };
 use af_redact::{
     SecretVerdict, inspect_chat_markdown_for_persistence, redact_sensitive_text_untruncated,
@@ -2628,6 +2629,18 @@ async fn handle_rooms_route(
     let room_id = rid.to_string();
     match action {
         "messages" => {
+            if let Some(resp) = crate::conversation_recall::maybe_reject_room_quote_promotion(
+                ctx.db,
+                ctx.actor,
+                &room_id,
+                &body,
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+            .await
+            {
+                return Some(resp);
+            }
             let mut body = body;
             let Some(sender) = room_sender(ctx, &room_id) else {
                 return Some(ctx.err(
@@ -2644,6 +2657,46 @@ async fn handle_rooms_route(
                     "room_sender_changed",
                     "Room sender changed",
                 ));
+            }
+            let guard_ctx = ctx.as_material_guard();
+            let deep_drill = body
+                .get("deepDrill")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let reply_target_bot_id = body
+                .get("replyTarget")
+                .and_then(Value::as_object)
+                .filter(|rt| rt.get("mode").and_then(Value::as_str) == Some("bot"))
+                .and_then(|rt| rt.get("botId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let explicit_target_bot_id = body
+                .get("handoffToBotId")
+                .or_else(|| body.get("toBotId"))
+                .or_else(|| body.get("targetBotId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let body_project_id = body
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
+                &guard_ctx,
+                &body,
+                crate::project_materials::MaterialSendTarget::RoomMessage {
+                    room_id: &room_id,
+                    reply_target_bot_id,
+                    explicit_target_bot_id,
+                    deep_drill,
+                    body_project_id,
+                },
+            )
+            .await
+            {
+                return Some(*resp);
             }
             let key =
                 match af_desk_db::rooms::RoomSendKey::from_request(&sender.principal, &mut body) {
@@ -5246,6 +5299,25 @@ async fn handle_bot_subroute(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let guard_ctx = ctx.as_material_guard();
+            let body_project_id = raw_body
+                .get("projectId")
+                .or_else(|| raw_body.get("linkedProjectId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
+                &guard_ctx,
+                &raw_body,
+                crate::project_materials::MaterialSendTarget::BotMessage {
+                    bot_id: &bot_id,
+                    body_project_id,
+                },
+            )
+            .await
+            {
+                return Some(*resp);
+            }
             let data_dir_for_att = ctx.data_dir.to_path_buf();
             let bid_lookup = bot_id.clone();
             let canonical_bid = match run_db(ctx.db, move |db| {
@@ -5490,36 +5562,111 @@ async fn handle_bot_subroute(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let body_for_bundle = body.clone();
-            let res = run_db(ctx.db, move |db| db.upsert_bot_page(&bot_id, &body)).await;
+            let bid_prepare = bot_id.clone();
+            let prepared = match run_db(ctx.db, move |db| {
+                db.prepare_bot_page_upsert(&bid_prepare, &body)
+            })
+            .await
+            {
+                Ok(p) => p,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            let rel = format!("pages/{}/bundle.json", prepared.page_id);
+            let bundle_path = match resolve_contained_path(ctx.data_dir, &rel) {
+                Ok(p) => p,
+                Err((code, msg)) => {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        code,
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
+            let Some(bundle_dir) = bundle_path.parent() else {
+                return Some(json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "page_bundle_write_failed",
+                    "Invalid page bundle target directory",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
+            if bundle_path.is_dir() {
+                return Some(json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "page_bundle_write_failed",
+                    "Page bundle target path is a directory",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            if let Err(err) = fs::create_dir_all(bundle_dir) {
+                return Some(json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "page_bundle_write_failed",
+                    &format!("Failed to prepare page bundle directory: {err}"),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            let tmp_path = bundle_dir.join(format!(".bundle.{}.tmp", new_uuid()));
+            let stage_result = (|| -> std::io::Result<()> {
+                use std::io::Write;
+                let mut file = fs::File::create_new(&tmp_path)?;
+                file.write_all(&prepared.bundle_bytes)?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            if let Err(err) = stage_result {
+                let _ = fs::remove_file(&tmp_path);
+                return Some(json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "page_bundle_write_failed",
+                    &format!("Failed to write page bundle: {err}"),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            let tmp_for_publish = tmp_path.clone();
+            let bundle_for_publish = bundle_path.clone();
+            let res = run_db(ctx.db, move |db| {
+                db.commit_bot_page_upsert_with_publish(&prepared, move || {
+                    fs::rename(&tmp_for_publish, &bundle_for_publish)?;
+                    Ok(())
+                })
+            })
+            .await;
             return Some(match res {
                 Ok(v) => {
-                    if let Some(pid) = v.get("pageId").and_then(Value::as_str) {
-                        if let Some(exp_ms) = v.get("expiresAt").and_then(Value::as_i64) {
-                            let anchor_wall = v
-                                .get("updatedAt")
-                                .and_then(Value::as_i64)
-                                .unwrap_or_else(now_millis);
-                            ctx.state
-                                .record_page_expiry_anchor(pid, anchor_wall, exp_ms);
-                        }
-                        let rel = format!("pages/{pid}/bundle.json");
-                        let _ = fs::create_dir_all(ctx.data_dir.join("pages"));
-                        if let Ok(bundle_path) = resolve_contained_path(ctx.data_dir, &rel) {
-                            let bundle = json!({
-                                "pageId": pid,
-                                "title": v.get("title").cloned().unwrap_or(Value::Null),
-                                "sourceKind": v.get("sourceKind").cloned().unwrap_or(Value::Null),
-                                "content": body_for_bundle.get("content").cloned().unwrap_or(Value::Null),
-                                "blocks": body_for_bundle.get("blocks").cloned().unwrap_or_else(|| json!([])),
-                                "cspHeader": "default-src 'none'; sandbox"
-                            });
-                            let _ = write_json_atomic(&bundle_path, &bundle);
-                        }
+                    if let Some(pid) = v.get("pageId").and_then(Value::as_str)
+                        && let Some(exp_ms) = v.get("expiresAt").and_then(Value::as_i64)
+                    {
+                        let anchor_wall = v
+                            .get("updatedAt")
+                            .and_then(Value::as_i64)
+                            .unwrap_or_else(now_millis);
+                        ctx.state
+                            .record_page_expiry_anchor(pid, anchor_wall, exp_ms);
                     }
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp)
                 }
-                Err(err) => db_error_response(err, &b1),
+                Err(af_desk_db::DbError::Io(err)) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "page_bundle_write_failed",
+                        &format!("Failed to publish page bundle: {err}"),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
+                Err(err) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    db_error_response(err, &b1)
+                }
             });
         }
     }
@@ -5570,24 +5717,131 @@ async fn handle_bot_subroute(
                 ));
             }
             let bundle_rel = page.get("bundlePath").and_then(Value::as_str).unwrap_or("");
-            let disk_bundle = if !bundle_rel.is_empty() {
-                let candidate_rel = format!("{bundle_rel}/bundle.json");
-                resolve_contained_path(ctx.data_dir, &candidate_rel)
-                    .ok()
-                    .and_then(|p| fs::read_to_string(p).ok())
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            } else {
-                None
+            if bundle_rel.is_empty() {
+                return Some(json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "page_bundle_missing",
+                    "Page bundle path is missing",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            let candidate_rel = format!("{bundle_rel}/bundle.json");
+            let bundle_path = match resolve_contained_path(ctx.data_dir, &candidate_rel) {
+                Ok(p) => p,
+                Err(_) => {
+                    return Some(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "page_bundle_missing",
+                        "Page bundle path is outside data directory",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
             };
-            let bundle = disk_bundle.unwrap_or_else(|| {
-                json!({
-                    "pageId": page.get("pageId").cloned().unwrap_or(Value::Null),
-                    "title": page.get("title").cloned().unwrap_or(Value::Null),
-                    "sourceKind": page.get("sourceKind").cloned().unwrap_or(Value::Null),
-                    "compiledSha256": page.get("compiledSha256").cloned().unwrap_or(Value::Null),
-                    "cspHeader": "default-src 'none'; sandbox"
+            let raw_bytes = match fs::read(&bundle_path) {
+                Ok(b) => b,
+                Err(_) => {
+                    return Some(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "page_bundle_missing",
+                        "Persisted page bundle file is missing",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
+            let expected_sha = page
+                .get("compiledSha256")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let observed_sha = sha256_lower_hex(&raw_bytes);
+            let bundle = match serde_json::from_slice::<Value>(&raw_bytes) {
+                Ok(v) if v.is_object() => v,
+                _ => {
+                    return Some(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "page_bundle_corrupt",
+                        "Persisted page bundle is not valid JSON",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
+            let page = if !expected_sha.is_empty() && observed_sha == expected_sha {
+                if bundle.get("pageId") != page.get("pageId")
+                    || bundle.get("title") != page.get("title")
+                    || bundle.get("sourceKind") != page.get("sourceKind")
+                {
+                    return Some(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "page_bundle_integrity_mismatch",
+                        "Persisted page bundle metadata does not match database record",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                page
+            } else {
+                let is_v1 = page.get("compilerVersion").and_then(Value::as_str) == Some("v1");
+                let page_bot_id = page.get("botId").and_then(Value::as_str).unwrap_or("");
+                let page_pid = page.get("pageId").and_then(Value::as_str).unwrap_or("");
+                let page_title = page.get("title").and_then(Value::as_str).unwrap_or("");
+                let page_kind = page.get("sourceKind").and_then(Value::as_str).unwrap_or("");
+                let legacy_sha =
+                    legacy_bot_page_metadata_sha256(page_bot_id, page_pid, page_title, page_kind);
+                let is_legacy_meta_row = is_v1
+                    && expected_sha == legacy_sha
+                    && page.get("sourceSha256").and_then(Value::as_str)
+                        == Some(legacy_sha.as_str())
+                    && page.get("dataSnapshotSha256").and_then(Value::as_str)
+                        == Some(legacy_sha.as_str())
+                    && page.get("assetsSha256").and_then(Value::as_str)
+                        == Some(legacy_sha.as_str())
+                    && page.get("styleSha256").and_then(Value::as_str) == Some(legacy_sha.as_str());
+                if !is_legacy_meta_row
+                    || !validate_stored_bot_page_bundle_for_legacy_upgrade(
+                        &bundle, page_pid, page_title, page_kind,
+                    )
+                {
+                    return Some(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "page_bundle_integrity_mismatch",
+                        "Persisted page bundle digest does not match metadata",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                let upgraded_hashes =
+                    compute_bot_page_hashes_from_stored_bundle(&raw_bytes, &bundle, None);
+                let bid_up = page_bot_id.to_string();
+                let pid_up = page_pid.to_string();
+                let upgraded_page = match run_db(ctx.db, move |db| {
+                    db.backfill_legacy_bot_page_hashes(
+                        &bid_up,
+                        &pid_up,
+                        &legacy_sha,
+                        &upgraded_hashes,
+                    )
                 })
-            });
+                .await
+                {
+                    Ok(p) => p,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
+                if upgraded_page.get("compiledSha256").and_then(Value::as_str)
+                    != Some(observed_sha.as_str())
+                {
+                    return Some(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "page_bundle_integrity_mismatch",
+                        "Persisted page bundle changed during legacy hash upgrade",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                upgraded_page
+            };
             return Some(with_sandboxed_artifact_headers(json_response_opts(
                 StatusCode::OK,
                 &json!({ "page": page, "bundle": bundle }),
@@ -5603,7 +5857,10 @@ async fn handle_bot_subroute(
             let pid = page_id.to_string();
             let res = run_db(ctx.db, move |db| db.revoke_bot_page(&bot_id, &pid)).await;
             return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Ok(v) => {
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -6539,6 +6796,18 @@ async fn handle_bot_subroute(
             }
             Err(err) => db_error_response(err, &b1),
         });
+    }
+
+    if let Some(resp) =
+        crate::routes_batch3::bot_result_checklists::handle_bot_result_checklist_route(
+            bot_id.clone(),
+            tail,
+            method,
+            ctx,
+        )
+        .await
+    {
+        return Some(resp);
     }
 
     if let Some(resp) = crate::routes_batch3::bot_genui_skills::handle_bot_genui_route(

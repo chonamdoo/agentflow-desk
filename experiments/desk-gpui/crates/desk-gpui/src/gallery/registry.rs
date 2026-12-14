@@ -80,6 +80,12 @@ screens! {
         frame: Center,
         required: [Typical],
     },
+    SettingsUpdates => {
+        key: "settings.updates",
+        entries: fixtures::settings_updates::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked],
+    },
     AddBotModal => {
         key: "modal.add-bot",
         entries: fixtures::add_bot_modal::ENTRIES,
@@ -568,7 +574,7 @@ navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
     Automations => [AutomationsPane],
     FactoryIncidents => [FactoryAutonomy],
     StudiosThink => [StudiosThink],
-    Settings => [SettingsGeneral],
+    Settings => [SettingsGeneral, SettingsUpdates],
     AgentConfig => [AgentConfig],
 });
 
@@ -583,7 +589,7 @@ navigation_table!(SettingsTab, SETTINGS_TABS, settings_tab_screens, {
     Models => [],
     Environment => [],
     Media => [],
-    UpdatesNetwork => [],
+    UpdatesNetwork => [SettingsUpdates],
     Shortcuts => [],
 });
 

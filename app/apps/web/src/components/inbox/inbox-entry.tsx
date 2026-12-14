@@ -57,7 +57,15 @@ function MirroredRequest({ item }: { item: InboxItem }) {
       mirrored.action === "plan" && item.itemId && source
         ? planBefore(source, item.itemId)
         : undefined;
-    return <ApprovalCard item={mirrored} sessionId={item.sessionId} compact plan={plan} />;
+    return (
+      <ApprovalCard
+        item={mirrored}
+        sessionId={item.sessionId}
+        compact
+        plan={plan}
+        scopeRevision={item.updatedAt}
+      />
+    );
   }
   if (mirrored?.kind === "user_question")
     return <QuestionCard item={mirrored} sessionId={item.sessionId} />;
