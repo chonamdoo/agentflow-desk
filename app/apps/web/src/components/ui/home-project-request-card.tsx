@@ -1,7 +1,21 @@
-import { AlertCircle, CheckCircle2, FolderKanban, Loader2, Send, X } from "lucide-react";
-import { useRef, useState } from "react";
+import { useRouter } from "@tanstack/react-router";
+import {
+  AlertCircle,
+  CheckCircle2,
+  ExternalLink,
+  FolderKanban,
+  Loader2,
+  Send,
+  X,
+} from "lucide-react";
+import { type MouseEvent, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import type { HomeProjectCandidate } from "@/lib/api/feature-apis";
+import {
+  getComposerDraftAuthEpoch,
+  useComposerDraftAuthEpoch,
+} from "@/stores/composer-draft-storage";
+import { draftsLocked, useConnectionStore } from "@/stores/connection";
 
 export interface HomeProjectTargetOption {
   id: string;
@@ -24,21 +38,78 @@ export type HomeProjectRequestUiState =
       content: string;
       candidates: HomeProjectCandidate[];
       error: string | null;
+      errorFailedAt?: string | null;
     }
   | {
       phase: "delivered";
       bindingId: string;
+      homeMessageId?: string;
       projectId: string;
       projectName: string;
       sessionId: string;
+      provenance?: string | null;
+      deliveredAt?: string;
       content: string;
     }
   | {
       phase: "error";
       targetLabel: string;
+      projectId?: string | null;
       content: string;
       message: string;
+      errorCode?: string | null;
+      failedAt?: string;
+      canRetry?: boolean;
     };
+
+function formatHomeProvenanceLabel(provenance?: string | null): string {
+  switch (provenance?.trim().toLowerCase()) {
+    case "user":
+      return "사용자 (홈 직접 요청)";
+    case "transition_notice":
+      return "작업 상태 전환 알림";
+    case "relay":
+      return "오케스트레이터 전달";
+    case "system":
+      return "시스템";
+    case "orchestrator":
+      return "오케스트레이터";
+    case "pm":
+      return "PM";
+    case "scheduler":
+      return "자동화";
+    default:
+      return provenance?.trim() ? provenance.trim() : "미확인";
+  }
+}
+
+function isSafePathSegment(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed !== value || trimmed === "." || trimmed === "..") {
+    return false;
+  }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || trimmed[i] === "/" || trimmed[i] === "\\") {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isPrimaryUnmodifiedClick(event: MouseEvent<HTMLAnchorElement>): boolean {
+  return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+}
+
+function formatHomeTimestamp(iso?: string | null): string {
+  if (!iso) return "";
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  const hh = String(parsed.getHours()).padStart(2, "0");
+  const mm = String(parsed.getMinutes()).padStart(2, "0");
+  const ss = String(parsed.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
 
 export function parseHomeProjectDirective(text: string): ParsedHomeProjectDirective | null {
   const trimmed = text.trim();
@@ -85,6 +156,7 @@ export function HomeProjectTargetPicker({
   disabled?: boolean;
   onSelect: (projectId: string | null) => void;
 }) {
+  const locked = useConnectionStore(draftsLocked);
   if (projects.length === 0 && !selectedProjectId) return null;
   const selected = selectedProjectId
     ? (projects.find((p) => p.id === selectedProjectId) ?? null)
@@ -97,7 +169,7 @@ export function HomeProjectTargetPicker({
           aria-label="프로젝트 대상 선택"
           data-testid="home-project-target-select"
           value={selectedProjectId ?? ""}
-          disabled={disabled}
+          disabled={disabled || locked}
           onChange={(e) => onSelect(e.target.value || null)}
           className="max-w-44 cursor-pointer bg-transparent text-2xs font-medium text-[var(--fg,var(--foreground))] outline-none disabled:cursor-not-allowed disabled:opacity-60"
         >
@@ -119,7 +191,7 @@ export function HomeProjectTargetPicker({
           type="button"
           aria-label="프로젝트 지정 해제"
           data-testid="home-project-target-clear"
-          disabled={disabled}
+          disabled={disabled || locked}
           onClick={() => onSelect(null)}
           className="inline-flex size-5 items-center justify-center rounded-full text-[var(--fg3,var(--muted-foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))] disabled:opacity-50"
         >
@@ -141,22 +213,16 @@ export function HomeProjectRequestCard({
   onDismiss: () => void;
   onOpenSession?: (projectId: string, sessionId: string) => void;
 }) {
-  const inFlightRef = useRef(false);
-  const [confirmingProjectId, setConfirmingProjectId] = useState<string | null>(null);
+  const router = useRouter({ warn: false });
+  const epoch = useComposerDraftAuthEpoch();
+  const locked = useConnectionStore(draftsLocked);
+  const inFlightRef = useRef<HomeProjectCandidate | null>(null);
+  const [confirming, setConfirming] = useState<HomeProjectCandidate | null>(null);
 
-  if (state.phase === "idle") return null;
+  if (locked || state.phase === "idle") return null;
 
-  const handleCandidateClick = async (candidate: HomeProjectCandidate) => {
-    if (inFlightRef.current) return;
-    inFlightRef.current = true;
-    setConfirmingProjectId(candidate.projectId);
-    try {
-      await onConfirmCandidate(candidate);
-    } finally {
-      inFlightRef.current = false;
-      setConfirmingProjectId(null);
-    }
-  };
+  const canAct = () =>
+    epoch === getComposerDraftAuthEpoch() && !draftsLocked(useConnectionStore.getState());
 
   if (state.phase === "sending") {
     return (
@@ -181,7 +247,22 @@ export function HomeProjectRequestCard({
   }
 
   if (state.phase === "ambiguous") {
-    const busy = confirmingProjectId !== null;
+    const busy = confirming !== null && state.candidates.includes(confirming);
+    const handleCandidateClick = async (candidate: HomeProjectCandidate) => {
+      if (!canAct() || (inFlightRef.current && state.candidates.includes(inFlightRef.current))) {
+        return;
+      }
+      inFlightRef.current = candidate;
+      setConfirming(candidate);
+      try {
+        await onConfirmCandidate(candidate);
+      } finally {
+        if (inFlightRef.current === candidate) {
+          inFlightRef.current = null;
+          setConfirming(null);
+        }
+      }
+    };
     return (
       <section
         className="mx-auto w-full max-w-[46rem] px-3 pb-2.5 sm:px-6"
@@ -224,7 +305,7 @@ export function HomeProjectRequestCard({
           {state.candidates.length > 0 ? (
             <div className="flex flex-wrap gap-2" data-testid="home-project-ambiguity-candidates">
               {state.candidates.map((candidate) => {
-                const isSelected = confirmingProjectId === candidate.projectId;
+                const isSelected = confirming === candidate;
                 return (
                   <Button
                     key={`${candidate.projectId}:${candidate.targetEpoch}`}
@@ -253,14 +334,24 @@ export function HomeProjectRequestCard({
           )}
 
           {state.error ? (
-            <p
+            <div
               role="alert"
               data-testid="home-project-ambiguity-error"
-              className="flex items-center gap-1.5 text-2xs text-[var(--failed,var(--destructive))]"
+              data-failed-at={state.errorFailedAt ?? ""}
+              className="flex flex-wrap items-center gap-[var(--s2u)] text-2xs text-[var(--failed,var(--destructive))]"
             >
               <AlertCircle className="size-3.5 shrink-0" />
               <span>{state.error}</span>
-            </p>
+              {state.errorFailedAt ? (
+                <time
+                  dateTime={state.errorFailedAt}
+                  data-testid="home-project-ambiguity-error-time"
+                  className="font-mono text-3xs text-[var(--fg3,var(--muted-foreground))]"
+                >
+                  실패 시각 {formatHomeTimestamp(state.errorFailedAt)}
+                </time>
+              ) : null}
+            </div>
           ) : null}
         </div>
       </section>
@@ -268,35 +359,119 @@ export function HomeProjectRequestCard({
   }
 
   if (state.phase === "delivered") {
+    const hasSafeSessionId = isSafePathSegment(state.sessionId);
+    const hasSafeProjectId = isSafePathSegment(state.projectId);
+    const sessionHref = hasSafeSessionId
+      ? `/sessions/${encodeURIComponent(state.sessionId)}`
+      : null;
+    const pmHref = hasSafeProjectId ? `/projects/${encodeURIComponent(state.projectId)}/pm` : null;
+    const handleProjectLinkClick = (event: MouseEvent<HTMLAnchorElement>) => {
+      if (!canAct()) return event.preventDefault();
+      if (!router || !hasSafeProjectId || !isPrimaryUnmodifiedClick(event)) return;
+      event.preventDefault();
+      void router.navigate({
+        to: "/projects/$projectId/pm",
+        params: { projectId: state.projectId },
+      });
+    };
+    const handleSessionLinkClick = (event: MouseEvent<HTMLAnchorElement>) => {
+      if (!canAct()) return event.preventDefault();
+      if (!router || !hasSafeSessionId || !isPrimaryUnmodifiedClick(event)) return;
+      event.preventDefault();
+      void router.navigate({
+        to: "/sessions/$sessionId",
+        params: { sessionId: state.sessionId },
+      });
+    };
     return (
       <div
         className="mx-auto w-full max-w-[46rem] px-3 pb-2.5 sm:px-6"
         data-testid="home-project-request-delivered"
+        data-project-id={state.projectId}
+        data-session-id={state.sessionId}
+        data-binding-id={state.bindingId}
+        data-provenance={state.provenance ?? "unknown"}
         role="status"
       >
-        <div className="flex items-start justify-between gap-3 rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--done,var(--status-done))_36%,transparent)] bg-[var(--s1,var(--card))] px-3.5 py-2.5 shadow-[var(--lift-1)]">
-          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+        <div className="flex items-start justify-between gap-[var(--s3u)] rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--done,var(--status-done))_36%,transparent)] bg-[var(--s1,var(--card))] px-3.5 py-2.5 shadow-[var(--lift-1)]">
+          <div className="flex min-w-0 flex-1 items-start gap-[var(--s2u)]">
             <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-[var(--done,var(--status-done))]" />
-            <div className="min-w-0 flex-1 space-y-0.5">
-              <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-[var(--fg,var(--foreground))]">
+            <div className="min-w-0 flex-1 space-y-[var(--s1u)]">
+              <div className="flex flex-wrap items-center gap-[var(--s2u)] text-xs font-semibold text-[var(--fg,var(--foreground))]">
                 <span>{state.projectName} PM에게 요청을 전달했어요</span>
               </div>
               <p className="truncate text-2xs text-[var(--fg3,var(--muted-foreground))]">
                 {state.content}
               </p>
+              <div className="flex flex-wrap items-center gap-[var(--s2u)] text-3xs text-[var(--fg3,var(--muted-foreground))]">
+                {pmHref ? (
+                  <a
+                    href={pmHref}
+                    onClick={handleProjectLinkClick}
+                    data-testid="home-project-delivered-project"
+                    data-project-id={state.projectId}
+                    className="inline-flex items-center gap-[var(--s1u)] rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-[var(--s2u)] py-0.5 font-medium text-[var(--fg2,var(--foreground))] hover:underline"
+                  >
+                    프로젝트: {state.projectName}
+                  </a>
+                ) : (
+                  <span
+                    data-testid="home-project-delivered-project"
+                    data-project-id={state.projectId}
+                    className="inline-flex items-center gap-[var(--s1u)] rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-[var(--s2u)] py-0.5 font-medium text-[var(--fg2,var(--foreground))]"
+                  >
+                    프로젝트: {state.projectName}
+                  </span>
+                )}
+                <span
+                  data-testid="home-project-delivered-provenance"
+                  data-provenance={state.provenance ?? "unknown"}
+                  className="inline-flex items-center rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-[var(--s2u)] py-0.5"
+                >
+                  발신: {formatHomeProvenanceLabel(state.provenance)}
+                </span>
+                {state.deliveredAt ? (
+                  <time
+                    dateTime={state.deliveredAt}
+                    data-testid="home-project-delivered-time"
+                    className="font-mono"
+                  >
+                    전달 {formatHomeTimestamp(state.deliveredAt)}
+                  </time>
+                ) : null}
+              </div>
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            {onOpenSession ? (
+          <div className="flex shrink-0 items-center gap-[var(--s2u)]">
+            {onOpenSession && hasSafeProjectId && hasSafeSessionId ? (
               <Button
                 type="button"
                 size="sm"
                 variant="ghost"
-                onClick={() => onOpenSession(state.projectId, state.sessionId)}
+                data-testid="home-project-evidence-link"
+                data-project-id={state.projectId}
+                data-session-id={state.sessionId}
+                data-binding-id={state.bindingId}
+                onClick={() => {
+                  if (canAct()) onOpenSession(state.projectId, state.sessionId);
+                }}
                 className="h-7 px-2.5 text-2xs text-[var(--fg2,var(--foreground))]"
               >
                 PM 대화 보기
               </Button>
+            ) : sessionHref ? (
+              <a
+                href={sessionHref}
+                onClick={handleSessionLinkClick}
+                data-testid="home-project-evidence-link"
+                data-project-id={state.projectId}
+                data-session-id={state.sessionId}
+                data-binding-id={state.bindingId}
+                className="inline-flex h-7 items-center gap-[var(--s1u)] rounded-[var(--r-md,9px)] px-[var(--s2u)] text-2xs font-medium text-[var(--fg2,var(--foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))]"
+              >
+                <span>PM 대화 보기</span>
+                <ExternalLink className="size-3" />
+              </a>
             ) : null}
             <button
               type="button"
@@ -316,26 +491,39 @@ export function HomeProjectRequestCard({
     <div
       className="mx-auto w-full max-w-[46rem] px-3 pb-2.5 sm:px-6"
       data-testid="home-project-request-error"
+      data-error-code={state.errorCode ?? ""}
+      data-failed-at={state.failedAt ?? ""}
       role="alert"
     >
-      <div className="flex items-start justify-between gap-3 rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--failed,var(--destructive))_38%,transparent)] bg-[var(--s1,var(--card))] px-3.5 py-2.5 shadow-[var(--lift-1)]">
-        <div className="flex min-w-0 flex-1 items-start gap-2.5">
+      <div className="flex items-start justify-between gap-[var(--s3u)] rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--failed,var(--destructive))_38%,transparent)] bg-[var(--s1,var(--card))] px-3.5 py-2.5 shadow-[var(--lift-1)]">
+        <div className="flex min-w-0 flex-1 items-start gap-[var(--s2u)]">
           <AlertCircle className="mt-0.5 size-4 shrink-0 text-[var(--failed,var(--destructive))]" />
-          <div className="min-w-0 flex-1 space-y-0.5">
-            <div className="text-xs font-semibold text-[var(--fg,var(--foreground))]">
-              {state.targetLabel} 요청을 전달하지 못했어요
+          <div className="min-w-0 flex-1 space-y-[var(--s1u)]">
+            <div className="flex flex-wrap items-center gap-[var(--s2u)] text-xs font-semibold text-[var(--fg,var(--foreground))]">
+              <span>{state.targetLabel} 요청을 전달하지 못했어요</span>
+              {state.failedAt ? (
+                <time
+                  dateTime={state.failedAt}
+                  data-testid="home-project-error-time"
+                  className="font-mono text-3xs font-normal text-[var(--fg3,var(--muted-foreground))]"
+                >
+                  실패 시각 {formatHomeTimestamp(state.failedAt)}
+                </time>
+              ) : null}
             </div>
             <p className="text-2xs text-[var(--fg3,var(--muted-foreground))]">{state.message}</p>
           </div>
         </div>
-        <button
-          type="button"
-          aria-label="오류 닫기"
-          onClick={onDismiss}
-          className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-[var(--fg3,var(--muted-foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))]"
-        >
-          <X className="size-3.5" />
-        </button>
+        <div className="flex shrink-0 items-center gap-[var(--s1u)]">
+          <button
+            type="button"
+            aria-label="오류 닫기"
+            onClick={onDismiss}
+            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-[var(--fg3,var(--muted-foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))]"
+          >
+            <X className="size-3.5" />
+          </button>
+        </div>
       </div>
     </div>
   );

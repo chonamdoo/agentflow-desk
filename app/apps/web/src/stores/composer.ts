@@ -71,7 +71,11 @@ interface ComposerState {
   setText: (sessionId: string, text: string) => void;
   setRecipient: (sessionId: string, recipient: Draft["recipient"]) => void;
   setPmIssue: (sessionId: string, issue: Draft["pmIssue"]) => void;
-  addAttachments: (sessionId: string, items: ComposerAttachment[], scope?: DraftScope | null) => void;
+  addAttachments: (
+    sessionId: string,
+    items: ComposerAttachment[],
+    scope?: DraftScope | null,
+  ) => void;
   removeAttachment: (sessionId: string, id: string) => void;
   clear: (sessionId: string) => void;
   setOptions: (sessionId: string, options: Partial<TurnOptions>, fallback: TurnOptions) => void;
@@ -128,7 +132,10 @@ export const useComposerStore = create<ComposerState>()((set) => {
       }
     },
     removeAttachment: (id, attachmentId) =>
-      update(id, (d) => ({ ...d, attachments: d.attachments.filter((a) => a.id !== attachmentId) })),
+      update(id, (d) => ({
+        ...d,
+        attachments: d.attachments.filter((a) => a.id !== attachmentId),
+      })),
     clear: (id) => update(id, clearedDraft),
     setOptions: (sessionId, options, fallback) => {
       if (draftsLocked(useConnectionStore.getState())) return;
@@ -251,22 +258,36 @@ export function completeNewSessionDraft(
   return true;
 }
 
+export function clearDeliveredIssue(key: string, issue: StarterIssueDraftRef) {
+  const state = suspended ?? useComposerStore.getState();
+  const draft = getDraft(state, key);
+  if (draft.pmIssue !== issue) return;
+  if (suspended) updateSuspendedDraft(suspended, key, { ...draft, pmIssue: undefined });
+  else useComposerStore.getState().setPmIssue(key, undefined);
+}
+
 export function restoreFailedDraft(key: string, submitted: Draft): void {
   const state = suspended ?? useComposerStore.getState();
   const live = getDraft(state, key);
   if (
-    live.text ||
-    live.attachments.length ||
-    live.pmIssue ||
+    live.pmIssue !== submitted.pmIssue ||
     live.recipient?.id !== submitted.recipient?.id ||
     live.recipient?.createdAt !== submitted.recipient?.createdAt
   ) {
     return;
   }
+  const missing = submitted.attachments.filter(
+    (file) => !live.attachments.some((a) => a.id === file.id),
+  );
+  const restored = {
+    ...live,
+    text: live.text || submitted.text,
+    attachments: missing.length ? [...live.attachments, ...missing] : live.attachments,
+  };
   if (suspended) {
-    updateSuspendedDraft(suspended, key, submitted);
+    updateSuspendedDraft(suspended, key, restored);
   } else {
-    const drafts = { ...state.drafts, [key]: submitted };
+    const drafts = { ...state.drafts, [key]: restored };
     useComposerStore.setState({ drafts, storageWarning: save(drafts) });
   }
 }
@@ -274,9 +295,7 @@ export function restoreFailedDraft(key: string, submitted: Draft): void {
 export function draftActionAllowed(epoch: number): boolean {
   const conn = useConnectionStore.getState();
   return (
-    epoch === getComposerDraftAuthEpoch() &&
-    !draftsLocked(conn) &&
-    conn.hostMode !== "boot-hold"
+    epoch === getComposerDraftAuthEpoch() && !draftsLocked(conn) && conn.hostMode !== "boot-hold"
   );
 }
 

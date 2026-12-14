@@ -3,9 +3,10 @@ import { ChevronDown, Sparkles } from "lucide-react";
 import type { ComponentProps } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { EffortGlyph } from "./effort-glyph";
-import { DEFAULT_MODEL_ID, EFFORT_NAME, modelName, type ResolvedModel, triggerText } from "./logic";
+import { DEFAULT_MODEL_ID, modelName, type ResolvedModel, triggerText } from "./logic";
 
 export const TRIGGER_CLASS =
   "h-7 gap-1.5 px-2 text-xs font-normal text-muted-foreground hover:text-foreground data-[state=open]:bg-accent data-[state=open]:text-foreground";
@@ -35,19 +36,22 @@ export function PickerTrigger({
   placeholder: string;
   ready: boolean;
 }) {
-  // Without the provider's list (runner offline) the stored id is all there is to show.
+  const { t } = useI18n();
   const unlisted =
-    modelId === null || modelId === DEFAULT_MODEL_ID ? `${providerId} · Default` : modelId;
+    modelId === null || modelId === DEFAULT_MODEL_ID
+      ? `${providerId} · ${t("composer.defaultModel")}`
+      : modelId;
   const text = providerId ? (provider ? triggerText(provider, resolved) : unlisted) : placeholder;
   const name = providerId
     ? provider
       ? [provider.displayName, modelName(resolved)].filter(Boolean).join(" ")
       : unlisted
     : placeholder;
-  const label = [
-    `Provider and model: ${name}`,
-    effort ? `${EFFORT_NAME[effort]} effort` : null,
-    ready ? null : "provider not ready",
+  const effortName = effort && t(`composer.effort.${effort}`);
+  const title = [
+    name,
+    effortName && t("composer.effortLabel", { level: effortName }),
+    !ready && t("composer.notReady"),
   ]
     .filter(Boolean)
     .join(", ");
@@ -55,8 +59,8 @@ export function PickerTrigger({
     <Button
       variant="ghost"
       size="sm"
-      aria-label={label}
-      title={label.replace("Provider and model: ", "")}
+      aria-label={t("composer.modelLabel", { name: title })}
+      title={title}
       // Shrinks in a narrow composer: the model name truncates before anything overflows.
       className={cn(TRIGGER_CLASS, "min-w-0 shrink", className)}
       {...props}
@@ -83,7 +87,7 @@ export function PickerTrigger({
       {effort && (
         <span className="flex shrink-0 items-center gap-1.5 pl-0.5">
           <EffortGlyph level={levels.indexOf(effort) + 1} of={levels.length} />
-          {EFFORT_NAME[effort]}
+          {effortName}
         </span>
       )}
       <ChevronDown className="size-3 shrink-0 opacity-50" aria-hidden />

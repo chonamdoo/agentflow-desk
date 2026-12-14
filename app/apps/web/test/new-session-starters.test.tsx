@@ -242,7 +242,7 @@ describe("new-session-starters pure helpers", () => {
     ).toBe(false);
   });
 
-  it("separates SC1 pending notice from offline and permission block notices", async () => {
+  it("separates starter-issue capability, offline, and permission block notices", async () => {
     const snap = await createMockClient().getSnapshot();
     const ghProject = snap.projects.find((p) => p.id === GITHUB_PROJECT);
     const localProject = snap.projects.find((p) => p.id === LOCAL_PROJECT);
@@ -250,22 +250,65 @@ describe("new-session-starters pure helpers", () => {
     expect(localProject).toBeTruthy();
     if (!ghProject || !localProject) return;
 
-    expect(resolveStarterIssueNoticeKind(ghProject, false, null)).toBe("sc1_pending");
-    expect(resolveStarterIssueNoticeKind(ghProject, true, null)).toBe("offline");
-    expect(resolveStarterIssueNoticeKind(ghProject, false, "policy_blocked")).toBe("none");
-    expect(resolveStarterIssueNoticeKind(localProject, false, null)).toBe("none");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: ghProject,
+        offline: false,
+        blockKind: null,
+        capabilityAvailable: false,
+        loading: false,
+        queryError: false,
+        responseStatus: null,
+        itemCount: 0,
+      }),
+    ).toBe("unsupported");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: ghProject,
+        offline: true,
+        blockKind: null,
+        capabilityAvailable: true,
+        loading: false,
+        queryError: false,
+        responseStatus: null,
+        itemCount: 0,
+      }),
+    ).toBe("offline");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: ghProject,
+        offline: false,
+        blockKind: "policy_blocked",
+        capabilityAvailable: true,
+        loading: false,
+        queryError: false,
+        responseStatus: null,
+        itemCount: 0,
+      }),
+    ).toBe("none");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: localProject,
+        offline: false,
+        blockKind: null,
+        capabilityAvailable: true,
+        loading: false,
+        queryError: false,
+        responseStatus: null,
+        itemCount: 0,
+      }),
+    ).toBe("none");
   });
 });
 
 describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle guards", () => {
-  it("never calls GitHub issues/issue/sync APIs before SC1 (#1008) is wired and shows pending notice", async () => {
+  it("never calls legacy GitHub issues/issue/sync APIs and gates starter-issues by capability", async () => {
     const { client, startSession, githubIssues, githubIssue, githubSync } = createSpiedClient();
     renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
     const status = await screen.findByTestId("starter-issue-status");
-    expect(status.getAttribute("data-issue-status")).toBe("sc1_pending");
-    expect(status.textContent).toContain("서버 최소 조회 기능");
+    expect(status.getAttribute("data-issue-status")).toBe("never_synced");
     expect(githubIssues).not.toHaveBeenCalled();
     expect(githubIssue).not.toHaveBeenCalled();
     expect(githubSync).not.toHaveBeenCalled();
@@ -329,7 +372,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     fireEvent.click(within(dialog2).getByTestId("starter-overwrite-append"));
 
     const planPrompt = getStarterCopy("ko").examples[1]?.prompt ?? "";
-    expect(box.value).toBe(`기존 사용자 메모\n\n${planPrompt}`);
+    expect(box.value).toBe(`기존 사용자 메모\n${planPrompt}`);
     expect(
       getDraft(useComposerStore.getState(), newSessionDraftKey(LOCAL_PROJECT)).attachments,
     ).toHaveLength(1);
