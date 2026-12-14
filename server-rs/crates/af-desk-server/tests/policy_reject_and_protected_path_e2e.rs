@@ -1643,6 +1643,40 @@ async fn git_status_real_server_expands_untracked_dirs_hides_sensitive_paths_and
     assert!(!paths.contains(&".ssh/id_rsa"), "{paths:?}");
     assert!(!paths.contains(&"ignored.log"), "{paths:?}");
 
+    let (st_commit, commit_body) = http_req(
+        srv.port(),
+        Method::POST,
+        &format!("/api/sessions/{sid}/git/commit"),
+        Some(json!({ "message": "commit visible files without sensitive untracked" })),
+    )
+    .await;
+    assert_eq!(st_commit, StatusCode::OK, "{commit_body}");
+    let show_out = af_desk_server::git_env::git_std_command()
+        .args(["show", "--name-only", "--pretty=format:", "-z", "HEAD"])
+        .current_dir(&repo)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("git show HEAD");
+    assert!(show_out.status.success());
+    let committed: Vec<String> = show_out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|b| !b.is_empty())
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .collect();
+    assert!(
+        committed.iter().any(|p| p == "dir-a/sub/visible.txt"),
+        "expected visible file committed: {committed:?}"
+    );
+    assert!(
+        !committed.iter().any(|p| p == "dir-a/.env"),
+        "sensitive .env must never be staged/committed by stageAll: {committed:?}"
+    );
+    assert!(
+        !committed.iter().any(|p| p == ".ssh/id_rsa"),
+        "sensitive .ssh/id_rsa must never be staged/committed by stageAll: {committed:?}"
+    );
+
     let bulk_dir = repo.join("bulk-untracked");
     fs::create_dir_all(&bulk_dir).expect("mkdir bulk");
     for i in 0..1_050usize {

@@ -1750,7 +1750,7 @@ async fn workbench_git_commit(ctx: &Batch3Context<'_>, workdir: &Path) -> Respon
                     }
                 }
             } else if stage_all {
-                match run_git(&workdir, &["add", "-A"]).await {
+                match run_git(&workdir, &["add", "-u"]).await {
                     Ok(o) if o.status.success() => {}
                     Ok(o) => {
                         return Err((
@@ -1761,6 +1761,56 @@ async fn workbench_git_commit(ctx: &Batch3Context<'_>, workdir: &Path) -> Respon
                     }
                     Err(msg) => {
                         return Err((StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg));
+                    }
+                }
+                let untracked_out = match run_git_readonly(
+                    &workdir,
+                    &["ls-files", "--others", "--exclude-standard", "-z"],
+                )
+                .await
+                {
+                    Ok(o) if o.status.success() => o.stdout,
+                    Ok(o) => {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            "git_commit_failed",
+                            String::from_utf8_lossy(&o.stderr).into_owned(),
+                        ));
+                    }
+                    Err(msg) => {
+                        return Err((StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg));
+                    }
+                };
+                let safe_untracked: Vec<String> = untracked_out
+                    .split(|&b| b == 0)
+                    .filter(|raw| !raw.is_empty())
+                    .filter_map(|raw| std::str::from_utf8(raw).ok())
+                    .filter(|p| !is_sensitive_untracked_git_status_path(p))
+                    .map(ToString::to_string)
+                    .collect();
+                for chunk in safe_untracked.chunks(100) {
+                    let mut add_args: Vec<&str> = Vec::with_capacity(chunk.len() + 2);
+                    add_args.push("add");
+                    add_args.push("--");
+                    for p in chunk {
+                        add_args.push(p.as_str());
+                    }
+                    match run_git(&workdir, &add_args).await {
+                        Ok(o) if o.status.success() => {}
+                        Ok(o) => {
+                            return Err((
+                                StatusCode::CONFLICT,
+                                "git_commit_failed",
+                                String::from_utf8_lossy(&o.stderr).into_owned(),
+                            ));
+                        }
+                        Err(msg) => {
+                            return Err((
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "git_commit_failed",
+                                msg,
+                            ));
+                        }
                     }
                 }
             }
