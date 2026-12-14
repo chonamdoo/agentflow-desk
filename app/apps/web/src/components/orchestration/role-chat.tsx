@@ -95,9 +95,11 @@ export function StartComposer({
     return (roleProvider !== "auto" ? roleProvider : null) ?? s.runner.providers[0]?.id ?? null;
   }, null);
   const { lang, t } = useI18n();
+  const { drawerNav } = useViewport();
   const fallbackHomeController = useHomeProjectRequestController(roleDraftKey(role, projectId));
   const activeHomeController =
     role === "orchestrator" ? (homeController ?? fallbackHomeController) : null;
+  const effectiveProjectId = projectId ?? activeHomeController?.selectedProjectId ?? null;
   const key = roleDraftKey(role, projectId);
   const draft = useComposerStore((s) => getDraft(s, key));
   const { setText } = useComposerStore.getState();
@@ -122,7 +124,7 @@ export function StartComposer({
   const provider = project?.defaultProvider ?? defaultProvider;
   const sideChatDisabledReason = t("composer.sideChatNeedsReply");
   const suggestions = useSuggestions(
-    { kind: "role", role, projectId, provider, sideChatDisabledReason },
+    { kind: "role", role, projectId: effectiveProjectId, provider, sideChatDisabledReason },
     draft.text,
     caret,
   );
@@ -305,6 +307,11 @@ export function StartComposer({
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     const unmodified = !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
+    if (suggestions.open && e.key === "Escape") {
+      e.preventDefault();
+      suggestions.dismiss();
+      return;
+    }
     if (suggestions.open && suggestions.items.length > 0) {
       const n = suggestions.items.length;
       if (e.key === "ArrowDown") {
@@ -321,11 +328,6 @@ export function StartComposer({
         e.preventDefault();
         const s = suggestions.items[suggestions.active];
         if (s && !s.disabledReason) pick(s.insert);
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        suggestions.dismiss();
         return;
       }
     }
@@ -372,8 +374,11 @@ export function StartComposer({
         )}
         onKeyDown={onKeyDown}
         onCaret={setCaret}
+        onOpenSuggestions={suggestions.reopen}
         textareaRef={ref}
         pinnedBanner={pinnedBanner}
+        shortcuts={projectId ? "all" : "commands"}
+        focusOnMount={role === "orchestrator" && !drawerNav}
         combobox={
           suggestions.open
             ? {
@@ -454,10 +459,12 @@ export function StartComposer({
         <Button
           size="icon-sm"
           className="rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90"
+          data-composer-submit=""
           onClick={() => void submit()}
           disabled={!canSend || isBusy}
           aria-label={t("role.send")}
         >
+          <span className="message-submit-label">{t("role.send")}</span>
           <ArrowUp />
         </Button>
       </ComposerBox>

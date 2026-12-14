@@ -2273,3 +2273,157 @@ async fn c09_pack_install_provisions_recipe_routines_paused_and_zero_on_preview(
 
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn duplicate_explicit_bot_id_returns_409_conflict_without_sqlite_leak() {
+    let h = Harness::start("c09-dup-bot-id").await;
+    let p = h.port();
+
+    let (st1, created) = req_json(
+        p,
+        "POST",
+        "/api/bots",
+        Some(json!({
+            "botId": "c09-dup-active",
+            "slug": "c09-dup-active",
+            "displayName": "C09 Active First",
+            "role": "assistant"
+        })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::CREATED, "{created}");
+
+    let (st2, dup_active) = req_json(
+        p,
+        "POST",
+        "/api/bots",
+        Some(json!({
+            "botId": "c09-dup-active",
+            "slug": "c09-dup-active",
+            "displayName": "C09 Active Second",
+            "role": "assistant"
+        })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::CONFLICT, "{dup_active}");
+    assert_eq!(dup_active["error"]["code"], "bot_already_exists");
+    let dup_active_text = dup_active.to_string();
+    assert!(!dup_active_text.contains("UNIQUE"), "{dup_active_text}");
+    assert!(!dup_active_text.contains("SQLite"), "{dup_active_text}");
+    assert!(
+        !dup_active_text.contains("bots.bot_id"),
+        "{dup_active_text}"
+    );
+
+    let (st_arch, _) = req_json(p, "DELETE", "/api/bots/c09-dup-active", None).await;
+    assert_eq!(st_arch, StatusCode::OK);
+    let (st3, dup_archived) = req_json(
+        p,
+        "POST",
+        "/api/bots",
+        Some(json!({
+            "botId": "c09-dup-active",
+            "slug": "c09-dup-active-recreate",
+            "displayName": "C09 Archived Retry",
+            "role": "assistant"
+        })),
+    )
+    .await;
+    assert_eq!(st3, StatusCode::CONFLICT, "{dup_archived}");
+    assert_eq!(dup_archived["error"]["code"], "bot_already_exists");
+    let dup_archived_text = dup_archived.to_string();
+    assert!(!dup_archived_text.contains("UNIQUE"), "{dup_archived_text}");
+    assert!(
+        !dup_archived_text.contains("bots.bot_id"),
+        "{dup_archived_text}"
+    );
+
+    let race_body = json!({
+        "botId": "c09-dup-race",
+        "slug": "c09-dup-race",
+        "displayName": "C09 Race",
+        "role": "assistant"
+    });
+    let ((rs1, rb1), (rs2, rb2)) = tokio::join!(
+        req_json(p, "POST", "/api/bots", Some(race_body.clone())),
+        req_json(p, "POST", "/api/bots", Some(race_body)),
+    );
+    let mut statuses = [rs1, rs2];
+    statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(
+        statuses,
+        [StatusCode::CREATED, StatusCode::CONFLICT],
+        "race responses: ({rs1}, {rb1}) vs ({rs2}, {rb2})"
+    );
+    let conflict_body = if rs1 == StatusCode::CONFLICT {
+        &rb1
+    } else {
+        &rb2
+    };
+    assert_eq!(conflict_body["error"]["code"], "bot_already_exists");
+    assert!(!conflict_body.to_string().contains("UNIQUE"));
+
+    let (st_list, listed) = req_json(p, "GET", "/api/bots", None).await;
+    assert_eq!(st_list, StatusCode::OK, "{listed}");
+    let race_matches: Vec<&Value> = listed["bots"]
+        .as_array()
+        .expect("bots array")
+        .iter()
+        .filter(|b| b["botId"] == "c09-dup-race")
+        .collect();
+    assert_eq!(race_matches.len(), 1, "{listed}");
+
+    let (st_p1, p1) = req_json(
+        p,
+        "POST",
+        "/api/bots",
+        Some(json!({
+            "botId": "c09-primary-http-1",
+            "slug": "c09-primary-http-1",
+            "displayName": "Primary HTTP 1",
+            "kind": "primary",
+            "role": "assistant"
+        })),
+    )
+    .await;
+    assert_eq!(st_p1, StatusCode::CREATED, "{p1}");
+
+    let (st_p2, p2) = req_json(
+        p,
+        "POST",
+        "/api/bots",
+        Some(json!({
+            "botId": "c09-primary-http-2",
+            "slug": "c09-primary-http-2",
+            "displayName": "Primary HTTP 2",
+            "kind": "primary",
+            "role": "assistant"
+        })),
+    )
+    .await;
+    assert_eq!(st_p2, StatusCode::CONFLICT, "{p2}");
+    assert_eq!(p2["error"]["code"], "primary_bot_already_exists");
+    let p2_text = p2.to_string();
+    assert!(!p2_text.contains("UNIQUE"), "{p2_text}");
+    assert!(!p2_text.contains("bots.kind"), "{p2_text}");
+
+    let (st_p1_arch, _) = req_json(p, "DELETE", "/api/bots/c09-primary-http-1", None).await;
+    assert_eq!(st_p1_arch, StatusCode::OK);
+    let (st_p3, p3) = req_json(
+        p,
+        "POST",
+        "/api/bots",
+        Some(json!({
+            "botId": "c09-primary-http-3",
+            "slug": "c09-primary-http-3",
+            "displayName": "Primary HTTP 3",
+            "kind": "primary",
+            "role": "assistant"
+        })),
+    )
+    .await;
+    assert_eq!(st_p3, StatusCode::CREATED, "{p3}");
+    assert_eq!(p3["bot"]["botId"], "c09-primary-http-3");
+
+    h.shutdown().await;
+}

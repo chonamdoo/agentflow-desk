@@ -173,21 +173,39 @@ test("G-17 & accountFailover parity: real af-desk-server isolated profileDir, pr
       headers: authHeaders,
     });
     expect(settingsRes.status()).toBe(200);
+    interface ProviderFailoverSettings {
+      autoSwitchOnLimit: boolean;
+      backupAccountIds: string[];
+      autoDowngradeModelOnLimit: boolean;
+      fallbackModels: string[];
+    }
     const settingsJson = (await settingsRes.json()) as {
       providers: {
         accountFailover: {
-          claude: { autoSwitchOnLimit: boolean; backupAccountIds: string[] };
-          codex: { autoSwitchOnLimit: boolean; backupAccountIds: string[] };
-          agy: { autoSwitchOnLimit: boolean; backupAccountIds: string[] };
+          claude: ProviderFailoverSettings;
+          codex: ProviderFailoverSettings;
+          agy: ProviderFailoverSettings;
         };
       };
     };
     expect(settingsJson.providers.accountFailover.claude).toEqual({
       autoSwitchOnLimit: true,
       backupAccountIds: [primaryId],
+      autoDowngradeModelOnLimit: false,
+      fallbackModels: [],
     });
-    expect(settingsJson.providers.accountFailover.codex.autoSwitchOnLimit).toBe(false);
-    expect(settingsJson.providers.accountFailover.agy.autoSwitchOnLimit).toBe(false);
+    expect(settingsJson.providers.accountFailover.codex).toEqual({
+      autoSwitchOnLimit: false,
+      backupAccountIds: [],
+      autoDowngradeModelOnLimit: false,
+      fallbackModels: [],
+    });
+    expect(settingsJson.providers.accountFailover.agy).toEqual({
+      autoSwitchOnLimit: false,
+      backupAccountIds: [],
+      autoDowngradeModelOnLimit: false,
+      fallbackModels: [],
+    });
 
     await page
       .getByTestId(`account-failover-backup-claude-${primaryId}`)

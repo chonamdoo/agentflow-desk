@@ -6,6 +6,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
   type RefObject,
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -31,6 +32,7 @@ import {
   toInputAttachments,
 } from "./attachments";
 import { DictationStrip } from "./dictation-strip";
+import { detectTrigger } from "./trigger";
 import { useDictation } from "./use-dictation";
 import { VoiceButton } from "./voice-button";
 
@@ -72,8 +74,11 @@ export function ComposerBox({
   placeholder,
   onKeyDown,
   onCaret,
+  onOpenSuggestions,
   textareaRef,
+  focusOnMount,
   combobox,
+  shortcuts,
   menu,
   pinnedBanner,
   options,
@@ -86,8 +91,11 @@ export function ComposerBox({
   placeholder: string;
   onKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => void;
   onCaret?: (caret: number) => void;
+  onOpenSuggestions?: () => void;
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
+  focusOnMount?: boolean;
   combobox?: { listId: string; open: boolean; activeId?: string };
+  shortcuts?: "all" | "commands" | "mentions";
   menu?: ReactNode;
   pinnedBanner?: ReactNode;
   options?: ReactNode;
@@ -114,6 +122,34 @@ export function ComposerBox({
   });
   const ownRef = useRef<HTMLTextAreaElement>(null);
   const ref = textareaRef ?? ownRef;
+  const initialFocusDoneRef = useRef(false);
+  const composingRef = useRef(false);
+  const bindTextareaRef = useCallback(
+    (node: HTMLTextAreaElement | null) => {
+      ref.current = node;
+      if (!node || !focusOnMount || locked || initialFocusDoneRef.current) return;
+      if (
+        node.disabled ||
+        node.matches(":disabled") ||
+        node.closest('[inert], [aria-hidden="true"]')
+      ) {
+        return;
+      }
+      if (composingRef.current) return;
+      const active = document.activeElement;
+      if (active && active !== document.body && active !== document.documentElement) {
+        initialFocusDoneRef.current = true;
+        return;
+      }
+      if (document.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')) {
+        initialFocusDoneRef.current = true;
+        return;
+      }
+      initialFocusDoneRef.current = true;
+      node.focus({ preventScroll: true });
+    },
+    [focusOnMount, locked, ref],
+  );
   const fileInput = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLFieldSetElement>(null);
   const [dragging, setDragging] = useState(false);
@@ -127,6 +163,28 @@ export function ComposerBox({
       ref.current?.setSelectionRange(end, end);
     }
   }, [focusToken, ref]);
+
+  const openSuggestions = (prefix: "@" | "/") => {
+    const field = ref.current;
+    if (!field) return;
+    const start = prefix === "/" ? 0 : field.selectionStart;
+    const before = draft.text.slice(0, start);
+    const token = start && !/\s$/.test(before) ? " @" : prefix;
+    const command = prefix === "/" ? /^\/[\w:.-]*/.exec(draft.text)?.[0] : undefined;
+    const separator = prefix === "/" && /^\S/.test(draft.text) ? " " : "";
+    const mention = prefix === "@" && detectTrigger(draft.text, start)?.kind === "mention";
+    const text =
+      command || mention ? draft.text : before + token + separator + draft.text.slice(start);
+    const caret = mention ? start : (command?.length ?? start + token.length);
+    field.focus();
+    setText(draftKey, text);
+    requestAnimationFrame(() => {
+      if (field.value !== text || !field.isConnected) return;
+      field.setSelectionRange(caret, caret);
+      onCaret?.(caret);
+      onOpenSuggestions?.();
+    });
+  };
 
   const attach = async (files: File[]) => {
     const connection = useConnectionStore.getState();
@@ -158,13 +216,13 @@ export function ComposerBox({
   };
 
   return (
-    <div className="mx-auto w-full max-w-[46rem] px-[var(--s3u)] pt-[var(--s2u)] pb-[max(var(--s4u),env(safe-area-inset-bottom))] sm:px-[var(--s6u)] sm:pb-[var(--s6u)]">
+    <div className="message-dock">
       <div className="relative">
         {menu}
         {pinnedBanner ? (
           <div
             data-testid="composer-pinned-banner"
-            className="overflow-hidden rounded-t-[var(--r-xl)] border border-[var(--line-2,var(--border))] border-b-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] text-[var(--fg,var(--foreground))]"
+            className="overflow-hidden rounded-t-[var(--r-composer)] border border-[var(--line-2,var(--border))] border-b-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] text-[var(--fg,var(--foreground))]"
           >
             {pinnedBanner}
           </div>
@@ -180,8 +238,8 @@ export function ComposerBox({
           onDragLeave={() => setDragging(false)}
           onDrop={onDrop}
           className={cn(
-            "m-0 min-w-0 p-0 border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] transition-[border-color,box-shadow,transform] duration-[var(--dur-2)] ease-[var(--e-spring)] focus-within:border-[color-mix(in_oklch,var(--fg,var(--foreground))_28%,transparent)] focus-within:shadow-[0_0_0_3px_color-mix(in_oklch,var(--ring)_22%,transparent),var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]",
-            pinnedBanner ? "rounded-b-[var(--r-xl)] border-t-0" : "rounded-[var(--r-xl)]",
+            "message-box",
+            pinnedBanner && "rounded-t-none border-t-0",
             dragging &&
               "border-dashed border-[color-mix(in_oklch,var(--ember,var(--primary))_60%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_4%,var(--s1,var(--card)))]",
           )}
@@ -207,9 +265,15 @@ export function ComposerBox({
             </div>
           )}
           <textarea
-            ref={ref}
+            ref={bindTextareaRef}
             value={draft.text}
             rows={1}
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              composingRef.current = false;
+            }}
             onChange={(e) => {
               setText(draftKey, e.target.value);
               onCaret?.(e.target.selectionStart);
@@ -228,10 +292,10 @@ export function ComposerBox({
                   "aria-activedescendant": combobox.open ? combobox.activeId : undefined,
                 }
               : {})}
-            className="keep block max-h-64 min-h-[56px] w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-[14px] leading-relaxed tracking-normal outline-none [field-sizing:content] placeholder:text-muted-foreground/70"
+            className="message-body keep"
           />
           <DictationStrip dictation={dictation} />
-          <div className="flex flex-wrap items-center gap-0.5 gap-y-1 px-2 pb-2">
+          <div className="message-tools">
             <input
               ref={fileInput}
               type="file"
@@ -257,15 +321,25 @@ export function ComposerBox({
               </TooltipTrigger>
               <TooltipContent>{t("composer.attachTooltip")}</TooltipContent>
             </Tooltip>
+            {shortcuts && shortcuts !== "commands" && (
+              <Button type="button" variant="ghost" size="sm" onClick={() => openSuggestions("@")}>
+                @ {t("composer.mention")}
+              </Button>
+            )}
+            {shortcuts && shortcuts !== "mentions" && (
+              <Button type="button" variant="ghost" size="sm" onClick={() => openSuggestions("/")}>
+                / {t("composer.skillsGroup")}
+              </Button>
+            )}
             {options}
-            <div className="ml-auto flex items-center gap-1">
+            <div className="message-send">
               {actions}
               <VoiceButton dictation={dictation} />
               {children}
             </div>
           </div>
           {footer && (
-            <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))]/40 px-3 py-1.5 text-3xs text-[var(--fg3,var(--muted-foreground))] rounded-b-[15px]">
+            <div className="message-footer flex flex-wrap items-center gap-1.5 border-t border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))]/40 px-3 py-1.5 text-3xs text-[var(--fg3,var(--muted-foreground))]">
               {footer}
             </div>
           )}

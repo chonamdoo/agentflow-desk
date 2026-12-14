@@ -52,6 +52,7 @@ pub struct ServerTranscriptSearchQuery {
     pub q: String,
     pub project_id: Option<String>,
     pub session_id: Option<String>,
+    pub include_archived: Option<bool>,
     pub limit: Option<u32>,
     pub cursor: Option<String>,
 }
@@ -112,6 +113,12 @@ impl ServerTranscriptSearchQuery {
             .filter(|s| !s.is_empty())
         {
             pairs.append_pair("sessionId", session_id);
+        }
+        if let Some(include_archived) = self.include_archived {
+            pairs.append_pair(
+                "includeArchived",
+                if include_archived { "true" } else { "false" },
+            );
         }
         if let Some(limit) = self.limit {
             pairs.append_pair("limit", &limit.to_string());
@@ -1227,6 +1234,7 @@ mod tests {
                 q: "panic".to_string(),
                 project_id: Some("p-1".to_string()),
                 session_id: None,
+                include_archived: None,
                 limit: Some(25),
                 cursor: None,
             })
@@ -1240,6 +1248,24 @@ mod tests {
                 .unwrap()
                 .starts_with("GET /api/search/transcripts?q=panic&projectId=p-1&limit=25 ")
         );
+
+        for (include_archived, expected_qs) in [
+            (false, "q=panic&includeArchived=false"),
+            (true, "q=panic&includeArchived=true"),
+        ] {
+            let mut url = Url::parse("http://127.0.0.1:4327/api/search/transcripts").unwrap();
+            ServerTranscriptSearchQuery {
+                q: "panic".to_string(),
+                project_id: None,
+                session_id: None,
+                include_archived: Some(include_archived),
+                limit: None,
+                cursor: None,
+            }
+            .write_query_pairs(&mut url)
+            .unwrap();
+            assert_eq!(url.query(), Some(expected_qs));
+        }
 
         let (tz_sess_url, tz_sess_rx) = spawn_one_shot_server(
             "application/json",

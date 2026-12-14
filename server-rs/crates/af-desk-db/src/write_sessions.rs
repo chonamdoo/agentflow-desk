@@ -2491,6 +2491,14 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let session = ensure_session_mutable(tx, &sid)?;
+                if !matches!(act.as_str(), "interrupt" | "stop")
+                    && (session.archived_at.is_some() || session.status == "archived")
+                {
+                    return Err(DbError::Conflict {
+                        code: "session_archived",
+                        message: format!("Session {sid} is archived"),
+                    });
+                }
                 if !matches!(act.as_str(), "interrupt" | "stop" | "compact") {
                     crate::pm_swarm::guard_role_turn_on_conn(tx, &sid, &session.role, role_guard)?;
                 }
@@ -4113,7 +4121,13 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let _ = ensure_session_mutable(tx, &sid)?;
+                let session = ensure_session_mutable(tx, &sid)?;
+                if session.archived_at.is_some() || session.status == "archived" {
+                    return Err(DbError::Conflict {
+                        code: "session_archived",
+                        message: format!("Session {sid} is archived"),
+                    });
+                }
                 if let Some(cmid) = client_message_id.as_deref() {
                     let existing_id: Option<String> = tx
                         .query_row(
@@ -6887,5 +6901,103 @@ mod tests {
             assert_eq!(loaded.started_by, expected_started_by);
             assert_eq!(loaded.forked_from, expected_forked_from);
         }
+    }
+
+    #[test]
+    fn archived_worker_and_agent_reject_turn_and_queue_writes_while_preserving_stop_patch_and_pm_code()
+     {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        for role in ["worker", "agent"] {
+            let (sess, _) = db
+                .create_session(&json!({
+                    "provider": "claude",
+                    "role": role,
+                    "cwd": "/tmp"
+                }))
+                .expect("create session");
+            db.set_session_archived(&sess.id, true).expect("archive");
+
+            for action in ["messages", "steer", "compact"] {
+                let err = db
+                    .append_session_turn_message(
+                        &sess.id,
+                        action,
+                        &json!({ "text": "blocked while archived" }),
+                        TurnOrigin::Owner,
+                    )
+                    .expect_err("archived non-role session must reject non-stop writes");
+                assert!(
+                    matches!(
+                        err,
+                        crate::DbError::Conflict {
+                            code: "session_archived",
+                            ..
+                        }
+                    ),
+                    "{role}/{action}: {err:?}"
+                );
+            }
+
+            let queue_err = db
+                .enqueue_session_message(&sess.id, &json!({ "text": "blocked queue" }), None, None)
+                .expect_err("archived non-role session must reject queue enqueue");
+            assert!(matches!(
+                queue_err,
+                crate::DbError::Conflict {
+                    code: "session_archived",
+                    ..
+                }
+            ));
+
+            let int_ok = db
+                .append_session_turn_message(&sess.id, "interrupt", &json!({}), TurnOrigin::Owner)
+                .expect("interrupt must stay allowed for termination");
+            assert_eq!(int_ok["ok"], json!(true));
+            let stop_ok = db
+                .append_session_turn_message(&sess.id, "stop", &json!({}), TurnOrigin::Owner)
+                .expect("stop must stay allowed for termination");
+            assert_eq!(stop_ok["ok"], json!(true));
+
+            let (patched, _) = db
+                .update_session(&sess.id, &json!({ "title": "Renamed while archived" }))
+                .expect("metadata patch on archived worker/agent remains allowed");
+            assert_eq!(patched.title.as_deref(), Some("Renamed while archived"));
+
+            db.set_session_archived(&sess.id, false).expect("unarchive");
+            let restored_ok = db
+                .append_session_turn_message(
+                    &sess.id,
+                    "messages",
+                    &json!({ "text": "allowed after restore" }),
+                    TurnOrigin::Owner,
+                )
+                .expect("writes succeed after unarchive");
+            assert_eq!(restored_ok["ok"], json!(true));
+        }
+
+        let (pm_sess, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "pm",
+                "cwd": "/tmp"
+            }))
+            .expect("create pm");
+        db.set_session_archived(&pm_sess.id, true)
+            .expect("archive pm");
+        let pm_err = db
+            .append_session_turn_message(
+                &pm_sess.id,
+                "messages",
+                &json!({ "text": "blocked pm" }),
+                TurnOrigin::Owner,
+            )
+            .expect_err("archived pm must keep role_session_archived");
+        assert!(matches!(
+            pm_err,
+            crate::DbError::Conflict {
+                code: "role_session_archived",
+                ..
+            }
+        ));
     }
 }

@@ -191,7 +191,7 @@ test("S-01: first-run setup checklist and full navigation across core routes", a
   });
 });
 
-test("S-02: left sidebar resize (220px, 268px, 360px) keeps zero overflow and zero overlap with child task rows", async ({
+test("S-02: left sidebar resize (220px, 258px, 360px) keeps zero overflow and zero overlap with child task rows", async ({
   page,
 }) => {
   const errors = trackErrors(page);
@@ -243,8 +243,8 @@ test("S-02: left sidebar resize (220px, 268px, 360px) keeps zero overflow and ze
       expect(taskBox.x + taskBox.width).toBeLessThanOrEqual(sidebarRight + 1);
     };
 
-    await test.step("check default 268px width", async () => {
-      await assertSidebarBounds(268);
+    await test.step("check the default sidebar at 1440px", async () => {
+      await assertSidebarBounds(258);
     });
 
     const dragSidebarTo = async (targetWidth: number) => {

@@ -79,7 +79,7 @@ export function BotPackInstallerModal({
         aria-modal="true"
         aria-label={`Install ${resolvedPackName}`}
         data-testid="bot-pack-installer-modal"
-        className="flex max-h-[88dvh] w-full max-w-[640px] flex-col gap-3.5 overflow-y-auto rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 pb-7 text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_22px_54px_-16px_oklch(0_0_0/68%)] scroll-pb-7 scroll-thin"
+        className="flex max-h-[88dvh] w-full max-w-[640px] flex-col gap-[var(--s3_5u)] overflow-y-auto rounded-[var(--r-xl)] border border-[var(--line-2)] bg-[var(--s1)] p-[var(--s5u)] pb-[var(--s7u)] text-foreground shadow-[var(--lift-3)] scroll-pb-[var(--s7u)] scroll-thin"
       >
         <div className="flex items-center justify-between gap-2">
           <h2 className="break-keep text-[15.5px] font-semibold tracking-tight">

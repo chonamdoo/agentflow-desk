@@ -32,6 +32,8 @@ import {
   type KillSwitchRequestInit,
   KillSwitchResponse,
   ProjectStopSetting,
+  type PutVisionRequest,
+  PutVisionResponse,
   type ScorecardDays,
   type SetAutonomyModeRequestInit,
   SetAutonomyModeResponse,
@@ -61,9 +63,12 @@ export interface FactoryApi {
    * budget (400 `limits_required` / `budget_required`).
    */
   setMode(projectId: string, req: SetAutonomyModeRequestInit): Promise<SetAutonomyModeResponse>;
-  /** The vision; the template with `exists: false` when the file is missing. */
-  vision(projectId: string): Promise<VisionResponse>;
-  saveVision(projectId: string, contents: string): Promise<VisionResponse>;
+  vision(projectId: string, opts?: { signal?: AbortSignal }): Promise<VisionResponse>;
+  saveVision(
+    projectId: string,
+    vision: string,
+    opts?: { expectedRev?: string; signal?: AbortSignal },
+  ): Promise<PutVisionResponse>;
   killSwitch(
     scope: { projectId: string },
     on: boolean,
@@ -141,6 +146,14 @@ export interface FactoryApi {
 }
 
 const enc = encodeURIComponent;
+
+export function parseVisionConflictError(error: unknown, projectId: string): VisionResponse | null {
+  if (!(error instanceof ApiRequestError)) return null;
+  if (error.status !== 409 || error.code !== "vision_conflict") return null;
+  const parsed = VisionResponse.safeParse(error.conflictBody);
+  if (!parsed.success || parsed.data.projectId !== projectId) return null;
+  return parsed.data;
+}
 
 export class FactoryNotConnectedError extends Error {
   readonly reason: string;
@@ -491,9 +504,40 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
       }
       return saved;
     },
-    vision: (id) => get(`${p(id)}/vision`, (v) => VisionResponse.parse(v)),
-    saveVision: (id, contents) =>
-      call("PUT", `${p(id)}/vision`, { contents }, (v) => VisionResponse.parse(v)),
+    vision: (id, opts) =>
+      get(
+        `${p(id)}/vision`,
+        (v) => {
+          const doc = VisionResponse.parse(v);
+          if (doc.projectId !== id) throw new Error("Received another project's vision");
+          return doc;
+        },
+        opts?.signal ? { signal: opts.signal } : undefined,
+      ),
+    saveVision: (id, vision, opts) => {
+      const payload: PutVisionRequest =
+        opts?.expectedRev !== undefined ? { vision, expectedRev: opts.expectedRev } : { vision };
+      const headers =
+        opts?.expectedRev !== undefined ? { "if-match": `"${opts.expectedRev}"` } : undefined;
+      return call(
+        "PUT",
+        `${p(id)}/vision`,
+        payload,
+        (v) => {
+          const doc = PutVisionResponse.parse(v);
+          if (doc.projectId !== id || doc.vision !== vision) {
+            throw new Error("The server acknowledged a different vision");
+          }
+          return doc;
+        },
+        headers || opts?.signal
+          ? {
+              ...(headers ? { headers } : {}),
+              ...(opts?.signal ? { signal: opts.signal } : {}),
+            }
+          : undefined,
+      );
+    },
     killSwitch: async ({ projectId }, on, opts = {}) => {
       if (!on && (await getGlobalKillSwitch()).killSwitchRevision !== undefined) {
         const ack = await post<unknown>(`${p(projectId)}/factory/resume`, {});

@@ -4,6 +4,7 @@ pub mod af_delegations;
 pub mod automations_schedule;
 pub mod bot_approvals;
 pub mod bot_browser_db;
+pub mod bot_dashboard;
 pub mod bot_genui;
 pub mod bot_home_skills;
 pub mod bot_policy;
@@ -109,6 +110,7 @@ pub use models::*;
 pub use pm_swarm::{
     BindingStatus, ConsumedHomeBinding, HomeTargetBinding, NewHomeTargetBinding, NewPmSwarmSlice,
     PmSwarmNote, PmSwarmPlan, PmSwarmSlice, RoleTurnGuard, SliceMode, SliceProvenance, SliceState,
+    plan_slice_request_id, slice_attempt_for_plan, slice_ref_for_plan,
 };
 pub use project_brief_read::{
     ProjectQaReadAccess, ScopedOpenInboxItem, ScopedProjectQaBrief, ScopedProjectQaOutcome,

@@ -176,6 +176,44 @@ export interface BotApiSummaryRow {
   readonly avatarSeed?: string;
 }
 
+export interface BotMemoryNoteApiRow {
+  readonly noteId: string;
+  readonly title: string;
+  readonly provenance: string;
+  readonly status: string;
+  readonly expiresAt?: string | number | null;
+}
+
+function normalizeBotMemoryProvenance(
+  provenance: string,
+): "owner" | "bot_proposed" | "external" {
+  if (provenance === "owner") return "owner";
+  if (provenance === "bot_proposed" || provenance === "proposed") return "bot_proposed";
+  return "external";
+}
+
+function normalizeBotMemoryStatus(status: string): "active" | "pending" | "quarantined" {
+  if (status === "quarantined" || status === "rejected") return "quarantined";
+  if (status === "pending") return "pending";
+  return "active";
+}
+
+function normalizeBotMemoryNote(note: BotMemoryNoteApiRow): {
+  readonly noteId: string;
+  readonly title: string;
+  readonly provenance: "owner" | "bot_proposed" | "external";
+  readonly status: "active" | "pending" | "quarantined";
+  readonly expiresAt?: string | number | null;
+} {
+  return {
+    noteId: note.noteId,
+    title: note.title,
+    provenance: normalizeBotMemoryProvenance(note.provenance),
+    status: normalizeBotMemoryStatus(note.status),
+    ...(note.expiresAt !== undefined ? { expiresAt: note.expiresAt } : {}),
+  };
+}
+
 export interface BotDetailPayload {
   readonly bot: BotApiSummaryRow;
   readonly providerBinding?: {
@@ -397,8 +435,8 @@ export function filterActiveApiBots(rows: readonly BotApiSummaryRow[]): BotApiSu
   return rows.filter((row) => !isArchivedBotState(row.state));
 }
 
-export function mapBotStateToStatus(state: string): BotRosterItem["status"] {
-  const normalized = state.trim().toLowerCase();
+export function mapBotStateToStatus(state: string | null | undefined): BotRosterItem["status"] {
+  const normalized = typeof state === "string" ? state.trim().toLowerCase() : "";
   if (normalized === "paused" || normalized === "estopped") {
     return "paused";
   }
@@ -438,7 +476,7 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
     ),
     soulSha256: row.soulSha256 ?? "",
     modelLabel: "default",
-    harnessLabel: `tier-${row.execTier}`,
+    harnessLabel: `tier-${row.execTier ?? 0}`,
     currentRunId: null,
     ephemeralSessions: [],
     computerState: "idle",
@@ -496,20 +534,23 @@ export function mergeBotDetailIntoRosterItem(
       sessionId: sess.botId,
       title: sess.displayName,
     })),
-    memoryNotes: (detail.memoryNotes ?? []).map((note) => ({
-      noteId: note.noteId,
-      title: note.title,
-      provenance: note.provenance,
-      status: note.status,
-      ...(note.expiresAt !== null && note.expiresAt !== undefined
-        ? {
-            expiresAt:
-              typeof note.expiresAt === "number"
-                ? new Date(note.expiresAt).toISOString()
-                : note.expiresAt,
-          }
-        : {}),
-    })),
+    memoryNotes: (detail.memoryNotes ?? []).map((note) => {
+      const normalized = normalizeBotMemoryNote(note);
+      return {
+        noteId: normalized.noteId,
+        title: normalized.title,
+        provenance: normalized.provenance,
+        status: normalized.status,
+        ...(normalized.expiresAt !== null && normalized.expiresAt !== undefined
+          ? {
+              expiresAt:
+                typeof normalized.expiresAt === "number"
+                  ? new Date(normalized.expiresAt).toISOString()
+                  : normalized.expiresAt,
+            }
+          : {}),
+      };
+    }),
     guards: (detail.guards ?? []).map((g) => ({
       actionClass: g.guard,
       mode: g.mode,
@@ -746,14 +787,29 @@ export async function fetchBotScopedData(
   readonly library: BotLibraryEntry[] | null;
 }> {
   const encodedId = encodeURIComponent(botId);
-  const [detail, libraryRes] = await Promise.all([
+  const [detail, libraryRes, memoryRes] = await Promise.all([
     fetchJsonOptional<BotDetailPayload>(`/api/bots/${encodedId}`, signal),
     fetchJsonOptional<{ entries?: BotLibraryEntry[] }>(`/api/bots/${encodedId}/library`, signal),
+    fetchJsonOptional<{ notes?: BotMemoryNoteApiRow[]; items?: BotMemoryNoteApiRow[] }>(
+      `/api/bots/${encodedId}/memory`,
+      signal,
+    ),
   ]);
+
+  const rawMemoryNotes = Array.isArray(memoryRes?.notes)
+    ? memoryRes.notes
+    : Array.isArray(memoryRes?.items)
+      ? memoryRes.items
+      : null;
 
   const activeDetail =
     detail && typeof detail.bot?.botId === "string" && !isArchivedBotState(detail.bot.state)
-      ? detail
+      ? detail.memoryNotes === undefined && rawMemoryNotes !== null
+        ? {
+            ...detail,
+            memoryNotes: rawMemoryNotes.map(normalizeBotMemoryNote),
+          }
+        : detail
       : null;
 
   return {
@@ -1770,6 +1826,58 @@ export async function postBotRoomMessage(
       return { ok: false, error: "전송 결과를 확인하지 못했어요." };
     }
     return { ok: true, room, message, queued: body?.queued === true };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export interface CreateBotRoomPayload {
+  readonly name: string;
+  readonly memberBotIds: readonly string[];
+  readonly mode?: "pipeline" | "round_robin" | "broadcast";
+  readonly autoRun?: boolean;
+}
+
+export type CreateBotRoomResult =
+  | { readonly ok: true; readonly room: BotRoomSummary }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly statusCode?: number;
+      readonly code?: string;
+    };
+
+export async function postCreateBotRoom(
+  payload: CreateBotRoomPayload,
+): Promise<CreateBotRoomResult> {
+  try {
+    const res = await fetch(`${serverOrigin}/api/bots/rooms`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: payload.name.trim(),
+        memberBotIds: payload.memberBotIds,
+        mode: payload.mode ?? "pipeline",
+        autoRun: payload.autoRun ?? false,
+      }),
+    });
+    if (!res.ok) {
+      const parsedErr = await readApiErrorDetails(res, "그룹을 만들지 못했습니다.");
+      return {
+        ok: false,
+        error: parsedErr.message,
+        statusCode: res.status,
+        ...(parsedErr.code ? { code: parsedErr.code } : {}),
+      };
+    }
+    const body = readRecord(await res.json().catch(() => null));
+    const roomSource = readRecord(body?.room) ?? (body?.roomId ? body : null);
+    const room = roomSource ? normalizeRoomSummary(roomSource) : null;
+    if (!room?.roomId) {
+      return { ok: false, error: "그룹 응답 형식이 올바르지 않습니다." };
+    }
+    return { ok: true, room };
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }

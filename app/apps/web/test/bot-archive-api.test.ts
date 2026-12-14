@@ -8,6 +8,7 @@ import {
   mapApiBotsToRosterItems,
   mapApiBotToRosterItem,
   mapBotStateToStatus,
+  mergeBotDetailIntoRosterItem,
 } from "@/components/bots/bots-api";
 
 function makeBotRow(overrides: Partial<BotApiSummaryRow> = {}): BotApiSummaryRow {
@@ -102,5 +103,108 @@ describe("bots-api archived bot handling", () => {
 
     const liveScoped = await fetchBotScopedData("bot-live");
     expect(liveScoped.detail?.bot.botId).toBe("bot-live");
+  });
+
+  it("wires canonical GET /api/bots/:id/memory notes into scoped bot detail without modifying GET detail", async () => {
+    const requestedPaths: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const pathname = new URL(url, "http://127.0.0.1").pathname;
+      requestedPaths.push(pathname);
+      if (pathname === "/api/bots/bot-mem") {
+        return jsonResponse({
+          bot: makeBotRow({ botId: "bot-mem", state: "active" }),
+        });
+      }
+      if (pathname === "/api/bots/bot-mem/memory") {
+        return jsonResponse({
+          botId: "bot-mem",
+          notes: [
+            {
+              noteId: "qax-normal-note",
+              title: "Normal Note",
+              provenance: "owner",
+              status: "active",
+              expiresAt: null,
+            },
+            {
+              noteId: "bot-proposed-note",
+              title: "Proposed Note",
+              provenance: "proposed",
+              status: "pending",
+              expiresAt: 1790000000000,
+            },
+          ],
+        });
+      }
+      if (pathname === "/api/bots/bot-items") {
+        return jsonResponse({
+          bot: makeBotRow({ botId: "bot-items", state: "active" }),
+        });
+      }
+      if (pathname === "/api/bots/bot-items/memory") {
+        return jsonResponse({
+          botId: "bot-items",
+          items: [
+            {
+              noteId: "item-only-note",
+              title: "Items Fallback Note",
+              provenance: "verified",
+              status: "active",
+            },
+          ],
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const scoped = await fetchBotScopedData("bot-mem");
+    expect(requestedPaths).toContain("/api/bots/bot-mem/memory");
+    expect(scoped.detail?.memoryNotes).toEqual([
+      {
+        noteId: "qax-normal-note",
+        title: "Normal Note",
+        provenance: "owner",
+        status: "active",
+        expiresAt: null,
+      },
+      {
+        noteId: "bot-proposed-note",
+        title: "Proposed Note",
+        provenance: "bot_proposed",
+        status: "pending",
+        expiresAt: 1790000000000,
+      },
+    ]);
+
+    const merged = mergeBotDetailIntoRosterItem(
+      mapApiBotToRosterItem(makeBotRow({ botId: "bot-mem" })),
+      scoped.detail!,
+    );
+    expect(merged.memoryNotes).toEqual([
+      {
+        noteId: "qax-normal-note",
+        title: "Normal Note",
+        provenance: "owner",
+        status: "active",
+      },
+      {
+        noteId: "bot-proposed-note",
+        title: "Proposed Note",
+        provenance: "bot_proposed",
+        status: "pending",
+        expiresAt: new Date(1790000000000).toISOString(),
+      },
+    ]);
+
+    const itemsScoped = await fetchBotScopedData("bot-items");
+    expect(itemsScoped.detail?.memoryNotes).toEqual([
+      {
+        noteId: "item-only-note",
+        title: "Items Fallback Note",
+        provenance: "external",
+        status: "active",
+      },
+    ]);
   });
 });
