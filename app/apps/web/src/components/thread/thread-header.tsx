@@ -205,7 +205,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
       </div>
 
       <div className="ml-auto flex shrink-0 items-center gap-0.5">
-        <SessionCostChip sessionId={session.id} className="mr-1 shrink-0 px-2" />
+        <SessionCostChip sessionId={session.id} className="mr-(--s1u) shrink-0 px-(--s2u)" />
         {everyday && <EverydayPromoteMenu session={session} />}
         {(hasRightPanel(session) || layout.sideChat?.parentSessionId === session.id) && (
           <Tooltip>

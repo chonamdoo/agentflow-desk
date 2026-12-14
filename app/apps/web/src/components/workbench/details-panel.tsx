@@ -14,8 +14,7 @@ import { toast } from "sonner";
 import { ProviderMark } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { AutonomyBadge } from "@/components/thread/autonomy";
-import { Button } from "@/components/ui/button";
-import { AuthoritySummary } from "@/components/ui/design-system";
+import { AuthoritySummary, Button, Input } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
 import { usageKeys } from "@/components/usage/api";
 import {
@@ -200,9 +199,9 @@ function SessionCompactionControls({
   return (
     <div
       data-testid="session-compaction-controls"
-      className="flex flex-wrap items-center gap-1.5 pt-1"
+      className="flex flex-wrap items-center gap-(--s1_5u) pt-(--s1u)"
     >
-      <input
+      <Input
         type="number"
         min={1}
         max={100}
@@ -212,7 +211,7 @@ function SessionCompactionControls({
         value={draftPct}
         onChange={(e) => setDraftState({ base: serverThreshold, value: e.target.value })}
         disabled={updatePolicy.isPending}
-        className="h-7 w-16 rounded-md border border-border bg-background px-2 text-2xs tabular-nums"
+        className="h-7 w-16 px-(--s2u) py-0 text-2xs tabular-nums md:text-2xs"
       />
       <Button
         type="button"
@@ -332,13 +331,13 @@ function ContextWindow({ session }: { session: Session }) {
         <SessionCostText sessionId={session.id} />
       </div>
       {hasCumulativeTotals && (
-        <div className="flex items-center justify-between gap-3 text-3xs text-muted-foreground tabular-nums">
+        <div className="flex items-center justify-between gap-(--s3u) text-3xs text-muted-foreground tabular-nums">
           <span>{isKo ? "누적 토큰" : "Cumulative total"}</span>
           <SessionTotalTokensText sessionId={session.id} />
         </div>
       )}
       {compaction && (
-        <div className="space-y-1 pt-0.5">
+        <div className="space-y-(--s1u) pt-(--s0_5u)">
           {thresholdPercent !== null && (
             <div
               data-testid="context-compaction-policy"

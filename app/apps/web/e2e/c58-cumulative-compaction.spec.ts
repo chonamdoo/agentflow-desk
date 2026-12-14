@@ -430,6 +430,72 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
 
     const claudeSid = sessionIds.claude ?? "";
     expect(claudeSid).not.toBe("");
+    const evidenceDir = process.env.AF_EVIDENCE_DIR;
+    if (evidenceDir) mkdirSync(evidenceDir, { recursive: true });
+    const measurements: Record<string, unknown> = {};
+
+    const measureControls = async (targetPage: Page, testId: string) =>
+      targetPage.evaluate((id) => {
+        const root = document.querySelector(`[data-testid="${id}"]`);
+        if (!root) return null;
+        const rootRect = root.getBoundingClientRect();
+        const items = Array.from(root.querySelectorAll("input, button"));
+        const rects = items.map((el) => {
+          const r = el.getBoundingClientRect();
+          const cs = getComputedStyle(el);
+          return {
+            tag: el.tagName.toLowerCase(),
+            testId: el.getAttribute("data-testid") ?? "",
+            left: r.left,
+            right: r.right,
+            top: r.top,
+            bottom: r.bottom,
+            width: r.width,
+            height: r.height,
+            topPad: Number.parseFloat(cs.paddingTop),
+            bottomPad: Number.parseFloat(cs.paddingBottom),
+            symmetricPadDiffPx: Math.abs(
+              Number.parseFloat(cs.paddingTop) - Number.parseFloat(cs.paddingBottom),
+            ),
+            bg: cs.backgroundColor,
+          };
+        });
+        let overlap = false;
+        for (let i = 0; i < rects.length; i += 1) {
+          for (let j = i + 1; j < rects.length; j += 1) {
+            const a = rects[i];
+            const b = rects[j];
+            if (!a || !b) continue;
+            const sameRow = a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+            const horizOverlap = a.left < b.right - 0.5 && b.left < a.right - 0.5;
+            if (sameRow && horizOverlap) overlap = true;
+          }
+        }
+        const clipped = rects.some(
+          (r) =>
+            r.width <= 0 ||
+            r.height <= 0 ||
+            r.left < -0.5 ||
+            r.right > window.innerWidth + 0.5 ||
+            r.left < rootRect.left - 1.5 ||
+            r.right > rootRect.right + 1.5,
+        );
+        const maxSymmetricPadDiffPx = rects.reduce(
+          (acc, r) => Math.max(acc, r.symmetricPadDiffPx),
+          0,
+        );
+        const rootCs = getComputedStyle(document.body);
+        return {
+          viewportWidth: window.innerWidth,
+          overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+          bodyBg: rootCs.backgroundColor,
+          itemCount: rects.length,
+          overlap,
+          clipped,
+          maxSymmetricPadDiffPx,
+        };
+      }, testId);
+
     const lcCtx = await browser.newContext({
       viewport: { width: 1280, height: 800 },
       locale: "ko-KR",
@@ -440,8 +506,45 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     });
 
     await page.goto(`${server.url}/settings/general`, { waitUntil: "networkidle" });
+    await expect(page.getByTestId("global-compaction-setting")).toBeVisible();
+    for (const invalidVal of ["0", "101", "65.9"]) {
+      await page.getByTestId("global-compaction-input").fill(invalidVal);
+      await expect(page.getByTestId("global-compaction-apply")).toBeDisabled();
+    }
     await page.getByTestId("global-compaction-input").fill("50");
+    await expect(page.getByTestId("global-compaction-apply")).toBeEnabled();
     await page.getByTestId("global-compaction-apply").click();
+
+    for (const theme of ["dark", "light"] as const) {
+      await page.evaluate((mode) => {
+        document.documentElement.classList.toggle("dark", mode === "dark");
+        document.documentElement.style.colorScheme = mode;
+      }, theme);
+      for (const vp of [
+        { name: "1280x800", width: 1280, height: 800 },
+        { name: "390x844", width: 390, height: 844 },
+      ]) {
+        await page.setViewportSize({ width: vp.width, height: vp.height });
+        await page.getByTestId("global-compaction-setting").scrollIntoViewIfNeeded();
+        const m = await measureControls(page, "global-compaction-setting");
+        expect(m, `global ${theme} ${vp.name}`).not.toBeNull();
+        expect(m?.overflowX).toBe(0);
+        expect(m?.overlap).toBe(false);
+        expect(m?.clipped).toBe(false);
+        expect(m?.maxSymmetricPadDiffPx).toBeLessThanOrEqual(1.5);
+        measurements[`global-${theme}-${vp.name}`] = m;
+        if (evidenceDir) {
+          await page.screenshot({
+            path: join(evidenceDir, `global-compaction-${theme}-${vp.name}.png`),
+            animations: "disabled",
+          });
+        }
+      }
+    }
+    const gDark = measurements["global-dark-1280x800"] as { bodyBg?: string };
+    const gLight = measurements["global-light-1280x800"] as { bodyBg?: string };
+    expect(gDark.bodyBg).not.toBe(gLight.bodyBg);
+    await page.setViewportSize({ width: 1280, height: 800 });
 
     await expect
       .poll(async () => {
@@ -457,6 +560,75 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     });
     await openDetailsTab(page, false);
     await expect(page.getByTestId("context-compaction-policy")).toBeVisible();
+
+    for (const invalidVal of ["0", "101", "65.9"]) {
+      await page.getByTestId("compaction-threshold-input").fill(invalidVal);
+      await expect(page.getByTestId("compaction-apply-custom")).toBeDisabled();
+    }
+
+    for (const theme of ["dark", "light"] as const) {
+      await page.evaluate((mode) => {
+        document.documentElement.classList.toggle("dark", mode === "dark");
+        document.documentElement.style.colorScheme = mode;
+      }, theme);
+      const m = await measureControls(page, "session-compaction-controls");
+      expect(m, `session-details ${theme} 1280x800`).not.toBeNull();
+      expect(m?.overflowX).toBe(0);
+      expect(m?.overlap).toBe(false);
+      expect(m?.clipped).toBe(false);
+      expect(m?.maxSymmetricPadDiffPx).toBeLessThanOrEqual(1.5);
+      measurements[`session-details-${theme}-1280x800`] = m;
+      if (evidenceDir) {
+        await page.screenshot({
+          path: join(evidenceDir, `session-details-${theme}-1280x800.png`),
+          animations: "disabled",
+        });
+      }
+    }
+
+    const touchMeasureCtx = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+      locale: "ko-KR",
+    });
+    const touchMeasurePage = await touchMeasureCtx.newPage();
+    await touchMeasurePage.goto(
+      `${server.url}/auth/callback?token=${encodeURIComponent(server.token)}`,
+      { waitUntil: "domcontentloaded" },
+    );
+    await touchMeasurePage.goto(`${server.url}/sessions/${encodeURIComponent(claudeSid)}`, {
+      waitUntil: "networkidle",
+    });
+    await openDetailsTab(touchMeasurePage, true);
+    await expect(touchMeasurePage.getByTestId("session-compaction-controls")).toBeVisible();
+    for (const theme of ["dark", "light"] as const) {
+      await touchMeasurePage.evaluate((mode) => {
+        document.documentElement.classList.toggle("dark", mode === "dark");
+        document.documentElement.style.colorScheme = mode;
+      }, theme);
+      const m = await measureControls(touchMeasurePage, "session-compaction-controls");
+      expect(m, `session-details ${theme} 390x844`).not.toBeNull();
+      expect(m?.overflowX).toBe(0);
+      expect(m?.overlap).toBe(false);
+      expect(m?.clipped).toBe(false);
+      expect(m?.maxSymmetricPadDiffPx).toBeLessThanOrEqual(1.5);
+      measurements[`session-details-${theme}-390x844`] = m;
+      if (evidenceDir) {
+        await touchMeasurePage.screenshot({
+          path: join(evidenceDir, `session-details-${theme}-390x844.png`),
+          animations: "disabled",
+        });
+      }
+    }
+    await touchMeasureCtx.close();
+
+    if (evidenceDir) {
+      writeFileSync(
+        join(evidenceDir, "layout-measurements.json"),
+        `${JSON.stringify(measurements, null, 2)}\n`,
+      );
+    }
 
     await page.getByTestId("compaction-threshold-input").fill("65");
     await page.getByTestId("compaction-apply-custom").click();

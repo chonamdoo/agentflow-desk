@@ -8,7 +8,7 @@ import { providerAvailability } from "@/components/composer/model-picker/logic";
 import { ModelPicker } from "@/components/composer/model-picker/model-picker";
 import { KillSwitchButton } from "@/components/factory/kill-switch";
 import { AUTONOMY } from "@/components/thread/autonomy";
-import { Button } from "@/components/ui/button";
+import { Button, Input } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useGlobalStopSetting } from "@/lib/factory";
@@ -92,8 +92,8 @@ function GlobalCompactionSettingRow() {
               : "Currently delegated to each provider's default compaction policy."
         }
       >
-        <div className="flex flex-wrap items-center gap-1.5">
-          <input
+        <div className="flex flex-wrap items-center gap-(--s1_5u)">
+          <Input
             type="number"
             min={1}
             max={100}
@@ -102,7 +102,7 @@ function GlobalCompactionSettingRow() {
             data-testid="global-compaction-input"
             value={draft}
             onChange={(e) => setDraftState({ base: serverThreshold, value: e.target.value })}
-            className="h-8 w-16 rounded-md border border-border bg-background px-2 text-xs tabular-nums"
+            className="h-8 w-16 px-(--s2u) py-0 text-xs tabular-nums md:text-xs"
           />
           <Button
             type="button"
