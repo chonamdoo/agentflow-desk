@@ -3,6 +3,13 @@ package com.agentflow.mobile
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -14,7 +21,13 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.AgentFlowSnackbar
+import com.agentflow.mobile.core.designsystem.components.SnackbarTone
+import com.agentflow.mobile.core.designsystem.components.dismissTransientSuccessSnackbar
+import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 import com.agentflow.mobile.core.model.ApprovalFeedState
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
@@ -202,5 +215,75 @@ class FourTabShellAndApprovalParityTest {
         )
         val mapped = DeskMappers.mapApproval(dto, null)
         assertEquals("README.md 변경을 반영하기 전에 소유자 확인을 요청합니다.", mapped.botProseNote)
+    }
+
+    @Test
+    fun approvalSnackbarShowsAndAutoDismissesOnSameScreenWhilePreservingErrorAndActionSnackbars() {
+        lateinit var hostState: SnackbarHostState
+        lateinit var scope: CoroutineScope
+        var lastResult: SnackbarResult? = null
+
+        composeRule.setContent {
+            hostState = remember { SnackbarHostState() }
+            scope = rememberCoroutineScope()
+            AgentFlowTheme(darkTheme = false) {
+                Scaffold(
+                    snackbarHost = { SnackbarHost(hostState = hostState) { AgentFlowSnackbar(it) } },
+                ) { _ ->
+                    Box(modifier = Modifier.fillMaxSize())
+                }
+            }
+        }
+
+        composeRule.mainClock.autoAdvance = false
+        composeRule.runOnIdle {
+            scope.launch {
+                lastResult = hostState.showAgentFlowSnackbar(
+                    message = "접수했습니다",
+                    tone = SnackbarTone.SUCCESS,
+                    duration = SnackbarDuration.Short,
+                )
+            }
+        }
+        composeRule.mainClock.advanceTimeBy(300L)
+        composeRule.onNodeWithText("접수했습니다").assertIsDisplayed()
+
+        composeRule.mainClock.advanceTimeBy(4_500L)
+        composeRule.onAllNodesWithText("접수했습니다").assertCountEquals(0)
+        assertEquals(SnackbarResult.Dismissed, lastResult)
+
+        var errorResult: SnackbarResult? = null
+        composeRule.runOnIdle {
+            scope.launch {
+                errorResult = hostState.showAgentFlowSnackbar(
+                    message = "승인 요청 전송 실패",
+                    tone = SnackbarTone.ERROR,
+                    actionLabel = "다시 시도",
+                    duration = SnackbarDuration.Long,
+                )
+            }
+        }
+        composeRule.mainClock.advanceTimeBy(300L)
+        composeRule.onNodeWithText("승인 요청 전송 실패").assertIsDisplayed()
+        assertEquals(false, hostState.dismissTransientSuccessSnackbar())
+        composeRule.onNodeWithText("승인 요청 전송 실패").assertIsDisplayed()
+        composeRule.onNodeWithText("다시 시도").assertIsDisplayed().performClick()
+        composeRule.mainClock.advanceTimeBy(300L)
+        assertEquals(SnackbarResult.ActionPerformed, errorResult)
+
+        composeRule.runOnIdle {
+            scope.launch {
+                hostState.showAgentFlowSnackbar(
+                    message = "접수했습니다",
+                    tone = SnackbarTone.SUCCESS,
+                    duration = SnackbarDuration.Short,
+                )
+            }
+        }
+        composeRule.mainClock.advanceTimeBy(300L)
+        composeRule.onNodeWithText("접수했습니다").assertIsDisplayed()
+        assertEquals(true, hostState.dismissTransientSuccessSnackbar())
+        composeRule.mainClock.advanceTimeBy(300L)
+        composeRule.onAllNodesWithText("접수했습니다").assertCountEquals(0)
     }
 }

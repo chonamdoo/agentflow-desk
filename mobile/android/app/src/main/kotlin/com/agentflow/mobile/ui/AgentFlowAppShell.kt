@@ -53,6 +53,7 @@ import com.agentflow.mobile.core.designsystem.components.AgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.components.AgentFlowTabBar
 import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.TabSpec
+import com.agentflow.mobile.core.designsystem.components.dismissTransientSuccessSnackbar
 import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -242,7 +243,7 @@ fun AgentFlowAppShell(
     }
 
     fun selectTab(tab: TopLevelTab) {
-        snackbarHostState.currentSnackbarData?.dismiss()
+        snackbarHostState.dismissTransientSuccessSnackbar()
         backStack.clear()
         backStack.add(tab.destination)
     }

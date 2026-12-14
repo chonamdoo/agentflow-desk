@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.util.Log
+import android.view.accessibility.AccessibilityManager
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -99,11 +100,11 @@ class ShellAndApprovalsRealServerE2eTest {
 
             composeRule.onNodeWithTag("home-project-target-picker").assertIsDisplayed().performClick()
             composeRule.waitForIdle()
-            assertTrue("Project target sheet must show real project atlas-api", waitForNode("atlas-api", 10_000L))
-            composeRule.onAllNodesWithText("atlas-api").onFirst().performClick()
+            assertTrue("Project target sheet must show real project agentflow-desk", waitForNode("agentflow-desk", 10_000L))
+            composeRule.onAllNodesWithText("agentflow-desk").onFirst().performClick()
             composeRule.waitForIdle()
             assertTrue(
-                "Selecting atlas-api must show clear target button inside composer",
+                "Selecting agentflow-desk must show clear target button inside composer",
                 waitForCondition(10_000L) {
                     composeRule.onAllNodesWithTag("home-project-target-clear").fetchSemanticsNodes().isNotEmpty()
                 },
@@ -195,9 +196,13 @@ class ShellAndApprovalsRealServerE2eTest {
 
             clickTab("봇")
             assertTrue(
-                "봇 tab must prioritize 개인 봇 and 그룹 대화",
+                "봇 tab must prioritize 개인 봇 (3 bots) and 그룹 대화 (2 rooms)",
                 waitForCondition(15_000L) {
-                    hasAnyNodeWithText("개인 봇") && hasAnyNodeWithText("PR 리뷰") && hasAnyNodeWithText("그룹 대화")
+                    hasAnyNodeWithText("개인 봇") &&
+                        hasAnyNodeWithText("딥 드릴") &&
+                        hasAnyNodeWithText("PR 리뷰") &&
+                        hasAnyNodeWithText("UI 디자인") &&
+                        hasAnyNodeWithText("그룹 대화")
                 },
             )
             Thread.sleep(500L)
@@ -282,6 +287,9 @@ class ShellAndApprovalsRealServerE2eTest {
             composeRule.onAllNodes(hasSetTextAction()).onFirst().performTextInput("CI 검증 후 재시도 필요")
             composeRule.waitForIdle()
             scrollToAndClick("거절 보내기")
+            val rejectToastSeen = waitForCondition(8_000L) { hasSubstringNode("접수했습니다") }
+            Log.i("ShellApprovalsE2E", "reject_toast_seen=$rejectToastSeen labels=${safeVisibleLabels()}")
+            assertTrue("Rejecting approval must show '접수했습니다' feedback snackbar", rejectToastSeen)
             assertTrue(
                 "Rejected approval must leave pending state",
                 waitForCondition(25_000L) {
@@ -295,6 +303,16 @@ class ShellAndApprovalsRealServerE2eTest {
                 waitForCondition(25_000L) {
                     hasAnyNodeWithText("확인 1") && hasSubstringNode("docs.approve")
                 },
+            )
+            clickTab("홈")
+            assertTrue(
+                "Switching to Home tab must leave zero stale '접수했습니다' snackbar",
+                waitForCondition(8_000L) { !hasSubstringNode("접수했습니다") },
+            )
+            clickTab("확인")
+            assertTrue(
+                "Returning to Confirm tab must still show docs.approve",
+                waitForCondition(15_000L) { hasAnyNodeWithText("확인 1") && hasSubstringNode("docs.approve") },
             )
 
             postControl(ctrlUrl, "/__test_ctrl/theme?mode=light")
@@ -318,6 +336,18 @@ class ShellAndApprovalsRealServerE2eTest {
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-approval-detail")
 
             scrollToAndClick("승인")
+            val approveToastStartMs = System.currentTimeMillis()
+            val approveToastSeen = waitForCondition(8_000L) { hasSubstringNode("접수했습니다") }
+            val a11yManager = context.getSystemService(AccessibilityManager::class.java)
+            val recommendedShortMs = a11yManager?.getRecommendedTimeoutMillis(
+                4_000,
+                AccessibilityManager.FLAG_CONTENT_ICONS or AccessibilityManager.FLAG_CONTENT_TEXT,
+            ) ?: 4_000
+            Log.i(
+                "ShellApprovalsE2E",
+                "approve_toast_seen=$approveToastSeen recommendedShortMs=$recommendedShortMs labels=${safeVisibleLabels()}",
+            )
+            assertTrue("Approving must display '접수했습니다' feedback snackbar", approveToastSeen)
             assertTrue(
                 "Approved card must settle from authoritative snapshot",
                 waitForCondition(25_000L) {
@@ -332,6 +362,33 @@ class ShellAndApprovalsRealServerE2eTest {
                     hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
                 },
             )
+            val naturalWaitBudgetMs = maxOf(15_000L, recommendedShortMs.toLong() + 6_000L)
+            var nextLogAtMs = System.currentTimeMillis()
+            val naturallyDismissed = waitForCondition(naturalWaitBudgetMs) {
+                val present = hasSubstringNode("접수했습니다")
+                val now = System.currentTimeMillis()
+                if (now >= nextLogAtMs) {
+                    Log.i(
+                        "ShellApprovalsE2E",
+                        "same_confirm_snackbar_poll elapsedMs=${now - approveToastStartMs} present=$present labels=${safeVisibleLabels()}",
+                    )
+                    nextLogAtMs = now + 2_000L
+                }
+                !present
+            }
+            val naturalDismissElapsedMs = System.currentTimeMillis() - approveToastStartMs
+            Log.i(
+                "ShellApprovalsE2E",
+                "same_confirm_snackbar_done naturallyDismissed=$naturallyDismissed elapsedMs=$naturalDismissElapsedMs recommendedShortMs=$recommendedShortMs labels=${safeVisibleLabels()}",
+            )
+            assertTrue(
+                "Approval snackbar must naturally auto-dismiss on the SAME Confirm tab without switching tabs (elapsedMs=$naturalDismissElapsedMs recommendedShortMs=$recommendedShortMs labels=${safeVisibleLabels()})",
+                naturallyDismissed,
+            )
+            composeRule.onAllNodesWithText("접수했습니다", substring = true).assertCountEquals(0)
+            composeRule.onAllNodesWithText("정지").assertCountEquals(0)
+            Thread.sleep(500L)
+            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-confirm-empty")
 
             clickTab("홈")
             assertTrue(
@@ -341,7 +398,6 @@ class ShellAndApprovalsRealServerE2eTest {
                         !hasAnyNodeWithText("재연결 필요") &&
                         !hasAnyNodeWithText("기기 다시 연결") &&
                         !hasSubstringNode("접수했습니다") &&
-                        !hasSubstringNode("승인했습니다") &&
                         hasAnyNodeWithText("무엇을 맡길까요?") &&
                         hasAnyNodeWithText("이어서 확인할 일") &&
                         hasAnyNodeWithText("주요 폴더와 처음 읽을 파일을 알려 줘") &&
@@ -351,20 +407,11 @@ class ShellAndApprovalsRealServerE2eTest {
             Thread.sleep(600L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-home")
 
-            clickTab("확인")
-            assertTrue(
-                "Light theme 확인 tab must preserve empty state without fixed top global stop or stale snackbar",
-                waitForCondition(15_000L) {
-                    hasAnyNodeWithText("확인 0") &&
-                        hasAnyNodeWithText("확인할 항목이 없습니다") &&
-                        !hasSubstringNode("접수했습니다")
-                },
-            )
-            composeRule.onAllNodesWithText("정지").assertCountEquals(0)
-            Thread.sleep(500L)
-            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-confirm-empty")
-
             clickTab("프로젝트")
+            assertTrue(
+                "Light Projects tab must show 24 projects",
+                waitForCondition(15_000L) { hasAnyNodeWithText("프로젝트") && hasSubstringNode("24") },
+            )
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-projects")
 

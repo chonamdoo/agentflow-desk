@@ -789,6 +789,16 @@ suspend fun SnackbarHostState.showAgentFlowSnackbar(
     ),
 )
 
+fun SnackbarHostState.dismissTransientSuccessSnackbar(): Boolean {
+    val current = currentSnackbarData ?: return false
+    val visuals = current.visuals as? AgentFlowSnackbarVisuals ?: return false
+    if (visuals.tone != SnackbarTone.SUCCESS || visuals.actionLabel != null) {
+        return false
+    }
+    current.dismiss()
+    return true
+}
+
 fun inferSnackbarTone(message: String): SnackbarTone {
     val normalized = message.trim()
     val errorKeywords = listOf(
