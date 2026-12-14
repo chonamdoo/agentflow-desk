@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ use crate::bench::BenchTracker;
 use crate::cli::Args;
 use crate::composer::{ComposerAttachment, ComposerAttachmentKind};
 use crate::icons::DeskAssets;
+use crate::theme::ThemeMode;
 use crate::project_home_confirm::{PreSendReadiness, PreSendTargetKind};
 use crate::project_home_starters::{
     DraftTargetKey, StarterAction, StarterResolutionMode, home_starter_cards,
@@ -2327,6 +2329,268 @@ pub fn run() {
                 println!(
                     "AMBIGUOUS_PROPOSAL_CONFIRM_E2E_VERIFIED binding_id={ambig_binding_id} project_id={ambig_cand_id} auto_send=false detach_restore=true new_draft_preserved=true cancel_cleared=true disconnect_cleared=true"
                 );
+
+                let narrow_probe: crate::bots_pane::LayoutProbe =
+                    Arc::new(Mutex::new(HashMap::new()));
+                let (narrow_ui_tx, narrow_ui_rx) = async_channel::unbounded();
+                let narrow_backend = Arc::new(BackendController::new(
+                    Arc::clone(&runtime_flow),
+                    narrow_ui_tx.clone(),
+                ));
+                narrow_backend.connect_client(client_flow.clone());
+                let narrow_bench = Arc::new(Mutex::new(BenchTracker::start_from(
+                    Instant::now(),
+                    None,
+                    None,
+                )));
+                let narrow_args = <Args as clap::Parser>::parse_from(["desk-gpui"]);
+                let narrow_entity_slot: Arc<Mutex<Option<Entity<DeskApp>>>> =
+                    Arc::new(Mutex::new(None));
+                let narrow_entity_init = Arc::clone(&narrow_entity_slot);
+                let narrow_backend_win = Arc::clone(&narrow_backend);
+                let narrow_probe_win = Arc::clone(&narrow_probe);
+                let narrow_win = cx
+                    .update(|cx| {
+                        cx.open_window(
+                            WindowOptions {
+                                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                    point(px(-20000.0), px(-20000.0)),
+                                    size(px(900.0), px(640.0)),
+                                ))),
+                                titlebar: Some(crate::platform_titlebar_options()),
+                                show: false,
+                                focus: false,
+                                ..Default::default()
+                            },
+                            move |window, cx| {
+                                let entity = cx.new(|cx| {
+                                    let app = DeskApp::new(
+                                        window,
+                                        cx,
+                                        &narrow_args,
+                                        narrow_backend_win,
+                                        narrow_bench,
+                                        narrow_ui_rx,
+                                        None,
+                                        ConnectionMode::Local {
+                                            is_standalone: true,
+                                            identity: None,
+                                        },
+                                        Some(HostMode::Normal),
+                                        None,
+                                    );
+                                    app.thread_pane.update(cx, |pane, _| {
+                                        pane.layout_probe = Some(narrow_probe_win);
+                                    });
+                                    app
+                                });
+                                *narrow_entity_init.lock().expect("narrow entity") =
+                                    Some(entity.clone());
+                                entity
+                            },
+                        )
+                        .expect("open 900x640 narrow hidden DeskApp window")
+                    })
+                    .expect("open narrow window on cx");
+                let narrow_any_win: AnyWindowHandle = narrow_win.into();
+                let narrow_app = narrow_entity_slot
+                    .lock()
+                    .expect("narrow entity")
+                    .take()
+                    .expect("narrow DeskApp entity");
+
+                wait_for_ui(cx, &narrow_app, "900x640 narrow Home hydration", |cx| {
+                    narrow_app
+                        .read_with(cx, |app, cx| {
+                            app.center_mode == CenterMode::Home
+                                && app.has_project(&project_id_flow)
+                                && app.thread_pane.read(cx).send_connection().is_some()
+                        })
+                        .expect("read narrow hydration")
+                })
+                .await;
+
+                let assert_composer_pinned_900x640 =
+                    |stage: &str, probe: &crate::bots_pane::LayoutProbe| {
+                        let map = probe.lock().expect("narrow probe");
+                        let card = *map
+                            .get("thread-composer-card")
+                            .unwrap_or_else(|| panic!("{stage}: missing thread-composer-card bounds"));
+                        let send_btn = *map
+                            .get("thread-send-btn")
+                            .unwrap_or_else(|| panic!("{stage}: missing thread-send-btn bounds"));
+                        let card_top = f32::from(card.origin.y);
+                        let card_bottom = f32::from(card.origin.y + card.size.height);
+                        let btn_bottom = f32::from(send_btn.origin.y + send_btn.size.height);
+                        assert!(
+                            card_top >= 48.0 && card_bottom <= 610.0,
+                            "{stage}: thread-composer-card escaped 900x640 content bounds (48..610): top={card_top:.1} bottom={card_bottom:.1} h={:.1}",
+                            f32::from(card.size.height)
+                        );
+                        assert!(
+                            btn_bottom <= 610.0,
+                            "{stage}: thread-send-btn escaped 900x640 bottom (<=610): bottom={btn_bottom:.1}"
+                        );
+                        (card_top, card_bottom, btn_bottom)
+                    };
+
+                for (theme_label, mode) in [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)] {
+                    narrow_app
+                        .update(cx, |app, cx| {
+                            app.set_theme_mode(mode, cx);
+                        })
+                        .expect("set narrow theme");
+                    settle_and_draw(cx, narrow_any_win).await;
+                    let (t, b, sb) = assert_composer_pinned_900x640(
+                        &format!("900x640-home-starters-{theme_label}"),
+                        &narrow_probe,
+                    );
+                    println!(
+                        "NARROW_900X640_HOME_STARTERS_{} composer_top={t:.1} composer_bottom={b:.1} send_bottom={sb:.1}",
+                        theme_label.to_ascii_uppercase()
+                    );
+                }
+
+                let orch_sid_900 = narrow_app
+                    .read_with(cx, |app, _| app.active_session_id.clone())
+                    .expect("read orch sid");
+                let count_orch_user_turns = |sid_opt: &Option<String>| -> usize {
+                    let Some(sid) = sid_opt.as_deref() else {
+                        return 0;
+                    };
+                    runtime_flow
+                        .block_on(client_flow.get_session_snapshot(sid))
+                        .map(|snap| snap.turns.len())
+                        .unwrap_or(0)
+                };
+                let orch_turns_before = count_orch_user_turns(&orch_sid_900);
+
+                narrow_app
+                    .update(cx, |app, cx| {
+                        app.handle_project_home_starter_click(&home_starter_cards()[0], cx);
+                    })
+                    .expect("click starter on 900x640");
+                for (theme_label, mode) in [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)] {
+                    narrow_app
+                        .update(cx, |app, cx| {
+                            app.set_theme_mode(mode, cx);
+                        })
+                        .expect("set narrow theme undo");
+                    settle_and_draw(cx, narrow_any_win).await;
+                    let (t, b, sb) = assert_composer_pinned_900x640(
+                        &format!("900x640-starter-undo-{theme_label}"),
+                        &narrow_probe,
+                    );
+                    println!(
+                        "NARROW_900X640_STARTER_UNDO_{} composer_top={t:.1} composer_bottom={b:.1} send_bottom={sb:.1}",
+                        theme_label.to_ascii_uppercase()
+                    );
+                }
+                assert_eq!(
+                    count_orch_user_turns(&orch_sid_900),
+                    orch_turns_before,
+                    "starter tap must not send"
+                );
+
+                narrow_app
+                    .update(cx, |app, cx| {
+                        app.undo_project_home_starter(cx);
+                    })
+                    .expect("undo starter on 900x640");
+                settle_and_draw(cx, narrow_any_win).await;
+                let (after_undo_text, _) = read_thread_draft(cx, &narrow_app);
+                assert_eq!(after_undo_text, "", "undo must restore empty draft");
+                assert_eq!(
+                    count_orch_user_turns(&orch_sid_900),
+                    orch_turns_before,
+                    "undo must keep server sends at 0"
+                );
+
+                narrow_app
+                    .update(cx, |app, cx| {
+                        app.handle_project_home_starter_click(&home_starter_cards()[0], cx);
+                        app.thread_pane.update(cx, |pane, cx| {
+                            pane.composer.replace_text_in_range(None, " 한글 추가 입력");
+                            cx.notify();
+                        });
+                    })
+                    .expect("starter + Korean input");
+                settle_and_draw(cx, narrow_any_win).await;
+                let (ko_draft, _) = read_thread_draft(cx, &narrow_app);
+                assert!(
+                    ko_draft.contains("글이나 메모") && ko_draft.contains("한글 추가 입력"),
+                    "starter + Korean typing must both remain in composer: {ko_draft:?}"
+                );
+                assert_eq!(
+                    count_orch_user_turns(&orch_sid_900),
+                    orch_turns_before,
+                    "editing starter + Korean text must keep sends at 0 before submit"
+                );
+
+                narrow_app
+                    .update(cx, |app, cx| {
+                        app.thread_pane.update(cx, |pane, cx| {
+                            pane.trigger_send(cx);
+                        });
+                    })
+                    .expect("single submit starter + Korean");
+                wait_for_ui(cx, &narrow_app, "single send turn delta == 1", |_| {
+                    count_orch_user_turns(&orch_sid_900) == orch_turns_before + 1
+                })
+                .await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                assert_eq!(
+                    count_orch_user_turns(&orch_sid_900),
+                    orch_turns_before + 1,
+                    "single submit must produce exactly 1 server turn (0 duplicates)"
+                );
+
+                narrow_app
+                    .update(cx, |app, cx| {
+                        app.thread_pane.update(cx, |pane, cx| {
+                            pane.composer.clear();
+                            pane.composer
+                                .replace_text_in_range(None, "/pm ambiguous-narrow 좁은 화면 배너 검증");
+                            pane.trigger_send(cx);
+                        });
+                    })
+                    .expect("trigger ambiguous banner on 900x640");
+                wait_for_ui(cx, &narrow_app, "ambiguous banner visible on 900x640", |cx| {
+                    narrow_app
+                        .read_with(cx, |app, _| {
+                            matches!(
+                                app.home_project_request_state,
+                                HomeProjectRequestUiState::Ambiguous { .. }
+                            ) && app.pending_target_suggestion.is_some()
+                        })
+                        .expect("read narrow ambiguous")
+                })
+                .await;
+                for (theme_label, mode) in [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)] {
+                    narrow_app
+                        .update(cx, |app, cx| {
+                            app.set_theme_mode(mode, cx);
+                        })
+                        .expect("set narrow theme ambiguous");
+                    settle_and_draw(cx, narrow_any_win).await;
+                    let (t, b, sb) = assert_composer_pinned_900x640(
+                        &format!("900x640-ambiguous-banner-{theme_label}"),
+                        &narrow_probe,
+                    );
+                    println!(
+                        "NARROW_900X640_AMBIGUOUS_BANNER_{} composer_top={t:.1} composer_bottom={b:.1} send_bottom={sb:.1}",
+                        theme_label.to_ascii_uppercase()
+                    );
+                }
+                assert_eq!(
+                    count_orch_user_turns(&orch_sid_900),
+                    orch_turns_before + 1,
+                    "ambiguous /pm directive must not create extra orchestrator turn"
+                );
+                narrow_backend.shutdown();
+                println!("NARROW_900X640_COMPOSER_AND_AMBIGUOUS_BANNER_VERIFIED");
 
                 backend_flow.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {

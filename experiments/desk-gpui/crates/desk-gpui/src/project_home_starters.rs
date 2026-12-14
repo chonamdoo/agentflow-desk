@@ -1044,13 +1044,24 @@ pub(crate) fn render_home_starter_surface(
     callbacks: StarterSurfaceCallbacks,
 ) -> Div {
     let layout = resolve_starter_grid_layout(workspace_width);
+    let compact_vertical = layout == StarterGridLayout::SingleColumn;
+    let vertical_gap = if compact_vertical {
+        space::S2U
+    } else {
+        space::S3_5U
+    };
+    let top_pad = if compact_vertical {
+        space::S2U
+    } else {
+        space::S4U
+    };
     let mut inner = div()
         .w_full()
         .max_w(px(thread_layout::READING_MAX_WIDTH_PX))
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(space::S3_5U))
+        .gap(px(vertical_gap))
         .child(
             div()
                 .w_full()
@@ -1184,9 +1195,8 @@ pub(crate) fn render_home_starter_surface(
 
     div()
         .w_full()
-        .flex_shrink_0()
         .px(px(space::S6U))
-        .pt(px(space::S4U))
+        .pt(px(top_pad))
         .pb(px(space::S2U))
         .flex()
         .justify_center()
@@ -1197,18 +1207,30 @@ pub(crate) fn render_project_starter_surface(
     target: &DraftTargetKey,
     project_name: &str,
     workspace_width: f32,
+    resume_hint: Option<&ResumeSessionHint>,
     undo_snapshot: Option<&DraftUndoSnapshot>,
     palette: &'static ThemePalette,
     callbacks: StarterSurfaceCallbacks,
 ) -> Div {
     let layout = resolve_starter_grid_layout(workspace_width);
+    let compact_vertical = layout == StarterGridLayout::SingleColumn;
+    let vertical_gap = if compact_vertical {
+        space::S2U
+    } else {
+        space::S3_5U
+    };
+    let top_pad = if compact_vertical {
+        space::S2U
+    } else {
+        space::S4U
+    };
     let mut inner = div()
         .w_full()
         .max_w(px(thread_layout::READING_MAX_WIDTH_PX))
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(space::S3_5U))
+        .gap(px(vertical_gap))
         .child(
             div()
                 .w_full()
@@ -1252,7 +1274,77 @@ pub(crate) fn render_project_starter_surface(
                         .text_color(rgb(palette.fg4))
                         .child(PROJECT_NO_MATERIAL_NOTE),
                 ),
-        )
+        );
+
+    if let (Some(hint), Some(on_resume)) = (resume_hint, callbacks.on_resume_session) {
+        let sid = hint.session_id.clone();
+        inner = inner.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg3))
+                        .child("이전 작업 문제 확인하기"),
+                )
+                .child(
+                    div()
+                        .id("project-starter-problem-session-row")
+                        .w_full()
+                        .px(px(space::S3_5U))
+                        .py(px(space::S2_5U))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.s1))
+                        .hover(|s| s.bg(rgb(palette.s2)))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .shadow(palette.lift_1())
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2_5U))
+                        .on_click(move |_, window, cx| on_resume(sid.clone(), window, cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(space::S0_5U))
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::UI))
+                                        .line_height(px(type_scale::LH_UI))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .truncate()
+                                        .child(SharedString::from(hint.title.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::XS2))
+                                        .line_height(px(type_scale::LH_XS2))
+                                        .text_color(rgb(palette.fg3))
+                                        .truncate()
+                                        .child(SharedString::from(hint.subtitle.clone())),
+                                ),
+                        )
+                        .child(div().flex_shrink_0().child(icon_svg(
+                            IconName::ChevronRight,
+                            type_scale::UI,
+                            Hsla::from(rgb(palette.fg3)),
+                        ))),
+                ),
+        );
+    }
+
+    inner = inner
         .child(render_starter_cards_grid(
             project_neutral_starter_cards(),
             layout,
@@ -1279,9 +1371,8 @@ pub(crate) fn render_project_starter_surface(
 
     div()
         .w_full()
-        .flex_shrink_0()
         .px(px(space::S6U))
-        .pt(px(space::S4U))
+        .pt(px(top_pad))
         .pb(px(space::S2U))
         .flex()
         .justify_center()

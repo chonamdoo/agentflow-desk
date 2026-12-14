@@ -2348,6 +2348,8 @@ pub struct DeskApp {
     pending_new_project_starter: Option<PendingProjectStarterPrefill>,
     pending_project_draft_prefill: Option<(String, String)>,
     project_tasks_scroll: ScrollHandle,
+    home_starter_scroll: ScrollHandle,
+    project_starter_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
     setup_state: SetupViewState,
     setup_scroll: ScrollHandle,
@@ -5132,6 +5134,8 @@ impl DeskApp {
             pending_new_project_starter: None,
             pending_project_draft_prefill: None,
             project_tasks_scroll: ScrollHandle::new(),
+            home_starter_scroll: ScrollHandle::new(),
+            project_starter_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             setup_state: SetupViewState::default(),
             setup_scroll: ScrollHandle::new(),
@@ -15173,12 +15177,15 @@ impl DeskApp {
         let orch_id = self.orchestrator_session_id.as_deref();
         let picked = sessions
             .iter()
-            .find(|s| {
-                Some(s.id.as_str()) != orch_id
-                    && matches!(
-                        s.status.as_str(),
-                        "running" | "waiting_approval" | "waiting_input" | "paused" | "failed"
-                    )
+            .find(|s| Some(s.id.as_str()) != orch_id && s.status == "failed")
+            .or_else(|| {
+                sessions.iter().find(|s| {
+                    Some(s.id.as_str()) != orch_id
+                        && matches!(
+                            s.status.as_str(),
+                            "waiting_approval" | "waiting_input" | "running" | "paused"
+                        )
+                })
             })
             .or_else(|| sessions.iter().find(|s| Some(s.id.as_str()) != orch_id))?;
         let project_label = picked
@@ -15196,6 +15203,39 @@ impl DeskApp {
             session_id: picked.id.clone(),
             title,
             subtitle: format!("{project_label} · {}", picked.status),
+        })
+    }
+
+    fn project_problem_session_hint(
+        &self,
+        project_id: &str,
+        cx: &Context<Self>,
+    ) -> Option<project_home_starters::ResumeSessionHint> {
+        let sessions = &self.task_pane.read(cx).sessions;
+        let orch_id = self.orchestrator_session_id.as_deref();
+        let picked = sessions
+            .iter()
+            .find(|s| {
+                Some(s.id.as_str()) != orch_id
+                    && s.project_id.as_deref() == Some(project_id)
+                    && s.status == "failed"
+            })
+            .or_else(|| {
+                sessions.iter().find(|s| {
+                    Some(s.id.as_str()) != orch_id
+                        && s.project_id.as_deref() == Some(project_id)
+                        && matches!(s.status.as_str(), "waiting_approval" | "waiting_input")
+                })
+            })?;
+        let title = if picked.title.trim().is_empty() {
+            "이전 문제 대화로 이동".to_string()
+        } else {
+            picked.title.clone()
+        };
+        Some(project_home_starters::ResumeSessionHint {
+            session_id: picked.id.clone(),
+            title,
+            subtitle: format!("문제 상태 · {}", picked.status),
         })
     }
 
@@ -15325,15 +15365,14 @@ impl DeskApp {
 
                 let mut card = div()
                     .id(("home-project-pill", ix))
-                    .min_w_0()
                     .max_w_full()
                     .relative()
                     .flex()
                     .items_center()
                     .gap(px(space::S2U))
-                    .px(px(space::legacy::PX11))
-                    .py(px(6.5))
-                    .rounded(px(11.0))
+                    .px(px(space::S3U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::LG))
                     .bg(rgb(palette.s1))
                     .hover(|s| s.bg(rgb(palette.s2)))
                     .border_1()
@@ -15348,15 +15387,16 @@ impl DeskApp {
                     }))
                     .child(icon_svg(
                         IconName::Folder,
-                        13.0,
+                        theme::type_scale::UI,
                         Hsla::from(rgb(palette.fg3)),
                     ))
                     .child(
                         div()
-                            .text_size(px(type_scale::legacy::T12))
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg))
-                            .min_w_0()
                             .truncate()
                             .child(project.name.clone()),
                     );
@@ -15365,8 +15405,8 @@ impl DeskApp {
                     let (fg, bg, border) = palette.badge_colors(tone);
                     card.child(
                         div()
-                            .px(px(6.5))
-                            .py(px(1.5))
+                            .px(px(space::S1_5U))
+                            .py(px(space::S0_5U))
                             .rounded_full()
                             .bg(bg)
                             .border_1()
@@ -15382,9 +15422,9 @@ impl DeskApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(4.5))
+                            .gap(px(space::S1U))
                             .pl(px(space::S0_5U))
-                            .child(div().size(px(5.5)).rounded_full().bg(dot_color))
+                            .child(div().size(px(space::S1_5U)).rounded_full().bg(dot_color))
                             .child(
                                 div()
                                     .text_size(px(type_scale::XS2))
@@ -15531,7 +15571,7 @@ impl DeskApp {
         let confirm_tx = self.backend.ui_tx.clone();
         let dismiss_tx = self.backend.ui_tx.clone();
         let open_tx = self.backend.ui_tx.clone();
-        if let Some(status_card) =
+        let status_card_wrap =
             ui_components::home_project_request::render_home_project_request_card(
                 &self.home_project_request_state,
                 palette,
@@ -15545,11 +15585,9 @@ impl DeskApp {
                     let _ = open_tx.try_send(BackendMsg::SelectProject(pid));
                 }),
             )
-        {
-            col = col.child(
+            .map(|status_card| {
                 div()
                     .w_full()
-                    .flex_shrink_0()
                     .px(px(theme::space::S6U))
                     .pt(px(theme::space::S1U))
                     .pb(px(theme::space::S1U))
@@ -15560,14 +15598,16 @@ impl DeskApp {
                             .w_full()
                             .max_w(px(THREAD_READING_MAX_WIDTH_PX))
                             .child(status_card),
-                    ),
-            );
-        }
+                    )
+            });
 
         let show_home_starters = {
             let thread = self.thread_pane.read(cx);
             !self.new_task_draft_mode && !thread.loading && thread.items.is_empty()
         };
+        self.thread_pane.update(cx, |pane, _| {
+            pane.set_suppress_empty_placeholder(show_home_starters);
+        });
         if show_home_starters {
             let resume_hint = self.home_resume_session_hint(cx);
             let active_undo = {
@@ -15583,7 +15623,11 @@ impl DeskApp {
             let app_starter = cx.entity();
             let app_resume = cx.entity();
             let app_undo = cx.entity();
-            col = col.child(project_home_starters::render_home_starter_surface(
+            let mut upper_scroll = div().w_full().flex().flex_col();
+            if let Some(status_wrap) = status_card_wrap {
+                upper_scroll = upper_scroll.child(status_wrap);
+            }
+            upper_scroll = upper_scroll.child(project_home_starters::render_home_starter_surface(
                 workspace_width,
                 resume_hint.as_ref(),
                 active_undo,
@@ -15606,6 +15650,38 @@ impl DeskApp {
                     })),
                 },
             ));
+            col = col.child(
+                div()
+                    .id("home-starter-scroll-viewport")
+                    .block()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.home_starter_scroll)
+                    .child(upper_scroll),
+            );
+            return col.child(
+                div()
+                    .flex_shrink_0()
+                    .w_full()
+                    .child(self.thread_pane.clone()),
+            );
+        }
+
+        if let Some(status_wrap) = status_card_wrap {
+            col = col.child(
+                div()
+                    .id("home-request-banner-scroll")
+                    .block()
+                    .flex_shrink_0()
+                    .w_full()
+                    .max_h(px(
+                        theme::space::S9U + theme::space::S9U + theme::space::S9U,
+                    ))
+                    .overflow_y_scroll()
+                    .child(status_wrap),
+            );
         }
 
         col.child(
@@ -16176,8 +16252,13 @@ impl DeskApp {
                         let thread = self.thread_pane.read(cx);
                         !thread.loading && thread.items.is_empty()
                     };
+                    self.thread_pane.update(cx, |pane, _| {
+                        pane.set_suppress_empty_placeholder(show_project_starters);
+                    });
                     if show_project_starters {
                         let active_target = self.current_draft_target_key(cx);
+                        let problem_hint =
+                            self.project_problem_session_hint(&current_project.id, cx);
                         let active_undo = {
                             let thread = self.thread_pane.read(cx);
                             self.starter_undo_snapshot.as_ref().filter(|snapshot| {
@@ -16189,29 +16270,54 @@ impl DeskApp {
                             })
                         };
                         let app_starter = cx.entity();
+                        let app_resume = cx.entity();
                         let app_undo = cx.entity();
-                        chat_col =
-                            chat_col.child(project_home_starters::render_project_starter_surface(
-                                &active_target,
-                                &current_project.name,
-                                workspace_width,
-                                active_undo,
-                                palette,
-                                project_home_starters::StarterSurfaceCallbacks {
-                                    on_select_starter: Arc::new(move |starter, _, cx| {
-                                        app_starter.update(cx, |this, cx| {
-                                            this.handle_project_home_starter_click(starter, cx);
-                                        });
-                                    }),
-                                    on_resume_session: None,
-                                    on_undo_starter: Some(Arc::new(move |_, cx| {
-                                        app_undo.update(cx, |this, cx| {
-                                            this.undo_project_home_starter(cx);
-                                        });
-                                    })),
-                                },
-                            ));
+                        chat_col = chat_col.child(
+                            div()
+                                .id("project-starter-scroll-viewport")
+                                .block()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.project_starter_scroll)
+                                .child(project_home_starters::render_project_starter_surface(
+                                    &active_target,
+                                    &current_project.name,
+                                    workspace_width,
+                                    problem_hint.as_ref(),
+                                    active_undo,
+                                    palette,
+                                    project_home_starters::StarterSurfaceCallbacks {
+                                        on_select_starter: Arc::new(move |starter, _, cx| {
+                                            app_starter.update(cx, |this, cx| {
+                                                this.handle_project_home_starter_click(starter, cx);
+                                            });
+                                        }),
+                                        on_resume_session: Some(Arc::new(move |sid, _, cx| {
+                                            app_resume.update(cx, |this, cx| {
+                                                this.select_session(sid, cx);
+                                            });
+                                        })),
+                                        on_undo_starter: Some(Arc::new(move |_, cx| {
+                                            app_undo.update(cx, |this, cx| {
+                                                this.undo_project_home_starter(cx);
+                                            });
+                                        })),
+                                    },
+                                )),
+                        );
+                        return chat_col.child(
+                            div()
+                                .flex_shrink_0()
+                                .w_full()
+                                .child(self.thread_pane.clone()),
+                        );
                     }
+                } else {
+                    self.thread_pane.update(cx, |pane, _| {
+                        pane.set_suppress_empty_placeholder(false);
+                    });
                 }
                 chat_col.child(
                     div()
@@ -18196,6 +18302,11 @@ impl DeskApp {
                 0.0
             },
         );
+        if !matches!(self.center_mode, CenterMode::Home | CenterMode::Project) {
+            self.thread_pane.update(cx, |pane, _| {
+                pane.set_suppress_empty_placeholder(false);
+            });
+        }
         let center = match self.center_mode {
             CenterMode::Home => {
                 self.render_home_body(palette, confirm_count, mode_workspace_width, cx)
