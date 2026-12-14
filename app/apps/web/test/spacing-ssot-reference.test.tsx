@@ -75,7 +75,7 @@ describe("DS2 Web spacing SSOT reference migration", () => {
     }
 
     expect(leftover).toEqual([]);
-    expect(totalVarRefs).toBe(144);
+    expect(totalVarRefs).toBe(165);
 
     const editorSource = readFileSync(
       resolve(WEB_ROOT, "src/components/editor/code-editor.tsx"),
@@ -227,7 +227,7 @@ describe("DS2 Web spacing SSOT reference migration", () => {
     const choiceBtn = container.querySelector('[data-slot="genui-choice-item"] button');
     expect(choiceBtn?.className).toContain("px-[var(--s3u)]");
     expect(choiceBtn?.className).toContain("py-[var(--s2u)]");
-    expect(choiceBtn?.className).toContain("gap-2.5");
+    expect(choiceBtn?.className).toContain("gap-[var(--s2_5u)]");
 
     const unverified = container.querySelector('[data-slot="decision-unverified"]');
     expect(unverified?.className).toContain("pt-[var(--s2u)]");
@@ -322,8 +322,8 @@ describe("DS2 Web spacing SSOT reference migration", () => {
     expect(AF_BTN_ACTION).toContain("px-[var(--s3u)]");
     expect(AF_BTN_SECONDARY).toContain("px-[var(--s3u)]");
     expect(AF_BTN_DANGER).toContain("px-[var(--s3u)]");
-    expect(AF_BTN_ACTION).toContain("py-1.5");
-    expect(AF_INPUT_CLASS).toContain("px-2.5");
+    expect(AF_BTN_ACTION).toContain("py-[var(--s1_5u)]");
+    expect(AF_INPUT_CLASS).toContain("px-[var(--s2_5u)]");
 
     const section = container.querySelector("section.set-g");
     expect(section?.className).toContain("mb-7");

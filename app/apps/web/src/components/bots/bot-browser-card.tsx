@@ -284,7 +284,7 @@ export function BotBrowserCard({
         className="authority rounded-[var(--r-xl,16px)] bg-[var(--s2,var(--secondary))] p-4 text-xs text-foreground"
         style={{
           boxShadow:
-            "inset 0 1px 0 var(--hl, oklch(1 0 0 / 7%)), inset 0 0 0 1px color-mix(in oklch, var(--fg, var(--foreground)) 20%, transparent), var(--lift-1)",
+            "inset 0 1px 0 var(--hl), inset 0 0 0 1px color-mix(in oklch, var(--fg) 20%, transparent), var(--lift-1)",
         }}
       >
         <header className="flex flex-wrap items-center justify-between gap-2">
@@ -426,7 +426,7 @@ export function BotBrowserCard({
           className="rounded-[var(--r-xl,16px)] border-l-[3px] border-l-[var(--ember)] bg-[var(--s2,var(--secondary))] p-4 text-xs text-foreground"
           style={{
             boxShadow:
-              "inset 0 1px 0 var(--hl, oklch(1 0 0 / 7%)), inset 0 0 0 1px color-mix(in oklch, var(--ember) 34%, transparent), var(--lift-1)",
+              "inset 0 1px 0 var(--hl), inset 0 0 0 1px color-mix(in oklch, var(--ember) 34%, transparent), var(--lift-1)",
           }}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -517,7 +517,7 @@ export function BotBrowserCard({
           className="rounded-[var(--r-xl,16px)] border-l-[3px] border-l-[var(--ember)] bg-[var(--s2,var(--secondary))] p-4 text-xs text-foreground"
           style={{
             boxShadow:
-              "inset 0 1px 0 var(--hl, oklch(1 0 0 / 7%)), inset 0 0 0 1px color-mix(in oklch, var(--ember) 38%, transparent), var(--lift-1)",
+              "inset 0 1px 0 var(--hl), inset 0 0 0 1px color-mix(in oklch, var(--ember) 38%, transparent), var(--lift-1)",
           }}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
