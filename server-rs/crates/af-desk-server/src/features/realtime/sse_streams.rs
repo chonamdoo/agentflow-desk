@@ -284,7 +284,7 @@ async fn drain_ag_ui_global_events(
             break;
         }
         let page_len = events.len();
-        for ev in events {
+        for mut ev in events {
             if ev.seq <= cursor.global_seq {
                 continue;
             }
@@ -292,7 +292,12 @@ async fn drain_ag_ui_global_events(
                 run_rowid: cursor.run_rowid,
                 global_seq: ev.seq,
             };
-            if event_matches_bot(&ev, target_bot) {
+            if event_matches_bot(&ev, target_bot)
+                && af_desk_db::models::normalize_session_event_payload(
+                    &ev.event_type,
+                    &mut ev.payload,
+                )
+            {
                 progress_gate.record_event(&ev.event_type, &ev.payload);
                 let id_str = format_ag_ui_cursor(next_cursor);
                 let frame = json!({
@@ -372,11 +377,16 @@ async fn drain_computer_global_events(
             break;
         }
         let page_len = events.len();
-        for ev in events {
+        for mut ev in events {
             if ev.seq <= *global_seq {
                 continue;
             }
-            if event_matches_bot(&ev, target_bot) {
+            if event_matches_bot(&ev, target_bot)
+                && af_desk_db::models::normalize_session_event_payload(
+                    &ev.event_type,
+                    &mut ev.payload,
+                )
+            {
                 let id_str = format_global_cursor(ev.seq);
                 tx.send(format_sse_event(Some(&id_str), Some("status"), &ev.payload))
                     .await
@@ -507,6 +517,7 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
         ticker.tick().await;
         loop {
             tokio::select! {
+                _ = tx.closed() => break,
                 _ = ticker.tick() => {
                     if tx.send(Bytes::from_static(b": heartbeat\n\n")).await.is_err() {
                         break;
@@ -514,7 +525,7 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                 }
                 msg = events_rx.recv() => {
                     match msg {
-                        Ok(ev) => {
+                        Ok(mut ev) => {
                             if ev.seq <= cursor.global_seq {
                                 continue;
                             }
@@ -538,7 +549,12 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                                 run_rowid: cursor.run_rowid,
                                 global_seq: ev.seq,
                             };
-                            if ev.bot_id.as_deref() == Some(target_bot.as_str()) {
+                            if ev.bot_id.as_deref() == Some(target_bot.as_str())
+                                && af_desk_db::models::normalize_session_event_payload(
+                                    &ev.event_type,
+                                    &mut ev.payload,
+                                )
+                            {
                                 progress_gate.record_event(&ev.event_type, &ev.payload);
                                 let id_str = format_ag_ui_cursor(next_cursor);
                                 let frame = json!({
@@ -577,8 +593,14 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                 }
                 ephemeral = ephemeral_rx.recv() => {
                     match ephemeral {
-                        Ok(ev) => {
+                        Ok(mut ev) => {
                             if ev.bot_id.as_deref() != Some(target_bot.as_str()) {
+                                continue;
+                            }
+                            if !af_desk_db::models::normalize_session_event_payload(
+                                &ev.event_type,
+                                &mut ev.payload,
+                            ) {
                                 continue;
                             }
                             if progress_gate.should_drop_ephemeral(&ev.event_type, &ev.payload) {
@@ -762,6 +784,7 @@ pub async fn handle_computer_stream(
         ticker.tick().await;
         loop {
             tokio::select! {
+                _ = tx.closed() => break,
                 _ = ticker.tick() => {
                     if tx.send(Bytes::from_static(b": heartbeat\n\n")).await.is_err() {
                         break;
@@ -791,13 +814,23 @@ pub async fn handle_computer_stream(
                                 continue;
                             }
                             if ev.bot_id.as_deref() == Some(target_bot.as_str()) {
-                                let id_str = format_global_cursor(ev.seq);
-                                if tx
-                                    .send(format_sse_event(Some(&id_str), Some("status"), &ev.payload))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
+                                let mut payload = ev.payload;
+                                if af_desk_db::models::normalize_session_event_payload(
+                                    &ev.event_type,
+                                    &mut payload,
+                                ) {
+                                    let id_str = format_global_cursor(ev.seq);
+                                    if tx
+                                        .send(format_sse_event(
+                                            Some(&id_str),
+                                            Some("status"),
+                                            &payload,
+                                        ))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
                                 }
                             }
                             global_seq = ev.seq;

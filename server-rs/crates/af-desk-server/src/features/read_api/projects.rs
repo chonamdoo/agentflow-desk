@@ -718,8 +718,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use af_desk_db::DeskDb;
     use af_desk_db::rusqlite::params;
+    use af_desk_db::{DeskDb, SessionRecord};
     use bytes::Bytes;
     use http::{Request, StatusCode};
     use http_body_util::{BodyExt, Full};
@@ -817,6 +817,24 @@ mod tests {
         })
         .expect("seed project");
         seed_session_row(db, project_id, project_dir, session_id, role, archived_at);
+    }
+
+    fn assert_legacy_session_preserved(
+        before: &SessionRecord,
+        after: &SessionRecord,
+        expected_role: &str,
+        expected_archived_at: &str,
+    ) {
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.project_id, before.project_id);
+        assert_eq!(after.role, expected_role);
+        assert_eq!(after.status, "archived");
+        assert_eq!(after.archived_at.as_deref(), Some(expected_archived_at));
+        assert_eq!(after.created_at, before.created_at);
+        assert_eq!(after.updated_at, before.updated_at);
+        assert_eq!(format!("{after:?}"), format!("{before:?}"));
+        assert!(after.validate_wire_role().is_err());
+        assert!(serde_json::to_value(after).is_err());
     }
 
     async fn req_json(
@@ -931,21 +949,15 @@ mod tests {
             Some("2026-12-13T09:40:00.000Z"),
         );
 
-        let p1_coder_before = serde_json::to_value(
-            db.get_session("s-p1-coder-archived")
-                .expect("p1 coder before"),
-        )
-        .expect("p1 coder json");
-        let p1_legacy_before = serde_json::to_value(
-            db.get_session("s-p1-legacy-archived")
-                .expect("p1 legacy before"),
-        )
-        .expect("p1 legacy json");
-        let p2_coder_before = serde_json::to_value(
-            db.get_session("s-p2-coder-archived")
-                .expect("p2 coder before"),
-        )
-        .expect("p2 coder json");
+        let p1_coder_before = db
+            .get_session("s-p1-coder-archived")
+            .expect("p1 coder before");
+        let p1_legacy_before = db
+            .get_session("s-p1-legacy-archived")
+            .expect("p1 legacy before");
+        let p2_coder_before = db
+            .get_session("s-p2-coder-archived")
+            .expect("p2 coder before");
 
         let counts = db.archived_session_counts().expect("counts");
         assert_eq!(counts.get("p1").copied(), Some(3));
@@ -963,6 +975,8 @@ mod tests {
                 "s-p1-agent-archived"
             ]
         );
+        assert_eq!(full.sessions[0].role, "worker");
+        assert!(full.sessions.iter().all(|s| s.validate_wire_role().is_ok()));
         assert_eq!(full.next_cursor, None);
 
         let page1 = db.archived_sessions_page("p1", 2, None).expect("page 1");
@@ -1019,43 +1033,31 @@ mod tests {
         let p1_coder_after = db
             .get_session("s-p1-coder-archived")
             .expect("p1 coder after");
-        assert_eq!(p1_coder_after.role, "coder");
-        assert_eq!(p1_coder_after.status, "archived");
-        assert_eq!(
-            p1_coder_after.archived_at.as_deref(),
-            Some("2026-12-13T09:45:00.000Z")
-        );
-        assert_eq!(
-            serde_json::to_value(&p1_coder_after).expect("p1 coder after json"),
-            p1_coder_before
+        assert_legacy_session_preserved(
+            &p1_coder_before,
+            &p1_coder_after,
+            "coder",
+            "2026-12-13T09:45:00.000Z",
         );
 
         let p1_legacy_after = db
             .get_session("s-p1-legacy-archived")
             .expect("p1 legacy after");
-        assert_eq!(p1_legacy_after.role, "legacy-custom");
-        assert_eq!(p1_legacy_after.status, "archived");
-        assert_eq!(
-            p1_legacy_after.archived_at.as_deref(),
-            Some("2026-12-13T08:30:00.000Z")
-        );
-        assert_eq!(
-            serde_json::to_value(&p1_legacy_after).expect("p1 legacy after json"),
-            p1_legacy_before
+        assert_legacy_session_preserved(
+            &p1_legacy_before,
+            &p1_legacy_after,
+            "legacy-custom",
+            "2026-12-13T08:30:00.000Z",
         );
 
         let p2_coder_after = db
             .get_session("s-p2-coder-archived")
             .expect("p2 coder after");
-        assert_eq!(p2_coder_after.role, "coder");
-        assert_eq!(p2_coder_after.status, "archived");
-        assert_eq!(
-            p2_coder_after.archived_at.as_deref(),
-            Some("2026-12-13T09:40:00.000Z")
-        );
-        assert_eq!(
-            serde_json::to_value(&p2_coder_after).expect("p2 coder after json"),
-            p2_coder_before
+        assert_legacy_session_preserved(
+            &p2_coder_before,
+            &p2_coder_after,
+            "coder",
+            "2026-12-13T09:40:00.000Z",
         );
 
         let _ = fs::remove_dir_all(&root);
@@ -1245,21 +1247,15 @@ mod tests {
             Some("2099-01-01T00:00:04.000Z"),
         );
 
-        let http_p1_coder_before = serde_json::to_value(
-            db.get_session("s-http-p1-coder-archived")
-                .expect("http p1 coder before"),
-        )
-        .expect("http p1 coder json");
-        let http_p1_legacy_before = serde_json::to_value(
-            db.get_session("s-http-p1-legacy-archived")
-                .expect("http p1 legacy before"),
-        )
-        .expect("http p1 legacy json");
-        let http_p2_coder_before = serde_json::to_value(
-            db.get_session("s-http-p2-coder-archived")
-                .expect("http p2 coder before"),
-        )
-        .expect("http p2 coder json");
+        let http_p1_coder_before = db
+            .get_session("s-http-p1-coder-archived")
+            .expect("http p1 coder before");
+        let http_p1_legacy_before = db
+            .get_session("s-http-p1-legacy-archived")
+            .expect("http p1 legacy before");
+        let http_p2_coder_before = db
+            .get_session("s-http-p2-coder-archived")
+            .expect("http p2 coder before");
 
         let (st, archived_resp) = req_json(
             port,
@@ -1376,47 +1372,55 @@ mod tests {
             snap["archivedSessionCounts"][&p2_id],
             paged_p2_ids.len() as i64
         );
+        let snap_session_ids: Vec<&str> = snap["sessions"]
+            .as_array()
+            .expect("snapshot sessions")
+            .iter()
+            .filter_map(|s| s["id"].as_str())
+            .collect();
+        assert!(snap_session_ids.contains(&s_active_worker_id.as_str()));
+        assert!(!snap_session_ids.contains(&"s-http-p1-coder-archived"));
+        assert!(!snap_session_ids.contains(&"s-http-p1-legacy-archived"));
+        assert!(!snap_session_ids.contains(&"s-http-p2-coder-archived"));
+
+        let (st, legacy_err) = req_json(
+            port,
+            "GET",
+            "/api/sessions/s-http-p1-coder-archived/snapshot",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{legacy_err}");
+        assert_eq!(legacy_err["error"]["code"], "invalid_session_role");
 
         let http_p1_coder_after = db
             .get_session("s-http-p1-coder-archived")
             .expect("http p1 coder after");
-        assert_eq!(http_p1_coder_after.role, "coder");
-        assert_eq!(http_p1_coder_after.status, "archived");
-        assert_eq!(
-            http_p1_coder_after.archived_at.as_deref(),
-            Some("2099-01-01T00:00:02.000Z")
-        );
-        assert_eq!(
-            serde_json::to_value(&http_p1_coder_after).expect("http p1 coder after json"),
-            http_p1_coder_before
+        assert_legacy_session_preserved(
+            &http_p1_coder_before,
+            &http_p1_coder_after,
+            "coder",
+            "2099-01-01T00:00:02.000Z",
         );
 
         let http_p1_legacy_after = db
             .get_session("s-http-p1-legacy-archived")
             .expect("http p1 legacy after");
-        assert_eq!(http_p1_legacy_after.role, "legacy-custom");
-        assert_eq!(http_p1_legacy_after.status, "archived");
-        assert_eq!(
-            http_p1_legacy_after.archived_at.as_deref(),
-            Some("2099-01-01T00:00:01.000Z")
-        );
-        assert_eq!(
-            serde_json::to_value(&http_p1_legacy_after).expect("http p1 legacy after json"),
-            http_p1_legacy_before
+        assert_legacy_session_preserved(
+            &http_p1_legacy_before,
+            &http_p1_legacy_after,
+            "legacy-custom",
+            "2099-01-01T00:00:01.000Z",
         );
 
         let http_p2_coder_after = db
             .get_session("s-http-p2-coder-archived")
             .expect("http p2 coder after");
-        assert_eq!(http_p2_coder_after.role, "coder");
-        assert_eq!(http_p2_coder_after.status, "archived");
-        assert_eq!(
-            http_p2_coder_after.archived_at.as_deref(),
-            Some("2099-01-01T00:00:04.000Z")
-        );
-        assert_eq!(
-            serde_json::to_value(&http_p2_coder_after).expect("http p2 coder after json"),
-            http_p2_coder_before
+        assert_legacy_session_preserved(
+            &http_p2_coder_before,
+            &http_p2_coder_after,
+            "coder",
+            "2099-01-01T00:00:04.000Z",
         );
 
         let (st, not_found) = req_json(

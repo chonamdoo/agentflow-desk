@@ -346,6 +346,7 @@ pub struct CliUsageSnapshot {
     pub codex_thread_id: Option<String>,
     pub acp_session_id: Option<String>,
     pub acp_is_resumed: bool,
+    pub usage_observed: bool,
     pub cache_metrics: Option<Box<CliCacheMetrics>>,
 }
 
@@ -400,7 +401,7 @@ impl CliUsageSnapshot {
     }
 
     pub fn has_usage(&self) -> bool {
-        self.has_tokens() || self.reported_cost_usd.is_some()
+        self.has_tokens() || self.reported_cost_usd.is_some() || self.usage_observed
     }
 }
 
@@ -695,6 +696,13 @@ fn should_attach_session_work_items_mcp(
             !mode.is_some_and(SessionModeKind::is_everyday)
                 && permission.allows_session_work_items_mcp()
         }
+        Err(_) => false,
+    }
+}
+
+fn should_attach_session_external_mcp(session: &SessionRecord) -> bool {
+    match parse_session_mode_and_lens_from_record(session) {
+        Ok((mode, _)) => !mode.is_some_and(SessionModeKind::is_everyday),
         Err(_) => false,
     }
 }
@@ -4725,18 +4733,38 @@ async fn resolve_role_prompt_for_session(
         .map(ToString::to_string)
 }
 
+#[derive(Debug, Clone)]
+struct PendingAutoCompactionRecord {
+    owner: &'static str,
+    threshold_tokens: Option<i64>,
+    context_tokens: Option<i64>,
+}
+
 async fn resolve_session_resume_decision(
     db: &Arc<DeskDb>,
+    data_dir: &Path,
     session: &SessionRecord,
     turn_id: &str,
     resolved_account_id: Option<&str>,
-) -> Result<(SessionResumeDecision, Option<i64>), DbError> {
+) -> Result<
+    (
+        SessionResumeDecision,
+        Option<i64>,
+        Option<PendingAutoCompactionRecord>,
+    ),
+    DbError,
+> {
     let sid = session.id.clone();
     let tid = turn_id.to_string();
     let role = session.role.clone();
     let provider = session.provider.clone();
     let model = session.model.clone();
     let incoming_token = session.resume_token.clone();
+    let start_meta_str = session
+        .start_meta
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok());
+    let data_dir_owned = data_dir.to_path_buf();
     let is_floating_account = session
         .account_id
         .as_deref()
@@ -4756,14 +4784,84 @@ async fn resolve_session_resume_decision(
         let prior_ref = prior_outcome
             .as_ref()
             .map(|(status, err_code)| (status.as_str(), err_code.as_deref()));
-        let mut decision = evaluate_session_resume_policy(
+        let explicit_model = model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+            .map(ToString::to_string);
+        let eff_model = match explicit_model {
+            Some(m) => Some(m),
+            None => d.latest_session_usage_model(&sid, Some(&tid))?,
+        };
+        let session_override =
+            af_desk_db::parse_session_auto_compact_override(start_meta_str.as_deref());
+        let global_pct =
+            af_desk_db::read_global_auto_compact_threshold_percent(Some(&data_dir_owned));
+        let known_window =
+            af_desk_db::resolve_known_model_context_window(&provider, eff_model.as_deref());
+        let resolved = af_desk_db::resolve_effective_compaction_threshold(
             &role,
-            &provider,
-            model.as_deref(),
-            incoming_token.as_deref(),
-            latest_usage.as_ref(),
-            prior_ref,
+            known_window,
+            session_override,
+            global_pct,
         );
+        let mut observed_compaction_tokens = prev_last_context_tokens;
+        let mut decision = if resolved.source == "session_provider_delegation" {
+            evaluate_session_resume_policy(
+                "worker",
+                &provider,
+                eff_model.as_deref(),
+                incoming_token.as_deref(),
+                None,
+                prior_ref,
+            )
+        } else if resolved.owner == "session" || resolved.owner == "user" {
+            let mut base = evaluate_session_resume_policy(
+                "worker",
+                &provider,
+                eff_model.as_deref(),
+                incoming_token.as_deref(),
+                None,
+                prior_ref,
+            );
+            if base.reseed_reason.is_none()
+                && base.effective_resume_token.is_some()
+                && let Some(limit) = resolved.threshold_tokens.filter(|&v| v > 0)
+                && let Some(usage) = latest_usage.as_ref()
+            {
+                let observed_tokens = if usage.last_context_tokens > 0 {
+                    Some(usage.last_context_tokens)
+                } else if usage.peak_context_tokens > 0 {
+                    Some(usage.peak_context_tokens)
+                } else {
+                    let total_in = usage
+                        .input_tokens
+                        .saturating_add(usage.cache_read_tokens)
+                        .saturating_add(usage.cache_write_tokens);
+                    (total_in > 0).then_some(total_in)
+                };
+                if let Some(tokens) = observed_tokens
+                    && tokens >= limit
+                {
+                    observed_compaction_tokens = Some(tokens);
+                    base = SessionResumeDecision {
+                        effective_resume_token: None,
+                        reseed_reason: Some(SessionReseedReason::ContextThresholdExceeded),
+                        use_structured_handoff: true,
+                    };
+                }
+            }
+            base
+        } else {
+            evaluate_session_resume_policy(
+                &role,
+                &provider,
+                eff_model.as_deref(),
+                incoming_token.as_deref(),
+                latest_usage.as_ref(),
+                prior_ref,
+            )
+        };
         if d.has_session_account_reseed(&sid)? {
             decision = SessionResumeDecision {
                 effective_resume_token: None,
@@ -4781,7 +4879,14 @@ async fn resolve_session_resume_decision(
                 use_structured_handoff: true,
             };
         }
-        Ok((decision, prev_last_context_tokens))
+        let pending_compaction = (decision.reseed_reason
+            == Some(SessionReseedReason::ContextThresholdExceeded))
+        .then_some(PendingAutoCompactionRecord {
+            owner: resolved.owner,
+            threshold_tokens: resolved.threshold_tokens,
+            context_tokens: observed_compaction_tokens,
+        });
+        Ok((decision, prev_last_context_tokens, pending_compaction))
     })
     .await
 }
@@ -5346,6 +5451,7 @@ mod file_stream_tests {
                     usage_sink: None,
                     file_sink: None,
                     activity_sink: None,
+                    launch_gate: None,
                     cancel_rx: None,
                 },
                 |_| {},
@@ -5719,7 +5825,7 @@ async fn run_session_bot_handoff(
     let (text, files) = match bot_turn {
         Some(bot_turn) => {
             let file_sink = Arc::clone(&bot_turn.file_sink);
-            let text = execute_bot_turn(runtime, &bot_turn, Some(cancel)).await?;
+            let text = Box::pin(execute_bot_turn(runtime, &bot_turn, Some(cancel))).await?;
             let files = std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner()))
                 .finish(false);
             (text, files)
@@ -6015,7 +6121,7 @@ pub(crate) async fn persist_usage_snapshot(
                     (snapshot.reported_cost_usd, None)
                 }
             };
-            let has_usage = snapshot.has_tokens() || reported_cost_usd.is_some();
+            let has_usage = snapshot.has_usage() || reported_cost_usd.is_some();
             let usage_input = has_usage.then(|| RecordTurnUsageInput {
                 session_id: session_id.clone(),
                 turn_id,
@@ -6043,6 +6149,7 @@ pub(crate) async fn persist_usage_snapshot(
                 prefix_sha256: prefix_sha256.clone(),
                 peak_context_tokens: snapshot.peak_context_tokens(),
                 started_at,
+                usage_observed: snapshot.usage_observed,
             });
             let codex_ctx = (matches!(usage_mode, UsageMode::CumulativeThread)
                 && !codex_thread_id.trim().is_empty())
@@ -6429,6 +6536,7 @@ async fn run_gated_session_turn_attempt(
         usage_sink: Some(Arc::clone(ctx.usage_sink)),
         file_sink: Some(Arc::clone(ctx.file_sink)),
         activity_sink: Some(Arc::clone(ctx.activity_sink)),
+        launch_gate: None,
         cancel_rx: Some(acp_cancel_rx),
     };
     let activity_for_progress = Arc::clone(ctx.activity_sink);
@@ -7661,7 +7769,14 @@ pub fn spawn_session_turn_with_provenance(
             realtime: realtime.clone(),
             data_dir: data_dir.clone(),
         };
-        if route_session_bot_mention(&bot_runtime, &turn, provenance, &mut cancel_rx).await {
+        if Box::pin(route_session_bot_mention(
+            &bot_runtime,
+            &turn,
+            provenance,
+            &mut cancel_rx,
+        ))
+        .await
+        {
             return;
         }
 
@@ -7942,38 +8057,60 @@ pub fn spawn_session_turn_with_provenance(
                 }
             };
 
-        let (resume_decision, prev_last_context_tokens) = match resolve_session_resume_decision(
-            &db,
-            &session,
-            &turn_id,
-            resolved_account_id.as_deref(),
-        )
-        .await
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                let session_lock = state.session_lock(&session.id);
-                let _session_guard = session_lock.lock().await;
-                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+        let (resume_decision, prev_last_context_tokens, pending_compaction) =
+            match resolve_session_resume_decision(
+                &db,
+                &data_dir,
+                &session,
+                &turn_id,
+                resolved_account_id.as_deref(),
+            )
+            .await
+            {
+                Ok(triple) => triple,
+                Err(err) => {
+                    let session_lock = state.session_lock(&session.id);
+                    let _session_guard = session_lock.lock().await;
+                    if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                        return;
+                    }
+                    fail_turn_and_notify(
+                        &db,
+                        &realtime,
+                        &turn,
+                        "turn_context_failed",
+                        &err.to_string(),
+                        None,
+                        None,
+                    )
+                    .await;
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                     return;
                 }
-                fail_turn_and_notify(
-                    &db,
-                    &realtime,
-                    &turn,
-                    "turn_context_failed",
-                    &err.to_string(),
-                    None,
-                    None,
-                )
-                .await;
-                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
-                return;
-            }
-        };
+            };
+        if cancel_rx.try_recv().is_ok() {
+            release_active_turn_slot(&state, &session.id, &turn_id);
+            return;
+        }
         if resume_decision.reseed_reason.is_some() {
             let sid_clear = session.id.clone();
-            match run_db(&db, move |d| d.clear_session_resume_token(&sid_clear)).await {
+            let pending_compaction_rec = pending_compaction;
+            match run_db(&db, move |d| {
+                let cleared = d.clear_session_resume_token(&sid_clear)?;
+                if cleared && let Some(rec) = pending_compaction_rec {
+                    let _ = d.record_session_compaction_event(
+                        &sid_clear,
+                        false,
+                        "threshold_exceeded",
+                        rec.owner,
+                        rec.threshold_tokens,
+                        rec.context_tokens,
+                    );
+                }
+                Ok(cleared)
+            })
+            .await
+            {
                 Ok(cleared) => {
                     if cleared {
                         sync_db_events_and_notify(&db, &realtime).await;
@@ -8022,10 +8159,10 @@ pub fn spawn_session_turn_with_provenance(
         )
         .await;
         let prepared_project_path = prepared_turn.project_path.clone();
-        let session_skill_mcp = prepared_turn.skill_mcp.clone();
+        let mut session_skill_mcp = prepared_turn.skill_mcp.clone();
         let mut persist_loaded_receipt = prepared_turn.persist_loaded_receipt;
         let mut loaded_receipt = prepared_turn.loaded_receipt;
-        let instructions = prepared_turn.instructions;
+        let mut instructions = prepared_turn.instructions;
         let mut prefix_sha256 = compute_static_prefix_sha256(instructions.as_deref());
         let mut token_saver_delivery = prepared_turn.token_saver_delivery;
         let mut response_style_delivery = prepared_turn.response_style_delivery;
@@ -8041,35 +8178,36 @@ pub fn spawn_session_turn_with_provenance(
             &prepared_turn.effective_prompt,
             work_items_block.as_deref(),
         );
-        let (handoff_context, handoff_floor_position) = match resolve_handoff_context_for_session(
-            &db,
-            &session,
-            &turn_id,
-            resume_decision.use_structured_handoff,
-        )
-        .await
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                let session_lock = state.session_lock(&session.id);
-                let _session_guard = session_lock.lock().await;
-                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+        let (mut handoff_context, handoff_floor_position) =
+            match resolve_handoff_context_for_session(
+                &db,
+                &session,
+                &turn_id,
+                resume_decision.use_structured_handoff,
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let session_lock = state.session_lock(&session.id);
+                    let _session_guard = session_lock.lock().await;
+                    if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                        return;
+                    }
+                    fail_turn_and_notify(
+                        &db,
+                        &realtime,
+                        &turn,
+                        "turn_context_failed",
+                        &err.to_string(),
+                        None,
+                        None,
+                    )
+                    .await;
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                     return;
                 }
-                fail_turn_and_notify(
-                    &db,
-                    &realtime,
-                    &turn,
-                    "turn_context_failed",
-                    &err.to_string(),
-                    None,
-                    None,
-                )
-                .await;
-                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
-                return;
-            }
-        };
+            };
         let mut anchor_seen_turn_ids = vec![turn_id.clone()];
         let mut anchor_floor_position = handoff_floor_position;
         if session.resume_token.is_some()
@@ -8159,7 +8297,7 @@ pub fn spawn_session_turn_with_provenance(
                 &cli.binary,
             ),
         };
-        let session_external_mcp =
+        let session_external_mcp = if should_attach_session_external_mcp(&session) {
             crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
                 &db,
                 &data_dir,
@@ -8169,7 +8307,10 @@ pub fn spawn_session_turn_with_provenance(
                 permission,
                 None,
             )
-            .await;
+            .await
+        } else {
+            None
+        };
         let model_requested = normalize_optional_model(effective_session_model.as_deref());
         let mut model_executed = model_requested.clone();
         let mut attempted_models: Vec<String> = model_requested.iter().cloned().collect();
@@ -8520,6 +8661,32 @@ pub fn spawn_session_turn_with_provenance(
                 stale_resume_cleared = true;
                 let mut reseed_session = session.clone();
                 reseed_session.resume_token = None;
+                let reseed_prepared = prepare_session_turn_context_for_permission(
+                    &db,
+                    &data_dir,
+                    &reseed_session,
+                    &preferred_cwd,
+                    &prompt,
+                    permission,
+                    crate::orchestration::fleet_runtime::home_counter_line(state.orchestration()),
+                )
+                .await;
+                instructions = reseed_prepared.instructions;
+                prefix_sha256 = compute_static_prefix_sha256(instructions.as_deref());
+                token_saver_delivery = reseed_prepared.token_saver_delivery;
+                response_style_delivery = reseed_prepared.response_style_delivery;
+                loaded_receipt = reseed_prepared.loaded_receipt;
+                persist_loaded_receipt = reseed_prepared.persist_loaded_receipt;
+                if let Some(reseed_mcp) = reseed_prepared.skill_mcp {
+                    session_skill_mcp = Some(reseed_mcp);
+                }
+                if let Some(staged_dir) = reseed_prepared.staged_skills_dir.as_ref()
+                    && !extra_readable_dirs
+                        .iter()
+                        .any(|existing| existing == staged_dir)
+                {
+                    extra_readable_dirs.push(staged_dir.clone());
+                }
                 let (reseed_work_items, reseed_wi_delivery) =
                     crate::work_items::build_open_work_items_block(
                         &db,
@@ -8530,13 +8697,14 @@ pub fn spawn_session_turn_with_provenance(
                     .await;
                 work_items_delivery = reseed_wi_delivery;
                 effective_prompt = crate::work_items::prepend_open_work_items_block(
-                    &prepared_turn.effective_prompt,
+                    &reseed_prepared.effective_prompt,
                     reseed_work_items.as_deref(),
                 );
                 let (reseed_handoff, reseed_floor) =
                     resolve_handoff_context_for_session(&db, &reseed_session, &turn_id, true)
                         .await
                         .unwrap_or((None, 0));
+                handoff_context = reseed_handoff;
                 anchor_seen_turn_ids = vec![turn_id.clone()];
                 anchor_floor_position = reseed_floor;
                 spawn_session_turn_shadow(SessionTurnShadowArgs {
@@ -8569,7 +8737,7 @@ pub fn spawn_session_turn_with_provenance(
                         model: effective_session_model.as_deref(),
                         effort: session.effort.as_deref(),
                         instructions: &instructions,
-                        handoff_context: reseed_handoff.as_deref(),
+                        handoff_context: handoff_context.as_deref(),
                         permission,
                         isolation: IsolationScope::Session,
                         account_env: &runtime_account_env,
@@ -8677,7 +8845,9 @@ pub fn spawn_session_turn_with_provenance(
                     Some(&data_dir),
                     &TurnRequest {
                         prompt: &effective_prompt,
-                        resume_token: session.resume_token.as_deref(),
+                        resume_token: (!stale_resume_cleared)
+                            .then_some(session.resume_token.as_deref())
+                            .flatten(),
                         model: effective_session_model.as_deref(),
                         effort: session.effort.as_deref(),
                         instructions: &instructions,
@@ -9045,11 +9215,11 @@ pub fn spawn_session_turn_with_provenance(
         }
         match outcome {
             Ok(output) => {
-                let delivered_resume_token = output
-                    .parsed
-                    .resume_token
-                    .as_deref()
-                    .or(session.resume_token.as_deref());
+                let delivered_resume_token = output.parsed.resume_token.as_deref().or_else(|| {
+                    (!stale_resume_cleared)
+                        .then_some(session.resume_token.as_deref())
+                        .flatten()
+                });
 
                 if let Some(ts_delivery) = token_saver_delivery {
                     ts_delivery.commit_delivered(delivered_resume_token);
@@ -9131,6 +9301,24 @@ pub fn spawn_session_turn_with_provenance(
                 if let Some(reason) =
                     auto_compacted.or_else(|| compact_boundary.then_some("compact_boundary"))
                 {
+                    let sid_rec = session.id.clone();
+                    let reason_owned = reason.to_string();
+                    let ctx_tok = output
+                        .usage
+                        .as_ref()
+                        .and_then(CliUsageSnapshot::last_context_tokens);
+                    let _ = run_db(&db, move |d| {
+                        let _ = d.record_session_compaction_event(
+                            &sid_rec,
+                            false,
+                            &reason_owned,
+                            "provider",
+                            None,
+                            ctx_tok,
+                        );
+                        Ok(())
+                    })
+                    .await;
                     instruction_receipts::invalidate_session_turn_context(&session.id);
                     reset_session_skill_receipts_async(&data_dir, &session.id, reason).await;
                 }
@@ -10092,16 +10280,20 @@ async fn execute_session_failover_attempt(
     } else {
         None
     };
-    let backup_external_mcp = crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
-        ctx.db,
-        ctx.data_dir,
-        ctx.state.vault(),
-        ctx.provider,
-        IsolationScope::Session,
-        attempt_permission,
-        None,
-    )
-    .await;
+    let backup_external_mcp = if should_attach_session_external_mcp(&attempt_session) {
+        crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
+            ctx.db,
+            ctx.data_dir,
+            ctx.state.vault(),
+            ctx.provider,
+            IsolationScope::Session,
+            attempt_permission,
+            None,
+        )
+        .await
+    } else {
+        None
+    };
     let mut backup_readonly_mcp = if is_pm_or_orchestrator_role(&attempt_session.role) {
         crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_role_session(
             Arc::clone(ctx.db),
@@ -10228,6 +10420,7 @@ async fn execute_session_failover_attempt(
             usage_sink: Some(Arc::clone(&usage_sink)),
             file_sink: Some(Arc::clone(&file_sink)),
             activity_sink: None,
+            launch_gate: None,
             cancel_rx: Some(acp_rx),
         };
         let fo_tool_approval = (attempt_permission.policy() == TurnPermissionPolicy::Supervised
@@ -11836,6 +12029,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             move |signal| {
@@ -11930,6 +12124,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                     usage_sink: None,
                     file_sink: None,
                     activity_sink: None,
+                    launch_gate: None,
                     cancel_rx: None,
                 },
                 move |_| {
@@ -12071,6 +12266,7 @@ done
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             move |signal| signal_sink.lock().expect("signals").push(signal),
@@ -12193,6 +12389,7 @@ done
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             |_| {},
@@ -13122,6 +13319,7 @@ exit 0\n",
                     usage_sink: None,
                     file_sink: None,
                     activity_sink: None,
+                    launch_gate: None,
                     cancel_rx: None,
                 },
                 |_| {},
