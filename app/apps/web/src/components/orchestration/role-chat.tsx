@@ -572,7 +572,7 @@ export function RoleChat({
   }
   return (
     <div
-      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto scroll-thin"
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
       data-testid="role-chat-start"
       onCompositionStart={() => setComposingState({ key: activeDraftKey, active: true })}
       onCompositionEnd={() => setComposingState({ key: activeDraftKey, active: false })}
@@ -592,7 +592,7 @@ export function RoleChat({
         </header>
       )}
       <div
-        className="flex min-h-16 min-w-0 flex-1 flex-col overflow-y-auto scroll-py-3 scroll-thin sm:min-h-28"
+        className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto scroll-py-3 scroll-thin sm:min-h-28"
         data-testid="role-chat-starters"
       >
         {starters}

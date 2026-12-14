@@ -666,15 +666,15 @@ export function MaterialDraftBanner({
         role="status"
         data-testid={`${testIdPrefix}-send-blocked`}
         data-error-code={blocked.reason}
-        className="flex flex-wrap items-center justify-between gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--fg)]"
+        className="flex flex-wrap items-start justify-between gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s1_5u)] text-xs text-[var(--fg)] sm:items-center sm:py-[var(--s2u)]"
       >
-        <div className="min-w-0 flex-1">
+        <div className="max-h-[14dvh] min-w-0 flex-1 overflow-y-auto sm:max-h-none">
           <p className="font-medium text-[var(--needs)]">
             {copy.sendBlockedTitle} ({blocked.material.relPath})
           </p>
           <p className="mt-[var(--s0_5u)] text-[var(--fg2)]">{copy.errorNotices[blocked.reason]}</p>
         </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-[var(--s2u)]">
+        <div className="flex shrink-0 flex-wrap items-center gap-[var(--s1_5u)] sm:gap-[var(--s2u)]">
           {canRefresh && (
             <button
               type="button"
