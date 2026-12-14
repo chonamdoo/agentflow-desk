@@ -37,20 +37,40 @@ object AgentFlowSpacing {
 }
 
 object AgentFlowRadius {
-    val xs = 6.dp
-    val sm = 8.dp
-    val md = 12.dp
-    val lg = 15.dp
-    val xl = 20.dp
-    val xxl = 24.dp
+    val xs = GeneratedAgentFlowRadius.xs
+    val sm = GeneratedAgentFlowRadius.sm
+    val md = GeneratedAgentFlowRadius.md
+    val lg = GeneratedAgentFlowRadius.lg
+    val xl = GeneratedAgentFlowRadius.xl
+    val xxl = GeneratedAgentFlowRadius.xxl
     val sheetTop = 28.dp
     val dock = 35.dp
     val dockTab = 29.dp
-    val pill = 999.dp
+    val pill = GeneratedAgentFlowRadius.pill
 }
 
 object AgentFlowBorder {
-    val hairline = 1.dp
+    val hairline = GeneratedAgentFlowBorder.hairline
+    val thick = GeneratedAgentFlowBorder.thick
+}
+
+object AgentFlowOpacity {
+    const val TINT_BG = GeneratedAgentFlowOpacity.TINT_BG
+    const val TINT_BORDER = GeneratedAgentFlowOpacity.TINT_BORDER
+    const val DISABLED = GeneratedAgentFlowOpacity.DISABLED
+    const val MUTED = GeneratedAgentFlowOpacity.MUTED
+    const val SCRIM = GeneratedAgentFlowOpacity.SCRIM
+}
+
+object AgentFlowComponentSize {
+    val iconSm = GeneratedAgentFlowComponentSize.iconSm
+    val iconMd = GeneratedAgentFlowComponentSize.iconMd
+    val iconLg = GeneratedAgentFlowComponentSize.iconLg
+    val controlSm = GeneratedAgentFlowComponentSize.controlSm
+    val controlMd = GeneratedAgentFlowComponentSize.controlMd
+    val controlLg = GeneratedAgentFlowComponentSize.controlLg
+    val avatarSm = GeneratedAgentFlowComponentSize.avatarSm
+    val avatarMd = GeneratedAgentFlowComponentSize.avatarMd
 }
 
 object AgentFlowDockMetrics {
@@ -60,16 +80,16 @@ object AgentFlowDockMetrics {
 }
 
 object AgentFlowDuration {
-    const val dur1Ms = 120
-    const val dur2Ms = 180
-    const val dur3Ms = 260
-    const val dur4Ms = 420
+    const val dur1Ms = GeneratedAgentFlowDuration.dur1Ms
+    const val dur2Ms = GeneratedAgentFlowDuration.dur2Ms
+    const val dur3Ms = GeneratedAgentFlowDuration.dur3Ms
+    const val dur4Ms = GeneratedAgentFlowDuration.dur4Ms
 }
 
 object AgentFlowMotion {
     const val SPRING_DAMPING_RATIO = 0.75f
     const val SPRING_STIFFNESS = 420f
-    const val PRESS_SCALE = 0.985f
+    const val PRESS_SCALE = GeneratedAgentFlowMotion.PRESS_SCALE
     const val CHIP_PRESS_SCALE = 0.96f
 
     fun <T> springSpec(): SpringSpec<T> = spring(
@@ -166,45 +186,45 @@ data class AgentFlowColors(
 
 val AgentFlowDarkColors = AgentFlowColors(
     isDark = true,
-    bg = Color(0xFF1B1A21),
-    sunk = Color(0xFF14131A),
-    s1 = Color(0xFF27262F),
-    s2 = Color(0xFF2B2A35),
-    s3 = Color(0xFF302E39),
-    fg = Color(0xFFF6F5FA),
-    fg2 = Color(0xFFDDD8EE),
-    fg3 = Color(0xFFB1ADBF),
-    fg4 = Color(0xFF9793A6),
-    hl = Color(0x0DFFFFFF),
-    hl2 = Color(0x14FFFFFF),
-    line = Color(0xFF393741),
-    line2 = Color(0xFF41404E),
-    ember = Color(0xFFEFBC86),
-    emberInk = Color(0xFF261938),
-    running = Color(0xFF70CFE8),
-    needs = Color(0xFFEFBC86),
-    done = Color(0xFF62D99B),
-    failed = Color(0xFFFF7B82),
-    idle = Color(0xFF9793A6),
-    refusal = Color(0xFFA6CAFD),
-    sealed = Color(0xFFC9AFFF),
-    human = Color(0xFF65CCDF),
-    merged = Color(0xFFBB9AF9),
-    taint = Color(0xFFF29CE4),
-    diffAdd = Color(0xFF62D99B),
-    diffDel = Color(0xFFFF7B82),
-    ring = Color(0xFFC9AFFF),
-    agent1 = Color(0xFF9AB7F5),
-    agent2 = Color(0xFF65CCDF),
-    agent3 = Color(0xFFF495A6),
-    agent4 = Color(0xFFC5A2FF),
-    agent5 = Color(0xFFF2C598),
-    agent6 = Color(0xFF91C892),
-    agent7 = Color(0xFFA6CAFD),
-    tileBg = Color(0xFF413656),
-    tileFg = Color(0xFFC9AFFF),
-    action = Color(0xFFBB9AF9),
-    actionInk = Color(0xFF261938),
+    bg = GeneratedAgentFlowDarkColors.bg,
+    sunk = GeneratedAgentFlowDarkColors.sunk,
+    s1 = GeneratedAgentFlowDarkColors.s1,
+    s2 = GeneratedAgentFlowDarkColors.s2,
+    s3 = GeneratedAgentFlowDarkColors.s3,
+    fg = GeneratedAgentFlowDarkColors.fg,
+    fg2 = GeneratedAgentFlowDarkColors.fg2,
+    fg3 = GeneratedAgentFlowDarkColors.fg3,
+    fg4 = GeneratedAgentFlowDarkColors.fg4,
+    hl = GeneratedAgentFlowDarkColors.hl,
+    hl2 = GeneratedAgentFlowDarkColors.hl2,
+    line = GeneratedAgentFlowDarkColors.line,
+    line2 = GeneratedAgentFlowDarkColors.line2,
+    ember = GeneratedAgentFlowDarkColors.ember,
+    emberInk = GeneratedAgentFlowDarkColors.emberInk,
+    running = GeneratedAgentFlowDarkColors.running,
+    needs = GeneratedAgentFlowDarkColors.needs,
+    done = GeneratedAgentFlowDarkColors.done,
+    failed = GeneratedAgentFlowDarkColors.failed,
+    idle = GeneratedAgentFlowDarkColors.idle,
+    refusal = GeneratedAgentFlowDarkColors.refusal,
+    sealed = GeneratedAgentFlowDarkColors.sealed,
+    human = GeneratedAgentFlowDarkColors.human,
+    merged = GeneratedAgentFlowDarkColors.merged,
+    taint = GeneratedAgentFlowDarkColors.taint,
+    diffAdd = GeneratedAgentFlowDarkColors.diffAdd,
+    diffDel = GeneratedAgentFlowDarkColors.diffDel,
+    ring = GeneratedAgentFlowDarkColors.ring,
+    agent1 = GeneratedAgentFlowDarkColors.agent1,
+    agent2 = GeneratedAgentFlowDarkColors.agent2,
+    agent3 = GeneratedAgentFlowDarkColors.agent3,
+    agent4 = GeneratedAgentFlowDarkColors.agent4,
+    agent5 = GeneratedAgentFlowDarkColors.agent5,
+    agent6 = GeneratedAgentFlowDarkColors.agent6,
+    agent7 = GeneratedAgentFlowDarkColors.agent7,
+    tileBg = GeneratedAgentFlowDarkColors.tileBg,
+    tileFg = GeneratedAgentFlowDarkColors.tileFg,
+    action = GeneratedAgentFlowDarkColors.action,
+    actionInk = GeneratedAgentFlowDarkColors.actionInk,
     secondaryAction = Color(0xFF34323F),
     accent = Color(0xFFC9AFFF),
     accentTint = Color(0xFF403359),
@@ -216,45 +236,45 @@ val AgentFlowDarkColors = AgentFlowColors(
 
 val AgentFlowLightColors = AgentFlowColors(
     isDark = false,
-    bg = Color(0xFFF5F4FA),
-    sunk = Color(0xFFEDEAF6),
-    s1 = Color(0xFFFFFFFF),
-    s2 = Color(0xFFFFFFFF),
-    s3 = Color(0xFFFFFFFF),
-    fg = Color(0xFF231E30),
-    fg2 = Color(0xFF353044),
-    fg3 = Color(0xFF5F5A70),
-    fg4 = Color(0xFF737083),
-    hl = Color(0xE6FFFFFF),
-    hl2 = Color(0xFFFFFFFF),
-    line = Color(0xFFDEDBE9),
-    line2 = Color(0xFFCDC8DC),
-    ember = Color(0xFF814712),
-    emberInk = Color(0xFFFFFFFF),
-    running = Color(0xFF006DBD),
-    needs = Color(0xFF9A5300),
-    done = Color(0xFF007F43),
-    failed = Color(0xFFC61D25),
-    idle = Color(0xFF5F5A70),
-    refusal = Color(0xFF3F5A78),
-    sealed = Color(0xFF5834A7),
-    human = Color(0xFF007190),
-    merged = Color(0xFF6745BF),
-    taint = Color(0xFF9E206F),
-    diffAdd = Color(0xFF007736),
-    diffDel = Color(0xFFC61D25),
-    ring = Color(0xFF6945AA),
-    agent1 = Color(0xFF4F6EB7),
-    agent2 = Color(0xFF00829D),
-    agent3 = Color(0xFF985593),
-    agent4 = Color(0xFF6945AA),
-    agent5 = Color(0xFFAC5154),
-    agent6 = Color(0xFF3E8343),
-    agent7 = Color(0xFF814712),
-    tileBg = Color(0xFFEDEAF6),
-    tileFg = Color(0xFF533D85),
-    action = Color(0xFF6745BF),
-    actionInk = Color(0xFFFFFFFF),
+    bg = GeneratedAgentFlowLightColors.bg,
+    sunk = GeneratedAgentFlowLightColors.sunk,
+    s1 = GeneratedAgentFlowLightColors.s1,
+    s2 = GeneratedAgentFlowLightColors.s2,
+    s3 = GeneratedAgentFlowLightColors.s3,
+    fg = GeneratedAgentFlowLightColors.fg,
+    fg2 = GeneratedAgentFlowLightColors.fg2,
+    fg3 = GeneratedAgentFlowLightColors.fg3,
+    fg4 = GeneratedAgentFlowLightColors.fg4,
+    hl = GeneratedAgentFlowLightColors.hl,
+    hl2 = GeneratedAgentFlowLightColors.hl2,
+    line = GeneratedAgentFlowLightColors.line,
+    line2 = GeneratedAgentFlowLightColors.line2,
+    ember = GeneratedAgentFlowLightColors.ember,
+    emberInk = GeneratedAgentFlowLightColors.emberInk,
+    running = GeneratedAgentFlowLightColors.running,
+    needs = GeneratedAgentFlowLightColors.needs,
+    done = GeneratedAgentFlowLightColors.done,
+    failed = GeneratedAgentFlowLightColors.failed,
+    idle = GeneratedAgentFlowLightColors.idle,
+    refusal = GeneratedAgentFlowLightColors.refusal,
+    sealed = GeneratedAgentFlowLightColors.sealed,
+    human = GeneratedAgentFlowLightColors.human,
+    merged = GeneratedAgentFlowLightColors.merged,
+    taint = GeneratedAgentFlowLightColors.taint,
+    diffAdd = GeneratedAgentFlowLightColors.diffAdd,
+    diffDel = GeneratedAgentFlowLightColors.diffDel,
+    ring = GeneratedAgentFlowLightColors.ring,
+    agent1 = GeneratedAgentFlowLightColors.agent1,
+    agent2 = GeneratedAgentFlowLightColors.agent2,
+    agent3 = GeneratedAgentFlowLightColors.agent3,
+    agent4 = GeneratedAgentFlowLightColors.agent4,
+    agent5 = GeneratedAgentFlowLightColors.agent5,
+    agent6 = GeneratedAgentFlowLightColors.agent6,
+    agent7 = GeneratedAgentFlowLightColors.agent7,
+    tileBg = GeneratedAgentFlowLightColors.tileBg,
+    tileFg = GeneratedAgentFlowLightColors.tileFg,
+    action = GeneratedAgentFlowLightColors.action,
+    actionInk = GeneratedAgentFlowLightColors.actionInk,
     secondaryAction = Color(0xFFFFFFFF),
     accent = Color(0xFF6945AA),
     accentTint = Color(0xFFE2D6FC),
@@ -267,17 +287,17 @@ val AgentFlowLightColors = AgentFlowColors(
 val LocalAgentFlowColors = staticCompositionLocalOf { AgentFlowDarkColors }
 
 private val AgentFlowTypography = Typography(
-    displayLarge = TextStyle(fontSize = 36.sp, lineHeight = 42.sp, fontWeight = FontWeight.Bold, letterSpacing = (-1.0).sp),
-    displaySmall = TextStyle(fontSize = 25.sp, lineHeight = 31.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.875).sp),
-    headlineSmall = TextStyle(fontSize = 19.sp, lineHeight = 26.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.57).sp),
-    titleMedium = TextStyle(fontSize = 15.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.35).sp),
-    bodyLarge = TextStyle(fontSize = 16.sp, lineHeight = 25.sp, fontWeight = FontWeight.Normal, letterSpacing = (-0.32).sp),
+    displayLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.heroSize, lineHeight = GeneratedAgentFlowTypeScale.heroLineHeight, fontWeight = FontWeight.Bold, letterSpacing = (-1.0).sp),
+    displaySmall = TextStyle(fontSize = GeneratedAgentFlowTypeScale.displaySize, lineHeight = GeneratedAgentFlowTypeScale.displayLineHeight, fontWeight = FontWeight.Bold, letterSpacing = (-0.875).sp),
+    headlineSmall = TextStyle(fontSize = GeneratedAgentFlowTypeScale.h2Size, lineHeight = GeneratedAgentFlowTypeScale.h2LineHeight, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.57).sp),
+    titleMedium = TextStyle(fontSize = GeneratedAgentFlowTypeScale.titleSize, lineHeight = GeneratedAgentFlowTypeScale.titleLineHeight, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.35).sp),
+    bodyLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.bodySize, lineHeight = GeneratedAgentFlowTypeScale.bodyLineHeight, fontWeight = FontWeight.Normal, letterSpacing = (-0.32).sp),
     bodyMedium = TextStyle(fontSize = 15.sp, lineHeight = 23.sp, fontWeight = FontWeight.Normal, letterSpacing = (-0.3).sp),
-    labelLarge = TextStyle(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.28).sp),
-    labelMedium = TextStyle(fontSize = 12.sp, lineHeight = 17.sp, fontWeight = FontWeight.Medium),
+    labelLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.uiSize, lineHeight = GeneratedAgentFlowTypeScale.uiLineHeight, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.28).sp),
+    labelMedium = TextStyle(fontSize = GeneratedAgentFlowTypeScale.xs2Size, lineHeight = GeneratedAgentFlowTypeScale.xs2LineHeight, fontWeight = FontWeight.Medium),
     labelSmall = TextStyle(
-        fontSize = 11.sp,
-        lineHeight = 15.sp,
+        fontSize = GeneratedAgentFlowTypeScale.xs3Size,
+        lineHeight = GeneratedAgentFlowTypeScale.xs3LineHeight,
         fontWeight = FontWeight.SemiBold,
         fontFamily = FontFamily.Monospace,
         letterSpacing = 0.2.sp,
