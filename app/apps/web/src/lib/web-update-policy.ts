@@ -1,7 +1,9 @@
 import { CODEDEN_VERSION, isNewerVersion, type UpdateStatus } from "@codeden/contracts";
 import { useSyncExternalStore } from "react";
 import { create } from "zustand";
+import { serverOrigin } from "@/lib/api";
 import type { UpdatesApi } from "@/lib/api/updates-api";
+import type { BotDraftEntry } from "@/stores/bot-drafts";
 import type { Draft } from "@/stores/composer";
 
 export const UPSTREAM_UPDATE_POLICY_DEPENDENCY = "UP0-1044" as const;
@@ -124,6 +126,59 @@ function resolveActiveCheckError(
   return checkFailure.message;
 }
 
+const SEMVER_IDENT_RE = /^[A-Za-z0-9-]+$/;
+const SEMVER_DIGITS_RE = /^[0-9]+$/;
+
+export function isStrictSemver(raw: string): boolean {
+  const trimmed = raw.trim();
+  const withoutPrefix =
+    trimmed.startsWith("v") || trimmed.startsWith("V") ? trimmed.slice(1) : trimmed;
+  if (withoutPrefix.length === 0 || withoutPrefix.length > 128) {
+    return false;
+  }
+  const plusIndex = withoutPrefix.indexOf("+");
+  const main = plusIndex >= 0 ? withoutPrefix.slice(0, plusIndex) : withoutPrefix;
+  const build = plusIndex >= 0 ? withoutPrefix.slice(plusIndex + 1) : null;
+  if (build !== null) {
+    if (build.length === 0 || !build.split(".").every((seg) => SEMVER_IDENT_RE.test(seg))) {
+      return false;
+    }
+  }
+  const dashIndex = main.indexOf("-");
+  const core = dashIndex >= 0 ? main.slice(0, dashIndex) : main;
+  const pre = dashIndex >= 0 ? main.slice(dashIndex + 1) : null;
+  const coreParts = core.split(".");
+  if (coreParts.length < 2 || coreParts.length > 3) {
+    return false;
+  }
+  for (const seg of coreParts) {
+    if (!SEMVER_DIGITS_RE.test(seg)) return false;
+    const parsed = Number(seg);
+    if (!Number.isSafeInteger(parsed) || parsed < 0) return false;
+  }
+  if (pre !== null) {
+    if (pre.length === 0 || !pre.split(".").every((seg) => SEMVER_IDENT_RE.test(seg))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sanitizeReleaseUrl(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+    return "";
+  } catch {
+    return "";
+  }
+}
+
 export function evaluateWebUpdate(input: WebUpdateEvaluationInput): WebUpdateEvaluation {
   const webBundleVersion = input.webBundleVersion ?? CODEDEN_VERSION;
   const status = input.status;
@@ -132,7 +187,8 @@ export function evaluateWebUpdate(input: WebUpdateEvaluationInput): WebUpdateEva
   const online = input.online ?? true;
   const noticesEnabled =
     input.noticesEnabled ?? (status ? status.enabled && status.mode !== "off" : true);
-  const lastKnownLatest = input.lastSuccess?.latest ?? status?.latest ?? null;
+  const validStatusLatest = status?.latest && isStrictSemver(status.latest) ? status.latest : null;
+  const lastKnownLatest = input.lastSuccess?.latest ?? validStatusLatest ?? null;
   const lastCheckedAt = input.lastSuccess?.checkedAt ?? status?.checkedAt ?? null;
   const deferredVersion = input.deferredVersion ?? null;
   const activeCheckError = resolveActiveCheckError(input.checkError, input.checkFailure, status);
@@ -224,7 +280,11 @@ export function evaluateWebUpdate(input: WebUpdateEvaluationInput): WebUpdateEva
     };
   }
 
-  if (status.latest === null) {
+  if (
+    status.latest === null ||
+    !isStrictSemver(status.latest) ||
+    !isStrictSemver(webBundleVersion)
+  ) {
     return {
       ...base,
       phase: "error",
@@ -310,7 +370,7 @@ export function parseWebReleaseNotes(raw: unknown, fallbackVersion: string): Web
       ? obj.version.trim()
       : fallbackVersion;
   const body = typeof obj.body === "string" ? obj.body : null;
-  const url = typeof obj.url === "string" ? obj.url : "";
+  const url = sanitizeReleaseUrl(obj.url);
   const notes = Array.isArray(obj.notes)
     ? obj.notes
         .filter((item): item is string => typeof item === "string")
@@ -366,7 +426,55 @@ export interface UnsavedWorkSummary {
   readonly hasUnsavedWork: boolean;
 }
 
-export function summarizeUnsavedWork(drafts: Record<string, Draft>): UnsavedWorkSummary {
+export interface UnsavedWorkScope {
+  readonly locked: boolean;
+  readonly host: string;
+  readonly account: string | null;
+}
+
+export function resolveCurrentUnsavedWorkScope(
+  connection: {
+    readonly auth: string;
+    readonly checkingDrafts: boolean;
+    readonly hostInstanceId: string | null;
+    readonly accountScope: string | null;
+  },
+  origin = serverOrigin,
+): UnsavedWorkScope {
+  return {
+    locked: connection.auth === "unauthorized" || connection.checkingDrafts,
+    host: `${origin}|${connection.hostInstanceId ?? "local"}`,
+    account: connection.auth === "unauthorized" ? null : (connection.accountScope ?? "default"),
+  };
+}
+
+function matchesBotDraftScope(scopeKey: string, scope: UnsavedWorkScope): boolean {
+  if (scope.locked || scope.account === null) return false;
+  try {
+    const parsed: unknown = JSON.parse(scopeKey);
+    if (!Array.isArray(parsed) || parsed.length !== 3) return false;
+    const [entryHost, entryAccount, entryTarget] = parsed;
+    return (
+      typeof entryHost === "string" &&
+      typeof entryAccount === "string" &&
+      typeof entryTarget === "string" &&
+      entryTarget.startsWith("bot:") &&
+      entryHost === scope.host &&
+      entryAccount === scope.account
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function summarizeUnsavedWork(
+  drafts: Record<string, Draft>,
+  botEntries?: Record<string, Pick<BotDraftEntry, "text" | "attachments">>,
+  scope?: UnsavedWorkScope,
+): UnsavedWorkSummary {
+  if (scope?.locked) {
+    return { draftCount: 0, attachmentCount: 0, hasUnsavedWork: false };
+  }
   let draftCount = 0;
   let attachmentCount = 0;
   for (const draft of Object.values(drafts)) {
@@ -375,6 +483,17 @@ export function summarizeUnsavedWork(drafts: Record<string, Draft>): UnsavedWork
     if (hasText || count > 0) {
       draftCount += 1;
       attachmentCount += count;
+    }
+  }
+  if (botEntries && scope) {
+    for (const [scopeKey, entry] of Object.entries(botEntries)) {
+      if (!matchesBotDraftScope(scopeKey, scope)) continue;
+      const hasText = entry.text.length > 0;
+      const count = entry.attachments.length;
+      if (hasText || count > 0) {
+        draftCount += 1;
+        attachmentCount += count;
+      }
     }
   }
   return {

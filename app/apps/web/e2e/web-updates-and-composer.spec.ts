@@ -1,6 +1,7 @@
 import { createServer, type Server } from "node:http";
 import { CODEDEN_VERSION } from "@codeden/contracts";
 import { expect, test } from "@playwright/test";
+import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 interface FeedState {
@@ -68,8 +69,8 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     const feed = await startFeedServer(feedState);
     feedServer = feed.server;
     srv = await startE2eServer({
-      env: (_base, env) => ({
-        ...env,
+      env: (base, env) => ({
+        ...withClaudeDiscovery(base, env),
         CODEDEN_UPDATE_CHECK: "1",
         AFDESK_UPDATE_CHECK: "1",
         AFDESK_UPDATE_CHECK_URL: feed.url,
@@ -95,8 +96,29 @@ test.describe("Web update flow and reply composer (#1045)", () => {
         authorization: `Bearer ${srv.token}`,
         "content-type": "application/json",
       },
-      data: { appearance: { language: "ko" } },
+      data: {
+        appearance: { language: "ko" },
+        providers: {
+          allowlist: [{ provider: "claude", account: "default", model: discoveredModel }],
+        },
+      },
     });
+    const seedBotRes = await page.request.post(`${srv.url}/api/bots`, {
+      headers: {
+        authorization: `Bearer ${srv.token}`,
+        "content-type": "application/json",
+      },
+      data: {
+        botId: "update-draft-bot",
+        slug: "update-draft-bot",
+        displayName: "업데이트 초안 봇",
+        role: "writer",
+        agentHarness: "claude",
+        model: discoveredModel,
+        instructionsMd: "Answer briefly.",
+      },
+    });
+    expect(seedBotRes.ok()).toBe(true);
     const refreshRes = await page.request.get(`${srv.url}/api/updates?refresh=1`, {
       headers: { authorization: `Bearer ${srv.token}` },
     });
@@ -133,7 +155,55 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     expect(noticeMetrics.borderRadius).toBe("12px");
     expect(noticeMetrics.gap).toBe("8px");
 
-    await page.goto(`${srv.url}/projects/${projectJson.project.id}/new`);
+    await page.evaluate(() => {
+      (window as unknown as { __noReloadToken: string }).__noReloadToken = "alive";
+    });
+
+    await page.getByTestId("sidebar-update-notice").click();
+    await expect(page.getByTestId("web-update-card")).toBeVisible();
+    await page.getByTestId("web-update-guide-btn").click();
+    await expect(page.getByTestId("web-refresh-guide-dialog")).toBeVisible();
+    await expect(page.getByTestId("web-refresh-guide-unsaved")).toHaveCount(0);
+    await page.getByTestId("web-refresh-guide-confirm").click();
+    await expect(page.getByTestId("web-refresh-guide-dialog")).toBeHidden();
+    expect(
+      await page.evaluate(
+        () => (window as unknown as { __noReloadToken?: string }).__noReloadToken,
+      ),
+    ).toBe("alive");
+
+    await page.locator('a[href="/bots/update-draft-bot"]').first().click();
+    const botPromptInput = page.getByTestId("bot-run-prompt-input");
+    await expect(botPromptInput).toBeVisible({ timeout: 15_000 });
+    await botPromptInput.fill("  \n  ");
+    await expect(botPromptInput).toHaveValue("  \n  ");
+
+    await page.getByTestId("sidebar-update-notice").click();
+    await expect(page.getByTestId("web-update-card")).toBeVisible();
+    await page.getByTestId("web-update-guide-btn").click();
+    await expect(page.getByTestId("web-refresh-guide-dialog")).toBeVisible();
+    await expect(page.getByTestId("web-refresh-guide-unsaved")).toContainText("초안 1건");
+    await page.getByTestId("web-refresh-guide-confirm").click();
+    await expect(page.getByTestId("web-refresh-guide-dialog")).toBeHidden();
+    expect(
+      await page.evaluate(
+        () => (window as unknown as { __noReloadToken?: string }).__noReloadToken,
+      ),
+    ).toBe("alive");
+
+    await page.locator('a[href="/bots/update-draft-bot"]').first().click();
+    await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue("  \n  ");
+
+    await page.locator(`a[href="/projects/${projectJson.project.id}"]`).first().click();
+    await page.waitForSelector(".message-box, [data-testid='new-session-btn']", {
+      timeout: 10_000,
+    });
+    const newSessionLink = page
+      .locator(`a[href="/projects/${projectJson.project.id}/new"]`)
+      .first();
+    if ((await newSessionLink.count()) > 0) {
+      await newSessionLink.click();
+    }
     const composerBox = page.locator(".message-box").first();
     await expect(composerBox).toBeVisible();
 
@@ -152,10 +222,6 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     });
     await expect(composerBox.getByText("login.ts", { exact: true })).toBeVisible();
 
-    await page.evaluate(() => {
-      (window as unknown as { __noReloadToken: string }).__noReloadToken = "alive";
-    });
-
     await page.getByTestId("sidebar-update-notice").click();
     await expect(page.getByTestId("web-update-card")).toBeVisible();
     await expect(page.getByTestId("web-update-title")).toHaveText("새 버전이 있습니다");
@@ -172,7 +238,8 @@ test.describe("Web update flow and reply composer (#1045)", () => {
 
     await page.getByTestId("web-update-guide-btn").click();
     await expect(page.getByTestId("web-refresh-guide-dialog")).toBeVisible();
-    await expect(page.getByTestId("web-refresh-guide-unsaved")).toBeVisible();
+    await expect(page.getByTestId("web-refresh-guide-unsaved")).toContainText("초안 2건");
+    await expect(page.getByTestId("web-refresh-guide-unsaved")).toContainText("첨부 1개");
     await page.getByTestId("web-refresh-guide-confirm").click();
     await expect(page.getByTestId("web-refresh-guide-dialog")).toBeHidden();
 
@@ -200,9 +267,25 @@ test.describe("Web update flow and reply composer (#1045)", () => {
       "첫째 줄 초안\n둘째 줄 초안\n셋째 줄 초안   ",
     );
     await expect(page.locator(".message-box").getByText("login.ts", { exact: true })).toBeVisible();
+    await page.locator(".message-box textarea.message-body").first().fill("");
+
+    await page.locator('a[href="/bots/update-draft-bot"]').first().click();
+    await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue("  \n  ");
+    await page.getByTestId("bot-run-prompt-input").fill("");
 
     await page.getByTestId("sidebar-update-notice").click();
     await expect(page.getByTestId("web-update-card")).toBeVisible();
+    await page.getByTestId("web-update-guide-btn").click();
+    await expect(page.getByTestId("web-refresh-guide-dialog")).toBeVisible();
+    await expect(page.getByTestId("web-refresh-guide-unsaved")).toContainText("초안 1건");
+    await expect(page.getByTestId("web-refresh-guide-unsaved")).toContainText("첨부 1개");
+    await page.getByTestId("web-refresh-guide-confirm").click();
+    await expect(page.getByTestId("web-refresh-guide-dialog")).toBeHidden();
+    expect(
+      await page.evaluate(
+        () => (window as unknown as { __noReloadToken?: string }).__noReloadToken,
+      ),
+    ).toBe("alive");
 
     feedState.mode = "error";
     await page.request.get(`${srv.url}/api/updates?refresh=1`, {

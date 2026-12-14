@@ -2,8 +2,10 @@ import { X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { useI18n } from "@/lib/i18n";
-import { summarizeUnsavedWork } from "@/lib/web-update-policy";
+import { resolveCurrentUnsavedWorkScope, summarizeUnsavedWork } from "@/lib/web-update-policy";
+import { useBotDraftStore } from "@/stores/bot-drafts";
 import { useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 
 export function WebRefreshGuideDialog({
   version,
@@ -16,7 +18,16 @@ export function WebRefreshGuideDialog({
 }) {
   const { t } = useI18n();
   const drafts = useComposerStore((s) => s.drafts);
-  const unsaved = summarizeUnsavedWork(drafts);
+  const botEntries = useBotDraftStore((s) => s.entries);
+  const auth = useConnectionStore((s) => s.auth);
+  const checkingDrafts = useConnectionStore((s) => s.checkingDrafts);
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
+  const accountScope = useConnectionStore((s) => s.accountScope);
+  const unsaved = summarizeUnsavedWork(
+    drafts,
+    botEntries,
+    resolveCurrentUnsavedWorkScope({ auth, checkingDrafts, hostInstanceId, accountScope }),
+  );
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

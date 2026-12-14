@@ -1,6 +1,8 @@
 import type { UpdateStatus } from "@codeden/contracts";
+import { onlineManager } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { WebRefreshGuideDialog } from "@/components/settings/web-refresh-guide-dialog";
 import { WebUpdateCard, WebUpdateSection } from "@/components/settings/web-update-card";
 import { SidebarUpdateNotice } from "@/components/shell/sidebar/sidebar-update-notice";
 import { UpdateBanner } from "@/components/shell/update-banner";
@@ -9,12 +11,16 @@ import {
   createUpdateCheckCoordinator,
   evaluateWebUpdate,
   extractReleaseNoteBullets,
+  isStrictSemver,
   parseWebReleaseNotes,
+  resolveCurrentUnsavedWorkScope,
   summarizeUnsavedWork,
   UPSTREAM_UPDATE_POLICY_DEPENDENCY,
   useUpdateNoticeStore,
 } from "@/lib/web-update-policy";
+import { useBotDraftStore } from "@/stores/bot-drafts";
 import { useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
@@ -45,6 +51,7 @@ function makeStatus(over: Partial<UpdateStatus> = {}): UpdateStatus {
 
 beforeEach(() => {
   localStorage.clear();
+  onlineManager.setOnline(true);
   act(() => {
     useLocaleStore.getState().setLanguage("ko");
     useUpdateNoticeStore.setState({
@@ -54,10 +61,18 @@ beforeEach(() => {
       sidebarNoticeOwners: 0,
     });
     useComposerStore.setState({ drafts: {}, options: {}, focusToken: 0 });
+    useBotDraftStore.getState().purgeAll();
+    useConnectionStore.setState({
+      auth: "ok",
+      checkingDrafts: false,
+      hostInstanceId: "host-a",
+      accountScope: "acct-a",
+    });
   });
 });
 
 afterEach(() => {
+  onlineManager.setOnline(true);
   vi.restoreAllMocks();
 });
 
@@ -446,7 +461,7 @@ describe("WebUpdateCard, WebUpdateSection, and SidebarUpdateNotice", () => {
   });
 });
 
-describe("summarizeUnsavedWork raw whitespace and attachment protection", () => {
+describe("summarizeUnsavedWork raw whitespace, attachment, bot-draft, and scope protection", () => {
   it("counts whitespace-only drafts and attachment-only drafts as unsaved work", () => {
     expect(
       summarizeUnsavedWork({
@@ -468,5 +483,214 @@ describe("summarizeUnsavedWork raw whitespace and attachment protection", () => 
         },
       }),
     ).toEqual({ draftCount: 1, attachmentCount: 1, hasUnsavedWork: true });
+  });
+
+  it("aggregates bot-only and mixed drafts strictly within current host+account scope and blocks locked/unauthorized leakage", () => {
+    const scopeA = resolveCurrentUnsavedWorkScope(
+      { auth: "ok", checkingDrafts: false, hostInstanceId: "host-a", accountScope: "acct-a" },
+      "https://desk.local",
+    );
+    const botEntries = {
+      [JSON.stringify(["https://desk.local|host-a", "acct-a", "bot:b1"])]: {
+        text: "  \n ",
+        attachments: [],
+      },
+      [JSON.stringify(["https://desk.local|host-a", "acct-a", "bot:b2"])]: {
+        text: "",
+        attachments: ["spec.md"],
+      },
+      [JSON.stringify(["https://desk.local|host-b", "acct-a", "bot:other-host"])]: {
+        text: "foreign host secret",
+        attachments: ["x.ts"],
+      },
+      [JSON.stringify(["https://desk.local|host-a", "acct-b", "bot:other-acct"])]: {
+        text: "foreign account secret",
+        attachments: ["y.ts"],
+      },
+      "malformed-key": {
+        text: "bad key",
+        attachments: [],
+      },
+    };
+
+    expect(summarizeUnsavedWork({}, botEntries, scopeA)).toEqual({
+      draftCount: 2,
+      attachmentCount: 1,
+      hasUnsavedWork: true,
+    });
+
+    expect(
+      summarizeUnsavedWork(
+        {
+          s1: {
+            text: "세션 초안",
+            attachments: [{ id: "a1", type: "file", name: "a.ts", path: "a.ts" }],
+          },
+        },
+        botEntries,
+        scopeA,
+      ),
+    ).toEqual({
+      draftCount: 3,
+      attachmentCount: 2,
+      hasUnsavedWork: true,
+    });
+
+    const unauthorizedScope = resolveCurrentUnsavedWorkScope(
+      {
+        auth: "unauthorized",
+        checkingDrafts: false,
+        hostInstanceId: "host-a",
+        accountScope: "acct-a",
+      },
+      "https://desk.local",
+    );
+    expect(
+      summarizeUnsavedWork(
+        { s1: { text: "locked", attachments: [] } },
+        botEntries,
+        unauthorizedScope,
+      ),
+    ).toEqual({ draftCount: 0, attachmentCount: 0, hasUnsavedWork: false });
+
+    const checkingScope = resolveCurrentUnsavedWorkScope(
+      { auth: "ok", checkingDrafts: true, hostInstanceId: "host-a", accountScope: "acct-a" },
+      "https://desk.local",
+    );
+    expect(
+      summarizeUnsavedWork(
+        { s1: { text: "checking", attachments: [] } },
+        botEntries,
+        checkingScope,
+      ),
+    ).toEqual({ draftCount: 0, attachmentCount: 0, hasUnsavedWork: false });
+  });
+
+  it("renders WebRefreshGuideDialog warning for bot-only, mixed, empty, and preserves both stores on confirm/close", async () => {
+    const client = createMockClient();
+    const onOpenChange = vi.fn();
+
+    const emptyRender = renderWithClient(
+      <WebRefreshGuideDialog version="0.7.15" open onOpenChange={onOpenChange} />,
+      client,
+      { withRouter: true },
+    );
+    await screen.findByTestId("web-refresh-guide-dialog");
+    expect(screen.queryByTestId("web-refresh-guide-unsaved")).toBeNull();
+    emptyRender.unmount();
+
+    const handle = useBotDraftStore.getState().issueHandle("bot-alpha");
+    expect(handle).not.toBeNull();
+    act(() => {
+      useBotDraftStore.getState().writeDraft(handle, "  \n  ", 5);
+    });
+
+    const botOnlyRender = renderWithClient(
+      <WebRefreshGuideDialog version="0.7.15" open onOpenChange={onOpenChange} />,
+      client,
+      { withRouter: true },
+    );
+    expect((await screen.findByTestId("web-refresh-guide-unsaved")).textContent).toContain(
+      "초안 1건",
+    );
+    fireEvent.click(screen.getByTestId("web-refresh-guide-close"));
+    expect(useBotDraftStore.getState().readDraft(handle)?.text).toBe("  \n  ");
+    botOnlyRender.unmount();
+
+    act(() => {
+      useComposerStore.getState().setText("s-mix", "");
+      useComposerStore
+        .getState()
+        .addAttachments("s-mix", [
+          { id: "att-mix", type: "file", name: "notes.md", path: "notes.md" },
+        ]);
+    });
+
+    renderWithClient(
+      <WebRefreshGuideDialog version="0.7.15" open onOpenChange={onOpenChange} />,
+      client,
+      { withRouter: true },
+    );
+    const mixedBanner = await screen.findByTestId("web-refresh-guide-unsaved");
+    expect(mixedBanner.textContent).toContain("초안 2건");
+    expect(mixedBanner.textContent).toContain("첨부 1개");
+    fireEvent.click(screen.getByTestId("web-refresh-guide-confirm"));
+    expect(useBotDraftStore.getState().readDraft(handle)?.text).toBe("  \n  ");
+    expect(useComposerStore.getState().drafts["s-mix"]?.attachments).toHaveLength(1);
+  });
+});
+
+describe("strict SemVer validation, release URL sanitization, and offline paused query handling", () => {
+  it("fails closed on non-SemVer versions in evaluateWebUpdate per CONTRACTS §38.4", () => {
+    expect(isStrictSemver("0.7.15")).toBe(true);
+    expect(isStrictSemver("v0.7.15-rc.1+20261215")).toBe(true);
+    expect(isStrictSemver("1.2")).toBe(true);
+
+    for (const bad of ["", "dev", "unknown", "0.7.15+", "0.7.15-", "1.2.3.4", "v", "0.7.15-!"]) {
+      expect(isStrictSemver(bad)).toBe(false);
+      const res = evaluateWebUpdate({
+        webBundleVersion: "0.7.14",
+        status: makeStatus({ current: "0.7.14", latest: bad, updateAvailable: true }),
+      });
+      expect(res.phase).toBe("error");
+      expect(res.sourceKind).toBe("unverified");
+      expect(res.targetVersion).toBeNull();
+      expect(res.canShowRefreshGuide).toBe(false);
+      expect(res.canShowSidebarNotice).toBe(false);
+    }
+
+    const badBundle = evaluateWebUpdate({
+      webBundleVersion: "dev",
+      status: makeStatus({ current: "0.7.14", latest: "0.7.15", updateAvailable: true }),
+    });
+    expect(badBundle.phase).toBe("error");
+    expect(badBundle.sourceKind).toBe("unverified");
+    expect(badBundle.canShowRefreshGuide).toBe(false);
+    expect(badBundle.canShowSidebarNotice).toBe(false);
+  });
+
+  it("sanitizes release note URLs to allow only http and https schemes", () => {
+    expect(
+      parseWebReleaseNotes({ url: "https://example.invalid/releases/v0.7.15" }, "0.7.15").url,
+    ).toBe("https://example.invalid/releases/v0.7.15");
+    expect(parseWebReleaseNotes({ url: "http://127.0.0.1:8080/notes" }, "0.7.15").url).toBe(
+      "http://127.0.0.1:8080/notes",
+    );
+    expect(parseWebReleaseNotes({ url: "javascript:alert(1)" }, "0.7.15").url).toBe("");
+    expect(parseWebReleaseNotes({ url: "data:text/html,<script>1</script>" }, "0.7.15").url).toBe(
+      "",
+    );
+    expect(parseWebReleaseNotes({ url: "/relative/path" }, "0.7.15").url).toBe("");
+  });
+
+  it("renders error/retry instead of spinning forever when initial updates query is paused offline", async () => {
+    const client = createMockClient();
+    const getUpdatesSpy = vi
+      .spyOn(client, "getUpdates")
+      .mockResolvedValue(
+        makeStatus({ current: "0.7.14", latest: "0.7.15", updateAvailable: true }),
+      );
+    onlineManager.setOnline(false);
+    const onLineSpy = vi.spyOn(window.navigator, "onLine", "get").mockReturnValue(false);
+    try {
+      renderWithClient(
+        <>
+          <SidebarUpdateNotice webBundleVersion="0.7.14" />
+          <WebUpdateCard webBundleVersion="0.7.14" />
+        </>,
+        client,
+        { withRouter: true },
+      );
+
+      const card = await screen.findByTestId("web-update-card");
+      expect(card.dataset.phase).toBe("error");
+      expect(screen.queryByTestId("web-update-checking")).toBeNull();
+      expect(screen.getByTestId("web-update-check-btn").textContent).toBe("다시 시도");
+      expect(screen.queryByTestId("sidebar-update-notice")).toBeNull();
+      expect(getUpdatesSpy).not.toHaveBeenCalled();
+    } finally {
+      onLineSpy.mockRestore();
+      onlineManager.setOnline(true);
+    }
   });
 });

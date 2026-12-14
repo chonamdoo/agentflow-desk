@@ -30,7 +30,8 @@ export function WebUpdateCard({
   const client = useClient();
   const queryClient = useQueryClient();
   const { t } = useI18n();
-  const { data: status, isPending, error: queryError } = useUpdates();
+  const { data: status, fetchStatus, error: queryError } = useUpdates();
+  const isQueryFetching = fetchStatus === "fetching";
   const snapshotServerVersion = useOptionalSnapshotData((s) => s.serverVersion, null);
   const settingsMode = useOptionalSnapshotData((s) => s.settings.updates.mode, "notify");
   const online = useBrowserOnline();
@@ -66,7 +67,7 @@ export function WebUpdateCard({
     lastSuccess,
     checkError: queryErrorMessage,
     checkFailure,
-    isChecking: isChecking || isPending,
+    isChecking: isChecking || isQueryFetching,
     online,
     deferredVersion,
     noticesEnabled: settingsMode !== "off",
@@ -88,7 +89,7 @@ export function WebUpdateCard({
   };
 
   const handleCheckUpdates = async () => {
-    if (isPending) return;
+    if (isQueryFetching) return;
     const token = coordinatorRef.current.start();
     if (token === null) return;
     setIsChecking(true);
