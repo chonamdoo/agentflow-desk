@@ -1,5 +1,11 @@
 # AgentFlow 최종 화면 시안
 
+## 변경 검토 · 승인과 수정 요청
+
+[모바일·웹·Mac 비교](supplements/approval-review/index.html) · [검증 보고서](supplements/approval-review/report.html) · [구현 프롬프트](supplements/approval-review/README.md)
+
+파일 변경 승인 화면은 이 개선안을 우선 참고합니다. 홈과 확인 목록에서 원래 요청을 열어 문서 변경 범위를 확인합니다. 라이트·다크, 와이어프레임, 긴 내용과 연결 끊김을 선택할 수 있습니다. 승인과 전송은 예시입니다.
+
 ## 웹 작업 · 이슈 · PR 탐색
 
 [기본 규모](supplements/task-navigation/index.html#issues) · [각 1,000건](supplements/task-navigation/index.html#large) · [비교 보고서](supplements/task-navigation/report.html) · [구현 프롬프트와 수락 조건](supplements/task-navigation/README.md)
