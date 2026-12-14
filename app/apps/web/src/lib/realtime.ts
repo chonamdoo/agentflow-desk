@@ -22,6 +22,10 @@ import {
 } from "@/components/bots/bot-chat-progress";
 import { isBotChatRowTerminal } from "@/components/bots/bot-chat-state";
 import { usageKeys } from "@/components/usage/api";
+import {
+  sessionWorkItemsHistoryKey,
+  sessionWorkItemsKey,
+} from "@/components/workbench/work-items-api";
 import { purgePersistedComposerDrafts } from "@/stores/composer";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
@@ -235,8 +239,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       return;
     }
     if (restartInProgress) return;
-    const hostChanged =
-      next.hostInstanceId !== prev.hostInstanceId && next.hostInstanceId !== null;
+    const hostChanged = next.hostInstanceId !== prev.hostInstanceId && next.hostInstanceId !== null;
     const recovered =
       next.lastHealthyAt !== prev.lastHealthyAt && (prev.disconnected || retryIdentity);
     if ((hostChanged && next.draftScope === prev.draftScope) || recovered) {
@@ -261,6 +264,25 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   const stopHeartbeat = client.kind === "http" ? startHostHeartbeat(client, queryClient) : () => {};
 
   const apply = (raw: RawEventEnvelope) => {
+    if (raw.type === "session.work_items.updated") {
+      if (typeof raw.seq === "number" && raw.seq > conn().seq) {
+        conn().setSeq(raw.seq);
+      }
+      const payloadSessionId =
+        typeof raw.payload === "object" &&
+        raw.payload !== null &&
+        "sessionId" in raw.payload &&
+        typeof (raw.payload as { sessionId?: unknown }).sessionId === "string"
+          ? (raw.payload as { sessionId: string }).sessionId
+          : raw.sessionId;
+      if (payloadSessionId) {
+        void queryClient.invalidateQueries({ queryKey: sessionWorkItemsKey(payloadSessionId) });
+        void queryClient.invalidateQueries({
+          queryKey: sessionWorkItemsHistoryKey(payloadSessionId),
+        });
+      }
+      return;
+    }
     const roomCardUpdate = applyRoomCardRealtimeEvent(queryClient, raw);
     if (roomCardUpdate.handled) {
       if (roomCardUpdate.seq !== undefined && roomCardUpdate.seq > conn().seq) {
@@ -395,7 +417,8 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     try {
       const snap = await client.getSnapshot();
       recordAfSnapshotCards(snap.af, { fromLiveUpdate: true });
-      if (stopped || epoch !== getComposerDraftAuthEpoch() || conn().auth === "unauthorized") return;
+      if (stopped || epoch !== getComposerDraftAuthEpoch() || conn().auth === "unauthorized")
+        return;
       const next = mergeGuardedSnapshot(
         queryClient.getQueryData<Snapshot>(snapshotKey),
         snap,
@@ -538,7 +561,8 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     const epoch = getComposerDraftAuthEpoch();
     try {
       const snap = await loadInitial();
-      if (stopped || epoch !== getComposerDraftAuthEpoch() || conn().auth === "unauthorized") return;
+      if (stopped || epoch !== getComposerDraftAuthEpoch() || conn().auth === "unauthorized")
+        return;
       startupRetryDelay = 1000;
       conn().setAuth("ok");
       void verifyDrafts();
