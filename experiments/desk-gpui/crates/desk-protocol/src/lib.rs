@@ -65,7 +65,7 @@ pub use a2ui::{
     A2UI_ALLOWED_COMPONENTS, A2UI_CLIENT_EVENT_TYPES, A2UI_REJECTED_CATALOG_COMPONENTS,
     A2UI_SERVER_MESSAGE_TYPES, A2UI_SPEC_VERSION, A2UiActionEvent, A2UiActionPayload,
     A2UiCheckFailure, A2UiChecksOutcome, A2UiComponentNode, A2UiExpressionError, A2UiRejectionCode,
-    A2UiSurface, A2UiValidatedBlock, A2UiValidationError, build_a2ui_messages_json,
+    A2UiSurface, A2UiTextItem, A2UiValidatedBlock, A2UiValidationError, build_a2ui_messages_json,
     coerce_a2ui_string, evaluate_a2ui_checks, evaluate_a2ui_expression, extract_a2ui_surface,
     is_a2ui_call_expression, is_a2ui_path_binding, reduce_a2ui_messages, reevaluate_a2ui_surface,
     resolve_bound_value, resolve_json_pointer, sanitize_a2ui_live_text, set_json_pointer,

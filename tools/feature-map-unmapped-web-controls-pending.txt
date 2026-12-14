@@ -150,7 +150,6 @@ factory-view-pm-chat-fold
 factory-view-storeys
 first-chat-accept-btn
 from-a-link-panel
-github-pr-row
 health-studio-refresh-btn
 health-studio-tab-health
 health-studio-tab-hill-climb
@@ -276,7 +275,6 @@ picker-clone-my-bot-btn
 picker-open-my-bot-btn
 pipeline-chip
 project-settings-btn
-project-work-drawer-toggle
 promote-to-note
 promote-to-prd
 promote-to-project-draft

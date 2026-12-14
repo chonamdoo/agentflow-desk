@@ -679,12 +679,28 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
     );
     assert_eq!(hijack_art["error"]["code"], "lease_owner_mismatch");
 
+    let (st, reg_b_sims) = send_json_auth(
+        port,
+        "POST",
+        "/api/qa-node/register",
+        Some(&token_b),
+        Some(&json!({
+            "simulators": [{ "platform": "android", "udidOrAvd": "sec-android" }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "node-beta register simulators: {reg_b_sims}"
+    );
+
     let (st, started_b) = send_json_auth(
         port,
         "POST",
         "/api/qa-node/jobs/req-sec-1/android/1/started",
         Some(&token_b),
-        Some(&json!({ "leaseId": lease_b })),
+        Some(&json!({ "leaseId": lease_b, "deviceId": "sec-android" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "node-beta own start: {started_b}");
@@ -698,14 +714,16 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
         Some(&token_b),
         Some(&json!({
             "leaseId": lease_b,
+            "deviceId": "sec-android",
+            "devices": [{ "id": "sec-android", "platform": "android" }],
             "verdict": "PASS",
             "builtCommitSha": "abc1234",
             "checkoutSha": "abc1234",
             "artifactSha256": sha_art,
             "installedSha256": sha_art,
             "appQaRunId": "dq-req-sec-1-android-1",
-            "requiredTestIds": ["smoke.1"],
-            "tests": [{ "id": "smoke.1", "status": "PASS" }]
+            "requiredTestIds": ["smoke.launch"],
+            "tests": [{ "id": "smoke.launch", "status": "PASS", "deviceId": "sec-android" }]
         })),
     )
     .await;

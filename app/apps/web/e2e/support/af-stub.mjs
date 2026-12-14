@@ -93,10 +93,12 @@ function start(board) {
     return;
   }
 
-  const stem = origin ? "run-e2e" : "orphan-term";
-  const run = project.board.runs.some((row) => row.run === stem)
-    ? `${stem}-${project.board.runs.length + 1}`
-    : stem;
+  const sequence = board.projects.reduce((count, item) => count + item.board.runs.length, 1);
+  const run = origin
+    ? `0190a1b2-c3d4-7e5f-8a9b-${String(sequence).padStart(12, "0")}`
+    : project.board.runs.some((row) => row.run === "orphan-term")
+      ? `orphan-term-${sequence}`
+      : "orphan-term";
   const title = flag("--title") ?? args.at(-1);
   const provider = flag("--provider") ?? "claude";
   const host = flag("--host") ?? "host-1";
@@ -343,12 +345,17 @@ if (command === "state-root") {
 } else if (command === "status") {
   if (existsSync(boardFile)) output(readBoard());
   else process.exitCode = 1;
-} else if (command === "doctor" && args.length === 0) {
+} else if (
+  command === "doctor" &&
+  (args.length === 0 || (args.length === 2 && args[0] === "--project" && args[1]))
+) {
   const project = targetProject(readBoard());
   const grade = project.board.scope?.grade ?? process.env.AF_STUB_GRADE ?? "A";
   const isLimited = grade === "C" || grade === "D";
   output({
     doctor: {
+      project: { id: project.id, registered: true },
+      state_root: { resolved: stateRoot, mismatch: false },
       kit_version: kitVersion,
       installed: true,
       conformance: { schema: 1, hosts: [] },

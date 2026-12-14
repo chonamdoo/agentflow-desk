@@ -6,6 +6,7 @@ use af_policy::{AutonomyLevel, ElevationGrant, HostMode, PolicyDecision, StopInp
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::features::read_api::registry::Registry;
 use crate::policy_shadow::{self, ExecutionAutonomyKind, ProviderPolicyStopParams};
 use crate::providers::SupportedProvider;
 
@@ -103,6 +104,10 @@ impl Context<'_> {
         } else {
             None
         };
+        if let Value::String(id) = &mut body["projectId"] {
+            Registry::aliases(self.db)?.storage_id(id);
+        }
+        let project_id = body["projectId"].as_str();
         let requested = target
             .autonomy
             .as_deref()
@@ -167,15 +172,22 @@ impl Context<'_> {
             autonomy.attended = defaults.attended;
             autonomy.grant = defaults.grant;
         }
+        let project_id = body["projectId"].take();
         let mut write_targets =
             policy_shadow::resolve_session_body_write_targets_on_db(self.db, &body, &autonomy);
+        if let Some(id) = project_id.as_str()
+            && af_policy::effective_autonomy(&autonomy).0 != AutonomyLevel::ReadOnly
+        {
+            let project = self.db.get_project(id)?;
+            write_targets.push_path(project.path.into());
+        }
         if let Some(path) = &target.write_target {
             write_targets.push_path(path.clone());
         }
         let stop = StopInput {
             scope_paused: matches!(target.surface, Surface::Automation)
                 && policy_shadow::read_automations_globally_paused(self.settings),
-            project_paused: match (target.surface, body["projectId"].as_str()) {
+            project_paused: match (target.surface, project_id.as_str()) {
                 (Surface::Automation, Some(id)) => self
                     .db
                     .automation_project_pause_for_target(target.automation_id.as_deref(), id)?,

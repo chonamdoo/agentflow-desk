@@ -12,6 +12,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { TRIGGER_CLASS } from "./model-picker/trigger";
 
@@ -23,17 +24,6 @@ export interface PlanUnavailable {
   wasOn: boolean;
   /** Another provider can still be picked (the New session draft), and Plan comes back there. */
   canSwitch?: boolean;
-}
-
-/** The reason a disabled Plan gives, naming the provider. */
-function planUnavailableReason({ provider, wasOn, canSwitch }: PlanUnavailable): string {
-  const cant = `${provider} can't plan first.`;
-  if (wasOn) {
-    return canSwitch
-      ? `Plan mode is off: ${cant} It turns back on when you pick a provider that can plan.`
-      : `Plan mode is off: ${cant}`;
-  }
-  return canSwitch ? `${cant} Pick a provider that can plan to use it.` : cant;
 }
 
 /**
@@ -52,6 +42,7 @@ export function PlanToggle({
   disabled?: boolean;
   unavailable?: PlanUnavailable;
 }) {
+  const { t } = useI18n();
   if (unavailable) return <PlanUnavailableToggle {...unavailable} />;
   return (
     <Tooltip>
@@ -60,19 +51,17 @@ export function PlanToggle({
           variant="ghost"
           size="sm"
           className={cn(TRIGGER_CLASS, value && "bg-primary/10 text-primary hover:text-primary")}
-          aria-label="Plan mode"
+          aria-label={t("composer.planMode")}
           aria-pressed={value}
           disabled={disabled}
           onClick={() => onChange(!value)}
         >
           <ClipboardList className="size-3.5" />
-          Plan
+          {t("composer.plan")}
         </Button>
       </TooltipTrigger>
       <TooltipContent className="max-w-64">
-        {value
-          ? "Plan mode is on: the agent plans without editing, and starts once you approve the plan."
-          : "Plan first: the agent explores and proposes a plan before it changes anything."}
+        {t(value ? "composer.planEnabled" : "composer.planHint")}
       </TooltipContent>
     </Tooltip>
   );
@@ -86,7 +75,13 @@ export function PlanToggle({
 function PlanUnavailableToggle(unavailable: PlanUnavailable) {
   const tip = useTapTooltip();
   const reasonId = useId();
-  const reason = planUnavailableReason(unavailable);
+  const { t } = useI18n();
+  const { provider, wasOn, canSwitch } = unavailable;
+  const unsupported = t("composer.noPlan", { provider });
+  const status = wasOn ? t("composer.planPaused", { reason: unsupported }) : unsupported;
+  const reason = canSwitch
+    ? `${status} ${t(wasOn ? "composer.planResume" : "composer.planSwitch")}`
+    : status;
   return (
     <>
       <Tooltip {...tip.root}>
@@ -98,14 +93,14 @@ function PlanUnavailableToggle(unavailable: PlanUnavailable) {
               TRIGGER_CLASS,
               "cursor-not-allowed opacity-50 hover:text-muted-foreground",
             )}
-            aria-label="Plan mode"
+            aria-label={t("composer.planMode")}
             aria-pressed={false}
             aria-disabled
             aria-describedby={reasonId}
             {...tip.trigger}
           >
             <ClipboardList className="size-3.5" />
-            <span className={cn(unavailable.wasOn && "line-through")}>Plan</span>
+            <span className={cn(wasOn && "line-through")}>{t("composer.plan")}</span>
           </Button>
         </TooltipTrigger>
         <TooltipContent className="max-w-64">{reason}</TooltipContent>
@@ -126,7 +121,7 @@ export function AutonomyPicker({
   value,
   onChange,
   readOnlySupported = true,
-  heading = "Permissions for this session",
+  heading,
   disabled,
 }: {
   value: AutonomyLevel;
@@ -136,6 +131,7 @@ export function AutonomyPicker({
   heading?: string;
   disabled?: boolean;
 }) {
+  const { t } = useI18n();
   const a = AUTONOMY[value];
   return (
     <DropdownMenu>
@@ -144,15 +140,17 @@ export function AutonomyPicker({
           variant="ghost"
           size="sm"
           className={TRIGGER_CLASS}
-          aria-label="Permissions"
+          aria-label={t("composer.permissions")}
           disabled={disabled}
         >
           <a.icon className={cn("size-3.5", a.tone)} />
-          {a.short}
+          {t(`composer.level.${value}`)}
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-80" data-testid="permissions-menu">
-        <DropdownMenuLabel className="text-2xs">{heading}</DropdownMenuLabel>
+        <DropdownMenuLabel className="text-2xs">
+          {heading ?? t("composer.sessionPermissions")}
+        </DropdownMenuLabel>
         {AUTONOMY_LEVELS.map((level) => {
           const o = AUTONOMY[level];
           const unavailable = level === "read_only" && !readOnlySupported;
@@ -165,9 +163,9 @@ export function AutonomyPicker({
             >
               <o.icon className={cn("mt-0.5 size-4", o.tone)} />
               <span className="min-w-0 flex-1">
-                <span className="block text-[13px]">{o.label}</span>
+                <span className="block text-[13px]">{t(`composer.level.${level}`)}</span>
                 <span className="block text-2xs text-muted-foreground">
-                  {unavailable ? "This provider can't enforce read-only." : o.description}
+                  {unavailable ? t("composer.noReadOnly") : t(`composer.levelHint.${level}`)}
                 </span>
               </span>
               {level === value && <Check className="mt-0.5 size-3.5" />}

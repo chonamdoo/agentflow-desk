@@ -17,8 +17,10 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::features::af_cli::cli::resolve_af_executable;
-use crate::providers::{SkillMcpAttachment, SupportedProvider};
+use crate::providers::{SkillMcpAttachment, SkillTransport, SupportedProvider};
+mod bot_skill_host;
 use crate::routes_batch1::run_db;
+pub(crate) use bot_skill_host::BotSkillContext;
 
 pub const SKILL_MCP_SERVER_NAME: &str = "af_skills";
 
@@ -75,6 +77,7 @@ struct PinManifestFile {
 
 #[derive(Debug, Clone)]
 struct MaterializedSkillInput {
+    reviewed: bool,
     name: String,
     description: String,
     mandatory: bool,
@@ -91,6 +94,9 @@ pub struct ActiveSkillMcpSession {
     pub skill_count: usize,
     pub mandatory_count: usize,
     temp_dir: PathBuf,
+    transport: SkillTransport,
+    pins: Vec<bot_skill_host::Pin>,
+    reviewed: Vec<String>,
 }
 
 impl Drop for ActiveSkillMcpSession {
@@ -335,10 +341,52 @@ fn write_claude_stdio_mcp_config(
     fs::canonicalize(&path)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn sandbox_catalog_root() -> std::io::Result<PathBuf> {
+    Ok(fs::canonicalize(std::env::temp_dir())?.join("af-private-skill-catalogs"))
+}
+
+fn catalog_dir(data_dir: &Path, transport: SkillTransport) -> std::io::Result<PathBuf> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    let root = match transport {
+        #[cfg(target_os = "macos")]
+        SkillTransport::SandboxedStdio => {
+            use std::os::unix::fs::MetadataExt;
+            let root = sandbox_catalog_root()?;
+            let temp = fs::metadata(root.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+            if temp.mode() & 0o077 != 0 {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            match builder.create(&root) {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+                _ => {}
+            }
+            let meta = fs::symlink_metadata(&root)?;
+            if !meta.is_dir() || meta.uid() != temp.uid() || meta.mode() & 0o077 != 0 {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            root
+        }
+        _ => {
+            let tmp = data_dir.join("tmp");
+            create_private_dir(&tmp)?;
+            tmp
+        }
+    };
+    let path = root.join(format!("af-skill-mcp-{}", Uuid::new_v4()));
+    builder.create(&path)?;
+    Ok(path)
+}
+
 fn materialize_manifest_session(
     data_dir: &Path,
     af_bin: &Path,
-    provider: SupportedProvider,
+    transport: SkillTransport,
     skills: &[MaterializedSkillInput],
     compact_index_section: String,
 ) -> Option<ActiveSkillMcpSession> {
@@ -346,10 +394,7 @@ fn materialize_manifest_session(
         return None;
     }
     let canonical_af = fs::canonicalize(af_bin).ok()?;
-    let tmp_root = data_dir.join("tmp");
-    create_private_dir(&tmp_root).ok()?;
-    let raw_dir = tmp_root.join(format!("af-skill-mcp-{}", Uuid::new_v4()));
-    create_private_dir(&raw_dir).ok()?;
+    let raw_dir = catalog_dir(data_dir, transport).ok()?;
     let session_dir = match fs::canonicalize(&raw_dir) {
         Ok(dir) => dir,
         Err(_) => {
@@ -423,8 +468,8 @@ fn materialize_manifest_session(
             "--pin-manifest".to_string(),
             manifest_path.display().to_string(),
         ];
-        let mcp_config_path = match provider {
-            SupportedProvider::Claude => Some(
+        let mcp_config_path = match transport {
+            SkillTransport::StdioConfig => Some(
                 write_claude_stdio_mcp_config(
                     &session_dir,
                     SKILL_MCP_SERVER_NAME,
@@ -433,7 +478,7 @@ fn materialize_manifest_session(
                 )
                 .map_err(|e| format!("write claude mcp config: {e}"))?,
             ),
-            SupportedProvider::Codex | SupportedProvider::Agy => None,
+            _ => None,
         };
 
         let attachment = SkillMcpAttachment {
@@ -450,6 +495,17 @@ fn materialize_manifest_session(
             skill_count: skills.len(),
             mandatory_count,
             temp_dir: session_dir.clone(),
+            transport,
+            reviewed: skills
+                .iter()
+                .filter(|s| s.reviewed)
+                .map(|s| s.name.clone())
+                .collect(),
+            pins: manifest
+                .skills
+                .into_iter()
+                .map(bot_skill_host::Pin::from)
+                .collect(),
         })
     })();
 
@@ -500,6 +556,7 @@ pub fn maybe_prepare_session_skill_mcp_with_af_bin(
             .map(|(rel, bytes)| ((*rel).to_string(), bytes.to_vec()))
             .collect();
         inputs.push(MaterializedSkillInput {
+            reviewed: true,
             name: skill.id.clone(),
             description: skill.description.clone(),
             mandatory,
@@ -507,7 +564,13 @@ pub fn maybe_prepare_session_skill_mcp_with_af_bin(
             companion_files,
         });
     }
-    materialize_manifest_session(data_dir, af_bin, provider, &inputs, String::new())
+    materialize_manifest_session(
+        data_dir,
+        af_bin,
+        provider.skill_transport(),
+        &inputs,
+        String::new(),
+    )
 }
 
 pub fn maybe_prepare_session_skill_mcp(
@@ -528,6 +591,7 @@ fn format_bot_pinned_skills_index(skills: &[MaterializedSkillInput]) -> String {
     }
     let mut out = String::from("## Pinned Bot Skills (On-Demand MCP Catalog)\n");
     out.push_str(SKILL_MCP_INDEX_RULE);
+    out.push_str("Skip skills already supplied by the host on this turn. Do not use local skill files. Do not fetch skills for unrelated messages or when the user opts out.\n");
     for skill in skills {
         let sha = sha256_lower_hex(&skill.skill_md_bytes);
         let companions: Vec<(&str, usize)> = skill
@@ -546,6 +610,7 @@ fn format_bot_pinned_skills_index(skills: &[MaterializedSkillInput]) -> String {
     out
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn maybe_prepare_bot_skill_mcp_with_af_bin(
     db: Arc<DeskDb>,
     data_dir: PathBuf,
@@ -557,6 +622,18 @@ pub async fn maybe_prepare_bot_skill_mcp_with_af_bin(
     if class_b_off {
         return None;
     }
+    prepare_pins(db, data_dir, bot_id, af_bin, provider.skill_transport(), "").await
+}
+
+async fn prepare_pins(
+    db: Arc<DeskDb>,
+    data_dir: PathBuf,
+    bot_id: &str,
+    af_bin: PathBuf,
+    transport: SkillTransport,
+    query: &str,
+) -> Option<ActiveSkillMcpSession> {
+    let query = query.to_owned();
     let bid = bot_id.trim().to_string();
     if bid.is_empty() {
         return None;
@@ -565,24 +642,28 @@ pub async fn maybe_prepare_bot_skill_mcp_with_af_bin(
     let resolved_inputs = run_db(&db, move |conn_db| {
         let listed = conn_db.list_bot_skills(&bid)?;
         let mut out = Vec::new();
-        for item in listed {
-            let Some(name) = item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .or_else(|| item.get("skillId").and_then(|v| v.as_str()))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            if !is_valid_skill_mcp_name(name) {
+        let names: Vec<_> = listed
+            .iter()
+            .filter_map(|item| {
+                item.get("name")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| item.get("skillId").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| is_valid_skill_mcp_name(s))
+            })
+            .collect();
+        if bot_skill_host::opted_out(&query, &names) {
+            return Ok(out);
+        }
+        for name in names {
+            if bot_skill_host::declines_named_skill(&query, name) {
                 continue;
             }
             let Ok(resolved) = conn_db.resolve_pinned_bot_skill_for_turn(&bid, &bots_root, name)
             else {
                 return Ok(Vec::new());
             };
-            let (skill_md_bytes, description, companion_files) = if let Some(binding) =
+            let (skill_md_bytes, description, companion_files, reviewed) = if let Some(binding) =
                 resolved.release_binding.as_ref()
                 && let Ok(Some(rel)) = find_reviewed_release(&binding.skill_id, &binding.version)
             {
@@ -596,6 +677,7 @@ pub async fn maybe_prepare_bot_skill_mcp_with_af_bin(
                     rel.raw_skill_md.to_vec(),
                     rel.parsed.description.clone(),
                     companions,
+                    binding.skill_id == resolved.name,
                 )
             } else {
                 let raw = format!(
@@ -606,9 +688,11 @@ pub async fn maybe_prepare_bot_skill_mcp_with_af_bin(
                     raw.into_bytes(),
                     format!("Pinned bot skill {}", resolved.name),
                     Vec::new(),
+                    false,
                 )
             };
             out.push(MaterializedSkillInput {
+                reviewed,
                 name: resolved.name,
                 description,
                 mandatory: false,
@@ -629,24 +713,25 @@ pub async fn maybe_prepare_bot_skill_mcp_with_af_bin(
             return None;
         }
         let compact = format_bot_pinned_skills_index(&resolved_inputs);
-        materialize_manifest_session(&data_dir, &af_bin, provider, &resolved_inputs, compact)
+        materialize_manifest_session(&data_dir, &af_bin, transport, &resolved_inputs, compact)
     })
     .await
     .ok()
     .flatten()
 }
 
-pub async fn maybe_prepare_bot_skill_mcp(
+async fn prepare_bot_catalog(
     db: Arc<DeskDb>,
     data_dir: PathBuf,
     bot_id: &str,
-    provider: SupportedProvider,
+    transport: SkillTransport,
+    query: &str,
 ) -> Option<ActiveSkillMcpSession> {
     if is_skill_mcp_class_b_off() {
         return None;
     }
     let af_bin = resolve_af_executable(&data_dir, None).ok()?;
-    maybe_prepare_bot_skill_mcp_with_af_bin(db, data_dir, bot_id, af_bin, provider, false).await
+    prepare_pins(db, data_dir, bot_id, af_bin, transport, query).await
 }
 
 pub fn auto_skill_task_kind_mandatory_flag(id: &str, task_kind: AutoSkillTaskKind) -> bool {

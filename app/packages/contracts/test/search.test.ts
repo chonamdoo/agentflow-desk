@@ -23,12 +23,8 @@ describe("transcript search contracts", () => {
           anchorItemId: "i3",
           kind: "tool_call",
           toolKind: "command",
-          snippet: [
-            { text: "$ npx ", match: false },
-            { text: "prisma migrate", match: true },
-            { text: " dev", match: false },
-          ],
-          ts: "2026-11-12T10:00:00.000Z",
+          snippet: "$ npx prisma migrate dev",
+          createdAt: "2026-11-12T10:00:00.000Z",
         },
       ],
       nextCursor: "1762941600000000",
@@ -49,6 +45,8 @@ describe("transcript search contracts", () => {
       projectId: "p1",
     });
     expect(TranscriptSearchQuery.safeParse({ q: "cart", limit: "101" }).success).toBe(false);
+    expect(TranscriptSearchQuery.parse({ q: " 검색 " }).q).toBe("검색");
+    expect(TranscriptSearchQuery.parse({ q: "a" }).q).toBe("a");
     expect(TranscriptSearchQuery.safeParse({ q: "   " }).success).toBe(false);
     expect(TranscriptSearchQuery.safeParse({ q: "x".repeat(201) }).success).toBe(false);
   });
@@ -76,6 +74,10 @@ describe("transcript search contracts", () => {
     });
     for (const bad of [
       { role: "boss" },
+      { role: "worker" },
+      { role: "explorer" },
+      { role: "coder" },
+      { role: "readonly" },
       { includeArchived: "yes" },
       { cursor: "abc" },
       { cursor: "-1" },

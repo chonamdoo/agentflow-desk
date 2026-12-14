@@ -791,16 +791,159 @@ pub async fn handle(
         }
     }
 
+    if path == "/providers/contracts" && *method == Method::GET {
+        let disabled_list = read_disabled_providers(ctx.data_dir);
+        let contracts: Vec<Value> = crate::providers::contract::all_registered_provider_contracts()
+            .into_iter()
+            .map(|spec| {
+                let disabled = is_provider_disabled(spec.id, &disabled_list);
+                let class_str = match spec.class {
+                    crate::providers::contract::ProviderClass::OfficialCli => "official_cli",
+                    crate::providers::contract::ProviderClass::LocalHttp => "local_http",
+                    crate::providers::contract::ProviderClass::ExternalHttp => "external_http",
+                    crate::providers::contract::ProviderClass::ExternalBridge => "external_bridge",
+                };
+                let invariants_valid = crate::providers::contract::contract_invariants_valid(&spec);
+                let chat_turn_allowed =
+                    crate::providers::contract::evaluate_provider_contract_action(
+                        Some(ctx.data_dir),
+                        &disabled_list,
+                        &crate::providers::contract::ProviderContractAction {
+                            provider_id: spec.id,
+                            feature: crate::providers::contract::ContractFeature::ChatTurn,
+                            requested_permission: None,
+                            parent_permission_ceiling: None,
+                            requested_owner_id: None,
+                            actual_parent_owner_id: None,
+                            forwards_credentials: false,
+                            claims_coding_done_from_provider_signal: false,
+                        },
+                    )
+                    .is_ok();
+                let read_only_ok = crate::providers::contract::evaluate_provider_contract_action(
+                    Some(ctx.data_dir),
+                    &disabled_list,
+                    &crate::providers::contract::ProviderContractAction {
+                        provider_id: spec.id,
+                        feature: crate::providers::contract::ContractFeature::ReadOnlyPermission,
+                        requested_permission: None,
+                        parent_permission_ceiling: None,
+                        requested_owner_id: None,
+                        actual_parent_owner_id: None,
+                        forwards_credentials: false,
+                        claims_coding_done_from_provider_signal: false,
+                    },
+                )
+                .is_ok();
+                let skill_delivery_ok =
+                    crate::providers::contract::evaluate_provider_contract_action(
+                        Some(ctx.data_dir),
+                        &disabled_list,
+                        &crate::providers::contract::ProviderContractAction {
+                            provider_id: spec.id,
+                            feature: crate::providers::contract::ContractFeature::SkillDelivery,
+                            requested_permission: None,
+                            parent_permission_ceiling: None,
+                            requested_owner_id: None,
+                            actual_parent_owner_id: None,
+                            forwards_credentials: false,
+                            claims_coding_done_from_provider_signal: false,
+                        },
+                    )
+                    .is_ok();
+                json!({
+                    "id": spec.id,
+                    "aliases": spec.aliases,
+                    "class": class_str,
+                    "enabled": !disabled,
+                    "disabled": disabled,
+                    "invariantsValid": invariants_valid,
+                    "chatTurnAllowed": chat_turn_allowed,
+                    "supportsChatTurns": spec.supports_chat_turns,
+                    "readOnlySupported": read_only_ok,
+                    "auth": {
+                        "allowsCliLogin": spec.auth.allows_cli_login,
+                        "allowsApiKey": spec.auth.allows_api_key,
+                        "allowsUnauthenticatedLocal": spec.auth.allows_unauthenticated_local,
+                        "allowsCredentialForwarding": spec.auth.allows_credential_forwarding,
+                        "requiresTlsForRemoteCredentials": spec.auth.requires_tls_for_remote_credentials,
+                        "forbidsTcpOnlyProbe": spec.auth.forbids_tcp_only_probe,
+                    },
+                    "modelEffort": {
+                        "supportsReasoningEffort": spec.model_effort.supports_reasoning_effort,
+                        "forbidsImplicitSubstitution": spec.model_effort.forbids_implicit_substitution,
+                    },
+                    "context": {
+                        "supportsCompactionReporting": spec.context.supports_compaction_reporting,
+                        "supportsResponseStylePresets": spec.context.supports_response_style_presets,
+                        "unknownUsageDistinctFromZero": spec.context.unknown_usage_distinct_from_zero,
+                    },
+                    "events": {
+                        "supportsTurnStream": spec.events.supports_turn_stream,
+                        "forbidsCompletionSpoofing": spec.events.forbids_completion_spoofing,
+                    },
+                    "checklist": {
+                        "liveTodoStream": spec.checklist.live_todo_stream.is_supported(),
+                        "checklistIsCompletionTruth": spec.checklist.checklist_is_completion_truth,
+                    },
+                    "delegation": {
+                        "afCodingDelegation": spec.delegation.af_coding_delegation,
+                        "liveSubagentStream": spec.delegation.live_subagent_stream.is_supported(),
+                        "parentOwnershipEnforced": spec.delegation.parent_ownership_enforced,
+                        "childCannotEscalateParent": spec.delegation.child_cannot_escalate_parent,
+                    },
+                    "cancelRecovery": {
+                        "supportsTurnCancel": spec.cancel_recovery.supports_turn_cancel,
+                        "supportsIsolatedResume": spec.cancel_recovery.supports_isolated_resume,
+                        "disabledProviderForbidsResume": spec.cancel_recovery.disabled_provider_forbids_resume,
+                    },
+                    "usage": {
+                        "unknownDistinctFromZero": spec.usage.unknown_distinct_from_zero,
+                        "deduplicatesReplayedEvents": spec.usage.deduplicates_replayed_events,
+                    },
+                    "skillDelivery": {
+                        "transport": crate::providers::contract::skill_transport_name(
+                            spec.skill_delivery.transport,
+                        ),
+                        "hostBodyAndEventVerified": spec.skill_delivery.host_body_and_event_verified,
+                        "supported": skill_delivery_ok,
+                    },
+                })
+            })
+            .collect();
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "contracts": contracts,
+                "knownProviderIds": KNOWN_PROVIDER_IDS,
+                "defaultSkillTransport": crate::providers::contract::skill_transport_name(
+                    crate::providers::SkillTransport::Host,
+                ),
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
     if path == "/providers" && *method == Method::GET {
         let disabled_list = read_disabled_providers(ctx.data_dir);
         let providers: Vec<Value> = KNOWN_PROVIDER_IDS
             .iter()
             .map(|id| {
                 let is_disabled = is_provider_disabled(id, &disabled_list);
+                let contract = crate::providers::contract::lookup_provider_contract(id);
+                let contract_class = contract.map(|spec| match spec.class {
+                    crate::providers::contract::ProviderClass::OfficialCli => "official_cli",
+                    crate::providers::contract::ProviderClass::LocalHttp => "local_http",
+                    crate::providers::contract::ProviderClass::ExternalHttp => "external_http",
+                    crate::providers::contract::ProviderClass::ExternalBridge => "external_bridge",
+                });
                 json!({
                     "id": id,
                     "enabled": !is_disabled,
                     "disabled": is_disabled,
+                    "contractRegistered": contract.is_some(),
+                    "contractClass": contract_class,
                 })
             })
             .collect();
@@ -1125,12 +1268,204 @@ const MAX_CHANGELOG_BYTES: u64 = 2 * 1024 * 1024;
 struct UpdateCheckCache {
     #[serde(default)]
     latest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel: Option<String>,
     #[serde(default)]
     checked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_success_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_error_at: Option<String>,
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
     notes: Vec<Value>,
+}
+
+#[derive(Default)]
+struct UpdateRefreshState {
+    next_seq: u64,
+    committed_seq: u64,
+}
+
+enum UpdateRefreshOutcome {
+    Success(UpdateCheckCache),
+    Failure(String),
+    UnconfiguredFeed,
+}
+
+static UPDATE_REFRESH_COORD: OnceLock<Mutex<HashMap<PathBuf, UpdateRefreshState>>> =
+    OnceLock::new();
+
+fn update_refresh_coord() -> &'static Mutex<HashMap<PathBuf, UpdateRefreshState>> {
+    UPDATE_REFRESH_COORD.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn normalize_update_cache_key(data_dir: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(data_dir) {
+        return canon;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = data_dir;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if !parent.as_os_str().is_empty()
+            && let Ok(mut canon) = fs::canonicalize(parent)
+        {
+            for part in suffix.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    data_dir.to_path_buf()
+}
+
+fn begin_update_refresh(data_dir: &Path) -> u64 {
+    let key = normalize_update_cache_key(data_dir);
+    let mut guard = update_refresh_coord()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = guard.entry(key).or_default();
+    entry.next_seq = entry.next_seq.saturating_add(1);
+    entry.next_seq
+}
+
+fn normalized_channel_name(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        "stable".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn commit_update_refresh(
+    data_dir: &Path,
+    seq: u64,
+    expected_channel: &str,
+    outcome: UpdateRefreshOutcome,
+) -> UpdateCheckCache {
+    let key = normalize_update_cache_key(data_dir);
+    let mut guard = update_refresh_coord()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = guard.entry(key).or_default();
+    if seq <= entry.committed_seq {
+        return read_update_check_cache(data_dir);
+    }
+    entry.committed_seq = seq;
+
+    let ch = normalized_channel_name(expected_channel);
+    let mut cache = read_update_check_cache(data_dir);
+    match outcome {
+        UpdateRefreshOutcome::Success(fresh) => {
+            cache = fresh;
+        }
+        UpdateRefreshOutcome::Failure(err) => {
+            if !cache_channel_matches(&cache, &ch) {
+                cache = UpdateCheckCache::default();
+            }
+            cache.channel = Some(ch);
+            if cache.checked_at.is_none() && cache.last_success_at.is_some() {
+                cache.checked_at = cache.last_success_at.clone();
+            }
+            cache.last_error_at = Some(now_iso());
+            cache.error = Some(redact_sensitive_text(&err));
+        }
+        UpdateRefreshOutcome::UnconfiguredFeed => {
+            if !cache_channel_matches(&cache, &ch) {
+                cache = UpdateCheckCache::default();
+            }
+            cache.channel = Some(ch);
+            if cache.checked_at.is_none() && cache.last_success_at.is_some() {
+                cache.checked_at = cache.last_success_at.clone();
+            }
+            cache.last_error_at = Some(now_iso());
+            cache.error = Some(
+                "원격 업데이트 피드(AFDESK_UPDATE_CHECK_URL)가 설정되지 않았습니다; 소스 빌드는 git pull로 업데이트하세요"
+                    .to_string(),
+            );
+        }
+    }
+    write_update_check_cache(data_dir, &cache);
+    cache
+}
+
+fn effective_update_channel() -> String {
+    std::env::var("AFDESK_UPDATE_CHANNEL")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "stable".to_string())
+}
+
+fn current_update_host_platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "unknown"
+    }
+}
+
+fn is_valid_semver_ident(seg: &str) -> bool {
+    !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn parse_strict_semver(raw: &str) -> Option<([u64; 3], Vec<String>)> {
+    let trimmed = raw.trim();
+    let without_prefix = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if without_prefix.is_empty() || without_prefix.len() > 128 {
+        return None;
+    }
+    let (main, build) = match without_prefix.split_once('+') {
+        Some((m, b)) => (m, Some(b)),
+        None => (without_prefix, None),
+    };
+    if let Some(build_meta) = build
+        && (build_meta.is_empty() || !build_meta.split('.').all(is_valid_semver_ident))
+    {
+        return None;
+    }
+    let (core, pre) = match main.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (main, None),
+    };
+    let core_parts: Vec<&str> = core.split('.').collect();
+    if !(2..=3).contains(&core_parts.len()) {
+        return None;
+    }
+    let mut nums = [0u64; 3];
+    for (idx, seg) in core_parts.into_iter().enumerate() {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        nums[idx] = seg.parse::<u64>().ok()?;
+    }
+    let pre_parts = match pre {
+        Some(raw_pre) => {
+            if raw_pre.is_empty() {
+                return None;
+            }
+            let parts: Vec<String> = raw_pre.split('.').map(ToString::to_string).collect();
+            if !parts.iter().all(|p| is_valid_semver_ident(p)) {
+                return None;
+            }
+            parts
+        }
+        None => Vec::new(),
+    };
+    Some((nums, pre_parts))
 }
 
 fn effective_update_mode(settings: &Value) -> &'static str {
@@ -1188,28 +1523,13 @@ fn write_update_check_cache(data_dir: &Path, cache: &UpdateCheckCache) {
     }
 }
 
-fn parse_semver_parts(raw: &str) -> ([u64; 3], Vec<String>) {
-    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
-    let (core, pre) = match trimmed.split_once('-') {
-        Some((c, p)) => (c, p),
-        None => (trimmed, ""),
-    };
-    let mut nums = [0u64; 3];
-    for (idx, seg) in core.split('.').take(3).enumerate() {
-        nums[idx] = seg.parse::<u64>().unwrap_or(0);
-    }
-    let pre_parts = if pre.is_empty() {
-        Vec::new()
-    } else {
-        pre.split('.').map(ToString::to_string).collect()
-    };
-    (nums, pre_parts)
-}
-
-pub(crate) fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+fn compare_parsed_semver(
+    a: &([u64; 3], Vec<String>),
+    b: &([u64; 3], Vec<String>),
+) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    let (ax, apre) = parse_semver_parts(a);
-    let (bx, bpre) = parse_semver_parts(b);
+    let (ax, apre) = a;
+    let (bx, bpre) = b;
     for i in 0..3 {
         match ax[i].cmp(&bx[i]) {
             Ordering::Equal => {}
@@ -1244,11 +1564,122 @@ pub(crate) fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-fn is_newer_version(latest: &str, current: &str) -> bool {
-    compare_versions(latest, current) == std::cmp::Ordering::Greater
+pub(crate) fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let left = parse_strict_semver(a)?;
+    let right = parse_strict_semver(b)?;
+    Some(compare_parsed_semver(&left, &right))
 }
 
-async fn fetch_remote_update_check(feed_url: &str) -> Result<UpdateCheckCache, String> {
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    compare_versions(latest, current) == Some(std::cmp::Ordering::Greater)
+}
+
+fn feed_platform_matches(feed_platform: &str, host_platform: &str) -> bool {
+    let normalized = feed_platform.trim().to_ascii_lowercase();
+    if matches!(normalized.as_str(), "all" | "any") {
+        return true;
+    }
+    match host_platform {
+        "macos" => matches!(normalized.as_str(), "macos" | "darwin" | "mac" | "desktop"),
+        "linux" => matches!(normalized.as_str(), "linux" | "server"),
+        "windows" => matches!(normalized.as_str(), "windows" | "win32"),
+        _ => false,
+    }
+}
+
+fn strip_single_v_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+}
+
+fn first_non_empty_str<'a>(payload: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        payload
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn is_loopback_update_feed_host(host: &str) -> bool {
+    let bare = host.trim().trim_matches(['[', ']']);
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn validate_remote_update_payload(
+    payload: &Value,
+    expected_channel: &str,
+    host_platform: &str,
+) -> Result<(String, Vec<Value>), String> {
+    if let Some(product) = first_non_empty_str(payload, &["product"])
+        && !matches!(
+            product.to_ascii_lowercase().as_str(),
+            "agentflow-desk" | "agentflow" | "codeden"
+        )
+    {
+        return Err("업데이트 피드의 제품 대상이 일치하지 않습니다".to_string());
+    }
+
+    if let Some(platform) = first_non_empty_str(payload, &["platform", "targetPlatform", "os"])
+        && !feed_platform_matches(platform, host_platform)
+    {
+        return Err("업데이트 피드의 플랫폼 대상이 현재 환경과 일치하지 않습니다".to_string());
+    }
+
+    if let Some(channel) = first_non_empty_str(payload, &["channel"])
+        && !channel.eq_ignore_ascii_case(expected_channel)
+    {
+        return Err("업데이트 피드의 채널이 현재 설정과 일치하지 않습니다".to_string());
+    }
+
+    let rollout_blocked = payload.get("available").and_then(Value::as_bool) == Some(false)
+        || payload.get("rolloutAvailable").and_then(Value::as_bool) == Some(false)
+        || payload.get("eligible").and_then(Value::as_bool) == Some(false)
+        || payload
+            .get("rolloutPercent")
+            .and_then(Value::as_f64)
+            .is_some_and(|pct| pct <= 0.0)
+        || payload
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|st| {
+                matches!(
+                    st.to_ascii_lowercase().as_str(),
+                    "not_rolled_out" | "unavailable" | "staged_pending"
+                )
+            });
+    if rollout_blocked {
+        return Err("이 기기 또는 배포 대상에 아직 배포되지 않았습니다".to_string());
+    }
+
+    let raw_version = first_non_empty_str(payload, &["latest", "version", "tag_name"])
+        .ok_or_else(|| "업데이트 응답에 version 필드가 없습니다".to_string())?;
+    if parse_strict_semver(raw_version).is_none() {
+        return Err("업데이트 응답의 버전 형식이 올바르지 않습니다".to_string());
+    }
+    let latest = strip_single_v_prefix(raw_version).to_string();
+    let notes = payload
+        .get("notes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok((latest, notes))
+}
+
+async fn fetch_remote_update_check_for(
+    feed_url: &str,
+    expected_channel: &str,
+    host_platform: &str,
+) -> Result<UpdateCheckCache, String> {
     let parsed =
         Url::parse(feed_url).map_err(|_| "올바르지 않은 업데이트 피드 URL입니다".to_string())?;
     if parsed.scheme() != "http" {
@@ -1259,6 +1690,12 @@ async fn fetch_remote_update_check(feed_url: &str) -> Result<UpdateCheckCache, S
     let Some(host) = parsed.host_str() else {
         return Err("업데이트 피드 호스트가 비어 있습니다".to_string());
     };
+    if !is_loopback_update_feed_host(host) {
+        return Err(
+            "현재 빌드에서는 루프백(localhost/127.0.0.1/::1) HTTP 업데이트 피드만 조회할 수 있습니다"
+                .to_string(),
+        );
+    }
     let Some(port) = parsed.port_or_known_default() else {
         return Err("업데이트 피드 포트를 확인할 수 없습니다".to_string());
     };
@@ -1317,28 +1754,64 @@ async fn fetch_remote_update_check(feed_url: &str) -> Result<UpdateCheckCache, S
 
     let payload: Value =
         serde_json::from_slice(&bytes).map_err(|_| "업데이트 응답 JSON 구문 오류".to_string())?;
-    let latest = payload
-        .get("latest")
-        .or_else(|| payload.get("version"))
-        .or_else(|| payload.get("tag_name"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .map(|s| s.strip_prefix('v').unwrap_or(s))
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .ok_or_else(|| "업데이트 응답에 version 필드가 없습니다".to_string())?;
-    let notes = payload
-        .get("notes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let (latest, notes) =
+        validate_remote_update_payload(&payload, expected_channel, host_platform)?;
+    let checked = now_iso();
 
     Ok(UpdateCheckCache {
         latest: Some(latest),
-        checked_at: Some(now_iso()),
+        channel: Some(expected_channel.trim().to_ascii_lowercase()),
+        checked_at: Some(checked.clone()),
+        last_success_at: Some(checked),
+        last_error_at: None,
         error: None,
         notes,
     })
+}
+
+fn cache_channel_matches(cache: &UpdateCheckCache, expected_channel: &str) -> bool {
+    match cache
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(cached) => cached.eq_ignore_ascii_case(expected_channel),
+        None => expected_channel.eq_ignore_ascii_case("stable"),
+    }
+}
+
+#[cfg(test)]
+async fn fetch_remote_update_check(feed_url: &str) -> Result<UpdateCheckCache, String> {
+    fetch_remote_update_check_for(
+        feed_url,
+        &effective_update_channel(),
+        current_update_host_platform(),
+    )
+    .await
+}
+
+async fn refresh_update_check_cache(
+    data_dir: &Path,
+    feed_url: Option<&str>,
+    expected_channel: &str,
+    host_platform: &str,
+) -> UpdateCheckCache {
+    let seq = begin_update_refresh(data_dir);
+    let outcome = match feed_url {
+        Some(url) => {
+            match fetch_remote_update_check_for(url, expected_channel, host_platform).await {
+                Ok(fresh) => UpdateRefreshOutcome::Success(fresh),
+                Err(err) => UpdateRefreshOutcome::Failure(err),
+            }
+        }
+        None => UpdateRefreshOutcome::UnconfiguredFeed,
+    };
+    commit_update_refresh(data_dir, seq, expected_channel, outcome)
+}
+
+fn is_readonly_mobile_actor(actor: &str) -> bool {
+    actor == "mobile:readonly" || actor.starts_with("mobile:readonly:")
 }
 
 async fn handle_get_updates(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
@@ -1346,45 +1819,52 @@ async fn handle_get_updates(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let refresh = q
         .get("refresh")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if refresh && is_readonly_mobile_actor(ctx.actor) {
+        return json_error_opts(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Read-only mobile session cannot trigger update refresh.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
     let settings = read_settings_json(ctx.data_dir);
     let mode = effective_update_mode(&settings);
     let enabled = mode != "off" && !env_disables_update_check();
     let source = detect_install_source();
-    let mut cache = read_update_check_cache(ctx.data_dir);
 
-    if refresh && enabled {
+    let expected_channel = effective_update_channel();
+    let cache = if refresh && enabled {
         let feed_url = std::env::var("AFDESK_UPDATE_CHECK_URL")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        if let Some(url) = feed_url {
-            match fetch_remote_update_check(&url).await {
-                Ok(fresh) => {
-                    cache = fresh;
-                }
-                Err(err) => {
-                    cache.checked_at = Some(now_iso());
-                    cache.error = Some(redact_sensitive_text(&err));
-                }
-            }
-            write_update_check_cache(ctx.data_dir, &cache);
-        } else {
-            cache.checked_at = Some(now_iso());
-            if cache.latest.is_none() {
-                cache.error = Some(
-                    "원격 업데이트 피드(AFDESK_UPDATE_CHECK_URL)가 설정되지 않았습니다; 소스 빌드는 git pull로 업데이트하세요"
-                        .to_string(),
-                );
-            } else {
-                cache.error = None;
-            }
-            write_update_check_cache(ctx.data_dir, &cache);
-        }
-    }
+        refresh_update_check_cache(
+            ctx.data_dir,
+            feed_url.as_deref(),
+            &expected_channel,
+            current_update_host_platform(),
+        )
+        .await
+    } else {
+        read_update_check_cache(ctx.data_dir)
+    };
 
+    let channel_matches = cache_channel_matches(&cache, &expected_channel);
+    let visible_latest = if enabled && channel_matches {
+        cache.latest
+    } else {
+        None
+    };
+    let visible_checked_at = if channel_matches {
+        cache.checked_at
+    } else {
+        None
+    };
     let update_available = enabled
-        && cache
-            .latest
+        && channel_matches
+        && cache.error.is_none()
+        && visible_latest
             .as_deref()
             .is_some_and(|latest| is_newer_version(latest, ctx.version));
     let command = if source == "packaged" {
@@ -1401,13 +1881,17 @@ async fn handle_get_updates(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let payload = json!({
         "current": ctx.version,
         "currentVersion": ctx.version,
-        "latest": if enabled { cache.latest } else { None },
+        "latest": visible_latest,
         "updateAvailable": update_available,
         "available": update_available,
         "enabled": enabled,
         "mode": mode,
-        "checkedAt": cache.checked_at,
-        "error": if enabled { cache.error } else { None },
+        "checkedAt": visible_checked_at,
+        "error": if enabled && channel_matches {
+            cache.error
+        } else {
+            None
+        },
         "command": command,
         "source": source,
         "state": "idle",
@@ -1434,7 +1918,7 @@ fn read_changelog_text_bounded(path: &Path) -> Option<String> {
 }
 
 fn extract_changelog_section(markdown: &str, version: &str) -> Option<String> {
-    let clean = version.trim().strip_prefix('v').unwrap_or(version.trim());
+    let clean = strip_single_v_prefix(version);
     let mut capturing = false;
     let mut section = Vec::new();
     let mut first_section = Vec::new();
@@ -1450,12 +1934,13 @@ fn extract_changelog_section(markdown: &str, version: &str) -> Option<String> {
                 capturing_first = false;
             }
             let heading = trimmed.trim_start_matches('#').trim();
-            let normalized = heading
-                .trim_start_matches('[')
-                .split([']', ' ', '('])
-                .next()
-                .unwrap_or("")
-                .trim_start_matches('v');
+            let normalized = strip_single_v_prefix(
+                heading
+                    .trim_start_matches('[')
+                    .split([']', ' ', '('])
+                    .next()
+                    .unwrap_or(""),
+            );
             if !clean.is_empty() && normalized == clean {
                 capturing = true;
                 continue;
@@ -1481,7 +1966,7 @@ fn extract_changelog_section(markdown: &str, version: &str) -> Option<String> {
 }
 
 fn normalize_update_notes_version(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let trimmed = strip_single_v_prefix(raw);
     if trimmed.is_empty()
         || trimmed.len() > 64
         || trimmed.contains("..")
@@ -1552,7 +2037,9 @@ fn handle_get_update_notes(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         } else {
             bullets
         }
-    } else if cache.latest.as_deref() == Some(version.as_str()) {
+    } else if cache_channel_matches(&cache, &effective_update_channel())
+        && cache.latest.as_deref() == Some(version.as_str())
+    {
         cache.notes
     } else {
         Vec::new()
@@ -1935,7 +2422,33 @@ fn build_endpoint_probe_path(provider_kind: &str, url: &Url) -> String {
     }
 }
 
-async fn probe_http_endpoint_account(
+fn escape_curl_probe_config_value(raw: &str) -> Result<String, &'static str> {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c if c.is_control() => return Err("control_char_forbidden"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    Ok(out)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub async fn probe_http_endpoint_auth_state(
+    provider_kind: &str,
+    auth_mode: &str,
+    raw_endpoint: Option<&str>,
+    api_key: Option<&str>,
+) -> (String, Option<String>) {
+    let snap = probe_http_endpoint_account(provider_kind, auth_mode, raw_endpoint, api_key).await;
+    (snap.auth_state, snap.error_message)
+}
+
+pub(crate) async fn probe_http_endpoint_account(
     provider_kind: &str,
     auth_mode: &str,
     raw_endpoint: Option<&str>,
@@ -1955,6 +2468,11 @@ async fn probe_http_endpoint_account(
     if scheme != "http" && scheme != "https" {
         return AccountProbeSnapshot::error("http 또는 https 엔드포인트만 지원합니다".to_string());
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return AccountProbeSnapshot::error(
+            "엔드포인트 URL에 사용자 정보(userinfo)를 포함할 수 없습니다".to_string(),
+        );
+    }
     let Some(host) = url.host_str() else {
         return AccountProbeSnapshot::error("엔드포인트 호스트가 비어 있습니다".to_string());
     };
@@ -1962,34 +2480,165 @@ async fn probe_http_endpoint_account(
         return AccountProbeSnapshot::error("엔드포인트 포트를 확인할 수 없습니다".to_string());
     };
     let host_owned = host.trim_matches(['[', ']']).to_string();
+    let key_owned = api_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
 
+    if let Some(ref key) = key_owned
+        && key.chars().any(char::is_control)
+    {
+        return AccountProbeSnapshot::error(
+            "API 키에 제어 문자나 개행을 포함할 수 없습니다".to_string(),
+        );
+    }
+
+    if auth_mode == "api_key" && key_owned.is_none() {
+        return AccountProbeSnapshot {
+            auth_state: "missing_key".to_string(),
+            account_email: None,
+            login_expires_at: None,
+            last_checked_at: now_iso(),
+            error_message: Some("API 키가 설정되지 않았습니다".to_string()),
+            quota_status: None,
+        };
+    }
+
+    if crate::providers::contract::validate_http_endpoint_credential_policy(
+        provider_kind,
+        scheme,
+        &host_owned,
+        key_owned.is_some(),
+    )
+    .is_err()
+    {
+        return AccountProbeSnapshot::error(
+            "원격 HTTP 엔드포인트에는 인증 정보를 평문 전송할 수 없습니다. HTTPS를 사용하세요"
+                .to_string(),
+        );
+    }
+
+    let target_path = build_endpoint_probe_path(provider_kind, &url);
     if scheme == "https" {
-        return match tokio::time::timeout(
-            HTTP_PROBE_TIMEOUT,
-            TcpStream::connect((host_owned.as_str(), port)),
-        )
-        .await
-        {
-            Ok(Ok(_)) => AccountProbeSnapshot::ready(None),
-            Ok(Err(err)) => AccountProbeSnapshot::error(redact_sensitive_text(&format!(
-                "엔드포인트 연결 실패: {err}"
-            ))),
+        let mut probe_url = url.clone();
+        probe_url.set_path(&target_path);
+        probe_url.set_query(None);
+        probe_url.set_fragment(None);
+        let Ok(escaped_url) = escape_curl_probe_config_value(probe_url.as_str()) else {
+            return AccountProbeSnapshot::error("올바르지 않은 엔드포인트 URL입니다".to_string());
+        };
+        let mut curl_cfg = format!("url = {escaped_url}\n");
+        if let Some(ref key) = key_owned {
+            let header_val = format!("Authorization: Bearer {key}");
+            let Ok(escaped_header) = escape_curl_probe_config_value(&header_val) else {
+                return AccountProbeSnapshot::error(
+                    "API 키에 제어 문자나 개행을 포함할 수 없습니다".to_string(),
+                );
+            };
+            curl_cfg.push_str("header = ");
+            curl_cfg.push_str(&escaped_header);
+            curl_cfg.push('\n');
+        }
+        let curl_cfg = crate::vault::Zeroizing::new(curl_cfg);
+        let probe_res = tokio::time::timeout(HTTP_PROBE_TIMEOUT, async {
+            let mut cmd = tokio::process::Command::new("curl");
+            cmd.env_clear();
+            for env_key in [
+                "PATH",
+                "SYSTEMROOT",
+                "SSL_CERT_FILE",
+                "SSL_CERT_DIR",
+                "CURL_CA_BUNDLE",
+            ] {
+                if let Some(val) = std::env::var_os(env_key) {
+                    cmd.env(env_key, val);
+                }
+            }
+            crate::vault::scrub_child_command_env(&mut cmd);
+            cmd.env_remove(crate::config::TOKEN_ENV_VAR);
+            cmd.args([
+                "-q",
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "3",
+                "--proto",
+                "=https",
+                "--max-redirs",
+                "0",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{http_code}",
+                "-K",
+                "-",
+            ]);
+            cmd.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            let mut child = cmd
+                .spawn()
+                .map_err(|err| format!("HTTPS 프로브 실행 실패: {err}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                use tokio::io::AsyncWriteExt;
+                stdin
+                    .write_all(curl_cfg.as_bytes())
+                    .await
+                    .map_err(|err| format!("HTTPS 프로브 설정 전달 실패: {err}"))?;
+                let _ = stdin.shutdown().await;
+            }
+            let out = child
+                .wait_with_output()
+                .await
+                .map_err(|err| format!("HTTPS 프로브 응답 실패: {err}"))?;
+            let code_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let code = code_str.parse::<u16>().unwrap_or(0);
+            if !out.status.success() || code == 0 {
+                let err_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if err_msg.is_empty() {
+                    "HTTPS 엔드포인트 검증에 실패했습니다".to_string()
+                } else {
+                    format!("HTTPS 엔드포인트 검증 실패: {err_msg}")
+                });
+            }
+            StatusCode::from_u16(code).map_err(|_| format!("잘못된 HTTP 상태 코드: {code}"))
+        })
+        .await;
+        return match probe_res {
+            Ok(Ok(status)) if status.is_success() => AccountProbeSnapshot::ready(None),
+            Ok(Ok(status))
+                if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN =>
+            {
+                if auth_mode == "api_key" {
+                    AccountProbeSnapshot::error(format!(
+                        "엔드포인트 인증 실패 (HTTP {})",
+                        status.as_u16()
+                    ))
+                } else {
+                    AccountProbeSnapshot::needs_login(
+                        None,
+                        None,
+                        format!("엔드포인트 인증이 필요합니다 (HTTP {})", status.as_u16()),
+                    )
+                }
+            }
+            Ok(Ok(status)) => AccountProbeSnapshot::error(format!(
+                "엔드포인트 응답 오류 (HTTP {})",
+                status.as_u16()
+            )),
+            Ok(Err(msg)) => AccountProbeSnapshot::error(redact_sensitive_text(&msg)),
             Err(_) => {
                 AccountProbeSnapshot::error("엔드포인트 연결 시간이 초과되었습니다".to_string())
             }
         };
     }
 
-    let target_path = build_endpoint_probe_path(provider_kind, &url);
     let host_header = if url.port().is_some() {
         format!("{host}:{port}")
     } else {
         host.to_string()
     };
-    let key_owned = api_key
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
 
     let probe_res = tokio::time::timeout(HTTP_PROBE_TIMEOUT, async {
         let stream = TcpStream::connect((host_owned.as_str(), port))
@@ -2159,6 +2808,7 @@ fn build_account_quota_snapshot(
         return json!({
             "windows": [],
             "worstRemainingPercent": Value::Null,
+            "worstRemainingMetric": crate::providers::contract::normalize_usage_metric(None),
             "status": fallback_status.unwrap_or("unknown"),
             "resetsAt": Value::Null,
         });
@@ -2207,6 +2857,7 @@ fn build_account_quota_snapshot(
     json!({
         "windows": list,
         "worstRemainingPercent": worst_remaining,
+        "worstRemainingMetric": crate::providers::contract::normalize_usage_metric(worst_remaining),
         "status": status,
         "resetsAt": resets_at,
     })
@@ -3685,18 +4336,128 @@ exit 1
     fn update_semver_and_changelog_section_extractors_work() {
         assert!(super::is_newer_version("1.2.0", "1.1.9"));
         assert!(super::is_newer_version("v1.2.0", "1.2.0-rc.1"));
+        assert!(super::is_newer_version("0.7.15+build.42", "0.7.14"));
+        assert!(!super::is_newer_version("0.7.15+build.2", "0.7.15+build.1"));
         assert!(!super::is_newer_version("1.2.0-rc.1", "1.2.0"));
         assert!(!super::is_newer_version("1.2.0", "1.2.0"));
+        assert!(!super::is_newer_version("0.7.15", "unknown"));
+        assert!(!super::is_newer_version("0.7.15", "dev"));
+        assert!(!super::is_newer_version("0.7.15", ""));
+        assert!(!super::is_newer_version("not-a-version", "0.7.14"));
+        assert!(!super::is_newer_version("invalid", "0.0.0-dev"));
+        assert!(super::parse_strict_semver("0.7.15+20261213").is_some());
+        assert!(super::parse_strict_semver("0.7.15+").is_none());
+        assert!(super::parse_strict_semver("0.7.15-").is_none());
+        assert!(super::parse_strict_semver("1.2.3.4").is_none());
 
-        let md = "## [1.4.0] - 2026-12-07\n- First bullet\n* Second bullet\n\n## [1.3.0]\n- Older bullet\n";
+        let md = "## [1.4.0] - 2026-12-07\n- First bullet\n* Second bullet\n\n## [V1.5.0]\n- Uppercase heading\n\n## [1.3.0]\n- Older bullet\n";
         let sec = super::extract_changelog_section(md, "v1.4.0").expect("extract section");
         assert_eq!(sec, "- First bullet\n* Second bullet");
+        let sec_upper =
+            super::extract_changelog_section(md, "V1.5.0").expect("extract uppercase section");
+        assert_eq!(sec_upper, "- Uppercase heading");
         assert!(super::extract_changelog_section(md, "9.9.9").is_none());
+        assert_eq!(
+            super::normalize_update_notes_version("V1.5.0").as_deref(),
+            Some("1.5.0")
+        );
         assert!(super::normalize_update_notes_version("1.4.0/../../etc").is_none());
         assert_eq!(
             super::extract_markdown_bullets(&sec),
             vec![json!("First bullet"), json!("Second bullet")]
         );
+    }
+
+    #[test]
+    fn validate_remote_update_payload_rejects_mismatched_target_channel_and_unrolled() {
+        let valid = json!({
+            "product": "agentflow-desk",
+            "platform": "macos",
+            "channel": "stable",
+            "available": true,
+            "version": "v0.7.15+20261213",
+            "notes": ["Fix reply focus"]
+        });
+        let (ver, notes) = super::validate_remote_update_payload(&valid, "stable", "macos")
+            .expect("valid payload");
+        assert_eq!(ver, "0.7.15+20261213");
+        assert_eq!(notes, vec![json!("Fix reply focus")]);
+
+        let fallback_version = json!({ "latest": null, "version": "0.7.15" });
+        let (ver_fb, _) =
+            super::validate_remote_update_payload(&fallback_version, "stable", "macos")
+                .expect("fallback to version");
+        assert_eq!(ver_fb, "0.7.15");
+
+        let fallback_tag = json!({ "latest": "", "version": "   ", "tag_name": "V0.7.15" });
+        let (ver_tag, _) = super::validate_remote_update_payload(&fallback_tag, "stable", "macos")
+            .expect("fallback to tag_name");
+        assert_eq!(ver_tag, "0.7.15");
+
+        let wrong_product = json!({ "product": "other-app", "version": "0.7.15" });
+        assert!(
+            super::validate_remote_update_payload(&wrong_product, "stable", "macos")
+                .unwrap_err()
+                .contains("제품 대상")
+        );
+
+        let wrong_platform = json!({ "platform": "ios", "version": "0.7.15" });
+        assert!(
+            super::validate_remote_update_payload(&wrong_platform, "stable", "macos")
+                .unwrap_err()
+                .contains("플랫폼 대상")
+        );
+
+        let null_platform_fallback =
+            json!({ "platform": null, "targetPlatform": "ios", "version": "0.7.15" });
+        assert!(
+            super::validate_remote_update_payload(&null_platform_fallback, "stable", "macos")
+                .unwrap_err()
+                .contains("플랫폼 대상")
+        );
+
+        let empty_platform_fallback =
+            json!({ "platform": "", "os": "android", "version": "0.7.15" });
+        assert!(
+            super::validate_remote_update_payload(&empty_platform_fallback, "stable", "macos")
+                .unwrap_err()
+                .contains("플랫폼 대상")
+        );
+
+        let wrong_channel = json!({ "channel": "canary", "version": "0.7.15" });
+        assert!(
+            super::validate_remote_update_payload(&wrong_channel, "stable", "macos")
+                .unwrap_err()
+                .contains("채널")
+        );
+
+        for unrolled in [
+            json!({ "version": "0.7.15", "available": false }),
+            json!({ "version": "0.7.15", "rolloutAvailable": false }),
+            json!({ "version": "0.7.15", "eligible": false }),
+            json!({ "version": "0.7.15", "rolloutPercent": 0 }),
+            json!({ "version": "0.7.15", "status": "not_rolled_out" }),
+        ] {
+            assert!(
+                super::validate_remote_update_payload(&unrolled, "stable", "macos")
+                    .unwrap_err()
+                    .contains("아직 배포되지 않았습니다"),
+                "expected unrolled error for {unrolled}"
+            );
+        }
+
+        for bad_semver in [
+            json!({ "version": "dev-latest" }),
+            json!({ "version": "vv0.7.15" }),
+            json!({ "version": "Vv0.7.15" }),
+        ] {
+            assert!(
+                super::validate_remote_update_payload(&bad_semver, "stable", "macos")
+                    .unwrap_err()
+                    .contains("버전 형식"),
+                "expected semver error for {bad_semver}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3725,6 +4486,215 @@ exit 1
                 .expect("fetch update feed");
         assert_eq!(cache.latest.as_deref(), Some("2.5.0"));
         assert!(cache.checked_at.is_some());
+        assert_eq!(cache.last_success_at, cache.checked_at);
+        assert!(cache.last_error_at.is_none());
         assert_eq!(cache.notes, vec![json!("Feature A")]);
+    }
+
+    #[tokio::test]
+    async fn refresh_update_check_separates_last_success_from_failure_and_ignores_late_response() {
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Notify;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("af-upd-unit-{}-{nanos}", std::process::id()));
+        let nested_uncreated = dir.join("missing-a").join("missing-b");
+        let key_before_create = super::normalize_update_cache_key(&nested_uncreated);
+        std::fs::create_dir_all(&nested_uncreated).expect("mkdir nested");
+        let key_after_create = super::normalize_update_cache_key(&nested_uncreated);
+        assert_eq!(key_before_create, key_after_create);
+
+        let unconfigured = super::refresh_update_check_cache(&dir, None, "stable", "macos").await;
+        assert!(unconfigured.latest.is_none());
+        assert!(unconfigured.checked_at.is_none());
+        assert_eq!(unconfigured.channel.as_deref(), Some("stable"));
+        assert!(unconfigured.last_error_at.is_some());
+        assert!(unconfigured.error.is_some());
+
+        let non_http = super::refresh_update_check_cache(
+            &dir,
+            Some("https://releases.invalid/latest.json"),
+            "stable",
+            "macos",
+        )
+        .await;
+        assert!(non_http.latest.is_none());
+        assert!(
+            non_http
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("HTTP"))
+        );
+
+        for remote_url in [
+            "http://example.com/latest.json",
+            "http://169.254.169.254/latest.json",
+        ] {
+            let non_loopback =
+                super::refresh_update_check_cache(&dir, Some(remote_url), "stable", "macos").await;
+            assert!(non_loopback.latest.is_none());
+            assert!(
+                non_loopback
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("루프백")),
+                "expected loopback rejection for {remote_url}: {non_loopback:?}"
+            );
+        }
+
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind closed");
+        let closed_port = closed_listener.local_addr().expect("addr").port();
+        drop(closed_listener);
+        let offline = super::refresh_update_check_cache(
+            &dir,
+            Some(&format!("http://127.0.0.1:{closed_port}/latest.json")),
+            "stable",
+            "macos",
+        )
+        .await;
+        assert!(offline.latest.is_none());
+        assert!(
+            offline
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("연결 실패"))
+        );
+
+        let slow_started = Arc::new(Notify::new());
+        let slow_release = Arc::new(Notify::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let started_srv = Arc::clone(&slow_started);
+        let release_srv = Arc::clone(&slow_release);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let started_conn = Arc::clone(&started_srv);
+                let release_conn = Arc::clone(&release_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, body) = match path {
+                        "/ok-1" => (
+                            "200 OK",
+                            r#"{"version":"1.5.0","channel":"stable","platform":"macos","notes":["First"]}"#,
+                        ),
+                        "/fail-503" => ("503 Service Unavailable", r#"{"error":"down"}"#),
+                        "/slow-old" => {
+                            started_conn.notify_one();
+                            release_conn.notified().await;
+                            (
+                                "200 OK",
+                                r#"{"version":"1.4.0","channel":"stable","platform":"macos","notes":["Stale"]}"#,
+                            )
+                        }
+                        "/fast-new" => (
+                            "200 OK",
+                            r#"{"version":"2.0.0","channel":"stable","platform":"macos","notes":["Fresh"]}"#,
+                        ),
+                        _ => ("404 Not Found", "{}"),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let ok1 = super::refresh_update_check_cache(
+            &dir,
+            Some(&format!("http://127.0.0.1:{port}/ok-1")),
+            "stable",
+            "macos",
+        )
+        .await;
+        assert_eq!(ok1.latest.as_deref(), Some("1.5.0"));
+        assert!(ok1.error.is_none());
+        let first_checked_at = ok1.checked_at.clone().expect("checked_at");
+
+        let failed = super::refresh_update_check_cache(
+            &dir,
+            Some(&format!("http://127.0.0.1:{port}/fail-503")),
+            "stable",
+            "macos",
+        )
+        .await;
+        assert_eq!(failed.latest.as_deref(), Some("1.5.0"));
+        assert_eq!(
+            failed.checked_at.as_deref(),
+            Some(first_checked_at.as_str())
+        );
+        assert_eq!(
+            failed.last_success_at.as_deref(),
+            Some(first_checked_at.as_str())
+        );
+        assert!(failed.last_error_at.is_some());
+        assert!(
+            failed
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("HTTP 503"))
+        );
+
+        let dir_slow = dir.clone();
+        let slow_url = format!("http://127.0.0.1:{port}/slow-old");
+        let slow_handle = tokio::spawn(async move {
+            super::refresh_update_check_cache(&dir_slow, Some(&slow_url), "stable", "macos").await
+        });
+        slow_started.notified().await;
+
+        let fast = super::refresh_update_check_cache(
+            &dir,
+            Some(&format!("http://127.0.0.1:{port}/fast-new")),
+            "stable",
+            "macos",
+        )
+        .await;
+        assert_eq!(fast.latest.as_deref(), Some("2.0.0"));
+        assert!(fast.error.is_none());
+
+        slow_release.notify_one();
+        let late = slow_handle.await.expect("slow join");
+        assert_eq!(late.latest.as_deref(), Some("2.0.0"));
+        assert!(late.error.is_none());
+
+        let persisted = super::read_update_check_cache(&dir);
+        assert_eq!(persisted.latest.as_deref(), Some("2.0.0"));
+        assert_eq!(persisted.channel.as_deref(), Some("stable"));
+        assert!(super::cache_channel_matches(&persisted, "stable"));
+        assert!(!super::cache_channel_matches(&persisted, "canary"));
+        assert!(persisted.error.is_none());
+        assert_eq!(persisted.notes, vec![json!("Fresh")]);
+
+        let legacy_no_channel = super::UpdateCheckCache {
+            latest: Some("1.3.0".to_string()),
+            channel: None,
+            ..Default::default()
+        };
+        assert!(super::cache_channel_matches(&legacy_no_channel, "stable"));
+        assert!(!super::cache_channel_matches(&legacy_no_channel, "canary"));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

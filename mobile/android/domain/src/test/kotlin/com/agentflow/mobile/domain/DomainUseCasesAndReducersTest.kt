@@ -180,6 +180,51 @@ class DomainUseCasesAndReducersTest {
         )
         assertEquals(2, completed.state.approvals.size)
         assertTrue("a-del" in completed.state.awaitingSnapshotIds)
+
+        val duplicateWhileInFlight = InboxReducer.reduce(
+            step1.state,
+            InboxUiIntent.RequestDecision(destructive, ApprovalScopeChoice.REJECT),
+        )
+        assertTrue(duplicateWhileInFlight.effects.isEmpty())
+
+        val replayWhileAwaiting = InboxReducer.reduce(
+            completed.state,
+            InboxUiIntent.RequestDecision(destructive, ApprovalScopeChoice.ONCE),
+        )
+        assertTrue(replayWhileAwaiting.effects.isEmpty())
+
+        val terminalConflict = InboxReducer.reduce(
+            step1.state,
+            InboxUiIntent.DecisionCompleted(
+                ApprovalOutcome(
+                    approvalId = "a-del",
+                    accepted = false,
+                    exitCode = AfExitCode.REFUSED,
+                    awaitingSnapshot = false,
+                    detail = "거부 (승인 티켓 전달 HTTP 409 · approval_not_pending)",
+                ),
+            ),
+        )
+        assertTrue("a-del" in terminalConflict.state.terminalApprovalIds)
+        val replayAfterTerminal = InboxReducer.reduce(
+            terminalConflict.state,
+            InboxUiIntent.RequestDecision(destructive, ApprovalScopeChoice.ONCE),
+        )
+        assertTrue(replayAfterTerminal.effects.isEmpty())
+
+        val readErrorState = InboxReducer.reduce(
+            initial,
+            InboxUiIntent.FeedReadStateChanged(
+                com.agentflow.mobile.core.model.ApprovalScreenReadState.Error(
+                    kind = com.agentflow.mobile.core.model.ApprovalReadFailureKind.FORBIDDEN,
+                    message = "승인 요청을 볼 권한이 없습니다.",
+                    httpStatus = 403,
+                ),
+            ),
+        ).state
+        val afterEmptyLoaded = InboxReducer.reduce(readErrorState, InboxUiIntent.Loaded(emptyList())).state
+        assertTrue(afterEmptyLoaded.readState is com.agentflow.mobile.core.model.ApprovalScreenReadState.Error)
+        assertEquals("승인 요청을 볼 권한이 없습니다.", afterEmptyLoaded.errorMessage)
     }
 
     @Test

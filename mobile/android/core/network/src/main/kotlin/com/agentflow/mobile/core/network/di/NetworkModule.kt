@@ -60,6 +60,9 @@ object NetworkModule {
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(90, TimeUnit.SECONDS)
         .build()
+        .also { client ->
+            dynamicHostInterceptor.bindConnectionEviction { client.connectionPool.evictAll() }
+        }
 
     @Provides
     @Singleton

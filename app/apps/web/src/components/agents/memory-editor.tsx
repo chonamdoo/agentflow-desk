@@ -1,6 +1,8 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { Chip } from "@/components/ui/design-system";
 import { ConfigFilesView } from "./config-files-view";
 import { useSkillSwitches } from "./skill-switches";
+import { SkillSyncPanel } from "./skill-sync-panel";
 
 export function MemoryEditor({ projectId }: { projectId: string | null }) {
   return (
@@ -20,23 +22,34 @@ const SKILL_SWITCH_STAGES = [
 ] as const;
 
 export function SkillsView({ projectId }: { projectId: string | null }) {
+  const queryClient = useQueryClient();
   const switches = useSkillSwitches(projectId);
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3">
+    <div className="flex min-h-0 flex-1 flex-col gap-(--s3u)">
+      <SkillSyncPanel
+        onSynced={() => {
+          void switches.refetch();
+          void queryClient.invalidateQueries({ queryKey: ["agent-config-files"] });
+          void queryClient.invalidateQueries({ queryKey: ["agent-config-file"] });
+        }}
+      />
       <ConfigFilesView
         projectId={projectId}
         kinds={["skill"]}
         create="skill"
         placeholder="Describe when the skill applies and the steps to follow…"
         emptyText="No skills yet. Create one to teach agents a repeatable workflow."
+        selectOnClickOnly
+        selectPrompt="목록에서 스킬을 선택하면 본문을 불러옵니다."
+        addonsPending={switches.isPending}
         rowAddon={switches.addon}
         onFilesChanged={() => void switches.refetch()}
       />
-      <div className="card hidden shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 px-4 py-2.5 text-2xs md:flex">
+      <div className="card hidden shrink-0 flex-wrap items-center gap-x-(--s4u) gap-y-(--s2u) px-(--s4u) py-(--s2u) text-2xs md:flex">
         <span className="font-semibold text-fg">Skill switch levels</span>
         {SKILL_SWITCH_STAGES.map((stage) => (
-          <span key={stage.label} className="inline-flex items-center gap-1.5 text-fg3">
-            <Chip className="px-2 py-px text-3xs">{stage.label}</Chip>
+          <span key={stage.label} className="inline-flex items-center gap-(--s2u) text-fg3">
+            <Chip className="px-(--s2u) py-(--s0_5u) text-3xs">{stage.label}</Chip>
             <span>{stage.desc}</span>
           </span>
         ))}

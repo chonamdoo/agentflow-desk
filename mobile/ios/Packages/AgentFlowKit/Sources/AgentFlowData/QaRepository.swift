@@ -11,32 +11,27 @@ public final class LiveHostModeRepository: HostModeRepository, Sendable {
         self.profileStore = profileStore
     }
 
-    private func activeContext() async throws -> (profile: RemoteHostProfile, token: String?) {
-        guard let profile = await profileStore.activeProfile() else {
-            throw DomainError.noActiveProfile
-        }
-        return (profile, await profileStore.bearerToken(for: profile.id))
-    }
-
     public func fetchHostStatus() async throws -> HostStatus {
-        let (profile, token) = try await activeContext()
-        let dto: HostStatusResponseDTO = try await apiClient.get(
-            baseURL: profile.baseURL,
-            path: "/api/host/status",
-            bearerToken: token
-        )
-        return try QaDtoMapper.mapHostStatus(dto)
+        try await profileStore.executeIsolated { context in
+            let dto: HostStatusResponseDTO = try await apiClient.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/host/status",
+                bearerToken: context.token
+            )
+            return try QaDtoMapper.mapHostStatus(dto)
+        }
     }
 
     public func resumeHost() async throws -> HostResumeResponse {
-        let (profile, token) = try await activeContext()
-        let dto: HostResumeResponseDTO = try await apiClient.post(
-            baseURL: profile.baseURL,
-            path: "/api/host/resume",
-            body: EmptyBody(),
-            bearerToken: token
-        )
-        return try QaDtoMapper.mapHostResume(dto)
+        try await profileStore.executeIsolated { context in
+            let dto: HostResumeResponseDTO = try await apiClient.post(
+                baseURL: context.profile.baseURL,
+                path: "/api/host/resume",
+                body: EmptyBody(),
+                bearerToken: context.token
+            )
+            return try QaDtoMapper.mapHostResume(dto)
+        }
     }
 }
 
@@ -55,13 +50,6 @@ public final class LiveQaRepository: QaRepository, Sendable {
         self.artifactGate = artifactGate
     }
 
-    private func activeContext() async throws -> (profile: RemoteHostProfile, token: String?) {
-        guard let profile = await profileStore.activeProfile() else {
-            throw DomainError.noActiveProfile
-        }
-        return (profile, await profileStore.bearerToken(for: profile.id))
-    }
-
     private func encodedSegment(_ value: String, field: String) throws -> String {
         guard let encoded = RemoteHostProfile.encodePathSegment(value) else {
             throw DomainError.invalidInput("잘못된 \(field) 값입니다.")
@@ -70,93 +58,100 @@ public final class LiveQaRepository: QaRepository, Sendable {
     }
 
     public func fetchQaNodes() async throws -> QaNodesSnapshot {
-        let (profile, token) = try await activeContext()
-        let dto: QaNodesListResponseDTO = try await apiClient.get(
-            baseURL: profile.baseURL,
-            path: "/api/qa/nodes",
-            bearerToken: token
-        )
-        return QaDtoMapper.mapNodesSnapshot(dto)
+        try await profileStore.executeIsolated { context in
+            let dto: QaNodesListResponseDTO = try await apiClient.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/qa/nodes",
+                bearerToken: context.token
+            )
+            return QaDtoMapper.mapNodesSnapshot(dto)
+        }
     }
 
     public func fetchQaRequests(projectId: String?, afRun: String?) async throws -> [QaRequest] {
-        let (profile, token) = try await activeContext()
-        var queryItems: [URLQueryItem] = []
-        if let projectId, !projectId.isEmpty {
-            queryItems.append(URLQueryItem(name: "projectId", value: projectId))
+        try await profileStore.executeIsolated { context in
+            var queryItems: [URLQueryItem] = []
+            if let projectId, !projectId.isEmpty {
+                queryItems.append(URLQueryItem(name: "projectId", value: projectId))
+            }
+            if let afRun, !afRun.isEmpty {
+                queryItems.append(URLQueryItem(name: "afRun", value: afRun))
+            }
+            let dto: QaRequestListResponseDTO = try await apiClient.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/qa/requests",
+                queryItems: queryItems,
+                bearerToken: context.token
+            )
+            return try dto.requests.map(QaDtoMapper.mapRequest)
         }
-        if let afRun, !afRun.isEmpty {
-            queryItems.append(URLQueryItem(name: "afRun", value: afRun))
-        }
-        let dto: QaRequestListResponseDTO = try await apiClient.get(
-            baseURL: profile.baseURL,
-            path: "/api/qa/requests",
-            queryItems: queryItems,
-            bearerToken: token
-        )
-        return try dto.requests.map(QaDtoMapper.mapRequest)
     }
 
     public func fetchQaRequest(requestId: String) async throws -> QaRequest {
-        let (profile, token) = try await activeContext()
-        let encodedRequest = try encodedSegment(requestId, field: "requestId")
-        let dto: QaRequestDTO = try await apiClient.get(
-            baseURL: profile.baseURL,
-            path: "/api/qa/requests/\(encodedRequest)",
-            bearerToken: token
-        )
-        return try QaDtoMapper.mapRequest(dto)
+        try await profileStore.executeIsolated { context in
+            let encodedRequest = try encodedSegment(requestId, field: "requestId")
+            let dto: QaRequestDTO = try await apiClient.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/qa/requests/\(encodedRequest)",
+                bearerToken: context.token
+            )
+            return try QaDtoMapper.mapRequest(dto)
+        }
     }
 
     public func approveQaRequest(requestId: String, expectedPayloadSha256: String) async throws -> QaRequest {
-        let (profile, token) = try await activeContext()
-        let encodedRequest = try encodedSegment(requestId, field: "requestId")
-        let dto: QaRequestDTO = try await apiClient.post(
-            baseURL: profile.baseURL,
-            path: "/api/qa/requests/\(encodedRequest)/approve",
-            body: ApproveQaRequestBodyDTO(expectedPayloadSha256: expectedPayloadSha256),
-            bearerToken: token
-        )
-        return try QaDtoMapper.mapRequest(dto)
+        try await profileStore.executeIsolated { context in
+            let encodedRequest = try encodedSegment(requestId, field: "requestId")
+            let dto: QaRequestDTO = try await apiClient.post(
+                baseURL: context.profile.baseURL,
+                path: "/api/qa/requests/\(encodedRequest)/approve",
+                body: ApproveQaRequestBodyDTO(expectedPayloadSha256: expectedPayloadSha256),
+                bearerToken: context.token
+            )
+            return try QaDtoMapper.mapRequest(dto)
+        }
     }
 
     public func discardQaRequest(requestId: String) async throws -> QaRequest {
-        let (profile, token) = try await activeContext()
-        let encodedRequest = try encodedSegment(requestId, field: "requestId")
-        let dto: QaRequestDTO = try await apiClient.post(
-            baseURL: profile.baseURL,
-            path: "/api/qa/requests/\(encodedRequest)/discard",
-            body: EmptyBody(),
-            bearerToken: token
-        )
-        return try QaDtoMapper.mapRequest(dto)
+        try await profileStore.executeIsolated { context in
+            let encodedRequest = try encodedSegment(requestId, field: "requestId")
+            let dto: QaRequestDTO = try await apiClient.post(
+                baseURL: context.profile.baseURL,
+                path: "/api/qa/requests/\(encodedRequest)/discard",
+                body: EmptyBody(),
+                bearerToken: context.token
+            )
+            return try QaDtoMapper.mapRequest(dto)
+        }
     }
 
     public func cancelQaAttempt(requestId: String, platform: QaPlatform, attempt: Int) async throws -> QaAttempt {
         guard attempt > 0 else {
             throw DomainError.invalidInput("잘못된 attempt 값입니다.")
         }
-        let (profile, token) = try await activeContext()
-        let encodedRequest = try encodedSegment(requestId, field: "requestId")
-        let dto: QaAttemptDTO = try await apiClient.post(
-            baseURL: profile.baseURL,
-            path: "/api/qa/requests/\(encodedRequest)/jobs/\(platform.rawValue)/\(attempt)/cancel",
-            body: EmptyBody(),
-            bearerToken: token
-        )
-        return try QaDtoMapper.mapAttempt(dto)
+        return try await profileStore.executeIsolated { context in
+            let encodedRequest = try encodedSegment(requestId, field: "requestId")
+            let dto: QaAttemptDTO = try await apiClient.post(
+                baseURL: context.profile.baseURL,
+                path: "/api/qa/requests/\(encodedRequest)/jobs/\(platform.rawValue)/\(attempt)/cancel",
+                body: EmptyBody(),
+                bearerToken: context.token
+            )
+            return try QaDtoMapper.mapAttempt(dto)
+        }
     }
 
     public func rerunQaPlatform(requestId: String, platform: QaPlatform) async throws -> QaAttempt {
-        let (profile, token) = try await activeContext()
-        let encodedRequest = try encodedSegment(requestId, field: "requestId")
-        let dto: QaAttemptDTO = try await apiClient.post(
-            baseURL: profile.baseURL,
-            path: "/api/qa/requests/\(encodedRequest)/jobs/\(platform.rawValue)/rerun",
-            body: EmptyBody(),
-            bearerToken: token
-        )
-        return try QaDtoMapper.mapAttempt(dto)
+        try await profileStore.executeIsolated { context in
+            let encodedRequest = try encodedSegment(requestId, field: "requestId")
+            let dto: QaAttemptDTO = try await apiClient.post(
+                baseURL: context.profile.baseURL,
+                path: "/api/qa/requests/\(encodedRequest)/jobs/\(platform.rawValue)/rerun",
+                body: EmptyBody(),
+                bearerToken: context.token
+            )
+            return try QaDtoMapper.mapAttempt(dto)
+        }
     }
 
     public func fetchQaArtifactData(
@@ -168,24 +163,27 @@ public final class LiveQaRepository: QaRepository, Sendable {
         guard attempt > 0 else {
             throw DomainError.invalidInput("잘못된 attempt 값입니다.")
         }
-        let (profile, token) = try await activeContext()
-        let encodedRequest = try encodedSegment(requestId, field: "requestId")
-        let encodedArtifact = try encodedSegment(artifact.artifactId, field: "artifactId")
-        let client = apiClient
-        let (data, response) = try await artifactGate.withPermit {
-            try await client.getData(
-                baseURL: profile.baseURL,
-                path: "/api/qa/requests/\(encodedRequest)/jobs/\(platform.rawValue)/\(attempt)/artifacts/\(encodedArtifact)",
-                bearerToken: token,
-                accept: artifact.isImage ? "image/*" : "*/*"
-            )
+        return try await profileStore.executeIsolated { context in
+            let encodedRequest = try encodedSegment(requestId, field: "requestId")
+            let encodedArtifact = try encodedSegment(artifact.artifactId, field: "artifactId")
+            let client = apiClient
+            let store = profileStore
+            let (data, response) = try await artifactGate.withPermit {
+                try await store.verifyContextActive(context)
+                return try await client.getData(
+                    baseURL: context.profile.baseURL,
+                    path: "/api/qa/requests/\(encodedRequest)/jobs/\(platform.rawValue)/\(attempt)/artifacts/\(encodedArtifact)",
+                    bearerToken: context.token,
+                    accept: artifact.isImage ? "image/*" : "*/*"
+                )
+            }
+            let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let served = response.value(forHTTPHeaderField: "X-Content-SHA256")?.lowercased()
+            guard actual == artifact.sha256.lowercased(), served == nil || served == actual else {
+                throw DomainError.networkFailure("증거 해시가 기록과 달라 표시하지 않습니다.")
+            }
+            return data
         }
-        let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        let served = response.value(forHTTPHeaderField: "X-Content-SHA256")?.lowercased()
-        guard actual == artifact.sha256.lowercased(), served == nil || served == actual else {
-            throw DomainError.networkFailure("증거 해시가 기록과 달라 표시하지 않습니다.")
-        }
-        return data
     }
 }
 
