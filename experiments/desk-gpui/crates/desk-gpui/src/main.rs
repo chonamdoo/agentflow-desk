@@ -15520,7 +15520,7 @@ impl DeskApp {
         let app_panel_home = cx.entity();
         let app_apply_sugg = cx.entity();
         let app_dismiss_sugg = cx.entity();
-        col = col.child(project_home_confirm::render_pre_send_target_bar(
+        let pre_send_bar = project_home_confirm::render_pre_send_target_bar(
             &home_summary,
             home_readiness,
             self.pending_target_suggestion.as_ref(),
@@ -15568,7 +15568,7 @@ impl DeskApp {
                     });
                 })),
             },
-        ));
+        );
 
         let confirm_tx = self.backend.ui_tx.clone();
         let dismiss_tx = self.backend.ui_tx.clone();
@@ -15611,6 +15611,7 @@ impl DeskApp {
             pane.set_suppress_empty_placeholder(show_home_starters);
         });
         if show_home_starters {
+            col = col.child(pre_send_bar);
             let resume_hint = self.home_resume_session_hint(cx);
             let active_undo = {
                 let thread = self.thread_pane.read(cx);
@@ -15672,17 +15673,30 @@ impl DeskApp {
         }
 
         if let Some(status_wrap) = status_card_wrap {
+            let banner_cap = if project_home_starters::resolve_starter_grid_layout(workspace_width)
+                == project_home_starters::StarterGridLayout::SingleColumn
+            {
+                theme::space::S9U + theme::space::S9U + theme::space::S8U + theme::space::S7U
+            } else {
+                theme::space::S9U
+                    + theme::space::S9U
+                    + theme::space::S9U
+                    + theme::space::S9U
+                    + theme::space::S9U
+            };
             col = col.child(
                 div()
                     .id("home-request-banner-scroll")
                     .block()
                     .flex_shrink_0()
                     .w_full()
-                    .max_h(px(theme::space::S9U + theme::space::S8U))
+                    .max_h(px(banner_cap))
                     .overflow_y_scroll()
                     .track_scroll(&self.home_request_banner_scroll)
-                    .child(status_wrap),
+                    .child(div().w_full().flex().flex_col().child(pre_send_bar).child(status_wrap)),
             );
+        } else {
+            col = col.child(pre_send_bar);
         }
 
         col.child(
