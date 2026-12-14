@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { Snapshot } from "@codeden/contracts";
 import { expect, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
@@ -1126,8 +1127,22 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await expect(page.getByTestId("af-card-list")).toHaveCount(0);
     const ghSearch = page.getByTestId("github-search-input");
     await ghSearch.fill("Issue work item");
-    await page.getByTestId("github-page-2").click();
-    await expect(page.getByTestId("github-page-range")).toHaveText("51–98 / 98");
+    const rows = page.getByTestId("github-issue-row");
+    const secondPage = page.getByTestId("github-page-2");
+    const rowIds = () => rows.evaluateAll((items) => items.map((item) => item.dataset.itemId));
+    await expect(page.getByTestId("github-page-range")).toHaveText("1–50 / 98");
+    await expect(rows).toHaveCount(50);
+    await expect(secondPage).toBeVisible();
+    await secondPage.click();
+    const expectSecondPage = async () => {
+      await expect(page.getByTestId("github-page-range")).toHaveText("51–98 / 98");
+      await expect(secondPage).toHaveAttribute("aria-current", "page");
+      await expect(rows).toHaveCount(48);
+    };
+    await expectSecondPage();
+    const secondPageIds = await rowIds();
+    expect(secondPageIds).not.toContain(undefined);
+    expect(new Set(secondPageIds).size).toBe(48);
 
     await page.getByTestId("github-tab-prs").click();
     await page.getByTestId("github-pr-review-filter").selectOption("approved");
@@ -1135,7 +1150,8 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
 
     await page.getByTestId("github-tab-issues").click();
     await expect(ghSearch).toHaveValue("Issue work item");
-    await expect(page.getByTestId("github-page-range")).toHaveText("51–98 / 98");
+    await expectSecondPage();
+    await expect.poll(rowIds).toEqual(secondPageIds);
 
     await page
       .getByTestId("sidebar-projects")
@@ -1172,7 +1188,8 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await expect(page.getByTestId("project-github")).toBeVisible();
     await expect(page.getByTestId("af-card-list")).toHaveCount(0);
     await expect(page.getByTestId("github-search-input")).toHaveValue("Issue work item");
-    await expect(page.getByTestId("github-page-range")).toHaveText("51–98 / 98");
+    await expectSecondPage();
+    await expect.poll(rowIds).toEqual(secondPageIds);
 
     await page.getByTestId("work-section-tab-tasks").click();
     await expect(page.getByTestId("af-card-list")).toBeVisible();
@@ -1193,8 +1210,29 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
 
   test("R1: missing run detail retry and detail refresh issue read-only GETs with zero writes", async ({
     page,
+    request,
   }) => {
+    const waitForProjection = async (hasRun: boolean) => {
+      await expect
+        .poll(
+          async () => {
+            const response = await request.get(`${server.url}/api/snapshot`, {
+              headers: { authorization: `Bearer ${server.token}` },
+            });
+            expect(response.status()).toBe(200);
+            const snapshot = Snapshot.parse(await response.json());
+            const project = snapshot.af?.projects.find((entry) => entry.id === projectA.id);
+            return {
+              card: project?.cards.some((card) => card.key === "card:047"),
+              run: project?.runs.some((run) => run.run === "047"),
+            };
+          },
+          { timeout: 15_000 },
+        )
+        .toEqual({ card: true, run: hasRun });
+    };
     seedAfBoard(["047"]);
+    await waitForProjection(false);
     await openWorkPage(page, projectA.id);
 
     await page.getByTestId("af-task-search-input").fill("047");
@@ -1229,20 +1267,29 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     const ghBeforeCount = readGhCalls().length;
 
     seedAfBoard();
+    await waitForProjection(true);
+    await expect(page.getByTestId("af-run-detail-missing")).toBeVisible();
+    await expect(page.getByTestId("af-run-panel")).toHaveCount(0);
+    expect(apiWrites).toEqual([]);
+    const beforeRetry = snapshotGets.length;
 
     const retryResp = page.waitForResponse(
       (res) => res.request().method() === "GET" && res.url().includes("/api/snapshot"),
     );
     await page.getByTestId("af-run-detail-retry").click();
     expect((await retryResp).status()).toBe(200);
+    expect(snapshotGets.length).toBeGreaterThan(beforeRetry);
+    expect(apiWrites).toEqual([]);
     await expect(page.getByTestId("af-run-panel")).toBeVisible();
     await expect(page.getByTestId("af-run-panel")).toContainText("Run 047");
 
+    const beforeRefresh = snapshotGets.length;
     const refreshResp = page.waitForResponse(
       (res) => res.request().method() === "GET" && res.url().includes("/api/snapshot"),
     );
     await page.getByTestId("af-run-detail-refresh").click();
     expect((await refreshResp).status()).toBe(200);
+    expect(snapshotGets.length).toBeGreaterThan(beforeRefresh);
     await expect(page.getByTestId("af-run-panel")).toContainText("Run 047");
 
     expect(snapshotGets.length).toBeGreaterThanOrEqual(2);

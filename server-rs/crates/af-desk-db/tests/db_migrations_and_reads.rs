@@ -23,6 +23,51 @@ fn migrations_dir() -> PathBuf {
 }
 
 #[test]
+fn legacy_project_events_replay_the_snapshot_slug_without_rewriting_history() {
+    let dir = unique_temp_dir("project-replay");
+    let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).unwrap();
+    let legacy = "very-long-name".repeat(4);
+    let payload = serde_json::json!({ "project": { "id": "p1", "slug": legacy } }).to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+             VALUES ('p1', 'local', 'Alpha', ?1, '/tmp/alpha', '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z')",
+            [&legacy],
+        )?;
+        for kind in ["project.created", "project.updated", "session.updated"] {
+            conn.execute(
+                "INSERT INTO events (type, payload, ts) VALUES (?1, ?2, '2026-11-28T00:00:00Z')",
+                params![kind, payload],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let snapshot = serde_json::to_value(db.get_project("p1").unwrap()).unwrap();
+    let events = db.list_events_after(0, 3).unwrap();
+    let update = db
+        .list_events_in_range(events[0].seq, events[1].seq, 3)
+        .unwrap();
+    assert_eq!(update.len(), 1);
+    assert_eq!(events[0].payload["project"]["slug"], snapshot["slug"]);
+    assert_eq!(update[0].payload["project"]["slug"], snapshot["slug"]);
+    assert_ne!(snapshot["slug"], legacy);
+    assert_eq!(events[2].payload["project"]["slug"], legacy);
+    db.with_conn(|conn| {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE payload = ?1",
+            [&payload],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 3);
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn applies_all_drizzle_migrations_idempotently_and_reads_core_tables() {
     let mig_dir = migrations_dir();
     assert!(

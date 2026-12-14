@@ -1,6 +1,20 @@
+import {
+  MESSENGER_PROVIDERS,
+  type MessengerAdapterStatus,
+  MessengerAdapterStatusSchema,
+  type MessengerProvider,
+  MessengerProviderSchema,
+} from "@codeden/contracts";
 import { serverOrigin } from "@/lib/api";
 
-export type MessengerProvider = "telegram" | "slack" | "discord" | "whatsapp";
+export {
+  MESSENGER_PROVIDERS,
+  type MessengerAdapterStatus,
+  MessengerAdapterStatusSchema,
+  type MessengerProvider,
+  MessengerProviderSchema,
+};
+
 export type ChannelProvider = MessengerProvider | "matrix" | "webhook";
 export type ChannelScope = "board:read" | "request:start" | "action:approve" | "run:abort";
 
@@ -18,21 +32,12 @@ export const MESSENGER_PROVIDER_LABELS: Readonly<Record<MessengerProvider, strin
   whatsapp: "WhatsApp",
 };
 
-export interface MessengerAdapterStatus {
-  readonly provider: MessengerProvider;
-  readonly configured: boolean;
-  readonly enabled: boolean;
-  readonly mode: "webhook" | "polling" | "socket";
-  readonly webhookPath: string;
-  readonly signatureAlgorithm: string;
-  readonly signatureHeader: string;
-  readonly signatureVerified: boolean;
-  readonly hasCredentials: boolean;
-  readonly credentialFingerprint: string | null;
-  readonly lastInboundAt: string | null;
-  readonly lastOutboundAt: string | null;
-  readonly lastError: string | null;
-  readonly pollingActive: boolean;
+export function isMessengerProvider(value: unknown): value is MessengerProvider {
+  return MessengerProviderSchema.safeParse(value).success;
+}
+
+export function isMessengerAdapterStatus(value: unknown): value is MessengerAdapterStatus {
+  return MessengerAdapterStatusSchema.safeParse(value).success;
 }
 
 export interface ChannelConnectorEvent {
@@ -177,17 +182,26 @@ export function fetchChannelConnectors(signal?: AbortSignal) {
 export function configureChannelConnector(
   provider: MessengerProvider,
   config: Record<string, unknown>,
+  connectorId?: string | null,
 ) {
+  const payload = connectorId === undefined ? config : { ...config, connectorId };
   return requestJson<{ connector: MessengerAdapterStatus }>(`/connectors/${provider}`, {
     method: "PUT",
-    body: JSON.stringify(config),
+    body: JSON.stringify(payload),
   });
 }
 
-export function removeChannelConnector(provider: MessengerProvider) {
-  return requestJson<{ ok: true; connector: MessengerAdapterStatus }>(`/connectors/${provider}`, {
-    method: "DELETE",
-  });
+export function removeChannelConnector(provider: MessengerProvider, connectorId?: string | null) {
+  const query =
+    typeof connectorId === "string" && connectorId.trim().length > 0
+      ? `?connectorId=${encodeURIComponent(connectorId.trim())}`
+      : "";
+  return requestJson<{ ok: boolean; connector: MessengerAdapterStatus }>(
+    `/connectors/${provider}${query}`,
+    {
+      method: "DELETE",
+    },
+  );
 }
 
 export function testChannelConnector(

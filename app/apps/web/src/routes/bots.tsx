@@ -85,6 +85,7 @@ import { usePagePreview } from "@/components/bots/p45-pages/use-page-preview";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { useI18n } from "@/lib/i18n";
 import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 
 const LIVE_BOT_EVENT_DEDUP_MS = 1_000;
@@ -137,7 +138,12 @@ export interface BotsPageProps {
   readonly onTicketDispatched?: (ticket: CardTicketDispatch) => void;
 }
 
-export function BotsPage({
+export function BotsPage(props: BotsPageProps = {}) {
+  const epoch = useComposerDraftAuthEpoch();
+  return <ScopedBotsPage key={epoch} {...props} />;
+}
+
+function ScopedBotsPage({
   routeBotId,
   routeRoomId,
   initialOpenCreate = false,
@@ -150,7 +156,7 @@ export function BotsPage({
   initialLibrary = [],
   initialInstallPreview = null,
   onTicketDispatched,
-}: BotsPageProps = {}) {
+}: BotsPageProps) {
   const { lang } = useI18n();
   const [bots, setBots] = useState<BotRosterItem[]>(initialBots);
   const [selectedBotId, setSelectedBotId] = useState<string>(

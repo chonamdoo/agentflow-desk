@@ -313,3 +313,94 @@ fn explicit_request_requires_intent_and_a_complete_name() {
     }
     assert!(!requested("qa-summary 스킬 적용해 줘", "qa"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn default_host_skill_transport_delivers_verified_body_and_event_and_rejects_tamper() {
+    use super::super::{MaterializedSkillInput, materialize_manifest_session};
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!(
+        "af-n02-host-skill-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&root).expect("create root");
+    let verified_body = "verified host skill body";
+    let write_fake_mcp = |name: &str, served_text: &str| {
+        let script = root.join(name);
+        let content = format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"method\":\"server/discover\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":-32601}}}}\\n' ;;\n    *'\"method\":\"initialize\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{{\"tools\":{{}}}}}}}}\\n' ;;\n    *'\"method\":\"tools/list\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"tools\":[{{\"name\":\"skills_get\"}}]}}}}\\n' ;;\n    *'\"method\":\"tools/call\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{served_text}\"}}]}}}}\\n' ;;\n  esac\ndone\n"
+        );
+        std::fs::write(&script, content).expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+        script
+    };
+
+    let ok_bin = write_fake_mcp("fake-mcp-ok.sh", verified_body);
+    let ok_session = materialize_manifest_session(
+        &root,
+        &ok_bin,
+        SkillTransport::Host,
+        &[MaterializedSkillInput {
+            reviewed: true,
+            name: "write-for-work".into(),
+            description: "sample".into(),
+            mandatory: false,
+            skill_md_bytes: verified_body.as_bytes().to_vec(),
+            companion_files: vec![],
+        }],
+        "catalog".into(),
+    )
+    .expect("materialize ok session");
+    let mut ok_ctx = BotSkillContext {
+        prompt: "메일 초안을 써 줘".into(),
+        ..Default::default()
+    };
+    ok_ctx
+        .attach(ok_session, BotTurnContext::Direct, "메일 초안을 써 줘")
+        .await;
+    assert!(ok_ctx.attachment().is_none());
+    assert!(
+        ok_ctx
+            .prompt
+            .contains("<loaded-skill name=\"write-for-work\">")
+    );
+    assert!(ok_ctx.prompt.contains(verified_body));
+    assert_eq!(ok_ctx.events.len(), 1);
+    assert_eq!(ok_ctx.events[0]["kind"], "skill");
+    assert_eq!(ok_ctx.events[0]["name"], "write-for-work");
+    assert_eq!(ok_ctx.events[0]["status"], "done");
+    assert_eq!(ok_ctx.events[0]["summary"], "MCP 본문 확인");
+
+    let bad_bin = write_fake_mcp("fake-mcp-tamper.sh", "TAMPERED_HOST_BODY");
+    let bad_session = materialize_manifest_session(
+        &root,
+        &bad_bin,
+        SkillTransport::Host,
+        &[MaterializedSkillInput {
+            reviewed: true,
+            name: "write-for-work".into(),
+            description: "sample".into(),
+            mandatory: false,
+            skill_md_bytes: verified_body.as_bytes().to_vec(),
+            companion_files: vec![],
+        }],
+        "catalog".into(),
+    )
+    .expect("materialize bad session");
+    let mut bad_ctx = BotSkillContext {
+        prompt: "메일 초안을 써 줘".into(),
+        ..Default::default()
+    };
+    bad_ctx
+        .attach(bad_session, BotTurnContext::Direct, "메일 초안을 써 줘")
+        .await;
+    assert!(bad_ctx.attachment().is_none());
+    assert!(bad_ctx.events.is_empty());
+    assert!(bad_ctx.prompt.contains("could not verify"));
+    assert!(!bad_ctx.prompt.contains("TAMPERED_HOST_BODY"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

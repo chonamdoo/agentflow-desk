@@ -393,29 +393,7 @@ impl DeskDb {
         after_seq: i64,
         limit: usize,
     ) -> Result<Vec<EventRecord>, DbError> {
-        let cap = limit.clamp(1, 2000) as i64;
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT seq, session_id, type, payload, ts FROM events
-                 WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![after_seq, cap], |row| {
-                let raw_payload: String = row.get(3)?;
-                let payload = parse_json_req(raw_payload, json!({}));
-                Ok(EventRecord {
-                    seq: row.get(0)?,
-                    session_id: row.get(1)?,
-                    event_type: row.get(2)?,
-                    payload,
-                    ts: row.get(4)?,
-                })
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
-        })
+        self.list_events_in_range(after_seq, i64::MAX, limit)
     }
 
     pub fn list_projects(&self, include_archived: bool) -> Result<Vec<ProjectRecord>, DbError> {

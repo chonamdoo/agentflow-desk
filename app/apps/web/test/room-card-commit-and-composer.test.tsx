@@ -1434,11 +1434,15 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     );
 
     expect(screen.queryByTestId("room-msg-reply-btn-msg-active-1")).toBeNull();
-    expect(screen.getByTestId("room-reply-target-pill").textContent).toBe("답장: 자동");
-
-    fireEvent.change(screen.getByTestId("room-composer-input"), {
-      target: { value: "다시 보내기" },
-    });
+    const target = screen.getByTestId("room-reply-target-pill");
+    expect(target.textContent).not.toBe("답장: 자동");
+    const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "다시 보내기" } });
+    fireEvent.submit(screen.getByTestId("room-composer-form"));
+    expect(onSendRoomMessage).not.toHaveBeenCalled();
+    expect(input.value).toBe("다시 보내기");
+    fireEvent.click(target);
+    fireEvent.click(screen.getByTestId("room-reply-option-auto"));
     fireEvent.submit(screen.getByTestId("room-composer-form"));
     await waitFor(() => {
       expect(onSendRoomMessage).toHaveBeenCalledWith("room-reconcile", {
@@ -1719,7 +1723,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     ).toBeNull();
   });
 
-  it("prevents dragover navigation with dropEffect none during active send and only resets replyTarget on invalid_reply_target", async () => {
+  it("prevents dragover during send and requires a new choice after invalid_reply_target", async () => {
     let resolveSend!: (val: { ok: false; error: string; statusCode: number; code: string }) => void;
     const pendingSend = new Promise<{
       ok: false;
@@ -1794,8 +1798,12 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
 
     fireEvent.submit(composerForm);
     await waitFor(() => {
-      expect(replyPill.textContent).toBe("답장: 자동");
+      expect(replyPill.textContent).not.toBe("답장: 리서치 봇");
     });
+    expect(replyPill.textContent).not.toBe("답장: 자동");
+    expect((roomInput as HTMLTextAreaElement).value).toBe("테스트 메시지");
+    fireEvent.submit(composerForm);
+    expect(onSendRoomMessage).toHaveBeenCalledTimes(2);
   });
 
   it("keeps Enter non-destructive, queues once and rejects replacing a stale turn without losing the draft", async () => {

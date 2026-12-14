@@ -1,6 +1,35 @@
-import type { AutonomyLevel, ImageMediaType, ReasoningEffort } from "@codeden/contracts";
+import type {
+  AutonomyLevel,
+  ImageMediaType,
+  ReasoningEffort,
+  UserInputInit,
+} from "@codeden/contracts";
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import {
+  clearLegacyComposerLocalStorage,
+  clearScopedComposerDraftStorage,
+  type DraftBundle,
+  type DraftStorageWarning,
+  getComposerDraftAuthEpoch,
+  readScopedComposerDrafts,
+  sameDraftScope,
+  writeScopedComposerDrafts,
+} from "./composer-draft-storage";
+import { type DraftScope, draftsLocked, useConnectionStore } from "./connection";
+import {
+  emptyNewSessionDraft,
+  getNewSessionDraft,
+  type NewSessionDraft,
+  type StarterIssueDraftRef,
+  useNewSessionStore,
+} from "./new-session";
+
+export {
+  COMPOSER_SCOPED_DRAFT_STORAGE_KEY,
+  MAX_PERSISTED_ATTACHMENT_BYTES,
+  MAX_PERSISTED_ATTACHMENTS_PER_DRAFT,
+  MAX_PERSISTED_TOTAL_ATTACHMENT_BYTES,
+} from "./composer-draft-storage";
 
 export type ComposerAttachment =
   | {
@@ -8,7 +37,6 @@ export type ComposerAttachment =
       type: "image";
       name: string;
       mediaType: ImageMediaType;
-      /** base64 without the data: prefix. */
       data: string;
       previewUrl: string;
     }
@@ -17,15 +45,15 @@ export type ComposerAttachment =
       type: "file";
       name: string;
       path: string;
-      /** The browser's type for the file; absent when it doesn't know one. */
       mediaType?: string;
-      /** base64 without the data: prefix: the server stores the bytes for the agent. */
       data?: string;
     };
 
 export interface Draft {
   text: string;
   attachments: ComposerAttachment[];
+  recipient?: { id: string; createdAt: string };
+  pmIssue?: StarterIssueDraftRef;
 }
 
 export interface TurnOptions {
@@ -38,10 +66,16 @@ export interface TurnOptions {
 interface ComposerState {
   drafts: Record<string, Draft>;
   options: Record<string, TurnOptions>;
-  /** Bumped when something outside the composer wants it focused. */
   focusToken: number;
+  storageWarning: DraftStorageWarning;
   setText: (sessionId: string, text: string) => void;
-  addAttachments: (sessionId: string, items: ComposerAttachment[]) => void;
+  setRecipient: (sessionId: string, recipient: Draft["recipient"]) => void;
+  setPmIssue: (sessionId: string, issue: Draft["pmIssue"]) => void;
+  addAttachments: (
+    sessionId: string,
+    items: ComposerAttachment[],
+    scope?: DraftScope | null,
+  ) => void;
   removeAttachment: (sessionId: string, id: string) => void;
   clear: (sessionId: string) => void;
   setOptions: (sessionId: string, options: Partial<TurnOptions>, fallback: TurnOptions) => void;
@@ -50,139 +84,246 @@ interface ComposerState {
 
 const empty: Draft = { text: "", attachments: [] };
 
+function clearedDraft(draft: Draft): Draft {
+  return draft.recipient ? { ...empty, recipient: draft.recipient } : empty;
+}
+
 export function getDraft(state: { drafts: Record<string, Draft> }, sessionId: string): Draft {
   return state.drafts[sessionId] ?? empty;
 }
 
-const NEW_SESSION_PREFIX = "new:";
-const SESSION_DRAFTS_KEY = "agentflow.session-drafts";
+export const newSessionDraftKey = (projectId: string) => `new:${projectId}`;
 
-function getSessionStorage(): Storage | null {
+function save(drafts: Record<string, Draft>) {
+  const { auth, draftScope } = useConnectionStore.getState();
+  if (auth !== "ok" || !draftScope) return null;
+  return writeScopedComposerDrafts(draftScope, {
+    drafts,
+    newSessions: useNewSessionStore.getState().drafts,
+  });
+}
+
+export const useComposerStore = create<ComposerState>()((set) => {
+  const update = (id: string, change: (draft: Draft) => Draft) => {
+    if (draftsLocked(useConnectionStore.getState())) return;
+    set((s) => {
+      const drafts = { ...s.drafts, [id]: change(getDraft(s, id)) };
+      return { drafts, storageWarning: save(drafts) };
+    });
+  };
+  return {
+    drafts: {},
+    options: {},
+    focusToken: 0,
+    storageWarning: null,
+    setText: (id, text) => update(id, (d) => ({ ...d, text })),
+    setRecipient: (id, recipient) => update(id, (d) => ({ ...d, recipient })),
+    setPmIssue: (id, pmIssue) => update(id, (d) => ({ ...d, pmIssue })),
+    addAttachments: (id, items, scope) => {
+      const append = (draft: Draft) => ({
+        ...draft,
+        attachments: [...draft.attachments, ...items],
+      });
+      if (scope && suspended) {
+        if (!sameDraftScope(scope, suspended.scope)) return;
+        updateSuspendedDraft(suspended, id, append(getDraft(suspended, id)));
+      } else {
+        update(id, append);
+      }
+    },
+    removeAttachment: (id, attachmentId) =>
+      update(id, (d) => ({
+        ...d,
+        attachments: d.attachments.filter((a) => a.id !== attachmentId),
+      })),
+    clear: (id) => update(id, clearedDraft),
+    setOptions: (sessionId, options, fallback) => {
+      if (draftsLocked(useConnectionStore.getState())) return;
+      set((s) => ({
+        options: {
+          ...s.options,
+          [sessionId]: { ...(s.options[sessionId] ?? fallback), ...options },
+        },
+      }));
+    },
+    focus: () => set((s) => ({ focusToken: s.focusToken + 1 })),
+  };
+});
+
+interface SuspendedDrafts extends DraftBundle {
+  scope: DraftScope;
+  options: ComposerState["options"];
+  firstMessages: Record<string, UserInputInit>;
+}
+
+let suspended: SuspendedDrafts | null = null;
+let restoring = false;
+
+function updateSuspendedDraft(state: SuspendedDrafts, key: string, draft: Draft) {
+  state.drafts = { ...state.drafts, [key]: draft };
+  writeScopedComposerDrafts(state.scope, state);
+}
+
+function replaceDrafts({ drafts, newSessions }: DraftBundle, prior?: SuspendedDrafts | null) {
+  restoring = true;
   try {
-    return typeof globalThis.sessionStorage === "undefined" ? null : globalThis.sessionStorage;
-  } catch {
-    return null;
+    useNewSessionStore.setState({ drafts: newSessions, firstMessages: prior?.firstMessages ?? {} });
+    useComposerStore.setState({ drafts, options: prior?.options ?? {}, storageWarning: null });
+  } finally {
+    restoring = false;
   }
 }
 
-function readSessionDrafts(): Record<string, Draft> {
-  const storage = getSessionStorage();
-  if (!storage) return {};
-  try {
-    const raw = storage.getItem(SESSION_DRAFTS_KEY);
-    if (!raw) return {};
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const out: Record<string, Draft> = {};
-    for (const [key, value] of Object.entries(parsed)) {
-      if (typeof value === "string" && value.length > 0 && !key.startsWith(NEW_SESSION_PREFIX)) {
-        out[key] = { text: value, attachments: [] };
-      }
-    }
-    return out;
-  } catch {
-    return {};
-  }
+export function purgePersistedComposerDrafts(): void {
+  suspended = null;
+  clearScopedComposerDraftStorage();
+  replaceDrafts({ drafts: {}, newSessions: {} });
 }
 
-function writeSessionDraft(sessionId: string, text: string): void {
-  if (sessionId.startsWith(NEW_SESSION_PREFIX)) return;
-  const storage = getSessionStorage();
-  if (!storage) return;
-  try {
-    const current = readSessionDrafts();
-    const next: Record<string, string> = {};
-    for (const [key, draft] of Object.entries(current)) {
-      if (key !== sessionId && draft.text.length > 0) {
-        next[key] = draft.text;
-      }
-    }
-    if (text.length > 0) {
-      next[sessionId] = text;
-    }
-    if (Object.keys(next).length === 0) {
-      storage.removeItem(SESSION_DRAFTS_KEY);
-      return;
-    }
-    storage.setItem(SESSION_DRAFTS_KEY, JSON.stringify(next));
-  } catch {
+export function hydrateComposerDrafts(): void {
+  const { auth, draftScope } = useConnectionStore.getState();
+  if (auth !== "ok" || !draftScope) return;
+  if (suspended && !sameDraftScope(suspended.scope, draftScope)) {
+    purgePersistedComposerDrafts();
     return;
   }
+  const saved = suspended ?? readScopedComposerDrafts();
+  const drafts = useComposerStore.getState().drafts;
+  const newSessions = useNewSessionStore.getState().drafts;
+  const pending = Object.keys(drafts).length > 0 || Object.keys(newSessions).length > 0;
+  const resuming = suspended;
+  suspended = null;
+  if (saved) {
+    replaceDrafts(
+      pending
+        ? {
+            drafts: { ...saved.drafts, ...drafts },
+            newSessions: { ...saved.newSessions, ...newSessions },
+          }
+        : saved,
+      resuming,
+    );
+  }
+  if (pending || resuming) {
+    useComposerStore.setState({ storageWarning: save(useComposerStore.getState().drafts) });
+  }
 }
 
-/** Composer draft key of a project's New session draft (the session doesn't exist yet). */
-export const newSessionDraftKey = (projectId: string) => `${NEW_SESSION_PREFIX}${projectId}`;
+export interface NewSessionSubmission {
+  projectId: string;
+  epoch: number;
+  scope: DraftScope | null;
+  draft: Draft;
+  options: NewSessionDraft;
+}
 
-/**
- * What survives a reload: the text of New session drafts, so a task written before leaving is
- * still there. Attachments (pasted images can be megabytes of base64) and session drafts stay
- * in memory only.
- */
-export function persistedDrafts(drafts: Record<string, Draft>): Record<string, Draft> {
-  return Object.fromEntries(
-    Object.entries(drafts)
-      .filter(([key, d]) => key.startsWith(NEW_SESSION_PREFIX) && d.text.length > 0)
-      .map(([key, d]) => [key, { text: d.text, attachments: [] }]),
+export function captureNewSessionDraft(projectId: string): NewSessionSubmission {
+  return {
+    projectId,
+    epoch: getComposerDraftAuthEpoch(),
+    scope: useConnectionStore.getState().draftScope,
+    draft: getDraft(useComposerStore.getState(), newSessionDraftKey(projectId)),
+    options: getNewSessionDraft(useNewSessionStore.getState(), projectId),
+  };
+}
+
+export function completeNewSessionDraft(
+  submitted: NewSessionSubmission,
+  sessionId: string,
+  input?: UserInputInit,
+): boolean {
+  const { projectId, draft, options, scope } = submitted;
+  const key = newSessionDraftKey(projectId);
+  const held = scope ? suspended : null;
+  if (scope && held && !sameDraftScope(scope, held.scope)) return false;
+  const sessions = useNewSessionStore.getState();
+  if (input) {
+    if (held) held.firstMessages = { ...held.firstMessages, [sessionId]: input };
+    else sessions.setFirstMessage(sessionId, input);
+  }
+  const currentOptions = held
+    ? (held.newSessions[projectId] ?? emptyNewSessionDraft)
+    : getNewSessionDraft(sessions, projectId);
+  if (currentOptions !== options || getDraft(held ?? useComposerStore.getState(), key) !== draft) {
+    return false;
+  }
+  if (held) {
+    const { [projectId]: _sent, ...remaining } = held.newSessions;
+    held.newSessions = remaining;
+    updateSuspendedDraft(held, key, clearedDraft(draft));
+  } else {
+    useComposerStore.getState().clear(key);
+    sessions.reset(projectId);
+  }
+  return true;
+}
+
+export function clearDeliveredIssue(key: string, issue: StarterIssueDraftRef) {
+  const state = suspended ?? useComposerStore.getState();
+  const draft = getDraft(state, key);
+  if (draft.pmIssue !== issue) return;
+  if (suspended) updateSuspendedDraft(suspended, key, { ...draft, pmIssue: undefined });
+  else useComposerStore.getState().setPmIssue(key, undefined);
+}
+
+export function restoreFailedDraft(key: string, submitted: Draft): void {
+  const state = suspended ?? useComposerStore.getState();
+  const live = getDraft(state, key);
+  if (
+    live.pmIssue !== submitted.pmIssue ||
+    live.recipient?.id !== submitted.recipient?.id ||
+    live.recipient?.createdAt !== submitted.recipient?.createdAt
+  ) {
+    return;
+  }
+  const missing = submitted.attachments.filter(
+    (file) => !live.attachments.some((a) => a.id === file.id),
   );
+  const restored = {
+    ...live,
+    text: live.text || submitted.text,
+    attachments: missing.length ? [...live.attachments, ...missing] : live.attachments,
+  };
+  if (suspended) {
+    updateSuspendedDraft(suspended, key, restored);
+  } else {
+    const drafts = { ...state.drafts, [key]: restored };
+    useComposerStore.setState({ drafts, storageWarning: save(drafts) });
+  }
 }
 
-/** Composer drafts and per-session turn options (provider, model, effort, autonomy). */
-export const useComposerStore = create<ComposerState>()(
-  persist(
-    (set) => ({
-      drafts: readSessionDrafts(),
-      options: {},
-      focusToken: 0,
-      setText: (sessionId, text) => {
-        writeSessionDraft(sessionId, text);
-        set((s) => ({
-          drafts: { ...s.drafts, [sessionId]: { ...getDraft(s, sessionId), text } },
-        }));
-      },
-      addAttachments: (sessionId, items) =>
-        set((s) => {
-          const d = getDraft(s, sessionId);
-          return {
-            drafts: {
-              ...s.drafts,
-              [sessionId]: { ...d, attachments: [...d.attachments, ...items] },
-            },
-          };
-        }),
-      removeAttachment: (sessionId, id) =>
-        set((s) => {
-          const d = getDraft(s, sessionId);
-          return {
-            drafts: {
-              ...s.drafts,
-              [sessionId]: { ...d, attachments: d.attachments.filter((a) => a.id !== id) },
-            },
-          };
-        }),
-      clear: (sessionId) => {
-        writeSessionDraft(sessionId, "");
-        set((s) => ({ drafts: { ...s.drafts, [sessionId]: empty } }));
-      },
-      setOptions: (sessionId, options, fallback) =>
-        set((s) => ({
-          options: {
-            ...s.options,
-            [sessionId]: { ...(s.options[sessionId] ?? fallback), ...options },
-          },
-        })),
-      focus: () => set((s) => ({ focusToken: s.focusToken + 1 })),
-    }),
-    {
-      name: "codeden.composer",
-      partialize: (s) => ({ drafts: persistedDrafts(s.drafts) }),
-      merge: (persisted, current) => {
-        const saved = (persisted as Partial<ComposerState> | undefined) ?? {};
-        return {
-          ...current,
-          ...saved,
-          drafts: { ...readSessionDrafts(), ...(saved.drafts ?? {}) },
-        };
-      },
-    },
-  ),
-);
+export function draftActionAllowed(epoch: number): boolean {
+  const conn = useConnectionStore.getState();
+  return epoch === getComposerDraftAuthEpoch() && !draftsLocked(conn) && conn.hostMode === "normal";
+}
+
+clearLegacyComposerLocalStorage();
+
+useNewSessionStore.subscribe((next, prev) => {
+  if (restoring || next.drafts === prev.drafts) return;
+  useComposerStore.setState({ storageWarning: save(useComposerStore.getState().drafts) });
+});
+
+useConnectionStore.subscribe((next, prev) => {
+  if (next.auth === "unauthorized") {
+    if (prev.auth !== "unauthorized") purgePersistedComposerDrafts();
+    return;
+  }
+  const prior = prev.auth === "ok" ? prev.draftScope : null;
+  const scope = next.auth === "ok" ? next.draftScope : null;
+  if (prior === scope) return;
+  if (prior && !scope) {
+    suspended = {
+      scope: prior,
+      drafts: useComposerStore.getState().drafts,
+      options: useComposerStore.getState().options,
+      newSessions: useNewSessionStore.getState().drafts,
+      firstMessages: useNewSessionStore.getState().firstMessages,
+    };
+    replaceDrafts({ drafts: {}, newSessions: {} });
+  } else if (prior && scope) {
+    if (!sameDraftScope(prior, scope)) purgePersistedComposerDrafts();
+  } else if (scope) {
+    hydrateComposerDrafts();
+  }
+});

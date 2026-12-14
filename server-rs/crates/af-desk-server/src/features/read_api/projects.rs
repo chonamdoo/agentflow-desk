@@ -12,6 +12,7 @@ use hyper::Response;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use super::registry::Registry;
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -56,7 +57,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     if path == "/projects" {
         let q = parse_query_map(ctx.raw_query);
         let include_archived = q.get("archived").is_some_and(|v| v == "true");
-        let res = run_db(ctx.db, move |db| db.list_projects(include_archived)).await;
+        let res = run_db(ctx.db, move |db| {
+            Ok(Registry::load(db, include_archived)?.projects)
+        })
+        .await;
         return Some(match res {
             Ok(list) => json_response_opts(StatusCode::OK, &list, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, ctx),
@@ -77,7 +81,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
 
     match sub {
         None => {
-            let res = run_db(ctx.db, move |db| db.get_project(&id)).await;
+            let res = run_db(ctx.db, move |db| Registry::project(db, &id)).await;
             let proj = match res {
                 Ok(proj) => proj,
                 Err(err) => return Some(db_error_response(err, ctx)),
@@ -119,8 +123,15 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 .unwrap_or(50);
             let cursor = q.get("cursor").cloned();
             let res = run_db(ctx.db, move |db| {
-                let _ = db.get_project(&id)?;
-                db.archived_sessions_page(&id, limit, cursor.as_deref())
+                let registry = Registry::aliases(db)?;
+                let mut id = id;
+                registry.storage_id(&mut id);
+                db.get_project(&id)?;
+                let mut page = db.archived_sessions_page(&id, limit, cursor.as_deref())?;
+                for session in &mut page.sessions {
+                    registry.session(session);
+                }
+                Ok(page)
             })
             .await;
             Some(match res {
@@ -129,7 +140,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             })
         }
         Some("files") => {
-            let res = run_db(ctx.db, move |db| db.get_project(&id)).await;
+            let res = run_db(ctx.db, move |db| Registry::project(db, &id)).await;
             let project = match res {
                 Ok(p) => p,
                 Err(err) => return Some(db_error_response(err, ctx)),
@@ -147,7 +158,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             })
         }
         Some("checks") => {
-            let res = run_db(ctx.db, move |db| db.get_project(&id)).await;
+            let res = run_db(ctx.db, move |db| Registry::project(db, &id)).await;
             let project = match res {
                 Ok(p) => p,
                 Err(err) => return Some(db_error_response(err, ctx)),
@@ -161,7 +172,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             ))
         }
         Some("commands") => {
-            let res = run_db(ctx.db, move |db| db.get_project(&id)).await;
+            let res = run_db(ctx.db, move |db| Registry::project(db, &id)).await;
             let project = match res {
                 Ok(p) => p,
                 Err(err) => return Some(db_error_response(err, ctx)),
@@ -193,7 +204,7 @@ pub async fn handle_global_commands(ctx: &Batch1Context<'_>) -> Response<Full<By
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     let project_path = if let Some(pid) = project_id {
-        match run_db(ctx.db, move |db| db.get_project(&pid)).await {
+        match run_db(ctx.db, move |db| Registry::project(db, &pid)).await {
             Ok(project) => Some(PathBuf::from(project.path)),
             Err(err) => return db_error_response(err, ctx),
         }

@@ -1169,10 +1169,14 @@ class HomeProjectStarterDPhaseATest {
             }
         }
 
-        for (heightDp in listOf(740, 480)) {
+        for (heightDp in listOf(740, 480, 312, 740)) {
             viewportHeightDp = heightDp
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("home-starter-undo-banner").assertIsDisplayed()
+            composeRule.onNodeWithTag("home-starter-undo-button").assertIsDisplayed()
+            composeRule.onNodeWithTag("composer-input").assertIsDisplayed()
+            val viewport = composeRule.onNodeWithTag("home-idle-scroll").fetchSemanticsNode()
+            assertTrue(viewport.boundsInRoot.height >= with(composeRule.density) { 48.dp.toPx() })
             for (tag in listOf(
                 "home-starter-row-polish-writing",
                 "home-starter-row-organize-todos",

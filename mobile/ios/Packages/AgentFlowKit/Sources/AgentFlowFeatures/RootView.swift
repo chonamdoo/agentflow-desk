@@ -215,6 +215,14 @@ public struct RootView: View {
         .onChange(of: stores.connection.state.activeProfile?.scope) { _, _ in
             stores.syncSessionScope()
         }
+        .onChange(of: stores.connection.state.pairedGeneration) { _, _ in
+            stores.resetRoomConnection()
+        }
+        .onChange(of: stores.connection.state.activeProfile) { old, new in
+            if old?.id != new?.id || old?.baseURL != new?.baseURL || old?.environmentId != new?.environmentId {
+                stores.resetRoomConnection()
+            }
+        }
         .onChange(of: stores.connection.state.activeProfile?.id) { _, nextProfileId in
             stores.projects.send(.loaded([]))
             if nextProfileId != nil { stores.projects.send(.load) }
@@ -473,6 +481,9 @@ public struct RootView: View {
                     }
                     stores.bots.send(.selectBot(handoff.botId))
                     router.push(.botThread(botId: handoff.botId, botName: resolvedName, runId: matchedBot?.activeRunId))
+                },
+                onOpenConnection: {
+                    router.push(.settings)
                 }
             )
         case .botCatalog:
