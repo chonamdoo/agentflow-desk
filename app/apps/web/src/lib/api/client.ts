@@ -57,7 +57,6 @@ import type {
   RestoreInboxResponse,
   ReviewSessionRequest,
   ReviewSessionResponse,
-  TranscriptSearchRole,
   RuntimeResponse,
   Session,
   SessionDetail,
@@ -72,12 +71,15 @@ import type {
   SlashCommand,
   Snapshot,
   SpeechSummaryResponse,
+  StarterIssueRevalidationResponse,
+  StarterIssuesListResponse,
   StartSessionRequestInit,
   StartSessionResponse,
   StartSideChatRequest,
   StartSideChatResponse,
   ToolOutputResponse,
   TranscriptSearchResponse,
+  TranscriptSearchRole,
   UiServerMessage,
   UpdateProjectRequest,
   UpdateSessionRequest,
@@ -250,6 +252,14 @@ export interface CodeDenClient extends AfCompositionsApi {
       >,
     ): Promise<ExecutionDecision>;
     candidates(): Promise<{ provider: string; model: string; account: string }[]>;
+  };
+  starterIssues?: {
+    list(projectId: string, opts?: { limit?: number }): Promise<StarterIssuesListResponse>;
+    revalidate(
+      projectId: string,
+      issueNumber: number,
+      opts?: { repo?: string; forSend?: boolean },
+    ): Promise<StarterIssueRevalidationResponse>;
   };
   stopSession(sessionId: string): Promise<"pending" | undefined>;
   /**

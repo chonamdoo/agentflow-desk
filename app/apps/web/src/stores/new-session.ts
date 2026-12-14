@@ -16,7 +16,10 @@ export interface NewSessionDraft {
   starterIssue?: StarterIssueDraftRef | null;
 }
 
-export const emptyNewSessionDraft: NewSessionDraft = { choice: emptyChoice, workKey: "" };
+export const emptyNewSessionDraft: NewSessionDraft = {
+  choice: emptyChoice,
+  workKey: "",
+};
 
 interface NewSessionState {
   drafts: Record<string, NewSessionDraft>;

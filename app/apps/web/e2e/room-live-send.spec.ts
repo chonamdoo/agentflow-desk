@@ -413,13 +413,15 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
             await input.press("Enter");
             const retry = page.getByRole("button", { name: "같은 요청 다시 보내기" });
             await expect(retry).toBeEnabled();
+            expect(requests).toEqual([]);
             expect(existsSync(marker)).toBe(false);
             await page.context().setOffline(false);
             await page.reload();
             await expect(retry).toBeEnabled();
             await retry.click();
             await expect.poll(() => existsSync(marker)).toBe(true);
-            expect(requests[1]).toBe(requests[0]);
+            expect(requests).toHaveLength(1);
+            expect(JSON.parse(requests[0] ?? "").content).toBe("별도 전송");
             writeFileSync(`${marker}.release`, "ok");
             await expect.poll(async () => (await api(room)).state).toBe("COMPLETED");
             await expect(input).toHaveValue("");
@@ -427,7 +429,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
             await input.fill("별도 전송");
             await input.press("Enter");
             await expect.poll(() => readFileSync(marker, "utf8")).toBe("AB");
-            expect(JSON.parse(requests[2] ?? "").clientMessageId).not.toEqual(
+            expect(JSON.parse(requests[1] ?? "").clientMessageId).not.toEqual(
               JSON.parse(requests[0] ?? "").clientMessageId,
             );
             expect(

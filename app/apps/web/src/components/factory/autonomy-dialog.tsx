@@ -21,14 +21,16 @@ import {
 } from "@/components/ui/dialog";
 import { useClient } from "@/lib/api";
 import { factoryKeys, modeErrorText, useFactoryStatus, useVision } from "@/lib/factory";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { hasBudget, LimitsEditor, type TuningDraft, tuningDraft } from "./limits-editor";
-import { MODE_LABEL, MODES } from "./meta";
+import { MODES } from "./meta";
 
 export function ExperimentalBadge({ className }: { className?: string }) {
+  const { t } = useI18n();
   return (
     <span className={cn("chip px-1.5 py-px text-3xs font-normal text-fg3", className)}>
-      experimental
+      {t("project.modeExperimental")}
     </span>
   );
 }
@@ -61,6 +63,8 @@ export function AutonomyDialog({
   initialMode?: AutonomyMode;
 }) {
   const client = useClient();
+  const { t } = useI18n();
+  const modeName = (value: AutonomyMode) => t(`project.mode.${value}`);
   const queryClient = useQueryClient();
   const vision = useVision(project.id);
   const [mode, setMode] = useState<AutonomyMode>(initialMode ?? project.autonomyMode);
@@ -94,44 +98,45 @@ export function AutonomyDialog({
       }),
     onSuccess: (res) => {
       toast.success(
-        same ? "Settings saved" : `${project.name} is now a ${MODE_LABEL[res.mode].toLowerCase()}`,
+        same
+          ? t("project.modeSaved")
+          : t("project.modeChanged", { project: project.name, mode: modeName(res.mode) }),
       );
       void queryClient.invalidateQueries({ queryKey: factoryKeys.all });
       onOpenChange(false);
     },
-    onError: (e) => toast.error("Couldn't change the mode", { description: modeErrorText(e) }),
+    onError: (e) => toast.error(t("project.modeFailed"), { description: modeErrorText(e) }),
   });
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
-          <DialogTitle>Autonomy mode</DialogTitle>
+          <DialogTitle>{t("project.modeTitle")}</DialogTitle>
           <DialogDescription>
-            How much {project.name} runs on its own. Climb one step at a time; protected areas
-            always come back to you.
+            {t("project.modeDescription", { project: project.name })}
           </DialogDescription>
         </DialogHeader>
         <div className="grid gap-2 sm:grid-cols-2" data-testid="autonomy-modes">
-          {MODES.map((m) => (
+          {MODES.map((id) => (
             <button
-              key={m.id}
               type="button"
-              aria-pressed={mode === m.id}
-              onClick={() => setMode(m.id)}
+              key={id}
+              aria-pressed={mode === id}
+              onClick={() => setMode(id)}
               className="pick flex flex-col gap-1 p-3 transition-colors"
             >
               <span className="flex items-center gap-2 text-[13px] font-medium">
-                {m.label}
-                {m.experimental && <ExperimentalBadge />}
-                {project.autonomyMode === m.id && (
-                  <span className="ml-auto text-3xs font-normal text-fg4">Current</span>
+                {modeName(id)}
+                {isFactoryMode(id) && <ExperimentalBadge />}
+                {project.autonomyMode === id && (
+                  <span className="ml-auto text-3xs font-normal text-fg4">
+                    {t("project.modeCurrent")}
+                  </span>
                 )}
               </span>
-              <span className="text-2xs leading-relaxed text-fg3">{m.summary}</span>
-              <span className="mt-1 text-3xs text-fg4">
-                Finds work: {m.finds} · Merges: {m.merges}
-              </span>
+              <span className="text-2xs leading-relaxed text-fg3">{t(`project.modeSummary.${id}`)}</span>
+              <span className="mt-1 text-3xs text-fg4">{t(`project.modeRoles.${id}`)}</span>
             </button>
           ))}
         </div>
@@ -139,22 +144,22 @@ export function AutonomyDialog({
           <div className="space-y-4 rounded-xl border border-border bg-surface p-4">
             <div>
               <p className="text-[13px] font-medium">
-                Before {MODE_LABEL[mode].toLowerCase()} can run
+                {t("project.modeBefore", { mode: modeName(mode) })}
               </p>
               <ul className="mt-2 space-y-1.5" data-testid="mode-requirements">
                 <Requirement ok={github}>
-                  A GitHub project{" "}
+                  {t("project.modeGitHub")}{" "}
                   <span className="text-muted-foreground">
                     {project.kind === "github"
                       ? `(${project.github.owner}/${project.github.repo})`
-                      : "— this folder has no GitHub remote, so there are no issues or PRs to merge"}
+                      : t("project.modeNoRemote")}
                   </span>
                   {project.kind !== "github" && (
                     <CheckRemoteButton projectId={project.id} layout="inline" className="mt-1.5" />
                   )}
                 </Requirement>
                 <Requirement ok={visionOk}>
-                  A vision file{" "}
+                  {t("project.modeVision")}{" "}
                   <code className="font-mono text-3xs text-muted-foreground">
                     {project.visionPath}
                   </code>{" "}
@@ -164,19 +169,16 @@ export function AutonomyDialog({
                       params={{ projectId: project.id }}
                       className="text-primary hover:underline"
                     >
-                      Write the vision →
+                      {t("project.modeWriteVision")}
                     </Link>
                   )}
                 </Requirement>
                 <Requirement ok={budgetOk}>
-                  A daily budget <span className="text-muted-foreground">(set below)</span>
+                  {t("project.modeBudget")}
                 </Requirement>
               </ul>
               <p className="mt-3 text-3xs leading-relaxed text-muted-foreground">
-                Issues are classified as a bug, a feature or a docs change and each runs its own
-                pipeline: reproduce, fix and review a bug; analyze, implement and review a feature;
-                change the docs. Every pull request carries its test results, and screenshots for UI
-                changes.
+                {t("project.modePipeline")}
               </p>
             </div>
             <LimitsEditor
@@ -191,20 +193,19 @@ export function AutonomyDialog({
         )}
         {!factory && isFactoryMode(project.autonomyMode) && (
           <p className="text-2xs text-muted-foreground">
-            Leaving the {MODE_LABEL[project.autonomyMode].toLowerCase()} stops the factory loop; its
-            open pull requests stay open for you.
+            {t("project.modeLeaving", { mode: modeName(project.autonomyMode) })}
           </p>
         )}
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            Cancel
+            {t("project.modeCancel")}
           </Button>
           <Button
             variant="action"
             disabled={!ready || save.isPending || (same && !factory)}
             onClick={() => save.mutate()}
           >
-            {same ? "Save settings" : `Switch to ${MODE_LABEL[mode]}`}
+            {same ? t("project.modeSave") : t("project.modeSwitch", { mode: modeName(mode) })}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -214,17 +215,19 @@ export function AutonomyDialog({
 
 /** The project's mode as a button that opens the autonomy dialog. */
 export function AutonomyModeButton({ project }: { project: Project }) {
+  const { t } = useI18n();
+  const mode = t(`project.mode.${project.autonomyMode}`);
   const [open, setOpen] = useState(false);
   return (
     <>
       <button
         type="button"
         onClick={() => setOpen(true)}
-        className="flex items-center gap-1 rounded-full border border-border px-1.5 py-px hover:border-primary/40 hover:text-foreground pointer-coarse:min-h-10 pointer-coarse:px-3"
-        aria-label={`Autonomy mode: ${MODE_LABEL[project.autonomyMode]}`}
+        className="flex shrink-0 items-center gap-1 rounded-full border border-border px-1.5 py-px hover:border-primary/40 hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:px-3"
+        aria-label={t("project.autonomyMode", { mode })}
         data-testid="autonomy-mode-button"
       >
-        {MODE_LABEL[project.autonomyMode]}
+        {mode}
         {isFactoryMode(project.autonomyMode) && <span className="text-primary">· exp</span>}
         <ChevronDown className="size-3 opacity-60" />
       </button>
