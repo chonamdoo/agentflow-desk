@@ -4,8 +4,7 @@ use std::path::{Path, PathBuf};
 
 use af_desk_db::write::now_iso;
 use af_desk_db::{
-    ProjectionReader, is_provider_disabled, is_setup_completed, read_disabled_providers,
-    read_settings_json,
+    is_provider_disabled, is_setup_completed, read_disabled_providers, read_settings_json,
 };
 use af_protocol::policy::normalize_provider_key;
 use af_protocol::review_policy::{
@@ -29,6 +28,7 @@ use super::cli::{
     AfCallKind, AfInvokeOptions, AfInvokeResult, invoke_af_with_options,
     invoke_af_with_options_and_stdin,
 };
+use super::compositions::resolve_project_root;
 use super::review_policy_bridge::{
     build_review_support_catalog, is_extended_policy_request, map_af_write_failure,
     parse_extended_policy_request, parse_legacy_config_request,
@@ -126,14 +126,24 @@ pub async fn collect_start_preflight_for_ctx(ctx: &Batch2Context<'_>) -> Option<
     if project_arg.is_empty() {
         return None;
     }
-    let project_root = match resolve_review_project_root(project_arg, ctx).await {
-        Ok((_, root)) => root,
-        Err(_) => {
-            let canon = fs::canonicalize(PathBuf::from(project_arg)).ok()?;
-            canon.is_dir().then_some(canon)?
+    let (id, root) = resolve_start_project(project_arg, ctx).await.ok()?;
+    collect_start_preflight(&root, &id, ctx).await
+}
+
+pub(super) async fn resolve_start_project(
+    project: &str,
+    ctx: &Batch2Context<'_>,
+) -> Result<(String, PathBuf), Response<Full<Bytes>>> {
+    match resolve_project_root(project, ctx).await {
+        Err(resp)
+            if resp.status() == StatusCode::NOT_FOUND
+                || resp.status() == StatusCode::BAD_REQUEST =>
+        {
+            let root = fs::canonicalize(project).map_err(|_| resp)?;
+            Ok((project.to_string(), root))
         }
-    };
-    collect_start_preflight(&project_root, project_arg, ctx).await
+        result => result,
+    }
 }
 
 pub async fn attach_start_preflight_value(preflight: Value, resp: &mut Response<Full<Bytes>>) {
@@ -204,7 +214,7 @@ async fn handle_status(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         .map(String::as_str)
         .unwrap_or("");
     let refresh = matches!(q.get("refresh").map(String::as_str), Some("1" | "true"));
-    let (project_id, project_root) = match resolve_review_project_root(raw_project_id, ctx).await {
+    let (project_id, project_root) = match resolve_project_root(raw_project_id, ctx).await {
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
@@ -223,7 +233,7 @@ async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
         .or_else(|| body.get("project"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let (project_id, project_root) = match resolve_review_project_root(raw_project_id, ctx).await {
+    let (project_id, project_root) = match resolve_project_root(raw_project_id, ctx).await {
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
@@ -444,7 +454,7 @@ async fn handle_set_floor(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         Err(err) => return review_policy_error_response(&err, ctx),
     };
 
-    let (project_id, project_root) = match resolve_review_project_root(raw_project_id, ctx).await {
+    let (project_id, project_root) = match resolve_project_root(raw_project_id, ctx).await {
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
@@ -1050,68 +1060,6 @@ pub fn merge_start_preflight_into_payload(payload: &mut Value, preflight: Option
     if let (Some(obj), Some(pf)) = (payload.as_object_mut(), preflight) {
         obj.insert("reviewPreflight".to_string(), pf);
     }
-}
-
-async fn resolve_review_project_root(
-    raw_project_id: &str,
-    ctx: &Batch2Context<'_>,
-) -> Result<(String, PathBuf), Response<Full<Bytes>>> {
-    let project_id = raw_project_id.trim().to_string();
-    let bytes = project_id.as_bytes();
-    let valid_id = !bytes.is_empty()
-        && bytes.len() <= 128
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
-    if !valid_id {
-        return Err(review_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Valid project ID is required",
-            ctx,
-        ));
-    }
-    let pid = project_id.clone();
-    let db_path = run_db(ctx.db, move |db| {
-        if let Ok(proj) = db.get_project(&pid) {
-            return Ok(Some(proj.path));
-        }
-        if let Ok(projects) = db.list_projects(false)
-            && let Some(found) = projects
-                .into_iter()
-                .find(|p| p.matches_slug(&pid) || p.id == pid)
-        {
-            return Ok(Some(found.path));
-        }
-        Ok(None)
-    })
-    .await
-    .ok()
-    .flatten();
-    let candidate = db_path.or_else(|| {
-        let reader = ProjectionReader::for_data_dir(ctx.data_dir);
-        let conn = reader.open_readonly()?;
-        conn.query_row(
-            "SELECT path FROM projects WHERE id = ?1 LIMIT 1",
-            [&project_id],
-            |r| r.get::<_, String>(0),
-        )
-        .ok()
-    });
-    let not_found =
-        |msg: String| review_error(StatusCode::NOT_FOUND, "project_not_found", &msg, ctx);
-    let Some(raw_path) = candidate else {
-        return Err(not_found(format!("Project not found: {project_id}")));
-    };
-    let canon = fs::canonicalize(&raw_path)
-        .map_err(|_| not_found(format!("Project directory does not exist: {raw_path}")))?;
-    if !canon.is_dir() {
-        return Err(not_found(format!(
-            "Project directory does not exist: {raw_path}"
-        )));
-    }
-    Ok((project_id, canon))
 }
 
 fn read_kit_from_disk(project_root: &Path) -> Option<Value> {

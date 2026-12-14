@@ -7,8 +7,14 @@ use sha2::{Digest, Sha256};
 pub(crate) const PROJECT_SLUG_LIMIT: usize = 40;
 const LEGACY_SLUG_PREFIX: &str = "p--";
 
-fn wire_slug(slug: &str) -> std::borrow::Cow<'_, str> {
-    if slug.len() <= PROJECT_SLUG_LIMIT {
+pub(crate) fn wire_slug(slug: &str) -> std::borrow::Cow<'_, str> {
+    if !slug.is_empty()
+        && slug.len() <= PROJECT_SLUG_LIMIT
+        && !slug.starts_with('-')
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
         return slug.into();
     }
     let hash = format!("{:x}", Sha256::digest(slug.as_bytes()));
@@ -31,8 +37,19 @@ impl ProjectRecord {
         self.slug == slug || (Self::is_slug_alias(slug) && wire_slug(&self.slug) == slug)
     }
 
+    pub fn matches_normalized_target(&self, target: &str) -> bool {
+        !target.is_empty()
+            && (self.name.trim().to_lowercase() == target
+                || self.slug.trim().to_lowercase() == target
+                || self.matches_slug(target))
+    }
+
     pub(crate) fn is_slug_alias(slug: &str) -> bool {
-        slug.len() == PROJECT_SLUG_LIMIT && slug.starts_with(LEGACY_SLUG_PREFIX)
+        slug.len() == PROJECT_SLUG_LIMIT
+            && slug.strip_prefix(LEGACY_SLUG_PREFIX).is_some_and(|hash| {
+                hash.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
     }
 }
 
@@ -776,6 +793,16 @@ pub struct SessionLatestUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slug_alias_requires_exactly_37_lowercase_hex_digits() {
+        let prefix = format!("p--{}", "a".repeat(36));
+        assert!(ProjectRecord::is_slug_alias(&format!("{prefix}0")));
+        assert!(ProjectRecord::is_slug_alias(&format!("{prefix}f")));
+        for suffix in ["", "00", "F", "g", "-"] {
+            assert!(!ProjectRecord::is_slug_alias(&format!("{prefix}{suffix}")));
+        }
+    }
 
     fn stub_session(id: &str, af_run: Option<&str>, af_run_compat: Option<&str>) -> SessionRecord {
         SessionRecord {

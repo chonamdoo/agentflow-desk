@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use af_desk_db::write::sha256_lower_hex;
-use af_desk_db::{ProjectionReader, read_settings_json};
+use af_desk_db::{DbError, ProjectionReader, read_settings_json};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -516,7 +516,7 @@ fn comp_error(
     json_error_opts(status, code, message, ctx.csp_host, ctx.skip_csp)
 }
 
-async fn resolve_project_root(
+pub(super) async fn resolve_project_root(
     raw_project_id: &str,
     ctx: &Batch2Context<'_>,
 ) -> Result<(String, PathBuf), Response<Full<Bytes>>> {
@@ -529,62 +529,71 @@ async fn resolve_project_root(
             ctx,
         ));
     }
-    let pid = project_id.clone();
-    let db_path = run_db(ctx.db, move |db| {
-        if let Ok(proj) = db.get_project(&pid) {
-            return Ok(Some(proj.path));
+    let reader = ProjectionReader::for_data_dir(ctx.data_dir);
+    run_db(ctx.db, move |db| {
+        let ambiguous = || DbError::Conflict {
+            code: "ambiguous_project",
+            message: format!("Multiple projects match: {project_id}"),
+        };
+        let mut matches = db.list_projects(true)?.into_iter().filter(|p| {
+            p.id == project_id || (p.archived_at.is_none() && p.matches_slug(&project_id))
+        });
+        let desk = matches.next();
+        if matches.next().is_some() {
+            return Err(ambiguous());
         }
-        if let Ok(projects) = db.list_projects(false)
-            && let Some(found) = projects
-                .into_iter()
-                .find(|p| p.matches_slug(&pid) || p.id == pid)
+        let desk_path = desk.as_ref().map(|p| p.path.as_str());
+        let desk_id = desk.as_ref().map(|p| p.id.as_str());
+        let canon = desk_path.and_then(|path| fs::canonicalize(path).ok());
+        let mut target = None;
+        if let Some(conn) = reader.open_readonly()
+            && let Ok(mut stmt) = conn.prepare(
+                "SELECT id, path FROM projects
+                 WHERE id IN (?1, ?2) OR path IN (?3, ?4) LIMIT 2",
+            )
         {
-            return Ok(Some(found.path));
+            let mut rows = stmt.query((
+                &project_id,
+                desk_id,
+                desk_path,
+                canon.as_deref().and_then(Path::to_str),
+            ))?;
+            if let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let path: String = row.get(1)?;
+                if rows.next()?.is_some()
+                    || (desk_path.is_some()
+                        && desk_path != Some(path.as_str())
+                        && fs::canonicalize(&path).ok() != canon)
+                {
+                    return Err(ambiguous());
+                }
+                target = Some((id, path));
+            }
         }
-        Ok(None)
+        let (id, path) = target
+            .or_else(|| desk.map(|p| (p.id, p.path)))
+            .ok_or_else(|| DbError::NotFound {
+                code: "project_not_found",
+                message: format!("Project not found: {project_id}"),
+            })?;
+        let root = canon
+            .or_else(|| fs::canonicalize(&path).ok())
+            .filter(|root| root.is_dir())
+            .ok_or_else(|| DbError::NotFound {
+                code: "project_not_found",
+                message: format!("Project directory does not exist: {path}"),
+            })?;
+        if !is_valid_project_id(&id) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_request",
+                message: "Valid project ID is required".to_string(),
+            });
+        }
+        Ok((id, root))
     })
     .await
-    .ok()
-    .flatten();
-
-    let candidate = db_path.or_else(|| {
-        let reader = ProjectionReader::for_data_dir(ctx.data_dir);
-        let conn = reader.open_readonly()?;
-        conn.query_row(
-            "SELECT path FROM projects WHERE id = ?1 LIMIT 1",
-            [&project_id],
-            |r| r.get::<_, String>(0),
-        )
-        .ok()
-    });
-
-    let Some(raw_path) = candidate else {
-        return Err(comp_error(
-            StatusCode::NOT_FOUND,
-            "project_not_found",
-            &format!("Project not found: {project_id}"),
-            ctx,
-        ));
-    };
-
-    let Ok(canon) = fs::canonicalize(&raw_path) else {
-        return Err(comp_error(
-            StatusCode::NOT_FOUND,
-            "project_not_found",
-            &format!("Project directory does not exist: {raw_path}"),
-            ctx,
-        ));
-    };
-    if !canon.is_dir() {
-        return Err(comp_error(
-            StatusCode::NOT_FOUND,
-            "project_not_found",
-            &format!("Project directory does not exist: {raw_path}"),
-            ctx,
-        ));
-    }
-
-    Ok((project_id, canon))
+    .map_err(|err| crate::routes_batch1::db_error_response(err, &ctx.as_batch1()))
 }
 
 fn read_kit_from_disk(project_root: &Path) -> Option<Value> {

@@ -692,7 +692,10 @@ impl DeskDb {
             let sql = format!(
                 "{PROJECT_SELECT} WHERE archived_at IS NULL \
                  AND (lower(trim(name)) = ?1 OR lower(trim(slug)) = ?1 \
-                      OR (?2 AND length(slug) > {})) ORDER BY id ASC",
+                      OR slug GLOB '*[^a-z0-9-]*' OR instr(slug, char(0)) > 0 \
+                      OR (?2 AND (length(CAST(slug AS BLOB)) > {} \
+                          OR slug NOT GLOB '[a-z0-9]*'))) \
+                 ORDER BY id ASC",
                 crate::models::PROJECT_SLUG_LIMIT
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -701,10 +704,7 @@ impl DeskDb {
             let mut out = Vec::new();
             for row in rows {
                 let project = row?;
-                if !alias
-                    || project.matches_slug(&needle)
-                    || project.name.trim().to_lowercase() == needle
-                {
+                if project.matches_normalized_target(&needle) {
                     out.push(project);
                 }
             }
