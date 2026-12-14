@@ -15,15 +15,26 @@ const env = (name: string) => {
   return value;
 };
 
-async function api<T>(page: Page, method: string, path: string, body?: unknown): Promise<T> {
-  const res = await page.request.fetch(`${env("CODEDEN_E2E_URL")}/api${path}`, {
+async function apiAt<T>(
+  page: Page,
+  baseUrl: string,
+  token: string,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  const res = await page.request.fetch(`${baseUrl}/api${path}`, {
     method,
-    headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
+    headers: { authorization: `Bearer ${token}` },
     data: body,
   });
   const json = (await res.json().catch(() => null)) as T;
   expect(res.status(), `${method} ${path}: ${JSON.stringify(json)}`).toBeLessThan(300);
   return json;
+}
+
+async function api<T>(page: Page, method: string, path: string, body?: unknown): Promise<T> {
+  return apiAt<T>(page, env("CODEDEN_E2E_URL"), env("CODEDEN_E2E_TOKEN"), method, path, body);
 }
 
 /** The demo repo's project (created by an earlier spec, or here). */
@@ -51,82 +62,206 @@ async function automationFor(page: Page, project: string, templateId: string): P
 async function setupAutomations(page: Page) {
   await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
   await api(page, "POST", "/setup/complete", {});
-  await api(page, "PATCH", "/settings", { automations: { enabled: true } });
+  await api(page, "PATCH", "/settings", {
+    appearance: { language: "en" },
+    automations: { enabled: true },
+  });
 }
 
-test("a template added on a project runs now on the Fake provider and shows in history", async ({
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+test("a template added on a project runs now on a supported provider stub and shows in history", async ({
   page,
-}) => {
-  await setupAutomations(page);
-  const project = await projectId(page);
-  const base = env("CODEDEN_E2E_URL");
-
-  await test.step("add the refactor sweep from the templates gallery, enabled", async () => {
-    await page.goto(`${base}/projects/${project}/automations?tab=templates`);
-    const card = page.locator('[data-template="refactor-sweep"]');
-    await expect(card).toBeVisible();
-    await card.getByRole("button", { name: "Add and enable" }).click();
-    await expect(card.getByText("In this project")).toBeVisible();
+}, testInfo) => {
+  const calls = testInfo.outputPath("m3-provider-calls.txt");
+  writeFileSync(calls, "");
+  const server = await startE2eServer({
+    legacyFixture: true,
+    env: (base, baseEnv) => {
+      const bin = join(base, "m3-provider-stub");
+      writeFileSync(
+        bin,
+        `#!/bin/sh
+printf 'ARGS:%s\\n' "$*" >> '${calls.replaceAll("'", "'\\''")}'
+while [ "$#" -gt 0 ] && [ "$1" != exec ]; do shift; done
+if [ "$#" -gt 0 ]; then
+  model=""
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "-m" ] || [ "$1" = "--model" ]; then
+      model="$2"
+      break
+    fi
+    shift
+  done
+  printf 'EXEC:%s:%s\\n' "$PWD" "$model" >> '${calls.replaceAll("'", "'\\''")}'
+  printf '%s\\n' '{"type":"thread.started","thread_id":"m3-stub-'"$$"'"}' '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"confirmed-automation-'"$model"'"}}' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+fi
+`,
+        { mode: 0o755 },
+      );
+      return { ...baseEnv, AFDESK_TEST_PROVIDER_BIN: bin };
+    },
   });
 
-  await test.step("the automations list shows it on, with a human schedule", async () => {
-    await page.getByRole("tab", { name: "Automations" }).click();
-    const row = page.getByTestId("automation-row").filter({ hasText: "Refactor sweep" });
-    await expect(row).toBeVisible();
-    await expect(row.getByRole("switch", { name: "Enable Refactor sweep" })).toBeChecked();
-    await expect(row).toContainText("Monthly on the 1st and 15th at 04:00");
-    await row.getByRole("link", { name: "Refactor sweep" }).click();
-  });
+  try {
+    const base = server.url;
+    const req = <T>(method: string, path: string, body?: unknown) =>
+      apiAt<T>(page, base, server.token, method, path, body);
 
-  await test.step("pick the Fake provider and a manual trigger in the editor, then save", async () => {
-    const editor = page.getByTestId("automation-editor");
-    await expect(editor.getByTestId("cron-preview")).toContainText("Next:");
-    await editor.getByRole("button", { name: /Only when I run it/, pressed: false }).click();
-    await editor.getByRole("button", { name: /^Provider and model/ }).click();
-    const picker = page.getByTestId("model-picker");
-    await picker.getByRole("button", { name: /^Fake/ }).click();
-    // The Fake model has no effort levels, so picking it closes the picker.
-    await picker.getByRole("option", { name: /^Fake 1/ }).click();
-    await expect(picker).toBeHidden();
-    await expect(editor.getByRole("button", { name: /^Provider and model/ })).toContainText(
-      /Fake/i,
-    );
-    await page.getByRole("button", { name: "Save" }).click();
-    await expect(page.getByText("Automation saved")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
-  });
+    await page.goto(server.launchUrl);
+    await req("POST", "/setup/complete", {});
+    await req("PATCH", "/settings", {
+      appearance: { language: "en" },
+      automations: { enabled: true },
+    });
 
-  await test.step("run now: the run appears in history linked to its session", async () => {
-    const schedule = page.getByTestId("schedule-card");
-    await schedule.getByRole("button", { name: "Run now" }).click();
-    await expect(page.getByText("Run started")).toBeVisible();
-    const run = page.getByTestId("run-row").first();
-    await expect(run).toBeVisible();
-    const link = run.getByTestId("run-session-link");
-    await expect(link).toBeVisible();
-    await expect(run).toHaveAttribute("data-status", /running|completed/);
-    await link.click();
-    await expect(page).toHaveURL(/\/sessions\//);
-    await expect(page.getByText(/^Echo: /).first()).toBeVisible({ timeout: 30_000 });
-  });
+    const created = await req<{ project: { id: string } }>("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const project = created.project.id;
 
-  await test.step("the run completes when its session goes idle", async () => {
-    await page.goto(`${base}/projects/${project}/automations?tab=runs`);
-    const run = page.getByTestId("run-row").filter({ hasText: "Refactor sweep" }).first();
-    await expect(run).toHaveAttribute("data-status", "completed", { timeout: 30_000 });
-  });
+    const snap = await req<{
+      runner: {
+        providers: Array<{
+          id: string;
+          displayName: string;
+          models: Array<{ id: string; label: string }>;
+        }>;
+      };
+    }>("GET", "/snapshot");
+    const codex = snap.runner.providers.find((p) => p.id === "codex");
+    const targetModel = codex?.models[0];
+    if (!codex || !targetModel) {
+      throw new Error("codex provider with models is required for m3 E2E");
+    }
+    await req("PATCH", "/settings", {
+      providers: {
+        allowlist: [{ provider: "codex", model: targetModel.id, account: "default" }],
+      },
+    });
+
+    await test.step("add the refactor sweep from the templates gallery, enabled", async () => {
+      await page.goto(`${base}/projects/${project}/automations?tab=templates`);
+      const card = page.locator('[data-template="refactor-sweep"]');
+      await expect(card).toBeVisible();
+      await card.getByRole("button", { name: "Add and enable" }).click();
+      await expect(card.getByText("In this project")).toBeVisible();
+    });
+
+    await test.step("the automations list shows it on, with a human schedule", async () => {
+      await page.getByRole("tab", { name: "Automations" }).click();
+      const row = page.getByTestId("automation-row").filter({ hasText: "Refactor sweep" });
+      await expect(row).toBeVisible();
+      await expect(row.getByRole("switch", { name: "Enable Refactor sweep" })).toBeChecked();
+      await expect(row).toContainText("Every Saturday at 03:00");
+      await row.getByRole("link", { name: "Refactor sweep" }).click();
+    });
+
+    await test.step("pick a supported provider and model via model-picker and a manual trigger, then save", async () => {
+      const editor = page.getByTestId("automation-editor");
+      await expect(editor.getByTestId("cron-preview")).toContainText("Next:");
+      await editor.getByRole("button", { name: /Only when I run it/, pressed: false }).click();
+      const pickerTrigger = editor.getByRole("button", { name: /^Provider and model/ });
+      await pickerTrigger.click();
+      const picker = page.getByTestId("model-picker");
+      await expect(picker).toBeVisible();
+      await picker
+        .getByRole("button", { name: new RegExp(`^${escapeRegex(codex.displayName)}`, "i") })
+        .click();
+      await picker
+        .getByRole("option", { name: new RegExp(escapeRegex(targetModel.label)) })
+        .first()
+        .click();
+      if (await picker.isVisible()) {
+        await page.keyboard.press("Escape");
+      }
+      await expect(picker).toBeHidden();
+      await expect(pickerTrigger).toContainText(
+        new RegExp(`${escapeRegex(codex.displayName)}|${escapeRegex(targetModel.label)}`, "i"),
+      );
+      await page.getByRole("button", { name: "Save" }).click();
+      await expect(page.getByText("Automation saved")).toBeVisible();
+      await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
+    });
+
+    await test.step("run now: the isolated stub executes and the run links to its session", async () => {
+      const schedule = page.getByTestId("schedule-card");
+      const runRespPromise = page.waitForResponse(
+        (res) =>
+          res.request().method() === "POST" &&
+          /\/api\/automations\/[^/]+\/run$/.test(new URL(res.url()).pathname),
+      );
+      await schedule.getByRole("button", { name: "Run now" }).click();
+      const runResp = await runRespPromise;
+      const runBody = await runResp.text();
+      expect(runResp.status(), `POST /automations/:id/run body=${runBody}`).toBe(200);
+      await expect(page.getByText("Run started")).toBeVisible();
+      const run = page.getByTestId("run-row").first();
+      await expect(run).toBeVisible();
+      const link = run.getByTestId("run-session-link");
+      await expect(link).toBeVisible();
+      await expect(run).toHaveAttribute("data-status", /running|completed/);
+      await link.click();
+      await expect(page).toHaveURL(/\/sessions\/[^/]+$/);
+      const sessionId = new URL(page.url()).pathname.split("/").at(-1);
+      expect(sessionId).toBeTruthy();
+      const detail = await req<{ session: { provider: string; model: string | null } }>(
+        "GET",
+        `/sessions/${sessionId}`,
+      );
+      expect(detail.session).toMatchObject({
+        provider: "codex",
+        model: targetModel.id,
+      });
+      await expect.poll(() => readFileSync(calls, "utf8"), { timeout: 15_000 }).toContain(`EXEC:`);
+      await expect.poll(() => readFileSync(calls, "utf8")).toContain(targetModel.id);
+      const afterCalls = await req<{
+        session: { status: string; provider: string; model: string | null };
+        turns: Array<{ status: string; error?: unknown }>;
+        items: Array<{ item: { kind: string; text?: string } }>;
+      }>("GET", `/sessions/${sessionId}`);
+      expect(
+        JSON.stringify(afterCalls.items),
+        `calls=${readFileSync(calls, "utf8")} session=${JSON.stringify(afterCalls.session)} turns=${JSON.stringify(afterCalls.turns)}`,
+      ).toContain(`confirmed-automation-${targetModel.id}`);
+      await expect(
+        page.getByText(`confirmed-automation-${targetModel.id}`, { exact: true }).first(),
+      ).toBeVisible({ timeout: 15_000 });
+    });
+
+    await test.step("the run completes when its session goes idle", async () => {
+      await page.goto(`${base}/projects/${project}/automations?tab=runs`);
+      const run = page.getByTestId("run-row").filter({ hasText: "Refactor sweep" }).first();
+      await expect(run).toHaveAttribute("data-status", "completed", { timeout: 30_000 });
+    });
+  } finally {
+    await server.stop();
+  }
 });
 
 test("skip the next scheduled run from Now / Next, and see PM skips live", async ({ page }) => {
   await setupAutomations(page);
   const project = await projectId(page);
+  const base = env("CODEDEN_E2E_URL");
+
+  await test.step("enable the starter set from the templates gallery with local suitability", async () => {
+    await page.goto(`${base}/projects/${project}/automations?tab=templates`);
+    await page.getByRole("button", { name: "Enable starter set" }).click();
+    await expect(page.getByText(/Starter set on: \d+ automations/)).toBeVisible();
+  });
+
+  const list = await api<{ automations: Item[] }>(page, "GET", `/automations?projectId=${project}`);
+  expect(list.automations.some((i) => i.automation.templateId === "issue-triage")).toBe(false);
   const audit = await automationFor(page, project, "security-audit");
   const deps = await automationFor(page, project, "dependency-updates");
   for (const item of [audit, deps]) {
     await api(page, "POST", `/automations/${item.automation.id}/enable`, {});
   }
 
-  await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}`);
+  await page.goto(`${base}/projects/${project}`);
+  await page.getByTestId("project-tab-work").click();
   const next = page.getByTestId("next-runs");
 
   await test.step("the upcoming runs come from the scheduler", async () => {
