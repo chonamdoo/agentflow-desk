@@ -37,11 +37,31 @@ function formatBadgeCount(count: number): string {
   return count > 99 ? "99+" : String(count);
 }
 
-function splitFilePath(path: string): { name: string; dir: string } {
-  const normalized = path.replace(/\\/g, "/");
-  const idx = normalized.lastIndexOf("/");
-  if (idx === -1) return { name: normalized, dir: "" };
-  return { name: normalized.slice(idx + 1), dir: normalized.slice(0, idx) };
+function splitFilePath(path: string): {
+  name: string;
+  dir: string;
+  isDir: boolean;
+  normalizedPath: string;
+} {
+  const normalized = path.replace(/\\/g, "/").trim();
+  const isDir = normalized.endsWith("/");
+  const trimmed = normalized.replace(/\/+$/, "");
+  const idx = trimmed.lastIndexOf("/");
+  if (idx === -1) {
+    return {
+      name: isDir ? `${trimmed}/` : trimmed,
+      dir: "",
+      isDir,
+      normalizedPath: trimmed,
+    };
+  }
+  const base = trimmed.slice(idx + 1);
+  return {
+    name: isDir ? `${base}/` : base,
+    dir: trimmed.slice(0, idx),
+    isDir,
+    normalizedPath: trimmed,
+  };
 }
 
 function gitChangeMeta(rawStatus: string): {
@@ -119,6 +139,7 @@ function TreeNode({
   node,
   depth,
   selected,
+  revealedDir,
   dirtyDirs,
   gitMetaByPath,
   forceExpand,
@@ -127,6 +148,7 @@ function TreeNode({
   node: FileNode;
   depth: number;
   selected: string | null;
+  revealedDir: string | null;
   dirtyDirs: Set<string>;
   gitMetaByPath: Map<string, { letter: GitChangeLetter; colorClass: string }>;
   forceExpand: boolean;
@@ -152,10 +174,15 @@ function TreeNode({
   }, [forceExpand, isDir]);
 
   useEffect(() => {
-    if (!isDir || !selected) return;
+    if (!isDir) return;
     const prefix = `${node.path}/`;
-    if (selected.startsWith(prefix)) setOpen(true);
-  }, [isDir, node.path, selected]);
+    if (
+      (selected && selected.startsWith(prefix)) ||
+      (revealedDir && (node.path === revealedDir || revealedDir.startsWith(prefix)))
+    ) {
+      setOpen(true);
+    }
+  }, [isDir, node.path, selected, revealedDir]);
 
   return (
     <>
@@ -210,6 +237,7 @@ function TreeNode({
             node={c}
             depth={depth + 1}
             selected={selected}
+            revealedDir={revealedDir}
             dirtyDirs={dirtyDirs}
             gitMetaByPath={gitMetaByPath}
             forceExpand={forceExpand}
@@ -254,6 +282,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const archived = useProjectArchived(session?.projectId);
   const canAttach = session?.role === "agent" && !archived;
   const [selected, setSelected] = useState<string | null>(null);
+  const [revealedDir, setRevealedDir] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [changedOnly, setChangedOnly] = useState(false);
   const [attaching, setAttaching] = useState(false);
@@ -285,6 +314,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
       seenChangedRef.current = null;
       attachAttemptRef.current += 1;
       setSelected(null);
+      setRevealedDir(null);
       setSearchQuery("");
       setChangedOnly(false);
       setAttaching(false);
@@ -303,7 +333,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
       return;
     }
     const prev = seenChangedRef.current;
-    const added = currentPaths.filter((p) => !prev.has(p));
+    const added = currentPaths.filter((p) => !prev.has(p) && !splitFilePath(p).isDir);
     seenChangedRef.current = new Set(currentPaths);
     if (followChanges && added.length > 0) {
       const nextPath = added[added.length - 1];
@@ -407,6 +437,11 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   };
 
   const selectFile = (path: string) => {
+    const parsed = splitFilePath(path);
+    if (parsed.isDir) {
+      if (parsed.normalizedPath) setRevealedDir(parsed.normalizedPath);
+      return;
+    }
     setSelected(path);
     setMdMode("preview");
   };
@@ -502,16 +537,24 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
             </div>
             <div className="space-y-0.5">
               {topChanged.map((item) => {
-                const { name, dir } = splitFilePath(item.path);
+                const { name, dir, isDir, normalizedPath } = splitFilePath(item.path);
                 const meta = gitChangeMeta(item.status);
+                const displayName = name || normalizedPath || item.path;
                 return (
                   <button
                     key={item.path}
                     type="button"
-                    onClick={() => selectFile(item.path)}
+                    data-changed-kind={isDir ? "dir" : "file"}
+                    data-changed-path={item.path}
+                    onClick={() =>
+                      isDir
+                        ? normalizedPath && setRevealedDir(normalizedPath)
+                        : selectFile(item.path)
+                    }
                     className={cn(
                       "flex w-full items-center gap-1.5 rounded-[var(--r-sm)] px-1.5 py-1 text-left text-xs hover:bg-[var(--s3,var(--accent))]",
-                      selected === item.path && "bg-[var(--s3,var(--accent))]",
+                      (isDir ? revealedDir === normalizedPath : selected === item.path) &&
+                        "bg-[var(--s3,var(--accent))]",
                     )}
                   >
                     <span
@@ -522,8 +565,14 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
                     >
                       {meta.letter}
                     </span>
+                    {isDir && (
+                      <Folder
+                        className="size-3 shrink-0 text-[var(--fg3,var(--primary))]"
+                        aria-hidden="true"
+                      />
+                    )}
                     <span className="min-w-0 truncate font-medium text-[var(--fg,var(--foreground))]">
-                      {name}
+                      {displayName}
                     </span>
                     {dir && (
                       <span className="ml-auto min-w-0 truncate font-mono text-3xs text-[var(--fg4,var(--muted-foreground))]">
@@ -574,6 +623,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
                 node={n}
                 depth={0}
                 selected={selected}
+                revealedDir={revealedDir}
                 dirtyDirs={dirtyDirs}
                 gitMetaByPath={gitMetaByPath}
                 forceExpand={isFiltering}

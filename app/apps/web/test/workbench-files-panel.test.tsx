@@ -618,4 +618,95 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
     useLayoutStore.getState().toggleRight(false);
     expect(useLayoutStore.getState().dismissedRightForSession[IN_PLACE_SESSION.id]).toBe(true);
   });
+
+  it("guards trailing-slash directory entries from legacy git/status without blank names or readFile calls, and opens nested duplicate Korean files distinctly", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => {
+      const content =
+        path === "폴더가/중첩/동일문서.md"
+          ? "# 폴더가 본문\n\n가-전용-마커"
+          : path === "폴더나/중첩/동일문서.md"
+            ? "# 폴더나 본문\n\n나-전용-마커"
+            : `content:${path}`;
+      return {
+        path,
+        content,
+        sizeBytes: new TextEncoder().encode(content).byteLength,
+        binary: false,
+        truncated: false,
+      };
+    });
+
+    const entries: SessionFileEntry[] = [
+      { path: "dir-a", kind: "dir" },
+      { path: "dir-a/inside.txt", kind: "file", sizeBytes: 12 },
+      { path: "nested", kind: "dir" },
+      { path: "nested/dir-b", kind: "dir" },
+      { path: "nested/dir-b/deep.txt", kind: "file", sizeBytes: 12 },
+      { path: "폴더가", kind: "dir" },
+      { path: "폴더가/중첩", kind: "dir" },
+      { path: "폴더가/중첩/동일문서.md", kind: "file", sizeBytes: 40 },
+      { path: "폴더나", kind: "dir" },
+      { path: "폴더나/중첩", kind: "dir" },
+      { path: "폴더나/중첩/동일문서.md", kind: "file", sizeBytes: 40 },
+    ];
+
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION], {
+        entries,
+        gitStatus: vi.fn<CodeDenClient["gitStatus"]>(async () => ({
+          branch: "feat/files-panel",
+          baseBranch: "main",
+          ahead: 0,
+          behind: 0,
+          files: [
+            { path: "dir-a/", status: "??" },
+            { path: "nested/dir-b/", status: "??" },
+            { path: "폴더가/중첩/동일문서.md", status: "??" },
+            { path: "폴더나/중첩/동일문서.md", status: "??" },
+          ],
+        })),
+      }),
+      readFile: readFileSpy,
+    };
+
+    renderWithClient(<FilesPanel sessionId={WORKTREE_SESSION.id} />, client);
+
+    const card = await screen.findByTestId("changed-files-card");
+    const dirABtn = card.querySelector('button[data-changed-path="dir-a/"]') as HTMLButtonElement;
+    const dirBBtn = card.querySelector(
+      'button[data-changed-path="nested/dir-b/"]',
+    ) as HTMLButtonElement;
+    expect(dirABtn).not.toBeNull();
+    expect(dirBBtn).not.toBeNull();
+    expect(dirABtn.getAttribute("data-changed-kind")).toBe("dir");
+    expect(dirABtn.textContent).toContain("dir-a/");
+    expect(dirBBtn.textContent).toContain("dir-b/");
+    expect(dirBBtn.textContent).toContain("nested");
+
+    fireEvent.click(dirBBtn);
+    await waitFor(() => {
+      expect(within(screen.getByTestId("files-tree")).getByText("deep.txt")).toBeTruthy();
+    });
+    expect(readFileSpy).not.toHaveBeenCalled();
+
+    const koFileA = card.querySelector(
+      'button[data-changed-path="폴더가/중첩/동일문서.md"]',
+    ) as HTMLButtonElement;
+    const koFileB = card.querySelector(
+      'button[data-changed-path="폴더나/중첩/동일문서.md"]',
+    ) as HTMLButtonElement;
+    expect(koFileA.getAttribute("data-changed-kind")).toBe("file");
+    expect(koFileB.getAttribute("data-changed-kind")).toBe("file");
+
+    fireEvent.click(koFileA);
+    await waitFor(() => {
+      expect(screen.getByText(/가-전용-마커/)).toBeTruthy();
+    });
+    fireEvent.click(koFileB);
+    await waitFor(() => {
+      expect(screen.getByText(/나-전용-마커/)).toBeTruthy();
+    });
+    expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, "폴더가/중첩/동일문서.md");
+    expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, "폴더나/중첩/동일문서.md");
+  });
 });
