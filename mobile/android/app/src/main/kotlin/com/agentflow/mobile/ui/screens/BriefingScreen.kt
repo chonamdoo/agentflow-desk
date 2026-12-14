@@ -240,6 +240,7 @@ fun BriefingScreen(
                                 hostName = home.activeHost?.displayName.orEmpty(),
                                 projects = projects,
                                 projectId = state.selectedProjectId,
+                                recentErrorSessionIds = state.recentErrorSessionIds,
                                 showExamples = showFollowUps && state.input.isEmpty() && !state.isSending,
                                 onOpenSearch = onOpenSearch,
                                 onOpenSession = onOpenProjectSession,
@@ -711,6 +712,7 @@ private fun HomeRequestGuide(
     hostName: String,
     projects: List<RegisteredProject>,
     projectId: String?,
+    recentErrorSessionIds: Set<String> = emptySet(),
     showExamples: Boolean,
     onOpenSearch: () -> Unit,
     onOpenSession: (String, String, String) -> Unit,
@@ -725,7 +727,7 @@ private fun HomeRequestGuide(
             .filterNot { it.isArchived }
             .maxByOrNull { it.updatedAtEpochMs }
     }
-    val failed = recent?.statusTone == StatusTone.FAILED
+    val failed = recent != null && (recent.statusTone == StatusTone.FAILED || recent.sessionId in recentErrorSessionIds)
     val heading = MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp, lineHeight = 25.sp, fontWeight = FontWeight.SemiBold)
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
         Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
@@ -786,7 +788,8 @@ private fun HomeRequestGuide(
                 Icon(if (failed) DsIcons.Warning else DsIcons.TabThreads, null, tint = if (failed) tokens.needs else tokens.accent)
                 Column(Modifier.weight(1f)) {
                     Text(recent.title, color = tokens.fg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text("${project.name} · ${recent.statusLabelKo} · 이전 대화 열기", color = tokens.fg3, fontSize = 13.sp)
+                    val statusLabel = if (failed && recent.statusTone != StatusTone.FAILED) "오류" else recent.statusLabelKo
+                    Text("${project.name} · $statusLabel · 이전 대화 열기", color = tokens.fg3, fontSize = 13.sp)
                 }
                 Icon(DsIcons.Chevron, null, Modifier.size(15.dp), tint = tokens.fg3)
             }

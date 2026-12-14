@@ -510,6 +510,25 @@ fun AgentFlowAppShell(
                     LaunchedEffect(activeProjects) {
                         briefingViewModel.syncAvailableProjects(activeProjects)
                     }
+                    val recentProjectSession = remember(activeProjects, briefingState.selectedProjectId) {
+                        activeProjects.asSequence()
+                            .filter { briefingState.selectedProjectId == null || it.projectId == briefingState.selectedProjectId }
+                            .flatMap { project -> project.sessions.asSequence().filter { it.projectId == project.projectId } }
+                            .filterNot { it.isArchived }
+                            .maxByOrNull { it.updatedAtEpochMs }
+                    }
+                    LaunchedEffect(
+                        realtimeConnected,
+                        recentProjectSession?.sessionId,
+                        recentProjectSession?.updatedAtEpochMs,
+                    ) {
+                        if (realtimeConnected && recentProjectSession != null) {
+                            briefingViewModel.inspectRecentProjectSession(
+                                sessionId = recentProjectSession.sessionId,
+                                updatedAtEpochMs = recentProjectSession.updatedAtEpochMs,
+                            )
+                        }
+                    }
                     LaunchedEffect(briefingState.connectionLost) {
                         if (!briefingState.connectionLost && homeState.isHostOffline) {
                             homeViewModel.refresh()

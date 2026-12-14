@@ -87,7 +87,7 @@ class ShellAndApprovalsRealServerE2eTest {
                         hasAnyNodeWithText("이어서 확인할 일") &&
                         hasAnyNodeWithText("주요 폴더와 처음 읽을 파일을 알려 줘") &&
                         hasAnyNodeWithText("최근 변경에서 주의할 부분을 짚어 줘") &&
-                        hasAnyNodeWithText("회귀 점검 1") &&
+                        hasAnyNodeWithText("로그인 화면에서 세션이 풀리는 원인을 확인해 줘.") &&
                         composeRule.onAllNodesWithTag("home-device-button").fetchSemanticsNodes().isNotEmpty() &&
                         composeRule.onAllNodesWithTag("home-project-target-picker").fetchSemanticsNodes().isNotEmpty() &&
                         composeRule.onAllNodesWithTag("home-composer-permission-mode").fetchSemanticsNodes().isNotEmpty()
@@ -160,11 +160,14 @@ class ShellAndApprovalsRealServerE2eTest {
             composeRule.waitForIdle()
             assertTrue("Starter cards must reappear after clearing draft 2", waitForNode(starter1, 10_000L))
 
-            composeRule.onAllNodesWithText("회귀 점검 1").onFirst().performClick()
+            composeRule.onAllNodesWithText("로그인 화면에서 세션이 풀리는 원인을 확인해 줘.").onFirst().performClick()
             composeRule.waitForIdle()
             assertTrue(
-                "Tapping prior session must open ProjectSessionScreen",
-                waitForCondition(15_000L) { hasAnyNodeWithText("회귀 점검 1") && !hasAnyNodeWithText("무엇을 맡길까요?") },
+                "Tapping prior auth-expired session must open ProjectSessionScreen showing genuine auth error",
+                waitForCondition(15_000L) {
+                    hasAnyNodeWithText("로그인 화면에서 세션이 풀리는 원인을 확인해 줘.") &&
+                        !hasAnyNodeWithText("무엇을 맡길까요?")
+                },
             )
             Espresso.pressBack()
             composeRule.waitForIdle()

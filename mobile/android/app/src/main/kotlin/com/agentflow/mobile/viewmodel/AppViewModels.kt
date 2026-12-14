@@ -2066,6 +2066,9 @@ class BriefingViewModel internal constructor(
             loadJob = null
             pollJob?.cancel()
             pollJob = null
+            inspectRecentJob?.cancel()
+            inspectRecentJob = null
+            inspectedRecentKey = null
             activeSendId = null
             preSendMessageCount = 0
             lastSessionIsActiveTurn = false
@@ -2109,6 +2112,31 @@ class BriefingViewModel internal constructor(
 
     fun selectModel(selection: ChatModelOption?) {
         mutableState.value = BriefingReducer.selectModel(mutableState.value, selection)
+    }
+
+    private var inspectedRecentKey: Pair<String, Long>? = null
+    private var inspectRecentJob: Job? = null
+
+    fun inspectRecentProjectSession(sessionId: String?, updatedAtEpochMs: Long) {
+        if (!isConnected || sessionId.isNullOrBlank()) return
+        val key = sessionId to updatedAtEpochMs
+        if (inspectedRecentKey == key) return
+        inspectedRecentKey = key
+        inspectRecentJob?.cancel()
+        inspectRecentJob = viewModelScope.launch {
+            quickInstruction.loadSession(sessionId).onSuccess { detail ->
+                val lastIsError = detail.messages.lastOrNull()?.isError == true
+                val current = mutableState.value
+                val nextIds = if (lastIsError) {
+                    current.recentErrorSessionIds + sessionId
+                } else {
+                    current.recentErrorSessionIds - sessionId
+                }
+                if (nextIds != current.recentErrorSessionIds) {
+                    mutableState.value = current.copy(recentErrorSessionIds = nextIds)
+                }
+            }
+        }
     }
 
     fun selectProjectTarget(projectId: String?) {

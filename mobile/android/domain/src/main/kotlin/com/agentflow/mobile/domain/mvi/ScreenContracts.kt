@@ -169,6 +169,7 @@ data class BriefingUiState(
     val resultIsError: Boolean = false,
     val connectionLost: Boolean = false,
     val messages: List<HomeChatMessage> = emptyList(),
+    val recentErrorSessionIds: Set<String> = emptySet(),
 )
 
 object BriefingReducer {
