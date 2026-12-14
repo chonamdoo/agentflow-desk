@@ -460,6 +460,7 @@ fn is_gpui_exempt_file(path: &str) -> bool {
         name,
         "theme.rs"
             | "generated_spacing.rs"
+            | "generated_tokens.rs"
             | "design_tokens.rs"
             | "ui_components.rs"
             | "icons.rs"
