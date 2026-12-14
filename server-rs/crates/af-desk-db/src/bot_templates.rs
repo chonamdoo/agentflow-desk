@@ -511,14 +511,6 @@ impl DeskDb {
         })
     }
 
-    pub fn commit_owner_install_pack(
-        &self,
-        input: &CommitPackInstallInput,
-    ) -> Result<Value, DbError> {
-        self.commit_owner_install_pack_with_template(input)
-            .map(|(result, _)| result)
-    }
-
     pub fn commit_owner_install_pack_with_template(
         &self,
         input: &CommitPackInstallInput,

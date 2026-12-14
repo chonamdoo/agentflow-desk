@@ -7,11 +7,11 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use super::{Registry, project_response};
 use crate::factory::github_gh::GhCli;
 use crate::factory::ports::PortError;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
-use crate::routes_wave0::json_response_opts;
 
 const FOLLOW_UP_LABEL: &str = "codeden-follow-up";
 const MAX_SET_TYPE_REASON_CHARS: usize = 500;
@@ -194,6 +194,7 @@ fn extract_follow_ups_vec(
 
 pub(super) async fn handle_set_type(
     project_id: String,
+    aliases: &Registry,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
@@ -288,7 +289,7 @@ pub(super) async fn handle_set_type(
             if let Some(sup) = ctx.state.factory_supervisor() {
                 sup.notify_project_if_tracked(&pid_notify);
             }
-            json_response_opts(StatusCode::OK, &updated, ctx.csp_host, ctx.skip_csp)
+            project_response(aliases, ctx, StatusCode::OK, updated)
         }
         Err(err) => db_error_response(err, &b1),
     }
@@ -297,6 +298,7 @@ pub(super) async fn handle_set_type(
 pub(super) async fn handle_follow_up_file(
     project_id: String,
     item_id: String,
+    aliases: &Registry,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
@@ -329,7 +331,7 @@ pub(super) async fn handle_follow_up_file(
     };
     let entry = &list[index];
     if entry.get("issue").is_some_and(|v| !v.is_null()) {
-        return json_response_opts(StatusCode::OK, &item_row, ctx.csp_host, ctx.skip_csp);
+        return project_response(aliases, ctx, StatusCode::OK, item_row);
     }
 
     let Some(title) = entry
@@ -394,7 +396,7 @@ pub(super) async fn handle_follow_up_file(
     .await;
 
     match res {
-        Ok(updated) => json_response_opts(StatusCode::OK, &updated, ctx.csp_host, ctx.skip_csp),
+        Ok(updated) => project_response(aliases, ctx, StatusCode::OK, updated),
         Err(err) => db_error_response(err, &b1),
     }
 }
@@ -402,6 +404,7 @@ pub(super) async fn handle_follow_up_file(
 pub(super) async fn handle_follow_up_dismiss(
     project_id: String,
     item_id: String,
+    aliases: &Registry,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
@@ -447,7 +450,7 @@ pub(super) async fn handle_follow_up_dismiss(
     .await;
 
     match res {
-        Ok(updated) => json_response_opts(StatusCode::OK, &updated, ctx.csp_host, ctx.skip_csp),
+        Ok(updated) => project_response(aliases, ctx, StatusCode::OK, updated),
         Err(err) => db_error_response(err, &b1),
     }
 }
@@ -455,6 +458,7 @@ pub(super) async fn handle_follow_up_dismiss(
 pub(super) async fn handle_spot_check_file_issue(
     project_id: String,
     item_id: String,
+    aliases: &Registry,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
@@ -537,11 +541,11 @@ pub(super) async fn handle_spot_check_file_issue(
     {
         Ok(v) => v,
         Err(err) => {
-            return json_response_opts(
+            return project_response(
+                aliases,
+                ctx,
                 StatusCode::OK,
-                &json!({ "item": item_row, "issueError": err.to_string() }),
-                ctx.csp_host,
-                ctx.skip_csp,
+                json!({ "item": item_row, "issueError": err.to_string() }),
             );
         }
     };
@@ -580,11 +584,11 @@ pub(super) async fn handle_spot_check_file_issue(
     .await;
 
     match res {
-        Ok(updated) => json_response_opts(
+        Ok(updated) => project_response(
+            aliases,
+            ctx,
             StatusCode::OK,
-            &json!({ "item": updated, "issueError": Value::Null }),
-            ctx.csp_host,
-            ctx.skip_csp,
+            json!({ "item": updated, "issueError": Value::Null }),
         ),
         Err(err) => db_error_response(err, &b1),
     }

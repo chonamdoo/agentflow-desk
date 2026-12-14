@@ -576,7 +576,7 @@ export function Sidebar({
         <button
           type="button"
           data-testid="sidebar-search-btn"
-          onClick={() => openPalette(true)}
+          onClick={(event) => openPalette(true, event.currentTarget)}
           className={cn(rowBase, "text-muted-foreground")}
         >
           <Search className="size-4 shrink-0" />

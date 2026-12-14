@@ -85,7 +85,7 @@ test("switch a GitHub project to the software factory with a vision and limits; 
       0,
     );
     await dialog.getByRole("button", { name: "Switch to Software factory" }).click();
-    await expect(page.getByText("is now a software factory")).toBeVisible();
+    await expect(page.getByText("is now in Software factory mode")).toBeVisible();
   });
 
   await test.step("the factory panel shows the pipelines, the loop, its limits and controls", async () => {

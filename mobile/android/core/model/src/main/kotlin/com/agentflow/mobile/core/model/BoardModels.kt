@@ -16,6 +16,7 @@ data class BoardCard(
     val runId: String? = null,
     val approvalId: String? = null,
     val avatarSeed: String = id,
+    val parallelReview: ParallelReviewProgress? = null,
 )
 
 enum class BoardFilter(val kind: WaitingKind?, val labelKo: String) {
@@ -293,6 +294,7 @@ data class EvidenceTarget(
     val sessionId: String?,
     val headSha: String?,
     val actions: List<AfActionRef>,
+    val parallelReview: ParallelReviewProgress? = null,
 )
 
 /** An action the ledger offers on a run. The client never builds argv; the server derives it from the projection. */

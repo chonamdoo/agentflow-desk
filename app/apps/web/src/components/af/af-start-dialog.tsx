@@ -1,6 +1,5 @@
 import {
   type AfCard,
-  type AfCompositionItem,
   type AfPresetSummary,
   type AfStartRefusalDiagnostic,
   type AfWorkflowModelDefault,
@@ -19,6 +18,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
+import { useHostControlLocks } from "@/components/shell/host-mode-banner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -32,10 +32,22 @@ import {
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
-import { useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
+import { useOptionalSnapshotData, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import type { ExecuteAf } from "./af-card-actions";
-import { buildBuiltinCompositionItems, useAfKitUpgrade } from "./af-composition-helpers";
+import { useAfKitUpgrade } from "./af-composition-helpers";
+import {
+  type AfStartProviderBlock,
+  collectAuthoritativeProviders,
+  evaluateAfStartProviderBlock,
+  formatAfProviderDisplayName,
+  isAfCodingProviderId,
+  lookupProjectDefaultProvider,
+  normalizeAfStartProvider,
+  readSnapshotProviderDescriptors,
+  resolveAfStartProviderId,
+  resolveInheritedAfProvider,
+} from "./af-provider-policy";
 import { formatAfReviewPreflightText } from "./af-review-panel";
 import { BEST_EFFORT_NOTICE } from "./af-scope-badge";
 import {
@@ -53,8 +65,6 @@ export interface AfStartRefusalState {
   readonly stderr?: string;
   readonly diagnostic?: AfStartRefusalDiagnostic;
 }
-
-const FALLBACK_COMPOSITIONS: readonly AfCompositionItem[] = buildBuiltinCompositionItems();
 
 interface AfModelOption {
   readonly id: string;
@@ -77,12 +87,38 @@ const CODEX_MODEL_HIDDEN_REASON = "codex 관리 모드 비용 미관측";
 
 const EMPTY_WORKFLOW_DEFAULTS: Readonly<Record<string, AfWorkflowModelDefault>> = {};
 
+const EMPTY_DISABLED_PROVIDERS: readonly string[] = [];
+
+const EMPTY_PRESETS: readonly AfPresetSummary[] = [];
+
+const EMPTY_ACTIVE_CARDS: readonly AfCard[] = [];
+
+const EMPTY_RUNNER_PROVIDERS: readonly ProviderInfo[] = [];
+
+export {
+  type AfStartProviderBlock,
+  collectAuthoritativeProviders,
+  evaluateAfStartProviderBlock,
+  normalizeAfStartProvider,
+  resolveAfStartProviderId,
+  resolveInheritedAfProvider as resolveInitialAfStartProvider,
+};
+
+function providerOptionLabel(label: string, block: AfStartProviderBlock | null): string {
+  if (!block) return label;
+  if (block.code === "unknown_provider") return `${label} (서버 목록에 없음)`;
+  if (block.code === "provider_disabled") return `${label} (비활성화됨)`;
+  if (block.code === "unsupported_af_coding_provider") return `${label} (코딩 작업판 미지원)`;
+  return `${label} (실행 불가)`;
+}
+
 function resolveStartWorkflowModel(
   model: string | null | undefined,
-  providerId: "claude" | "codex",
+  providerId: string,
   unverifiedStartModelsAvailable: boolean,
   runnerProviders: readonly ProviderInfo[],
 ): string {
+  if (!isAfCodingProviderId(providerId)) return "";
   if (providerId === "codex" && !unverifiedStartModelsAvailable) return "";
   const id = normalizeAfModelId(model);
   if (!id) return "";
@@ -96,17 +132,20 @@ function resolveStartWorkflowModel(
 function workflowDefaultProvider(
   saved: AfWorkflowModelDefault | undefined,
   initialProvider: string,
-): "claude" | "codex" {
-  return saved?.provider ?? (initialProvider === "codex" ? "codex" : "claude");
+  presets: readonly AfPresetSummary[] = [],
+): string {
+  if (saved?.provider) return saved.provider;
+  return resolveAfStartProviderId(initialProvider, presets) || initialProvider;
 }
 
 function resolveWorkflowDefaultSelection(
   saved: AfWorkflowModelDefault | undefined,
   initialProvider: string,
+  presets: readonly AfPresetSummary[],
   runnerProviders: readonly ProviderInfo[],
   unverifiedStartModelsAvailable: boolean,
 ): { provider: string; model: string; effort: string; source: "none" | "workflow" } {
-  const providerId = workflowDefaultProvider(saved, initialProvider);
+  const providerId = workflowDefaultProvider(saved, initialProvider, presets);
   const model = resolveStartWorkflowModel(
     saved?.model,
     providerId,
@@ -116,9 +155,16 @@ function resolveWorkflowDefaultSelection(
   if (!saved || (!saved.provider && !model)) {
     return { provider: initialProvider, model: "", effort: "", source: "none" };
   }
-  const models = resolveAfProviderModels(runnerProviders, providerId);
+  const models = isAfCodingProviderId(providerId)
+    ? resolveAfProviderModels(runnerProviders, providerId)
+    : [];
   const effort = model ? clampAfEffortForModel(models, model, saved.effort) : "";
-  return { provider: providerId, model, effort, source: "workflow" };
+  return {
+    provider: saved.provider ?? initialProvider,
+    model,
+    effort,
+    source: "workflow",
+  };
 }
 
 export type AfModelListState =
@@ -219,8 +265,8 @@ export function formatWorkflowDefaultBadge(
 export function AfStartDialog({
   projectId,
   card: startTargetCard,
-  presets = [],
-  activeCards = [],
+  presets = EMPTY_PRESETS,
+  activeCards = EMPTY_ACTIVE_CARDS,
   refusal = null,
   refusalMessage = null,
   busy,
@@ -232,8 +278,8 @@ export function AfStartDialog({
 }: {
   projectId: string;
   card: AfCard | null;
-  presets?: AfPresetSummary[];
-  activeCards?: AfCard[];
+  presets?: readonly AfPresetSummary[];
+  activeCards?: readonly AfCard[];
   refusal?: AfStartRefusalState | null;
   refusalMessage?: string | null;
   busy: boolean;
@@ -244,6 +290,10 @@ export function AfStartDialog({
   executeAf: ExecuteAf;
 }) {
   const client = useClient();
+  const hostLocks = useHostControlLocks();
+  const effectiveStartLocked = startLocked || hostLocks.startLocked;
+  const snapshotQuery = useSnapshot();
+  const snapshotPending = snapshotQuery.isPending || !snapshotQuery.data;
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const stageModelsAvailable = isCapabilityAvailable(capabilities, "af.stage_models");
   const parallelReviewAvailable = isCapabilityAvailable(capabilities, "af.parallel_review");
@@ -252,13 +302,23 @@ export function AfStartDialog({
     capabilities,
     "af.unverified_start_models",
   );
-  const runnerProviders = useSnapshotData((s) => s.runner.providers, []);
+  const runnerProviders = useSnapshotData((s) => s.runner.providers, EMPTY_RUNNER_PROVIDERS);
+  const disabledProviders = useSnapshotData(
+    (s) => s.settings.providers.disabled,
+    EMPTY_DISABLED_PROVIDERS,
+  );
+  const agentDefaultProvider = useSnapshotData((s) => s.settings.providers.agent.provider, "auto");
+  const executionMatrix = useOptionalSnapshotData((s) => s.executionMatrix, undefined);
+  const providerDescriptors = useOptionalSnapshotData(
+    (s) => readSnapshotProviderDescriptors(s),
+    undefined,
+  );
   const workflowDefaults = useSnapshotData(
     (s) => s.settings?.af?.workflowDefaults ?? EMPTY_WORKFLOW_DEFAULTS,
     EMPTY_WORKFLOW_DEFAULTS,
   );
   const projectDefaultProvider = useSnapshotData(
-    (s) => s.projects.find((p) => p.id === projectId)?.defaultProvider,
+    (s) => lookupProjectDefaultProvider(s, projectId),
     undefined,
   );
 
@@ -266,6 +326,7 @@ export function AfStartDialog({
     queryKey: ["af-compositions", projectId],
     queryFn: () => client.listAfCompositions(projectId),
     enabled: projectId.length > 0,
+    refetchOnMount: "always",
     retry: false,
   });
   const supportsReviewConfig = Boolean(
@@ -283,23 +344,48 @@ export function AfStartDialog({
 
   const list = compositionsQuery.data;
   const canUpgradeKit = list?.kit.differsFromMachine === true && !list.hasLiveRuns;
-  const builtins = list?.builtins ?? FALLBACK_COMPOSITIONS;
+  const builtins = list ? list.builtins : [];
   const customs = list?.kit.supportsCustomWorkflows ? list.customs : [];
   const allCompositions = useMemo(() => [...builtins, ...customs], [builtins, customs]);
+  const compositionsPaused = compositionsQuery.fetchStatus === "paused";
+  const compositionsRefreshing =
+    compositionsQuery.isPending ||
+    compositionsQuery.isFetching ||
+    !compositionsQuery.isFetchedAfterMount;
+  const compositionsUnavailable =
+    compositionsPaused ||
+    compositionsRefreshing ||
+    compositionsQuery.isError ||
+    !list ||
+    allCompositions.length === 0;
 
   const [startTitle, setStartTitle] = useState(
     startTargetCard?.title || startTargetCard?.key || "",
   );
   const [startTask, setStartTask] = useState(startTargetCard?.title || startTargetCard?.key || "");
-  const initialProvider = useMemo(() => {
-    const p = startTargetCard?.provider;
-    if (p === "claude" || p === "codex") return p;
-    if (p && presets.some((preset) => preset.name === p)) return p;
-    if (projectDefaultProvider === "claude" || projectDefaultProvider === "codex") {
-      return projectDefaultProvider;
-    }
-    return "claude";
-  }, [startTargetCard?.provider, presets, projectDefaultProvider]);
+  const initialProvider = useMemo(
+    () =>
+      resolveInheritedAfProvider({
+        cardProvider: startTargetCard?.provider,
+        presets,
+        projectDefaultProvider,
+        agentDefaultProvider,
+        runnerProviders,
+        disabledProviders,
+        executionMatrix,
+        providerDescriptors,
+      }),
+    [
+      startTargetCard?.provider,
+      presets,
+      projectDefaultProvider,
+      agentDefaultProvider,
+      runnerProviders,
+      disabledProviders,
+      executionMatrix,
+      providerDescriptors,
+    ],
+  );
 
   const [selectedComposition, setSelectedComposition] = useState<string>("core-stage1");
   const initialDefault = useMemo(() => {
@@ -314,6 +400,7 @@ export function AfStartDialog({
     return resolveWorkflowDefaultSelection(
       lookupWorkflowDefault(workflowDefaults, "core-stage1"),
       initialProvider,
+      presets,
       runnerProviders,
       unverifiedStartModelsAvailable,
     );
@@ -321,6 +408,7 @@ export function AfStartDialog({
     stageModelsAvailable,
     unverifiedStartModelsAvailable,
     workflowDefaults,
+    presets,
     runnerProviders,
     initialProvider,
   ]);
@@ -337,6 +425,7 @@ export function AfStartDialog({
       ? resolveWorkflowDefaultSelection(
           lookupWorkflowDefault(workflowDefaults, selector),
           initialProvider,
+          presets,
           runnerProviders,
           unverifiedStartModelsAvailable,
         )
@@ -353,6 +442,7 @@ export function AfStartDialog({
       ? resolveWorkflowDefaultSelection(
           lookupWorkflowDefault(workflowDefaults, selectedComposition),
           initialProvider,
+          presets,
           runnerProviders,
           unverifiedStartModelsAvailable,
         )
@@ -367,6 +457,7 @@ export function AfStartDialog({
     modelSource,
     workflowDefaults,
     selectedComposition,
+    presets,
     runnerProviders,
     initialProvider,
   ]);
@@ -379,28 +470,68 @@ export function AfStartDialog({
     [allCompositions, selectedComposition],
   );
 
-  const resolvedProviderId = useMemo<"claude" | "codex">(() => {
-    if (startProvider === "codex") return "codex";
-    if (startProvider === "claude") return "claude";
-    const matchedPreset = presets.find((p) => p.name === startProvider);
-    return matchedPreset?.provider === "codex" ? "codex" : "claude";
-  }, [startProvider, presets]);
+  const resolvedProviderId = useMemo(
+    () => resolveAfStartProviderId(startProvider, presets),
+    [startProvider, presets],
+  );
 
+  const providerBlock = useMemo(
+    () =>
+      evaluateAfStartProviderBlock({
+        providerId: resolvedProviderId,
+        disabledProviders,
+        runnerProviders,
+        executionMatrix,
+        providerDescriptors,
+      }),
+    [resolvedProviderId, disabledProviders, runnerProviders, executionMatrix, providerDescriptors],
+  );
+
+  const providerSelectOptions = useMemo(
+    () =>
+      collectAuthoritativeProviders({
+        providerDescriptors,
+        runnerProviders,
+        executionMatrix,
+      }).map((id) => ({
+        id,
+        label: providerOptionLabel(
+          formatAfProviderDisplayName(id),
+          evaluateAfStartProviderBlock({
+            providerId: id,
+            disabledProviders,
+            runnerProviders,
+            executionMatrix,
+            providerDescriptors,
+          }),
+        ),
+      })),
+    [disabledProviders, runnerProviders, executionMatrix, providerDescriptors],
+  );
+
+  const supportsModelSelection = isAfCodingProviderId(resolvedProviderId);
   const codexModelHidden = resolvedProviderId === "codex" && !unverifiedStartModelsAvailable;
 
   const modelOptions = useMemo(
-    () => resolveAfProviderModels(runnerProviders, resolvedProviderId),
+    () =>
+      isAfCodingProviderId(resolvedProviderId)
+        ? resolveAfProviderModels(runnerProviders, resolvedProviderId)
+        : [],
     [runnerProviders, resolvedProviderId],
   );
 
   const modelListState = useMemo(
-    () => resolveAfModelListState(runnerProviders, resolvedProviderId),
+    () =>
+      isAfCodingProviderId(resolvedProviderId)
+        ? resolveAfModelListState(runnerProviders, resolvedProviderId)
+        : ({ kind: "unavailable", detail: null } as const),
     [runnerProviders, resolvedProviderId],
   );
 
-  const listedModel = codexModelHidden
-    ? undefined
-    : modelOptions.find((m) => m.id === selectedModel);
+  const listedModel =
+    !supportsModelSelection || codexModelHidden
+      ? undefined
+      : modelOptions.find((m) => m.id === selectedModel);
   const effectiveSelectedModel = listedModel?.id ?? "";
   const effortOptions = (listedModel?.efforts ?? []).filter(
     (level) => effortMaxAvailable || level !== "max",
@@ -421,13 +552,22 @@ export function AfStartDialog({
   const formattedRefusal = useMemo(
     () =>
       hasRefusal
-        ? formatStartRefusal(refusal?.diagnostic, refusal?.message ?? refusalMessage)
+        ? formatStartRefusal(refusal?.diagnostic, refusal?.message ?? refusalMessage, refusal?.code)
         : null,
     [hasRefusal, refusal, refusalMessage],
   );
 
   const onStartSubmit = async () => {
-    if (!activeCompositionItem) return;
+    if (
+      busy ||
+      effectiveStartLocked ||
+      snapshotPending ||
+      compositionsUnavailable ||
+      !activeCompositionItem ||
+      providerBlock
+    ) {
+      return;
+    }
     if (!startTitle.trim()) {
       toast.error("제목을 입력해주세요.");
       return;
@@ -676,6 +816,50 @@ export function AfStartDialog({
                 </optgroup>
               )}
             </select>
+            {compositionsPaused && (
+              <p
+                role="alert"
+                data-testid="af-start-compositions-paused"
+                className="mt-[var(--s1u)] rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--refusal)_38%,transparent)] bg-[color-mix(in_oklch,var(--refusal)_10%,var(--s1))] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--refusal)]"
+              >
+                오프라인 상태라 서버의 최신 작업 흐름 목록을 확인할 수 없어 시작할 수 없습니다.
+                캐시된 목록으로 제출하지 않습니다.
+              </p>
+            )}
+            {!compositionsPaused && compositionsRefreshing && (
+              <p
+                role="status"
+                data-testid="af-start-compositions-loading"
+                className="mt-[var(--s1u)] text-2xs text-[var(--fg3)]"
+              >
+                {list
+                  ? "서버가 허용한 최신 작업 흐름 목록을 다시 확인하는 중입니다."
+                  : "서버가 허용한 작업 흐름 목록을 불러오는 중입니다."}
+              </p>
+            )}
+            {!compositionsPaused && !compositionsRefreshing && compositionsQuery.isError && (
+              <p
+                role="alert"
+                data-testid="af-start-compositions-error"
+                className="mt-[var(--s1u)] text-2xs text-[var(--refusal)]"
+              >
+                작업 흐름 목록을 불러오지 못해 시작할 수 없습니다. 서버가 허용하지 않은 작업 흐름을
+                대신 보내지 않습니다.
+              </p>
+            )}
+            {!compositionsPaused &&
+              !compositionsRefreshing &&
+              !compositionsQuery.isError &&
+              list &&
+              allCompositions.length === 0 && (
+                <p
+                  role="alert"
+                  data-testid="af-start-no-compositions"
+                  className="mt-[var(--s1u)] text-2xs text-[var(--refusal)]"
+                >
+                  서버가 허용한 작업 흐름이 없어 시작할 수 없습니다.
+                </p>
+              )}
             {list && !list.kit.supportsCustomWorkflows && list.customs.length > 0 && (
               <div className="flex items-center gap-2">
                 <p role="status" className="text-2xs text-[var(--fg3)]">
@@ -703,7 +887,7 @@ export function AfStartDialog({
                   savedDefault &&
                     !resolveStartWorkflowModel(
                       savedDefault.model,
-                      workflowDefaultProvider(savedDefault, initialProvider),
+                      workflowDefaultProvider(savedDefault, initialProvider, presets),
                       unverifiedStartModelsAvailable,
                       runnerProviders,
                     )
@@ -787,8 +971,25 @@ export function AfStartDialog({
               }}
               className="in w-full px-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
             >
-              <option value="claude">Claude</option>
-              <option value="codex">Codex</option>
+              {startProvider === "" && (
+                <option value="">
+                  {providerBlock?.code === "all_providers_disabled"
+                    ? "모든 프로바이더 비활성화됨"
+                    : "실행 가능한 프로바이더 없음"}
+                </option>
+              )}
+              {providerSelectOptions.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+              {startProvider !== "" &&
+                !providerSelectOptions.some((opt) => opt.id === startProvider) &&
+                !presets.some((preset) => preset.name === startProvider) && (
+                  <option value={startProvider}>
+                    {providerOptionLabel(formatAfProviderDisplayName(startProvider), providerBlock)}
+                  </option>
+                )}
               {presets.length > 0 && (
                 <optgroup label="프리셋">
                   {presets.map((preset) => (
@@ -809,7 +1010,41 @@ export function AfStartDialog({
               )}
             </select>
           </div>
-          {codexModelHidden ? (
+          {effectiveStartLocked && (
+            <div
+              role="alert"
+              data-testid="af-start-readonly-locked"
+              className="flex items-start gap-[var(--s2u)] rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--refusal)_38%,transparent)] bg-[color-mix(in_oklch,var(--refusal)_10%,var(--s1))] px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--refusal)]"
+            >
+              <ShieldBan className="mt-[var(--s1u)] size-4 shrink-0" />
+              <span>읽기 전용·잠금 또는 연결 끊김 상태에서는 작업을 시작할 수 없습니다.</span>
+            </div>
+          )}
+          {snapshotPending && (
+            <p
+              role="status"
+              data-testid="af-start-snapshot-loading"
+              className="mt-[var(--s1u)] text-2xs text-[var(--fg3)]"
+            >
+              서버의 프로바이더 목록과 권한 정책을 확인하는 중입니다.
+            </p>
+          )}
+          {!snapshotPending && providerBlock && (
+            <div
+              role="alert"
+              data-testid="af-start-provider-blocked"
+              data-block-code={providerBlock.code}
+              data-provider={providerBlock.provider}
+              className="flex items-start gap-[var(--s2u)] rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--refusal)_38%,transparent)] bg-[color-mix(in_oklch,var(--refusal)_12%,var(--s1))] px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--fg)]"
+            >
+              <ShieldBan className="mt-[var(--s1u)] size-4 shrink-0 text-[var(--refusal)]" />
+              <div className="flex min-w-0 flex-1 flex-col gap-[var(--s1u)]">
+                <p className="font-semibold text-[var(--refusal)]">{providerBlock.title}</p>
+                <p className="text-[var(--fg2)]">{providerBlock.reason}</p>
+              </div>
+            </div>
+          )}
+          {!supportsModelSelection ? null : codexModelHidden ? (
             <div
               role="note"
               data-testid="af-start-codex-model-hidden"
@@ -926,7 +1161,14 @@ export function AfStartDialog({
             data-testid="af-start-dialog-submit"
             className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
             onClick={onStartSubmit}
-            disabled={busy || startLocked || !activeCompositionItem}
+            disabled={
+              busy ||
+              effectiveStartLocked ||
+              snapshotPending ||
+              compositionsUnavailable ||
+              !activeCompositionItem ||
+              Boolean(providerBlock)
+            }
           >
             시작하기
           </Button>

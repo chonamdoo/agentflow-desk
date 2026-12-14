@@ -24,6 +24,23 @@ fn open_temp_db(label: &str) -> (DeskDb, PathBuf) {
     (db, dir)
 }
 
+trait CommitOwnerInstallPackTestExt {
+    fn commit_owner_install_pack(
+        &self,
+        input: &CommitPackInstallInput,
+    ) -> Result<serde_json::Value, DbError>;
+}
+
+impl CommitOwnerInstallPackTestExt for DeskDb {
+    fn commit_owner_install_pack(
+        &self,
+        input: &CommitPackInstallInput,
+    ) -> Result<serde_json::Value, DbError> {
+        self.commit_owner_install_pack_with_template(input)
+            .map(|(result, _)| result)
+    }
+}
+
 #[test]
 fn bot_templates_db_intent_approval_commit_and_fail_closed_guards() {
     let (db, dir) = open_temp_db("lifecycle");

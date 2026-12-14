@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/dialog";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { afPendingMessage } from "./af-feedback";
@@ -101,6 +102,7 @@ export function AfHoldBanner({
 
 export function AfHoldButton({ projectId }: { projectId?: string }) {
   const client = useClient();
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   const afState = useSnapshotData((s) => s.af, undefined);
   const { mutationsLocked } = useHostControlLocks();
@@ -123,13 +125,17 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
         toast.info(afPendingMessage("hold"));
       } else {
         toast.success(
-          mode === "clear"
-            ? "자동 작업 잠김이 해제되었습니다."
-            : `자동 작업 잠김이 설정되었습니다 (${mode === "pause" ? "멈춤" : "작업 끝내기"}).`,
+          t(
+            mode === "clear"
+              ? "project.holdCleared"
+              : mode === "pause"
+                ? "project.holdPaused"
+                : "project.holdStopped",
+          ),
         );
       }
     } catch (err) {
-      toast.error("잠김 설정 실패", {
+      toast.error(t("project.holdFailed"), {
         description: err instanceof Error ? err.message : String(err),
       });
     } finally {
@@ -144,7 +150,7 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
         className="flex items-center gap-1.5 rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] px-2.5 py-1 text-xs font-medium text-[var(--needs,var(--status-waiting))]"
       >
         <ShieldAlert className="size-3.5" />
-        <span>전체 자동 작업 잠김</span>
+        <span>{t("project.holdGlobal")}</span>
       </div>
     );
   }
@@ -158,13 +164,13 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
       data-testid="af-hold-button-cancel-trigger"
     >
       <AlertOctagon className="mr-1.5 size-3.5" />
-      작업 끝내기 · 잠김
+      {t("project.holdStop")}
     </Button>
   );
 
   return (
     <>
-      <div className="flex items-center gap-1.5">
+      <div className="flex max-w-full flex-wrap items-center justify-end gap-1.5">
         {projectHold ? (
           <>
             <Button
@@ -176,7 +182,7 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
               className="text-amber-500 hover:bg-amber-500/10"
             >
               <CheckCircle2 className="mr-1.5 size-3.5" />
-              잠김 해제
+              {t("project.holdClear")}
             </Button>
             {projectHold.mode === "pause" && cancelHoldTrigger}
           </>
@@ -190,7 +196,7 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
               data-testid="af-hold-button-pause"
             >
               <PauseCircle className="mr-1.5 size-3.5" />
-              자동 작업 잠금
+              {t("project.holdPause")}
             </Button>
             {cancelHoldTrigger}
           </>
@@ -201,15 +207,12 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
         <Dialog open={cancelDialogOpen} onOpenChange={setCancelDialogOpen}>
           <DialogContent data-testid="af-cancel-hold-dialog">
             <DialogHeader>
-              <DialogTitle>저장소 작업 끝내기 · 잠금 확인</DialogTitle>
-              <DialogDescription>
-                저장소의 모든 작업을 끝내고 자동 작업 잠김 상태로 전환하시겠습니까? 진행 중인 모든
-                프로세스가 종료됩니다.
-              </DialogDescription>
+              <DialogTitle>{t("project.holdTitle")}</DialogTitle>
+              <DialogDescription>{t("project.holdDescription")}</DialogDescription>
             </DialogHeader>
             <DialogFooter>
               <Button variant="outline" disabled={busy} onClick={() => setCancelDialogOpen(false)}>
-                닫기
+                {t("project.holdDismiss")}
               </Button>
               <Button
                 variant="destructive"
@@ -220,7 +223,7 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
                 }}
                 data-testid="af-cancel-hold-confirm"
               >
-                작업 끝내기 · 잠금 실행
+                {t("project.holdConfirm")}
               </Button>
             </DialogFooter>
           </DialogContent>

@@ -192,6 +192,9 @@ function normalizeRemoteDeviceWire(value: unknown): unknown {
   return {
     ...value,
     address: value.address === undefined ? null : value.address,
+    boundHost: value.boundHost === null ? undefined : value.boundHost,
+    scope: value.scope === null ? undefined : value.scope,
+    platform: value.platform === null ? undefined : value.platform,
     lastSeenAt: resolveAliasedNullableTimestamp(value, "lastSeenAt", "last_seen_at"),
     current: resolveAliasedBoolean(value, "current", "is_current"),
   };
@@ -211,6 +214,8 @@ const RemoteDeviceShape = z.object({
   label: z.string(),
   address: z.string().nullable(),
   boundHost: z.string().optional(),
+  scope: z.string().min(1).optional(),
+  platform: z.string().min(1).optional(),
   createdAt: Timestamp,
   lastSeenAt: Timestamp.nullable(),
   expiresAt: Timestamp,
@@ -219,6 +224,32 @@ const RemoteDeviceShape = z.object({
 
 export const RemoteDevice = z.preprocess(normalizeRemoteDeviceWire, RemoteDeviceShape);
 export type RemoteDevice = z.infer<typeof RemoteDevice>;
+
+export const RevokeDeviceResponse = z.object({
+  ok: z.literal(true),
+  revoked: z.boolean(),
+  id: z.string().min(1),
+});
+export type RevokeDeviceResponse = z.infer<typeof RevokeDeviceResponse>;
+
+export const RevokeAllDevicesResponse = z.object({
+  ok: z.literal(true),
+});
+export type RevokeAllDevicesResponse = z.infer<typeof RevokeAllDevicesResponse>;
+
+export type RemoteDeviceKind = "mobile" | "ssh-attach" | "lan";
+
+export function classifyRemoteDevice(device: RemoteDevice): RemoteDeviceKind {
+  if (device.scope === "desktop:attach") return "ssh-attach";
+  if (
+    device.address === "tailscale-serve" ||
+    device.platform ||
+    device.scope?.startsWith("mobile:")
+  ) {
+    return "mobile";
+  }
+  return "lan";
+}
 
 const NetworkStatusShape = z.object({
   enabled: z.boolean(),
@@ -265,6 +296,32 @@ export const AuthStatus = z.object({
   networkEnabled: z.boolean(),
 });
 export type AuthStatus = z.infer<typeof AuthStatus>;
+
+export const DeskEnvironment = z.object({
+  ok: z.literal(true),
+  schema: z.literal(1),
+  environmentId: z.string().trim().min(1),
+  instanceId: z.string().trim().min(1),
+});
+
+export const DeskSessionIdentity = z
+  .object({
+    authenticated: z.boolean().optional(),
+    signedIn: z.boolean().optional(),
+    mode: z.enum(["loopback", "ssh-attach", "tailscale"]).optional(),
+    remote: z.boolean().optional(),
+    userId: z.string().trim().min(1).optional(),
+    accountId: z.string().trim().min(1).optional(),
+    deviceId: z.string().trim().min(1).optional(),
+  })
+  .refine((s) => s.authenticated !== undefined || s.signedIn !== undefined)
+  .refine(
+    (s) =>
+      s.authenticated === false ||
+      s.signedIn === false ||
+      s.remote !== undefined ||
+      s.mode !== undefined,
+  );
 
 export const MOBILE_SESSION_DAYS = 30;
 
@@ -313,7 +370,9 @@ export const TailscaleStatus = z.object({
       scope: MobileScope,
       expiresAt: Timestamp,
     })
-    .nullable(),
+    .nullable()
+    .optional()
+    .default(null),
   pairedDeviceCount: z.int().nonnegative(),
   lastError: z
     .object({
