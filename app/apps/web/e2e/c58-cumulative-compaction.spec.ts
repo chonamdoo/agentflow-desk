@@ -277,8 +277,12 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
       { id: "agy", model: "gemini-4-neon", expectedTok: "354k tok" },
     ] as const;
 
+    const evidenceDir = process.env.AF_EVIDENCE_DIR;
+    if (evidenceDir) mkdirSync(evidenceDir, { recursive: true });
+    const c58ProviderReports: Array<Record<string, unknown>> = [];
     const sessionIds: Record<string, string> = {};
     for (const target of targets) {
+      const stubCallsBefore = readCalls(callLog).length;
       const created = await fetchJson<{ session?: { id: string }; sessionId?: string }>(
         server.url,
         "POST",
@@ -296,6 +300,38 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
       const sid = created.session?.id ?? created.sessionId ?? "";
       expect(sid).not.toBe("");
       sessionIds[target.id] = sid;
+
+      const usageBefore = await fetchJson<{
+        totals: { turns: number; usageStatus?: string; totalTokens?: number };
+        contextUsage?: { usageStatus?: string; usedTokens?: number | null };
+      }>(server.url, "GET", `/usage/sessions/${encodeURIComponent(sid)}`, server.token);
+      expect(usageBefore.totals.turns).toBe(0);
+      expect(usageBefore.totals.usageStatus).toBe("no_data");
+      expect(usageBefore.contextUsage?.usedTokens ?? null).toBeNull();
+
+      const preTouchCtx = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+        locale: "ko-KR",
+      });
+      const prePage = await preTouchCtx.newPage();
+      await prePage.goto(`${server.url}/auth/callback?token=${encodeURIComponent(server.token)}`, {
+        waitUntil: "domcontentloaded",
+      });
+      await prePage.goto(`${server.url}/sessions/${encodeURIComponent(sid)}`, {
+        waitUntil: "networkidle",
+      });
+      await expect(prePage.getByTestId("session-cost")).toHaveCount(0);
+      await openDetailsTab(prePage, true);
+      const preReading = prePage.getByTestId("context-window-reading");
+      await expect(preReading).toHaveAttribute("data-usage-status", "unknown");
+      const preReadingText = (await preReading.textContent())?.trim() ?? "";
+      expect(preReadingText).toContain("—");
+      expect(preReadingText).not.toMatch(/^0\s*\//);
+      await prePage.locator('button[aria-label="Close panel"]').tap();
+      await expect(prePage.getByTestId("right-sheet")).toHaveCount(0);
+      await preTouchCtx.close();
 
       await fetchJson(
         server.url,
@@ -317,6 +353,14 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
         },
       );
       await waitIdle(server.url, server.token, sid);
+      const stubCallsAfter = readCalls(callLog).length;
+      const usageAfter = await fetchJson<{
+        totals: { turns: number; usageStatus?: string; totalTokens?: number };
+        contextUsage?: { usageStatus?: string; usedTokens?: number | null };
+      }>(server.url, "GET", `/usage/sessions/${encodeURIComponent(sid)}`, server.token);
+      expect(usageAfter.totals.turns).toBe(2);
+      expect(usageAfter.totals.usageStatus).toBe("observed");
+      expect(usageAfter.totals.totalTokens ?? 0).toBeGreaterThan(0);
 
       const wideCtx = await browser.newContext({
         viewport: { width: 1280, height: 800 },
@@ -425,13 +469,100 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
       expect(touchCostVisibleText).toContain("$");
       expect(touchDetails.totVisible).toBe(true);
       expect(touchTotalVisibleText).toContain(`${target.expectedTok} · 2 turns`);
+
+      const themeChecks: Record<string, unknown> = {};
+      for (const theme of ["dark", "light"] as const) {
+        await tpage.evaluate((mode) => {
+          document.documentElement.classList.toggle("dark", mode === "dark");
+          document.documentElement.style.colorScheme = mode;
+        }, theme);
+        await expect(tpage.getByTestId("right-sheet")).toBeVisible();
+        const sheetMetrics = await tpage.evaluate(() => {
+          const vw = window.innerWidth;
+          const sheet = document.querySelector('[data-testid="right-sheet"]');
+          const sr = sheet?.getBoundingClientRect();
+          const tot = document.querySelector('[data-testid="details-total-tokens"]');
+          const tr = tot?.getBoundingClientRect();
+          return {
+            overflowX: Math.max(0, document.documentElement.scrollWidth - vw),
+            sheetVisible: Boolean(sr && sr.width > 0 && sr.height > 0),
+            totInViewport: Boolean(tr && tr.width > 0 && tr.height > 0 && tr.right <= vw + 1),
+            bodyBg: getComputedStyle(document.body).backgroundColor,
+          };
+        });
+        expect(sheetMetrics.overflowX).toBe(0);
+        expect(sheetMetrics.sheetVisible).toBe(true);
+        expect(sheetMetrics.totInViewport).toBe(true);
+        if (evidenceDir) {
+          await tpage.screenshot({
+            path: join(evidenceDir, `c58-2-${target.id}-390-${theme}-sheet.png`),
+            animations: "disabled",
+          });
+        }
+        await tpage.locator('button[aria-label="Close panel"]').tap();
+        await expect(tpage.getByTestId("right-sheet")).toHaveCount(0);
+        await expect(tpage.getByTestId("session-cost")).toBeVisible();
+        const headerPad = await tpage.evaluate(() => {
+          const chip = document.querySelector('[data-testid="session-cost"]');
+          if (!chip) return null;
+          const cs = getComputedStyle(chip);
+          const cr = chip.getBoundingClientRect();
+          return {
+            overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+            inViewport: cr.width > 0 && cr.height > 0 && cr.right <= window.innerWidth + 1,
+            symmetricPadDiffPx: Math.abs(
+              Number.parseFloat(cs.paddingTop) - Number.parseFloat(cs.paddingBottom),
+            ),
+          };
+        });
+        expect(headerPad?.overflowX).toBe(0);
+        expect(headerPad?.inViewport).toBe(true);
+        expect(headerPad?.symmetricPadDiffPx).toBeLessThanOrEqual(1.5);
+        if (evidenceDir) {
+          await tpage.screenshot({
+            path: join(evidenceDir, `c58-2-${target.id}-390-${theme}-header.png`),
+            animations: "disabled",
+          });
+        }
+        themeChecks[theme] = { sheetMetrics, headerPad, closedCleanly: true };
+        if (theme === "dark") {
+          await openDetailsTab(tpage, true);
+        }
+      }
+      c58ProviderReports.push({
+        provider: target.id,
+        model: target.model,
+        sessionId: sid,
+        usageBefore: {
+          turns: usageBefore.totals.turns,
+          usageStatus: usageBefore.totals.usageStatus,
+          contextUsedTokens: usageBefore.contextUsage?.usedTokens ?? null,
+          preReadingText,
+        },
+        usageAfter: {
+          turns: usageAfter.totals.turns,
+          usageStatus: usageAfter.totals.usageStatus,
+          totalTokens: usageAfter.totals.totalTokens,
+          contextUsedTokens: usageAfter.contextUsage?.usedTokens ?? null,
+        },
+        touchHeaderVisibleText,
+        touchCostVisibleText,
+        touchTotalVisibleText,
+        themeChecks,
+        stubCallsExecuted: stubCallsAfter - stubCallsBefore,
+        paidModelCalls: 0,
+      });
       await touchCtx.close();
+    }
+    if (evidenceDir) {
+      writeFileSync(
+        join(evidenceDir, "c58-2-providers.json"),
+        `${JSON.stringify(c58ProviderReports, null, 2)}\n`,
+      );
     }
 
     const claudeSid = sessionIds.claude ?? "";
     expect(claudeSid).not.toBe("");
-    const evidenceDir = process.env.AF_EVIDENCE_DIR;
-    if (evidenceDir) mkdirSync(evidenceDir, { recursive: true });
     const measurements: Record<string, unknown> = {};
 
     const measureControls = async (targetPage: Page, testId: string) =>
