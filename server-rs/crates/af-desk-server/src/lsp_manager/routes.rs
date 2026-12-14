@@ -68,6 +68,15 @@ pub async fn try_handle_lsp(
                 ctx.skip_csp,
             ))
         }
+        (&Method::POST, "rediscover") => {
+            let snapshot = ctx.manager.rediscover().await;
+            Some(json_response_opts(
+                StatusCode::OK,
+                &snapshot,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ))
+        }
         (&Method::POST, "query") => {
             if matches!(ctx.host_mode, HostMode::BootHold) {
                 return Some(boot_hold_response(ctx.csp_host, ctx.skip_csp));

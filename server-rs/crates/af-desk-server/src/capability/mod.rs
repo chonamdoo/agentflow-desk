@@ -2,6 +2,7 @@ mod bots;
 mod channels;
 mod github;
 mod misc;
+pub(crate) use misc::lsp_bridge_state_for_turn;
 mod mobile;
 mod sessions;
 mod studio;
@@ -86,6 +87,7 @@ pub struct ProbeCtx<'a> {
     computer_use: Option<&'a (dyn ComputerUseHelper + Sync)>,
     qa_browser: Option<&'a QaBrowserManager>,
     live_browser: Option<&'a LiveBrowserManager>,
+    lsp_runtime_disabled: Option<bool>,
 }
 
 impl<'a> ProbeCtx<'a> {
@@ -96,6 +98,7 @@ impl<'a> ProbeCtx<'a> {
             computer_use,
             qa_browser: None,
             live_browser: None,
+            lsp_runtime_disabled: None,
         }
     }
 
@@ -117,6 +120,13 @@ impl<'a> ProbeCtx<'a> {
     pub(crate) fn with_live_browser(self, live_browser: Option<&'a LiveBrowserManager>) -> Self {
         Self {
             live_browser,
+            ..self
+        }
+    }
+
+    pub(crate) fn with_lsp_runtime_disabled(self, disabled: bool) -> Self {
+        Self {
+            lsp_runtime_disabled: Some(disabled),
             ..self
         }
     }
