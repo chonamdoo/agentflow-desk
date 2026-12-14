@@ -8,7 +8,6 @@ import {
 import type {
   ActionTicket,
   BotLibraryEntry,
-  CompiledPageBundle,
   ImportBundleFile,
   InstallIntentPreview,
   PackInstallPreview,
@@ -31,6 +30,7 @@ import type {
   WorkspaceLinkItem,
 } from "./bot-workspace";
 import { readEffectiveWriteScope } from "./bot-write-scope";
+import { type PagePreview, readPagePreview } from "./p45-pages/page-preview";
 
 export type { RoomActionKind, RoomReplyTarget };
 
@@ -762,20 +762,28 @@ export async function fetchBotScopedData(
 export async function fetchBotPageBundle(
   botId: string,
   pageId: string,
-): Promise<{ ok: true; bundle: CompiledPageBundle } | { ok: false; error: string }> {
+  signal?: AbortSignal,
+): Promise<{ ok: true; bundle: PagePreview } | { ok: false; error: string }> {
   try {
+    const requestedAt = { monotonic: performance.now(), wall: Date.now() };
     const res = await fetch(
       `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/pages/${encodeURIComponent(pageId)}/bundle`,
-      { credentials: "include" },
+      { credentials: "include", signal, cache: "no-store" },
     );
     if (!res.ok) {
       return { ok: false, error: await readApiErrorMessage(res, "Failed to load page bundle") };
     }
-    const payload = (await res.json()) as { bundle?: CompiledPageBundle };
-    if (!payload.bundle) {
-      return { ok: false, error: "Page bundle missing from response" };
+    const bundle = readPagePreview(
+      await res.json(),
+      botId,
+      pageId,
+      Date.parse(res.headers.get("date") ?? ""),
+      requestedAt,
+    );
+    if (!bundle) {
+      return { ok: false, error: "페이지 내용이나 접근 권한을 확인할 수 없습니다." };
     }
-    return { ok: true, bundle: payload.bundle };
+    return { ok: true, bundle };
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }

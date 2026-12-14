@@ -122,7 +122,7 @@ exec ${script} "$@"
   };
   const env = opts.env ? opts.env(base, baseEnv) : baseEnv;
   const repo = makeTempRepo(base, seamBin ? env : undefined);
-  const launch = async (port: string) => {
+  async function boot(port: string) {
     const child: ChildProcess = spawn(
       process.execPath,
       [
@@ -172,45 +172,45 @@ exec ${script} "$@"
     );
     if (process.env.CODEDEN_E2E_LOG) child.stdout?.pipe(process.stdout);
 
-    return { child, ready };
-  };
-  let { child, ready } = await launch("0");
-
+    return {
+      ready,
+      async shutdown() {
+        await fetch(`${ready.url}/api/shutdown`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${ready.token}`, "content-type": "application/json" },
+          body: JSON.stringify({ stopRunner: true }),
+        }).catch(() => undefined);
+        await new Promise<void>((done) => {
+          if (child.exitCode !== null) return done();
+          const timer = setTimeout(() => {
+            child.kill();
+            done();
+          }, 15_000);
+          child.once("exit", () => {
+            clearTimeout(timer);
+            done();
+          });
+        });
+        await sweepProcesses(base, 5_000);
+      },
+    };
+  }
+  let current = await boot("0");
   const server: E2eServer = {
-    ...ready,
+    ...current.ready,
     home,
     userHome,
     repo,
     afStateDir,
     afBin,
     async restart() {
-      if (child.exitCode === null && child.signalCode === null) {
-        const exited = new Promise<void>((done) => child.once("exit", () => done()));
-        child.stdin?.end();
-        await exited;
-      }
-      ({ child, ready } = await launch(new URL(ready.url).port));
-      Object.assign(server, ready);
+      const port = new URL(current.ready.url).port;
+      await current.shutdown();
+      current = await boot(port);
+      Object.assign(server, current.ready);
     },
     async stop() {
-      await fetch(`${ready.url}/api/shutdown`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${ready.token}`, "content-type": "application/json" },
-        body: JSON.stringify({ stopRunner: true }),
-      }).catch(() => undefined);
-      await new Promise<void>((done) => {
-        if (child.exitCode !== null) return done();
-        const timer = setTimeout(() => {
-          child.kill();
-          done();
-        }, 15_000);
-        child.once("exit", () => {
-          clearTimeout(timer);
-          done();
-        });
-      });
-      // Backstop: nothing started from this run's temp folder (runner, terminals) survives it.
-      await sweepProcesses(base, 5_000);
+      await current.shutdown();
       try {
         rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
       } catch {
