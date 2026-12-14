@@ -49,7 +49,7 @@ export function SkillsView({ projectId }: { projectId: string | null }) {
         <span className="font-semibold text-fg">Skill switch levels</span>
         {SKILL_SWITCH_STAGES.map((stage) => (
           <span key={stage.label} className="inline-flex items-center gap-(--s2u) text-fg3">
-            <Chip className="px-(--s2u) py-px text-3xs">{stage.label}</Chip>
+            <Chip className="px-(--s2u) py-(--s0_5u) text-3xs">{stage.label}</Chip>
             <span>{stage.desc}</span>
           </span>
         ))}
