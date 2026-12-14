@@ -95,6 +95,103 @@ fn test_config(root: &Path, token: &str, host_mode: HostMode) -> Config {
 }
 
 #[tokio::test]
+async fn registered_project_uses_retained_factory_records_and_protected_write_path() {
+    let root = unique_temp_dir("registered-project");
+    let repo = root.join("repo");
+    let protected = repo.join(".git");
+    fs::create_dir_all(&protected).expect("create repo");
+    let token = "df-registry-test-token-0123456789";
+    let config = test_config(&root, token, HostMode::Normal);
+    let srv = af_desk_server::server::spawn_server_without_af_projector(config, None)
+        .await
+        .expect("spawn server");
+    let state = srv.state();
+    let db = state.db.as_ref().expect("db");
+    db.create_project(&json!({"id":"stored", "path":repo}))
+        .expect("stored project");
+    db.create_project(&json!({"id":"stored-private", "path":protected}))
+        .expect("protected project");
+    db.create_factory_digest("stored", &json!({"metadata":{"projectId":"stored"}}))
+        .expect("retained digest");
+    af_desk_db::ProjectionWriter::for_data_dir(&root.join("data"))
+        .apply_snapshot_value(&json!({"schema":"af-board/1","projects":[
+            {"id":"registered", "path":repo, "board":{"runs":[]}},
+            {"id":"registered-private", "path":protected, "board":{"runs":[]}}
+        ]}))
+        .expect("registered projects");
+
+    for (method, route, input) in [
+        (
+            Method::PUT,
+            "vision",
+            json!({"path":"VISION.md", "vision":"# Goals"}),
+        ),
+        (Method::PUT, "autonomy", json!({"mode":"manual"})),
+        (Method::POST, "kill-switch", json!({"active":true})),
+    ] {
+        let (status, result) = http_req(
+            srv.port(),
+            token,
+            method,
+            &format!("/api/projects/registered/{route}"),
+            Some(input),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{route}: {result}");
+        assert_eq!(result["projectId"], "registered");
+        if route != "vision" {
+            assert_eq!(result["project"]["id"], "registered");
+        }
+    }
+    let stored = db.get_project("stored").expect("reload stored project");
+    assert!(stored.kill_switch);
+    assert_eq!(stored.autonomy_mode, "manual");
+    assert_eq!(stored.vision_path, "VISION.md");
+    assert_eq!(
+        fs::read_to_string(repo.join("VISION.md")).expect("vision"),
+        "# Goals"
+    );
+    let (status, factory) = http_req(
+        srv.port(),
+        token,
+        Method::GET,
+        "/api/projects/registered/factory",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{factory}");
+    assert_eq!(factory["projectId"], "registered");
+    assert_eq!(factory["loop"]["projectId"], "registered");
+    let digest = &factory["digests"][0]["digest"];
+    assert_eq!(digest["projectId"], "registered");
+    assert_eq!(digest["metadata"]["projectId"], "stored");
+
+    let (status, settings) = http_req(
+        srv.port(),
+        token,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "providers": {"defaultModels":{"codex":"policy-model"}, "allowlist":[
+                {"provider":"codex","model":"policy-model","account":"default"}
+            ]},
+            "autonomy":{"default":"auto", "ownerCap":"full", "unattendedCap":"full"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    let (status, decision) = http_req(
+        srv.port(), token, Method::POST, "/api/policy/evaluate",
+        Some(json!({"provider":"codex","surface":"workflow","projectId":"registered-private","autonomy":"auto"})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    assert_eq!(decision["code"], "protected_path", "{decision}");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn boot_hold_blocks_factory_mutations_and_allows_reads_downgrades_and_kill_switch() {
     assert!(is_boot_hold_blocked_autonomy_mode("dark_factory"));
     assert!(is_boot_hold_blocked_autonomy_mode("software_factory"));

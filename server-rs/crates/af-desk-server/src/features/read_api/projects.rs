@@ -204,7 +204,7 @@ pub async fn handle_global_commands(ctx: &Batch1Context<'_>) -> Response<Full<By
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     let project_path = if let Some(pid) = project_id {
-        match run_db(ctx.db, move |db| db.get_project(&pid)).await {
+        match run_db(ctx.db, move |db| Registry::project(db, &pid)).await {
             Ok(project) => Some(PathBuf::from(project.path)),
             Err(err) => return db_error_response(err, ctx),
         }

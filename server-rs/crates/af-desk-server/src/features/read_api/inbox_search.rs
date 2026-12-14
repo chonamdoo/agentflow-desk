@@ -169,6 +169,9 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             _ => return bad_request("Invalid search cursor"),
         };
         let res = run_db(ctx.db, move |db| {
+            if let Some(id) = q.get_mut("projectId") {
+                Registry::aliases(db)?.storage_id(id);
+            }
             let scope = af_desk_db::TranscriptSearchScope {
                 project_id: q.get("projectId").map(String::as_str),
                 session_id: q.get("sessionId").map(String::as_str),

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -82,32 +82,45 @@ impl ProjectionReader {
         }
     }
 
-    pub fn open_readonly(&self) -> Option<Connection> {
-        if !self.db_path.is_file() {
-            return None;
+    fn try_open_readonly(&self) -> Result<Option<Connection>, DbError> {
+        let meta = match fs::symlink_metadata(&self.db_path) {
+            Ok(meta) if meta.is_symlink() => fs::metadata(&self.db_path)?,
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        if !meta.is_file() {
+            return Err(DbError::Io(std::io::Error::other(
+                "projection.db is not a file",
+            )));
         }
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(&self.db_path, flags).ok()?;
-        let _ = conn.busy_timeout(Duration::from_millis(5000));
-        Some(conn)
+        let conn = Connection::open_with_flags(&self.db_path, flags)?;
+        conn.busy_timeout(Duration::from_millis(5000))?;
+        Ok(Some(conn))
+    }
+
+    pub fn open_readonly(&self) -> Option<Connection> {
+        self.try_open_readonly().ok().flatten()
     }
 
     pub fn is_initialized(&self) -> bool {
         let Some(conn) = self.open_readonly() else {
             return false;
         };
-        has_projection_tables(&conn)
+        require_projection_tables(&conn, true).is_ok()
     }
 
     pub fn registered_projects(&self) -> Result<Option<Vec<(String, String)>>, DbError> {
-        let Some(conn) = self.open_readonly() else {
+        let Some(conn) = self.try_open_readonly()? else {
             return Ok(None);
         };
-        if !has_projection_tables(&conn) {
-            return Ok(None);
-        }
         let tx = conn.unchecked_transaction()?;
-        let order = read_project_order(&tx);
+        require_projection_tables(&tx, true)?;
+        tx.prepare(SELECT_PROJECTS)?;
+        tx.prepare(SELECT_RUNS)?;
+        tx.prepare(SELECT_CARDS)?;
+        let order = read_project_order(&tx)?;
         let mut stmt = tx.prepare("SELECT id, path FROM projects ORDER BY rowid")?;
         let mut rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -157,33 +170,10 @@ impl ProjectionReader {
         project_path: Option<&str>,
         af_run: Option<&str>,
     ) -> Result<ProjectionPrShaLookup, DbError> {
-        match fs::metadata(&self.db_path) {
-            Ok(meta) if meta.is_file() => {}
-            Ok(_) => {
-                return Err(DbError::Io(std::io::Error::other(
-                    "projection.db is not a file",
-                )));
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Ok(ProjectionPrShaLookup::ProjectionUnavailable);
-            }
-            Err(err) => return Err(DbError::Io(err)),
-        }
-
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(&self.db_path, flags)?;
-        conn.busy_timeout(Duration::from_millis(5000))?;
-        let mut table_stmt = conn.prepare(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('projects', 'runs', 'meta')",
-        )?;
-        let table_names: HashSet<String> = table_stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<Result<HashSet<_>, _>>()?;
-        if table_names.len() < 3 {
-            return Err(DbError::Io(std::io::Error::other(
-                "projection.db schema is incomplete",
-            )));
-        }
+        let Some(conn) = self.try_open_readonly()? else {
+            return Ok(ProjectionPrShaLookup::ProjectionUnavailable);
+        };
+        require_projection_tables(&conn, false)?;
 
         let mut candidate_ids: Vec<String> = Vec::new();
         let mut push_unique = |id: String| {
@@ -278,7 +268,7 @@ impl ProjectionReader {
         let Some(conn) = self.open_readonly() else {
             return empty_af_state(machine_state_root);
         };
-        if !has_projection_tables(&conn) {
+        if require_projection_tables(&conn, true).is_err() {
             return empty_af_state(machine_state_root);
         }
 
@@ -301,7 +291,7 @@ impl ProjectionReader {
             })
             .filter(|v| v.is_array());
 
-        let order_map = read_project_order(&conn);
+        let order_map = read_project_order(&conn).unwrap_or_default();
         let mut projects_raw = read_projection_projects(&conn);
         if !order_map.is_empty() {
             projects_raw.sort_by_key(|(id, _, _)| order_map.get(id).copied().unwrap_or(usize::MAX));
@@ -428,44 +418,48 @@ fn empty_af_state(machine_state_root: Option<&str>) -> Value {
     })
 }
 
-fn has_projection_tables(conn: &Connection) -> bool {
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('projects', 'runs', 'cards', 'meta')",
-    ) else {
-        return false;
-    };
-    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
-        return false;
-    };
-    let mut found = HashSet::new();
-    for n in rows.flatten() {
-        found.insert(n);
+fn require_projection_tables(conn: &Connection, require_cards: bool) -> Result<(), DbError> {
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table'
+         AND (name IN ('projects', 'runs', 'meta') OR (?1 AND name = 'cards'))",
+        [require_cards],
+        |row| row.get(0),
+    )?;
+    let expected = if require_cards { 4 } else { 3 };
+    if count != expected {
+        return Err(DbError::Io(std::io::Error::other(
+            "projection.db schema is incomplete",
+        )));
     }
-    found.len() == 4
+    Ok(())
+}
+
+fn try_read_meta(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row("SELECT v FROM meta WHERE k = ?1", [key], |r| r.get(0))
+        .optional()
 }
 
 fn read_meta(conn: &Connection, key: &str) -> Option<String> {
-    conn.query_row("SELECT v FROM meta WHERE k = ?1", [key], |r| r.get(0))
-        .optional()
-        .ok()
-        .flatten()
+    try_read_meta(conn, key).ok().flatten()
 }
 
-fn read_project_order(conn: &Connection) -> HashMap<String, usize> {
+fn read_project_order(conn: &Connection) -> Result<HashMap<String, usize>, DbError> {
     let mut map = HashMap::new();
-    if let Some(raw) = read_meta(conn, "project_order_json")
-        && let Ok(list) = serde_json::from_str::<Vec<String>>(&raw)
-    {
+    if let Some(raw) = try_read_meta(conn, "project_order_json")? {
+        let list = serde_json::from_str::<Vec<String>>(&raw)?;
         for (idx, id) in list.into_iter().enumerate() {
             map.insert(id, idx);
         }
     }
-    map
+    Ok(map)
 }
 
+const SELECT_PROJECTS: &str = "SELECT id, path, kit_json FROM projects ORDER BY rowid ASC";
+const SELECT_RUNS: &str = "SELECT origin, project, run, card_state, desired, row_json FROM runs ORDER BY project ASC, run ASC";
+const SELECT_CARDS: &str = "SELECT project, key, origin, title, provider, host, request_id, run, card_state, exec_args_json FROM cards ORDER BY project ASC, key ASC";
+
 fn read_projection_projects(conn: &Connection) -> Vec<(String, String, Option<String>)> {
-    let Ok(mut stmt) = conn.prepare("SELECT id, path, kit_json FROM projects ORDER BY rowid ASC")
-    else {
+    let Ok(mut stmt) = conn.prepare(SELECT_PROJECTS) else {
         return Vec::new();
     };
     let Ok(rows) = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) else {
@@ -477,9 +471,7 @@ fn read_projection_projects(conn: &Connection) -> Vec<(String, String, Option<St
 fn read_projection_runs(
     conn: &Connection,
 ) -> Vec<(String, String, String, String, String, String)> {
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT origin, project, run, card_state, desired, row_json FROM runs ORDER BY project ASC, run ASC",
-    ) else {
+    let Ok(mut stmt) = conn.prepare(SELECT_RUNS) else {
         return Vec::new();
     };
     let Ok(rows) = stmt.query_map([], |r| {
@@ -582,9 +574,7 @@ impl ProjectionCard {
 }
 
 fn read_projection_cards(conn: &Connection) -> Vec<ProjectionCard> {
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT project, key, origin, title, provider, host, request_id, run, card_state, exec_args_json FROM cards ORDER BY project ASC, key ASC",
-    ) else {
+    let Ok(mut stmt) = conn.prepare(SELECT_CARDS) else {
         return Vec::new();
     };
     let Ok(rows) = stmt.query_map([], |r| {
@@ -621,4 +611,81 @@ fn has_table(conn: &Connection, table: &str) -> bool {
 fn non_empty_trimmed(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then_some(trimmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::projection_writer::ProjectionWriter;
+
+    fn temp_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("af-proj-reader-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create projection directory");
+        dir
+    }
+
+    fn write_empty_projection(dir: &Path) {
+        ProjectionWriter::for_data_dir(dir)
+            .apply_snapshot_value(&json!({"schema": "af-board/1", "projects": []}))
+            .expect("write empty projection");
+    }
+
+    #[test]
+    fn registered_projects_distinguishes_missing_from_empty_projection() {
+        let dir = temp_dir();
+        let reader = ProjectionReader::for_data_dir(&dir);
+        assert_eq!(reader.registered_projects().expect("missing"), None);
+        write_empty_projection(&dir);
+        assert_eq!(reader.registered_projects().expect("empty"), Some(vec![]));
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn registered_projects_rejects_non_file_and_corrupt_database() {
+        let dir = temp_dir();
+        let reader = ProjectionReader::for_data_dir(&dir);
+        fs::create_dir(&reader.db_path).expect("create directory at projection path");
+        assert!(matches!(reader.registered_projects(), Err(DbError::Io(_))));
+        fs::remove_dir(&reader.db_path).expect("remove directory");
+        fs::write(&reader.db_path, b"not a sqlite database").expect("write corrupt projection");
+        assert!(matches!(
+            reader.registered_projects(),
+            Err(DbError::Sqlite(_))
+        ));
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn registered_projects_rejects_invalid_order_and_incomplete_schema() {
+        let dir = temp_dir();
+        let reader = ProjectionReader::for_data_dir(&dir);
+        write_empty_projection(&dir);
+        let conn = Connection::open(&reader.db_path).expect("open projection");
+        conn.execute(
+            "UPDATE meta SET v = 'invalid' WHERE k = 'project_order_json'",
+            [],
+        )
+        .expect("corrupt order");
+        assert!(reader.registered_projects().is_err());
+        conn.execute_batch(
+            "UPDATE meta SET v = '[]' WHERE k = 'project_order_json';
+             ALTER TABLE runs RENAME COLUMN run TO broken;",
+        )
+        .expect("break runs schema");
+        assert!(matches!(
+            reader.registered_projects(),
+            Err(DbError::Sqlite(_))
+        ));
+        conn.execute_batch("ALTER TABLE runs RENAME COLUMN broken TO run; DROP TABLE cards;")
+            .expect("remove cards table");
+        assert!(matches!(reader.registered_projects(), Err(DbError::Io(_))));
+        assert_eq!(
+            reader
+                .lookup_pr_commit_sha("local", None, None)
+                .expect("PR lookup"),
+            ProjectionPrShaLookup::ProjectionUnavailable
+        );
+        drop(conn);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
 }

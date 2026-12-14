@@ -413,6 +413,124 @@ async fn t2_starter_set_filters_github_is_idempotent_and_enforces_auth_and_route
 }
 
 #[tokio::test]
+async fn registered_project_reuses_automation_settings_targets_and_runs() {
+    let h = Harness::start("registered-project").await;
+    let stored = create_project(&h, "before-registration", "local").await;
+    let state = h.server.state();
+    let db = state.db.as_ref().expect("db");
+    db.set_project_automation_settings(&stored, false)
+        .expect("disable stored project");
+    let path = db.get_project(&stored).expect("stored project").path;
+    let projection = af_desk_db::ProjectionWriter::for_data_dir(&h.data_dir);
+    let project = json!({"id":"af-registered","path":path,"board":{"runs":[]}});
+    projection
+        .apply_snapshot_value(&json!({"schema":"af-board/1","projects":[project]}))
+        .expect("register existing project");
+    let settings = "/api/projects/af-registered/automations/settings";
+    let (status, before) = req_json(h.port(), TOKEN, "GET", settings, None).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    assert_eq!(
+        before,
+        json!({"projectId":"af-registered", "enabled":false})
+    );
+    let (status, after) = req_json(
+        h.port(),
+        TOKEN,
+        "PATCH",
+        settings,
+        Some(&json!({"enabled":true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["projectId"], "af-registered");
+    assert_eq!(
+        db.get_project_automation_settings(&stored)
+            .expect("retained settings")["enabled"],
+        true
+    );
+
+    let (status, starter) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/projects/af-registered/automations/starter",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{starter}");
+    let auto = &starter["automations"][0];
+    assert_eq!(auto["target"]["projectId"], "af-registered");
+    let id = auto["id"].as_str().expect("starter id");
+    assert_eq!(
+        db.get_automation(id).expect("stored starter").target["projectId"],
+        stored
+    );
+    let run = db
+        .create_automation_run(id, Some(&stored))
+        .expect("stored run");
+    let (status, list) = req_json(
+        h.port(),
+        TOKEN,
+        "GET",
+        "/api/automations?projectId=af-registered",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let item = list["automations"]
+        .as_array()
+        .expect("automation list")
+        .iter()
+        .find(|item| item["automation"]["id"] == id)
+        .expect("registered starter");
+    assert_eq!(item["automation"]["target"]["projectId"], "af-registered");
+    assert_eq!(item["states"][0]["projectId"], "af-registered");
+    assert_eq!(item["lastRun"]["id"], run.id);
+    assert_eq!(item["lastRun"]["projectId"], "af-registered");
+    assert_eq!(item["lastRun"]["scope"]["projectId"], "af-registered");
+
+    let (status, prefs) = req_json(
+        h.port(),
+        TOKEN,
+        "PATCH",
+        "/api/settings",
+        Some(&json!({"automations":{"enabled":true}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{prefs}");
+    let (status, snapshot) = req_json(h.port(), TOKEN, "GET", "/api/snapshot", None).await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    let target = snapshot["automations"]
+        .as_array()
+        .expect("snapshot automations")
+        .iter()
+        .find(|item| item["id"] == id)
+        .expect("retained automation");
+    assert_eq!(target["target"]["projectId"], "af-registered");
+
+    projection
+        .apply_snapshot_value(&json!({"schema":"af-board/1","projects":[
+            project, {"id":"af-duplicate","path":path,"board":{"runs":[]}}
+        ]}))
+        .expect("ambiguous registration");
+    let (status, error) = req_json(
+        h.port(),
+        TOKEN,
+        "PATCH",
+        settings,
+        Some(&json!({"enabled":false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(
+        db.get_project_automation_settings(&stored)
+            .expect("unchanged settings")["enabled"],
+        true
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn t3_upcoming_runs_respects_switches_pause_skip_next_filter_and_sort() {
     let h = Harness::start("upcoming").await;
     let p1 = create_project(&h, "proj-alpha", "local").await;

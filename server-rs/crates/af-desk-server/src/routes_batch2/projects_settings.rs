@@ -93,7 +93,13 @@ pub async fn handle(
             }
             detected_pre = Some(det);
         }
-        let res = run_db(ctx.db, move |db| db.create_project(&normalized)).await;
+        let res = run_db(ctx.db, move |db| {
+            let registry = Registry::aliases(db)?;
+            let (mut project, created) = db.create_project(&normalized)?;
+            registry.public_id(&mut project.id);
+            Ok((project, created))
+        })
+        .await;
         return Some(match res {
             Ok((project, created)) => {
                 if created && let Some(ref srv) = ctx.server_state {
@@ -200,11 +206,8 @@ pub async fn handle(
             for id in &mut ids {
                 registry.storage_id(id);
             }
-            let mut projects = db.reorder_projects(&ids)?;
-            for project in &mut projects {
-                registry.public_id(&mut project.id);
-            }
-            Ok(projects)
+            db.reorder_projects(&ids)?;
+            Ok(Registry::load(db, false)?.projects)
         })
         .await;
         return Some(match res {
@@ -246,7 +249,8 @@ pub async fn handle(
                         Ok(proj) => proj,
                         Err(err) => return Some(db_error_response(err, &b1)),
                     };
-                    let project_id = project.id.clone();
+                    let mut project_id = project.id;
+                    registry.public_id(&mut project_id);
                     let project_path = PathBuf::from(&project.path);
                     let diag = match tokio::task::spawn_blocking(move || {
                         diagnose_project_config(&project_path)

@@ -1201,8 +1201,9 @@ pub async fn handle(
         && let ["", "projects", project, "swarm", "batches"] =
             path.split('/').collect::<Vec<_>>().as_slice()
     {
-        let id = project.to_string();
+        let mut id = project.to_string();
         let result = run_db(ctx.db, move |db| {
+            Registry::aliases(db)?.storage_id(&mut id);
             db.proposed_pm_batches(&id)?.into_iter().map(|plan| {
                 let body:Value = serde_json::from_str(&plan.body_json)?;
                 Ok(json!({"batchId":plan.plan_id,"planSha":plan.plan_sha,"state":"proposed","baseOid":body["baseOid"],"slices":body["slices"]}))
@@ -1248,12 +1249,17 @@ pub async fn handle(
                 "Expected planSha",
             ));
         };
+        let mut id = project.to_string();
+        match run_db(ctx.db, Registry::aliases).await {
+            Ok(registry) => registry.storage_id(&mut id),
+            Err(err) => return Some(db_error_response(err, &b1)),
+        }
         let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
             Arc::clone(ctx.db),
             Arc::clone(ctx.state),
             Arc::clone(ctx.realtime),
             ctx.data_dir.to_owned(),
-            project.to_string(),
+            id,
             None,
         );
         let batch_id = batch.to_string();
@@ -1847,14 +1853,18 @@ pub async fn handle(
                 ) {
                     return Err(agy_ro_conflict_err());
                 }
-                db.update_session_with_policy_meta(&sid, &patch_body, policy_meta.as_ref())
+                let registry = session_registry(db, &current)?;
+                let (mut session, _) =
+                    db.update_session_with_policy_meta(&sid, &patch_body, policy_meta.as_ref())?;
+                registry.session(&mut session);
+                Ok(session)
             })
             .await;
             if res.is_ok() {
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             }
             return Some(match res {
-                Ok((session, _seq)) => {
+                Ok(session) => {
                     json_response_opts(StatusCode::OK, &session, ctx.csp_host, ctx.skip_csp)
                 }
                 Err(DbError::Conflict { code, .. })
@@ -2148,7 +2158,10 @@ pub async fn handle(
                     ) {
                         return Err(agy_ro_conflict_err());
                     }
-                    db.fork_session(&sid, &resolved)
+                    let registry = session_registry(db, &source)?;
+                    let (mut session, seq) = db.fork_session(&sid, &resolved)?;
+                    registry.session(&mut session);
+                    Ok((session, seq))
                 })
                 .await;
                 return Some(match res {
@@ -2185,14 +2198,16 @@ pub async fn handle(
                 let lock = ctx.state.session_lock(&sid);
                 let _guard = lock.lock().await;
                 let sid_role_check = sid.clone();
-                if let Err(err) = run_db(ctx.db, move |db| {
-                    db.get_session(&sid_role_check)?.validate_wire_role()?;
-                    Ok(())
+                let registry = match run_db(ctx.db, move |db| {
+                    let session = db.get_session(&sid_role_check)?;
+                    session.validate_wire_role()?;
+                    session_registry(db, &session)
                 })
                 .await
                 {
-                    return Some(db_error_response(err, &b1));
-                }
+                    Ok(registry) => registry,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
                 if archive {
                     cancel_active_turn(ctx.state, &sid);
                     ctx.state.clear_queued_turn_wakes(&sid);
@@ -2286,6 +2301,7 @@ pub async fn handle(
                     WorktreeRemovalOutcome::none()
                 };
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                registry.session(&mut session);
                 return Some(json_response_opts(
                     StatusCode::OK,
                     &json!({
@@ -2398,6 +2414,14 @@ pub async fn handle(
     }
 
     None
+}
+
+fn session_registry(db: &DeskDb, session: &SessionRecord) -> Result<Registry, DbError> {
+    if session.project_id.is_some() {
+        Registry::aliases(db)
+    } else {
+        Ok(Registry::default())
+    }
 }
 
 async fn handle_session_switch_account(
@@ -2539,9 +2563,9 @@ async fn handle_session_switch_account(
     let switch_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
     let provider_update_switch = Arc::clone(&ctx.state.provider_update);
     let outcome = match run_db(ctx.db, move |db| {
-        db.get_session(&sid_db)?.validate_wire_role()?;
+        let current = db.get_session(&sid_db)?;
+        current.validate_wire_role()?;
         if gate_retry {
-            let current = db.get_session(&sid_db)?;
             let target_model = input
                 .model
                 .as_ref()
@@ -2594,7 +2618,12 @@ async fn handle_session_switch_account(
                 current.project_id.as_deref(),
             )?;
         }
-        crate::account_failover::apply_manual_session_switch_on_db(db, &data_dir, &sid_db, input)
+        let registry = session_registry(db, &current)?;
+        let mut outcome = crate::account_failover::apply_manual_session_switch_on_db(
+            db, &data_dir, &sid_db, input,
+        )?;
+        registry.session(&mut outcome.session);
+        Ok(outcome)
     })
     .await
     {
@@ -2744,12 +2773,14 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
         if let Some(tid) = turn_id_for_create {
             req_body.insert("turnId".to_string(), Value::String(tid));
         }
-        db.create_side_chat_session(&sid_create, &Value::Object(req_body))
+        let registry = session_registry(db, &source)?;
+        let (session, seq) = db.create_side_chat_session(&sid_create, &Value::Object(req_body))?;
+        Ok((session, seq, registry))
     })
     .await;
 
-    let (mut side_session, mut seq) = match create_res {
-        Ok(pair) => pair,
+    let (mut side_session, mut seq, registry) = match create_res {
+        Ok(result) => result,
         Err(DbError::Conflict { code, .. })
             if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
         {
@@ -2826,6 +2857,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
     }
 
+    registry.session(&mut side_session);
     json_response_opts(
         StatusCode::CREATED,
         &json!({
@@ -3380,9 +3412,12 @@ async fn handle_orchestration(
     if sub == "/overview" && *method == Method::GET {
         let res = run_db(ctx.db, |db| {
             let (orch, mut pms) = db.role_session_refs()?;
-            Registry::aliases(db)?.public_keys(&mut pms);
-            let notices = db.list_notices(None)?;
-            let conflicts = db.list_conflicts(None)?;
+            let registry = Registry::aliases(db)?;
+            registry.public_keys(&mut pms);
+            let mut notices = db.list_notices(None)?;
+            let mut conflicts = db.list_conflicts(None)?;
+            registry.public_rows(&mut notices);
+            registry.public_rows(&mut conflicts);
             Ok(json!({
                 "orchestrator": orch,
                 "pms": pms,
@@ -3398,7 +3433,8 @@ async fn handle_orchestration(
     }
     if sub == "/roles" && *method == Method::GET {
         let res = run_db(ctx.db, |db| {
-            let (orch, pms) = db.role_session_refs()?;
+            let (orch, mut pms) = db.role_session_refs()?;
+            Registry::aliases(db)?.public_keys(&mut pms);
             Ok(json!({ "orchestrator": orch, "pms": pms }))
         })
         .await;
@@ -3409,8 +3445,17 @@ async fn handle_orchestration(
     }
     if sub == "/notices" && *method == Method::GET {
         let q = parse_query_map(ctx.raw_query);
-        let pid = q.get("projectId").cloned();
-        let res = run_db(ctx.db, move |db| db.list_notices(pid.as_deref())).await;
+        let mut pid = q.get("projectId").cloned();
+        let res = run_db(ctx.db, move |db| {
+            let registry = Registry::aliases(db)?;
+            if let Some(id) = &mut pid {
+                registry.storage_id(id);
+            }
+            let mut notices = db.list_notices(pid.as_deref())?;
+            registry.public_rows(&mut notices);
+            Ok(notices)
+        })
+        .await;
         return Some(match res {
             Ok(v) => json_response_opts(
                 StatusCode::OK,
@@ -3432,8 +3477,17 @@ async fn handle_conflicts(
     let b1 = ctx.as_batch1();
     if path == "/conflicts" && *method == Method::GET {
         let q = parse_query_map(ctx.raw_query);
-        let pid = q.get("projectId").cloned();
-        let res = run_db(ctx.db, move |db| db.list_conflicts(pid.as_deref())).await;
+        let mut pid = q.get("projectId").cloned();
+        let res = run_db(ctx.db, move |db| {
+            let registry = Registry::aliases(db)?;
+            if let Some(id) = &mut pid {
+                registry.storage_id(id);
+            }
+            let mut conflicts = db.list_conflicts(pid.as_deref())?;
+            registry.public_rows(&mut conflicts);
+            Ok(conflicts)
+        })
+        .await;
         return Some(match res {
             Ok(list) => json_response_opts(
                 StatusCode::OK,
@@ -3462,7 +3516,8 @@ async fn handle_conflicts(
         if !rest.contains('/') && *method == Method::GET {
             let id = rest.to_string();
             let res = run_db(ctx.db, move |db| {
-                let all = db.list_conflicts(None)?;
+                let mut all = db.list_conflicts(None)?;
+                Registry::aliases(db)?.public_rows(&mut all);
                 all.into_iter()
                     .find(|c| c.get("id").and_then(Value::as_str) == Some(&id))
                     .ok_or_else(|| af_desk_db::DbError::NotFound {

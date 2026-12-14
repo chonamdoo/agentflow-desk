@@ -23,15 +23,32 @@ pub(crate) fn provision_missing(db: &DeskDb, projects: &[Value]) -> Result<(), D
         return Ok(());
     }
     let stored = db.list_projects(true)?;
-    let mut paths: HashSet<_> = stored.iter().map(|p| canonical(&p.path)).collect();
+    let mut paths = HashMap::with_capacity(stored.len());
     let ids: HashSet<_> = stored.iter().map(|p| p.id.as_str()).collect();
+    for project in &stored {
+        paths
+            .entry(canonical(&project.path))
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(project));
+    }
     for project in projects {
         let id = project["id"].as_str().ok_or_else(ambiguous)?;
         let path = project["path"].as_str().ok_or_else(ambiguous)?;
-        if !Path::new(path).is_absolute() || ids.contains(id) || !paths.insert(canonical(path)) {
+        if !Path::new(path).is_absolute() {
             continue;
         }
-        db.create_project(&json!({"id": id, "path": path}))?;
+        let key = canonical(path);
+        if let Some(existing) = paths.get(&key) {
+            if let Some(existing) = existing
+                && existing.archived_at.is_some()
+                && (existing.id == id || !ids.contains(id))
+            {
+                db.restore_registered_project(&existing.id)?;
+            }
+        } else if !ids.contains(id) {
+            db.create_project(&json!({"id": id, "path": path}))?;
+            paths.insert(key, None);
+        }
     }
     Ok(())
 }
@@ -134,6 +151,43 @@ impl Registry {
         Ok(result)
     }
 
+    pub fn register(db: &DeskDb, project: &Value) -> Result<(), DbError> {
+        let id = project["id"].as_str().ok_or_else(ambiguous)?;
+        let path = project["path"].as_str().ok_or_else(ambiguous)?;
+        let view = Self::from_rows(db, std::iter::once((id.to_owned(), path.to_owned())), true)?;
+        match view.projects.first() {
+            Some(p) if p.archived_at.is_some() => {
+                db.restore_registered_project(view.storage.get(id).map_or(id, String::as_str))?;
+            }
+            Some(_) => {}
+            None => {
+                db.create_project(&json!({"id": id, "path": path}))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn removal_id(db: &DeskDb, mut target: String) -> Result<Option<String>, DbError> {
+        Self::aliases(db)?.storage_id(&mut target);
+        let path = canonical(&target);
+        let mut matches = db.list_projects(false)?.into_iter().filter(|p| {
+            p.id == target || (Path::new(&target).is_absolute() && canonical(&p.path) == path)
+        });
+        let id = matches.next().map(|p| p.id);
+        if matches.next().is_some() {
+            return Err(ambiguous());
+        }
+        Ok(id)
+    }
+
+    pub fn public_rows(&self, rows: &mut [Value]) {
+        for row in rows {
+            if let Some(Value::String(id)) = row.get_mut("projectId") {
+                self.public_id(id);
+            }
+        }
+    }
+
     pub fn storage_id(&self, id: &mut String) {
         if let Some(stored) = self.storage.get(id) {
             id.clone_from(stored);
@@ -171,7 +225,14 @@ impl Registry {
             let payload = &mut event.payload;
             let field = match event.event_type.as_str() {
                 "project.created" | "project.updated" => "/project/id",
-                "project.archived" | "project.removed" => "/projectId",
+                "projects.reordered" => "/projectIds",
+                "project.archived"
+                | "project.removed"
+                | "project.github_disconnected"
+                | "factory.loop.updated"
+                | "factory.item.updated"
+                | "factory.lesson.updated"
+                | "factory.digest.created" => "/projectId",
                 "session.created" | "session.updated" => "/session/projectId",
                 "inbox.created" | "inbox.updated" => "/item/projectId",
                 _ => continue,
@@ -183,8 +244,16 @@ impl Registry {
             if view.public.is_empty() {
                 break;
             }
-            if let Some(Value::String(id)) = payload.pointer_mut(field) {
-                view.public_id(id);
+            match payload.pointer_mut(field) {
+                Some(Value::String(id)) => view.public_id(id),
+                Some(Value::Array(ids)) if field == "/projectIds" => {
+                    for value in ids {
+                        if let Value::String(id) = value {
+                            view.public_id(id);
+                        }
+                    }
+                }
+                _ => {}
             }
             if field == "/session/projectId" {
                 for key in ["/session/scope/projectId", "/originalProjectId"] {
@@ -208,6 +277,27 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_registration_restores_the_original_row_after_external_readd() {
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap();
+        let path = std::env::temp_dir();
+        let (project, _) = db
+            .create_project(&json!({"id":"stored","path":path,"name":"Original"}))
+            .unwrap();
+        db.update_project(&project.id, &json!({"pinned":true}))
+            .unwrap();
+        let alias = json!({"id":"registered","path":path.join(".")});
+        Registry::register(&db, &alias).unwrap();
+        db.archive_project(&project.id).unwrap();
+        provision_missing(&db, std::slice::from_ref(&alias)).unwrap();
+        let view = Registry::snapshot(&db, Some(&json!({"projects":[alias]}))).unwrap();
+        assert_eq!(view.projects[0].id, "registered");
+        assert_eq!(view.projects[0].name, "Original");
+        assert!(view.projects[0].pinned);
+        assert_eq!(db.list_projects(true).unwrap().len(), 1);
+        assert!(db.get_project("stored").unwrap().archived_at.is_none());
+    }
 
     #[test]
     fn registration_cannot_redirect_an_existing_id_to_another_projects_data() {
