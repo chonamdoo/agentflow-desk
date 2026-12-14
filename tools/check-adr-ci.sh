@@ -140,7 +140,6 @@ SERVER_TEST_TARGETS=(
   "mcp_codemode_contract_e2e"
   "pm_swarm_home_routing_e2e"
   "pm_swarm_mcp_e2e"
-  "c53_swarm_parallel_retry_e2e"
   "room_skill_mcp_e2e"
   "agy_pm_sandbox_e2e"
   "dc3_grounding_wiring_e2e"
@@ -173,6 +172,7 @@ SERVER_TEST_TARGETS=(
   "lsp_manager_ls1_e2e"
   "incidents_c36_e2e"
   "bot_dashboard_n01_e2e"
+  "c53_swarm_parallel_retry_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(

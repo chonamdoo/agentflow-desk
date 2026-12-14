@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::{
     DbError, DeskDb, NewPmSwarmSlice, PmSwarmSlice, SliceMode, SliceProvenance, SliceState,
-    slice_ref_for_plan,
+    plan_slice_request_id, slice_attempt_for_plan, slice_ref_for_plan,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -197,6 +197,7 @@ enum SliceBoardMatch<'a> {
         card: Option<&'a BoardCard>,
     },
     QueuedRequest,
+    Cancelled,
     ConfirmedAbsent,
 }
 
@@ -276,6 +277,9 @@ fn find_board_evidence_for_slice<'a>(
         if card.card_state.eq_ignore_ascii_case("queued") {
             return SliceBoardMatch::QueuedRequest;
         }
+        if board_card_is_aborted(card) {
+            return SliceBoardMatch::Cancelled;
+        }
     }
     if let Some(request) = project
         .requests
@@ -296,6 +300,9 @@ fn find_board_evidence_for_slice<'a>(
         }
         if request.is_active_queued() {
             return SliceBoardMatch::QueuedRequest;
+        }
+        if request.is_cancelled() {
+            return SliceBoardMatch::Cancelled;
         }
     }
     SliceBoardMatch::ConfirmedAbsent
@@ -320,14 +327,14 @@ fn board_card_is_merged(card: &BoardCard) -> bool {
 }
 
 fn next_retry_request_id(plan_id: &str, slice_ref: &str, existing: &[PmSwarmSlice]) -> String {
-    let prefix = format!("{plan_id}:{slice_ref}:retry-");
     let max_attempt = existing
         .iter()
-        .filter_map(|s| s.request_id.strip_prefix(&prefix))
-        .filter_map(|n| n.parse::<u32>().ok())
+        .filter_map(|s| slice_attempt_for_plan(plan_id, &s.request_id))
+        .filter(|(seen_ref, _)| *seen_ref == slice_ref)
+        .map(|(_, attempt)| attempt)
         .max()
         .unwrap_or(0);
-    format!("{prefix}{}", max_attempt + 1)
+    plan_slice_request_id(plan_id, slice_ref, max_attempt + 1)
 }
 
 fn latest_slices_by_ref<'a>(
@@ -352,6 +359,7 @@ fn classify_slice_for_retry(
         SliceState::Withdrawn => RetrySliceClass::RetryableFailed,
         SliceState::Unknown => match evidence {
             SliceBoardMatch::QueuedRequest => RetrySliceClass::UnknownInFlight,
+            SliceBoardMatch::Cancelled => RetrySliceClass::Cancelled,
             SliceBoardMatch::ConfirmedAbsent => RetrySliceClass::RetryableFailed,
             SliceBoardMatch::ConfirmedRun { run, card, .. } => {
                 if run.is_some_and(BoardRun::is_aborted) || card.is_some_and(board_card_is_aborted)
@@ -367,6 +375,7 @@ fn classify_slice_for_retry(
             }
         },
         SliceState::Submitted => match evidence {
+            SliceBoardMatch::Cancelled => RetrySliceClass::Cancelled,
             SliceBoardMatch::ConfirmedRun { run, card, .. } => {
                 if run.is_some_and(BoardRun::is_aborted) || card.is_some_and(board_card_is_aborted)
                 {
@@ -395,6 +404,7 @@ fn slice_board_status(
         SliceState::Draft | SliceState::Scoped => "proposed",
         SliceState::Withdrawn => "withdrawn",
         SliceState::Unknown => match evidence {
+            Some(SliceBoardMatch::Cancelled) => "cancelled",
             Some(SliceBoardMatch::ConfirmedRun { run, card, .. }) => {
                 if run.is_some_and(BoardRun::is_aborted) || card.is_some_and(board_card_is_aborted)
                 {
@@ -418,6 +428,7 @@ fn slice_board_status(
         },
         SliceState::Approved | SliceState::Submitting => "running",
         SliceState::Submitted => match evidence {
+            Some(SliceBoardMatch::Cancelled) => "cancelled",
             Some(SliceBoardMatch::ConfirmedRun { run, card, .. }) => {
                 if run.is_some_and(BoardRun::is_aborted) || card.is_some_and(board_card_is_aborted)
                 {
@@ -811,12 +822,13 @@ impl DeskPmBackend {
             &BTreeSet::new(),
         )
         .await
-        .unwrap_or_default();
+        .map_err(db_error)?;
         let tasks: BTreeMap<_, _> = body
             .slices
             .iter()
-            .map(|s| (format!("{plan_id}:{}", s.slice_ref), s.task.clone()))
+            .map(|s| (s.slice_ref.clone(), s.task.clone()))
             .collect();
+        let dispatch_plan_id = plan_id.clone();
         let slices = run_db(&self.db, move |db| {
             let tracked = crate::swarm_scope_core::list_tracked_files_at_oid(&root, &body.base_oid);
             db.decide_pm_batch(&project_id, &plan_id, &sha, true, |project, estop| {
@@ -837,31 +849,43 @@ impl DeskPmBackend {
                         message: "Global hold is active".into(),
                     });
                 }
+                if let Some(reason) = scope_measure.status.degraded.as_deref() {
+                    return Err(DbError::Conflict {
+                        code: "scope_measurement_degraded",
+                        message: format!(
+                            "Cannot approve batch while scope measurement is degraded: {reason}"
+                        ),
+                    });
+                }
                 let tracked = tracked.map_err(|_| DbError::Conflict {
                     code: "invalid_base_oid",
                     message: "Cannot resolve the plan base".into(),
                 })?;
-                let batch: BTreeMap<_, _> = project
+                let plan_slices: Vec<_> = project
                     .iter()
                     .filter(|s| s.plan_id.as_deref() == Some(&plan_id))
-                    .map(|s| (s.request_id.as_str(), s))
                     .collect();
-                if batch.len() < 2
+                let batch: BTreeMap<_, _> = plan_slices
+                    .iter()
+                    .filter_map(|s| {
+                        slice_ref_for_plan(&plan_id, &s.request_id).map(|slice_ref| (slice_ref, *s))
+                    })
+                    .collect();
+                if plan_slices.len() < 2
+                    || batch.len() != plan_slices.len()
                     || batch.len() != body.slices.len()
                     || body.slices.iter().any(|planned| {
-                        batch
-                            .get(format!("{plan_id}:{}", planned.slice_ref).as_str())
-                            .is_none_or(|stored| {
-                                stored.pinned_provider != planned.provider
-                                    || stored.pinned_model != planned.model
-                                    || stored.pinned_effort != planned.effort
-                                    || serde_json::from_str::<Vec<String>>(
-                                        &stored.declared_owned_paths_json,
-                                    )
-                                    .ok()
-                                    .as_ref()
-                                        != Some(&planned.owned_paths)
-                            })
+                        batch.get(planned.slice_ref.as_str()).is_none_or(|stored| {
+                            stored.pinned_provider != planned.provider
+                                || stored.pinned_model != planned.model
+                                || stored.pinned_effort != planned.effort
+                                || serde_json::from_str::<Vec<String>>(
+                                    &stored.declared_owned_paths_json,
+                                )
+                                .ok()
+                                .as_ref()
+                                    != Some(&planned.owned_paths)
+                        })
                     })
                 {
                     return Err(DbError::Conflict {
@@ -904,7 +928,9 @@ impl DeskPmBackend {
         .map_err(db_error)?;
         let mut submitted = Vec::new();
         for (index, slice) in slices.iter().enumerate() {
-            let result = match tasks.get(&slice.request_id) {
+            let result = match slice_ref_for_plan(&dispatch_plan_id, &slice.request_id)
+                .and_then(|slice_ref| tasks.get(slice_ref))
+            {
                 Some(task) => self.dispatch_batch_slice(slice, task).await,
                 None => Err(PmToolError::new("invalid_plan", "Missing slice task")),
             };
@@ -1090,11 +1116,15 @@ impl DeskPmBackend {
                 })
                 .cloned()
                 .collect();
-            let included_in_integration =
-                matches!(status, "done" | "merged") && !scope_measure.status.completion_withheld;
+            let scope_degraded = scope_measure.status.degraded.is_some();
+            let scope_matches_approved = !scope_degraded && slice_drifts.is_empty();
+            let included_in_integration = matches!(status, "done" | "merged")
+                && !scope_measure.status.completion_withheld
+                && !scope_degraded
+                && slice_drifts.is_empty();
             match status {
                 "done" | "merged" => {
-                    if !scope_measure.status.completion_withheld {
+                    if included_in_integration {
                         included_slice_ids.push(slice.slice_id.clone());
                     }
                 }
@@ -1132,14 +1162,17 @@ impl DeskPmBackend {
                 "completedAt": board_run.and_then(|r| r.completed_at.as_deref()),
                 "declaredOwnedPaths": planned.owned_paths,
                 "actualChangedPaths": actual_changed_paths,
-                "scopeMatchesApproved": slice_drifts.is_empty(),
+                "scopeMatchesApproved": scope_matches_approved,
                 "scopeDrift": slice_drifts,
                 "includedInIntegration": included_in_integration,
                 "retryable": retryable,
             }));
         }
+        let scope_degraded = scope_measure.status.degraded.is_some();
         let integration_ready = plan.approved_at.is_some()
             && !scope_measure.status.completion_withheld
+            && !scope_degraded
+            && scope_measure.status.scope_drift.is_empty()
             && unknown_slice_ids.is_empty()
             && failed_slice_ids.is_empty()
             && running_slice_ids.is_empty()
@@ -1148,7 +1181,10 @@ impl DeskPmBackend {
             "proposed"
         } else if plan.approved_at.is_none() {
             "rejected"
-        } else if scope_measure.status.completion_withheld {
+        } else if scope_measure.status.completion_withheld
+            || scope_degraded
+            || !scope_measure.status.scope_drift.is_empty()
+        {
             "conflict"
         } else if !failed_slice_ids.is_empty() || !unknown_slice_ids.is_empty() {
             "partial_failure"
@@ -1332,6 +1368,7 @@ impl DeskPmBackend {
                 .is_none_or(|r| !selected_refs.iter().any(|sel| sel == r))
         });
         let mut extra_excluded_runs = BTreeSet::new();
+        let mut retried_source_slice_ids = BTreeSet::new();
         let mut expected_latest = Vec::with_capacity(selected_refs.len());
         let mut new_slices = Vec::with_capacity(selected_refs.len());
         let mut candidates = Vec::with_capacity(selected_refs.len());
@@ -1341,6 +1378,7 @@ impl DeskPmBackend {
             .map_err(db_error)?;
         for slice_ref in &selected_refs {
             let (planned, source, _) = class_by_ref[slice_ref.as_str()];
+            retried_source_slice_ids.insert(source.slice_id.clone());
             if let Some(run_id) = source.af_run_id.as_deref() {
                 extra_excluded_runs.insert(run_id.to_string());
             }
@@ -1405,12 +1443,25 @@ impl DeskPmBackend {
                             message: "Global hold is active".into(),
                         });
                     }
+                    if let Some(reason) = scope_measure.status.degraded.as_deref() {
+                        return Err(DbError::Conflict {
+                            code: "scope_measurement_degraded",
+                            message: format!(
+                                "Cannot retry batch while scope measurement is degraded: {reason}"
+                            ),
+                        });
+                    }
                     let tracked = tracked.map_err(|_| DbError::Conflict {
                         code: "invalid_base_oid",
                         message: "Cannot resolve the plan base".into(),
                     })?;
+                    let remaining_project: Vec<_> = project
+                        .iter()
+                        .filter(|s| !retried_source_slice_ids.contains(&s.slice_id))
+                        .cloned()
+                        .collect();
                     let mut active_leases = active_leases_from_slices_excluding_runs(
-                        project,
+                        &remaining_project,
                         &scope_measure.released_run_ids,
                     );
                     active_leases.extend(live_dirty_leases(&scope_measure.dirty_by_run));

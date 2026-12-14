@@ -130,8 +130,17 @@ impl BoardRequest {
         !self.state.as_deref().is_some_and(|s| {
             s.eq_ignore_ascii_case("cancelled")
                 || s.eq_ignore_ascii_case("canceled")
+                || s.eq_ignore_ascii_case("aborted")
                 || s.eq_ignore_ascii_case("refused")
                 || s.eq_ignore_ascii_case("failed")
+        })
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.state.as_deref().is_some_and(|s| {
+            s.eq_ignore_ascii_case("cancelled")
+                || s.eq_ignore_ascii_case("canceled")
+                || s.eq_ignore_ascii_case("aborted")
         })
     }
 }

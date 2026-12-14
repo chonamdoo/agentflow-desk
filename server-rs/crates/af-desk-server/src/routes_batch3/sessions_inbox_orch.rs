@@ -1223,12 +1223,17 @@ pub async fn handle(
         && let ["", "projects", project, "swarm", "batches", batch] =
             path.split('/').collect::<Vec<_>>().as_slice()
     {
+        let mut id = project.to_string();
+        match run_db(ctx.db, Registry::aliases).await {
+            Ok(registry) => registry.storage_id(&mut id),
+            Err(err) => return Some(db_error_response(err, &b1)),
+        }
         let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
             Arc::clone(ctx.db),
             Arc::clone(ctx.state),
             Arc::clone(ctx.realtime),
             ctx.data_dir.to_owned(),
-            project.to_string(),
+            id,
             None,
         );
         let batch_id = batch.to_string();
@@ -1277,12 +1282,17 @@ pub async fn handle(
                 "Expected planSha and optional sliceRefs",
             ));
         };
+        let mut id = project.to_string();
+        match run_db(ctx.db, Registry::aliases).await {
+            Ok(registry) => registry.storage_id(&mut id),
+            Err(err) => return Some(db_error_response(err, &b1)),
+        }
         let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
             Arc::clone(ctx.db),
             Arc::clone(ctx.state),
             Arc::clone(ctx.realtime),
             ctx.data_dir.to_owned(),
-            project.to_string(),
+            id,
             None,
         );
         let batch_id = batch.to_string();
@@ -1305,7 +1315,11 @@ pub async fn handle(
                     "plan_not_found" => StatusCode::NOT_FOUND,
                     "invalid_request" | "invalid_slice_ref" => StatusCode::BAD_REQUEST,
                     "estop_active" | "protected_path" => StatusCode::FORBIDDEN,
-                    "af_board_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+                    "af_board_unavailable"
+                    | "boot_hold_active"
+                    | "safe_read_only"
+                    | "capability_unavailable"
+                    | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
                     "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
                     _ => StatusCode::CONFLICT,
                 },
@@ -1376,6 +1390,11 @@ pub async fn handle(
                 match err.code.as_str() {
                     "plan_not_found" => StatusCode::NOT_FOUND,
                     "estop_active" | "protected_path" => StatusCode::FORBIDDEN,
+                    "af_board_unavailable"
+                    | "boot_hold_active"
+                    | "safe_read_only"
+                    | "capability_unavailable"
+                    | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
                     "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
                     _ => StatusCode::CONFLICT,
                 },

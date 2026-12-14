@@ -346,7 +346,7 @@ impl Fx {
         let dir = self.sub(name);
         fs::create_dir_all(dir.join("src")).expect("repo dir");
         git(&dir, &["init", "-q", "-b", "main"]);
-        for file in ["a.rs", "b.rs", "c.rs"] {
+        for file in ["a.rs", "b.rs", "c.rs", "d.rs"] {
             fs::write(
                 dir.join("src").join(file),
                 format!("pub fn f_{}() {{}}\n", &file[..1]),
@@ -813,6 +813,7 @@ async fn c53_second_submit_disconnect_preserves_id_holds_unknown_lease_and_recon
         "overlaps_active_lease"
     );
 
+    let wt_a = fx.add_worktree(&seeded.repo_dir, "wt-a-disc", &seeded.head);
     fx.write_board(json!({
         "schema": "af-board/1",
         "projects": [{
@@ -822,7 +823,7 @@ async fn c53_second_submit_disconnect_preserves_id_holds_unknown_lease_and_recon
                 {"key": format!("card:{slice_a_id}"), "origin": format!("card:{slice_a_id}"), "card_state": "WORKING", "run": "af-run-pm-1", "provider": "claude"},
             ],
             "runs": [
-                {"run": "af-run-pm-1", "origin": format!("card:{slice_a_id}"), "desired": "live", "card_state": "WORKING", "provider": "claude"},
+                {"run": "af-run-pm-1", "origin": format!("card:{slice_a_id}"), "desired": "live", "card_state": "WORKING", "provider": "claude", "worktree": wt_a.display().to_string()},
             ],
             "requests": [
                 {"request_id": slice_b_id, "origin": format!("card:{slice_b_id}"), "state": "queued", "run": null, "refused": null},
@@ -895,7 +896,7 @@ async fn c53_second_submit_disconnect_preserves_id_holds_unknown_lease_and_recon
                 {"key": format!("card:{slice_b_id}"), "origin": format!("card:{slice_b_id}"), "card_state": "WORKING", "run": "af-run-late-b", "provider": "codex"},
             ],
             "runs": [
-                {"run": "af-run-pm-1", "origin": format!("card:{slice_a_id}"), "desired": "done", "card_state": "DONE", "provider": "claude"},
+                {"run": "af-run-pm-1", "origin": format!("card:{slice_a_id}"), "desired": "done", "card_state": "DONE", "provider": "claude", "worktree": wt_a.display().to_string()},
                 {"run": "af-run-late-b", "origin": format!("card:{slice_b_id}"), "desired": "live", "card_state": "WORKING", "provider": "codex"},
             ],
             "requests": []
@@ -1441,4 +1442,476 @@ async fn c53_retry_guards_offline_auth_estop_rejected_and_agy_refusal_zero_side_
     assert_eq!(st, StatusCode::CONFLICT, "{epoch_changed}");
     assert_eq!(epoch_changed["error"]["code"], "estop_epoch_changed");
     assert_eq!(fx.af_start_lines().len(), 2);
+}
+
+#[tokio::test]
+async fn c53_retry_suffix_original_ref_stays_isolated_and_keeps_lease() {
+    let fx = Fx::start("retry-suffix-collision").await;
+    let seeded = fx.seed().await;
+    let multi = ok_plan_data(
+        &fx.run_plan_slices(
+            &seeded,
+            json!([
+                slice_spec("a", "src/a.rs", "claude", "claude-sonnet-4-5", "Edit a"),
+                slice_spec(
+                    "a:retry-1",
+                    "src/b.rs",
+                    "codex",
+                    "gpt-5-codex",
+                    "Edit b with literal retry suffix ref"
+                ),
+            ]),
+        )
+        .await,
+    );
+    let plan_id = multi["plan_id"].as_str().unwrap();
+    let plan_sha = multi["plan_sha"].as_str().unwrap();
+    let (st, approved) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}/approve",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+    let stored = fx
+        .db()
+        .list_pm_plan_slices(&seeded.project_id, plan_id)
+        .unwrap();
+    assert_eq!(stored.len(), 2);
+    let wt_a = fx.add_worktree(&seeded.repo_dir, "wt-a-fail", &seeded.head);
+    let wt_b = fx.add_worktree(&seeded.repo_dir, "wt-b-live", &seeded.head);
+    fs::write(wt_b.join("src/b.rs"), "pub fn f_b() { let _ = 7; }\n").unwrap();
+
+    fx.write_board(json!({
+        "schema": "af-board/1",
+        "projects": [{
+            "id": seeded.project_id,
+            "path": seeded.repo_dir.display().to_string(),
+            "cards": [
+                {"key": format!("card:{}", stored[0].slice_id), "origin": format!("card:{}", stored[0].slice_id), "card_state": "FAILED", "run": stored[0].af_run_id, "provider": "claude"},
+                {"key": format!("card:{}", stored[1].slice_id), "origin": format!("card:{}", stored[1].slice_id), "card_state": "WORKING", "run": stored[1].af_run_id, "provider": "codex"},
+            ],
+            "runs": [
+                {"run": stored[0].af_run_id, "origin": format!("card:{}", stored[0].slice_id), "desired": "live", "card_state": "FAILED", "provider": "claude", "worktree": wt_a.display().to_string()},
+                {"run": stored[1].af_run_id, "origin": format!("card:{}", stored[1].slice_id), "desired": "live", "card_state": "WORKING", "provider": "codex", "worktree": wt_b.display().to_string()},
+            ],
+            "requests": []
+        }],
+        "global": {}
+    }));
+
+    let (st, retried) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}/retry",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": plan_sha, "sliceRefs": ["a"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{retried}");
+    let retried_slice_id = retried["retried"][0]["sliceId"].as_str().unwrap();
+    let retried_run_id = retried["retried"][0]["afRunId"].as_str().unwrap();
+    let wt_a2 = fx.add_worktree(&seeded.repo_dir, "wt-a-retry", &seeded.head);
+    fs::write(wt_a2.join("src/a.rs"), "pub fn f_a() { let _ = 8; }\n").unwrap();
+
+    fx.write_board(json!({
+        "schema": "af-board/1",
+        "projects": [{
+            "id": seeded.project_id,
+            "path": seeded.repo_dir.display().to_string(),
+            "cards": [
+                {"key": format!("card:{}", stored[0].slice_id), "origin": format!("card:{}", stored[0].slice_id), "card_state": "FAILED", "run": stored[0].af_run_id, "provider": "claude"},
+                {"key": format!("card:{}", stored[1].slice_id), "origin": format!("card:{}", stored[1].slice_id), "card_state": "WORKING", "run": stored[1].af_run_id, "provider": "codex"},
+                {"key": format!("card:{retried_slice_id}"), "origin": format!("card:{retried_slice_id}"), "card_state": "DONE", "run": retried_run_id, "provider": "claude"},
+            ],
+            "runs": [
+                {"run": stored[0].af_run_id, "origin": format!("card:{}", stored[0].slice_id), "desired": "live", "card_state": "FAILED", "provider": "claude", "worktree": wt_a.display().to_string()},
+                {"run": stored[1].af_run_id, "origin": format!("card:{}", stored[1].slice_id), "desired": "live", "card_state": "WORKING", "provider": "codex", "worktree": wt_b.display().to_string()},
+                {"run": retried_run_id, "origin": format!("card:{retried_slice_id}"), "desired": "done", "card_state": "DONE", "provider": "claude", "worktree": wt_a2.display().to_string()},
+            ],
+            "requests": []
+        }],
+        "global": {}
+    }));
+
+    let (st, detail) = fx
+        .api(
+            Method::GET,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}",
+                seeded.project_id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    let slices = detail["slices"].as_array().unwrap();
+    assert_eq!(slices.len(), 2, "{detail}");
+    assert_eq!(slices[0]["ref"], "a");
+    assert_eq!(slices[0]["sliceId"], retried_slice_id);
+    assert_eq!(slices[0]["attemptCount"], 2);
+    assert_eq!(slices[0]["status"], "done");
+    assert_eq!(slices[1]["ref"], "a:retry-1");
+    assert_eq!(slices[1]["sliceId"], stored[1].slice_id);
+    assert_eq!(slices[1]["attemptCount"], 1);
+    assert_eq!(slices[1]["status"], "running");
+
+    let overlap_probe = ok_plan_data(
+        &fx.run_plan_slices(
+            &seeded,
+            json!([
+                slice_spec(
+                    "clash",
+                    "src/b.rs",
+                    "codex",
+                    "gpt-5-codex",
+                    "Try stealing b lease"
+                ),
+                slice_spec("free", "src/c.rs", "claude", "claude-sonnet-4-5", "Edit c"),
+            ]),
+        )
+        .await,
+    );
+    assert_eq!(
+        overlap_probe["accepted"].as_array().unwrap().len(),
+        1,
+        "{overlap_probe}"
+    );
+    assert_eq!(
+        overlap_probe["rejected"].as_array().unwrap().len(),
+        1,
+        "{overlap_probe}"
+    );
+    assert_eq!(overlap_probe["rejected"][0]["ref"], "clash");
+}
+
+#[tokio::test]
+async fn c53_cancelled_request_without_run_not_withdrawn_or_auto_retried() {
+    let fx = Fx::start("cancelled-no-run").await;
+    let seeded = fx.seed().await;
+    let multi = ok_plan_data(
+        &fx.run_plan_slices(
+            &seeded,
+            json!([
+                slice_spec("a", "src/a.rs", "claude", "claude-sonnet-4-5", "Edit a"),
+                slice_spec("b", "src/b.rs", "codex", "gpt-5-codex", "Edit b"),
+            ]),
+        )
+        .await,
+    );
+    let plan_id = multi["plan_id"].as_str().unwrap();
+    let plan_sha = multi["plan_sha"].as_str().unwrap();
+    fs::write(fx.sub("fail-start-2"), "1").unwrap();
+    let (st, approved) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}/approve",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+    fs::remove_file(fx.sub("fail-start-2")).unwrap();
+
+    let stored = fx
+        .db()
+        .list_pm_plan_slices(&seeded.project_id, plan_id)
+        .unwrap();
+    let slice_a = &stored[0];
+    let slice_b = &stored[1];
+    assert_eq!(slice_b.state.as_str(), "unknown");
+
+    let wt_a = fx.add_worktree(&seeded.repo_dir, "wt-a-ok", &seeded.head);
+    fs::write(wt_a.join("src/a.rs"), "pub fn f_a() { let _ = 1; }\n").unwrap();
+    fx.write_board(json!({
+        "schema": "af-board/1",
+        "projects": [{
+            "id": seeded.project_id,
+            "path": seeded.repo_dir.display().to_string(),
+            "cards": [
+                {"key": format!("card:{}", slice_a.slice_id), "origin": format!("card:{}", slice_a.slice_id), "card_state": "DONE", "run": slice_a.af_run_id, "provider": "claude"},
+            ],
+            "runs": [
+                {"run": slice_a.af_run_id, "origin": format!("card:{}", slice_a.slice_id), "desired": "done", "card_state": "DONE", "provider": "claude", "worktree": wt_a.display().to_string()},
+            ],
+            "requests": [
+                {"request_id": slice_b.slice_id, "origin": format!("card:{}", slice_b.slice_id), "state": "cancelled", "run": null, "refused": null},
+            ]
+        }],
+        "global": {}
+    }));
+
+    let (st, detail) = fx
+        .api(
+            Method::GET,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}",
+                seeded.project_id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    assert_eq!(detail["slices"][1]["status"], "cancelled", "{detail}");
+    assert_eq!(
+        detail["integration"]["excludedCancelledSliceIds"],
+        json!([slice_b.slice_id])
+    );
+
+    let retry_path = format!(
+        "/api/projects/{}/swarm/batches/{plan_id}/retry",
+        seeded.project_id
+    );
+    let (st, no_auto_retry) = fx
+        .api(
+            Method::POST,
+            &retry_path,
+            Some(json!({ "planSha": plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{no_auto_retry}");
+    assert_eq!(no_auto_retry["error"]["code"], "nothing_to_retry");
+    let after_check = fx
+        .db()
+        .get_pm_swarm_slice(&slice_b.slice_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_check.state.as_str(), "unknown");
+    assert_eq!(fx.af_start_lines().len(), 2);
+
+    let (st, explicit_retry) = fx
+        .api(
+            Method::POST,
+            &retry_path,
+            Some(json!({ "planSha": plan_sha, "sliceRefs": ["b"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{explicit_retry}");
+    assert_eq!(explicit_retry["retried"].as_array().unwrap().len(), 1);
+    assert_eq!(fx.af_start_lines().len(), 3);
+}
+
+#[tokio::test]
+async fn c53_degraded_scope_and_non_pairwise_drift_withhold_integration_and_fail_closed() {
+    let fx = Fx::start("degraded-and-drift").await;
+    let seeded = fx.seed().await;
+    let multi = ok_plan_data(
+        &fx.run_plan_slices(
+            &seeded,
+            json!([
+                slice_spec("a", "src/a.rs", "claude", "claude-sonnet-4-5", "Edit a"),
+                slice_spec("b", "src/b.rs", "codex", "gpt-5-codex", "Edit b"),
+            ]),
+        )
+        .await,
+    );
+    let plan_id = multi["plan_id"].as_str().unwrap();
+    let plan_sha = multi["plan_sha"].as_str().unwrap();
+    let (st, _) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}/approve",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let stored = fx
+        .db()
+        .list_pm_plan_slices(&seeded.project_id, plan_id)
+        .unwrap();
+
+    fx.write_board(json!({
+        "schema": "af-board/1",
+        "projects": [{
+            "id": seeded.project_id,
+            "path": seeded.repo_dir.display().to_string(),
+            "cards": [
+                {"key": format!("card:{}", stored[0].slice_id), "origin": format!("card:{}", stored[0].slice_id), "card_state": "DONE", "run": stored[0].af_run_id, "provider": "claude"},
+                {"key": format!("card:{}", stored[1].slice_id), "origin": format!("card:{}", stored[1].slice_id), "card_state": "DONE", "run": stored[1].af_run_id, "provider": "codex"},
+            ],
+            "runs": [
+                {"run": stored[0].af_run_id, "origin": format!("card:{}", stored[0].slice_id), "desired": "done", "card_state": "DONE", "provider": "claude", "worktree": ""},
+                {"run": stored[1].af_run_id, "origin": format!("card:{}", stored[1].slice_id), "desired": "done", "card_state": "DONE", "provider": "codex", "worktree": ""},
+            ],
+            "requests": []
+        }],
+        "global": {}
+    }));
+
+    let (st, degraded_view) = fx
+        .api(
+            Method::GET,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}",
+                seeded.project_id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{degraded_view}");
+    assert!(
+        degraded_view["scope"]["degraded"].as_str().is_some(),
+        "{degraded_view}"
+    );
+    assert_eq!(
+        degraded_view["scope"]["completionWithheld"], true,
+        "{degraded_view}"
+    );
+    assert_eq!(
+        degraded_view["integration"]["ready"], false,
+        "{degraded_view}"
+    );
+    assert!(
+        degraded_view["integration"]["includedSliceIds"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(degraded_view["slices"][0]["scopeMatchesApproved"], false);
+    assert_eq!(degraded_view["slices"][0]["includedInIntegration"], false);
+    assert_eq!(degraded_view["state"], "conflict", "{degraded_view}");
+
+    let second = ok_plan_data(
+        &fx.run_plan_slices(
+            &seeded,
+            json!([
+                slice_spec("c", "src/c.rs", "claude", "claude-sonnet-4-5", "Edit c"),
+                slice_spec("d", "src/d.rs", "codex", "gpt-5-codex", "Edit d"),
+            ]),
+        )
+        .await,
+    );
+    let second_plan_id = second["plan_id"].as_str().unwrap();
+    let second_plan_sha = second["plan_sha"].as_str().unwrap();
+    let (st, degraded_approve) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{second_plan_id}/approve",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": second_plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{degraded_approve}");
+    assert_eq!(
+        degraded_approve["error"]["code"],
+        "scope_measurement_degraded"
+    );
+
+    fx.write_board(json!({
+        "schema": "af-board/1",
+        "projects": [{
+            "id": seeded.project_id,
+            "path": seeded.repo_dir.display().to_string(),
+            "cards": [
+                {"key": format!("card:{}", stored[0].slice_id), "origin": format!("card:{}", stored[0].slice_id), "card_state": "WORKING", "run": stored[0].af_run_id, "provider": "claude"},
+                {"key": format!("card:{}", stored[1].slice_id), "origin": format!("card:{}", stored[1].slice_id), "card_state": "FAILED", "run": stored[1].af_run_id, "provider": "codex"},
+            ],
+            "runs": [
+                {"run": stored[0].af_run_id, "origin": format!("card:{}", stored[0].slice_id), "desired": "live", "card_state": "WORKING", "provider": "claude", "worktree": ""},
+                {"run": stored[1].af_run_id, "origin": format!("card:{}", stored[1].slice_id), "desired": "live", "card_state": "FAILED", "provider": "codex", "worktree": ""},
+            ],
+            "requests": []
+        }],
+        "global": {}
+    }));
+    let (st, degraded_retry) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}/retry",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{degraded_retry}");
+    assert_eq!(
+        degraded_retry["error"]["code"],
+        "scope_measurement_degraded"
+    );
+
+    let wt_a = fx.add_worktree(&seeded.repo_dir, "wt-a-drift", &seeded.head);
+    let wt_b = fx.add_worktree(&seeded.repo_dir, "wt-b-clean", &seeded.head);
+    fs::write(wt_a.join("src/a.rs"), "pub fn f_a() { let _ = 1; }\n").unwrap();
+    fs::write(wt_a.join("src/c.rs"), "pub fn f_c() { let _ = 999; }\n").unwrap();
+    fs::write(wt_b.join("src/b.rs"), "pub fn f_b() { let _ = 2; }\n").unwrap();
+
+    fx.write_board(json!({
+        "schema": "af-board/1",
+        "projects": [{
+            "id": seeded.project_id,
+            "path": seeded.repo_dir.display().to_string(),
+            "cards": [
+                {"key": format!("card:{}", stored[0].slice_id), "origin": format!("card:{}", stored[0].slice_id), "card_state": "DONE", "run": stored[0].af_run_id, "provider": "claude"},
+                {"key": format!("card:{}", stored[1].slice_id), "origin": format!("card:{}", stored[1].slice_id), "card_state": "DONE", "run": stored[1].af_run_id, "provider": "codex"},
+            ],
+            "runs": [
+                {"run": stored[0].af_run_id, "origin": format!("card:{}", stored[0].slice_id), "desired": "done", "card_state": "DONE", "provider": "claude", "worktree": wt_a.display().to_string()},
+                {"run": stored[1].af_run_id, "origin": format!("card:{}", stored[1].slice_id), "desired": "done", "card_state": "DONE", "provider": "codex", "worktree": wt_b.display().to_string()},
+            ],
+            "requests": []
+        }],
+        "global": {}
+    }));
+
+    let (st, drift_view) = fx
+        .api(
+            Method::GET,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}",
+                seeded.project_id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{drift_view}");
+    assert!(
+        drift_view["scope"]["conflicts"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{drift_view}"
+    );
+    assert!(
+        !drift_view["scope"]["scopeDrift"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{drift_view}"
+    );
+    assert_eq!(drift_view["scope"]["degraded"], Value::Null, "{drift_view}");
+    assert_eq!(
+        drift_view["scope"]["completionWithheld"], true,
+        "{drift_view}"
+    );
+    assert_eq!(drift_view["integration"]["ready"], false, "{drift_view}");
+    assert!(
+        drift_view["integration"]["includedSliceIds"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{drift_view}"
+    );
+    assert_eq!(
+        drift_view["slices"][0]["scopeMatchesApproved"], false,
+        "{drift_view}"
+    );
+    assert_eq!(
+        drift_view["slices"][0]["includedInIntegration"], false,
+        "{drift_view}"
+    );
+    assert_eq!(drift_view["state"], "conflict", "{drift_view}");
 }

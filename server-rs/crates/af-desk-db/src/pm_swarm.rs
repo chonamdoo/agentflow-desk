@@ -201,15 +201,26 @@ enum Committed<T> {
     Refused(DbError),
 }
 
-pub fn slice_ref_for_plan<'a>(plan_id: &str, request_id: &'a str) -> Option<&'a str> {
+pub fn plan_slice_request_id(plan_id: &str, slice_ref: &str, attempt: u32) -> String {
+    format!("{plan_id}:attempt-{attempt}:{slice_ref}")
+}
+
+pub fn slice_attempt_for_plan<'a>(plan_id: &str, request_id: &'a str) -> Option<(&'a str, u32)> {
     let tail = request_id.strip_prefix(plan_id)?.strip_prefix(':')?;
-    if let Some((base, num)) = tail.rsplit_once(":retry-")
-        && !base.is_empty()
-        && num.parse::<u32>().is_ok_and(|n| n >= 1)
+    if let Some(after_prefix) = tail.strip_prefix("attempt-")
+        && let Some((num, rest)) = after_prefix.split_once(':')
+        && !rest.is_empty()
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(attempt) = num.parse::<u32>()
     {
-        return Some(base);
+        return Some((rest, attempt));
     }
-    (!tail.is_empty()).then_some(tail)
+    (!tail.is_empty()).then_some((tail, 0))
+}
+
+pub fn slice_ref_for_plan<'a>(plan_id: &str, request_id: &'a str) -> Option<&'a str> {
+    slice_attempt_for_plan(plan_id, request_id).map(|(slice_ref, _)| slice_ref)
 }
 
 fn finish<T>(outcome: Result<Committed<T>, DbError>) -> Result<T, DbError> {

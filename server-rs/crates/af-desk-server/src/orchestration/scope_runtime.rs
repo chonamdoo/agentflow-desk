@@ -518,6 +518,7 @@ pub async fn compute_project_scope_status_for_board(
             degraded.insert(format!("scope_measure_failed:{err}"));
             return Ok(ProjectBoardScopeMeasurement {
                 status: ProjectScopeStatus {
+                    completion_withheld: true,
                     degraded: join_degraded(degraded),
                     ..ProjectScopeStatus::default()
                 },
@@ -550,13 +551,17 @@ pub async fn compute_project_scope_status_for_board(
         .collect();
     let conflict_report = evaluate_runtime_overlaps(&ownership_runs, &frozen, &measurement.tracked);
 
+    let degraded_reason = join_degraded(degraded);
     let conflicts = conflict_report.conflicts;
+    let scope_drift = drift_report.scope_drifts;
+    let completion_withheld =
+        !conflicts.is_empty() || !scope_drift.is_empty() || degraded_reason.is_some();
     Ok(ProjectBoardScopeMeasurement {
         status: ProjectScopeStatus {
-            scope_drift: drift_report.scope_drifts,
-            completion_withheld: !conflicts.is_empty(),
+            scope_drift,
+            completion_withheld,
             conflicts,
-            degraded: join_degraded(degraded),
+            degraded: degraded_reason,
         },
         dirty_by_run,
         released_run_ids,
