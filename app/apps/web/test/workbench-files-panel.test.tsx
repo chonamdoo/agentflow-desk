@@ -661,6 +661,7 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
           files: [
             { path: "dir-a/", status: "??" },
             { path: "nested/dir-b/", status: "??" },
+            { path: '"\\354\\230\\201\\354\\227\\255\\352\\260\\200/"', status: "??" },
             { path: "폴더가/중첩/동일문서.md", status: "??" },
             { path: "폴더나/중첩/동일문서.md", status: "??" },
           ],
@@ -676,8 +677,14 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
     const dirBBtn = card.querySelector(
       'button[data-changed-path="nested/dir-b/"]',
     ) as HTMLButtonElement;
+    const koQuotedDirBtn = card.querySelector(
+      'button[data-changed-path="영역가/"]',
+    ) as HTMLButtonElement;
     expect(dirABtn).not.toBeNull();
     expect(dirBBtn).not.toBeNull();
+    expect(koQuotedDirBtn).not.toBeNull();
+    expect(koQuotedDirBtn.getAttribute("data-changed-kind")).toBe("dir");
+    expect(koQuotedDirBtn.textContent).toContain("영역가/");
     expect(dirABtn.getAttribute("data-changed-kind")).toBe("dir");
     expect(dirABtn.textContent).toContain("dir-a/");
     expect(dirBBtn.textContent).toContain("dir-b/");

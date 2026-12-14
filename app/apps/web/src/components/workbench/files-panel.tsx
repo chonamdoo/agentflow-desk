@@ -37,13 +37,55 @@ function formatBadgeCount(count: number): string {
   return count > 99 ? "99+" : String(count);
 }
 
+function decodeGitQuotedPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length < 2 || !trimmed.startsWith('"') || !trimmed.endsWith('"')) {
+    return trimmed;
+  }
+  const inner = trimmed.slice(1, -1);
+  const bytes: number[] = [];
+  const encoder = new TextEncoder();
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i] ?? "";
+    if (ch === "\\" && i + 1 < inner.length) {
+      const oct = inner.slice(i + 1, i + 4);
+      if (/^[0-7]{3}$/.test(oct)) {
+        bytes.push(Number.parseInt(oct, 8));
+        i += 3;
+        continue;
+      }
+      const next = inner[i + 1];
+      if (next === '"' || next === "\\") {
+        bytes.push(next.charCodeAt(0));
+        i += 1;
+        continue;
+      }
+      if (next === "t") {
+        bytes.push(9);
+        i += 1;
+        continue;
+      }
+      if (next === "n") {
+        bytes.push(10);
+        i += 1;
+        continue;
+      }
+    }
+    for (const b of encoder.encode(ch)) {
+      bytes.push(b);
+    }
+  }
+  return new TextDecoder("utf-8", { fatal: false }).decode(new Uint8Array(bytes));
+}
+
 function splitFilePath(path: string): {
   name: string;
   dir: string;
   isDir: boolean;
   normalizedPath: string;
 } {
-  const normalized = path.replace(/\\/g, "/").trim();
+  const decoded = decodeGitQuotedPath(path);
+  const normalized = decoded.replace(/\\/g, "/").trim();
   const isDir = normalized.endsWith("/");
   const trimmed = normalized.replace(/\/+$/, "");
   const idx = trimmed.lastIndexOf("/");
@@ -348,7 +390,10 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const gitMetaByPath = useMemo(() => {
     const map = new Map<string, { letter: GitChangeLetter; colorClass: string }>();
     for (const f of changedFiles) {
-      map.set(f.path.replace(/\\/g, "/"), gitChangeMeta(f.status));
+      const parsed = splitFilePath(f.path);
+      if (parsed.normalizedPath) {
+        map.set(parsed.normalizedPath, gitChangeMeta(f.status));
+      }
     }
     return map;
   }, [changedFiles]);
@@ -442,7 +487,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
       if (parsed.normalizedPath) setRevealedDir(parsed.normalizedPath);
       return;
     }
-    setSelected(path);
+    setSelected(parsed.normalizedPath || path);
     setMdMode("preview");
   };
 
@@ -545,15 +590,17 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
                     key={item.path}
                     type="button"
                     data-changed-kind={isDir ? "dir" : "file"}
-                    data-changed-path={item.path}
+                    data-changed-path={isDir ? `${normalizedPath}/` : normalizedPath || item.path}
                     onClick={() =>
                       isDir
                         ? normalizedPath && setRevealedDir(normalizedPath)
-                        : selectFile(item.path)
+                        : selectFile(normalizedPath || item.path)
                     }
                     className={cn(
                       "flex w-full items-center gap-1.5 rounded-[var(--r-sm)] px-1.5 py-1 text-left text-xs hover:bg-[var(--s3,var(--accent))]",
-                      (isDir ? revealedDir === normalizedPath : selected === item.path) &&
+                      (isDir
+                        ? revealedDir === normalizedPath
+                        : selected === (normalizedPath || item.path)) &&
                         "bg-[var(--s3,var(--accent))]",
                     )}
                   >

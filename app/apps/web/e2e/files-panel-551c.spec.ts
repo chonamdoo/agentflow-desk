@@ -153,40 +153,68 @@ test("FilesPanel (551C): guards legacy trailing-slash dir rows and opens nested 
     }
 
     const dirRows = rowsInfo.filter((r) => r.kind === "dir");
+    expect(dirRows.length).toBeGreaterThanOrEqual(2);
     for (const d of dirRows) {
       const beforeCount = readFileRequests.length;
       await changedCard.locator(`button[data-changed-path="${d.path}"]`).click();
       await page.waitForTimeout(200);
       expect(readFileRequests.length).toBe(beforeCount);
     }
+    const readFileCountAfterDirClicks = readFileRequests.length;
+    expect(readFileCountAfterDirClicks).toBe(0);
 
     const tree = page.getByTestId("files-tree");
-    const expandAndOpen = async (topDir: string, expectedText: string) => {
-      const topBtn = tree.getByRole("button", { name: topDir, exact: true }).first();
-      await expect(topBtn).toBeVisible({ timeout: 10_000 });
-      await topBtn.click();
-      const subBtn = tree.getByRole("button", { name: "하위", exact: true }).first();
-      if (!(await subBtn.isVisible().catch(() => false))) {
-        await topBtn.click();
+    const verifiedReadPaths: string[] = [];
+    const openKoreanDoc = async (
+      dirPath: string,
+      exactPath: string,
+      expectedText: string,
+      unexpectedText: string,
+    ) => {
+      const changedDirBtn = changedCard.locator(`button[data-changed-path="${dirPath}/"]`);
+      if (await changedDirBtn.isVisible().catch(() => false)) {
+        await changedDirBtn.click();
       }
-      await expect(subBtn).toBeVisible({ timeout: 10_000 });
-      await subBtn.click();
-      const fileBtns = tree.getByRole("button", { name: /공통명세\.md/ });
-      const count = await fileBtns.count();
-      expect(count).toBeGreaterThan(0);
-      for (let i = 0; i < count; i++) {
-        await fileBtns.nth(i).click();
-        const found = await page
-          .getByText(expectedText)
-          .isVisible()
-          .catch(() => false);
-        if (found) return;
-      }
+      const searchInput = page.getByRole("textbox", { name: "파일 찾기" });
+      await expect(searchInput).toBeVisible({ timeout: 10_000 });
+      await searchInput.fill("공통명세.md");
+      const dupBtns = tree.getByRole("button", { name: /공통명세\.md/ });
+      await expect.poll(() => dupBtns.count(), { timeout: 10_000 }).toBe(2);
+
+      await searchInput.fill(exactPath);
+      const exactBtns = tree.getByRole("button", { name: /공통명세\.md/ });
+      await expect.poll(() => exactBtns.count(), { timeout: 10_000 }).toBe(1);
+
+      const contentResponsePromise = page.waitForResponse((res) => {
+        if (
+          !res.url().includes(`/api/sessions/${encodeURIComponent(sessionId)}/files/content`) ||
+          res.request().method() !== "GET"
+        ) {
+          return false;
+        }
+        const parsedUrl = new URL(res.url());
+        return parsedUrl.searchParams.get("path") === exactPath;
+      });
+      await exactBtns.first().click();
+      const contentRes = await contentResponsePromise;
+      expect(contentRes.status()).toBe(200);
+      verifiedReadPaths.push(exactPath);
+
+      await expect(page.locator(`[title="${exactPath}"]`).first()).toBeVisible({ timeout: 10_000 });
       await expect(page.getByText(expectedText)).toBeVisible({ timeout: 10_000 });
+      await expect(page.getByText(unexpectedText)).toHaveCount(0);
+
+      await searchInput.fill("공통명세.md");
+      await expect.poll(() => dupBtns.count(), { timeout: 10_000 }).toBe(2);
     };
 
     await switchProductTheme(page, server.url, authHeaders, "dark");
-    await expandAndOpen("영역가", "영역가-고유-본문-551C");
+    await openKoreanDoc(
+      "영역가",
+      "영역가/하위/공통명세.md",
+      "영역가-고유-본문-551C",
+      "영역나-고유-본문-551C",
+    );
     const darkOverflowX = await page.evaluate(() =>
       Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
     );
@@ -196,7 +224,12 @@ test("FilesPanel (551C): guards legacy trailing-slash dir rows and opens nested 
     }
 
     await switchProductTheme(page, server.url, authHeaders, "light");
-    await expandAndOpen("영역나", "영역나-고유-본문-551C");
+    await openKoreanDoc(
+      "영역나",
+      "영역나/하위/공통명세.md",
+      "영역나-고유-본문-551C",
+      "영역가-고유-본문-551C",
+    );
     const lightOverflowX = await page.evaluate(() =>
       Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
     );
@@ -211,7 +244,9 @@ test("FilesPanel (551C): guards legacy trailing-slash dir rows and opens nested 
             projectId,
             changedRowsObserved: rowsInfo,
             legacyDirRowsBlockedFromReadFile: dirRows.map((r) => r.path),
-            readFileCountAfterDirClicks: readFileRequests.length,
+            readFileCountAfterDirClicks,
+            totalReadFileRequests: readFileRequests.length,
+            verifiedReadPaths,
             koreanNestedDuplicateFilesVerified: [
               "영역가/하위/공통명세.md",
               "영역나/하위/공통명세.md",
