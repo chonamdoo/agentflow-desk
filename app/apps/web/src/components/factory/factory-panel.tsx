@@ -10,6 +10,7 @@ import { useClient } from "@/lib/api";
 import { FactoryNotConnectedError } from "@/lib/api/factory-api";
 import { factoryKeys, useFactoryStatus, useGlobalStopSetting } from "@/lib/factory";
 import { ago, compact, usd } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { AutonomyDialog, ExperimentalBadge } from "./autonomy-dialog";
 import { DrainChip } from "./drain-chip";
 import { FactoryRunButtons, OpenFactoryViewButton } from "./factory-actions";
@@ -18,7 +19,7 @@ import { FactoryGuideButton } from "./factory-guide";
 import { FactoryNotConnectedNotice } from "./factory-not-connected";
 import { KillSwitchButton } from "./kill-switch";
 import { LessonsCard } from "./lessons-card";
-import { LOOP_LABEL, MODE_LABEL } from "./meta";
+import { LOOP_LABEL } from "./meta";
 import { PipelineDiagram } from "./pipeline-diagram";
 import { PullRequestsCard } from "./pull-requests-card";
 import { ScorecardCard } from "./scorecard-card";
@@ -87,6 +88,7 @@ function LoopState({ state, stopped }: { state: keyof typeof LOOP_LABEL; stopped
  * agent pool and budget, merge checks, recent results and the issues ignored for their author.
  */
 export function FactoryPanel({ project }: { project: Project }) {
+  const { t } = useI18n();
   const projectId = project.id;
   const client = useClient();
   const queryClient = useQueryClient();
@@ -142,7 +144,7 @@ export function FactoryPanel({ project }: { project: Project }) {
         </span>
         <div>
           <div className="flex items-center gap-2 text-[14px] font-medium">
-            {MODE_LABEL[f.mode]}
+            {t(`project.mode.${f.mode}`)}
             {f.experimental && <ExperimentalBadge />}
           </div>
           <div className="text-2xs text-muted-foreground">
