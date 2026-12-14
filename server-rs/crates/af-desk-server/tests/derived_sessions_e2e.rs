@@ -2469,6 +2469,7 @@ async fn c04_session_branch_persists_across_restart_for_git_detached_non_git_and
     let mut harness = DerivedHarness::start("c04-branch-802").await;
     harness.install_provider(SupportedProvider::Claude);
     harness.install_provider(SupportedProvider::Codex);
+    harness.install_provider(SupportedProvider::Agy);
     init_git_repo(&harness.repo_dir);
     let orig_git_branch = run_git_sync(&harness.repo_dir, &["rev-parse", "--abbrev-ref", "HEAD"]);
     assert_eq!(orig_git_branch, "main");
