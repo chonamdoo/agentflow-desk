@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "X06b-qa-projection-commit-sha-enforcement",
-  "title": "추적 프로젝트의 QA 요청은 투영 prs[].sha 자동 채움(201), 본문 commitSha 위조 거부(409 commit_sha_mismatch), PR 없음·미존재 afRun 거부(409 pr_required), afRun 누락 거부(400 invalid_request)를 집행한다",
+  "title": "추적 프로젝트의 QA 요청은 투영 prs[].sha 자동 채움·일치 수락(201), 본문 commitSha 위조 거부(409 commit_sha_mismatch), PR 없음·미존재 afRun 거부(409 pr_required), afRun 누락 거부(400 invalid_request)를 집행한다",
   "category": "regression",
   "ciBucket": "ci2",
   "tiers": [
@@ -58,6 +58,13 @@
                 "worktree": "$SANDBOX_ROOT/af-wt"
               },
               {
+                "run": "run-with-pr-match",
+                "origin": "card:qa3",
+                "desired": "done",
+                "card_state": "PR_OPEN",
+                "worktree": "$SANDBOX_ROOT/af-wt"
+              },
+              {
                 "run": "run-no-pr",
                 "origin": "card:qa2",
                 "desired": "live",
@@ -73,6 +80,13 @@
                 "sha": "1234567890abcdef1234567890abcdef12345678",
                 "url": "https://example.invalid/pr/42",
                 "number": 42,
+                "merged": false
+              },
+              {
+                "run": "run-with-pr-match",
+                "sha": "abcdef1234567890abcdef1234567890abcdef12",
+                "url": "https://example.invalid/pr/43",
+                "number": 43,
                 "merged": false
               }
             ],
@@ -163,6 +177,44 @@
             "request_id": "req-x06b-web-1",
             "af_run": "run-with-pr",
             "commit_sha": "1234567890abcdef1234567890abcdef12345678"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ]
+    },
+    {
+      "id": "x06b-explicit-matching-commit-sha-accepted-201",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "투영 prs[].sha와 일치하는 명시 본문 commitSha는 HTTP 201로 수락되고 DB에 동일 commit_sha 1행이 저장된다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa/requests",
+        "expectStatus": 201,
+        "expectJson": {
+          "/requestId": "req-x06b-match-1",
+          "/commitSha": "abcdef1234567890abcdef1234567890abcdef12",
+          "/state": "draft"
+        },
+        "body": {
+          "requestId": "req-x06b-match-1",
+          "projectId": "$VAR_PROJ_ID",
+          "afRun": "run-with-pr-match",
+          "commitSha": "abcdef1234567890abcdef1234567890abcdef12",
+          "suiteId": "p0-smoke",
+          "requiredPlatforms": [
+            "android"
+          ]
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "qa_requests",
+          "where": {
+            "request_id": "req-x06b-match-1",
+            "af_run": "run-with-pr-match",
+            "commit_sha": "abcdef1234567890abcdef1234567890abcdef12"
           },
           "minRows": 1,
           "maxRows": 1
