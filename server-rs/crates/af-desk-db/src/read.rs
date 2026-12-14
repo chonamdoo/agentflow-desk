@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
+use af_redact::redact_sensitive_text_untruncated;
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use rusqlite::{
     Connection, OptionalExtension, Row, params, params_from_iter, types::Value as SqlValue,
@@ -13,23 +14,38 @@ use crate::models::{
     ArchivedSessionsPage, ArtifactRecord, AutomationRecord, AutomationRunRecord,
     AutomationSpendRecord, EventRecord, InboxCounts, InboxItemRecord, ItemRecord, ProjectExecution,
     ProjectRecord, QueuedMessageRecord, RateLimitWindowRecord, RateLimitsResponse,
-    ResumableSessionItem, RunnerRecord, SessionRecord, SessionSnapshotResponse, ThreadItemsPage,
-    ThreadRecord, TokenCountsSummary, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord,
+    ResumableSessionItem, RunnerRecord, SessionCompactionPolicySummary, SessionContextUsageSummary,
+    SessionRecord, SessionSnapshotResponse, ThreadItemsPage, ThreadRecord, TokenCountsSummary,
+    TranscriptPage, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord,
     UsageAutomationsSummary, UsageAveragesSummary, UsageBucket, UsageBudgetsResponse,
     UsageProjectSummary, UsageQueryEcho, UsageReportResponse, UsageSeriesRecord,
     UsageSessionRowRecord, UsageSessionSummary, UsageSettingsResponse,
 };
-use crate::settings::{normalize_provider_id, read_usage_settings_json};
+use crate::settings::{
+    normalize_provider_id, parse_session_auto_compact_override,
+    read_global_auto_compact_threshold_percent, read_usage_settings_json,
+    resolve_effective_compaction_threshold, resolve_known_model_context_window,
+};
+use crate::write_sessions::read_session_compaction_counts_on_conn;
 
 pub const DEFAULT_USAGE_PRICES_AS_OF: &str = "2026-11-26";
 const SNAPSHOT_ARCHIVED_DAYS: i64 = 7;
 const SNAPSHOT_ARCHIVED_MAX: i64 = 100;
 const HISTORY_FILES_MAX: usize = 64;
 const HISTORY_PATCH_BYTES_MAX: usize = 16_384;
+const CANONICAL_WIRE_ROLE_SQL: &str = "TRIM(role) IN ('orchestrator', 'pm', 'agent', 'worker')";
+const PROJECT_ARCHIVED_WIRE_ROLE_SQL: &str = "TRIM(role) IN ('agent', 'pm', 'worker')";
 
 pub(crate) const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at, no_comment_policy FROM projects";
 
 pub(crate) const SESSION_SELECT: &str = "SELECT id, project_id, role, parent_session_id, started_by, purpose, work_key, scope, progress, title, provider, account_id, model, effort, autonomy, plan_mode, checks, status, cwd, worktree_path, branch, base_branch, issue, pr, resume_token, runner_id, automation_run_id, root_thread_id, created_at, updated_at, ended_at, archived_at, worktree_removed_at, forked_from, start_meta, af_run, af_task, af_attempt, result, start_error, mcp_servers FROM sessions";
+
+pub struct SnapshotQuery<'a> {
+    pub turns: usize,
+    pub before: Option<&'a str>,
+    pub item: Option<&'a str>,
+    pub count_earlier: bool,
+}
 
 pub struct RecordedProviderSession {
     pub session_id: String,
@@ -44,6 +60,27 @@ fn parse_json_opt(raw: Option<String>) -> Option<Value> {
 
 fn parse_json_req(raw: String, fallback: Value) -> Value {
     serde_json::from_str(&raw).unwrap_or(fallback)
+}
+
+fn parse_started_by(raw: String) -> Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return json!({ "kind": "user" });
+    }
+    let parsed = serde_json::from_str::<Value>(trimmed)
+        .unwrap_or_else(|_| Value::String(trimmed.to_string()));
+    crate::write_sessions::normalize_started_by_value(&parsed)
+}
+
+fn parse_forked_from(raw: Option<String>) -> Option<Value> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(trimmed)
+        .unwrap_or_else(|_| Value::String(trimmed.to_string()));
+    crate::write_sessions::normalize_forked_from_value(&parsed)
 }
 
 pub(crate) fn row_to_project(row: &Row<'_>) -> rusqlite::Result<ProjectRecord> {
@@ -153,7 +190,7 @@ pub(crate) fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
         project_id: row.get(1)?,
         role: row.get(2)?,
         parent_session_id: row.get(3)?,
-        started_by: parse_json_req(row.get(4)?, json!({})),
+        started_by: parse_started_by(row.get(4)?),
         purpose: row.get(5)?,
         work_key: row.get(6)?,
         scope: parse_json_req(row.get(7)?, json!({})),
@@ -182,7 +219,7 @@ pub(crate) fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
         ended_at: row.get(30)?,
         archived_at: row.get(31)?,
         worktree_removed_at: row.get(32)?,
-        forked_from: parse_json_opt(row.get(33)?),
+        forked_from: parse_forked_from(row.get(33)?),
         af_run: col_af_run,
         af_task: col_af_task,
         af_attempt: col_af_attempt,
@@ -451,6 +488,28 @@ impl DeskDb {
         })
     }
 
+    pub fn list_visible_sessions(
+        &self,
+        project_id: Option<&str>,
+        role: Option<&str>,
+        status: Option<&str>,
+        include_archived: bool,
+    ) -> Result<Vec<SessionRecord>, DbError> {
+        let expected_role = match role.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(crate::models::validate_session_role(raw)?),
+            None => None,
+        };
+        let sessions = self.list_sessions(project_id, None, status, include_archived)?;
+        Ok(sessions
+            .into_iter()
+            .filter(|session| {
+                session
+                    .wire_role()
+                    .is_some_and(|wire| expected_role.is_none_or(|want| wire == want))
+            })
+            .collect())
+    }
+
     pub fn get_session(&self, id: &str) -> Result<SessionRecord, DbError> {
         self.with_conn(|conn| get_session_on_conn(conn, id))
     }
@@ -463,7 +522,7 @@ impl DeskDb {
                  WHERE archived_at IS NULL
                     OR id IN (
                       SELECT id FROM sessions
-                      WHERE archived_at IS NOT NULL AND archived_at >= ?1
+                      WHERE archived_at IS NOT NULL AND archived_at >= ?1 AND {CANONICAL_WIRE_ROLE_SQL}
                       ORDER BY archived_at DESC LIMIT ?2
                     )
                  ORDER BY created_at ASC"
@@ -472,7 +531,10 @@ impl DeskDb {
             let rows = stmt.query_map(params![since, SNAPSHOT_ARCHIVED_MAX], row_to_session)?;
             let mut out = Vec::new();
             for row in rows {
-                out.push(row?);
+                let session = row?;
+                if session.validate_wire_role().is_ok() {
+                    out.push(session);
+                }
             }
             Ok(out)
         })
@@ -480,11 +542,12 @@ impl DeskDb {
 
     pub fn archived_session_counts(&self) -> Result<BTreeMap<String, i64>, DbError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let sql = format!(
                 "SELECT project_id, COUNT(*) FROM sessions
-                 WHERE role IN ('agent', 'pm') AND archived_at IS NOT NULL AND project_id IS NOT NULL
-                 GROUP BY project_id",
-            )?;
+                 WHERE {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL AND project_id IS NOT NULL
+                 GROUP BY project_id"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
             let mut out = BTreeMap::new();
             for row in rows {
@@ -537,14 +600,17 @@ impl DeskDb {
             let limit_param = args.len();
             let sql = format!(
                 "{SESSION_SELECT}
-                 WHERE project_id = ?1 AND role IN ('agent', 'pm') AND archived_at IS NOT NULL{cursor_clause}
+                 WHERE project_id = ?1 AND {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL{cursor_clause}
                  ORDER BY archived_at DESC, id DESC LIMIT ?{limit_param}"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(args), row_to_session)?;
             let mut all = Vec::new();
             for row in rows {
-                all.push(row?);
+                let session = row?;
+                if session.validate_wire_role().is_ok() {
+                    all.push(session);
+                }
             }
             let has_more = all.len() > clamped;
             if has_more {
@@ -565,11 +631,12 @@ impl DeskDb {
 
     pub fn list_resumable_sessions(&self) -> Result<Vec<ResumableSessionItem>, DbError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let sql = format!(
                 "SELECT id, project_id, title, role, status, provider, account_id, updated_at
                  FROM sessions
                  WHERE archived_at IS NULL
                    AND status != 'archived'
+                   AND {CANONICAL_WIRE_ROLE_SQL}
                    AND (
                        status IN ('interrupted', 'stalled')
                        OR (
@@ -582,8 +649,9 @@ impl DeskDb {
                        )
                    )
                  ORDER BY updated_at DESC, created_at DESC
-                 LIMIT 200",
-            )?;
+                 LIMIT 200"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], |r| {
                 let status: String = r.get(4)?;
                 let reason = if status == "interrupted" {
@@ -605,7 +673,10 @@ impl DeskDb {
             })?;
             let mut out = Vec::new();
             for row in rows {
-                out.push(row?);
+                let item = row?;
+                if item.validate_wire_role().is_ok() {
+                    out.push(item);
+                }
             }
             Ok(out)
         })
@@ -753,12 +824,24 @@ impl DeskDb {
     pub fn session_snapshot(
         &self,
         session_id: &str,
-        turns_limit: Option<usize>,
+        query: Option<SnapshotQuery<'_>>,
     ) -> Result<SessionSnapshotResponse, DbError> {
+        if query.as_ref().is_some_and(|q| {
+            !(1..=500).contains(&q.turns)
+                || (q.before.is_some() && q.item.is_some())
+                || q.before.is_some_and(|v| v.trim().is_empty())
+                || q.item.is_some_and(|v| v.trim().is_empty())
+        }) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_query",
+                message: "Invalid transcript window".into(),
+            });
+        }
         self.with_conn(|conn| {
             let seq: i64 =
                 conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
             let session = get_session_on_conn(conn, session_id)?;
+            session.validate_wire_role()?;
             let project_archived = match session
                 .project_id
                 .as_deref()
@@ -777,11 +860,17 @@ impl DeskDb {
                 None => false,
             };
             let threads = list_threads_on_conn(conn, session_id)?;
-            let all_turns = list_turns_on_conn(conn, session_id)?;
-            let all_items = list_items_on_conn(conn, session_id)?;
             let work_items = crate::work_items::list_session_work_items_on_conn(conn, session_id)?;
 
-            let Some(limit) = turns_limit else {
+            let Some(SnapshotQuery {
+                turns: limit,
+                before,
+                item,
+                count_earlier,
+            }) = query
+            else {
+                let all_turns = list_turns_on_conn(conn, session_id)?;
+                let all_items = list_items_on_conn(conn, session_id)?;
                 return Ok(SessionSnapshotResponse {
                     seq,
                     session,
@@ -792,6 +881,7 @@ impl DeskDb {
                     work_items,
                     earlier_turns: 0,
                     has_more_turns: None,
+                    focused: None,
                 });
             };
 
@@ -802,6 +892,9 @@ impl DeskDb {
                     .map(|t| t.id.clone())
             });
             let Some(root_id) = root_id else {
+                if before.is_some() {
+                    return Err(invalid_turn_cursor());
+                }
                 return Ok(SessionSnapshotResponse {
                     seq,
                     session,
@@ -812,100 +905,65 @@ impl DeskDb {
                     work_items,
                     earlier_turns: 0,
                     has_more_turns: Some(false),
+                    focused: None,
                 });
             };
 
-            let root_turns: Vec<&TurnRecord> = all_turns
-                .iter()
-                .filter(|t| t.thread_id == root_id)
-                .collect();
-            let total_root = root_turns.len();
-            let keep_count = limit.max(1).min(total_root);
-            let earlier_turns = (total_root - keep_count) as i64;
-            let has_more = total_root > keep_count;
-            let kept_root_turn_ids: HashSet<String> = root_turns[total_root - keep_count..]
-                .iter()
-                .map(|t| t.id.clone())
-                .collect();
-
-            let mut included_threads: HashSet<String> = HashSet::from([root_id.clone()]);
-            let mut included_items: Vec<ItemRecord> = all_items
-                .iter()
-                .filter(|it| it.thread_id == root_id && kept_root_turn_ids.contains(&it.turn_id))
-                .cloned()
-                .collect();
-            let mut frontier_item_ids: HashSet<String> = included_items
-                .iter()
-                .filter_map(|it| {
-                    it.item
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                })
-                .collect();
-
-            while !frontier_item_ids.is_empty() {
-                let mut next_threads = Vec::new();
-                for th in &threads {
-                    if !included_threads.contains(&th.id)
-                        && th
-                            .parent_item_id
-                            .as_ref()
-                            .is_some_and(|pid| frontier_item_ids.contains(pid))
+            let (window_root_turns, has_more) =
+                load_root_turn_window(conn, session_id, &root_id, limit, before)?;
+            let earlier_turns = if count_earlier && has_more {
+                match window_root_turns.first() {
+                    Some((first_rowid, first_turn)) => conn.query_row(
+                        "SELECT COUNT(*) FROM turns
+                         WHERE session_id = ?1 AND thread_id = ?2
+                           AND (started_at, rowid) < (?3, ?4)",
+                        params![session_id, &root_id, &first_turn.started_at, first_rowid],
+                        |r| r.get::<_, i64>(0),
+                    )?,
+                    None => 0,
+                }
+            } else {
+                0
+            };
+            let owners = if threads.iter().any(|t| t.id != root_id) {
+                ThreadOwners::load(conn, session_id, &root_id)?
+            } else {
+                ThreadOwners::empty()
+            };
+            let window = TranscriptWindow {
+                conn,
+                session_id,
+                root: &root_id,
+                owners,
+                threads: &threads,
+            };
+            let focused = match item {
+                Some(item_id) => match window.owning_turn(item_id)? {
+                    Some(turn_id)
+                        if !window_root_turns.iter().any(|(_, turn)| turn.id == turn_id) =>
                     {
-                        next_threads.push(th.id.clone());
-                    }
-                }
-                for it in &included_items {
-                    if it.item.get("kind").and_then(Value::as_str) == Some("subagent")
-                        && let Some(cid) = it.item.get("childThreadId").and_then(Value::as_str)
-                        && !included_threads.contains(cid)
-                    {
-                        next_threads.push(cid.to_string());
-                    }
-                }
-                if next_threads.is_empty() {
-                    break;
-                }
-                for tid in &next_threads {
-                    included_threads.insert(tid.clone());
-                }
-                frontier_item_ids.clear();
-                for it in &all_items {
-                    if next_threads.contains(&it.thread_id) {
-                        if let Some(id) = it.item.get("id").and_then(Value::as_str) {
-                            frontier_item_ids.insert(id.to_string());
+                        match load_root_turn_by_id(conn, session_id, &root_id, &turn_id)? {
+                            Some(turn_row) => Some(window.page(vec![turn_row])?),
+                            None => None,
                         }
-                        included_items.push(it.clone());
                     }
-                }
-            }
-
-            let out_threads: Vec<ThreadRecord> = threads
-                .into_iter()
-                .filter(|t| included_threads.contains(&t.id))
-                .collect();
-            let out_turns: Vec<TurnRecord> = all_turns
-                .into_iter()
-                .filter(|t| {
-                    if t.thread_id == root_id {
-                        kept_root_turn_ids.contains(&t.id)
-                    } else {
-                        included_threads.contains(&t.thread_id)
-                    }
-                })
-                .collect();
+                    _ => None,
+                },
+                None => None,
+            };
+            let page = window.page(window_root_turns)?;
 
             Ok(SessionSnapshotResponse {
                 seq,
                 session,
                 project_archived,
-                threads: out_threads,
-                turns: out_turns,
-                items: included_items,
+                threads: page.threads,
+                turns: page.turns,
+                items: page.items,
                 work_items,
                 earlier_turns,
                 has_more_turns: Some(has_more),
+                focused,
             })
         })
     }
@@ -1063,6 +1121,69 @@ impl DeskDb {
         self.query_automation_runs("ORDER BY started_at DESC LIMIT ?1", [clamped])
     }
 
+    pub fn list_scheduled_runs_filtered(
+        &self,
+        project_id: Option<&str>,
+        automation_id: Option<&str>,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AutomationRunRecord>, DbError> {
+        let clamped = crate::validation::clamp_page_limit(limit) as i64;
+        self.with_conn(|conn| {
+            let mut clauses = Vec::new();
+            let mut args: Vec<SqlValue> = Vec::new();
+            if let Some(pid) = project_id {
+                args.push(SqlValue::Text(pid.to_string()));
+                clauses.push(format!("project_id = ?{}", args.len()));
+            }
+            if let Some(aid) = automation_id {
+                args.push(SqlValue::Text(aid.to_string()));
+                clauses.push(format!("automation_id = ?{}", args.len()));
+            }
+            if let Some(st) = status {
+                args.push(SqlValue::Text(st.to_string()));
+                clauses.push(format!("status = ?{}", args.len()));
+            }
+            args.push(SqlValue::Integer(clamped));
+            let limit_param = args.len();
+            let where_sql = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", clauses.join(" AND "))
+            };
+            let sql = format!(
+                "SELECT id, automation_id, project_id, status, triggered_by, started_by, purpose, work_key, scope, progress, skip_reason, session_id, issue_number, started_at, finished_at, error
+                 FROM automation_runs{where_sql} ORDER BY started_at DESC LIMIT ?{limit_param}"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(args), |r| {
+                Ok(AutomationRunRecord {
+                    id: r.get(0)?,
+                    automation_id: r.get(1)?,
+                    project_id: r.get(2)?,
+                    status: r.get(3)?,
+                    triggered_by: r.get(4)?,
+                    started_by: parse_started_by(r.get(5)?),
+                    purpose: r.get(6)?,
+                    work_key: r.get(7)?,
+                    scope: parse_json_req(r.get(8)?, json!({})),
+                    progress: parse_json_opt(r.get(9)?),
+                    skip_reason: r.get(10)?,
+                    session_id: r.get(11)?,
+                    issue_number: r.get(12)?,
+                    started_at: r.get(13)?,
+                    finished_at: r.get(14)?,
+                    error: parse_json_opt(r.get(15)?),
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
     pub(crate) fn query_automation_runs(
         &self,
         clause: &'static str,
@@ -1080,7 +1201,7 @@ impl DeskDb {
                     project_id: r.get(2)?,
                     status: r.get(3)?,
                     triggered_by: r.get(4)?,
-                    started_by: parse_json_req(r.get(5)?, json!({})),
+                    started_by: parse_started_by(r.get(5)?),
                     purpose: r.get(6)?,
                     work_key: r.get(7)?,
                     scope: parse_json_req(r.get(8)?, json!({})),
@@ -1260,7 +1381,8 @@ impl DeskDb {
         }
 
         self.with_conn(|conn| {
-            let mut clauses = Vec::new();
+            let mut clauses =
+                vec!["TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string()];
             let mut args: Vec<SqlValue> = Vec::new();
             if scope.exclude_archived {
                 clauses.push("s.archived_at IS NULL".to_string());
@@ -1287,7 +1409,7 @@ impl DeskDb {
 
             let sql = format!(
                 "SELECT i.rowid, i.session_id, i.id, isrc.text, i.data, i.thread_id, i.kind,
-                        json_extract(i.data, '$.toolKind'), i.created_at
+                        json_extract(i.data, '$.toolKind'), i.created_at, s.root_thread_id
                  FROM items i
                  JOIN sessions s ON s.id = i.session_id
                  LEFT JOIN item_search isrc
@@ -1297,6 +1419,7 @@ impl DeskDb {
             );
             let mut stmt = conn.prepare(&sql)?;
             let mut hits = Vec::new();
+            let mut owners = HashMap::new();
             let mut last_seen_id: Option<i64> = None;
             let mut has_more = false;
             let rows = stmt.query_map(params_from_iter(args), |r| {
@@ -1310,11 +1433,22 @@ impl DeskDb {
                     r.get::<_, String>(6)?,
                     r.get::<_, Option<String>>(7)?,
                     r.get::<_, String>(8)?,
+                    r.get::<_, Option<String>>(9)?,
                 ))
             })?;
             for row in rows {
-                let (rowid, sid, iid, indexed_text, raw_data, tid, kind, tool_kind, created_at) =
-                    row?;
+                let (
+                    rowid,
+                    sid,
+                    iid,
+                    indexed_text,
+                    raw_data,
+                    tid,
+                    kind,
+                    tool_kind,
+                    created_at,
+                    root,
+                ) = row?;
                 let text = match indexed_text {
                     Some(t) => t,
                     None => extract_item_search_text_from_raw(&kind, &raw_data),
@@ -1328,7 +1462,24 @@ impl DeskDb {
                 }
                 last_seen_id = Some(rowid);
                 let snippet = build_search_snippet(&text, &q, 160);
-                let anchor_item_id = resolve_anchor_item_id(conn, &sid, &tid, &iid);
+                let anchor_item_id = if root.as_deref() == Some(&tid) {
+                    iid.clone()
+                } else {
+                    if !owners.contains_key(&sid) {
+                        let root_id = match root {
+                            Some(root) => root,
+                            None => list_threads_on_conn(conn, &sid)?
+                                .into_iter()
+                                .find(|t| t.parent_thread_id.is_none())
+                                .map(|t| t.id)
+                                .unwrap_or_default(),
+                        };
+                        owners.insert(sid.clone(), ThreadOwners::load(conn, &sid, &root_id)?);
+                    }
+                    owners[&sid]
+                        .get(&tid)
+                        .map_or_else(|| iid.clone(), |owner| owner.item.clone())
+                };
                 hits.push(TranscriptSearchHit {
                     session_id: sid,
                     thread_id: tid,
@@ -1444,10 +1595,11 @@ impl DeskDb {
             let mut series_source: HashMap<String, SeriesAccumulator> = HashMap::new();
 
             let mut session_acc: HashMap<String, SessionRowAccumulator> = HashMap::new();
-            let mut manual_cost_usd = 0.0f64;
-            let mut automation_cost_usd = 0.0f64;
-            let mut factory_cost_usd = 0.0f64;
-            let mut automation_acc: HashMap<String, (f64, HashSet<String>)> = HashMap::new();
+            let mut manual_acc = CostBucketAcc::default();
+            let mut automation_total_acc = CostBucketAcc::default();
+            let mut factory_acc = CostBucketAcc::default();
+            let mut automation_acc: HashMap<String, (CostBucketAcc, HashSet<String>)> =
+                HashMap::new();
 
             for row in rows {
                 let Some(dt_utc) = parse_ledger_ts_utc(&row.ts) else {
@@ -1556,6 +1708,8 @@ impl DeskDb {
                 let series_input = SeriesSampleInput {
                     cost_usd: known_cost,
                     estimated_cost_usd: est_cost,
+                    unpriced: turn_cost.is_none(),
+                    cost_source,
                     tokens: row_tokens,
                     session_id: &row.session_id,
                     day_idx: d_idx,
@@ -1588,7 +1742,7 @@ impl DeskDb {
 
                 match norm_source {
                     "automation" => {
-                        automation_cost_usd += known_cost;
+                        automation_total_acc.record(turn_cost, cost_source);
                         if let Some(aid) = row
                             .automation_id
                             .as_deref()
@@ -1597,13 +1751,13 @@ impl DeskDb {
                         {
                             let entry = automation_acc
                                 .entry(aid.to_string())
-                                .or_insert_with(|| (0.0, HashSet::new()));
-                            entry.0 += known_cost;
+                                .or_insert_with(|| (CostBucketAcc::default(), HashSet::new()));
+                            entry.0.record(turn_cost, cost_source);
                             entry.1.insert(row.session_id.clone());
                         }
                     }
-                    "factory" => factory_cost_usd += known_cost,
-                    _ => manual_cost_usd += known_cost,
+                    "factory" => factory_acc.record(turn_cost, cost_source),
+                    _ => manual_acc.record(turn_cost, cost_source),
                 }
 
                 let sess = session_acc
@@ -1617,12 +1771,15 @@ impl DeskDb {
                         cost_usd: 0.0,
                         has_estimated: false,
                         has_reported: false,
+                        unpriced_turns: 0,
                         tokens: 0,
                         turns: 0,
                         last_at: dt_utc,
                     });
                 sess.cost_usd += known_cost;
-                if cost_source == "estimated" {
+                if turn_cost.is_none() {
+                    sess.unpriced_turns += 1;
+                } else if cost_source == "estimated" {
                     sess.has_estimated = true;
                 } else if cost_source == "reported" {
                     sess.has_reported = true;
@@ -1661,6 +1818,8 @@ impl DeskDb {
             let session_meta = load_session_report_metadata(conn)?;
             let mut merged_prs = 0i64;
             let mut merged_pr_cost_usd = 0.0f64;
+            let mut merged_pr_turns = 0i64;
+            let mut merged_pr_unpriced_turns = 0i64;
             let mut top_sessions: Vec<UsageSessionRowRecord> = session_acc
                 .into_iter()
                 .map(|(session_id, acc)| {
@@ -1677,11 +1836,19 @@ impl DeskDb {
                     {
                         merged_prs += 1;
                         merged_pr_cost_usd += acc.cost_usd;
+                        merged_pr_turns += acc.turns;
+                        merged_pr_unpriced_turns += acc.unpriced_turns;
                     }
                     let project_name = acc
                         .project_id
                         .as_deref()
                         .and_then(|pid| project_names.get(pid).cloned());
+                    let (resolved_cost_usd, cost_status) = classify_cost_state(
+                        acc.turns,
+                        acc.unpriced_turns,
+                        acc.has_estimated,
+                        acc.cost_usd,
+                    );
                     UsageSessionRowRecord {
                         session_id,
                         title,
@@ -1692,6 +1859,9 @@ impl DeskDb {
                         role: acc.role,
                         source: acc.source,
                         cost_usd: round_usd(acc.cost_usd),
+                        resolved_cost_usd,
+                        cost_status,
+                        unpriced_turns: acc.unpriced_turns,
                         estimated: acc.has_estimated && !acc.has_reported,
                         tokens: acc.tokens.max(0),
                         turns: acc.turns.max(0),
@@ -1712,15 +1882,19 @@ impl DeskDb {
             let automation_names = load_automation_names(conn)?;
             let mut by_automation: Vec<AutomationSpendRecord> = automation_acc
                 .into_iter()
-                .map(|(automation_id, (cost_usd, sessions))| {
+                .map(|(automation_id, (acc, sessions))| {
                     let name = automation_names
                         .get(&automation_id)
                         .cloned()
                         .unwrap_or_else(|| automation_id.clone());
+                    let (resolved_cost_usd, cost_status) = acc.classify();
                     AutomationSpendRecord {
                         automation_id,
                         name,
-                        cost_usd: round_usd(cost_usd),
+                        cost_usd: round_usd(acc.known_cost_usd),
+                        resolved_cost_usd,
+                        cost_status,
+                        unpriced_turns: acc.unpriced_turns,
                         sessions: sessions.len() as i64,
                     }
                 })
@@ -1731,16 +1905,22 @@ impl DeskDb {
                     .then_with(|| a.automation_id.cmp(&b.automation_id))
             });
 
-            let per_session_usd = if totals.sessions > 0 {
-                Some(round_usd(totals.cost_usd / totals.sessions as f64))
-            } else {
-                None
-            };
-            let per_merged_pr_usd = if merged_prs > 0 {
-                Some(round_usd(merged_pr_cost_usd / merged_prs as f64))
-            } else {
-                None
-            };
+            let per_session_usd =
+                if totals.sessions > 0 && totals.turns > 0 && totals.unpriced_turns == 0 {
+                    Some(round_usd(totals.cost_usd / totals.sessions as f64))
+                } else {
+                    None
+                };
+            let per_merged_pr_usd =
+                if merged_prs > 0 && merged_pr_turns > 0 && merged_pr_unpriced_turns == 0 {
+                    Some(round_usd(merged_pr_cost_usd / merged_prs as f64))
+                } else {
+                    None
+                };
+
+            let (manual_resolved_cost_usd, _) = manual_acc.classify();
+            let (automation_resolved_cost_usd, _) = automation_total_acc.classify();
+            let (factory_resolved_cost_usd, _) = factory_acc.classify();
 
             let query = UsageQueryEcho {
                 from: from_date.format("%Y-%m-%d").to_string(),
@@ -1758,20 +1938,28 @@ impl DeskDb {
                 query,
                 timezone,
                 days,
-                totals,
+                totals: totals.clone(),
                 previous_totals,
                 series,
                 top_sessions,
                 automations: UsageAutomationsSummary {
-                    manual_cost_usd: round_usd(manual_cost_usd),
-                    automation_cost_usd: round_usd(automation_cost_usd),
-                    factory_cost_usd: round_usd(factory_cost_usd),
+                    manual_cost_usd: round_usd(manual_acc.known_cost_usd),
+                    manual_resolved_cost_usd,
+                    manual_unpriced_turns: manual_acc.unpriced_turns,
+                    automation_cost_usd: round_usd(automation_total_acc.known_cost_usd),
+                    automation_resolved_cost_usd,
+                    automation_unpriced_turns: automation_total_acc.unpriced_turns,
+                    factory_cost_usd: round_usd(factory_acc.known_cost_usd),
+                    factory_resolved_cost_usd,
+                    factory_unpriced_turns: factory_acc.unpriced_turns,
                     by_automation,
                 },
                 averages: UsageAveragesSummary {
                     per_session_usd,
                     per_merged_pr_usd,
                     merged_prs,
+                    unpriced_turns: totals.unpriced_turns,
+                    cost_status: totals.cost_status,
                 },
                 billing,
                 by_day,
@@ -1782,16 +1970,8 @@ impl DeskDb {
         })
     }
 
-    pub fn usage_af_run_breakdown(
-        &self,
-        from: &str,
-        to: &str,
-        project_id: Option<&str>,
-    ) -> Result<AfRunUsageBreakdown, DbError> {
-        self.usage_af_run_breakdown_with_tz(from, to, project_id, 0)
-    }
-
-    pub fn usage_af_run_breakdown_with_tz(
+    #[cfg(test)]
+    fn usage_af_run_breakdown_with_tz(
         &self,
         from: &str,
         to: &str,
@@ -2002,7 +2182,7 @@ impl DeskDb {
                     let completed = proj.is_some_and(|p| p.completed);
                     let run_state = proj.and_then(|p| p.state.clone());
                     let known_cost_usd = acc.totals.cost_usd;
-                    let cost_usd = if acc.totals.unpriced_turns > 0 {
+                    let cost_usd = if acc.totals.turns == 0 || acc.totals.unpriced_turns > 0 {
                         None
                     } else {
                         Some(known_cost_usd)
@@ -2030,6 +2210,7 @@ impl DeskDb {
                         total_tokens: acc.totals.total_tokens,
                         cost_usd,
                         known_cost_usd,
+                        cost_status: acc.totals.cost_status,
                         estimated_cost_usd: acc.totals.estimated_cost_usd,
                         unpriced_turns: acc.totals.unpriced_turns,
                         turns: acc.totals.turns,
@@ -2059,7 +2240,7 @@ impl DeskDb {
                         .copied()
                         .unwrap_or(false);
                     let known_cost_usd = acc.totals.cost_usd;
-                    let cost_usd = if acc.totals.unpriced_turns > 0 {
+                    let cost_usd = if acc.totals.turns == 0 || acc.totals.unpriced_turns > 0 {
                         None
                     } else {
                         Some(known_cost_usd)
@@ -2085,6 +2266,7 @@ impl DeskDb {
                         total_tokens: acc.totals.total_tokens,
                         cost_usd,
                         known_cost_usd,
+                        cost_status: acc.totals.cost_status,
                         estimated_cost_usd: acc.totals.estimated_cost_usd,
                         unpriced_turns: acc.totals.unpriced_turns,
                         turns: acc.totals.turns,
@@ -2121,7 +2303,7 @@ impl DeskDb {
             let tokens_per_completed_task = (completed_tasks > 0)
                 .then(|| round_two_decimals(completed_task_tokens as f64 / completed_tasks as f64));
             let known_cost_usd = summary_totals.cost_usd;
-            let cost_usd = if summary_totals.unpriced_turns > 0 {
+            let cost_usd = if summary_totals.turns == 0 || summary_totals.unpriced_turns > 0 {
                 None
             } else {
                 Some(known_cost_usd)
@@ -2142,6 +2324,7 @@ impl DeskDb {
                     tokens_per_completed_task,
                     cost_usd,
                     known_cost_usd,
+                    cost_status: summary_totals.cost_status,
                     estimated_cost_usd: summary_totals.estimated_cost_usd,
                     unpriced_turns: summary_totals.unpriced_turns,
                     turns: summary_totals.turns,
@@ -2260,13 +2443,15 @@ impl DeskDb {
                 );
                 let line = format!(
                     "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
-                    csv_cell(&row.ts),
-                    csv_cell(&row.session_id),
-                    csv_cell(&row.turn_id),
-                    csv_cell(row.project_id.as_deref().unwrap_or("")),
-                    csv_cell(&row.provider),
-                    csv_cell(&row.model),
-                    csv_cell(&row.role),
+                    csv_cell(&redact_sensitive_text_untruncated(&row.ts)),
+                    csv_cell(&redact_sensitive_text_untruncated(&row.session_id)),
+                    csv_cell(&redact_sensitive_text_untruncated(&row.turn_id)),
+                    csv_cell(&redact_sensitive_text_untruncated(
+                        row.project_id.as_deref().unwrap_or("")
+                    )),
+                    csv_cell(&redact_sensitive_text_untruncated(&row.provider)),
+                    csv_cell(&redact_sensitive_text_untruncated(&row.model)),
+                    csv_cell(&redact_sensitive_text_untruncated(&row.role)),
                     inp,
                     row.output_tokens,
                     row.cache_read_tokens,
@@ -2279,15 +2464,17 @@ impl DeskDb {
                         .map(|c| format!("{c:.6}"))
                         .unwrap_or_default(),
                     cost_source,
-                    csv_cell(&row.source),
-                    csv_cell(&row.thread_id),
-                    csv_cell(&row.turn_kind),
+                    csv_cell(&redact_sensitive_text_untruncated(&row.source)),
+                    csv_cell(&redact_sensitive_text_untruncated(&row.thread_id)),
+                    csv_cell(&redact_sensitive_text_untruncated(&row.turn_kind)),
                     row.api_request_count,
                     row.last_context_tokens,
                     row.cache_write_5m_tokens,
                     row.cache_write_1h_tokens,
                     row.idle_gap_ms.map(|v| v.to_string()).unwrap_or_default(),
-                    csv_cell(row.prefix_sha256.as_deref().unwrap_or("")),
+                    csv_cell(&redact_sensitive_text_untruncated(
+                        row.prefix_sha256.as_deref().unwrap_or("")
+                    )),
                     row.peak_context_tokens
                         .map(|v| v.to_string())
                         .unwrap_or_default(),
@@ -2314,68 +2501,107 @@ impl DeskDb {
             resolve_usage_date_range(from.unwrap_or(""), to.unwrap_or(""), tz_offset_minutes)?;
         self.with_conn(|conn| {
             let overrides = load_price_overrides(self.data_dir());
+            struct SessionUsageRow {
+                provider: String,
+                model: String,
+                inp: i64,
+                outp: i64,
+                cr: i64,
+                cw: i64,
+                reas: i64,
+                cost: Option<f64>,
+                ts: String,
+                cw5m: i64,
+                cw1h: i64,
+                last_ctx: i64,
+                tokens_observed: bool,
+            }
             let mut totals = empty_totals();
             let mut latest_turn_context_tokens: Option<u64> = None;
+            let mut latest_turn_used_tokens: Option<i64> = None;
+            let mut checked_latest_turn = false;
+            let mut latest_turn_model: Option<String> = None;
+            let mut latest_turn_provider: Option<String> = None;
             let mut stmt = conn.prepare(
-                "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0)
+                "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0), COALESCE(tokens_observed, 1)
                  FROM usage_ledger WHERE session_id = ?1
                  ORDER BY updated_at DESC, ts DESC, rowid DESC",
             )?;
             let rows = stmt.query_map([session_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, Option<f64>>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, i64>(10)?,
-                    r.get::<_, i64>(11)?,
-                ))
+                Ok(SessionUsageRow {
+                    provider: r.get(0)?,
+                    model: r.get(1)?,
+                    inp: r.get(2)?,
+                    outp: r.get(3)?,
+                    cr: r.get(4)?,
+                    cw: r.get(5)?,
+                    reas: r.get(6)?,
+                    cost: r.get(7)?,
+                    ts: r.get(8)?,
+                    cw5m: r.get(9)?,
+                    cw1h: r.get(10)?,
+                    last_ctx: r.get(11)?,
+                    tokens_observed: r.get::<_, i64>(12)? != 0,
+                })
             })?;
             for row in rows {
-                let (provider, model, inp, outp, cr, cw, reas, cost, ts, cw5m, cw1h, last_ctx) =
-                    row?;
+                let row = row?;
                 if range.has_bounds() {
-                    let Some(dt_utc) = parse_ledger_ts_utc(&ts) else {
+                    let Some(dt_utc) = parse_ledger_ts_utc(&row.ts) else {
                         continue;
                     };
                     if !range.contains(dt_utc) {
                         continue;
                     }
                 }
-                if latest_turn_context_tokens.is_none() && last_ctx > 0 {
-                    latest_turn_context_tokens = Some(last_ctx as u64);
+                if latest_turn_context_tokens.is_none() && row.tokens_observed && row.last_ctx > 0 {
+                    latest_turn_context_tokens = Some(row.last_ctx as u64);
                 }
-                let inp = uncached_ledger_input(&provider, inp, cw);
+                let inp = uncached_ledger_input(&row.provider, row.inp, row.cw);
+                if latest_turn_provider.is_none() {
+                    latest_turn_provider = Some(row.provider.clone());
+                }
+                if latest_turn_model.is_none() {
+                    let trimmed_model = row.model.trim();
+                    if !trimmed_model.is_empty() && !trimmed_model.eq_ignore_ascii_case("default") {
+                        latest_turn_model = Some(trimmed_model.to_string());
+                    }
+                }
+                if !checked_latest_turn {
+                    checked_latest_turn = true;
+                    if row.tokens_observed {
+                        let turn_ctx = if row.last_ctx > 0 {
+                            row.last_ctx
+                        } else {
+                            inp.saturating_add(row.cr).saturating_add(row.cw).max(0)
+                        };
+                        latest_turn_used_tokens = Some(turn_ctx);
+                    }
+                }
                 let (cost_val, cost_source) = resolve_turn_cost_details(
                     &TurnCostInput {
-                        provider: &provider,
-                        model: &model,
+                        provider: &row.provider,
+                        model: &row.model,
                         input_tokens: inp,
-                        output_tokens: outp,
-                        cache_read_tokens: cr,
-                        cache_write_tokens: cw,
-                        cache_write_5m_tokens: cw5m,
-                        cache_write_1h_tokens: cw1h,
-                        reasoning_tokens: reas,
-                        reported_cost_usd: cost,
+                        output_tokens: row.outp,
+                        cache_read_tokens: row.cr,
+                        cache_write_tokens: row.cw,
+                        cache_write_5m_tokens: row.cw5m,
+                        cache_write_1h_tokens: row.cw1h,
+                        reasoning_tokens: row.reas,
+                        reported_cost_usd: row.cost,
                     },
                     &overrides,
                 );
                 add_usage(
                     &mut totals,
                     &UsageSample {
-                        provider: &provider,
+                        provider: &row.provider,
                         inp,
-                        outp,
-                        cr,
-                        cw,
-                        reas,
+                        outp: row.outp,
+                        cr: row.cr,
+                        cw: row.cw,
+                        reas: row.reas,
                         cost: cost_val,
                         cost_source,
                     },
@@ -2383,11 +2609,84 @@ impl DeskDb {
             }
             let turns = totals.turns;
             finalize_summary(&mut totals, usize::from(turns > 0));
+            let session_meta: Option<(String, Option<String>, String, Option<String>)> = conn
+                .query_row(
+                    "SELECT provider, model, role, start_meta FROM sessions WHERE id = ?1 LIMIT 1",
+                    [session_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let (eff_provider, session_model, eff_role, start_meta) = session_meta
+                .unwrap_or_else(|| {
+                    (
+                        latest_turn_provider.unwrap_or_default(),
+                        None,
+                        "worker".to_string(),
+                        None,
+                    )
+                });
+            let eff_model = session_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+                .map(ToString::to_string)
+                .or(latest_turn_model);
+            let context_window_tokens =
+                resolve_known_model_context_window(&eff_provider, eff_model.as_deref());
+            let remaining_tokens = match (context_window_tokens, latest_turn_used_tokens) {
+                (Some(window), Some(used)) => Some((window - used).max(0)),
+                _ => None,
+            };
+            let used_percent = match (context_window_tokens, latest_turn_used_tokens) {
+                (Some(window), Some(used)) if window > 0 => {
+                    Some((((used as f64) / (window as f64)) * 100.0 * 100.0).round() / 100.0)
+                }
+                _ => None,
+            };
+            let session_override = parse_session_auto_compact_override(start_meta.as_deref());
+            let global_pct = read_global_auto_compact_threshold_percent(self.data_dir());
+            let resolved = resolve_effective_compaction_threshold(
+                &eff_role,
+                context_window_tokens,
+                session_override,
+                global_pct,
+            );
+            let would_trigger = match (resolved.threshold_tokens, latest_turn_used_tokens) {
+                (Some(limit), Some(used)) if limit > 0 => Some(used >= limit),
+                _ => None,
+            };
+            let counts = read_session_compaction_counts_on_conn(conn, session_id)?;
+            let context_usage = SessionContextUsageSummary {
+                model: eff_model,
+                usage_status: if latest_turn_used_tokens.is_some() {
+                    "observed".to_string()
+                } else {
+                    "unknown".to_string()
+                },
+                used_tokens: latest_turn_used_tokens,
+                remaining_tokens,
+                context_window_tokens,
+                used_percent,
+                compaction: SessionCompactionPolicySummary {
+                    owner: resolved.owner.to_string(),
+                    source: resolved.source.to_string(),
+                    inherited_from: resolved.inherited_from.map(ToString::to_string),
+                    threshold_percent: resolved.threshold_percent,
+                    threshold_tokens: resolved.threshold_tokens,
+                    would_trigger,
+                    auto_compact_count: counts.auto_compact_count,
+                    manual_compact_count: counts.manual_compact_count,
+                    total_compact_count: counts
+                        .auto_compact_count
+                        .saturating_add(counts.manual_compact_count),
+                },
+            };
             Ok(UsageSessionSummary {
                 session_id: session_id.to_string(),
                 totals,
                 turns,
                 latest_turn_context_tokens,
+                context_usage: Some(context_usage),
             })
         })
     }
@@ -2605,10 +2904,10 @@ impl DeskDb {
                     ))
                 })?;
 
-                let mut daily_all = 0.0f64;
-                let mut monthly_all = 0.0f64;
-                let mut daily_by_proj: HashMap<String, f64> = HashMap::new();
-                let mut monthly_by_proj: HashMap<String, f64> = HashMap::new();
+                let mut daily_all = CostBucketAcc::default();
+                let mut monthly_all = CostBucketAcc::default();
+                let mut daily_by_proj: HashMap<String, CostBucketAcc> = HashMap::new();
+                let mut monthly_by_proj: HashMap<String, CostBucketAcc> = HashMap::new();
 
                 for row in rows {
                     let (pid, provider, model, inp, outp, cr, cw, reas, cost, ts, cw5m, cw1h) = row?;
@@ -2619,7 +2918,7 @@ impl DeskDb {
                         continue;
                     }
                     let inp = uncached_ledger_input(&provider, inp, cw);
-                    let known_cost = resolve_turn_cost_usd(
+                    let (turn_cost, cost_source) = resolve_turn_cost_details(
                         &TurnCostInput {
                             provider: &provider,
                             model: &model,
@@ -2633,21 +2932,26 @@ impl DeskDb {
                             reported_cost_usd: cost,
                         },
                         &overrides,
-                    )
-                    .unwrap_or_default();
-                    monthly_all += known_cost;
+                    );
+                    monthly_all.record(turn_cost, cost_source);
                     let clean_pid = pid
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToString::to_string);
                     if let Some(ref p) = clean_pid {
-                        *monthly_by_proj.entry(p.clone()).or_insert(0.0) += known_cost;
+                        monthly_by_proj
+                            .entry(p.clone())
+                            .or_default()
+                            .record(turn_cost, cost_source);
                     }
                     if dt_utc >= daily_start_utc {
-                        daily_all += known_cost;
+                        daily_all.record(turn_cost, cost_source);
                         if let Some(p) = clean_pid {
-                            *daily_by_proj.entry(p).or_insert(0.0) += known_cost;
+                            daily_by_proj
+                                .entry(p)
+                                .or_default()
+                                .record(turn_cost, cost_source);
                         }
                     }
                 }
@@ -2684,24 +2988,31 @@ impl DeskDb {
                     .get("enabled")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                let (period_start, raw_spent) = if period == "monthly" {
-                    let spent = match project_id.as_deref() {
-                        Some(pid) => monthly_by_proj.get(pid).copied().unwrap_or(0.0),
-                        None => monthly_all,
+                let (period_start, window_acc) = if period == "monthly" {
+                    let acc = match project_id.as_deref() {
+                        Some(pid) => monthly_by_proj.get(pid).cloned().unwrap_or_default(),
+                        None => monthly_all.clone(),
                     };
-                    (monthly_start_str.clone(), spent)
+                    (monthly_start_str.clone(), acc)
                 } else {
-                    let spent = match project_id.as_deref() {
-                        Some(pid) => daily_by_proj.get(pid).copied().unwrap_or(0.0),
-                        None => daily_all,
+                    let acc = match project_id.as_deref() {
+                        Some(pid) => daily_by_proj.get(pid).cloned().unwrap_or_default(),
+                        None => daily_all.clone(),
                     };
-                    (daily_start_str.clone(), spent)
+                    (daily_start_str.clone(), acc)
                 };
-                let spent_usd = (raw_spent * 1e6).round() / 1e6;
+                let spent_usd = (window_acc.known_cost_usd * 1e6).round() / 1e6;
+                let (resolved_spent_raw, cost_status) = window_acc.classify();
+                let resolved_spent_usd = resolved_spent_raw.map(|v| (v * 1e6).round() / 1e6);
                 let percent = if limit_usd > 0.0 {
                     ((spent_usd / limit_usd) * 1000.0).round() / 10.0
                 } else {
                     0.0
+                };
+                let resolved_percent = if limit_usd > 0.0 {
+                    resolved_spent_usd.map(|s| ((s / limit_usd) * 1000.0).round() / 10.0)
+                } else {
+                    None
                 };
                 let state = if !enabled {
                     "ok"
@@ -2712,14 +3023,36 @@ impl DeskDb {
                 } else {
                     "ok"
                 };
+                let evaluation_status = if !enabled {
+                    "disabled"
+                } else if limit_usd <= 0.0 {
+                    "invalid_limit"
+                } else if window_acc.turns == 0 {
+                    "no_usage"
+                } else if window_acc.unpriced_turns >= window_acc.turns {
+                    "unknown_unpriced"
+                } else if window_acc.unpriced_turns > 0 {
+                    "partial_unpriced"
+                } else {
+                    "evaluated"
+                };
+                let priced_turns = window_acc.turns.saturating_sub(window_acc.unpriced_turns);
                 budget_obj.insert("enabled".to_string(), Value::Bool(enabled));
                 budget_obj.insert("spentUsd".to_string(), json!(spent_usd));
                 Some(json!({
                     "budget": Value::Object(budget_obj),
                     "periodStart": period_start,
                     "spentUsd": spent_usd,
+                    "knownSpentUsd": spent_usd,
+                    "resolvedSpentUsd": resolved_spent_usd,
                     "percent": percent,
+                    "resolvedPercent": resolved_percent,
                     "state": state,
+                    "turns": window_acc.turns,
+                    "pricedTurns": priced_turns,
+                    "unpricedTurns": window_acc.unpriced_turns,
+                    "costStatus": cost_status,
+                    "evaluationStatus": evaluation_status,
                 }))
             })
             .collect();
@@ -2788,6 +3121,246 @@ fn list_threads_on_conn(conn: &Connection, session_id: &str) -> Result<Vec<Threa
     Ok(out)
 }
 
+fn invalid_turn_cursor() -> DbError {
+    DbError::InvalidInput {
+        code: "invalid_cursor",
+        message: "Expected a root turn from this session".into(),
+    }
+}
+
+fn load_root_turn_window(
+    conn: &Connection,
+    session_id: &str,
+    root_id: &str,
+    limit: usize,
+    before: Option<&str>,
+) -> Result<(Vec<(i64, TurnRecord)>, bool), DbError> {
+    if limit == 0 {
+        return Err(DbError::InvalidInput {
+            code: "invalid_query",
+            message: "Invalid transcript window".into(),
+        });
+    }
+    let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut rows: Vec<(i64, TurnRecord)> = match before {
+        Some(cursor_id) => {
+            let (cursor_started, cursor_rowid): (String, i64) = conn
+                .query_row(
+                    "SELECT started_at, rowid FROM turns
+                     WHERE session_id = ?1 AND thread_id = ?2 AND id = ?3 LIMIT 1",
+                    params![session_id, root_id, cursor_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(invalid_turn_cursor)?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, rowid
+                 FROM turns
+                 WHERE session_id = ?1 AND thread_id = ?2
+                   AND (started_at, rowid) < (?3, ?4)
+                 ORDER BY started_at DESC, rowid DESC
+                 LIMIT ?5",
+            )?;
+            let mapped = stmt.query_map(
+                params![
+                    session_id,
+                    root_id,
+                    cursor_started,
+                    cursor_rowid,
+                    fetch_limit
+                ],
+                |r| Ok((r.get::<_, i64>(9)?, row_to_turn(r)?)),
+            )?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            out
+        }
+        None => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, rowid
+                 FROM turns
+                 WHERE session_id = ?1 AND thread_id = ?2
+                 ORDER BY started_at DESC, rowid DESC
+                 LIMIT ?3",
+            )?;
+            let mapped = stmt.query_map(params![session_id, root_id, fetch_limit], |r| {
+                Ok((r.get::<_, i64>(9)?, row_to_turn(r)?))
+            })?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            out
+        }
+    };
+    let has_more = rows.len() > limit;
+    if has_more {
+        rows.truncate(limit);
+    }
+    rows.reverse();
+    Ok((rows, has_more))
+}
+
+fn load_root_turn_by_id(
+    conn: &Connection,
+    session_id: &str,
+    root_id: &str,
+    turn_id: &str,
+) -> Result<Option<(i64, TurnRecord)>, DbError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, rowid
+         FROM turns
+         WHERE session_id = ?1 AND thread_id = ?2 AND id = ?3 LIMIT 1",
+    )?;
+    stmt.query_row(params![session_id, root_id, turn_id], |r| {
+        Ok((r.get::<_, i64>(9)?, row_to_turn(r)?))
+    })
+    .optional()
+    .map_err(Into::into)
+}
+
+struct TranscriptWindow<'a> {
+    conn: &'a Connection,
+    session_id: &'a str,
+    root: &'a str,
+    owners: ThreadOwners,
+    threads: &'a [ThreadRecord],
+}
+
+impl TranscriptWindow<'_> {
+    fn owning_turn(&self, id: &str) -> Result<Option<String>, DbError> {
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT thread_id, turn_id FROM items WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                params![self.session_id, id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((thread_id, turn_id)) = row else {
+            return Ok(None);
+        };
+        if thread_id == self.root {
+            Ok(Some(turn_id))
+        } else {
+            Ok(self.owners.get(&thread_id).map(|owner| owner.turn.clone()))
+        }
+    }
+
+    fn page(&self, root_turns: Vec<(i64, TurnRecord)>) -> Result<TranscriptPage, DbError> {
+        let turn_ids: Vec<String> = root_turns.iter().map(|(_, t)| t.id.clone()).collect();
+        let selected_turns: HashSet<&str> = turn_ids.iter().map(String::as_str).collect();
+        let child_threads: HashSet<&str> = self
+            .threads
+            .iter()
+            .filter(|t| {
+                t.id != self.root
+                    && self
+                        .owners
+                        .get(&t.id)
+                        .is_some_and(|owner| selected_turns.contains(owner.turn.as_str()))
+            })
+            .map(|t| t.id.as_str())
+            .collect();
+        let threads: Vec<ThreadRecord> = self
+            .threads
+            .iter()
+            .filter(|t| t.id == self.root || child_threads.contains(t.id.as_str()))
+            .cloned()
+            .collect();
+
+        let mut turn_rows = root_turns;
+        if !child_threads.is_empty() {
+            let child_ids: Vec<&str> = child_threads.iter().copied().collect();
+            for chunk in child_ids.chunks(500) {
+                let placeholders = (0..chunk.len())
+                    .map(|i| format!("?{}", i + 2))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, rowid
+                     FROM turns WHERE session_id = ?1 AND thread_id IN ({placeholders})"
+                );
+                let mut args: Vec<SqlValue> = Vec::with_capacity(chunk.len() + 1);
+                args.push(SqlValue::Text(self.session_id.to_owned()));
+                args.extend(chunk.iter().map(|id| SqlValue::Text((*id).to_owned())));
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(args), |r| {
+                    Ok((r.get::<_, i64>(9)?, row_to_turn(r)?))
+                })?;
+                for row in rows {
+                    turn_rows.push(row?);
+                }
+            }
+            turn_rows.sort_by(|(ra, a), (rb, b)| a.started_at.cmp(&b.started_at).then(ra.cmp(rb)));
+        }
+        let turns: Vec<TurnRecord> = turn_rows.into_iter().map(|(_, t)| t).collect();
+
+        let mut item_rows: Vec<(i64, ItemRecord)> = Vec::new();
+        if !turn_ids.is_empty() {
+            for chunk in turn_ids.chunks(500) {
+                let placeholders = (0..chunk.len())
+                    .map(|i| format!("?{}", i + 3))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT session_id, thread_id, turn_id, position, data, created_at, updated_at, rowid
+                     FROM items WHERE session_id = ?1 AND thread_id = ?2 AND turn_id IN ({placeholders})"
+                );
+                let mut args: Vec<SqlValue> = Vec::with_capacity(chunk.len() + 2);
+                args.push(SqlValue::Text(self.session_id.to_owned()));
+                args.push(SqlValue::Text(self.root.to_owned()));
+                args.extend(chunk.iter().map(|id| SqlValue::Text(id.clone())));
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(args), |r| {
+                    Ok((r.get::<_, i64>(7)?, row_to_item(r)?))
+                })?;
+                for row in rows {
+                    item_rows.push(row?);
+                }
+            }
+        }
+        if !child_threads.is_empty() {
+            let child_ids: Vec<&str> = child_threads.iter().copied().collect();
+            for chunk in child_ids.chunks(500) {
+                let placeholders = (0..chunk.len())
+                    .map(|i| format!("?{}", i + 2))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT session_id, thread_id, turn_id, position, data, created_at, updated_at, rowid
+                     FROM items WHERE session_id = ?1 AND thread_id IN ({placeholders})"
+                );
+                let mut args: Vec<SqlValue> = Vec::with_capacity(chunk.len() + 1);
+                args.push(SqlValue::Text(self.session_id.to_owned()));
+                args.extend(chunk.iter().map(|id| SqlValue::Text((*id).to_owned())));
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(args), |r| {
+                    Ok((r.get::<_, i64>(7)?, row_to_item(r)?))
+                })?;
+                for row in rows {
+                    item_rows.push(row?);
+                }
+            }
+        }
+        item_rows.sort_by(|(ra, a), (rb, b)| {
+            a.thread_id
+                .cmp(&b.thread_id)
+                .then(a.position.cmp(&b.position))
+                .then(ra.cmp(rb))
+        });
+        let items: Vec<ItemRecord> = item_rows.into_iter().map(|(_, i)| i).collect();
+
+        Ok(TranscriptPage {
+            threads,
+            turns,
+            items,
+        })
+    }
+}
+
 fn list_turns_on_conn(conn: &Connection, session_id: &str) -> Result<Vec<TurnRecord>, DbError> {
     let mut stmt = conn.prepare(
         "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind
@@ -2814,31 +3387,255 @@ fn list_items_on_conn(conn: &Connection, session_id: &str) -> Result<Vec<ItemRec
     Ok(out)
 }
 
-fn resolve_anchor_item_id(
-    conn: &Connection,
-    session_id: &str,
-    thread_id: &str,
-    item_id: &str,
-) -> String {
-    let mut cur_tid = thread_id.to_string();
-    let mut cur_item = item_id.to_string();
-    for _ in 0..16 {
-        let row: Option<(Option<String>, Option<String>)> = conn
-            .query_row(
-                "SELECT parent_thread_id, parent_item_id FROM threads WHERE session_id = ?1 AND id = ?2 LIMIT 1",
-                params![session_id, cur_tid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        let Some((Some(pt), Some(pi))) = row else {
-            break;
-        };
-        cur_tid = pt;
-        cur_item = pi;
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParentItem {
+    thread: String,
+    item: String,
+    turn: String,
+}
+
+#[derive(Clone, Copy)]
+enum OwnerEdgeTarget {
+    Root,
+    Node(usize),
+}
+
+struct OwnerEdge<'a> {
+    target: OwnerEdgeTarget,
+    item: &'a ParentItem,
+}
+
+struct ThreadOwners {
+    resolved: HashMap<String, ParentItem>,
+}
+
+impl ThreadOwners {
+    fn empty() -> Self {
+        Self {
+            resolved: HashMap::new(),
+        }
     }
-    cur_item
+
+    fn load(conn: &Connection, session_id: &str, root: &str) -> Result<Self, DbError> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT t.id, t.parent_thread_id, p.thread_id, p.id, p.turn_id
+             FROM threads t
+             LEFT JOIN items p
+               ON p.session_id = t.session_id
+              AND p.id = t.parent_item_id
+              AND p.thread_id <> t.id
+              AND (t.parent_thread_id IS NULL OR p.thread_id = t.parent_thread_id)
+             WHERE t.session_id = ?1 AND t.id <> ?2
+             ORDER BY t.created_at ASC, t.id ASC",
+        )?;
+        let mut thread_order = Vec::new();
+        let mut candidates: HashMap<String, Vec<ParentItem>> = HashMap::new();
+        let mut fallback_threads: HashMap<String, Option<String>> = HashMap::new();
+        let rows = stmt.query_map(params![session_id, root], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (tid, parent_thread_id, item_thread, item_id, item_turn) = row?;
+            thread_order.push(tid.clone());
+            if let (Some(thread), Some(item), Some(turn)) = (item_thread, item_id, item_turn) {
+                candidates.insert(tid, vec![ParentItem { thread, item, turn }]);
+            } else {
+                fallback_threads.insert(tid, parent_thread_id);
+            }
+        }
+        if !fallback_threads.is_empty() {
+            let mut sub_stmt = conn.prepare_cached(
+                "SELECT json_extract(p.data, '$.childThreadId'), p.thread_id, p.id, p.turn_id
+                 FROM items p
+                 WHERE p.session_id = ?1
+                   AND p.kind = 'subagent'
+                   AND json_valid(p.data)
+                   AND json_type(p.data, '$.childThreadId') = 'text'
+                 ORDER BY p.rowid ASC",
+            )?;
+            let sub_rows = sub_stmt.query_map(params![session_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            for row in sub_rows {
+                let (child_id, thread, item, turn) = row?;
+                let Some(required_parent) = fallback_threads.get(&child_id) else {
+                    continue;
+                };
+                if thread == child_id {
+                    continue;
+                }
+                if required_parent
+                    .as_deref()
+                    .is_some_and(|expected| expected != thread)
+                {
+                    continue;
+                }
+                candidates
+                    .entry(child_id)
+                    .or_default()
+                    .push(ParentItem { thread, item, turn });
+            }
+        }
+        Ok(Self {
+            resolved: resolve_thread_owners(root, &thread_order, &candidates),
+        })
+    }
+
+    fn get(&self, id: &str) -> Option<&ParentItem> {
+        self.resolved.get(id)
+    }
+}
+
+fn resolve_thread_owners(
+    root: &str,
+    thread_order: &[String],
+    candidates: &HashMap<String, Vec<ParentItem>>,
+) -> HashMap<String, ParentItem> {
+    resolve_thread_owners_with_metrics(root, thread_order, candidates).0
+}
+
+fn resolve_thread_owners_with_metrics(
+    root: &str,
+    thread_order: &[String],
+    candidates: &HashMap<String, Vec<ParentItem>>,
+) -> (HashMap<String, ParentItem>, usize) {
+    let mut node_ids: Vec<&str> = Vec::with_capacity(thread_order.len());
+    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(thread_order.len());
+    for tid in thread_order {
+        let id = tid.as_str();
+        if id == root || id_to_idx.contains_key(id) {
+            continue;
+        }
+        id_to_idx.insert(id, node_ids.len());
+        node_ids.push(id);
+    }
+    let n = node_ids.len();
+    if n == 0 {
+        return (HashMap::new(), 0);
+    }
+
+    let mut adj: Vec<Vec<OwnerEdge<'_>>> = Vec::with_capacity(n);
+    let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut reachable = vec![false; n];
+    let mut queue = VecDeque::new();
+    let mut edge_visits: usize = 0;
+
+    for (u, &id) in node_ids.iter().enumerate() {
+        let mut edges = Vec::new();
+        if let Some(raw_edges) = candidates.get(id) {
+            edges.reserve(raw_edges.len());
+            for edge in raw_edges {
+                if edge.thread == root {
+                    edges.push(OwnerEdge {
+                        target: OwnerEdgeTarget::Root,
+                        item: edge,
+                    });
+                    if !reachable[u] {
+                        reachable[u] = true;
+                        queue.push_back(u);
+                    }
+                } else if let Some(&target_idx) = id_to_idx.get(edge.thread.as_str()) {
+                    edges.push(OwnerEdge {
+                        target: OwnerEdgeTarget::Node(target_idx),
+                        item: edge,
+                    });
+                    rev[target_idx].push(u);
+                }
+            }
+        }
+        adj.push(edges);
+    }
+
+    while let Some(parent) = queue.pop_front() {
+        for &child in &rev[parent] {
+            edge_visits += 1;
+            if !reachable[child] {
+                reachable[child] = true;
+                queue.push_back(child);
+            }
+        }
+    }
+
+    let mut resolved_by_idx: Vec<Option<ParentItem>> = vec![None; n];
+    let mut seen = vec![false; n];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut visited_component: Vec<usize> = Vec::new();
+
+    for start in 0..n {
+        if !reachable[start] || resolved_by_idx[start].is_some() {
+            continue;
+        }
+        stack.clear();
+        visited_component.clear();
+        seen[start] = true;
+        stack.push((start, 0));
+        visited_component.push(start);
+        let mut found: Option<ParentItem> = None;
+
+        while let Some((node, next_idx)) = stack.last_mut() {
+            let node = *node;
+            let edges = &adj[node];
+            let mut pushed = false;
+            while *next_idx < edges.len() {
+                let edge = &edges[*next_idx];
+                *next_idx += 1;
+                edge_visits += 1;
+                match edge.target {
+                    OwnerEdgeTarget::Root => {
+                        found = Some(edge.item.clone());
+                        break;
+                    }
+                    OwnerEdgeTarget::Node(w) => {
+                        if !reachable[w] {
+                            continue;
+                        }
+                        if let Some(owner) = &resolved_by_idx[w] {
+                            found = Some(owner.clone());
+                            break;
+                        }
+                        if !seen[w] {
+                            seen[w] = true;
+                            stack.push((w, 0));
+                            visited_component.push(w);
+                            pushed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+            if !pushed {
+                stack.pop();
+            }
+        }
+
+        if let Some(owner) = found {
+            for &node in &visited_component {
+                resolved_by_idx[node] = Some(owner.clone());
+            }
+        }
+    }
+
+    let mut resolved = HashMap::new();
+    for (idx, owner) in resolved_by_idx.into_iter().enumerate() {
+        if let Some(owner) = owner {
+            resolved.insert(node_ids[idx].to_owned(), owner);
+        }
+    }
+    (resolved, edge_visits)
 }
 
 fn build_search_snippet(text: &str, query: &str, max_chars: usize) -> String {
@@ -3155,20 +3952,82 @@ struct LedgerReportRow {
     cache_write_1h_tokens: i64,
 }
 
+#[derive(Debug, Clone, Default)]
+struct CostBucketAcc {
+    known_cost_usd: f64,
+    turns: i64,
+    unpriced_turns: i64,
+    has_estimated: bool,
+}
+
+impl CostBucketAcc {
+    fn record(&mut self, turn_cost: Option<f64>, cost_source: &'static str) {
+        self.turns += 1;
+        match turn_cost {
+            Some(cost) => {
+                self.known_cost_usd += cost;
+                if cost_source == "estimated" {
+                    self.has_estimated = true;
+                }
+            }
+            None => self.unpriced_turns += 1,
+        }
+    }
+
+    fn classify(&self) -> (Option<f64>, String) {
+        classify_cost_state(
+            self.turns,
+            self.unpriced_turns,
+            self.has_estimated,
+            self.known_cost_usd,
+        )
+    }
+}
+
+fn classify_cost_state(
+    turns: i64,
+    unpriced_turns: i64,
+    has_estimated: bool,
+    known_cost_usd: f64,
+) -> (Option<f64>, String) {
+    if turns <= 0 {
+        return (None, "no_data".to_string());
+    }
+    if unpriced_turns >= turns {
+        return (None, "unknown".to_string());
+    }
+    if unpriced_turns > 0 {
+        return (None, "partial".to_string());
+    }
+    let resolved = Some(round_usd(known_cost_usd));
+    let status = if has_estimated {
+        "estimated"
+    } else {
+        "reported"
+    };
+    (resolved, status.to_string())
+}
+
 struct SeriesAccumulator {
     label: String,
     cost_usd: f64,
     estimated_cost_usd: f64,
+    has_estimated: bool,
+    unpriced_turns: i64,
     tokens: i64,
     turns: i64,
     sessions: HashSet<String>,
     daily_cost_usd: Vec<f64>,
+    daily_turns: Vec<i64>,
+    daily_unpriced_turns: Vec<i64>,
     daily_tokens: Vec<i64>,
 }
 
 struct SeriesSampleInput<'a> {
     cost_usd: f64,
     estimated_cost_usd: f64,
+    unpriced: bool,
+    cost_source: &'static str,
     tokens: i64,
     session_id: &'a str,
     day_idx: Option<usize>,
@@ -3184,6 +4043,7 @@ struct SessionRowAccumulator {
     cost_usd: f64,
     has_estimated: bool,
     has_reported: bool,
+    unpriced_turns: i64,
     tokens: i64,
     turns: i64,
     last_at: DateTime<Utc>,
@@ -3203,6 +4063,9 @@ fn empty_totals() -> TokenCountsSummary {
         reasoning_tokens: 0,
         total_tokens: 0,
         cost_usd: 0.0,
+        resolved_cost_usd: None,
+        cost_status: "no_data".to_string(),
+        usage_status: "no_data".to_string(),
         estimated_cost_usd: 0.0,
         unpriced_turns: 0,
         turns: 0,
@@ -3257,6 +4120,7 @@ fn add_usage(target: &mut TokenCountsSummary, sample: &UsageSample<'_>) {
             target.cost_usd += cost;
             if sample.cost_source == "estimated" {
                 target.estimated_cost_usd += cost;
+                target.cost_status = "estimated".to_string();
             }
         }
         None => target.unpriced_turns += 1,
@@ -3284,6 +4148,20 @@ fn round_usd(value: f64) -> f64 {
 fn finalize_summary(totals: &mut TokenCountsSummary, session_count: usize) {
     totals.cost_usd = round_usd(totals.cost_usd);
     totals.estimated_cost_usd = round_usd(totals.estimated_cost_usd);
+    let has_estimated = totals.cost_status == "estimated" || totals.estimated_cost_usd > 0.0;
+    let (resolved_cost_usd, cost_status) = classify_cost_state(
+        totals.turns,
+        totals.unpriced_turns,
+        has_estimated,
+        totals.cost_usd,
+    );
+    totals.resolved_cost_usd = resolved_cost_usd;
+    totals.cost_status = cost_status;
+    totals.usage_status = if totals.turns > 0 {
+        "observed".to_string()
+    } else {
+        "no_data".to_string()
+    };
     totals.sessions = session_count as i64;
     let denom = totals
         .cache_read_tokens
@@ -3489,14 +4367,23 @@ fn record_series_sample(
             label: label.to_string(),
             cost_usd: 0.0,
             estimated_cost_usd: 0.0,
+            has_estimated: false,
+            unpriced_turns: 0,
             tokens: 0,
             turns: 0,
             sessions: HashSet::new(),
             daily_cost_usd: vec![0.0; sample.day_len],
+            daily_turns: vec![0; sample.day_len],
+            daily_unpriced_turns: vec![0; sample.day_len],
             daily_tokens: vec![0; sample.day_len],
         });
     entry.cost_usd += sample.cost_usd;
     entry.estimated_cost_usd += sample.estimated_cost_usd;
+    if sample.unpriced {
+        entry.unpriced_turns += 1;
+    } else if sample.cost_source == "estimated" {
+        entry.has_estimated = true;
+    }
     entry.tokens += sample.tokens;
     entry.turns += 1;
     entry.sessions.insert(sample.session_id.to_string());
@@ -3504,6 +4391,10 @@ fn record_series_sample(
         && idx < entry.daily_cost_usd.len()
     {
         entry.daily_cost_usd[idx] += sample.cost_usd;
+        entry.daily_turns[idx] += 1;
+        if sample.unpriced {
+            entry.daily_unpriced_turns[idx] += 1;
+        }
         entry.daily_tokens[idx] += sample.tokens;
     }
 }
@@ -3511,16 +4402,42 @@ fn record_series_sample(
 fn finalize_series(map: HashMap<String, SeriesAccumulator>) -> Vec<UsageSeriesRecord> {
     let mut out: Vec<UsageSeriesRecord> = map
         .into_iter()
-        .map(|(key, acc)| UsageSeriesRecord {
-            key,
-            label: acc.label,
-            cost_usd: round_usd(acc.cost_usd),
-            estimated_cost_usd: round_usd(acc.estimated_cost_usd),
-            tokens: acc.tokens.max(0),
-            turns: acc.turns.max(0),
-            sessions: acc.sessions.len() as i64,
-            daily_cost_usd: acc.daily_cost_usd.into_iter().map(round_usd).collect(),
-            daily_tokens: acc.daily_tokens.into_iter().map(|t| t.max(0)).collect(),
+        .map(|(key, acc)| {
+            let (resolved_cost_usd, cost_status) = classify_cost_state(
+                acc.turns,
+                acc.unpriced_turns,
+                acc.has_estimated,
+                acc.cost_usd,
+            );
+            let daily_resolved_cost_usd = acc
+                .daily_cost_usd
+                .iter()
+                .enumerate()
+                .map(|(idx, &cost)| {
+                    let turns = acc.daily_turns.get(idx).copied().unwrap_or(0);
+                    let unpriced = acc.daily_unpriced_turns.get(idx).copied().unwrap_or(0);
+                    if turns == 0 || unpriced > 0 {
+                        None
+                    } else {
+                        Some(round_usd(cost))
+                    }
+                })
+                .collect();
+            UsageSeriesRecord {
+                key,
+                label: acc.label,
+                cost_usd: round_usd(acc.cost_usd),
+                resolved_cost_usd,
+                cost_status,
+                estimated_cost_usd: round_usd(acc.estimated_cost_usd),
+                unpriced_turns: acc.unpriced_turns,
+                tokens: acc.tokens.max(0),
+                turns: acc.turns.max(0),
+                sessions: acc.sessions.len() as i64,
+                daily_cost_usd: acc.daily_cost_usd.into_iter().map(round_usd).collect(),
+                daily_resolved_cost_usd,
+                daily_tokens: acc.daily_tokens.into_iter().map(|t| t.max(0)).collect(),
+            }
         })
         .collect();
     out.sort_by(|a, b| {
@@ -4600,7 +5517,7 @@ pub(crate) struct TurnCostInput<'a> {
     pub(crate) reported_cost_usd: Option<f64>,
 }
 
-fn resolve_turn_cost_details(
+pub(crate) fn resolve_turn_cost_details(
     input: &TurnCostInput<'_>,
     overrides: &[ModelPriceRate],
 ) -> (Option<f64>, &'static str) {
@@ -4645,13 +5562,6 @@ fn resolve_turn_cost_details(
         + cache_write_cost)
         / 1_000_000.0;
     (Some((usd * 1e9).round() / 1e9), "estimated")
-}
-
-pub(crate) fn resolve_turn_cost_usd(
-    input: &TurnCostInput<'_>,
-    overrides: &[ModelPriceRate],
-) -> Option<f64> {
-    resolve_turn_cost_details(input, overrides).0
 }
 
 pub(crate) struct SessionKeyCost {
@@ -5679,5 +6589,1644 @@ mod tests {
         assert_eq!(filtered.summary.turns, 0);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn session_snapshot_windows_focus_cycles_ties_and_long_history() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        let total_turns: usize = 240;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+                 VALUES ('p1', 'local', 'Alpha', 'alpha', '/tmp/alpha', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
+                 INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, root_thread_id, created_at, updated_at)
+                 VALUES ('s1', 'p1', 'agent', 'user', 'Long', 'wk1', '{}', 'claude', 'assisted', 'idle', '/tmp/alpha', 'th1', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z'),
+                        ('s2', 'p1', 'agent', 'user', 'Other', 'wk2', '{}', 'claude', 'assisted', 'idle', '/tmp/alpha', 'th2', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
+                 INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
+                 VALUES ('s1', 'th1', NULL, NULL, '2026-12-10T00:00:00Z'),
+                        ('s1', 'child-owned', 'th1', 'it-t1-0', '2026-12-10T00:00:01Z'),
+                        ('s1', 'nested-stale', 'child-owned', 'deleted-parent', '2026-12-10T00:00:02Z'),
+                        ('s1', 'child-null-parent', 'th1', NULL, '2026-12-10T00:00:03Z'),
+                        ('s1', 'cyc-a', 'cyc-b', 'cyc-b-it', '2026-12-10T00:00:04Z'),
+                        ('s1', 'cyc-b', 'cyc-a', 'cyc-a-it', '2026-12-10T00:00:05Z'),
+                        ('s1', 'cyc-self', NULL, 'cyc-self-it', '2026-12-10T00:00:06Z'),
+                        ('s2', 'th2', NULL, NULL, '2026-12-10T00:00:00Z');",
+            )?;
+            let mut turn_stmt = conn.prepare(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                 VALUES ('s1', ?1, 'th1', 'completed', ?2)",
+            )?;
+            let mut item_stmt = conn.prepare(
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                 VALUES ('s1', ?1, 'th1', ?2, ?3, 'assistant_message', 'completed', ?4, ?5, ?5)",
+            )?;
+            let pad = "x".repeat(2048);
+            for i in 1..=total_turns {
+                let turn_id = format!("t-{i:03}");
+                let ts = if i == 2 || i == 3 {
+                    "2026-12-10T00:00:02Z".to_string()
+                } else {
+                    format!("2026-12-10T00:{:02}:{:02}Z", i / 60, i % 60)
+                };
+                turn_stmt.execute(params![turn_id, ts])?;
+                for pos in 0..4 {
+                    let item_id = format!("it-t{i}-{pos}");
+                    let data = if i == 1 && pos == 3 {
+                        "{\"text\":\"legacy-no-id\"}".to_string()
+                    } else {
+                        format!(
+                            "{{\"id\":\"{item_id}\",\"kind\":\"assistant_message\",\"text\":\"turn-{i}-{pos}-{pad}\"}}"
+                        )
+                    };
+                    item_stmt.execute(params![item_id, turn_id, (i * 10 + pos) as i64, data, ts])?;
+                }
+            }
+            conn.execute_batch(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                 VALUES ('s1', 'child-owned-tu', 'child-owned', 'completed', '2026-12-10T00:00:01Z'),
+                        ('s1', 'nested-stale-tu', 'nested-stale', 'completed', '2026-12-10T00:00:02Z'),
+                        ('s1', 'child-null-tu', 'child-null-parent', 'completed', '2026-12-10T00:00:03Z'),
+                        ('s1', 'cyc-a-tu', 'cyc-a', 'completed', '2026-12-10T00:00:04Z'),
+                        ('s1', 'cyc-b-tu', 'cyc-b', 'completed', '2026-12-10T00:00:05Z'),
+                        ('s1', 'cyc-self-tu', 'cyc-self', 'completed', '2026-12-10T00:00:06Z');
+                 INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                 VALUES ('s1', 'bridge-nested', 'child-owned', 'child-owned-tu', 0, 'subagent', 'completed', '{\"id\":\"bridge-nested\",\"kind\":\"subagent\",\"childThreadId\":\"nested-stale\"}', '2026-12-10T00:00:01Z', '2026-12-10T00:00:01Z'),
+                        ('s1', 'deep-nested', 'nested-stale', 'nested-stale-tu', 0, 'assistant_message', 'completed', '{\"id\":\"deep-nested\",\"kind\":\"assistant_message\",\"text\":\"needle-nested-988\"}', '2026-12-10T00:00:02Z', '2026-12-10T00:00:02Z'),
+                        ('s1', 'null-parent-first', 'th1', 't-001', 99, 'subagent', 'completed', '{\"id\":\"null-parent-first\",\"kind\":\"subagent\",\"childThreadId\":\"child-null-parent\"}', '2026-12-10T00:00:01Z', '2026-12-10T00:00:01Z'),
+                        ('s1', 'null-parent-dup', 'th1', 't-240', 9999, 'subagent', 'completed', '{\"id\":\"null-parent-dup\",\"kind\":\"subagent\",\"childThreadId\":\"child-null-parent\"}', '2026-12-10T00:04:00Z', '2026-12-10T00:04:00Z'),
+                        ('s1', 'owned-dup', 'th1', 't-240', 10000, 'subagent', 'completed', '{\"id\":\"owned-dup\",\"kind\":\"subagent\",\"childThreadId\":\"child-owned\"}', '2026-12-10T00:04:00Z', '2026-12-10T00:04:00Z'),
+                        ('s1', 'null-child-msg', 'child-null-parent', 'child-null-tu', 0, 'assistant_message', 'completed', '{\"id\":\"null-child-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-null-parent-988\"}', '2026-12-10T00:00:03Z', '2026-12-10T00:00:03Z'),
+                        ('s1', 'cyc-a-it', 'cyc-a', 'cyc-a-tu', 0, 'assistant_message', 'completed', '{\"id\":\"cyc-a-it\",\"kind\":\"assistant_message\",\"text\":\"needle-cycle-988\"}', '2026-12-10T00:00:04Z', '2026-12-10T00:00:04Z'),
+                        ('s1', 'cyc-b-it', 'cyc-b', 'cyc-b-tu', 0, 'assistant_message', 'completed', '{\"id\":\"cyc-b-it\",\"kind\":\"assistant_message\",\"text\":\"cycle-b\"}', '2026-12-10T00:00:05Z', '2026-12-10T00:00:05Z'),
+                        ('s1', 'cyc-self-it', 'cyc-self', 'cyc-self-tu', 0, 'assistant_message', 'completed', '{\"id\":\"cyc-self-it\",\"kind\":\"assistant_message\",\"text\":\"cycle-self\"}', '2026-12-10T00:00:06Z', '2026-12-10T00:00:06Z');",
+            )?;
+            let plan: String = conn.query_row(
+                "EXPLAIN QUERY PLAN
+                 SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, rowid
+                 FROM turns
+                 WHERE session_id = 's1' AND thread_id = 'th1'
+                   AND (started_at, rowid) < ('2026-12-10T00:04:00Z', 240)
+                 ORDER BY started_at DESC, rowid DESC
+                 LIMIT 11",
+                [],
+                |r| r.get::<_, String>(3),
+            )?;
+            assert!(
+                plan.contains("turns_thread_started"),
+                "expected turns_thread_started index in query plan, got: {plan}"
+            );
+            Ok(())
+        })
+        .expect("seed long transcript");
+
+        let snap = db
+            .session_snapshot(
+                "s1",
+                Some(SnapshotQuery {
+                    turns: 5,
+                    before: None,
+                    item: Some("deep-nested"),
+                    count_earlier: false,
+                }),
+            )
+            .expect("focused snapshot");
+        assert_eq!(snap.earlier_turns, 0);
+        assert_eq!(snap.has_more_turns, Some(true));
+        assert_eq!(snap.turns.len(), 5);
+        assert_eq!(snap.turns[0].id, "t-236");
+        assert_eq!(snap.turns[4].id, "t-240");
+        assert_eq!(
+            snap.threads
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["th1"]
+        );
+        assert_eq!(snap.items.len(), 5 * 4 + 2);
+
+        let focused = snap.focused.expect("focused turn");
+        let focused_thread_ids: Vec<&str> = focused.threads.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            focused_thread_ids,
+            vec!["th1", "child-owned", "nested-stale", "child-null-parent"]
+        );
+        assert!(focused.turns.iter().any(|t| t.id == "t-001"));
+        assert!(focused.items.iter().any(|i| i.item["id"] == "deep-nested"));
+        assert!(
+            focused
+                .items
+                .iter()
+                .any(|i| i.item["id"] == "null-child-msg")
+        );
+        assert!(!focused.threads.iter().any(|t| t.id.starts_with("cyc-")));
+
+        let legacy_snap = db
+            .session_snapshot(
+                "s1",
+                Some(SnapshotQuery {
+                    turns: 5,
+                    before: None,
+                    item: Some("it-t1-3"),
+                    count_earlier: true,
+                }),
+            )
+            .expect("legacy item focus");
+        assert_eq!(legacy_snap.earlier_turns, (total_turns - 5) as i64);
+        assert!(
+            legacy_snap
+                .focused
+                .expect("legacy focused")
+                .turns
+                .iter()
+                .any(|t| t.id == "t-001")
+        );
+
+        for cyc_item in ["cyc-a-it", "cyc-self-it"] {
+            let cyc_snap = db
+                .session_snapshot(
+                    "s1",
+                    Some(SnapshotQuery {
+                        turns: 5,
+                        before: None,
+                        item: Some(cyc_item),
+                        count_earlier: false,
+                    }),
+                )
+                .expect("cycle snapshot");
+            assert!(cyc_snap.focused.is_none());
+            assert!(!cyc_snap.threads.iter().any(|t| t.id.starts_with("cyc-")));
+        }
+
+        let cyc_hits = db
+            .search_transcripts(
+                "needle-cycle-988",
+                crate::models::TranscriptSearchScope::default(),
+                10,
+                None,
+            )
+            .expect("cycle search");
+        assert_eq!(cyc_hits.hits.len(), 1);
+        assert_eq!(cyc_hits.hits[0].item_id, "cyc-a-it");
+        assert_eq!(cyc_hits.hits[0].anchor_item_id, "cyc-a-it");
+
+        let tie_page = db
+            .session_snapshot(
+                "s1",
+                Some(SnapshotQuery {
+                    turns: 2,
+                    before: Some("t-004"),
+                    item: None,
+                    count_earlier: true,
+                }),
+            )
+            .expect("tie page");
+        assert_eq!(
+            tie_page
+                .turns
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["t-002", "t-003"]
+        );
+        assert_eq!(tie_page.earlier_turns, 1);
+        assert_eq!(tie_page.has_more_turns, Some(true));
+
+        let tie_split = db
+            .session_snapshot(
+                "s1",
+                Some(SnapshotQuery {
+                    turns: 1,
+                    before: Some("t-003"),
+                    item: None,
+                    count_earlier: true,
+                }),
+            )
+            .expect("tie split");
+        assert_eq!(
+            tie_split
+                .turns
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["t-002"]
+        );
+        assert_eq!(tie_split.earlier_turns, 1);
+        assert_eq!(tie_split.has_more_turns, Some(true));
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                 VALUES ('s1', 't-241', 'th1', 'completed', '2026-12-10T00:05:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("append tail turn");
+
+        let after_tail = db
+            .session_snapshot(
+                "s1",
+                Some(SnapshotQuery {
+                    turns: 1,
+                    before: Some("t-003"),
+                    item: None,
+                    count_earlier: true,
+                }),
+            )
+            .expect("before unaffected by tail append");
+        assert_eq!(
+            after_tail
+                .turns
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["t-002"]
+        );
+        assert_eq!(after_tail.earlier_turns, 1);
+
+        let exact_boundary = db
+            .session_snapshot(
+                "s1",
+                Some(SnapshotQuery {
+                    turns: 2,
+                    before: Some("t-003"),
+                    item: None,
+                    count_earlier: true,
+                }),
+            )
+            .expect("exact first boundary");
+        assert_eq!(
+            exact_boundary
+                .turns
+                .iter()
+                .filter(|t| t.thread_id == "th1")
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["t-001", "t-002"]
+        );
+        assert_eq!(
+            exact_boundary
+                .turns
+                .iter()
+                .filter(|t| t.thread_id != "th1")
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["child-owned-tu", "nested-stale-tu", "child-null-tu"]
+        );
+        assert_eq!(exact_boundary.earlier_turns, 0);
+        assert_eq!(exact_boundary.has_more_turns, Some(false));
+
+        let empty_before_first = db
+            .session_snapshot(
+                "s1",
+                Some(SnapshotQuery {
+                    turns: 5,
+                    before: Some("t-001"),
+                    item: None,
+                    count_earlier: true,
+                }),
+            )
+            .expect("before first");
+        assert!(empty_before_first.turns.is_empty());
+        assert!(empty_before_first.items.is_empty());
+        assert_eq!(empty_before_first.threads.len(), 1);
+        assert_eq!(empty_before_first.earlier_turns, 0);
+        assert_eq!(empty_before_first.has_more_turns, Some(false));
+
+        assert!(
+            db.session_snapshot(
+                "s2",
+                Some(SnapshotQuery {
+                    turns: 1,
+                    before: Some("t-002"),
+                    item: None,
+                    count_earlier: true,
+                }),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn session_snapshot_skips_unattached_subagent_refs_caches_deep_chains_and_guards_limits() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        let chain_depth: usize = 1000;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+                 VALUES ('p1', 'local', 'Alpha', 'alpha', '/tmp/alpha', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
+                 INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, root_thread_id, created_at, updated_at)
+                 VALUES ('s1', 'p1', 'agent', 'user', 'R3', 'wk1', '{}', 'claude', 'assisted', 'idle', '/tmp/alpha', 'th1', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
+                 INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
+                 VALUES ('s1', 'th1', NULL, NULL, '2026-12-10T00:00:00Z'),
+                        ('s1', 'orphan-a', NULL, NULL, '2026-12-10T00:00:01Z'),
+                        ('s1', 'cyc-x', 'cyc-y', 'cyc-y-it', '2026-12-10T00:00:02Z'),
+                        ('s1', 'cyc-y', 'cyc-x', 'cyc-x-it', '2026-12-10T00:00:03Z'),
+                        ('s1', 'child-fallback', NULL, NULL, '2026-12-10T00:00:04Z'),
+                        ('s1', 'child-explicit-orphan', 'orphan-a', 'orphan-anchor', '2026-12-10T00:00:05Z'),
+                        ('s1', 'mutual-b', NULL, NULL, '2026-12-10T00:00:06Z'),
+                        ('s1', 'mutual-a', NULL, NULL, '2026-12-10T00:00:07Z');
+                 INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                 VALUES ('s1', 'tu1', 'th1', 'completed', '2026-12-10T00:01:00Z'),
+                        ('s1', 'tu2', 'th1', 'completed', '2026-12-10T00:02:00Z'),
+                        ('s1', 'tu3', 'th1', 'completed', '2026-12-10T00:03:00Z'),
+                        ('s1', 'orphan-tu', 'orphan-a', 'completed', '2026-12-10T00:00:01Z'),
+                        ('s1', 'cyc-x-tu', 'cyc-x', 'completed', '2026-12-10T00:00:02Z'),
+                        ('s1', 'cyc-y-tu', 'cyc-y', 'completed', '2026-12-10T00:00:03Z'),
+                        ('s1', 'fallback-tu', 'child-fallback', 'completed', '2026-12-10T00:00:04Z'),
+                        ('s1', 'explicit-orphan-tu', 'child-explicit-orphan', 'completed', '2026-12-10T00:00:05Z'),
+                        ('s1', 'mutual-b-tu', 'mutual-b', 'completed', '2026-12-10T00:00:06Z'),
+                        ('s1', 'mutual-a-tu', 'mutual-a', 'completed', '2026-12-10T00:00:07Z');
+                 INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                 VALUES ('s1', 'orphan-anchor', 'orphan-a', 'orphan-tu', 0, 'assistant_message', 'completed', '{\"id\":\"orphan-anchor\",\"kind\":\"assistant_message\",\"text\":\"orphan\"}', '2026-12-10T00:00:01Z', '2026-12-10T00:00:01Z'),
+                        ('s1', 'sub-orphan-first', 'orphan-a', 'orphan-tu', 1, 'subagent', 'completed', '{\"id\":\"sub-orphan-first\",\"kind\":\"subagent\",\"childThreadId\":\"child-fallback\"}', '2026-12-10T00:00:01Z', '2026-12-10T00:00:01Z'),
+                        ('s1', 'cyc-x-it', 'cyc-x', 'cyc-x-tu', 0, 'subagent', 'completed', '{\"id\":\"cyc-x-it\",\"kind\":\"subagent\",\"childThreadId\":\"child-fallback\"}', '2026-12-10T00:00:02Z', '2026-12-10T00:00:02Z'),
+                        ('s1', 'cyc-y-it', 'cyc-y', 'cyc-y-tu', 0, 'assistant_message', 'completed', '{\"id\":\"cyc-y-it\",\"kind\":\"assistant_message\",\"text\":\"cyc-y\"}', '2026-12-10T00:00:03Z', '2026-12-10T00:00:03Z'),
+                        ('s1', 'sub-root-early', 'th1', 'tu1', 0, 'subagent', 'completed', '{\"id\":\"sub-root-early\",\"kind\":\"subagent\",\"childThreadId\":\"child-fallback\"}', '2026-12-10T00:01:00Z', '2026-12-10T00:01:00Z'),
+                        ('s1', 'chain-root-anchor', 'th1', 'tu1', 1, 'assistant_message', 'completed', '{\"id\":\"chain-root-anchor\",\"kind\":\"assistant_message\",\"text\":\"chain-start\"}', '2026-12-10T00:01:01Z', '2026-12-10T00:01:01Z'),
+                        ('s1', 'tu2-msg', 'th1', 'tu2', 0, 'assistant_message', 'completed', '{\"id\":\"tu2-msg\",\"kind\":\"assistant_message\",\"text\":\"mid\"}', '2026-12-10T00:02:00Z', '2026-12-10T00:02:00Z'),
+                        ('s1', 'sub-root-late', 'th1', 'tu3', 0, 'subagent', 'completed', '{\"id\":\"sub-root-late\",\"kind\":\"subagent\",\"childThreadId\":\"child-fallback\"}', '2026-12-10T00:03:00Z', '2026-12-10T00:03:00Z'),
+                        ('s1', 'sub-hijack-explicit', 'th1', 'tu3', 1, 'subagent', 'completed', '{\"id\":\"sub-hijack-explicit\",\"kind\":\"subagent\",\"childThreadId\":\"child-explicit-orphan\"}', '2026-12-10T00:03:01Z', '2026-12-10T00:03:01Z'),
+                        ('s1', 'fallback-msg', 'child-fallback', 'fallback-tu', 0, 'assistant_message', 'completed', '{\"id\":\"fallback-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-fallback-r3\"}', '2026-12-10T00:00:04Z', '2026-12-10T00:00:04Z'),
+                        ('s1', 'explicit-orphan-msg', 'child-explicit-orphan', 'explicit-orphan-tu', 0, 'assistant_message', 'completed', '{\"id\":\"explicit-orphan-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-explicit-orphan-r3\"}', '2026-12-10T00:00:05Z', '2026-12-10T00:00:05Z'),
+                        ('s1', 'mutual-b-to-a', 'mutual-b', 'mutual-b-tu', 0, 'subagent', 'completed', '{\"id\":\"mutual-b-to-a\",\"kind\":\"subagent\",\"childThreadId\":\"mutual-a\"}', '2026-12-10T00:00:06Z', '2026-12-10T00:00:06Z'),
+                        ('s1', 'mutual-a-to-b', 'mutual-a', 'mutual-a-tu', 0, 'subagent', 'completed', '{\"id\":\"mutual-a-to-b\",\"kind\":\"subagent\",\"childThreadId\":\"mutual-b\"}', '2026-12-10T00:00:07Z', '2026-12-10T00:00:07Z'),
+                        ('s1', 'mutual-root-to-a', 'th1', 'tu1', 2, 'subagent', 'completed', '{\"id\":\"mutual-root-to-a\",\"kind\":\"subagent\",\"childThreadId\":\"mutual-a\"}', '2026-12-10T00:01:02Z', '2026-12-10T00:01:02Z'),
+                        ('s1', 'mutual-b-msg', 'mutual-b', 'mutual-b-tu', 1, 'assistant_message', 'completed', '{\"id\":\"mutual-b-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-mutual-r3\"}', '2026-12-10T00:00:08Z', '2026-12-10T00:00:08Z');",
+            )?;
+
+            let mut thread_stmt = conn.prepare(
+                "INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
+                 VALUES ('s1', ?1, ?2, ?3, ?4)",
+            )?;
+            let mut turn_stmt = conn.prepare(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                 VALUES ('s1', ?1, ?2, 'completed', '2026-12-10T00:01:05Z')",
+            )?;
+            let mut item_stmt = conn.prepare(
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                 VALUES ('s1', ?1, ?2, ?3, 0, 'assistant_message', 'completed', ?4, '2026-12-10T00:01:05Z', '2026-12-10T00:01:05Z')",
+            )?;
+
+            for i in 1..=chain_depth {
+                let tid = format!("chain-{i:04}");
+                let (pt, pi) = if i == 1 {
+                    ("th1".to_string(), "chain-root-anchor".to_string())
+                } else {
+                    (format!("chain-{:04}", i - 1), format!("chain-it-{:04}", i - 1))
+                };
+                let created = format!("2026-12-10T01:{:02}:{:02}Z", (chain_depth - i) / 60, (chain_depth - i) % 60);
+                thread_stmt.execute(params![tid, pt, pi, created])?;
+                let turn_id = format!("chain-tu-{i:04}");
+                turn_stmt.execute(params![turn_id, tid])?;
+                let item_id = format!("chain-it-{i:04}");
+                let text = if i == chain_depth {
+                    "needle-chain-1000-r3"
+                } else {
+                    "hop"
+                };
+                let data = format!(
+                    "{{\"id\":\"{item_id}\",\"kind\":\"assistant_message\",\"text\":\"{text}\"}}"
+                );
+                item_stmt.execute(params![item_id, tid, turn_id, data])?;
+            }
+
+            for i in 1..=chain_depth {
+                let tid = format!("dead-{i:04}");
+                let prev = if i == 1 { chain_depth } else { i - 1 };
+                let pt = format!("dead-{prev:04}");
+                let pi = format!("dead-it-{prev:04}");
+                thread_stmt.execute(params![tid, pt, pi, "2026-12-10T02:00:00Z"])?;
+                let turn_id = format!("dead-tu-{i:04}");
+                turn_stmt.execute(params![turn_id, tid])?;
+                let item_id = format!("dead-it-{i:04}");
+                let data = format!(
+                    "{{\"id\":\"{item_id}\",\"kind\":\"assistant_message\",\"text\":\"dead\"}}"
+                );
+                item_stmt.execute(params![item_id, tid, turn_id, data])?;
+            }
+            Ok(())
+        })
+        .expect("seed r3 graph");
+
+        let fallback_hits = db
+            .search_transcripts(
+                "needle-fallback-r3",
+                crate::models::TranscriptSearchScope::default(),
+                10,
+                None,
+            )
+            .expect("search fallback");
+        assert_eq!(fallback_hits.hits.len(), 1);
+        assert_eq!(fallback_hits.hits[0].item_id, "fallback-msg");
+        assert_eq!(fallback_hits.hits[0].anchor_item_id, "sub-root-early");
+
+        let mutual_hits = db
+            .search_transcripts(
+                "needle-mutual-r3",
+                crate::models::TranscriptSearchScope::default(),
+                10,
+                None,
+            )
+            .expect("search mutual");
+        assert_eq!(mutual_hits.hits.len(), 1);
+        assert_eq!(mutual_hits.hits[0].anchor_item_id, "mutual-root-to-a");
+
+        let chain_hits = db
+            .search_transcripts(
+                "needle-chain-1000-r3",
+                crate::models::TranscriptSearchScope::default(),
+                10,
+                None,
+            )
+            .expect("search chain 1000");
+        assert_eq!(chain_hits.hits.len(), 1);
+        assert_eq!(chain_hits.hits[0].item_id, "chain-it-1000");
+        assert_eq!(chain_hits.hits[0].anchor_item_id, "chain-root-anchor");
+
+        let snap_fallback = db
+            .session_snapshot(
+                "s1",
+                Some(SnapshotQuery {
+                    turns: 1,
+                    before: None,
+                    item: Some("fallback-msg"),
+                    count_earlier: false,
+                }),
+            )
+            .expect("snapshot fallback focus");
+        assert_eq!(
+            snap_fallback
+                .threads
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["th1"]
+        );
+        assert_eq!(
+            snap_fallback
+                .turns
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tu3"]
+        );
+        let focused = snap_fallback.focused.expect("focused fallback");
+        assert!(focused.threads.iter().any(|t| t.id == "child-fallback"));
+        assert!(focused.threads.iter().any(|t| t.id == "mutual-a"));
+        assert!(focused.threads.iter().any(|t| t.id == "mutual-b"));
+        assert!(focused.threads.iter().any(|t| t.id == "chain-1000"));
+        assert!(
+            !focused
+                .threads
+                .iter()
+                .any(|t| t.id == "child-explicit-orphan")
+        );
+        assert!(!focused.threads.iter().any(|t| t.id.starts_with("dead-")));
+        assert!(focused.turns.iter().any(|t| t.id == "tu1"));
+        assert!(focused.items.iter().any(|i| i.item["id"] == "fallback-msg"));
+
+        let snap_normal_tu1 = db
+            .session_snapshot(
+                "s1",
+                Some(SnapshotQuery {
+                    turns: 1,
+                    before: Some("tu2"),
+                    item: None,
+                    count_earlier: true,
+                }),
+            )
+            .expect("normal page tu1");
+        assert!(
+            snap_normal_tu1
+                .threads
+                .iter()
+                .any(|t| t.id == "child-fallback")
+        );
+        assert!(
+            snap_normal_tu1
+                .items
+                .iter()
+                .any(|i| i.item["id"] == "fallback-msg")
+        );
+        assert!(
+            !snap_normal_tu1
+                .threads
+                .iter()
+                .any(|t| t.id == "child-explicit-orphan")
+        );
+
+        let snap_explicit_orphan = db
+            .session_snapshot(
+                "s1",
+                Some(SnapshotQuery {
+                    turns: 1,
+                    before: None,
+                    item: Some("explicit-orphan-msg"),
+                    count_earlier: false,
+                }),
+            )
+            .expect("explicit orphan preserved");
+        assert!(snap_explicit_orphan.focused.is_none());
+        assert_eq!(
+            snap_explicit_orphan
+                .threads
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["th1"]
+        );
+
+        let snap_deep_chain = db
+            .session_snapshot(
+                "s1",
+                Some(SnapshotQuery {
+                    turns: 1,
+                    before: None,
+                    item: Some("chain-it-1000"),
+                    count_earlier: false,
+                }),
+            )
+            .expect("deep chain 1000 focus");
+        let deep_focused = snap_deep_chain.focused.expect("deep chain focused");
+        assert!(deep_focused.turns.iter().any(|t| t.id == "tu1"));
+        assert!(
+            deep_focused
+                .items
+                .iter()
+                .any(|i| i.item["id"] == "chain-it-1000")
+        );
+
+        let snap_dead_chain = db
+            .session_snapshot(
+                "s1",
+                Some(SnapshotQuery {
+                    turns: 1,
+                    before: None,
+                    item: Some("dead-it-1000"),
+                    count_earlier: false,
+                }),
+            )
+            .expect("dead chain 1000");
+        assert!(snap_dead_chain.focused.is_none());
+
+        for bad_turns in [0usize, 501, usize::MAX] {
+            let err = db
+                .session_snapshot(
+                    "s1",
+                    Some(SnapshotQuery {
+                        turns: bad_turns,
+                        before: None,
+                        item: None,
+                        count_earlier: true,
+                    }),
+                )
+                .expect_err("invalid turns rejected");
+            assert!(matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "invalid_query",
+                    ..
+                }
+            ));
+        }
+
+        db.with_conn(|conn| {
+            let err = load_root_turn_window(conn, "s1", "th1", 0, None)
+                .expect_err("limit 0 rejected directly");
+            assert!(matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "invalid_query",
+                    ..
+                }
+            ));
+            let (rows, has_more) = load_root_turn_window(conn, "s1", "th1", usize::MAX, None)?;
+            assert_eq!(rows.len(), 3);
+            assert!(!has_more);
+            Ok(())
+        })
+        .expect("direct window limit guards");
+    }
+
+    #[test]
+    fn resolve_thread_owners_64_to_1000_mutual_cycle_linear_visits() {
+        let root_edge = |item: &str, turn: &str| ParentItem {
+            thread: "root".to_string(),
+            item: item.to_string(),
+            turn: turn.to_string(),
+        };
+        let node_edge = |thread: String, item: &str, turn: &str| ParentItem {
+            thread,
+            item: item.to_string(),
+            turn: turn.to_string(),
+        };
+
+        let mut measured = Vec::new();
+        for n in [64usize, 128, 256, 512, 1000] {
+            let mut thread_order = Vec::with_capacity(n);
+            let mut candidates: HashMap<String, Vec<ParentItem>> = HashMap::with_capacity(n);
+            for i in 1..=n {
+                let id = format!("A{i}");
+                thread_order.push(id.clone());
+                let mut edges = Vec::new();
+                if i == 1 {
+                    edges.push(node_edge("A2".to_string(), "sub-a2-to-a1", "tu-a2"));
+                    edges.push(root_edge("sub-root-to-a1", "tu-root-1"));
+                } else if i < n {
+                    edges.push(node_edge(
+                        format!("A{}", i + 1),
+                        &format!("sub-next-{i}"),
+                        &format!("tu-next-{i}"),
+                    ));
+                    edges.push(node_edge(
+                        format!("A{}", i - 1),
+                        &format!("sub-prev-{i}"),
+                        &format!("tu-prev-{i}"),
+                    ));
+                } else {
+                    edges.push(node_edge(
+                        format!("A{}", i - 1),
+                        &format!("sub-prev-{i}"),
+                        &format!("tu-prev-{i}"),
+                    ));
+                }
+                candidates.insert(id, edges);
+            }
+            let total_edges: usize = candidates.values().map(Vec::len).sum();
+            assert_eq!(total_edges, 2 * n - 1);
+
+            let expected = root_edge("sub-root-to-a1", "tu-root-1");
+            for reversed in [false, true] {
+                let order: Vec<String> = if reversed {
+                    thread_order.iter().rev().cloned().collect()
+                } else {
+                    thread_order.clone()
+                };
+                let (resolved, edge_visits) =
+                    resolve_thread_owners_with_metrics("root", &order, &candidates);
+                assert_eq!(resolved.len(), n);
+                for id in &thread_order {
+                    assert_eq!(resolved.get(id), Some(&expected));
+                }
+                assert!(
+                    edge_visits <= 2 * total_edges,
+                    "expected linear O(V+E) edge visits for n={n} (reversed={reversed}), got {edge_visits} > {}",
+                    2 * total_edges
+                );
+                if !reversed {
+                    measured.push((n, total_edges, edge_visits));
+                }
+            }
+        }
+        assert_eq!(
+            measured,
+            vec![
+                (64, 127, 253),
+                (128, 255, 509),
+                (256, 511, 1021),
+                (512, 1023, 2045),
+                (1000, 1999, 3997),
+            ]
+        );
+
+        let n_dead = 1000usize;
+        let mut dead_order = Vec::with_capacity(n_dead);
+        let mut dead_candidates: HashMap<String, Vec<ParentItem>> = HashMap::with_capacity(n_dead);
+        for i in 1..=n_dead {
+            let id = format!("D{i}");
+            dead_order.push(id.clone());
+            let mut edges = Vec::new();
+            if i < n_dead {
+                edges.push(node_edge(
+                    format!("D{}", i + 1),
+                    &format!("d-next-{i}"),
+                    &format!("tu-d-next-{i}"),
+                ));
+            }
+            if i > 1 {
+                edges.push(node_edge(
+                    format!("D{}", i - 1),
+                    &format!("d-prev-{i}"),
+                    &format!("tu-d-prev-{i}"),
+                ));
+            }
+            dead_candidates.insert(id, edges);
+        }
+        let dead_edges: usize = dead_candidates.values().map(Vec::len).sum();
+        let (dead_resolved, dead_visits) =
+            resolve_thread_owners_with_metrics("root", &dead_order, &dead_candidates);
+        assert!(dead_resolved.is_empty());
+        assert!(dead_visits <= 2 * dead_edges);
+        assert_eq!(dead_visits, 0);
+    }
+
+    #[test]
+    fn resolve_thread_owners_multi_exit_preserves_existing_parent_and_candidate_priority() {
+        fn reference_dfs_resolve(
+            root: &str,
+            thread_order: &[String],
+            candidates: &HashMap<String, Vec<ParentItem>>,
+        ) -> (HashMap<String, ParentItem>, usize) {
+            let mut rev: HashMap<&str, Vec<&str>> = HashMap::new();
+            for (child, edges) in candidates {
+                for edge in edges {
+                    rev.entry(edge.thread.as_str())
+                        .or_default()
+                        .push(child.as_str());
+                }
+            }
+            let mut reachable: HashSet<&str> = HashSet::from([root]);
+            let mut queue = std::collections::VecDeque::from([root]);
+            while let Some(parent) = queue.pop_front() {
+                if let Some(children) = rev.get(parent) {
+                    for &child in children {
+                        if reachable.insert(child) {
+                            queue.push_back(child);
+                        }
+                    }
+                }
+            }
+            let mut resolved: HashMap<String, ParentItem> = HashMap::new();
+            let mut visits = 0usize;
+            for start in thread_order {
+                let start_id = start.as_str();
+                if start_id == root
+                    || !reachable.contains(start_id)
+                    || resolved.contains_key(start_id)
+                {
+                    continue;
+                }
+                let mut stack: Vec<(&str, usize)> = vec![(start_id, 0)];
+                let mut seen: HashSet<&str> = HashSet::from([start_id]);
+                let mut found: Option<ParentItem> = None;
+                while let Some((node, next_idx)) = stack.last_mut() {
+                    let node_id = *node;
+                    let Some(edges) = candidates.get(node_id) else {
+                        stack.pop();
+                        continue;
+                    };
+                    let mut pushed = false;
+                    while *next_idx < edges.len() {
+                        let edge = &edges[*next_idx];
+                        *next_idx += 1;
+                        visits += 1;
+                        if edge.thread == root {
+                            found = Some(edge.clone());
+                            break;
+                        }
+                        if !reachable.contains(edge.thread.as_str()) {
+                            continue;
+                        }
+                        if let Some(owner) = resolved.get(&edge.thread) {
+                            found = Some(owner.clone());
+                            break;
+                        }
+                        if seen.insert(edge.thread.as_str()) {
+                            stack.push((edge.thread.as_str(), 0));
+                            pushed = true;
+                            break;
+                        }
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                    if !pushed {
+                        stack.pop();
+                    }
+                }
+                if let Some(owner) = found {
+                    for (node_id, _) in stack {
+                        resolved.insert(node_id.to_owned(), owner.clone());
+                    }
+                }
+            }
+            (resolved, visits)
+        }
+
+        let root_edge = |item: &str, turn: &str| ParentItem {
+            thread: "root".to_string(),
+            item: item.to_string(),
+            turn: turn.to_string(),
+        };
+        let node_edge = |thread: String, item: &str, turn: &str| ParentItem {
+            thread,
+            item: item.to_string(),
+            turn: turn.to_string(),
+        };
+
+        let mut pair_candidates: HashMap<String, Vec<ParentItem>> = HashMap::new();
+        pair_candidates.insert(
+            "A".to_string(),
+            vec![
+                node_edge("B".to_string(), "b-to-a", "tu-b"),
+                root_edge("root-a", "tu1"),
+            ],
+        );
+        pair_candidates.insert(
+            "B".to_string(),
+            vec![
+                node_edge("A".to_string(), "a-to-b", "tu-a"),
+                root_edge("root-b", "tu2"),
+            ],
+        );
+        let pair_order = vec!["A".to_string(), "B".to_string()];
+        let (pair_scc, _) =
+            resolve_thread_owners_with_metrics("root", &pair_order, &pair_candidates);
+        let (pair_ref, _) = reference_dfs_resolve("root", &pair_order, &pair_candidates);
+        assert_eq!(pair_scc, pair_ref);
+        assert_eq!(pair_scc.get("A"), Some(&root_edge("root-b", "tu2")));
+        assert_eq!(pair_scc.get("B"), Some(&root_edge("root-b", "tu2")));
+
+        let mut trio_candidates: HashMap<String, Vec<ParentItem>> = HashMap::new();
+        trio_candidates.insert(
+            "A".to_string(),
+            vec![
+                node_edge("B".to_string(), "b-to-a", "tu-b"),
+                root_edge("root-a", "tu1"),
+            ],
+        );
+        trio_candidates.insert(
+            "B".to_string(),
+            vec![
+                node_edge("C".to_string(), "c-to-b", "tu-c"),
+                node_edge("A".to_string(), "a-to-b", "tu-a"),
+            ],
+        );
+        trio_candidates.insert(
+            "C".to_string(),
+            vec![
+                node_edge("A".to_string(), "a-to-c", "tu-a"),
+                root_edge("root-c", "tu2"),
+            ],
+        );
+        let trio_order = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        let (trio_scc, _) =
+            resolve_thread_owners_with_metrics("root", &trio_order, &trio_candidates);
+        let (trio_ref, _) = reference_dfs_resolve("root", &trio_order, &trio_candidates);
+        assert_eq!(trio_scc, trio_ref);
+        assert_eq!(trio_scc.get("A"), Some(&root_edge("root-c", "tu2")));
+        assert_eq!(trio_scc.get("B"), Some(&root_edge("root-c", "tu2")));
+        assert_eq!(trio_scc.get("C"), Some(&root_edge("root-c", "tu2")));
+
+        let mut shared_candidates: HashMap<String, Vec<ParentItem>> = HashMap::new();
+        shared_candidates.insert(
+            "A".to_string(),
+            vec![
+                root_edge("root-a", "tu1"),
+                node_edge("C".to_string(), "c-to-a", "tu-c"),
+            ],
+        );
+        shared_candidates.insert(
+            "B".to_string(),
+            vec![
+                root_edge("root-b", "tu2"),
+                node_edge("C".to_string(), "c-to-b", "tu-c"),
+            ],
+        );
+        shared_candidates.insert(
+            "C".to_string(),
+            vec![
+                node_edge("B".to_string(), "b-to-c", "tu-b"),
+                node_edge("A".to_string(), "a-to-c", "tu-a"),
+            ],
+        );
+        let (shared_scc, _) =
+            resolve_thread_owners_with_metrics("root", &trio_order, &shared_candidates);
+        let (shared_ref, _) = reference_dfs_resolve("root", &trio_order, &shared_candidates);
+        assert_eq!(shared_scc, shared_ref);
+        assert_eq!(shared_scc.get("A"), Some(&root_edge("root-a", "tu1")));
+        assert_eq!(shared_scc.get("B"), Some(&root_edge("root-b", "tu2")));
+        assert_eq!(shared_scc.get("C"), Some(&root_edge("root-b", "tu2")));
+
+        let mut direct_candidates: HashMap<String, Vec<ParentItem>> = HashMap::new();
+        direct_candidates.insert(
+            "A".to_string(),
+            vec![
+                root_edge("root-a", "tu1"),
+                node_edge("B".to_string(), "b-to-a", "tu-b"),
+            ],
+        );
+        direct_candidates.insert(
+            "B".to_string(),
+            vec![
+                node_edge("A".to_string(), "a-to-b", "tu-a"),
+                root_edge("root-b", "tu2"),
+            ],
+        );
+        let (direct_scc, _) =
+            resolve_thread_owners_with_metrics("root", &pair_order, &direct_candidates);
+        let (direct_ref, _) = reference_dfs_resolve("root", &pair_order, &direct_candidates);
+        assert_eq!(direct_scc, direct_ref);
+        assert_eq!(direct_scc.get("A"), Some(&root_edge("root-a", "tu1")));
+        assert_eq!(direct_scc.get("B"), Some(&root_edge("root-a", "tu1")));
+
+        let mut self_loop_candidates: HashMap<String, Vec<ParentItem>> = HashMap::new();
+        self_loop_candidates.insert(
+            "A".to_string(),
+            vec![
+                node_edge("A".to_string(), "self-a", "tu-a"),
+                root_edge("root-a", "tu1"),
+                node_edge("B".to_string(), "b-to-a", "tu-b"),
+            ],
+        );
+        self_loop_candidates.insert(
+            "B".to_string(),
+            vec![
+                node_edge("A".to_string(), "a-to-b", "tu-a"),
+                root_edge("root-b", "tu2"),
+            ],
+        );
+        let (self_loop_scc, _) =
+            resolve_thread_owners_with_metrics("root", &pair_order, &self_loop_candidates);
+        let (self_loop_ref, _) = reference_dfs_resolve("root", &pair_order, &self_loop_candidates);
+        assert_eq!(self_loop_scc, self_loop_ref);
+        assert_eq!(self_loop_scc.get("A"), Some(&root_edge("root-a", "tu1")));
+        assert_eq!(self_loop_scc.get("B"), Some(&root_edge("root-a", "tu1")));
+
+        let n_multi = 1000usize;
+        let mut endpoint_order = Vec::with_capacity(n_multi);
+        let mut endpoint_candidates: HashMap<String, Vec<ParentItem>> =
+            HashMap::with_capacity(n_multi);
+        for i in 1..=n_multi {
+            let id = format!("M{i}");
+            endpoint_order.push(id.clone());
+            let mut edges = Vec::new();
+            if i == 1 {
+                edges.push(node_edge("M2".to_string(), "m2-to-m1", "tu-m2"));
+                edges.push(root_edge("root-m1", "tu-root-1"));
+            } else if i < n_multi {
+                edges.push(node_edge(
+                    format!("M{}", i + 1),
+                    &format!("m-next-{i}"),
+                    &format!("tu-m-next-{i}"),
+                ));
+                edges.push(node_edge(
+                    format!("M{}", i - 1),
+                    &format!("m-prev-{i}"),
+                    &format!("tu-m-prev-{i}"),
+                ));
+            } else {
+                edges.push(node_edge(
+                    format!("M{}", i - 1),
+                    &format!("m-prev-{i}"),
+                    &format!("tu-m-prev-{i}"),
+                ));
+                edges.push(root_edge("root-m1000", "tu-root-2"));
+            }
+            endpoint_candidates.insert(id, edges);
+        }
+        let endpoint_edges: usize = endpoint_candidates.values().map(Vec::len).sum();
+        let (endpoint_scc, endpoint_visits) =
+            resolve_thread_owners_with_metrics("root", &endpoint_order, &endpoint_candidates);
+        let (endpoint_ref, _) =
+            reference_dfs_resolve("root", &endpoint_order, &endpoint_candidates);
+        assert_eq!(endpoint_scc, endpoint_ref);
+        assert_eq!(endpoint_scc.len(), n_multi);
+        assert_eq!(
+            endpoint_scc.get("M1"),
+            Some(&root_edge("root-m1000", "tu-root-2"))
+        );
+        assert!(
+            endpoint_visits <= 3 * endpoint_edges,
+            "expected linear O(V+E) visits for endpoint multi-exit 1000-node cycle, got {endpoint_visits} > {}",
+            3 * endpoint_edges
+        );
+
+        let mut mid_candidates = endpoint_candidates.clone();
+        mid_candidates.get_mut("M1000").expect("M1000").pop();
+        mid_candidates
+            .get_mut("M500")
+            .expect("M500")
+            .push(root_edge("root-m500", "tu-root-500"));
+        let mid_edges: usize = mid_candidates.values().map(Vec::len).sum();
+        let (mid_scc, mid_visits) =
+            resolve_thread_owners_with_metrics("root", &endpoint_order, &mid_candidates);
+        let (mid_ref, mid_ref_visits) =
+            reference_dfs_resolve("root", &endpoint_order, &mid_candidates);
+        assert_eq!(mid_scc, mid_ref);
+        assert_eq!(
+            mid_scc.get("M1"),
+            Some(&root_edge("root-m500", "tu-root-500"))
+        );
+        assert_eq!(
+            mid_scc.get("M1000"),
+            Some(&root_edge("root-m500", "tu-root-500"))
+        );
+        assert!(mid_ref_visits > 200_000);
+        assert!(
+            mid_visits <= 5 * mid_edges,
+            "expected linear O(V+E) visits for mid-cycle multi-exit 1000-node cycle, got {mid_visits} > {}",
+            5 * mid_edges
+        );
+
+        let mut direct_tail_candidates: HashMap<String, Vec<ParentItem>> =
+            HashMap::with_capacity(n_multi);
+        for i in 1..=n_multi {
+            let id = format!("M{i}");
+            let mut edges = Vec::new();
+            if i <= 500 {
+                edges.push(root_edge(&format!("root-d{i}"), &format!("tu-d{i}")));
+            }
+            if i < n_multi {
+                edges.push(node_edge(
+                    format!("M{}", i + 1),
+                    &format!("dt-next-{i}"),
+                    &format!("tu-dt-next-{i}"),
+                ));
+            }
+            if i > 1 {
+                edges.push(node_edge(
+                    format!("M{}", i - 1),
+                    &format!("dt-prev-{i}"),
+                    &format!("tu-dt-prev-{i}"),
+                ));
+            }
+            direct_tail_candidates.insert(id, edges);
+        }
+        let direct_tail_edges: usize = direct_tail_candidates.values().map(Vec::len).sum();
+        let (direct_tail_scc, direct_tail_visits) =
+            resolve_thread_owners_with_metrics("root", &endpoint_order, &direct_tail_candidates);
+        let (direct_tail_ref, direct_tail_ref_visits) =
+            reference_dfs_resolve("root", &endpoint_order, &direct_tail_candidates);
+        assert_eq!(direct_tail_scc, direct_tail_ref);
+        assert_eq!(
+            direct_tail_scc.get("M1"),
+            Some(&root_edge("root-d1", "tu-d1"))
+        );
+        assert_eq!(
+            direct_tail_scc.get("M500"),
+            Some(&root_edge("root-d500", "tu-d500"))
+        );
+        assert_eq!(
+            direct_tail_scc.get("M1000"),
+            Some(&root_edge("root-d500", "tu-d500"))
+        );
+        assert!(direct_tail_ref_visits > 200_000);
+        assert!(
+            direct_tail_visits <= 2 * direct_tail_edges,
+            "expected linear O(V+E) visits for direct-seed + tail cycle, got {direct_tail_visits} > {}",
+            2 * direct_tail_edges
+        );
+
+        let mut min_a_candidates: HashMap<String, Vec<ParentItem>> = HashMap::new();
+        min_a_candidates.insert(
+            "A".to_string(),
+            vec![node_edge("C".to_string(), "c-to-a", "tu-c")],
+        );
+        min_a_candidates.insert(
+            "B".to_string(),
+            vec![
+                node_edge("C".to_string(), "c-to-b", "tu-c"),
+                root_edge("root1", "tu1"),
+            ],
+        );
+        min_a_candidates.insert(
+            "C".to_string(),
+            vec![
+                node_edge("B".to_string(), "b-to-c", "tu-b"),
+                root_edge("root2", "tu2"),
+            ],
+        );
+        let (min_a_res, _) =
+            resolve_thread_owners_with_metrics("root", &trio_order, &min_a_candidates);
+        let (min_a_ref, _) = reference_dfs_resolve("root", &trio_order, &min_a_candidates);
+        assert_eq!(min_a_res, min_a_ref);
+        assert_eq!(min_a_res.get("A"), Some(&root_edge("root1", "tu1")));
+        assert_eq!(min_a_res.get("B"), Some(&root_edge("root1", "tu1")));
+        assert_eq!(min_a_res.get("C"), Some(&root_edge("root1", "tu1")));
+
+        let mut min_b_candidates = min_a_candidates.clone();
+        min_b_candidates.get_mut("C").expect("C").push(node_edge(
+            "D".to_string(),
+            "d-to-c",
+            "tu-d",
+        ));
+        min_b_candidates.insert(
+            "D".to_string(),
+            vec![
+                root_edge("root3", "tu3"),
+                node_edge("A".to_string(), "a-to-d", "tu-a"),
+            ],
+        );
+        let quad_order = vec![
+            "A".to_string(),
+            "B".to_string(),
+            "C".to_string(),
+            "D".to_string(),
+        ];
+        let (min_b_res, _) =
+            resolve_thread_owners_with_metrics("root", &quad_order, &min_b_candidates);
+        let (min_b_ref, _) = reference_dfs_resolve("root", &quad_order, &min_b_candidates);
+        assert_eq!(min_b_res, min_b_ref);
+        assert_eq!(min_b_res.get("A"), Some(&root_edge("root1", "tu1")));
+        assert_eq!(min_b_res.get("B"), Some(&root_edge("root1", "tu1")));
+        assert_eq!(min_b_res.get("C"), Some(&root_edge("root1", "tu1")));
+        assert_eq!(min_b_res.get("D"), Some(&root_edge("root3", "tu3")));
+
+        let n_adv = 1000usize;
+        let mut adv_a_order = Vec::with_capacity(n_adv);
+        let mut adv_a_candidates: HashMap<String, Vec<ParentItem>> = HashMap::with_capacity(n_adv);
+        for i in 0..n_adv {
+            let id = format!("AA{i}");
+            adv_a_order.push(id.clone());
+            let mut edges = Vec::new();
+            if i == 0 {
+                edges.push(root_edge("adv-a-root1", "tu-adv-1"));
+                edges.push(node_edge("AA1".to_string(), "aa-1-0", "tu-aa-1"));
+            } else if i + 1 < n_adv {
+                edges.push(node_edge(
+                    format!("AA{}", i - 1),
+                    &format!("aa-prev-{i}"),
+                    &format!("tu-aa-prev-{i}"),
+                ));
+                edges.push(node_edge(
+                    format!("AA{}", i + 1),
+                    &format!("aa-next-{i}"),
+                    &format!("tu-aa-next-{i}"),
+                ));
+                edges.push(root_edge("adv-a-root2", "tu-adv-2"));
+            } else {
+                edges.push(node_edge(
+                    format!("AA{}", i - 1),
+                    &format!("aa-prev-{i}"),
+                    &format!("tu-aa-prev-{i}"),
+                ));
+                edges.push(root_edge("adv-a-root2", "tu-adv-2"));
+            }
+            adv_a_candidates.insert(id, edges);
+        }
+        let adv_a_edges: usize = adv_a_candidates.values().map(Vec::len).sum();
+        assert_eq!(adv_a_edges, 2998);
+        let (adv_a_res, adv_a_visits) =
+            resolve_thread_owners_with_metrics("root", &adv_a_order, &adv_a_candidates);
+        let (adv_a_ref, _) = reference_dfs_resolve("root", &adv_a_order, &adv_a_candidates);
+        assert_eq!(adv_a_res, adv_a_ref);
+        assert_eq!(
+            adv_a_res.get("AA999"),
+            Some(&root_edge("adv-a-root1", "tu-adv-1"))
+        );
+        assert_eq!(adv_a_visits, 2998);
+        assert!(adv_a_visits <= 2 * adv_a_edges);
+
+        let m_adv = n_adv / 2;
+        let mut adv_b_order = Vec::with_capacity(n_adv);
+        let mut adv_b_candidates: HashMap<String, Vec<ParentItem>> = HashMap::with_capacity(n_adv);
+        for i in 0..m_adv {
+            let a_id = format!("BA{i}");
+            let b_id = format!("BB{i}");
+            adv_b_order.push(a_id.clone());
+            adv_b_order.push(b_id.clone());
+            let mut a_edges = vec![
+                node_edge(
+                    b_id.clone(),
+                    &format!("bb-to-ba-{i}"),
+                    &format!("tu-bb-{i}"),
+                ),
+                root_edge(
+                    if i % 2 == 0 {
+                        "adv-b-root0"
+                    } else {
+                        "adv-b-root1"
+                    },
+                    if i % 2 == 0 { "tu-b0" } else { "tu-b1" },
+                ),
+            ];
+            if i + 1 < m_adv {
+                a_edges.push(node_edge(
+                    format!("BA{}", i + 1),
+                    &format!("ba-next-{i}"),
+                    &format!("tu-ba-next-{i}"),
+                ));
+            }
+            if i > 0 {
+                a_edges.push(node_edge(
+                    format!("BA{}", i - 1),
+                    &format!("ba-prev-{i}"),
+                    &format!("tu-ba-prev-{i}"),
+                ));
+            }
+            adv_b_candidates.insert(a_id.clone(), a_edges);
+            adv_b_candidates.insert(
+                b_id,
+                vec![node_edge(
+                    a_id,
+                    &format!("ba-to-bb-{i}"),
+                    &format!("tu-ba-{i}"),
+                )],
+            );
+        }
+        let adv_b_edges: usize = adv_b_candidates.values().map(Vec::len).sum();
+        assert_eq!(adv_b_edges, 2498);
+        let (adv_b_res, adv_b_visits) =
+            resolve_thread_owners_with_metrics("root", &adv_b_order, &adv_b_candidates);
+        let (adv_b_ref, _) = reference_dfs_resolve("root", &adv_b_order, &adv_b_candidates);
+        assert_eq!(adv_b_res, adv_b_ref);
+        assert_eq!(adv_b_visits, 3498);
+        assert!(adv_b_visits <= 2 * adv_b_edges);
+
+        let mut rng_state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || -> u64 {
+            rng_state = rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = rng_state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        for case_idx in 0..5000usize {
+            let n_rand = 3 + (next_u64() as usize % 5);
+            let order: Vec<String> = (0..n_rand).map(|i| format!("N{i}")).collect();
+            let mut cands: HashMap<String, Vec<ParentItem>> = HashMap::with_capacity(n_rand);
+            for (u, u_id) in order.iter().enumerate() {
+                let deg = next_u64() as usize % 5;
+                let mut edges = Vec::with_capacity(deg);
+                for e_idx in 0..deg {
+                    let pick = next_u64() as usize % (n_rand + 4);
+                    if pick < n_rand {
+                        edges.push(node_edge(
+                            order[pick].clone(),
+                            &format!("e-{case_idx}-{u}-{e_idx}"),
+                            &format!("t-{u}-{e_idx}"),
+                        ));
+                    } else if pick < n_rand + 3 {
+                        let root_idx = pick - n_rand;
+                        edges.push(root_edge(
+                            &format!("r-{root_idx}"),
+                            &format!("rtu-{root_idx}"),
+                        ));
+                    } else {
+                        edges.push(node_edge(
+                            "ghost".to_string(),
+                            &format!("g-{u}-{e_idx}"),
+                            "tu-ghost",
+                        ));
+                    }
+                }
+                cands.insert(u_id.clone(), edges);
+            }
+            let total_edges: usize = cands.values().map(Vec::len).sum();
+            let (got, visits) = resolve_thread_owners_with_metrics("root", &order, &cands);
+            let (expected_ref, _) = reference_dfs_resolve("root", &order, &cands);
+            assert_eq!(
+                got, expected_ref,
+                "mismatch on random graph case {case_idx}"
+            );
+            assert!(
+                visits <= 2 * total_edges,
+                "non-linear visits on random graph case {case_idx}: {visits} > {}",
+                2 * total_edges
+            );
+        }
+    }
+
+    #[test]
+    fn session_snapshot_parentless_mutual_cycle_1000_nodes_and_51_turn_window() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        let n_cycle = 1000usize;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+                 VALUES ('p1', 'local', 'Alpha', 'alpha', '/tmp/alpha', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
+                 INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, root_thread_id, created_at, updated_at)
+                 VALUES ('s-cyc', 'p1', 'agent', 'user', 'Cycle', 'wk-c', '{}', 'claude', 'assisted', 'idle', '/tmp/alpha', 'th-cyc', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z'),
+                        ('s-51', 'p1', 'agent', 'user', 'Turns51', 'wk-51', '{}', 'claude', 'assisted', 'idle', '/tmp/alpha', 'th-51', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
+                 INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
+                 VALUES ('s-cyc', 'th-cyc', NULL, NULL, '2026-12-10T00:00:00Z'),
+                        ('s-51', 'th-51', NULL, NULL, '2026-12-10T00:00:00Z');
+                 INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                 VALUES ('s-cyc', 'tu-c1', 'th-cyc', 'completed', '2026-12-10T00:01:00Z'),
+                        ('s-cyc', 'tu-c2', 'th-cyc', 'completed', '2026-12-10T00:02:00Z');",
+            )?;
+
+            let mut th_stmt = conn.prepare(
+                "INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
+                 VALUES ('s-cyc', ?1, NULL, NULL, ?2)",
+            )?;
+            let mut tu_stmt = conn.prepare(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                 VALUES ('s-cyc', ?1, ?2, 'completed', '2026-12-10T00:01:10Z')",
+            )?;
+            let mut it_stmt = conn.prepare(
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                 VALUES ('s-cyc', ?1, ?2, ?3, ?4, ?5, 'completed', ?6, '2026-12-10T00:01:10Z', '2026-12-10T00:01:10Z')",
+            )?;
+
+            for i in 1..=n_cycle {
+                let tid = format!("mc-{i:04}");
+                let created = format!("2026-12-10T01:{:02}:{:02}Z", i / 60, i % 60);
+                th_stmt.execute(params![tid, created])?;
+                tu_stmt.execute(params![format!("mc-tu-{i:04}"), tid])?;
+            }
+            for i in 1..=n_cycle {
+                let child = format!("mc-{i:04}");
+                if i == 1 {
+                    let from_next = format!("mc-{:04}", i + 1);
+                    let from_next_tu = format!("mc-tu-{:04}", i + 1);
+                    let data_next = format!(
+                        "{{\"id\":\"mc-sub-2-1\",\"kind\":\"subagent\",\"childThreadId\":\"{child}\"}}"
+                    );
+                    it_stmt.execute(params![
+                        "mc-sub-2-1",
+                        from_next,
+                        from_next_tu,
+                        0i64,
+                        "subagent",
+                        data_next
+                    ])?;
+                    let data_root = format!(
+                        "{{\"id\":\"mc-sub-root-1\",\"kind\":\"subagent\",\"childThreadId\":\"{child}\"}}"
+                    );
+                    it_stmt.execute(params![
+                        "mc-sub-root-1",
+                        "th-cyc",
+                        "tu-c1",
+                        0i64,
+                        "subagent",
+                        data_root
+                    ])?;
+                } else if i < n_cycle {
+                    let from_next = format!("mc-{:04}", i + 1);
+                    let from_next_tu = format!("mc-tu-{:04}", i + 1);
+                    let sub_next_id = format!("mc-sub-next-{i:04}");
+                    let data_next = format!(
+                        "{{\"id\":\"{sub_next_id}\",\"kind\":\"subagent\",\"childThreadId\":\"{child}\"}}"
+                    );
+                    it_stmt.execute(params![
+                        sub_next_id,
+                        from_next,
+                        from_next_tu,
+                        0i64,
+                        "subagent",
+                        data_next
+                    ])?;
+                    let from_prev = format!("mc-{:04}", i - 1);
+                    let from_prev_tu = format!("mc-tu-{:04}", i - 1);
+                    let sub_prev_id = format!("mc-sub-prev-{i:04}");
+                    let data_prev = format!(
+                        "{{\"id\":\"{sub_prev_id}\",\"kind\":\"subagent\",\"childThreadId\":\"{child}\"}}"
+                    );
+                    it_stmt.execute(params![
+                        sub_prev_id,
+                        from_prev,
+                        from_prev_tu,
+                        1i64,
+                        "subagent",
+                        data_prev
+                    ])?;
+                } else {
+                    let from_prev = format!("mc-{:04}", i - 1);
+                    let from_prev_tu = format!("mc-tu-{:04}", i - 1);
+                    let sub_prev_id = format!("mc-sub-prev-{i:04}");
+                    let data_prev = format!(
+                        "{{\"id\":\"{sub_prev_id}\",\"kind\":\"subagent\",\"childThreadId\":\"{child}\"}}"
+                    );
+                    it_stmt.execute(params![
+                        sub_prev_id,
+                        from_prev,
+                        from_prev_tu,
+                        1i64,
+                        "subagent",
+                        data_prev
+                    ])?;
+                }
+            }
+            it_stmt.execute(params![
+                "mc-msg-1000",
+                "mc-1000",
+                "mc-tu-1000",
+                2i64,
+                "assistant_message",
+                "{\"id\":\"mc-msg-1000\",\"kind\":\"assistant_message\",\"text\":\"needle-mutual-1000-rd988\"}"
+            ])?;
+            it_stmt.execute(params![
+                "mc-latest-msg",
+                "th-cyc",
+                "tu-c2",
+                0i64,
+                "assistant_message",
+                "{\"id\":\"mc-latest-msg\",\"kind\":\"assistant_message\",\"text\":\"latest-cyc\"}"
+            ])?;
+
+            let mut tu51 = conn.prepare(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                 VALUES ('s-51', ?1, 'th-51', 'completed', ?2)",
+            )?;
+            let mut it51 = conn.prepare(
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                 VALUES ('s-51', ?1, 'th-51', ?2, 0, 'assistant_message', 'completed', ?3, ?4, ?4)",
+            )?;
+            for i in 1..=51usize {
+                let turn_id = format!("t51-{i:02}");
+                let item_id = format!("it51-{i:02}");
+                let ts = format!("2026-12-10T02:{:02}:{:02}Z", i / 60, i % 60);
+                let text = if i == 1 {
+                    "needle-51-oldest-db"
+                } else {
+                    "regular-turn"
+                };
+                let data = format!(
+                    "{{\"id\":\"{item_id}\",\"kind\":\"assistant_message\",\"text\":\"{text}\"}}"
+                );
+                tu51.execute(params![turn_id, ts])?;
+                it51.execute(params![item_id, turn_id, data, ts])?;
+            }
+            Ok(())
+        })
+        .expect("seed mutual cycle and 51-turn session");
+
+        let hits = db
+            .search_transcripts(
+                "needle-mutual-1000-rd988",
+                crate::models::TranscriptSearchScope::default(),
+                10,
+                None,
+            )
+            .expect("search 1000 mutual cycle");
+        assert_eq!(hits.hits.len(), 1);
+        assert_eq!(hits.hits[0].item_id, "mc-msg-1000");
+        assert_eq!(hits.hits[0].anchor_item_id, "mc-sub-root-1");
+
+        let cyc_snap = db
+            .session_snapshot(
+                "s-cyc",
+                Some(SnapshotQuery {
+                    turns: 1,
+                    before: None,
+                    item: Some("mc-msg-1000"),
+                    count_earlier: false,
+                }),
+            )
+            .expect("snapshot 1000 mutual cycle");
+        assert_eq!(
+            cyc_snap
+                .threads
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["th-cyc"]
+        );
+        assert_eq!(
+            cyc_snap
+                .turns
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tu-c2"]
+        );
+        let cyc_focused = cyc_snap.focused.expect("focused 1000 mutual cycle");
+        assert_eq!(cyc_focused.threads.len(), n_cycle + 1);
+        assert!(cyc_focused.turns.iter().any(|t| t.id == "tu-c1"));
+        assert!(!cyc_focused.turns.iter().any(|t| t.id == "tu-c2"));
+        assert!(
+            cyc_focused
+                .items
+                .iter()
+                .any(|i| i.item["id"] == "mc-msg-1000")
+        );
+
+        let snap_51 = db
+            .session_snapshot(
+                "s-51",
+                Some(SnapshotQuery {
+                    turns: 20,
+                    before: None,
+                    item: Some("it51-01"),
+                    count_earlier: false,
+                }),
+            )
+            .expect("51-turn outside 20-turn window");
+        assert_eq!(snap_51.earlier_turns, 0);
+        assert_eq!(snap_51.has_more_turns, Some(true));
+        assert_eq!(snap_51.turns.len(), 20);
+        assert_eq!(snap_51.turns.first().expect("first").id, "t51-32");
+        assert_eq!(snap_51.turns.last().expect("last").id, "t51-51");
+        let focused_51 = snap_51.focused.expect("focused turn 1");
+        assert_eq!(
+            focused_51
+                .turns
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["t51-01"]
+        );
+        assert!(focused_51.items.iter().any(|i| i.item["id"] == "it51-01"));
+
+        let snap_51_latest = db
+            .session_snapshot(
+                "s-51",
+                Some(SnapshotQuery {
+                    turns: 20,
+                    before: None,
+                    item: Some("it51-51"),
+                    count_earlier: true,
+                }),
+            )
+            .expect("51-turn inside latest window");
+        assert!(snap_51_latest.focused.is_none());
+        assert_eq!(snap_51_latest.earlier_turns, 31);
+
+        let page_mid = db
+            .session_snapshot(
+                "s-51",
+                Some(SnapshotQuery {
+                    turns: 20,
+                    before: Some("t51-32"),
+                    item: None,
+                    count_earlier: true,
+                }),
+            )
+            .expect("51-turn page 2");
+        assert_eq!(page_mid.turns.len(), 20);
+        assert_eq!(page_mid.turns.first().expect("first").id, "t51-12");
+        assert_eq!(page_mid.turns.last().expect("last").id, "t51-31");
+        assert_eq!(page_mid.earlier_turns, 11);
+        assert_eq!(page_mid.has_more_turns, Some(true));
+
+        let page_oldest = db
+            .session_snapshot(
+                "s-51",
+                Some(SnapshotQuery {
+                    turns: 20,
+                    before: Some("t51-12"),
+                    item: None,
+                    count_earlier: true,
+                }),
+            )
+            .expect("51-turn page 3");
+        assert_eq!(page_oldest.turns.len(), 11);
+        assert_eq!(page_oldest.turns.first().expect("first").id, "t51-01");
+        assert_eq!(page_oldest.turns.last().expect("last").id, "t51-11");
+        assert_eq!(page_oldest.earlier_turns, 0);
+        assert_eq!(page_oldest.has_more_turns, Some(false));
+
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, root_thread_id, created_at, updated_at)
+                 VALUES ('s-multi', 'p1', 'agent', 'user', 'MultiExit', 'wk-m', '{}', 'claude', 'assisted', 'idle', '/tmp/alpha', 'th-m', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
+                 INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
+                 VALUES ('s-multi', 'th-m', NULL, NULL, '2026-12-10T00:00:00Z'),
+                        ('s-multi', 'me-a', NULL, NULL, '2026-12-10T00:00:01Z'),
+                        ('s-multi', 'me-b', NULL, NULL, '2026-12-10T00:00:02Z'),
+                        ('s-multi', 'me-c', NULL, NULL, '2026-12-10T00:00:03Z');
+                 INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                 VALUES ('s-multi', 'tu-m1', 'th-m', 'completed', '2026-12-10T00:01:00Z'),
+                        ('s-multi', 'tu-m2', 'th-m', 'completed', '2026-12-10T00:02:00Z'),
+                        ('s-multi', 'me-a-tu', 'me-a', 'completed', '2026-12-10T00:01:01Z'),
+                        ('s-multi', 'me-b-tu', 'me-b', 'completed', '2026-12-10T00:02:01Z'),
+                        ('s-multi', 'me-c-tu', 'me-c', 'completed', '2026-12-10T00:02:02Z');
+                 INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                 VALUES ('s-multi', 'me-root-a', 'th-m', 'tu-m1', 0, 'subagent', 'completed', '{\"id\":\"me-root-a\",\"kind\":\"subagent\",\"childThreadId\":\"me-a\"}', '2026-12-10T00:01:00Z', '2026-12-10T00:01:00Z'),
+                        ('s-multi', 'me-c-to-a', 'me-c', 'me-c-tu', 0, 'subagent', 'completed', '{\"id\":\"me-c-to-a\",\"kind\":\"subagent\",\"childThreadId\":\"me-a\"}', '2026-12-10T00:01:01Z', '2026-12-10T00:01:01Z'),
+                        ('s-multi', 'me-root-b', 'th-m', 'tu-m2', 0, 'subagent', 'completed', '{\"id\":\"me-root-b\",\"kind\":\"subagent\",\"childThreadId\":\"me-b\"}', '2026-12-10T00:02:00Z', '2026-12-10T00:02:00Z'),
+                        ('s-multi', 'me-c-to-b', 'me-c', 'me-c-tu', 1, 'subagent', 'completed', '{\"id\":\"me-c-to-b\",\"kind\":\"subagent\",\"childThreadId\":\"me-b\"}', '2026-12-10T00:02:01Z', '2026-12-10T00:02:01Z'),
+                        ('s-multi', 'me-b-to-c', 'me-b', 'me-b-tu', 0, 'subagent', 'completed', '{\"id\":\"me-b-to-c\",\"kind\":\"subagent\",\"childThreadId\":\"me-c\"}', '2026-12-10T00:02:02Z', '2026-12-10T00:02:02Z'),
+                        ('s-multi', 'me-a-to-c', 'me-a', 'me-a-tu', 0, 'subagent', 'completed', '{\"id\":\"me-a-to-c\",\"kind\":\"subagent\",\"childThreadId\":\"me-c\"}', '2026-12-10T00:02:03Z', '2026-12-10T00:02:03Z'),
+                        ('s-multi', 'me-a-msg', 'me-a', 'me-a-tu', 1, 'assistant_message', 'completed', '{\"id\":\"me-a-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-multi-exit-a\"}', '2026-12-10T00:01:02Z', '2026-12-10T00:01:02Z'),
+                        ('s-multi', 'me-c-msg', 'me-c', 'me-c-tu', 2, 'assistant_message', 'completed', '{\"id\":\"me-c-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-multi-exit-c\"}', '2026-12-10T00:02:04Z', '2026-12-10T00:02:04Z');",
+            )?;
+            Ok(())
+        })
+        .expect("seed multi-exit db session");
+
+        let me_a_hits = db
+            .search_transcripts(
+                "needle-multi-exit-a",
+                crate::models::TranscriptSearchScope::default(),
+                10,
+                None,
+            )
+            .expect("search multi-exit a");
+        assert_eq!(me_a_hits.hits.len(), 1);
+        assert_eq!(me_a_hits.hits[0].anchor_item_id, "me-root-a");
+
+        let me_c_hits = db
+            .search_transcripts(
+                "needle-multi-exit-c",
+                crate::models::TranscriptSearchScope::default(),
+                10,
+                None,
+            )
+            .expect("search multi-exit c");
+        assert_eq!(me_c_hits.hits.len(), 1);
+        assert_eq!(me_c_hits.hits[0].anchor_item_id, "me-root-b");
+
+        let me_snap = db
+            .session_snapshot(
+                "s-multi",
+                Some(SnapshotQuery {
+                    turns: 1,
+                    before: None,
+                    item: Some("me-a-msg"),
+                    count_earlier: false,
+                }),
+            )
+            .expect("snapshot multi-exit focus");
+        let latest_threads: Vec<&str> = me_snap.threads.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(latest_threads, vec!["th-m", "me-b", "me-c"]);
+        let me_focused = me_snap.focused.expect("focused me-a");
+        let focused_threads: Vec<&str> = me_focused.threads.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(focused_threads, vec!["th-m", "me-a"]);
+        assert!(me_focused.items.iter().any(|i| i.item["id"] == "me-a-msg"));
+        assert!(!me_focused.items.iter().any(|i| i.item["id"] == "me-c-msg"));
     }
 }

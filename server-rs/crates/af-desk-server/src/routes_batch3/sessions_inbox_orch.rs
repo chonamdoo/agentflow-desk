@@ -207,6 +207,12 @@ async fn dispatch_session_turn_action_inner(
     origin: TurnOrigin,
 ) -> Result<Value, SessionTurnDispatchError> {
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
+    let sid_role_check = sid.clone();
+    run_db(ctx.db, move |db| {
+        db.get_session(&sid_role_check)?.validate_wire_role()?;
+        Ok(())
+    })
+    .await?;
     let selection = if action == "messages" {
         ctx.chat_model_selection(&raw_body).await?
     } else {
@@ -601,6 +607,19 @@ async fn dispatch_session_turn_action_locked(
         }
         if action == "compact" {
             crate::session_runner::invalidate_session_turn_context(&sid);
+            let sid_count = sid.clone();
+            let _ = run_db(env.db, move |db| {
+                let _ = db.record_session_compaction_event(
+                    &sid_count,
+                    true,
+                    "manual_compact",
+                    "manual",
+                    None,
+                    None,
+                );
+                Ok(())
+            })
+            .await;
             let receipt_dir = env.data_dir.to_path_buf();
             let receipt_sid = sid.clone();
             let reset_res = tokio::task::spawn_blocking(move || {
@@ -1282,6 +1301,31 @@ pub async fn handle(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let default_role = if project_id.is_some() { "pm" } else { "worker" };
+            let is_everyday = body_create
+                .get("sessionMode")
+                .or_else(|| body_create.get("session_mode"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|m| {
+                    m.eq_ignore_ascii_case("general")
+                        || m.eq_ignore_ascii_case("ideation")
+                        || m.eq_ignore_ascii_case("doc")
+                });
+            if !is_everyday {
+                match body_create.get("role") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(raw)) if raw.trim().is_empty() => {}
+                    Some(Value::String(raw)) => {
+                        af_desk_db::models::validate_session_role(raw)?;
+                    }
+                    Some(_) => {
+                        return Err(DbError::InvalidInput {
+                            code: "invalid_session_role",
+                            message: "Unsupported session role".to_string(),
+                        });
+                    }
+                }
+            }
             let role = body_create
                 .get("role")
                 .and_then(Value::as_str)
@@ -1549,7 +1593,7 @@ pub async fn handle(
 
         if sub == Some("chat-models") && *method == Method::GET {
             let accounts = run_db(ctx.db, move |db| {
-                db.get_session(&sid)?;
+                db.get_session(&sid)?.validate_wire_role()?;
                 db.list_provider_accounts()
             })
             .await;
@@ -1564,6 +1608,23 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            match body.get("role") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(raw)) if !raw.trim().is_empty() => {
+                    if let Err(err) = af_desk_db::models::validate_session_role(raw) {
+                        return Some(db_error_response(err, &b1));
+                    }
+                }
+                Some(_) => {
+                    return Some(db_error_response(
+                        DbError::InvalidInput {
+                            code: "invalid_session_role",
+                            message: "Unsupported session role".to_string(),
+                        },
+                        &b1,
+                    ));
+                }
+            }
             let touches_effort_or_target = body.get("effort").is_some()
                 || body.get("provider").is_some()
                 || body.get("model").is_some();
@@ -1594,7 +1655,13 @@ pub async fn handle(
                     }
                 };
                 let sid_pre = sid.clone();
-                let current = match run_db(ctx.db, move |db| db.get_session(&sid_pre)).await {
+                let current = match run_db(ctx.db, move |db| {
+                    let current = db.get_session(&sid_pre)?;
+                    current.validate_wire_role()?;
+                    Ok(current)
+                })
+                .await
+                {
                     Ok(s) => s,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
@@ -1642,6 +1709,7 @@ pub async fn handle(
             let patch_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
                 let current = db.get_session(&sid)?;
+                current.validate_wire_role()?;
                 let mut patch_body = body;
                 let enable_blackbox = patch_body.get("blackbox").and_then(Value::as_bool)
                     == Some(true)
@@ -1790,6 +1858,7 @@ pub async fn handle(
                 let provider_update_rec = Arc::clone(&ctx.state.provider_update);
                 let res = run_db(ctx.db, move |db| {
                     let current = db.get_session(&sid_c)?;
+                    current.validate_wire_role()?;
                     let settings = af_desk_db::read_settings_json(&data_dir_for_rec);
                     let raw = crate::session_runner::resolve_raw_session_autonomy_on_db(
                         db, &settings, &current,
@@ -1985,6 +2054,7 @@ pub async fn handle(
                 crate::policy_shadow::strip_client_policy_start_meta(&mut body);
                 let res = run_db(ctx.db, move |db| {
                     let source = db.get_session(&sid)?;
+                    source.validate_wire_role()?;
                     let mut resolved = resolve_session_body_with_enabled_provider(
                         db,
                         &data_dir,
@@ -2044,12 +2114,19 @@ pub async fn handle(
                 })
                 .await;
                 return Some(match res {
-                    Ok((session, seq)) => json_response_opts(
-                        StatusCode::CREATED,
-                        &json!({ "session": session, "seq": seq }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ),
+                    Ok((session, seq)) => {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        json_response_opts(
+                            StatusCode::CREATED,
+                            &json!({
+                                "sessionId": session.id,
+                                "session": session,
+                                "seq": seq
+                            }),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        )
+                    }
                     Err(DbError::Conflict { code, .. })
                         if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
                     {
@@ -2069,6 +2146,15 @@ pub async fn handle(
                 let archive = action == "archive";
                 let lock = ctx.state.session_lock(&sid);
                 let _guard = lock.lock().await;
+                let sid_role_check = sid.clone();
+                if let Err(err) = run_db(ctx.db, move |db| {
+                    db.get_session(&sid_role_check)?.validate_wire_role()?;
+                    Ok(())
+                })
+                .await
+                {
+                    return Some(db_error_response(err, &b1));
+                }
                 if archive {
                     cancel_active_turn(ctx.state, &sid);
                     ctx.state.clear_queued_turn_wakes(&sid);
@@ -2354,7 +2440,13 @@ async fn handle_session_switch_account(
     }
     let effort = if body.get("effort").is_some() || body.get("model").is_some() {
         let sid_pre = sid.clone();
-        let current = match run_db(ctx.db, move |db| db.get_session(&sid_pre)).await {
+        let current = match run_db(ctx.db, move |db| {
+            let current = db.get_session(&sid_pre)?;
+            current.validate_wire_role()?;
+            Ok(current)
+        })
+        .await
+        {
             Ok(s) => s,
             Err(err) => return db_error_response(err, &b1),
         };
@@ -2409,6 +2501,7 @@ async fn handle_session_switch_account(
     let switch_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
     let provider_update_switch = Arc::clone(&ctx.state.provider_update);
     let outcome = match run_db(ctx.db, move |db| {
+        db.get_session(&sid_db)?.validate_wire_role()?;
         if gate_retry {
             let current = db.get_session(&sid_db)?;
             let target_model = input
@@ -2559,6 +2652,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     let provider_update_side = Arc::clone(&ctx.state.provider_update);
     let create_res = run_db(ctx.db, move |db| {
         let source = db.get_session(&sid_create)?;
+        source.validate_wire_role()?;
         let norm_provider = normalize_session_provider_id(&source.provider)
             .unwrap_or_else(|| source.provider.clone());
         let norm_provider = if question_for_create.is_some() {
@@ -2713,6 +2807,15 @@ async fn handle_queue(
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
+    let sid_role_check = sid.clone();
+    if let Err(err) = run_db(ctx.db, move |db| {
+        db.get_session(&sid_role_check)?.validate_wire_role()?;
+        Ok(())
+    })
+    .await
+    {
+        return Some(db_error_response(err, &b1));
+    }
     if qrest.is_empty() && *method == Method::POST {
         let body = match ctx.parse_json() {
             Ok(v) => v,
@@ -3112,7 +3215,7 @@ async fn handle_orchestration(
         if tail == "status" && *method == Method::GET {
             let res = run_db(ctx.db, move |db| {
                 let project = db.get_project(&project_id)?;
-                let sessions = db.list_sessions(Some(&project.id), None, None, false)?;
+                let sessions = db.list_visible_sessions(Some(&project.id), None, None, false)?;
                 Ok(json!({ "project": project, "sessions": sessions }))
             })
             .await;

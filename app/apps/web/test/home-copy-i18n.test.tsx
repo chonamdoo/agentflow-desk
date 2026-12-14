@@ -212,6 +212,25 @@ describe("G-58: Composer and VoiceButton i18n in Korean and English", () => {
     ).toBeTruthy();
   });
 
+  it.each([
+    ["supervised", "worker-repo"],
+    ["read_only", MESSAGES.en["role.readonly"]],
+  ] as const)("shows the worker execution location for %s autonomy", async (autonomy, label) => {
+    const client = createMockClient();
+    const base = (await client.getSnapshot()).sessions.find((s) => s.role === "agent");
+    if (!base) throw new Error("expected mock agent session");
+    const session: Session = {
+      ...base,
+      role: "worker",
+      autonomy,
+      worktreePath: "/tmp/worker-repo",
+      branch: null,
+      scope: { projectId: base.projectId },
+    };
+    renderWithClient(<SessionComposer session={session} running={false} />, client);
+    expect((await screen.findByTestId("execution-location-bar")).textContent).toBe(label);
+  });
+
   it("localizes SessionComposer placeholders, steer/queue controls, and ExecutionLocationBar in Korean", async () => {
     act(() => useLocaleStore.getState().setLanguage("ko"));
     const base = createMockClient();

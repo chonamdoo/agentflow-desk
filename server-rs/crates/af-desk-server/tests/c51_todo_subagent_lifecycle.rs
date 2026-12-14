@@ -1,0 +1,1488 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use af_desk_server::config::Config;
+use af_desk_server::model_discovery::ModelDiscoveryCache;
+use af_desk_server::providers::{StructuredProgressSupport, SupportedProvider};
+use af_desk_server::server::spawn_server;
+use af_protocol::host_mode::HostMode;
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+const TEST_TOKEN: &str = "c51-todo-subagent-test-token";
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("af-c51-{label}-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../af-desk-db/migrations")
+        .canonicalize()
+        .expect("migrations dir")
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::write(path, body).expect("write script");
+    let mut perms = fs::metadata(path).expect("metadata").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).expect("chmod");
+}
+
+async fn http_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<(StatusCode, Value), Box<dyn std::error::Error + Send + Sync>> {
+    let stream = TcpStream::connect(format!("127.0.0.1:{port}")).await?;
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let body_bytes = body.map(|v| Bytes::from(v.to_string())).unwrap_or_default();
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TEST_TOKEN}"));
+    if !body_bytes.is_empty() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let req = builder.body(Full::new(body_bytes))?;
+    let resp = sender.send_request(req).await?;
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await?.to_bytes();
+    let parsed: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    Ok((status, parsed))
+}
+
+async fn connect_ws(
+    port: u16,
+    from_seq: Option<u64>,
+) -> (
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    u64,
+) {
+    let mut req = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .expect("ws req");
+    req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TEST_TOKEN}").parse().expect("auth header"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("connect ws");
+    let hello = ws.next().await.expect("hello frame").expect("hello ok");
+    let hello_json: Value =
+        serde_json::from_str(hello.to_text().expect("hello text")).expect("json");
+    let head_seq = hello_json["seq"].as_u64().unwrap_or(0);
+    let subscribe_seq = from_seq.unwrap_or(head_seq);
+    ws.send(Message::Text(
+        json!({ "type": "subscribe", "fromSeq": subscribe_seq })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send subscribe");
+    (ws, head_seq)
+}
+
+async fn spawn_test_server(
+    root: &Path,
+    fake_cli: PathBuf,
+) -> af_desk_server::server::RunningServer {
+    let lock_dir = root.join("lock");
+    let data_dir = root.join("data");
+    fs::create_dir_all(&lock_dir).expect("lock dir");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-c51-test".to_string(),
+        instance_id: format!("c51-inst-{}", std::process::id()),
+        attach_port: None,
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    srv
+}
+
+async fn wait_for_session_idle(port: u16, session_id: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, snap) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{session_id}/snapshot"),
+            None,
+        )
+        .await
+        .expect("snapshot");
+        assert_eq!(status, StatusCode::OK);
+        if snap["session"]["status"] == "idle" {
+            return snap;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session did not reach idle: {snap}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn completed_todo_count(item: &Value) -> usize {
+    item["todos"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|entry| entry["status"].as_str() == Some("completed"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_c51_four_todos_1_to_2_and_two_children_survive_ws_disconnect_replay_and_snapshot() {
+    let root = unique_temp_dir("codex-c51");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+    let gate_file = root.join("release.gate");
+    let fake_cli = root.join("fake-codex");
+    let secret_token = format!("{}{}", "sk-ant-", "testsecret1234567890abcdef");
+    let script = format!(
+        "#!/bin/sh\n\
+printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"codex-c51-root\"}}'\n\
+printf '%s\\n' '{{\"type\":\"item.started\",\"item\":{{\"id\":\"todo-c51\",\"type\":\"todo_list\",\"items\":[{{\"id\":\"step-1\",\"text\":\"Audit API {secret_token}\",\"completed\":true}},{{\"id\":\"step-2\",\"text\":\"Patch projector\",\"completed\":false}},{{\"id\":\"step-3\",\"text\":\"Verify replay\",\"completed\":false}},{{\"id\":\"step-4\",\"text\":\"Run tests\",\"completed\":false}}]}}}}'\n\
+printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"call-spawn-1\",\"type\":\"collab_agent_tool_call\",\"tool\":\"spawn_agent\",\"status\":\"completed\",\"receiver_thread_ids\":[\"codex-child-alpha\"],\"prompt\":\"secret internal prompt must not persist\",\"agent_type\":\"reviewer\",\"description\":\"Alpha reviewer\",\"agents_states\":{{\"codex-child-alpha\":{{\"status\":\"running\"}}}}}}}}'\n\
+while [ ! -f \"{gate}\" ]; do sleep 0.05; done\n\
+printf '%s\\n' '{{\"type\":\"item.updated\",\"item\":{{\"id\":\"todo-c51\",\"type\":\"todo_list\",\"items\":[{{\"id\":\"step-1\",\"text\":\"Audit API {secret_token}\",\"completed\":true}},{{\"id\":\"step-2\",\"text\":\"Patch projector\",\"completed\":true}},{{\"id\":\"step-3\",\"text\":\"Verify replay\",\"status\":\"in_progress\"}},{{\"id\":\"step-4\",\"text\":\"Run tests\",\"completed\":false}}]}}}}'\n\
+printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"call-spawn-2\",\"type\":\"collab_agent_tool_call\",\"tool\":\"spawn_agent\",\"status\":\"completed\",\"receiver_thread_ids\":[\"codex-child-beta\"],\"agent_type\":\"tester\",\"description\":\"Beta verifier\",\"agents_states\":{{\"codex-child-beta\":{{\"status\":\"running\"}}}}}}}}'\n\
+printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"call-wait-fail\",\"type\":\"collab_agent_tool_call\",\"tool\":\"wait\",\"status\":\"failed\",\"receiver_thread_ids\":[\"codex-child-alpha\"]}}}}'\n\
+printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"call-wait-1\",\"type\":\"collab_agent_tool_call\",\"tool\":\"wait\",\"status\":\"completed\",\"receiver_thread_ids\":[\"codex-child-alpha\"],\"agents_states\":{{\"codex-child-alpha\":{{\"status\":\"completed\",\"message\":\"Alpha audit complete\"}}}}}}}}'\n\
+printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"call-wait-1-dup\",\"type\":\"collab_agent_tool_call\",\"tool\":\"wait\",\"status\":\"completed\",\"receiver_thread_ids\":[\"codex-child-alpha\"],\"agents_states\":{{\"codex-child-alpha\":{{\"status\":\"completed\",\"message\":\"Altered duplicate alpha summary\"}}}}}}}}'\n\
+printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"call-wait-2\",\"type\":\"collab_agent_tool_call\",\"tool\":\"wait\",\"status\":\"completed\",\"receiver_thread_ids\":[\"codex-child-beta\"],\"agents_states\":{{\"codex-child-beta\":{{\"status\":\"completed\",\"message\":\"Beta checks complete\"}}}}}}}}'\n\
+printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"todo-c51\",\"type\":\"todo_list\",\"items\":[{{\"id\":\"step-1\",\"text\":\"Audit API {secret_token}\",\"completed\":true}},{{\"id\":\"step-2\",\"text\":\"Patch projector\",\"completed\":true}},{{\"id\":\"step-3\",\"text\":\"Verify replay\",\"status\":\"in_progress\"}},{{\"id\":\"step-4\",\"text\":\"Run tests\",\"completed\":false}}]}}}}'\n\
+printf '%s\\n' '{{\"type\":\"item.updated\",\"item\":{{\"id\":\"todo-c51\",\"type\":\"todo_list\",\"items\":[{{\"id\":\"step-1\",\"text\":\"Audit API {secret_token}\",\"completed\":true}},{{\"id\":\"step-2\",\"text\":\"Patch projector\",\"completed\":false}},{{\"id\":\"step-3\",\"text\":\"Verify replay\",\"completed\":false}},{{\"id\":\"step-4\",\"text\":\"Run tests\",\"completed\":false}}]}}}}'\n\
+printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-final\",\"type\":\"agent_message\",\"text\":\"Codex C51 finished\"}}}}'\n\
+printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":100,\"output_tokens\":40}}}}'\n",
+        gate = gate_file.display(),
+        secret_token = secret_token,
+    );
+    write_executable(&fake_cli, &script);
+
+    let srv = spawn_test_server(&root, fake_cli).await;
+    let port = srv.port();
+    let (mut ws1, _) = connect_ws(port, None).await;
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "codex",
+            "text": "Run C51 check",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await
+    .expect("create codex session");
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    let mut disconnect_seq: u64 = 0;
+    let mut pre_disconnect_todo_id: Option<String> = None;
+    let mut saw_alpha_started = false;
+    let mut saw_alpha_thread = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if pre_disconnect_todo_id.is_some() && saw_alpha_started && saw_alpha_thread {
+            break;
+        }
+        let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_millis(250), ws1.next()).await
+        else {
+            continue;
+        };
+        if let Ok(txt) = msg.to_text()
+            && let Ok(frame) = serde_json::from_str::<Value>(txt)
+            && let Some(events) = frame["events"].as_array()
+        {
+            for ev in events {
+                if let Some(seq) = ev["seq"].as_u64() {
+                    disconnect_seq = disconnect_seq.max(seq);
+                }
+                if ev["sessionId"] != sid {
+                    continue;
+                }
+                let ty = ev["type"].as_str().unwrap_or("");
+                if ty == "agent.item.started" && ev["payload"]["item"]["kind"] == "todo_list" {
+                    let item = &ev["payload"]["item"];
+                    assert_eq!(item["todos"].as_array().expect("todos").len(), 4);
+                    assert_eq!(completed_todo_count(item), 1);
+                    let first_text = item["todos"][0]["text"].as_str().expect("first todo text");
+                    assert!(
+                        !first_text.contains(&secret_token),
+                        "secret token leaked into todo text: {first_text}"
+                    );
+                    pre_disconnect_todo_id = item["id"].as_str().map(ToString::to_string);
+                }
+                if ty == "agent.item.started"
+                    && ev["payload"]["item"]["kind"] == "subagent"
+                    && ev["payload"]["item"]["childThreadId"] == "codex-child-alpha"
+                {
+                    assert_eq!(ev["payload"]["item"]["status"], "in_progress");
+                    assert!(ev["payload"]["item"].get("prompt").is_none());
+                    saw_alpha_started = true;
+                }
+                if ty == "agent.thread.started"
+                    && ev["payload"]["thread"]["id"] == "codex-child-alpha"
+                {
+                    saw_alpha_thread = true;
+                }
+            }
+        }
+    }
+    let todo_item_id = pre_disconnect_todo_id.expect("live todo_list started before disconnect");
+    assert!(
+        saw_alpha_started,
+        "expected alpha subagent started before disconnect"
+    );
+    assert!(
+        saw_alpha_thread,
+        "expected alpha child thread started before disconnect"
+    );
+
+    let _ = ws1.close(None).await;
+    drop(ws1);
+
+    fs::write(&gate_file, "go").expect("release gate");
+
+    let final_snap = wait_for_session_idle(port, &sid).await;
+
+    let (mut ws2, _) = connect_ws(port, Some(disconnect_seq)).await;
+    let mut replayed_todo_2_of_4 = false;
+    let mut replayed_beta_started = false;
+    let mut replayed_beta_thread = false;
+    let mut replayed_completed_children: BTreeSet<String> = BTreeSet::new();
+    let mut replayed_turn_completed = false;
+    let replay_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < replay_deadline && !replayed_turn_completed {
+        let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_millis(250), ws2.next()).await
+        else {
+            continue;
+        };
+        if let Ok(txt) = msg.to_text()
+            && let Ok(frame) = serde_json::from_str::<Value>(txt)
+            && let Some(events) = frame["events"].as_array()
+        {
+            for ev in events {
+                if ev["sessionId"] != sid {
+                    continue;
+                }
+                let seq = ev["seq"].as_u64().unwrap_or(0);
+                assert!(
+                    seq > disconnect_seq,
+                    "replay must only send seq > disconnect_seq"
+                );
+                let ty = ev["type"].as_str().unwrap_or("");
+                if matches!(ty, "agent.item.updated" | "agent.item.completed")
+                    && ev["payload"]["item"]["kind"] == "todo_list"
+                {
+                    assert_eq!(
+                        ev["payload"]["item"]["id"].as_str(),
+                        Some(todo_item_id.as_str())
+                    );
+                    assert_eq!(
+                        ev["payload"]["item"]["todos"]
+                            .as_array()
+                            .expect("todos")
+                            .len(),
+                        4
+                    );
+                    if completed_todo_count(&ev["payload"]["item"]) == 2 {
+                        replayed_todo_2_of_4 = true;
+                    }
+                }
+                if ty == "agent.item.started"
+                    && ev["payload"]["item"]["kind"] == "subagent"
+                    && ev["payload"]["item"]["childThreadId"] == "codex-child-beta"
+                {
+                    assert_eq!(ev["payload"]["item"]["status"], "in_progress");
+                    replayed_beta_started = true;
+                }
+                if ty == "agent.thread.started"
+                    && ev["payload"]["thread"]["id"] == "codex-child-beta"
+                {
+                    replayed_beta_thread = true;
+                }
+                if ty == "agent.item.completed" && ev["payload"]["item"]["kind"] == "subagent" {
+                    assert_eq!(ev["payload"]["item"]["status"], "completed");
+                    if let Some(cid) = ev["payload"]["item"]["childThreadId"].as_str() {
+                        replayed_completed_children.insert(cid.to_string());
+                    }
+                }
+                if ty == "agent.turn.completed" {
+                    replayed_turn_completed = true;
+                }
+            }
+        }
+    }
+    let _ = ws2.close(None).await;
+
+    assert!(
+        replayed_todo_2_of_4,
+        "WS replay must carry todo 1->2 transition"
+    );
+    assert!(
+        replayed_beta_started,
+        "WS replay must carry second child start"
+    );
+    assert!(
+        replayed_beta_thread,
+        "WS replay must carry second child thread"
+    );
+    assert_eq!(
+        replayed_completed_children,
+        BTreeSet::from([
+            "codex-child-alpha".to_string(),
+            "codex-child-beta".to_string(),
+        ])
+    );
+
+    let (paged_st, paged_snap) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/snapshot?turns=1"),
+        None,
+    )
+    .await
+    .expect("paged snapshot");
+    assert_eq!(paged_st, StatusCode::OK);
+
+    for snap in [&final_snap, &paged_snap] {
+        let items = snap["items"].as_array().expect("snapshot items");
+        let todo_items: Vec<&Value> = items
+            .iter()
+            .filter(|entry| entry["item"]["kind"] == "todo_list")
+            .collect();
+        assert_eq!(
+            todo_items.len(),
+            1,
+            "must keep single in-place todo_list item"
+        );
+        assert_eq!(
+            todo_items[0]["item"]["id"].as_str(),
+            Some(todo_item_id.as_str())
+        );
+        assert_eq!(todo_items[0]["item"]["status"], "completed");
+        assert_eq!(
+            todo_items[0]["item"]["todos"]
+                .as_array()
+                .expect("todos")
+                .len(),
+            4
+        );
+        assert_eq!(completed_todo_count(&todo_items[0]["item"]), 2);
+
+        let subagent_items: Vec<&Value> = items
+            .iter()
+            .filter(|entry| entry["item"]["kind"] == "subagent")
+            .collect();
+        assert_eq!(subagent_items.len(), 2, "must persist both subagent items");
+        let snap_child_ids: BTreeSet<String> = subagent_items
+            .iter()
+            .filter_map(|entry| {
+                entry["item"]["childThreadId"]
+                    .as_str()
+                    .map(ToString::to_string)
+            })
+            .collect();
+        assert_eq!(snap_child_ids, replayed_completed_children);
+        for sub in &subagent_items {
+            assert_eq!(sub["item"]["status"], "completed");
+            assert!(sub["item"].get("prompt").is_none());
+            if sub["item"]["childThreadId"] == "codex-child-alpha" {
+                assert_eq!(sub["item"]["summary"], "Alpha audit complete");
+            }
+        }
+
+        let threads = snap["threads"].as_array().expect("snapshot threads");
+        let root_id = snap["session"]["rootThreadId"]
+            .as_str()
+            .expect("root thread");
+        let child_threads: BTreeSet<String> = threads
+            .iter()
+            .filter(|t| t["parentThreadId"].as_str() == Some(root_id))
+            .filter_map(|t| t["id"].as_str().map(ToString::to_string))
+            .collect();
+        assert_eq!(child_threads, replayed_completed_children);
+
+        assert!(
+            snap["workItems"].as_array().expect("workItems").is_empty(),
+            "provider todo_list must never be promoted into persistent workItems"
+        );
+    }
+
+    let (detail_st, detail_body) =
+        http_req(port, Method::GET, &format!("/api/sessions/{sid}"), None)
+            .await
+            .expect("session detail");
+    assert_eq!(detail_st, StatusCode::OK);
+    let detail_todos: Vec<&Value> = detail_body["items"]
+        .as_array()
+        .expect("detail items")
+        .iter()
+        .filter(|entry| entry["item"]["kind"] == "todo_list")
+        .collect();
+    assert_eq!(detail_todos.len(), 1);
+    assert_eq!(completed_todo_count(&detail_todos[0]["item"]), 2);
+    let detail_child_ids: BTreeSet<String> = detail_body["items"]
+        .as_array()
+        .expect("detail items")
+        .iter()
+        .filter(|entry| entry["item"]["kind"] == "subagent")
+        .filter_map(|entry| {
+            entry["item"]["childThreadId"]
+                .as_str()
+                .map(ToString::to_string)
+        })
+        .collect();
+    assert_eq!(detail_child_ids, replayed_completed_children);
+
+    srv.shutdown().await;
+
+    let restarted = spawn_test_server(&root, root.join("fake-codex")).await;
+    let (restart_st, restart_snap) = http_req(
+        restarted.port(),
+        Method::GET,
+        &format!("/api/sessions/{sid}/snapshot"),
+        None,
+    )
+    .await
+    .expect("restarted snapshot");
+    assert_eq!(restart_st, StatusCode::OK);
+    let restart_todos: Vec<&Value> = restart_snap["items"]
+        .as_array()
+        .expect("restart items")
+        .iter()
+        .filter(|entry| entry["item"]["kind"] == "todo_list")
+        .collect();
+    assert_eq!(restart_todos.len(), 1);
+    assert_eq!(
+        restart_todos[0]["item"]["id"].as_str(),
+        Some(todo_item_id.as_str())
+    );
+    assert_eq!(completed_todo_count(&restart_todos[0]["item"]), 2);
+    let restart_child_ids: BTreeSet<String> = restart_snap["items"]
+        .as_array()
+        .expect("restart items")
+        .iter()
+        .filter(|entry| entry["item"]["kind"] == "subagent")
+        .filter_map(|entry| {
+            entry["item"]["childThreadId"]
+                .as_str()
+                .map(ToString::to_string)
+        })
+        .collect();
+    assert_eq!(restart_child_ids, replayed_completed_children);
+    assert!(
+        restart_snap["workItems"]
+            .as_array()
+            .expect("restart workItems")
+            .is_empty()
+    );
+    restarted.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_c51_todos_subagents_ignore_failed_writes_and_shell_tasks_across_reconnect() {
+    let root = unique_temp_dir("claude-c51");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+    let gate_file = root.join("release.gate");
+    let fake_cli = root.join("fake-claude");
+    let script = format!(
+        "#!/bin/sh\n\
+printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"tu-todo-1\",\"name\":\"TodoWrite\",\"input\":{{\"todos\":[{{\"id\":\"a\",\"content\":\"Collect trace\",\"status\":\"completed\"}},{{\"id\":\"b\",\"content\":\"Wire parser\",\"status\":\"in_progress\"}},{{\"id\":\"c\",\"content\":\"Verify WS replay\",\"status\":\"pending\"}},{{\"id\":\"d\",\"content\":\"Check snapshot\",\"status\":\"pending\"}}]}}}}]}}}}'\n\
+printf '%s\\n' '{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"tu-todo-1\",\"is_error\":false,\"content\":\"Todos updated\"}}]}}}}'\n\
+printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"tu-todo-denied\",\"name\":\"TodoWrite\",\"input\":{{\"todos\":[{{\"id\":\"a\",\"content\":\"Collect trace\",\"status\":\"completed\"}},{{\"id\":\"b\",\"content\":\"Wire parser\",\"status\":\"completed\"}},{{\"id\":\"c\",\"content\":\"Verify WS replay\",\"status\":\"completed\"}},{{\"id\":\"d\",\"content\":\"Check snapshot\",\"status\":\"completed\"}}]}}}}]}}}}'\n\
+printf '%s\\n' '{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"tu-todo-denied\",\"is_error\":true,\"content\":\"Permission denied\"}}]}}}}'\n\
+printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"task_started\",\"task_id\":\"bash-bg-99\",\"task_type\":\"local_bash\",\"description\":\"Background cargo check\"}}'\n\
+printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"claude-child-1\",\"name\":\"Agent\",\"input\":{{\"description\":\"Duplicate title worker\",\"subagent_type\":\"research\",\"prompt\":\"private prompt 1\"}}}}]}}}}'\n\
+printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"task_started\",\"task_id\":\"task-agent-1\",\"tool_use_id\":\"claude-child-1\",\"task_type\":\"local_agent\",\"description\":\"Duplicate title worker\"}}'\n\
+while [ ! -f \"{gate}\" ]; do sleep 0.05; done\n\
+printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"tu-todo-2\",\"name\":\"TodoWrite\",\"input\":{{\"todos\":[{{\"id\":\"a\",\"content\":\"Collect trace\",\"status\":\"completed\"}},{{\"id\":\"b\",\"content\":\"Wire parser\",\"status\":\"completed\"}},{{\"id\":\"c\",\"content\":\"Verify WS replay\",\"status\":\"in_progress\"}},{{\"id\":\"d\",\"content\":\"Check snapshot\",\"status\":\"pending\"}}]}}}}]}}}}'\n\
+printf '%s\\n' '{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"tu-todo-2\",\"is_error\":false,\"content\":\"Todos updated\"}}]}}}}'\n\
+printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"claude-child-2\",\"name\":\"Agent\",\"input\":{{\"description\":\"Duplicate title worker\",\"subagent_type\":\"research\",\"prompt\":\"private prompt 2\"}}}}]}}}}'\n\
+printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"task_notification\",\"task_id\":\"task-agent-1\",\"tool_use_id\":\"claude-child-1\",\"status\":\"completed\",\"summary\":\"First child verified\",\"usage\":{{\"total_tokens\":512,\"tool_uses\":3,\"duration_ms\":900}}}}'\n\
+printf '%s\\n' '{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"claude-child-1\",\"is_error\":false,\"content\":\"Reworded duplicate summary must not overwrite\"}}]}}}}'\n\
+printf '%s\\n' '{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"claude-child-2\",\"is_error\":false,\"content\":\"Second child verified\"}}]}},\"tool_use_result\":{{\"agentId\":\"task-agent-2\",\"status\":\"completed\",\"totalTokens\":770,\"totalToolUseCount\":4,\"totalDurationMs\":1150}}}}'\n\
+printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"task_progress\",\"task_id\":\"task-agent-1\",\"tool_use_id\":\"claude-child-1\",\"description\":\"Late stale progress\"}}'\n\
+printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Claude C51 finished\",\"session_id\":\"claude-c51-sess\"}}'\n",
+        gate = gate_file.display(),
+    );
+    write_executable(&fake_cli, &script);
+
+    let srv = spawn_test_server(&root, fake_cli).await;
+    let port = srv.port();
+    let (mut ws1, _) = connect_ws(port, None).await;
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "text": "Run Claude C51 check",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await
+    .expect("create claude session");
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    let mut disconnect_seq: u64 = 0;
+    let mut pre_disconnect_todo_id: Option<String> = None;
+    let mut saw_child1_started = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if pre_disconnect_todo_id.is_some() && saw_child1_started {
+            break;
+        }
+        let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_millis(250), ws1.next()).await
+        else {
+            continue;
+        };
+        if let Ok(txt) = msg.to_text()
+            && let Ok(frame) = serde_json::from_str::<Value>(txt)
+            && let Some(events) = frame["events"].as_array()
+        {
+            for ev in events {
+                if let Some(seq) = ev["seq"].as_u64() {
+                    disconnect_seq = disconnect_seq.max(seq);
+                }
+                if ev["sessionId"] != sid {
+                    continue;
+                }
+                let ty = ev["type"].as_str().unwrap_or("");
+                if ty == "agent.item.started" && ev["payload"]["item"]["kind"] == "todo_list" {
+                    assert_eq!(
+                        ev["payload"]["item"]["todos"]
+                            .as_array()
+                            .expect("todos")
+                            .len(),
+                        4
+                    );
+                    assert_eq!(completed_todo_count(&ev["payload"]["item"]), 1);
+                    pre_disconnect_todo_id = ev["payload"]["item"]["id"]
+                        .as_str()
+                        .map(ToString::to_string);
+                }
+                if ty == "agent.item.started" && ev["payload"]["item"]["kind"] == "subagent" {
+                    assert_ne!(
+                        ev["payload"]["item"]["childThreadId"].as_str(),
+                        Some("bash-bg-99"),
+                        "shell background task must never be emitted as subagent"
+                    );
+                    if ev["payload"]["item"]["childThreadId"] == "claude-child-1" {
+                        saw_child1_started = true;
+                    }
+                }
+            }
+        }
+    }
+    let todo_item_id = pre_disconnect_todo_id.expect("todo_list started before disconnect");
+    assert!(
+        saw_child1_started,
+        "expected claude-child-1 started before disconnect"
+    );
+
+    let _ = ws1.close(None).await;
+    drop(ws1);
+
+    fs::write(&gate_file, "go").expect("release gate");
+    let snap = wait_for_session_idle(port, &sid).await;
+
+    let (mut ws2, _) = connect_ws(port, Some(disconnect_seq)).await;
+    let mut replayed_todo_2_of_4 = false;
+    let mut replayed_child_ids: BTreeSet<String> = BTreeSet::new();
+    let mut replayed_done = false;
+    let replay_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < replay_deadline && !replayed_done {
+        let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_millis(250), ws2.next()).await
+        else {
+            continue;
+        };
+        if let Ok(txt) = msg.to_text()
+            && let Ok(frame) = serde_json::from_str::<Value>(txt)
+            && let Some(events) = frame["events"].as_array()
+        {
+            for ev in events {
+                if ev["sessionId"] != sid {
+                    continue;
+                }
+                let ty = ev["type"].as_str().unwrap_or("");
+                if matches!(ty, "agent.item.updated" | "agent.item.completed")
+                    && ev["payload"]["item"]["kind"] == "todo_list"
+                {
+                    assert_eq!(
+                        ev["payload"]["item"]["id"].as_str(),
+                        Some(todo_item_id.as_str())
+                    );
+                    assert_ne!(
+                        completed_todo_count(&ev["payload"]["item"]),
+                        4,
+                        "errored TodoWrite must never take effect"
+                    );
+                    if completed_todo_count(&ev["payload"]["item"]) == 2 {
+                        replayed_todo_2_of_4 = true;
+                    }
+                }
+                if ty == "agent.item.completed" && ev["payload"]["item"]["kind"] == "subagent" {
+                    assert_eq!(ev["payload"]["item"]["status"], "completed");
+                    if let Some(cid) = ev["payload"]["item"]["childThreadId"].as_str() {
+                        replayed_child_ids.insert(cid.to_string());
+                    }
+                }
+                if ty == "agent.turn.completed" {
+                    replayed_done = true;
+                }
+            }
+        }
+    }
+    let _ = ws2.close(None).await;
+
+    assert!(
+        replayed_todo_2_of_4,
+        "replayed todo_list must show 2/4 completed"
+    );
+    assert_eq!(
+        replayed_child_ids,
+        BTreeSet::from(["claude-child-1".to_string(), "claude-child-2".to_string()])
+    );
+
+    let items = snap["items"].as_array().expect("snapshot items");
+    let todo_items: Vec<&Value> = items
+        .iter()
+        .filter(|entry| entry["item"]["kind"] == "todo_list")
+        .collect();
+    assert_eq!(todo_items.len(), 1);
+    assert_eq!(
+        todo_items[0]["item"]["id"].as_str(),
+        Some(todo_item_id.as_str())
+    );
+    assert_eq!(todo_items[0]["item"]["status"], "completed");
+    assert_eq!(
+        todo_items[0]["item"]["todos"]
+            .as_array()
+            .expect("todos")
+            .len(),
+        4
+    );
+    assert_eq!(completed_todo_count(&todo_items[0]["item"]), 2);
+
+    let subagents: Vec<&Value> = items
+        .iter()
+        .filter(|entry| entry["item"]["kind"] == "subagent")
+        .collect();
+    assert_eq!(
+        subagents.len(),
+        2,
+        "two distinct subagent ids with identical descriptions must stay separate"
+    );
+    for sub in &subagents {
+        assert_eq!(sub["item"]["status"], "completed");
+        assert!(sub["item"].get("prompt").is_none());
+        assert!(sub["item"]["stats"]["totalTokens"].as_u64().is_some());
+    }
+    let child_ids: BTreeSet<String> = subagents
+        .iter()
+        .filter_map(|entry| {
+            entry["item"]["childThreadId"]
+                .as_str()
+                .map(ToString::to_string)
+        })
+        .collect();
+    assert_eq!(child_ids, replayed_child_ids);
+    let claude_first = subagents
+        .iter()
+        .find(|entry| entry["item"]["childThreadId"] == "claude-child-1")
+        .expect("claude-child-1");
+    assert_eq!(claude_first["item"]["summary"], "First child verified");
+    assert!(!child_ids.contains("bash-bg-99"));
+    assert!(snap["workItems"].as_array().expect("workItems").is_empty());
+
+    let (detail_st, detail_body) =
+        http_req(port, Method::GET, &format!("/api/sessions/{sid}"), None)
+            .await
+            .expect("session detail");
+    assert_eq!(detail_st, StatusCode::OK);
+    let detail_todos: Vec<&Value> = detail_body["items"]
+        .as_array()
+        .expect("detail items")
+        .iter()
+        .filter(|entry| entry["item"]["kind"] == "todo_list")
+        .collect();
+    assert_eq!(detail_todos.len(), 1);
+    assert_eq!(completed_todo_count(&detail_todos[0]["item"]), 2);
+    let detail_child_ids: BTreeSet<String> = detail_body["items"]
+        .as_array()
+        .expect("detail items")
+        .iter()
+        .filter(|entry| entry["item"]["kind"] == "subagent")
+        .filter_map(|entry| {
+            entry["item"]["childThreadId"]
+                .as_str()
+                .map(ToString::to_string)
+        })
+        .collect();
+    assert_eq!(detail_child_ids, replayed_child_ids);
+
+    srv.shutdown().await;
+
+    let restarted = spawn_test_server(&root, root.join("fake-claude")).await;
+    let (restart_st, restart_snap) = http_req(
+        restarted.port(),
+        Method::GET,
+        &format!("/api/sessions/{sid}/snapshot"),
+        None,
+    )
+    .await
+    .expect("restarted snapshot");
+    assert_eq!(restart_st, StatusCode::OK);
+    let restart_todos: Vec<&Value> = restart_snap["items"]
+        .as_array()
+        .expect("restart items")
+        .iter()
+        .filter(|entry| entry["item"]["kind"] == "todo_list")
+        .collect();
+    assert_eq!(restart_todos.len(), 1);
+    assert_eq!(
+        restart_todos[0]["item"]["id"].as_str(),
+        Some(todo_item_id.as_str())
+    );
+    assert_eq!(completed_todo_count(&restart_todos[0]["item"]), 2);
+    let restart_child_ids: BTreeSet<String> = restart_snap["items"]
+        .as_array()
+        .expect("restart items")
+        .iter()
+        .filter(|entry| entry["item"]["kind"] == "subagent")
+        .filter_map(|entry| {
+            entry["item"]["childThreadId"]
+                .as_str()
+                .map(ToString::to_string)
+        })
+        .collect();
+    assert_eq!(restart_child_ids, replayed_child_ids);
+    assert!(
+        restart_snap["workItems"]
+            .as_array()
+            .expect("restart workItems")
+            .is_empty()
+    );
+    restarted.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn negative_guards_no_text_promotion_no_spawn_completion_promotion_and_denied_side_effects_zero()
+ {
+    assert_eq!(
+        SupportedProvider::Claude.live_todo_stream_support(),
+        StructuredProgressSupport::Supported
+    );
+    assert_eq!(
+        SupportedProvider::Claude.live_subagent_stream_support(),
+        StructuredProgressSupport::Supported
+    );
+    assert_eq!(
+        SupportedProvider::Codex.live_todo_stream_support(),
+        StructuredProgressSupport::Supported
+    );
+    assert_eq!(
+        SupportedProvider::Codex.live_subagent_stream_support(),
+        StructuredProgressSupport::Supported
+    );
+    assert_eq!(
+        SupportedProvider::Agy.live_todo_stream_support(),
+        StructuredProgressSupport::Unsupported
+    );
+    assert_eq!(
+        SupportedProvider::Agy.live_subagent_stream_support(),
+        StructuredProgressSupport::Unsupported
+    );
+
+    let root = unique_temp_dir("c51-negatives");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+    let fake_codex = root.join("fake-codex-neg");
+    let codex_script = "#!/bin/sh\n\
+printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"codex-neg-root\"}'\n\
+printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"spawn-only\",\"type\":\"collab_agent_tool_call\",\"tool\":\"spawn_agent\",\"status\":\"completed\",\"receiver_thread_ids\":[\"unconfirmed-child\"],\"agents_states\":{\"unconfirmed-child\":{\"status\":\"running\"}}}}'\n\
+printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"wait-fail-no-state\",\"type\":\"collab_agent_tool_call\",\"tool\":\"wait\",\"status\":\"failed\",\"receiver_thread_ids\":[\"unconfirmed-child\"]}}'\n\
+printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"spawn-declined\",\"type\":\"collab_agent_tool_call\",\"tool\":\"spawn_agent\",\"status\":\"declined\",\"receiver_thread_ids\":[\"declined-codex-child\"]}}'\n\
+printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"msg-plain\",\"type\":\"agent_message\",\"text\":\"1. Do thing one\\n2. Do thing two\\n3. Do thing three\"}}'\n\
+printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":20,\"output_tokens\":10}}'\n";
+    write_executable(&fake_codex, codex_script);
+
+    let srv = spawn_test_server(&root, fake_codex).await;
+    let port = srv.port();
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "codex",
+            "text": "Negative control",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await
+    .expect("create codex neg session");
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+    let snap = wait_for_session_idle(port, &sid).await;
+    let items = snap["items"].as_array().expect("items");
+
+    assert_eq!(
+        items
+            .iter()
+            .filter(|e| e["item"]["kind"] == "todo_list")
+            .count(),
+        0,
+        "numbered markdown text must never be promoted into todo_list"
+    );
+    let subagents: Vec<&Value> = items
+        .iter()
+        .filter(|e| e["item"]["kind"] == "subagent")
+        .collect();
+    assert_eq!(subagents.len(), 2);
+    let unconfirmed = subagents
+        .iter()
+        .find(|e| e["item"]["childThreadId"] == "unconfirmed-child")
+        .expect("unconfirmed child");
+    assert_eq!(
+        unconfirmed["item"]["status"], "in_progress",
+        "spawn_agent completion, failed wait without state, and turn end must keep child in_progress"
+    );
+    let declined_codex = subagents
+        .iter()
+        .find(|e| e["item"]["childThreadId"] == "declined-codex-child")
+        .expect("declined codex child");
+    assert_eq!(declined_codex["item"]["status"], "declined");
+    let threads_neg = snap["threads"].as_array().expect("threads");
+    assert!(
+        threads_neg.iter().any(|t| t["id"] == "unconfirmed-child"),
+        "actually started child must have thread row"
+    );
+    assert!(
+        !threads_neg
+            .iter()
+            .any(|t| t["id"] == "declined-codex-child"),
+        "declined spawn_agent must never create child thread"
+    );
+    assert!(snap["workItems"].as_array().expect("workItems").is_empty());
+
+    let fake_codex_empty = root.join("fake-codex-empty-todo");
+    let empty_script = "#!/bin/sh\n\
+printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"codex-empty-root\"}'\n\
+printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"todo-empty\",\"type\":\"todo_list\",\"items\":[]}}'\n\
+printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"msg-empty\",\"type\":\"agent_message\",\"text\":\"Explicit zero todos\"}}'\n\
+printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}'\n";
+    write_executable(&fake_codex_empty, empty_script);
+    srv.set_test_provider_bin(Some(fake_codex_empty));
+
+    let (st2, created2) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "codex",
+            "text": "Explicit empty list",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await
+    .expect("create empty-todo session");
+    assert_eq!(st2, StatusCode::CREATED);
+    let sid2 = created2["sessionId"].as_str().expect("sid2").to_string();
+    let snap2 = wait_for_session_idle(port, &sid2).await;
+    let todos2: Vec<&Value> = snap2["items"]
+        .as_array()
+        .expect("items2")
+        .iter()
+        .filter(|e| e["item"]["kind"] == "todo_list")
+        .collect();
+    assert_eq!(
+        todos2.len(),
+        1,
+        "explicit empty todo_list must be recorded as actual 0"
+    );
+    assert!(
+        todos2[0]["item"]["todos"]
+            .as_array()
+            .expect("todos")
+            .is_empty()
+    );
+
+    let fake_claude_denied = root.join("fake-claude-denied");
+    let denied_script = "#!/bin/sh\n\
+printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"tu-deny-todo\",\"name\":\"TodoWrite\",\"input\":{\"todos\":[{\"content\":\"Should not persist\",\"status\":\"completed\"}]}},{\"type\":\"tool_use\",\"id\":\"tu-deny-agent\",\"name\":\"Agent\",\"input\":{\"description\":\"Blocked child\",\"subagent_type\":\"worker\"}}]}}'\n\
+printf '%s\\n' '{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu-deny-todo\",\"is_error\":true,\"content\":\"Permission denied\"},{\"type\":\"tool_result\",\"tool_use_id\":\"tu-deny-agent\",\"is_error\":true,\"content\":\"Permission denied\"}]}}'\n\
+printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Handled denials\",\"session_id\":\"claude-deny-1\"}'\n";
+    write_executable(&fake_claude_denied, denied_script);
+    srv.set_test_provider_bin(Some(fake_claude_denied));
+
+    let (mut ws_deny, _) = connect_ws(port, None).await;
+    let (st3, created3) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "text": "Denied actions",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await
+    .expect("create denied session");
+    assert_eq!(st3, StatusCode::CREATED);
+    let sid3 = created3["sessionId"].as_str().expect("sid3").to_string();
+    let snap3 = wait_for_session_idle(port, &sid3).await;
+
+    let mut deny_ws_subagent_started = 0usize;
+    let mut deny_ws_thread_started = 0usize;
+    let mut deny_ws_subagent_declined = 0usize;
+    let mut deny_ws_turn_done = false;
+    let deny_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deny_deadline && !deny_ws_turn_done {
+        let Ok(Some(Ok(msg))) =
+            tokio::time::timeout(Duration::from_millis(250), ws_deny.next()).await
+        else {
+            continue;
+        };
+        if let Ok(txt) = msg.to_text()
+            && let Ok(frame) = serde_json::from_str::<Value>(txt)
+            && let Some(events) = frame["events"].as_array()
+        {
+            for ev in events {
+                if ev["sessionId"] != sid3 {
+                    continue;
+                }
+                let ty = ev["type"].as_str().unwrap_or("");
+                if ty == "agent.item.started" && ev["payload"]["item"]["kind"] == "subagent" {
+                    deny_ws_subagent_started += 1;
+                }
+                if ty == "agent.thread.started" {
+                    deny_ws_thread_started += 1;
+                }
+                if ty == "agent.item.completed"
+                    && ev["payload"]["item"]["kind"] == "subagent"
+                    && ev["payload"]["item"]["status"] == "declined"
+                {
+                    deny_ws_subagent_declined += 1;
+                }
+                if ty == "agent.turn.completed" {
+                    deny_ws_turn_done = true;
+                }
+            }
+        }
+    }
+    let _ = ws_deny.close(None).await;
+
+    assert_eq!(
+        deny_ws_subagent_started, 0,
+        "denied Agent request must emit 0 in_progress subagent starts"
+    );
+    assert_eq!(
+        deny_ws_thread_started, 0,
+        "denied Agent request must emit 0 agent.thread.started events"
+    );
+    assert_eq!(
+        deny_ws_subagent_declined, 1,
+        "denied Agent request must preserve declined record over WS"
+    );
+
+    let items3 = snap3["items"].as_array().expect("items3");
+    assert_eq!(
+        items3
+            .iter()
+            .filter(|e| e["item"]["kind"] == "todo_list")
+            .count(),
+        0,
+        "denied TodoWrite must leave 0 todo_list items"
+    );
+    let sub3: Vec<&Value> = items3
+        .iter()
+        .filter(|e| e["item"]["kind"] == "subagent")
+        .collect();
+    assert_eq!(sub3.len(), 1);
+    assert_eq!(sub3[0]["item"]["status"], "declined");
+    let threads3 = snap3["threads"].as_array().expect("threads3");
+    let root3 = snap3["session"]["rootThreadId"].as_str().expect("root3");
+    let child_threads3 = threads3
+        .iter()
+        .filter(|t| t["parentThreadId"].as_str() == Some(root3))
+        .count();
+    assert_eq!(
+        child_threads3, 0,
+        "denied Agent request must persist 0 child threads in snapshot"
+    );
+    assert!(snap3["workItems"].as_array().expect("workItems").is_empty());
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_cross_turn_partial_task_update_preserves_four_ids_across_restart_without_work_items()
+ {
+    let root = unique_temp_dir("claude-cross-turn-todo");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+    let turn_counter = root.join("turn.count");
+    let fake_cli = root.join("fake-claude-cross-turn");
+    let script = format!(
+        "#!/bin/sh\n\
+if [ ! -f \"{counter}\" ]; then\n\
+  echo 1 > \"{counter}\"\n\
+  printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"tu-c1\",\"name\":\"TaskCreate\",\"input\":{{\"subject\":\"Item one\"}}}},{{\"type\":\"tool_use\",\"id\":\"tu-c2\",\"name\":\"TaskCreate\",\"input\":{{\"subject\":\"Item two\"}}}},{{\"type\":\"tool_use\",\"id\":\"tu-c3\",\"name\":\"TaskCreate\",\"input\":{{\"subject\":\"Item three\"}}}},{{\"type\":\"tool_use\",\"id\":\"tu-c4\",\"name\":\"TaskCreate\",\"input\":{{\"subject\":\"Item four\"}}}}]}}}}'\n\
+  printf '%s\\n' '{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"tu-c1\",\"is_error\":false,\"content\":\"Task #1 created\"}},{{\"type\":\"tool_result\",\"tool_use_id\":\"tu-c2\",\"is_error\":false,\"content\":\"created without explicit id\"}},{{\"type\":\"tool_result\",\"tool_use_id\":\"tu-c3\",\"is_error\":false,\"content\":\"Task #3 created\"}},{{\"type\":\"tool_result\",\"tool_use_id\":\"tu-c4\",\"is_error\":false,\"content\":\"Task #4 created\"}}]}}}}'\n\
+  printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"tu-u1\",\"name\":\"TaskUpdate\",\"input\":{{\"taskId\":\"1\",\"status\":\"completed\"}}}}]}}}}'\n\
+  printf '%s\\n' '{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"tu-u1\",\"is_error\":false,\"content\":\"updated\"}}]}}}}'\n\
+  printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Turn 1 done\",\"session_id\":\"cross-turn-sess\"}}'\n\
+else\n\
+  printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"tu-u2\",\"name\":\"TaskUpdate\",\"input\":{{\"taskId\":\"2\",\"status\":\"completed\"}}}}]}}}}'\n\
+  printf '%s\\n' '{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"tu-u2\",\"is_error\":false,\"content\":\"updated\"}}]}}}}'\n\
+  printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Turn 2 done\",\"session_id\":\"cross-turn-sess\"}}'\n\
+fi\n",
+        counter = turn_counter.display(),
+    );
+    write_executable(&fake_cli, &script);
+
+    let srv1 = spawn_test_server(&root, fake_cli.clone()).await;
+    let (st, created) = http_req(
+        srv1.port(),
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "text": "Create four tasks and finish first",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await
+    .expect("create turn 1 session");
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+    let snap1 = wait_for_session_idle(srv1.port(), &sid).await;
+    let todos1: Vec<&Value> = snap1["items"]
+        .as_array()
+        .expect("items1")
+        .iter()
+        .filter(|e| e["item"]["kind"] == "todo_list")
+        .collect();
+    assert_eq!(todos1.len(), 1);
+    assert_eq!(todos1[0]["item"]["todos"].as_array().unwrap().len(), 4);
+    assert_eq!(completed_todo_count(&todos1[0]["item"]), 1);
+    let ids1: Vec<&str> = todos1[0]["item"]["todos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert_eq!(ids1, vec!["1", "2", "3", "4"]);
+    assert!(snap1["workItems"].as_array().expect("workItems").is_empty());
+    srv1.shutdown().await;
+
+    let srv2 = spawn_test_server(&root, fake_cli).await;
+    let (st2, _) = http_req(
+        srv2.port(),
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Finish second task only" })),
+    )
+    .await
+    .expect("send turn 2");
+    assert!(st2.is_success(), "turn 2 message failed: {st2}");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let snap2 = loop {
+        let (_, snap) = http_req(
+            srv2.port(),
+            Method::GET,
+            &format!("/api/sessions/{sid}/snapshot"),
+            None,
+        )
+        .await
+        .expect("snap2");
+        if snap["session"]["status"] == "idle"
+            && snap["turns"].as_array().is_some_and(|t| t.len() >= 2)
+        {
+            break snap;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "turn 2 did not finish: {snap}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    let todos2: Vec<&Value> = snap2["items"]
+        .as_array()
+        .expect("items2")
+        .iter()
+        .filter(|e| e["item"]["kind"] == "todo_list")
+        .collect();
+    assert_eq!(todos2.len(), 2);
+    let latest_todo = todos2.last().expect("latest todo");
+    assert_eq!(latest_todo["item"]["todos"].as_array().unwrap().len(), 4);
+    assert_eq!(completed_todo_count(&latest_todo["item"]), 2);
+    let ids2: Vec<&str> = latest_todo["item"]["todos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert_eq!(ids2, vec!["1", "2", "3", "4"]);
+    assert!(snap2["workItems"].as_array().expect("workItems").is_empty());
+
+    srv2.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn external_client_snapshot_separates_unsupported_agy_from_supported_zero_items() {
+    let root = unique_temp_dir("c51-external-contract");
+    let repo_dir = root.join("repo");
+    let fake_home = root.join("home");
+    let fake_bin = root.join("bin");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+    fs::create_dir_all(&fake_home).expect("home dir");
+    fs::create_dir_all(&fake_bin).expect("bin dir");
+
+    for name in ["claude", "codex", "agy"] {
+        write_executable(&fake_bin.join(name), "#!/bin/sh\nexit 0\n");
+    }
+
+    let fake_claude_zero = root.join("fake-claude-zero");
+    let claude_zero_script = "#!/bin/sh\n\
+printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"claude-zero-sess\"}'\n\
+printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"id\":\"m-zero\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"No structured progress needed.\"}]}}'\n\
+printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"No structured progress needed.\",\"session_id\":\"claude-zero-sess\"}'\n";
+    write_executable(&fake_claude_zero, claude_zero_script);
+
+    let srv = spawn_test_server(&root, fake_claude_zero).await;
+    let port = srv.port();
+
+    let (snap_st, root_snap) = http_req(port, Method::GET, "/api/snapshot", None)
+        .await
+        .expect("get /api/snapshot");
+    assert_eq!(snap_st, StatusCode::OK);
+    let providers = root_snap["providers"].as_array().expect("providers");
+    let find_provider = |id: &str| {
+        providers
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap_or_else(|| panic!("missing provider {id} in /api/snapshot"))
+    };
+    let claude_caps = &find_provider("claude")["capabilities"];
+    let codex_caps = &find_provider("codex")["capabilities"];
+    let agy_caps = &find_provider("agy")["capabilities"];
+    assert_eq!(claude_caps["liveTodoStream"], json!(true));
+    assert_eq!(claude_caps["liveSubagentStream"], json!(true));
+    assert_eq!(codex_caps["liveTodoStream"], json!(true));
+    assert_eq!(codex_caps["liveSubagentStream"], json!(true));
+    assert_eq!(agy_caps["liveTodoStream"], json!(false));
+    assert_eq!(agy_caps["liveSubagentStream"], json!(false));
+
+    let discovery_data = root.join("discovery-data");
+    fs::create_dir_all(&discovery_data).expect("discovery data dir");
+    let discovery_cache = ModelDiscoveryCache::new_with_env(
+        Some(&discovery_data),
+        Some(fake_home),
+        Some(fake_bin.display().to_string()),
+    );
+    let runner_providers = discovery_cache.snapshot_providers(&discovery_data, &[]);
+    let find_runner_provider = |id: &str| {
+        runner_providers
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap_or_else(|| panic!("missing runner provider {id}"))
+    };
+    for (id, expected_stream) in [("claude", true), ("codex", true), ("agy", false)] {
+        let caps = &find_runner_provider(id)["capabilities"];
+        assert_eq!(
+            caps["subagents"],
+            json!(false),
+            "{id} must preserve existing subagents tool flag"
+        );
+        assert_eq!(caps["liveTodoStream"], json!(expected_stream));
+        assert_eq!(caps["liveSubagentStream"], json!(expected_stream));
+    }
+
+    let (st_claude, created_claude) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "text": "Simple answer without todos or subagents",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await
+    .expect("create claude zero session");
+    assert_eq!(st_claude, StatusCode::CREATED);
+    let claude_sid = created_claude["sessionId"].as_str().expect("claude sid");
+    let claude_snap = wait_for_session_idle(port, claude_sid).await;
+    let claude_items = claude_snap["items"].as_array().expect("claude items");
+    let claude_todo_count = claude_items
+        .iter()
+        .filter(|e| e["item"]["kind"] == "todo_list")
+        .count();
+    let claude_subagent_count = claude_items
+        .iter()
+        .filter(|e| e["item"]["kind"] == "subagent")
+        .count();
+    assert_eq!(claude_todo_count, 0);
+    assert_eq!(claude_subagent_count, 0);
+
+    let fake_codex_empty = root.join("fake-codex-explicit-empty");
+    let codex_empty_script = "#!/bin/sh\n\
+printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"codex-ext-empty\"}'\n\
+printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"todo-ext-empty\",\"type\":\"todo_list\",\"items\":[]}}'\n\
+printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":8,\"output_tokens\":4}}'\n";
+    write_executable(&fake_codex_empty, codex_empty_script);
+    srv.set_test_provider_bin(Some(fake_codex_empty));
+
+    let (st_codex, created_codex) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "codex",
+            "text": "Explicit empty todo list",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await
+    .expect("create codex empty session");
+    assert_eq!(st_codex, StatusCode::CREATED);
+    let codex_sid = created_codex["sessionId"].as_str().expect("codex sid");
+    let codex_snap = wait_for_session_idle(port, codex_sid).await;
+    let codex_items = codex_snap["items"].as_array().expect("codex items");
+    let codex_todos: Vec<&Value> = codex_items
+        .iter()
+        .filter(|e| e["item"]["kind"] == "todo_list")
+        .collect();
+    assert_eq!(codex_todos.len(), 1);
+    assert!(
+        codex_todos[0]["item"]["todos"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let classify_todo = |caps: &Value, session_items: &[Value]| -> &'static str {
+        if caps["liveTodoStream"].as_bool() != Some(true) {
+            return "unsupported";
+        }
+        let todos: Vec<&Value> = session_items
+            .iter()
+            .filter(|e| e["item"]["kind"] == "todo_list")
+            .collect();
+        if todos.is_empty() {
+            "supported_zero_observed"
+        } else if todos
+            .last()
+            .and_then(|e| e["item"]["todos"].as_array())
+            .is_some_and(|arr| arr.is_empty())
+        {
+            "supported_explicit_empty"
+        } else {
+            "supported_observed"
+        }
+    };
+    assert_eq!(classify_todo(agy_caps, &[]), "unsupported");
+    assert_eq!(
+        classify_todo(claude_caps, claude_items),
+        "supported_zero_observed"
+    );
+    assert_eq!(
+        classify_todo(codex_caps, codex_items),
+        "supported_explicit_empty"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_cross_turn_child_wait_completes_original_item_without_duplicate_card() {
+    let root = unique_temp_dir("c51-codex-cross-turn-child");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+
+    let fake_codex_turn1 = root.join("fake-codex-turn1");
+    let turn1_script = "#!/bin/sh\n\
+printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"codex-ct-root\"}'\n\
+printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"spawn-ct\",\"type\":\"collab_agent_tool_call\",\"tool\":\"spawn_agent\",\"status\":\"completed\",\"agent_type\":\"explorer\",\"description\":\"Cross-turn worker\",\"receiver_thread_ids\":[\"codex-ct-child\"],\"agents_states\":{\"codex-ct-child\":{\"status\":\"running\"}}}}'\n\
+printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"msg-ct-1\",\"type\":\"agent_message\",\"text\":\"Spawned background worker.\"}}'\n\
+printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}'\n";
+    write_executable(&fake_codex_turn1, turn1_script);
+
+    let fake_codex_turn2 = root.join("fake-codex-turn2");
+    let turn2_script = "#!/bin/sh\n\
+printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"codex-ct-root\"}'\n\
+printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"wait-ct\",\"type\":\"collab_agent_tool_call\",\"tool\":\"wait\",\"status\":\"completed\",\"receiver_thread_ids\":[\"codex-ct-child\"],\"agents_states\":{\"codex-ct-child\":{\"status\":\"completed\",\"message\":\"Cross-turn worker finished cleanly\",\"stats\":{\"total_tokens\":320,\"tool_uses\":4,\"duration_ms\":910}}}}}'\n\
+printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"msg-ct-2\",\"type\":\"agent_message\",\"text\":\"Worker completed.\"}}'\n\
+printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":6}}'\n";
+    write_executable(&fake_codex_turn2, turn2_script);
+
+    let srv = spawn_test_server(&root, fake_codex_turn1).await;
+    let port = srv.port();
+
+    let (st1, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "codex",
+            "text": "Spawn child that outlives turn 1",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await
+    .expect("create codex cross-turn session");
+    assert_eq!(st1, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    let snap1 = wait_for_session_idle(port, &sid).await;
+    let subagents1: Vec<&Value> = snap1["items"]
+        .as_array()
+        .expect("items1")
+        .iter()
+        .filter(|e| e["item"]["kind"] == "subagent")
+        .collect();
+    assert_eq!(subagents1.len(), 1);
+    let orig_item_id = subagents1[0]["item"]["id"]
+        .as_str()
+        .expect("orig item id")
+        .to_string();
+    let orig_turn_id = subagents1[0]["turnId"]
+        .as_str()
+        .expect("orig turn id")
+        .to_string();
+    assert_eq!(subagents1[0]["item"]["status"], "in_progress");
+    assert_eq!(subagents1[0]["item"]["childThreadId"], "codex-ct-child");
+    assert_eq!(subagents1[0]["item"]["agentType"], "explorer");
+    assert_eq!(subagents1[0]["item"]["description"], "Cross-turn worker");
+
+    srv.set_test_provider_bin(Some(fake_codex_turn2));
+    let (st2, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Wait for background worker" })),
+    )
+    .await
+    .expect("send turn 2");
+    assert!(st2.is_success(), "turn 2 message failed: {st2}");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let snap2 = loop {
+        let (_, snap) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/snapshot"),
+            None,
+        )
+        .await
+        .expect("snap2");
+        if snap["session"]["status"] == "idle"
+            && snap["turns"].as_array().is_some_and(|t| t.len() >= 2)
+        {
+            break snap;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "turn 2 did not finish: {snap}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    let subagents2: Vec<&Value> = snap2["items"]
+        .as_array()
+        .expect("items2")
+        .iter()
+        .filter(|e| e["item"]["kind"] == "subagent")
+        .collect();
+    assert_eq!(
+        subagents2.len(),
+        1,
+        "cross-turn child completion must update original item without creating a duplicate card: {subagents2:?}"
+    );
+    assert_eq!(subagents2[0]["item"]["id"], orig_item_id);
+    assert_eq!(subagents2[0]["turnId"], orig_turn_id);
+    assert_eq!(subagents2[0]["item"]["status"], "completed");
+    assert_eq!(subagents2[0]["item"]["agentType"], "explorer");
+    assert_eq!(subagents2[0]["item"]["description"], "Cross-turn worker");
+    assert_eq!(
+        subagents2[0]["item"]["summary"],
+        "Cross-turn worker finished cleanly"
+    );
+    assert_eq!(subagents2[0]["item"]["stats"]["totalTokens"], 320);
+
+    let child_threads: Vec<&Value> = snap2["threads"]
+        .as_array()
+        .expect("threads2")
+        .iter()
+        .filter(|t| t["id"] == "codex-ct-child")
+        .collect();
+    assert_eq!(child_threads.len(), 1);
+    assert_eq!(child_threads[0]["parentItemId"], orig_item_id);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

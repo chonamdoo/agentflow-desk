@@ -25,7 +25,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         let status = q.get("status").cloned();
         let include_archived = q.get("archived").is_some_and(|v| v == "true");
         let res = run_db(ctx.db, move |db| {
-            db.list_sessions(
+            db.list_visible_sessions(
                 project_id.as_deref(),
                 role.as_deref(),
                 status.as_deref(),
@@ -64,6 +64,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         None => {
             let res = run_db(ctx.db, move |db| {
                 let session = db.get_session(&id)?;
+                session.validate_wire_role()?;
                 let threads = db.list_threads(&id)?;
                 let turns = db.list_turns(&id)?;
                 let items = db.list_items(&id)?;
@@ -86,8 +87,39 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         }
         Some("snapshot") => {
             let q = parse_query_map(ctx.raw_query);
-            let turns_limit = q.get("turns").and_then(|v| v.parse::<usize>().ok());
-            let res = run_db(ctx.db, move |db| db.session_snapshot(&id, turns_limit)).await;
+            let res = run_db(ctx.db, move |db| {
+                let invalid = || DbError::InvalidInput {
+                    code: "invalid_query",
+                    message: "Invalid transcript window".into(),
+                };
+                let limit = q
+                    .get("turns")
+                    .map(|v| v.parse::<usize>())
+                    .transpose()
+                    .map_err(|_| invalid())?;
+                let count = match q
+                    .get("countEarlier")
+                    .map(|v| v.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    None | Some("true" | "1" | "yes" | "on" | "y" | "enabled") => true,
+                    Some("false" | "0" | "no" | "off" | "n" | "disabled") => false,
+                    _ => return Err(invalid()),
+                };
+                if limit.is_none() && (q.contains_key("before") || q.contains_key("item")) {
+                    return Err(invalid());
+                }
+                db.session_snapshot(
+                    &id,
+                    limit.map(|turns| af_desk_db::read::SnapshotQuery {
+                        turns,
+                        before: q.get("before").map(String::as_str),
+                        item: q.get("item").map(String::as_str),
+                        count_earlier: count,
+                    }),
+                )
+            })
+            .await;
             Some(match res {
                 Ok(snap) => json_response_opts(StatusCode::OK, &snap, ctx.csp_host, ctx.skip_csp),
                 Err(err) => db_error_response(err, ctx),
@@ -95,7 +127,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         }
         Some("queue") => {
             let res = run_db(ctx.db, move |db| {
-                let _ = db.get_session(&id)?;
+                db.get_session(&id)?.validate_wire_role()?;
                 db.list_queued_messages(&id)
             })
             .await;
@@ -112,6 +144,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         Some("export") => {
             let res = run_db(ctx.db, move |db| {
                 let session = db.get_session(&id)?;
+                session.validate_wire_role()?;
                 let threads = db.list_threads(&id)?;
                 let turns = db.list_turns(&id)?;
                 let items = db.list_items(&id)?;
@@ -130,7 +163,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             })
         }
         Some("commands") => {
-            let res = run_db(ctx.db, move |db| db.get_session(&id)).await;
+            let res = run_db(ctx.db, move |db| {
+                let session = db.get_session(&id)?;
+                session.validate_wire_role()?;
+                Ok(session)
+            })
+            .await;
             let session = match res {
                 Ok(s) => s,
                 Err(err) => return Some(db_error_response(err, ctx)),
@@ -178,7 +216,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             ))
         }
         Some("files") => {
-            let res = run_db(ctx.db, move |db| db.get_session(&id)).await;
+            let res = run_db(ctx.db, move |db| {
+                let session = db.get_session(&id)?;
+                session.validate_wire_role()?;
+                Ok(session)
+            })
+            .await;
             let session = match res {
                 Ok(s) => s,
                 Err(err) => return Some(db_error_response(err, ctx)),
@@ -223,7 +266,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     ctx.skip_csp,
                 ));
             };
-            let res = run_db(ctx.db, move |db| db.get_session(&id)).await;
+            let res = run_db(ctx.db, move |db| {
+                let session = db.get_session(&id)?;
+                session.validate_wire_role()?;
+                Ok(session)
+            })
+            .await;
             let session = match res {
                 Ok(s) => s,
                 Err(err) => return Some(db_error_response(err, ctx)),
@@ -279,6 +327,7 @@ async fn handle_nested_thread_or_item(
         let sid = session_id.to_string();
         let tid = thread_id.to_string();
         let res = run_db(ctx.db, move |db| {
+            db.get_session(&sid)?.validate_wire_role()?;
             db.list_thread_items(&sid, &tid, limit, offset)
         })
         .await;
@@ -296,6 +345,7 @@ async fn handle_nested_thread_or_item(
         let sid = session_id.to_string();
         let iid = item_id.to_string();
         let res = run_db(ctx.db, move |db| {
+            db.get_session(&sid)?.validate_wire_role()?;
             let record = db.get_item(&sid, &iid)?;
             let kind = record
                 .item

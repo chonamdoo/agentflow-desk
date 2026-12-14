@@ -42,6 +42,10 @@ sealed interface AppDestination : NavKey {
 
     @Immutable
     @Serializable
+    data object AppUpdates : AppDestination
+
+    @Immutable
+    @Serializable
     data object Scope : AppDestination
 
     @Immutable

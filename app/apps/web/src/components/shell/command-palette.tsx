@@ -25,7 +25,7 @@ import {
   TextSearch,
   Workflow,
 } from "lucide-react";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Hotkey } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { useSettings } from "@/components/settings/settings-ui";
@@ -178,14 +178,29 @@ function ReviewCurrentSession({ session, close }: { session: Session; close: () 
   );
 }
 
+function isFocusableReturnTarget(el: HTMLElement | null): el is HTMLElement {
+  if (!el?.isConnected) return false;
+  if (el === document.body || el === document.documentElement) return false;
+  if ("disabled" in el && (el as HTMLButtonElement).disabled) return false;
+  if (el.getAttribute("aria-disabled") === "true") return false;
+  if (el.closest("[inert], [aria-hidden='true']")) return false;
+  return true;
+}
+
 /** Ctrl K: jump to any session or project, find what was said in a transcript, or run an action. */
 export function CommandPalette() {
   const open = useUiStore((s) => s.paletteOpen);
   const setOpen = useUiStore((s) => s.setPaletteOpen);
+  const clearPaletteReturnFocus = useUiStore((s) => s.clearPaletteReturnFocus);
+  const skipReturnFocusRef = useRef(false);
   const [search, setSearch] = useState("");
   // Each opening starts from an empty search.
   useEffect(() => {
-    if (!open) setSearch("");
+    if (open) {
+      skipReturnFocusRef.current = false;
+    } else {
+      setSearch("");
+    }
   }, [open]);
   const { data } = useSnapshot();
   const utilityModelAvailable = isCapabilityAvailable(data?.capabilities, "settings.utility_model");
@@ -203,9 +218,24 @@ export function CommandPalette() {
   const current = sessionId ? data?.sessions.find((s) => s.id === sessionId) : undefined;
   const automationSource = current && canMakeAutomation(current) ? current : undefined;
 
-  const run = (fn: () => void) => () => {
+  const closeForAction = () => {
+    skipReturnFocusRef.current = true;
     setOpen(false);
+  };
+  const run = (fn: () => void) => () => {
+    closeForAction();
     fn();
+  };
+  const handleCloseAutoFocus = (event: Event) => {
+    const skip = skipReturnFocusRef.current;
+    skipReturnFocusRef.current = false;
+    const target = useUiStore.getState().paletteReturnFocus;
+    clearPaletteReturnFocus();
+    if (skip) return;
+    if (isFocusableReturnTarget(target)) {
+      event.preventDefault();
+      target.focus({ preventScroll: true });
+    }
   };
   const switchLanguage = () => {
     const next: UiLanguage = lang === "en" ? "ko" : "en";
@@ -221,7 +251,8 @@ export function CommandPalette() {
   return (
     <CommandDialog
       open={open}
-      onOpenChange={setOpen}
+      onOpenChange={(nextOpen) => setOpen(nextOpen)}
+      onCloseAutoFocus={handleCloseAutoFocus}
       title={t("palette.title")}
       className="border-[var(--line-2,var(--border))] bg-[var(--s1,var(--popover))] shadow-[var(--lift-3,0_22px_54px_-16px_oklch(0_0_0/68%)),inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%))] sm:max-w-xl"
     >
@@ -332,12 +363,12 @@ export function CommandPalette() {
                 />
               ))}
           </CommandGroup>
-          <PaletteTranscripts search={search} close={() => setOpen(false)} />
+          <PaletteTranscripts search={search} close={closeForAction} />
           <CommandSeparator />
           <CommandGroup heading={t("palette.groupActions")}>
-            {current && <ForkCurrentSession session={current} close={() => setOpen(false)} />}
-            {current && <HandoffCurrentSession session={current} close={() => setOpen(false)} />}
-            {current && <ReviewCurrentSession session={current} close={() => setOpen(false)} />}
+            {current && <ForkCurrentSession session={current} close={closeForAction} />}
+            {current && <HandoffCurrentSession session={current} close={closeForAction} />}
+            {current && <ReviewCurrentSession session={current} close={closeForAction} />}
             {automationSource?.projectId && (
               <Row
                 icon={<Workflow />}

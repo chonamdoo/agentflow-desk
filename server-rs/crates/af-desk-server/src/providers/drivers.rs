@@ -29,6 +29,9 @@ use crate::providers::codex::{
     codex_object_has_assistant_message, ingest_codex_value, is_codex_archived_thread_error,
     matches_codex_session_not_found_signature, parse_codex_output, unarchive_codex_thread,
 };
+use crate::providers::live_progress::{
+    LiveProgressParser, NormalizedProgressEvent, NormalizedTodoEntry,
+};
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, ClaudeControlStdioSpec, ProcessSpec,
     ProviderError, StartupTimeout, StreamDialect, SupportedProvider, TurnExecutionEvidence,
@@ -180,12 +183,19 @@ fn cap_stream_terminal_text(text: &str, cap: usize) -> String {
 
 pub(crate) type ActivityLabelSink = Arc<std::sync::Mutex<Option<String>>>;
 
+pub(crate) type LaunchGateFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<tokio::process::Child, CliTurnError>> + Send + 'a>,
+>;
+
+pub(crate) type LaunchGate<'a> = dyn Fn(Command) -> LaunchGateFuture<'a> + Send + Sync + 'a;
+
 pub(crate) struct TurnHandles<'a> {
     pub provider_label: &'a str,
     pub heartbeat_interval: Duration,
     pub usage_sink: Option<UsageSnapshotSink>,
     pub file_sink: Option<FileEvidenceSink>,
     pub activity_sink: Option<ActivityLabelSink>,
+    pub launch_gate: Option<&'a LaunchGate<'a>>,
     pub cancel_rx: Option<oneshot::Receiver<()>>,
 }
 
@@ -435,10 +445,17 @@ where
         .await
 }
 
+#[derive(Clone)]
+pub(crate) struct LiveProgressStreamConfig {
+    pub(crate) tx: tokio::sync::mpsc::UnboundedSender<NormalizedProgressEvent>,
+    pub(crate) initial_todos: Vec<NormalizedTodoEntry>,
+}
+
 pub(crate) struct OneShotControlOptions<'a> {
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
     pub(crate) interactive_control: Option<&'a ClaudeControlStdioSpec>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
+    pub(crate) live_progress: Option<LiveProgressStreamConfig>,
 }
 
 fn extract_codex_resume_token(args: &[String]) -> Option<&str> {
@@ -458,6 +475,30 @@ pub(crate) async fn run_turn_with_evidence_and_approval<F>(
     handles: TurnHandles<'_>,
     evidence_sink: Option<TurnExecutionEvidenceSink>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
+    on_progress: F,
+) -> Result<ProviderCliOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
+    run_turn_with_live_progress(
+        cli,
+        transport,
+        handles,
+        evidence_sink,
+        tool_approval,
+        None,
+        on_progress,
+    )
+    .await
+}
+
+pub(crate) async fn run_turn_with_live_progress<F>(
+    cli: &ProviderCli,
+    transport: &TurnTransport,
+    handles: TurnHandles<'_>,
+    evidence_sink: Option<TurnExecutionEvidenceSink>,
+    tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
+    live_progress: Option<LiveProgressStreamConfig>,
     mut on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
@@ -475,8 +516,10 @@ where
             let retry_usage = handles.usage_sink.clone();
             let retry_file = handles.file_sink.clone();
             let retry_activity = handles.activity_sink.clone();
+            let launch_gate = handles.launch_gate;
             let retry_evidence = evidence_sink.clone();
             let retry_approval = tool_approval.clone();
+            let retry_live_progress = live_progress.clone();
             let first = run_one_shot_with_evidence_and_approval(
                 cli,
                 spawn,
@@ -487,6 +530,7 @@ where
                     evidence_sink: evidence_sink.clone(),
                     interactive_control: interactive_control.as_ref(),
                     tool_approval,
+                    live_progress,
                 },
                 &mut on_progress,
             )
@@ -516,6 +560,7 @@ where
                         usage_sink: retry_usage,
                         file_sink: retry_file,
                         activity_sink: retry_activity,
+                        launch_gate,
                         cancel_rx: None,
                     };
                     let retried = run_one_shot_with_evidence_and_approval(
@@ -528,6 +573,7 @@ where
                             evidence_sink: retry_evidence,
                             interactive_control: interactive_control.as_ref(),
                             tool_approval: retry_approval,
+                            live_progress: retry_live_progress,
                         },
                         &mut on_progress,
                     )
@@ -549,6 +595,7 @@ where
                     file_sink: handles.file_sink,
                     evidence_sink,
                     cancel_rx: handles.cancel_rx,
+                    launch_gate: handles.launch_gate,
                     tool_approval,
                     sandbox_host: Some(&cli.sandbox_host),
                     clear_inherited_env: cli.clear_inherited_env,
@@ -616,6 +663,7 @@ where
             evidence_sink,
             interactive_control: None,
             tool_approval: None,
+            live_progress: None,
         },
         on_progress,
     )
@@ -635,16 +683,20 @@ where
     F: FnMut(CliProgressSignal),
 {
     let evidence_sink = control.evidence_sink.take();
+    let live_progress_tx = control.live_progress.take().map(|cfg| cfg.tx);
     let mut cmd = cli.command_from_spec(spawn);
     if control.interactive_control.is_some() {
         cmd.stdin(Stdio::piped());
     }
-    let mut child = cmd.spawn().map_err(|err| {
-        CliTurnError::new(
-            "cli_spawn_failed",
-            format!("Failed to start {}: {err}", cli.binary.display()),
-        )
-    })?;
+    let mut child = match handles.launch_gate {
+        Some(launch) => launch(cmd).await?,
+        None => cmd.spawn().map_err(|err| {
+            CliTurnError::new(
+                "cli_spawn_failed",
+                format!("Failed to start {}: {err}", cli.binary.display()),
+            )
+        })?,
+    };
     if let Some(sink) = &evidence_sink {
         let mut guard = sink.lock().unwrap_or_else(|err| err.into_inner());
         guard.prompt_dispatched = true;
@@ -665,6 +717,7 @@ where
     tracker.file_sink = handles.file_sink.clone();
     tracker.activity_sink = handles.activity_sink.clone();
     tracker.evidence_sink = evidence_sink;
+    tracker.live_progress_tx = live_progress_tx;
     enum CollectRaceOutcome {
         Cancelled,
         Collected(
@@ -835,6 +888,7 @@ where
             evidence_sink,
             interactive_control: None,
             tool_approval: None,
+            live_progress: None,
         },
         on_progress,
     )
@@ -860,7 +914,12 @@ where
             .unwrap_or_else(|e| e.into_inner())
             .resume_requested
     });
-    let tracker = StreamingUsageTracker::new(dialect, None);
+    let initial_todos = control
+        .live_progress
+        .as_ref()
+        .map(|cfg| cfg.initial_todos.clone())
+        .unwrap_or_default();
+    let tracker = StreamingUsageTracker::new_with_initial_todos(dialect, None, initial_todos);
     let OneShotProcessOutput {
         status,
         stdout,
@@ -1227,8 +1286,17 @@ fn observe_codex_value_evidence(val: &Value, evidence: &mut TurnExecutionEvidenc
                     }
                 }
                 Some(
-                    "command_execution" | "file_change" | "web_search" | "mcp_tool_call"
-                    | "tool_call" | "function_call" | "custom_tool_call",
+                    "command_execution"
+                    | "file_change"
+                    | "web_search"
+                    | "mcp_tool_call"
+                    | "tool_call"
+                    | "function_call"
+                    | "custom_tool_call"
+                    | "collab_agent_tool_call"
+                    | "collabAgentToolCall"
+                    | "subagent"
+                    | "sub_agent",
                 ) => {
                     evidence.tool_use_count = evidence.tool_use_count.saturating_add(1);
                 }
@@ -1820,13 +1888,29 @@ pub(crate) struct StreamingUsageTracker {
     pub(crate) file_sink: Option<FileEvidenceSink>,
     pub(crate) activity_sink: Option<ActivityLabelSink>,
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
+    pub(crate) live_progress_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<NormalizedProgressEvent>>,
+    live_progress_parser: Option<LiveProgressParser>,
     last_activity_label: Option<String>,
     activity_dirty: bool,
 }
 
 impl StreamingUsageTracker {
     pub(crate) fn new(dialect: StreamDialect, sink: Option<UsageSnapshotSink>) -> Self {
-        Self::with_ingestor(Box::new(OfficialStreamIngestor::new(dialect)), sink)
+        Self::new_with_initial_todos(dialect, sink, Vec::new())
+    }
+
+    pub(crate) fn new_with_initial_todos(
+        dialect: StreamDialect,
+        sink: Option<UsageSnapshotSink>,
+        initial_todos: Vec<NormalizedTodoEntry>,
+    ) -> Self {
+        let mut tracker = Self::with_ingestor(Box::new(OfficialStreamIngestor::new(dialect)), sink);
+        tracker.live_progress_parser = Some(LiveProgressParser::new_with_initial_todos(
+            dialect,
+            initial_todos,
+        ));
+        tracker
     }
 
     pub(crate) fn with_ingestor(
@@ -1845,6 +1929,8 @@ impl StreamingUsageTracker {
             file_sink: None,
             activity_sink: None,
             evidence_sink: None,
+            live_progress_tx: None,
+            live_progress_parser: None,
             last_activity_label: None,
             activity_dirty: false,
         }
@@ -1979,6 +2065,7 @@ impl StreamingUsageTracker {
         self.observe_file_record(&value);
         self.observe_evidence_record(&value);
         self.observe_activity_record(&value);
+        self.observe_live_progress_record(&value);
         self.ingest_parsed_json(&value);
         self.sync_evidence_usage();
         self.observe_stream_terminal(&value);
@@ -2034,6 +2121,18 @@ impl StreamingUsageTracker {
             && let Ok(mut guard) = sink.lock()
         {
             *guard = Some(label);
+        }
+    }
+
+    fn observe_live_progress_record(&mut self, value: &Value) {
+        let Some(tx) = self.live_progress_tx.as_ref() else {
+            return;
+        };
+        let Some(parser) = self.live_progress_parser.as_mut() else {
+            return;
+        };
+        for event in parser.observe_value(value) {
+            let _ = tx.send(event);
         }
     }
 
@@ -2702,6 +2801,7 @@ where
             evidence_sink: None,
             interactive_control: None,
             tool_approval: None,
+            live_progress: None,
         },
         on_progress,
     )
@@ -3063,6 +3163,9 @@ fn codex_item_activity_label(item: &serde_json::Map<String, Value>) -> Option<St
         Some("reasoning") => Some("생각 중…".to_string()),
         Some("todo_list") => Some("할 일 정리 중…".to_string()),
         Some("plan") => Some("계획 정리 중…".to_string()),
+        Some("collab_agent_tool_call" | "collabAgentToolCall" | "subagent" | "sub_agent") => {
+            Some("하위 작업 실행 중…".to_string())
+        }
         Some("agent_message" | "assistant_message") => Some("답변 작성 중…".to_string()),
         _ => None,
     }
@@ -3183,6 +3286,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             Some(Arc::clone(&evidence_sink)),
@@ -3412,6 +3516,7 @@ done
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             |_| {},

@@ -15,14 +15,18 @@ import { router } from "@/router";
 import { applyLocale, useLocaleStore } from "@/stores/locale";
 import { applyTheme, useThemeStore } from "@/stores/theme";
 import "./index.css";
+import "./touch-targets.css";
 
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
       staleTime: 10_000,
       refetchOnWindowFocus: false,
-      // Client errors (missing route, bad request, no checkpoints yet) won't fix themselves.
       retry: shouldRetryQuery,
+    },
+    mutations: {
+      networkMode: "always",
+      retry: false,
     },
   },
 });

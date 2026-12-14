@@ -83,6 +83,13 @@ describe("speakerName", () => {
     expect(speakerName({ role: "agent", title: "Improve FAQ" }, "codeden-website")).toBe(
       "codeden-website, Improve FAQ",
     );
+    expect(speakerName({ role: "worker", title: "Hourly Audit" }, "codeden-website")).toBe(
+      "codeden-website, Hourly Audit",
+    );
+    expect(speakerName({ role: "worker", title: null }, "codeden-website")).toBe(
+      "codeden-website, Worker",
+    );
+    expect(speakerName({ role: "worker", title: null }, null)).toBe("Worker");
   });
 
   it("copes with missing projects and titles", () => {

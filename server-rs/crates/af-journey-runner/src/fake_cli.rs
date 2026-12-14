@@ -1770,8 +1770,17 @@ pub fn run_fake_af_main(args: &[String]) -> i32 {
                 Ok(0)
             }
             "status" => {
+                if cli.iter().any(|a| a == "--watch") {
+                    return Ok(0);
+                }
                 if cli.iter().any(|a| a == "--all") {
-                    println!(r#"{{"schema":"af-board/1","projects":[],"global":{{}}}}"#);
+                    let all_board = dir.join("af-all-board.json");
+                    if all_board.is_file() {
+                        let raw = fs::read_to_string(&all_board).map_err(s)?;
+                        println!("{}", raw.trim());
+                    } else {
+                        println!(r#"{{"schema":"af-board/1","projects":[],"global":{{}}}}"#);
+                    }
                 } else if cli.iter().any(|a| a == "--summary") {
                     let run_id = fval(cli, "--run").unwrap_or_default();
                     let board = read_af_board_state(&dir)?;

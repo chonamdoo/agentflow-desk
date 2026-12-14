@@ -74,14 +74,27 @@ export function startHostHeartbeat(
   const now = opts.now ?? Date.now;
   let stopped = false;
   let inFlight = false;
+  let pendingReconnectProbe = false;
 
   const tick = async () => {
-    if (stopped || inFlight) return;
+    if (stopped) return;
+    if (inFlight) {
+      if (useConnectionStore.getState().disconnected) {
+        pendingReconnectProbe = true;
+      }
+      return;
+    }
     inFlight = true;
     try {
       await probeHostHealth(client, queryClient, { timeoutMs, missThreshold, now });
     } finally {
       inFlight = false;
+      if (pendingReconnectProbe && !stopped && useConnectionStore.getState().disconnected) {
+        pendingReconnectProbe = false;
+        void tick();
+      } else {
+        pendingReconnectProbe = false;
+      }
     }
   };
 
@@ -91,15 +104,31 @@ export function startHostHeartbeat(
 
   let prevSocketState: "connecting" | "open" | "closed" | null = null;
   const offSocket = client.onConnectionChange((state) => {
-    if (prevSocketState === "open" && state === "closed" && !stopped) {
-      void tick();
+    if (!stopped) {
+      if (prevSocketState === "open" && state === "closed") {
+        void tick();
+      } else if (state === "open" && useConnectionStore.getState().disconnected) {
+        void tick();
+      }
     }
     prevSocketState = state;
   });
+
+  const onOnline = () => {
+    if (!stopped && useConnectionStore.getState().disconnected) {
+      void tick();
+    }
+  };
+  if (typeof window !== "undefined") {
+    window.addEventListener("online", onOnline);
+  }
 
   return () => {
     stopped = true;
     clearInterval(timer);
     offSocket();
+    if (typeof window !== "undefined") {
+      window.removeEventListener("online", onOnline);
+    }
   };
 }

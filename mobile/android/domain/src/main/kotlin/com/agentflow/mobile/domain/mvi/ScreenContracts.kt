@@ -114,6 +114,7 @@ data class BriefingUiState(
     val pendingPrompt: String? = null,
     val resultMessage: String? = null,
     val resultIsError: Boolean = false,
+    val connectionLost: Boolean = false,
     val messages: List<HomeChatMessage> = emptyList(),
 )
 
@@ -167,6 +168,7 @@ object BriefingReducer {
             pendingPrompt = prompt,
             resultMessage = null,
             resultIsError = false,
+            connectionLost = false,
         )
     }
 
@@ -201,10 +203,11 @@ object BriefingReducer {
             messages = mapped,
             resultMessage = if (state.resultIsError) null else state.resultMessage,
             resultIsError = false,
+            connectionLost = false,
         )
     }
 
-    fun failed(state: BriefingUiState, message: String) =
+    fun failed(state: BriefingUiState, message: String, connectionLost: Boolean = false) =
         state.copy(
             isSending = false,
             isLoading = false,
@@ -212,6 +215,7 @@ object BriefingReducer {
             pendingPrompt = null,
             resultMessage = message,
             resultIsError = true,
+            connectionLost = connectionLost,
         )
 }
 

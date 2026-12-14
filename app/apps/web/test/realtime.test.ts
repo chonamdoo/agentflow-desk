@@ -63,6 +63,67 @@ it.each([false, true])("unarchives once across a rekey (recent session=%s)", asy
   expect(rekeyed.sessions).toMatchObject([{ id: session.id, projectId: toId, archivedAt: null }]);
 });
 describe("realtime runner status", () => {
+  it("keeps completed automation worker across duplicate, reversed, gap, and archive events", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient();
+    const agent = snapshot.sessions.find((session) => session.role === "agent");
+    if (!agent) throw new Error("Missing agent in mock snapshot");
+    const worker = Session.parse({
+      ...agent,
+      id: "worker-1",
+      role: "worker",
+      status: "running",
+      archivedAt: null,
+    });
+    const created = {
+      seq: snapshot.seq + 1,
+      sessionId: worker.id,
+      ts: snapshot.generatedAt,
+      type: "session.created",
+      payload: { session: worker },
+    } as const;
+    const completed = {
+      ...created,
+      seq: snapshot.seq + 2,
+      type: "session.updated",
+      payload: { session: { ...worker, status: "completed" } },
+    } as const;
+    const current = () => queryClient.getQueryData<Snapshot>(snapshotKey);
+    const subscribe = vi.spyOn(client, "subscribe");
+    stop = startRealtime(client, queryClient);
+    await expect.poll(() => subscribe.mock.calls.length).toBe(1);
+    push({ type: "events", events: [created, completed, completed, created] });
+    expect(current()?.sessions.filter((session) => session.id === worker.id)).toEqual([
+      expect.objectContaining({ role: "worker", status: "completed" }),
+    ]);
+    const refreshed = {
+      ...snapshot,
+      seq: completed.seq + 1,
+      sessions: [...snapshot.sessions, completed.payload.session],
+    };
+    client.getSnapshot = async () => refreshed;
+    push({ type: "resync", reason: "gap", seq: refreshed.seq });
+    await expect.poll(() => subscribe.mock.calls.length).toBe(2);
+    expect(subscribe.mock.calls[1]?.[0]).toBe(refreshed.seq);
+    push({ type: "events", events: [completed, created] });
+    expect(current()?.sessions).toEqual(refreshed.sessions);
+    expect(current()?.roleSessions).toEqual(snapshot.roleSessions);
+
+    const beforeCount = worker.projectId
+      ? (current()?.archivedSessionCounts[worker.projectId] ?? 0)
+      : 0;
+    const archived = {
+      ...created,
+      seq: refreshed.seq + 1,
+      type: "session.updated",
+      payload: { session: { ...worker, status: "archived", archivedAt: snapshot.generatedAt } },
+    } as const;
+    push({ type: "events", events: [archived] });
+    if (worker.projectId) {
+      expect(current()?.archivedSessionCounts[worker.projectId]).toBe(beforeCount + 1);
+    }
+  });
+
   it("applies a live runner update to the snapshot the pickers read", async () => {
     const { snapshot, client, push } = await liveClient();
     const queryClient = new QueryClient();

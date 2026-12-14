@@ -41,7 +41,7 @@ async fn preflight_resolves_target_permissions_before_checking_write_paths_and_h
         .request(
             Method::POST,
             "/api/sessions",
-            Some(json!({"provider":"codex","role":"explorer"})),
+            Some(json!({"provider":"codex","role":"pm"})),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{parent}");

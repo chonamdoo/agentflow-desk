@@ -24,11 +24,12 @@ export type TimelineRow =
   | { key: string; type: "work"; turnId: string; entries: WorkStep[]; live: boolean }
   /** A hook run that failed or blocked, on a row of its own so it stands out. */
   | { key: string; type: "hook"; item: HookRun }
-  | { key: string; type: "card"; item: Item }
+  | { key: string; type: "card"; item: Item; retryTurnId?: string | null }
   | {
       key: string;
       type: "turn-end";
       turn: TurnState;
+      hasAuthCard?: boolean;
       filesChanged: number;
       durationMs: number | null;
       /** The thread's latest turn (forking from it copies the whole conversation, §9). */
@@ -84,6 +85,7 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
     group = null;
   };
 
+  let authTurn: string | null = null;
   const lastTurnRows = (turnId: string | null) => {
     if (!turnId) return;
     const turn = state.turns[turnId];
@@ -100,6 +102,7 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
       key: `end:${turnId}`,
       type: "turn-end",
       turn,
+      ...(authTurn === turnId ? { hasAuthCard: true } : {}),
       filesChanged: filesByTurn.get(turnId)?.size ?? 0,
       durationMs: duration,
       latest: state.threads[threadId]?.turnIds.at(-1) === turnId,
@@ -156,6 +159,12 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
         streaming: item.status === "in_progress",
         ...(timestamp ? { timestamp } : {}),
       });
+    } else if (item.kind === "error" && item.error.code === "auth_required") {
+      if (authTurn === turnId) continue;
+      authTurn = turnId;
+      const latest =
+        state.rootThreadId === threadId && state.threads[threadId]?.turnIds.at(-1) === turnId;
+      rows.push({ key: item.id, type: "card", item, retryTurnId: latest ? turnId : null });
     } else if (CARD_KINDS.has(item.kind)) rows.push({ key: item.id, type: "card", item });
   }
   flush();
