@@ -956,3 +956,352 @@ fn entitlement_lifecycle_late_approval_and_parallel_retention_contract_roundtrip
         }
     );
 }
+
+#[test]
+fn parallel_round_aggregation_merge_gate_and_restart_contract_roundtrip() {
+    use af_protocol::review_policy::{
+        AutoMergeDecision, DEFAULT_ENTITLEMENT_MAX_AGE_MS, ExecutionMismatchReason,
+        MergeBlockReason, MergeGateEvaluationInput, NewReviewRunSessionInput, OpenReviewRoundInput,
+        QueueRoundSlotInput, ReviewCandidateBillingMode, ReviewEntitlementSnapshot,
+        ReviewEntitlementStatus, ReviewFinding, ReviewFindingSeverity, ReviewMergeGateDecision,
+        ReviewObservedExecution, ReviewPlanEligibility, ReviewRunSession, RoundNextAction,
+        SlotSubmissionOutcome, SubmitSlotResultInput,
+    };
+
+    let catalog = full_catalog();
+    let now = 1_765_000_000_000i64;
+    let sha_1 = "1111111111111111111111111111111111111111";
+    let tree_1 = "2222222222222222222222222222222222222222";
+    let sha_2 = "3333333333333333333333333333333333333333";
+    let tree_2 = "4444444444444444444444444444444444444444";
+
+    let policy = ReviewPolicy {
+        revision: Some("rev-rp4".to_string()),
+        parallel: true,
+        max_rounds: 2,
+        slots: vec![
+            ReviewSlot {
+                id: "slot-c".to_string(),
+                primary: ReviewCandidate {
+                    provider: "claude".to_string(),
+                    account_id: "acc-c1".to_string(),
+                    model: Some("claude-opus-5-5".to_string()),
+                    effort: Some("high".to_string()),
+                },
+                backups: vec![ReviewCandidate {
+                    provider: "claude".to_string(),
+                    account_id: "acc-c2".to_string(),
+                    model: Some("claude-opus-5-5".to_string()),
+                    effort: Some("high".to_string()),
+                }],
+            },
+            ReviewSlot {
+                id: "slot-x".to_string(),
+                primary: ReviewCandidate {
+                    provider: "codex".to_string(),
+                    account_id: "acc-x1".to_string(),
+                    model: Some("gpt-6-3-astra".to_string()),
+                    effort: Some("high".to_string()),
+                },
+                backups: vec![],
+            },
+        ],
+    };
+
+    let snap_c = ReviewEntitlementSnapshot {
+        provider: "claude".to_string(),
+        account_id: "acc-c1".to_string(),
+        owner_id: "owner-1".to_string(),
+        entitlement_epoch: 1,
+        billing_mode: ReviewCandidateBillingMode::Subscription,
+        status: ReviewEntitlementStatus::Active {
+            period_end_ms: Some(now + 86_400_000),
+            period_end_invalid: false,
+        },
+        plan_eligibility: ReviewPlanEligibility::Allowed,
+        observed_at_ms: Some(now),
+        stale: false,
+    };
+    let snap_x = ReviewEntitlementSnapshot {
+        provider: "codex".to_string(),
+        account_id: "acc-x1".to_string(),
+        owner_id: "owner-1".to_string(),
+        entitlement_epoch: 2,
+        billing_mode: ReviewCandidateBillingMode::Subscription,
+        status: ReviewEntitlementStatus::Active {
+            period_end_ms: Some(now + 86_400_000),
+            period_end_invalid: false,
+        },
+        plan_eligibility: ReviewPlanEligibility::Allowed,
+        observed_at_ms: Some(now),
+        stale: false,
+    };
+
+    let mut session = ReviewRunSession::new(&NewReviewRunSessionInput {
+        run_id: "run-rp4-contract",
+        owner_id: "owner-1",
+        policy: &policy,
+        catalog: &catalog,
+        floor: ReviewFloor::CrossProvider,
+        min_approvals: 2,
+    })
+    .expect("create session");
+    assert_eq!(session.effective_max_parallel, 2);
+
+    assert_eq!(
+        session
+            .open_round(&OpenReviewRoundInput {
+                round_id: "round-1",
+                target_sha: sha_1,
+                target_tree_hash: tree_1,
+                now_ms: now,
+            })
+            .expect("open round 1"),
+        1
+    );
+
+    let (_, spec_c) = session
+        .queue_slot_attempt(&QueueRoundSlotInput {
+            slot_id: "slot-c",
+            attempt_id: "c-1",
+            candidate: &policy.slots[0].primary,
+            expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+            snapshot: Some(&snap_c),
+            now_ms: now + 10,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        })
+        .expect("queue slot-c");
+    let spec_c = spec_c.expect("spec-c");
+    let (_, spec_x) = session
+        .queue_slot_attempt(&QueueRoundSlotInput {
+            slot_id: "slot-x",
+            attempt_id: "x-1",
+            candidate: &policy.slots[1].primary,
+            expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+            snapshot: Some(&snap_x),
+            now_ms: now + 10,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        })
+        .expect("queue slot-x");
+    let spec_x = spec_x.expect("spec-x");
+
+    session
+        .begin_slot_attempt_execution(
+            "slot-c",
+            "c-1",
+            Some(&snap_c),
+            now + 20,
+            DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        )
+        .expect("begin c-1");
+    session
+        .begin_slot_attempt_execution(
+            "slot-x",
+            "x-1",
+            Some(&snap_x),
+            now + 20,
+            DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        )
+        .expect("begin x-1");
+
+    let mismatch = session
+        .submit_slot_result(&SubmitSlotResultInput {
+            delivery_id: "del-bad-effort",
+            slot_id: "slot-x",
+            attempt_id: "x-1",
+            observed_execution: &ReviewObservedExecution {
+                provider: "codex".to_string(),
+                account_id: "acc-x1".to_string(),
+                model: Some("gpt-6-3-astra".to_string()),
+                model_resolved: None,
+                effort: Some("medium".to_string()),
+                worktree_key: spec_x.worktree_key.clone(),
+            },
+            catalog: Some(&catalog),
+            target_sha: sha_1,
+            target_tree_hash: tree_1,
+            outcome: SlotReviewOutcome::Approve,
+            findings: &[],
+            snapshot: Some(&snap_x),
+            now_ms: now + 30,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        })
+        .expect("submit mismatch");
+    assert_eq!(
+        mismatch,
+        SlotSubmissionOutcome::RejectedExecutionMismatch {
+            attempt_id: "x-1".to_string(),
+            reason: ExecutionMismatchReason::EffortMismatch,
+        }
+    );
+
+    let session_json = serde_json::to_string(&session).expect("serialize session");
+    let mut restored: ReviewRunSession =
+        serde_json::from_str(&session_json).expect("deserialize session");
+    assert_eq!(restored, session);
+    assert_eq!(restored.rounds_used(), 1);
+
+    assert_eq!(
+        restored
+            .open_round(&OpenReviewRoundInput {
+                round_id: "round-2",
+                target_sha: sha_2,
+                target_tree_hash: tree_2,
+                now_ms: now + 100,
+            })
+            .expect("open round 2"),
+        2
+    );
+
+    let (_, spec_c2) = restored
+        .queue_slot_attempt(&QueueRoundSlotInput {
+            slot_id: "slot-c",
+            attempt_id: "c-2",
+            candidate: &policy.slots[0].primary,
+            expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+            snapshot: Some(&snap_c),
+            now_ms: now + 110,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        })
+        .expect("queue c-2");
+    let spec_c2 = spec_c2.expect("spec c-2");
+    let (_, spec_x2) = restored
+        .queue_slot_attempt(&QueueRoundSlotInput {
+            slot_id: "slot-x",
+            attempt_id: "x-2",
+            candidate: &policy.slots[1].primary,
+            expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+            snapshot: Some(&snap_x),
+            now_ms: now + 110,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        })
+        .expect("queue x-2");
+    let spec_x2 = spec_x2.expect("spec x-2");
+
+    restored
+        .begin_slot_attempt_execution(
+            "slot-c",
+            "c-2",
+            Some(&snap_c),
+            now + 120,
+            DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        )
+        .expect("begin c-2");
+    restored
+        .begin_slot_attempt_execution(
+            "slot-x",
+            "x-2",
+            Some(&snap_x),
+            now + 120,
+            DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        )
+        .expect("begin x-2");
+
+    let shared_note = ReviewFinding {
+        finding_key: Some("merge-gate-note".to_string()),
+        file_path: "src/merge.rs".to_string(),
+        line: Some(15),
+        severity: ReviewFindingSeverity::Info,
+        summary: "Verified merge gate guard".to_string(),
+    };
+    restored
+        .submit_slot_result(&SubmitSlotResultInput {
+            delivery_id: "del-c2",
+            slot_id: "slot-c",
+            attempt_id: "c-2",
+            observed_execution: &ReviewObservedExecution {
+                provider: "claude".to_string(),
+                account_id: "acc-c1".to_string(),
+                model: Some("claude-opus-5-5-202612".to_string()),
+                model_resolved: None,
+                effort: Some("high".to_string()),
+                worktree_key: spec_c2.worktree_key,
+            },
+            catalog: Some(&catalog),
+            target_sha: sha_2,
+            target_tree_hash: tree_2,
+            outcome: SlotReviewOutcome::Approve,
+            findings: core::slice::from_ref(&shared_note),
+            snapshot: Some(&snap_c),
+            now_ms: now + 150,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        })
+        .expect("submit c-2");
+    restored
+        .submit_slot_result(&SubmitSlotResultInput {
+            delivery_id: "del-x2",
+            slot_id: "slot-x",
+            attempt_id: "x-2",
+            observed_execution: &ReviewObservedExecution {
+                provider: "codex".to_string(),
+                account_id: "acc-x1".to_string(),
+                model: Some("gpt-6-3-astra".to_string()),
+                model_resolved: None,
+                effort: Some("high".to_string()),
+                worktree_key: spec_x2.worktree_key,
+            },
+            catalog: Some(&catalog),
+            target_sha: sha_2,
+            target_tree_hash: tree_2,
+            outcome: SlotReviewOutcome::Approve,
+            findings: core::slice::from_ref(&shared_note),
+            snapshot: Some(&snap_x),
+            now_ms: now + 150,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        })
+        .expect("submit x-2");
+
+    let gate = restored
+        .evaluate_merge_gate(&MergeGateEvaluationInput {
+            current_head_sha: sha_2,
+            current_head_tree_hash: tree_2,
+            current_owner_id: "owner-1",
+            snapshots: &[snap_c, snap_x],
+            now_ms: now + 160,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        })
+        .expect("evaluate merge gate");
+
+    let gate_json = serde_json::to_string(&gate).expect("serialize gate");
+    let gate_decoded: ReviewMergeGateDecision =
+        serde_json::from_str(&gate_json).expect("deserialize gate");
+    assert_eq!(gate_decoded, gate);
+    assert_eq!(
+        gate.auto_merge,
+        AutoMergeDecision::Allowed {
+            round: 2,
+            approved_sha: sha_2.to_string(),
+            approved_tree_hash: tree_2.to_string(),
+            distinct_approved_providers: 2,
+            required_approvals: 2,
+        }
+    );
+    assert_eq!(gate.next_action, RoundNextAction::ReadyToMerge);
+    assert_eq!(gate.aggregated_findings.len(), 1);
+    assert_eq!(gate.aggregated_findings[0].sources.len(), 2);
+    assert_ne!(spec_c.worktree_key, spec_x.worktree_key);
+
+    let last_second_drift = restored
+        .evaluate_merge_gate(&MergeGateEvaluationInput {
+            current_head_sha: sha_1,
+            current_head_tree_hash: tree_1,
+            current_owner_id: "owner-1",
+            snapshots: &[],
+            now_ms: now + 170,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        })
+        .expect("evaluate drift");
+    assert_eq!(
+        last_second_drift.auto_merge,
+        AutoMergeDecision::Blocked {
+            round: 2,
+            reason: MergeBlockReason::TargetHeadChanged,
+        }
+    );
+    assert_eq!(
+        last_second_drift.next_action,
+        RoundNextAction::NeedsHuman {
+            reason: MergeBlockReason::TargetHeadChanged,
+        }
+    );
+}
