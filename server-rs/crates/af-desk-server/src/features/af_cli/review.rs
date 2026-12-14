@@ -1078,7 +1078,9 @@ async fn resolve_review_project_root(
             return Ok(Some(proj.path));
         }
         if let Ok(projects) = db.list_projects(false)
-            && let Some(found) = projects.into_iter().find(|p| p.slug == pid || p.id == pid)
+            && let Some(found) = projects
+                .into_iter()
+                .find(|p| p.matches_slug(&pid) || p.id == pid)
         {
             return Ok(Some(found.path));
         }

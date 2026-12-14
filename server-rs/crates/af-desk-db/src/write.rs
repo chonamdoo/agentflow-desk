@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::migrate::{DbError, DeskDb};
-use crate::models::{AutomationRecord, AutomationRunRecord, ProjectRecord};
+use crate::models::{AutomationRecord, AutomationRunRecord, PROJECT_SLUG_LIMIT, ProjectRecord};
 use crate::qa_nodes_leases::{
     is_any_qa_node_online_for_request, now_mono_ms, sweep_expired_qa_leases_on_conn,
 };
@@ -210,23 +210,18 @@ pub(crate) fn with_write_tx<T>(
 }
 
 fn unique_project_slug(conn: &Connection, base_slug: &str) -> Result<String, DbError> {
-    let mut candidate = base_slug.to_string();
-    for suffix in 0usize..500 {
-        if suffix > 0 {
-            candidate = format!("{base_slug}-{suffix}");
-        }
-        let hit: Option<String> = conn
-            .query_row(
-                "SELECT id FROM projects WHERE slug = ?1 LIMIT 1",
-                [&candidate],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if hit.is_none() {
-            return Ok(candidate);
-        }
+    let stem = |limit: usize| base_slug[..base_slug.len().min(limit)].trim_end_matches('-');
+    let mut candidate = stem(PROJECT_SLUG_LIMIT).to_owned();
+    let mut exists = conn.prepare("SELECT 1 FROM projects WHERE slug = ?1 LIMIT 1")?;
+    let mut suffixes = 1..500;
+    while exists.exists([&candidate])? {
+        let suffix = match suffixes.next() {
+            Some(index) => index.to_string(),
+            None => new_uuid()[..8].to_owned(),
+        };
+        candidate = format!("{}-{suffix}", stem(PROJECT_SLUG_LIMIT - suffix.len() - 1));
     }
-    Ok(format!("{base_slug}-{}", &new_uuid()[..8]))
+    Ok(candidate)
 }
 
 pub fn strip_remote_url_credentials(url: &str) -> String {

@@ -144,7 +144,7 @@ pub fn resolve_named_target(db: &DeskDb, name: &str) -> Result<TargetResolution,
     let wanted = name.trim().to_lowercase();
     let released = db.list_projects(true)?.iter().any(|p| {
         p.archived_at.is_some()
-            && (p.name.trim().to_lowercase() == wanted || p.slug.to_lowercase() == wanted)
+            && (p.name.trim().to_lowercase() == wanted || p.matches_slug(&wanted))
     });
     let candidates = db
         .list_projects(false)?

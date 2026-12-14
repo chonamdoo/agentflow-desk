@@ -25,6 +25,83 @@ fn migrations_dir() -> PathBuf {
 }
 
 #[test]
+fn project_slugs_fit_the_wire_contract_without_rewriting_legacy_paths() {
+    let dir = temp_dir("project-slugs");
+    let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open");
+    let create = |path: &str, name: &str| {
+        let (project, created) = db
+            .create_project(&json!({"name": name, "path": dir.join(path)}))
+            .expect("create project");
+        assert!(created);
+        assert_eq!(project.name, name);
+        project
+    };
+    let prefix = "a".repeat(40);
+    let first = create("first", &prefix);
+    assert_eq!(first.slug, prefix);
+    assert_eq!(
+        create("second", &format!("{prefix}b")).slug,
+        format!("{}-1", "a".repeat(38))
+    );
+    assert_eq!(create("korean", "자료집 교정").slug, "project");
+    assert_eq!(create("more", "회의록").slug, "project-1");
+    assert_eq!(
+        create("separator", &format!("{} abc", "b".repeat(39))).slug,
+        "b".repeat(39)
+    );
+
+    let legacy = "longprojectname".repeat(4);
+    let old = create("old", "기존 프로젝트");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE projects SET slug = ?1 WHERE id = ?2",
+            [&legacy, &old.id],
+        )?;
+        let mut insert = conn.prepare(
+            "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+             VALUES (?1, 'local', ?1, ?2, ?1, '2026-01-01', '2026-01-01')",
+        )?;
+        for index in 2..500 {
+            let suffix = format!("-{index}");
+            insert.execute([
+                format!("reserved-{index}"),
+                format!("{}{suffix}", &prefix[..40 - suffix.len()]),
+            ])?;
+        }
+        Ok(())
+    })
+    .expect("seed legacy and duplicate projects");
+    let fallback = create("fallback", &format!("{prefix}c"));
+    assert_eq!(fallback.slug.len(), 40);
+    assert!(fallback.slug.starts_with(&format!("{}-", "a".repeat(31))));
+    assert!(fallback.slug[32..].bytes().all(|b| b.is_ascii_hexdigit()));
+
+    let stored = db.get_project(&old.id).expect("old project");
+    let serialized = json!(stored);
+    let alias = serialized["slug"].as_str().expect("wire slug");
+    assert!(alias.len() <= 40 && alias.starts_with("p--"));
+    assert!(
+        alias
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    );
+    assert_eq!(serialized["name"], old.name);
+    assert_eq!(serialized["path"], old.path);
+    assert_eq!(serialized["id"], old.id);
+    for key in [&legacy[..], alias] {
+        let matches = db
+            .find_active_projects_by_name(key)
+            .expect("resolve project");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, old.id);
+        assert!(matches[0].matches_slug(key));
+    }
+    assert_eq!(db.get_project(&old.id).expect("unchanged").slug, legacy);
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
 fn writes_projects_settings_accounts_mcp_automations_github_and_qa_transactionally() {
     let dir = temp_dir("batch2");
     let data_dir = dir.join("data");

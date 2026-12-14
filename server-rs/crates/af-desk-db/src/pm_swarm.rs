@@ -691,13 +691,22 @@ impl DeskDb {
         self.with_conn(|conn| {
             let sql = format!(
                 "{PROJECT_SELECT} WHERE archived_at IS NULL \
-                 AND (lower(trim(name)) = ?1 OR lower(trim(slug)) = ?1) ORDER BY id ASC"
+                 AND (lower(trim(name)) = ?1 OR lower(trim(slug)) = ?1 \
+                      OR (?2 AND length(slug) > {})) ORDER BY id ASC",
+                crate::models::PROJECT_SLUG_LIMIT
             );
             let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map([&needle], row_to_project)?;
+            let alias = ProjectRecord::is_slug_alias(&needle);
+            let rows = stmt.query_map(params![needle, alias], row_to_project)?;
             let mut out = Vec::new();
             for row in rows {
-                out.push(row?);
+                let project = row?;
+                if !alias
+                    || project.matches_slug(&needle)
+                    || project.name.trim().to_lowercase() == needle
+                {
+                    out.push(project);
+                }
             }
             Ok(out)
         })

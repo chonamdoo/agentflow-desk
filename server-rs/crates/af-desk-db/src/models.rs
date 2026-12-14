@@ -2,6 +2,39 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub(crate) const PROJECT_SLUG_LIMIT: usize = 40;
+const LEGACY_SLUG_PREFIX: &str = "p--";
+
+fn wire_slug(slug: &str) -> std::borrow::Cow<'_, str> {
+    if slug.len() <= PROJECT_SLUG_LIMIT {
+        return slug.into();
+    }
+    let hash = format!("{:x}", Sha256::digest(slug.as_bytes()));
+    format!(
+        "{LEGACY_SLUG_PREFIX}{}",
+        &hash[..PROJECT_SLUG_LIMIT - LEGACY_SLUG_PREFIX.len()]
+    )
+    .into()
+}
+
+fn serialize_project_slug<S: serde::Serializer>(
+    slug: &str,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&wire_slug(slug))
+}
+
+impl ProjectRecord {
+    pub fn matches_slug(&self, slug: &str) -> bool {
+        self.slug == slug || (Self::is_slug_alias(slug) && wire_slug(&self.slug) == slug)
+    }
+
+    pub(crate) fn is_slug_alias(slug: &str) -> bool {
+        slug.len() == PROJECT_SLUG_LIMIT && slug.starts_with(LEGACY_SLUG_PREFIX)
+    }
+}
 
 fn deserialize_bool_or_null<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
@@ -22,6 +55,7 @@ pub struct ProjectRecord {
     pub id: String,
     pub kind: String,
     pub name: String,
+    #[serde(serialize_with = "serialize_project_slug")]
     pub slug: String,
     pub path: String,
     pub is_git_repo: bool,
