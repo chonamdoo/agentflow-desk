@@ -16,85 +16,6 @@ interface ExternalAfStubCallRecord {
 
 const UUIDV7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-function withClaudeDiscoveryAndUuidv7Runs(
-  base: string,
-  baseEnv: NodeJS.ProcessEnv,
-): NodeJS.ProcessEnv {
-  const env = withClaudeDiscovery(base, baseEnv);
-  const afBin = join(base, "af-bin", "af");
-  const afOrig = join(base, "af-bin", "af-stub-orig");
-  renameSync(afBin, afOrig);
-  const shimPath = join(base, "af-bin", "af-uuidv7-shim.mjs");
-  const shimSource = `import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-
-const orig = ${JSON.stringify(afOrig)};
-const stateRoot = process.env.AGENT_FLOW_STATE_ROOT || ${JSON.stringify(join(base, "af-state"))};
-const args = process.argv.slice(2);
-const res = spawnSync(orig, args, { env: process.env, encoding: "utf8" });
-if (res.stderr) process.stderr.write(res.stderr);
-if (res.status !== 0 || args[0] !== "start") {
-  if (res.stdout) process.stdout.write(res.stdout);
-  process.exit(res.status ?? 1);
-}
-
-const firstLine = (res.stdout || "").trim().split("\\n", 1)[0] || "{}";
-let parsed = {};
-try {
-  parsed = JSON.parse(firstLine);
-} catch {
-  process.stdout.write(res.stdout || "");
-  process.exit(0);
-}
-const oldRun = typeof parsed.run === "string" ? parsed.run : "";
-if (!oldRun || /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(oldRun)) {
-  process.stdout.write(res.stdout || "");
-  process.exit(0);
-}
-
-const seqFile = join(stateRoot, "uuidv7-seq.txt");
-const seq = (existsSync(seqFile) ? Number.parseInt(readFileSync(seqFile, "utf8"), 10) || 0 : 0) + 1;
-writeFileSync(seqFile, String(seq));
-const newRun = \`0190a1b2-c3d4-7e5f-8a9b-\${String(seq).padStart(12, "0")}\`;
-
-const boardFile = join(stateRoot, "board.json");
-if (existsSync(boardFile)) {
-  const board = JSON.parse(readFileSync(boardFile, "utf8"));
-  for (const project of board.projects || []) {
-    for (const card of project.board?.cards || []) {
-      if (card.run === oldRun) card.run = newRun;
-    }
-    for (const run of project.board?.runs || []) {
-      if (run.run === oldRun) {
-        run.run = newRun;
-        if (typeof run.worktree === "string") {
-          run.worktree = run.worktree.replace(oldRun, newRun);
-        }
-      }
-    }
-  }
-  const tmp = \`\${boardFile}.shim.\${process.pid}\`;
-  writeFileSync(tmp, JSON.stringify(board));
-  renameSync(tmp, boardFile);
-  appendFileSync(join(stateRoot, "events.log"), '{"event":"board","command":"start"}\\n');
-}
-
-parsed.run = newRun;
-process.stdout.write(\`\${JSON.stringify(parsed)}\\n\`);
-process.exit(0);
-`;
-  writeFileSync(shimPath, shimSource, { mode: 0o755 });
-  const wrapper = `#!/bin/sh
-if [ "$1" = "start" ]; then
-  exec '${process.execPath.replaceAll("'", "'\\''")}' '${shimPath.replaceAll("'", "'\\''")}' "$@"
-fi
-exec '${afOrig.replaceAll("'", "'\\''")}' "$@"
-`;
-  writeFileSync(afBin, wrapper, { mode: 0o755 });
-  return env;
-}
-
 function readExternalAfStubCalls(server: E2eServer): ExternalAfStubCallRecord[] {
   const callsFile = join(server.home, "af-calls.jsonl");
   if (!existsSync(callsFile)) return [];
@@ -150,7 +71,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     test.setTimeout(120_000);
     server = await startE2eServer({
       useAfStub: true,
-      env: withClaudeDiscoveryAndUuidv7Runs,
+      env: withClaudeDiscovery,
     });
     const headers = {
       authorization: `Bearer ${server.token}`,

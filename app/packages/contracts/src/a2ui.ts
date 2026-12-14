@@ -260,11 +260,17 @@ export interface A2UiNormalizedPreview {
   readonly live: boolean;
 }
 
+export interface A2UiCompiledTextItem {
+  readonly text: string;
+  readonly expr?: unknown;
+}
+
 export interface A2UiCompiledBlock {
   readonly kind: A2UiGenUiKind;
   readonly title: string;
   readonly titleExpr?: unknown;
   readonly subtitle?: string;
+  readonly subtitleItems?: readonly A2UiCompiledTextItem[];
   readonly submitLabel?: string;
   readonly actionName?: string;
   readonly fields: readonly A2UiNormalizedField[];
@@ -810,6 +816,187 @@ function parseProgressRatio(text: string): number | undefined {
   return undefined;
 }
 
+function buildSubtitleFields(items: readonly A2UiCompiledTextItem[]): {
+  readonly subtitle?: string;
+  readonly subtitleItems?: readonly A2UiCompiledTextItem[];
+} {
+  if (items.length === 0) return {};
+  const lines = items.map((item) => item.text).filter((line) => line.length > 0);
+  return {
+    ...(lines.length > 0 ? { subtitle: lines.join("\n") } : {}),
+    subtitleItems: items,
+  };
+}
+
+function tryClassifyExpressChoicePicker(
+  nodes: readonly A2UiComponentNode[],
+  byId: ReadonlyMap<string, A2UiComponentNode>,
+  dataModel: Readonly<Record<string, unknown>>,
+):
+  | { readonly ok: true; readonly block: A2UiCompiledBlock }
+  | {
+      readonly ok: false;
+      readonly code: "authority_mimicry";
+      readonly message: string;
+    }
+  | null {
+  const textItems: A2UiCompiledTextItem[] = [];
+  let picker: A2UiComponentNode | undefined;
+  let submitLabel: string | undefined;
+  let actionName: string | undefined;
+  let buttonCount = 0;
+  let mimicryError: { readonly code: "authority_mimicry"; readonly message: string } | null = null;
+
+  for (const child of nodes) {
+    if (child.component === "Text") {
+      const txt = extractNodeText(child, dataModel);
+      const expr = exprOf(child.props.text ?? child.props.label ?? child.props.title);
+      if (txt && mimicsAuthorityTitle(txt)) {
+        mimicryError ??= {
+          code: "authority_mimicry",
+          message: "A2UI surface title must not imitate the app verification summary",
+        };
+      }
+      if (txt.length > 0 || expr !== undefined) {
+        textItems.push({
+          text: txt,
+          ...(expr !== undefined ? { expr } : {}),
+        });
+      }
+      continue;
+    }
+    if (child.component === "ChoicePicker" && !picker) {
+      picker = child;
+      continue;
+    }
+    if (child.component === "Button") {
+      buttonCount += 1;
+      if (buttonCount > 1) return null;
+      submitLabel = extractButtonLabel(child, byId, dataModel) || undefined;
+      actionName = extractButtonActionName(child);
+      if (submitLabel && mimicsAuthorityLabel(submitLabel)) {
+        mimicryError ??= {
+          code: "authority_mimicry",
+          message: "A2UI choice Button label must not mimic an approval button",
+        };
+      } else if (actionName && mimicsAuthorityLabel(actionName)) {
+        mimicryError ??= {
+          code: "authority_mimicry",
+          message: "A2UI choice action name must not mimic an approval decision",
+        };
+      }
+      continue;
+    }
+    return null;
+  }
+
+  if (!picker || !Array.isArray(picker.props.options) || picker.props.options.length === 0) {
+    return null;
+  }
+
+  const bound = picker.props.value ?? picker.props.selected;
+  const bindingPath = isA2UiPathBinding(bound) ? bound["@path"] : undefined;
+  const resolved = resolveBoundValue(bound, dataModel);
+  const options: A2UiNormalizedOption[] = [];
+
+  for (let index = 0; index < picker.props.options.length; index += 1) {
+    const rawOpt = picker.props.options[index];
+    if (!rawOpt || typeof rawOpt !== "object" || Array.isArray(rawOpt)) return null;
+    const opt = rawOpt as Record<string, unknown>;
+    const id = cleanText(resolveBoundString(opt.id ?? opt.value, dataModel)) || `choice_${index}`;
+    const itemTitle = cleanText(resolveBoundString(opt.title ?? opt.label, dataModel)) || id;
+    const itemSubtitle = cleanText(
+      resolveBoundString(opt.subtitle ?? opt.detail ?? opt.description, dataModel),
+    );
+    const selected =
+      typeof resolved === "string"
+        ? resolved === id
+        : Array.isArray(resolved)
+          ? resolved.includes(id)
+          : false;
+    options.push({
+      id,
+      title: itemTitle,
+      subtitle: itemSubtitle,
+      selected,
+      ...(bindingPath !== undefined ? { bindingPath } : {}),
+    });
+  }
+
+  if (options.length === 0) return null;
+  if (mimicryError) {
+    return { ok: false, code: mimicryError.code, message: mimicryError.message };
+  }
+  const firstText = textItems[0];
+  const title = firstText?.text ?? "";
+  const titleExpr = firstText?.expr;
+  const extraTexts = textItems.slice(1);
+  const subtitleFields = buildSubtitleFields(extraTexts);
+  const subtitleLines = extraTexts.map((item) => item.text).filter((line) => line.length > 0);
+  const pickerLabel = cleanText(resolveBoundString(picker.props.label, dataModel));
+  const resolvedTitle = title || pickerLabel || "선택 목록";
+  if (mimicsAuthorityTitle(resolvedTitle)) {
+    return {
+      ok: false,
+      code: "authority_mimicry",
+      message: "A2UI surface title must not imitate the app verification summary",
+    };
+  }
+
+  return {
+    ok: true,
+    block: {
+      kind: "choice_list",
+      title: resolvedTitle,
+      ...(titleExpr !== undefined ? { titleExpr } : {}),
+      ...subtitleFields,
+      ...(submitLabel !== undefined ? { submitLabel } : {}),
+      ...(actionName !== undefined ? { actionName } : {}),
+      fields: [],
+      options,
+      progress: [],
+      toggles: [],
+      columns: [],
+      rows: [],
+      fallback: [
+        resolvedTitle,
+        ...subtitleLines,
+        ...options.map((o) => `${o.title}${o.subtitle ? ` — ${o.subtitle}` : ""}`),
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    },
+  };
+}
+
+function tryClassifyTextSummaryCard(
+  nodes: readonly A2UiComponentNode[],
+  dataModel: Readonly<Record<string, unknown>>,
+): A2UiCompiledBlock | null {
+  if (nodes.length === 0 || nodes.some((node) => node.component !== "Text")) return null;
+  const texts = nodes.map((node) => extractNodeText(node, dataModel)).filter((t) => t.length > 0);
+  if (texts.length === 0) return null;
+  const title = texts[0] ?? "";
+  const subtitle = texts.length > 1 ? texts.slice(1).join("\n") : undefined;
+  return {
+    kind: "preview_card",
+    title,
+    ...(subtitle !== undefined ? { subtitle } : {}),
+    fields: [],
+    options: [],
+    progress: [],
+    toggles: [],
+    columns: [],
+    rows: [],
+    preview: {
+      title,
+      ...(subtitle !== undefined ? { subtitle } : {}),
+      live: false,
+    },
+    fallback: texts.join("\n"),
+  };
+}
+
 function tryClassifyChoiceList(
   card: A2UiComponentNode,
   byId: ReadonlyMap<string, A2UiComponentNode>,
@@ -1022,18 +1209,70 @@ function tryClassifyToggleGroup(
   column: A2UiComponentNode,
   byId: ReadonlyMap<string, A2UiComponentNode>,
   dataModel: Readonly<Record<string, unknown>>,
-): A2UiCompiledBlock | null {
+):
+  | { readonly ok: true; readonly block: A2UiCompiledBlock }
+  | {
+      readonly ok: false;
+      readonly code: "authority_mimicry";
+      readonly message: string;
+    }
+  | null {
   const children = resolveChildNodes(column, byId);
   if (children.length === 0) return null;
 
-  let title = "";
-  let titleExpr: unknown;
+  const textItems: A2UiCompiledTextItem[] = [];
   const toggles: A2UiNormalizedToggleItem[] = [];
+  let buttonCount = 0;
+  let mimicryError: { readonly code: "authority_mimicry"; readonly message: string } | null = null;
 
   for (const child of children) {
-    if (child.component === "Text" && toggles.length === 0 && !title) {
-      title = extractNodeText(child, dataModel);
-      titleExpr = exprOf(child.props.text ?? child.props.label ?? child.props.title);
+    if (child.component === "Text") {
+      const txt = extractNodeText(child, dataModel);
+      const expr = exprOf(child.props.text ?? child.props.label ?? child.props.title);
+      if (txt && mimicsAuthorityTitle(txt)) {
+        mimicryError ??= {
+          code: "authority_mimicry",
+          message: "A2UI surface title must not imitate the app verification summary",
+        };
+      }
+      if (txt.length > 0 || expr !== undefined) {
+        textItems.push({
+          text: txt,
+          ...(expr !== undefined ? { expr } : {}),
+        });
+      }
+      continue;
+    }
+    if (child.component === "CheckBox") {
+      const bound = child.props.value ?? child.props.checked;
+      const bindingPath = isA2UiPathBinding(bound) ? bound["@path"] : undefined;
+      const enabled = resolveBoundBoolean(bound, dataModel);
+      const resolvedLabel = cleanText(resolveBoundString(child.props.label, dataModel)) || child.id;
+      toggles.push({
+        id: child.id,
+        label: resolvedLabel,
+        schedule: "",
+        enabled,
+        ...(bindingPath !== undefined ? { bindingPath } : {}),
+      });
+      continue;
+    }
+    if (child.component === "Button") {
+      buttonCount += 1;
+      if (buttonCount > 1) return null;
+      const btnLabel = extractButtonLabel(child, byId, dataModel);
+      const btnAction = extractButtonActionName(child);
+      if (btnLabel && mimicsAuthorityLabel(btnLabel)) {
+        mimicryError ??= {
+          code: "authority_mimicry",
+          message: "A2UI toggle Button label must not mimic an approval button",
+        };
+      } else if (btnAction && mimicsAuthorityLabel(btnAction)) {
+        mimicryError ??= {
+          code: "authority_mimicry",
+          message: "A2UI toggle action name must not mimic an approval decision",
+        };
+      }
       continue;
     }
     if (child.component !== "Row") return null;
@@ -1073,20 +1312,45 @@ function tryClassifyToggleGroup(
   }
 
   if (toggles.length === 0) return null;
+  if (mimicryError) {
+    return { ok: false, code: mimicryError.code, message: mimicryError.message };
+  }
+  const firstText = textItems[0];
+  const title = firstText?.text ?? "";
+  const titleExpr = firstText?.expr;
+  const extraTexts = textItems.slice(1);
+  const subtitleFields = buildSubtitleFields(extraTexts);
+  const subtitleLines = extraTexts.map((item) => item.text).filter((line) => line.length > 0);
+  const resolvedTitle = title || "토글 묶음";
+  if (mimicsAuthorityTitle(resolvedTitle)) {
+    return {
+      ok: false,
+      code: "authority_mimicry",
+      message: "A2UI surface title must not imitate the app verification summary",
+    };
+  }
 
   return {
-    kind: "toggle_group",
-    title: title || "토글 묶음",
-    ...(titleExpr !== undefined ? { titleExpr } : {}),
-    fields: [],
-    options: [],
-    progress: [],
-    toggles,
-    columns: [],
-    rows: [],
-    fallback: [title, ...toggles.map((t) => `${t.label}: ${t.enabled ? "켜짐" : "꺼짐"}`)]
-      .filter(Boolean)
-      .join("\n"),
+    ok: true,
+    block: {
+      kind: "toggle_group",
+      title: resolvedTitle,
+      ...(titleExpr !== undefined ? { titleExpr } : {}),
+      ...subtitleFields,
+      fields: [],
+      options: [],
+      progress: [],
+      toggles,
+      columns: [],
+      rows: [],
+      fallback: [
+        title,
+        ...subtitleLines,
+        ...toggles.map((t) => `${t.label}: ${t.enabled ? "켜짐" : "꺼짐"}`),
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    },
   };
 }
 
@@ -1206,10 +1470,11 @@ function tryClassifyForm(
   const buttons = children.filter((c) => c.component === "Button");
   if (buttons.length > 1) return null;
 
+  let sawTitle = false;
   let title = "";
   let titleExpr: unknown;
-  let pendingLabel: string | undefined;
-  let pendingLabelExpr: unknown;
+  const extraTexts: A2UiCompiledTextItem[] = [];
+  let pendingText: A2UiCompiledTextItem | undefined;
   const fields: A2UiNormalizedField[] = [];
   let submitLabel: string | undefined;
   let actionName: string | undefined;
@@ -1218,21 +1483,47 @@ function tryClassifyForm(
     if (child.component === "Text") {
       const txt = extractNodeText(child, dataModel);
       const rawText = child.props.text ?? child.props.label ?? child.props.title;
-      if (!title && fields.length === 0 && pendingLabel === undefined) {
+      const expr = exprOf(rawText);
+      if (txt && mimicsAuthorityTitle(txt)) {
+        return {
+          ok: false,
+          code: "authority_mimicry",
+          message: "A2UI surface title must not imitate the app verification summary",
+        };
+      }
+      if (txt.length === 0 && expr === undefined) continue;
+      const item: A2UiCompiledTextItem = {
+        text: txt,
+        ...(expr !== undefined ? { expr } : {}),
+      };
+      if (!sawTitle && fields.length === 0 && pendingText === undefined) {
+        sawTitle = true;
         title = txt;
-        titleExpr = exprOf(rawText);
+        titleExpr = expr;
       } else {
-        pendingLabel = txt;
-        pendingLabelExpr = exprOf(rawText);
+        if (pendingText !== undefined) extraTexts.push(pendingText);
+        pendingText = item;
       }
     } else if (child.component === "TextField") {
       const boundValue = child.props.value ?? child.props.text;
       const bindingPath = isA2UiPathBinding(boundValue) ? boundValue["@path"] : undefined;
-      const label =
-        cleanText(resolveBoundString(child.props.label, dataModel)) || pendingLabel || child.id;
-      const labelExpr = exprOf(child.props.label) ?? pendingLabelExpr;
-      pendingLabel = undefined;
-      pendingLabelExpr = undefined;
+      const explicitLabel = cleanText(resolveBoundString(child.props.label, dataModel));
+      let label: string;
+      let labelExpr: unknown;
+      if (explicitLabel.length > 0) {
+        if (
+          pendingText !== undefined &&
+          (pendingText.text !== explicitLabel || pendingText.expr !== undefined)
+        ) {
+          extraTexts.push(pendingText);
+        }
+        label = explicitLabel;
+        labelExpr = exprOf(child.props.label);
+      } else {
+        label = pendingText?.text || child.id;
+        labelExpr = exprOf(child.props.label) ?? pendingText?.expr;
+      }
+      pendingText = undefined;
       const placeholder = cleanText(resolveBoundString(child.props.placeholder, dataModel));
       const placeholderExpr = exprOf(child.props.placeholder);
       const value = cleanText(resolveBoundString(boundValue, dataModel));
@@ -1267,11 +1558,23 @@ function tryClassifyForm(
     } else if (child.component === "CheckBox") {
       const bound = child.props.value ?? child.props.checked;
       const bindingPath = isA2UiPathBinding(bound) ? bound["@path"] : undefined;
-      const label =
-        cleanText(resolveBoundString(child.props.label, dataModel)) || pendingLabel || child.id;
-      const labelExpr = exprOf(child.props.label) ?? pendingLabelExpr;
-      pendingLabel = undefined;
-      pendingLabelExpr = undefined;
+      const explicitLabel = cleanText(resolveBoundString(child.props.label, dataModel));
+      let label: string;
+      let labelExpr: unknown;
+      if (explicitLabel.length > 0) {
+        if (
+          pendingText !== undefined &&
+          (pendingText.text !== explicitLabel || pendingText.expr !== undefined)
+        ) {
+          extraTexts.push(pendingText);
+        }
+        label = explicitLabel;
+        labelExpr = exprOf(child.props.label);
+      } else {
+        label = pendingText?.text || child.id;
+        labelExpr = exprOf(child.props.label) ?? pendingText?.expr;
+      }
+      pendingText = undefined;
       const checked = resolveBoundBoolean(bound, dataModel);
       const checks = checksOf(child);
       fields.push({
@@ -1304,6 +1607,9 @@ function tryClassifyForm(
     }
   }
 
+  if (pendingText !== undefined) extraTexts.push(pendingText);
+  const subtitleFields = buildSubtitleFields(extraTexts);
+  const subtitleLines = extraTexts.map((item) => item.text).filter((line) => line.length > 0);
   const resolvedTitle = title || "폼";
   if (mimicsAuthorityTitle(resolvedTitle)) {
     return {
@@ -1319,6 +1625,7 @@ function tryClassifyForm(
       kind: "form",
       title: resolvedTitle,
       ...(titleExpr !== undefined ? { titleExpr } : {}),
+      ...subtitleFields,
       ...(submitLabel !== undefined ? { submitLabel } : {}),
       ...(actionName !== undefined ? { actionName } : {}),
       fields,
@@ -1327,7 +1634,11 @@ function tryClassifyForm(
       toggles: [],
       columns: [],
       rows: [],
-      fallback: [resolvedTitle, ...fields.map((f) => `${f.label}: ${f.value || f.placeholder}`)]
+      fallback: [
+        resolvedTitle,
+        ...subtitleLines,
+        ...fields.map((f) => `${f.label}: ${f.value || f.placeholder}`),
+      ]
         .filter(Boolean)
         .join("\n"),
     },
@@ -1429,6 +1740,29 @@ export function validateAndClassifyA2UiSurface(raw: unknown): A2UiValidationResu
   }
 
   const cardChildren = resolveChildNodes(rootNode, byId);
+  if (cardChildren.length === 1 && cardChildren[0]?.component === "ChoicePicker") {
+    const directChoice = tryClassifyExpressChoicePicker(cardChildren, byId, surface.dataModel);
+    if (directChoice) {
+      if (!directChoice.ok) {
+        return { ok: false, code: directChoice.code, message: directChoice.message, fallbackText };
+      }
+      return { ok: true, surface, block: directChoice.block };
+    }
+  }
+  if (cardChildren.length === 1 && cardChildren[0]?.component === "Text") {
+    const summary = tryClassifyTextSummaryCard(cardChildren, surface.dataModel);
+    if (summary) {
+      if (mimicsAuthorityTitle(summary.title)) {
+        return {
+          ok: false,
+          code: "authority_mimicry",
+          message: "A2UI surface title must not imitate the app verification summary",
+          fallbackText,
+        };
+      }
+      return { ok: true, surface, block: summary };
+    }
+  }
   if (cardChildren.length !== 1 || cardChildren[0]?.component !== "Column") {
     return {
       ok: false,
@@ -1438,6 +1772,15 @@ export function validateAndClassifyA2UiSurface(raw: unknown): A2UiValidationResu
     };
   }
   const column = cardChildren[0];
+  const columnChildren = resolveChildNodes(column, byId);
+
+  const expressChoice = tryClassifyExpressChoicePicker(columnChildren, byId, surface.dataModel);
+  if (expressChoice) {
+    if (!expressChoice.ok) {
+      return { ok: false, code: expressChoice.code, message: expressChoice.message, fallbackText };
+    }
+    return { ok: true, surface, block: expressChoice.block };
+  }
 
   const formCheck = tryClassifyForm(column, byId, surface.dataModel);
   if (formCheck) {
@@ -1475,15 +1818,10 @@ export function validateAndClassifyA2UiSurface(raw: unknown): A2UiValidationResu
 
   const toggles = tryClassifyToggleGroup(column, byId, surface.dataModel);
   if (toggles) {
-    if (mimicsAuthorityTitle(toggles.title)) {
-      return {
-        ok: false,
-        code: "authority_mimicry",
-        message: "A2UI surface title must not imitate the app verification summary",
-        fallbackText,
-      };
+    if (!toggles.ok) {
+      return { ok: false, code: toggles.code, message: toggles.message, fallbackText };
     }
-    return { ok: true, surface, block: toggles };
+    return { ok: true, surface, block: toggles.block };
   }
 
   const progress = tryClassifyProgressGroup(column, byId, surface.dataModel, surface.kindHint);
@@ -1497,6 +1835,22 @@ export function validateAndClassifyA2UiSurface(raw: unknown): A2UiValidationResu
       };
     }
     return { ok: true, surface, block: progress };
+  }
+
+  const textSummary = tryClassifyTextSummaryCard(columnChildren, surface.dataModel);
+  if (textSummary) {
+    if (
+      mimicsAuthorityTitle(textSummary.title) ||
+      (textSummary.subtitle !== undefined && mimicsAuthorityTitle(textSummary.subtitle))
+    ) {
+      return {
+        ok: false,
+        code: "authority_mimicry",
+        message: "A2UI surface title must not imitate the app verification summary",
+        fallbackText,
+      };
+    }
+    return { ok: true, surface, block: textSummary };
   }
 
   return {

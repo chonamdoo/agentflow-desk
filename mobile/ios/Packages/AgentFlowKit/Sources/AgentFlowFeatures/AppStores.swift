@@ -1319,6 +1319,7 @@ public final class AppStores {
             case .fetchSession(let sessionId, let generation):
                 fetchBox.activeFetch?.cancel()
                 fetchBox.activeFetch = Task {
+                    guard !Task.isCancelled else { return }
                     do {
                         let detail = try await projectRepo.fetchSessionDetail(sessionId: sessionId)
                         guard !Task.isCancelled else { return }
