@@ -511,29 +511,6 @@ fn ensure_contained_parent_dirs(
     Ok(cursor)
 }
 
-/// Atomically writes the project's vision file, honoring an explicit validated vision target override or resolving configured/root `VISION.md` safely inside the project root.
-pub fn write_project_vision(
-    project_root: &Path,
-    configured_vision_path: &str,
-    explicit_override_path: Option<&str>,
-    content: &str,
-) -> Result<VisionDocument, VisionError> {
-    match write_project_vision_conditional(
-        project_root,
-        configured_vision_path,
-        explicit_override_path,
-        content,
-        None,
-    ) {
-        Ok(doc) => Ok(doc),
-        Err(VisionWriteError::Error(err)) => Err(err),
-        Err(VisionWriteError::InvalidExpectedRev(msg)) => Err(VisionError::InvalidPath(msg)),
-        Err(VisionWriteError::Conflict(_)) => Err(VisionError::Io(
-            "unexpected unconditional write conflict".to_string(),
-        )),
-    }
-}
-
 pub fn write_project_vision_conditional(
     project_root: &Path,
     configured_vision_path: &str,
@@ -818,11 +795,12 @@ mod tests {
         assert_eq!(from_root.path, "vision.md");
         assert_eq!(from_root.vision, "# Root Vision");
 
-        let explicit_written = write_project_vision(
+        let explicit_written = write_project_vision_conditional(
             &root,
             DEFAULT_VISION_REL_PATH,
             Some(DEFAULT_VISION_REL_PATH),
             "# Explicit Configured",
+            None,
         )
         .expect("explicit configured write must not be overridden by root vision.md");
         assert_eq!(explicit_written.path, ".agent-flow/VISION.md");
@@ -838,8 +816,14 @@ mod tests {
         assert_eq!(from_configured.vision, "# Explicit Configured");
 
         let root_fresh = unique_dir("create");
-        let written = write_project_vision(&root_fresh, DEFAULT_VISION_REL_PATH, None, "# Created")
-            .expect("write new vision");
+        let written = write_project_vision_conditional(
+            &root_fresh,
+            DEFAULT_VISION_REL_PATH,
+            None,
+            "# Created",
+            None,
+        )
+        .expect("write new vision");
         assert!(written.exists);
         assert_eq!(written.path, ".agent-flow/VISION.md");
         assert_eq!(
@@ -900,9 +884,13 @@ mod tests {
         assert!(matches!(err, VisionError::InvalidUtf8));
 
         let huge = "a".repeat((MAX_VISION_BYTES as usize) + 1);
-        let too_big = write_project_vision(&root, DEFAULT_VISION_REL_PATH, None, &huge)
-            .expect_err("oversized write must fail");
-        assert!(matches!(too_big, VisionError::TooLarge));
+        let too_big =
+            write_project_vision_conditional(&root, DEFAULT_VISION_REL_PATH, None, &huge, None)
+                .expect_err("oversized write must fail");
+        assert!(matches!(
+            too_big,
+            VisionWriteError::Error(VisionError::TooLarge)
+        ));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -922,9 +910,18 @@ mod tests {
             .expect_err("symlinked root vision must fail");
         assert!(matches!(err, VisionError::SymlinkRejected(_)));
 
-        let err_put = write_project_vision(&root, DEFAULT_VISION_REL_PATH, None, "overwrite")
-            .expect_err("writing through symlinked root vision must fail");
-        assert!(matches!(err_put, VisionError::SymlinkRejected(_)));
+        let err_put = write_project_vision_conditional(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            None,
+            "overwrite",
+            None,
+        )
+        .expect_err("writing through symlinked root vision must fail");
+        assert!(matches!(
+            err_put,
+            VisionWriteError::Error(VisionError::SymlinkRejected(_))
+        ));
         assert_eq!(
             fs::read_to_string(&secret).expect("secret intact"),
             "SECRET"
@@ -936,9 +933,13 @@ mod tests {
             .expect_err("symlinked parent dir must fail");
         assert!(matches!(err_dir, VisionError::SymlinkRejected(_)));
 
-        let err_dir_put = write_project_vision(&root, DEFAULT_VISION_REL_PATH, None, "escape")
-            .expect_err("writing into symlinked parent dir must fail");
-        assert!(matches!(err_dir_put, VisionError::SymlinkRejected(_)));
+        let err_dir_put =
+            write_project_vision_conditional(&root, DEFAULT_VISION_REL_PATH, None, "escape", None)
+                .expect_err("writing into symlinked parent dir must fail");
+        assert!(matches!(
+            err_dir_put,
+            VisionWriteError::Error(VisionError::SymlinkRejected(_))
+        ));
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
