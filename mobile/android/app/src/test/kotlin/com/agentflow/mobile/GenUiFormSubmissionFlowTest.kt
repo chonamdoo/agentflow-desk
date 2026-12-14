@@ -183,7 +183,10 @@ class GenUiFormSubmissionFlowTest {
         cardId = "apr:$approvalId",
     )
 
-    private fun makeBotLiveViewModel(genUi: GenUiRepository): BotLiveViewModel {
+    private fun makeBotLiveViewModel(
+        genUi: GenUiRepository,
+        deleteHandler: suspend (String) -> Result<Unit> = { Result.success(Unit) },
+    ): BotLiveViewModel {
         val bot = sampleBot()
         val streamRepo = object : BotStreamRepository {
             override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> =
@@ -204,7 +207,7 @@ class GenUiFormSubmissionFlowTest {
             override suspend fun loadTemplates() =
                 Result.success(emptyList<BotTemplateCategory>() to emptyList<BotTemplateSummary>())
             override suspend fun loadConnectors() = Result.success(emptyList<ConnectorHealthSummary>())
-            override suspend fun deleteBot(botId: String) = Result.success(Unit)
+            override suspend fun deleteBot(botId: String) = deleteHandler(botId)
         }
         return BotLiveViewModel(
             observeBotLiveRun = ObserveBotLiveRunUseCase(streamRepo),
@@ -432,6 +435,139 @@ class GenUiFormSubmissionFlowTest {
         assertTrue(vm.formStates.value.isEmpty())
         assertTrue(receivedApprovals.isEmpty())
         collectJob.cancel()
+    }
+
+    @Test
+    fun deleteBotLateSuccessAndFailureAcrossResetConnectionPreserveNewHostSubmitAndState() = runTest(mainDispatcher) {
+        val deleteSuccessGateA = CompletableDeferred<Result<Unit>>()
+        val deleteFailureGateA = CompletableDeferred<Result<Unit>>()
+        val deleteCallIndex = AtomicInteger(0)
+        val submitGateB = CompletableDeferred<Result<GenUiSubmission>>()
+        val genUi = object : GenUiRepository {
+            override suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission> =
+                if (blockId == "blk-host-b") {
+                    submitGateB.await()
+                } else {
+                    Result.success(GenUiSubmission(blockId, "apr-host-b-2", "apr:apr-host-b-2", "write_external"))
+                }
+        }
+        val vm = makeBotLiveViewModel(genUi) {
+            val idx = deleteCallIndex.incrementAndGet()
+            withContext(NonCancellable) {
+                if (idx == 1) deleteSuccessGateA.await() else deleteFailureGateA.await()
+            }
+        }
+        val bot = sampleBot(botId = "bot-same", displayName = "Shared Bot")
+        val blockB = formBlock("blk-host-b")
+        val blockB2 = formBlock("blk-host-b-2")
+
+        vm.attach(bot)
+        runCurrent()
+        vm.deleteBot(bot.botId)
+        runCurrent()
+        assertTrue(vm.state.value.isDeletingBot)
+
+        vm.resetConnection()
+        runCurrent()
+        val deletedEvents = mutableListOf<String>()
+        val effects = mutableListOf<String>()
+        val approvals = mutableListOf<String>()
+        val c1 = launch { vm.deletedBots.collect { deletedEvents += it } }
+        val c2 = launch { vm.effects.collect { effects += it } }
+        val c3 = launch { vm.submittedApprovals.collect { approvals += it } }
+
+        vm.attach(bot)
+        runCurrent()
+        vm.submitForm(bot.botId, blockB, mapOf("target" to "host-b"))
+        runCurrent()
+        assertEquals(FormSubmitState.Submitting, vm.formStates.value[blockB.id])
+
+        deleteSuccessGateA.complete(Result.success(Unit))
+        runCurrent()
+        assertEquals("bot-same", vm.state.value.bot?.botId)
+        assertEquals(false, vm.state.value.isDeletingBot)
+        assertEquals(null, vm.state.value.detailError)
+        assertEquals(FormSubmitState.Submitting, vm.formStates.value[blockB.id])
+        assertTrue(deletedEvents.isEmpty())
+        assertTrue(effects.isEmpty())
+
+        submitGateB.complete(Result.success(GenUiSubmission(blockB.blockId, "apr-host-b", "apr:apr-host-b", "write_external")))
+        runCurrent()
+        assertEquals(FormSubmitState.Accepted("apr-host-b"), vm.formStates.value[blockB.id])
+        assertEquals(listOf("apr-host-b"), approvals)
+        effects.clear()
+
+        vm.deleteBot(bot.botId)
+        runCurrent()
+        vm.resetConnection()
+        runCurrent()
+        vm.attach(bot)
+        runCurrent()
+        vm.submitForm(bot.botId, blockB2, mapOf("target" to "host-b-2"))
+        runCurrent()
+        assertEquals(FormSubmitState.Accepted("apr-host-b-2"), vm.formStates.value[blockB2.id])
+        effects.clear()
+
+        deleteFailureGateA.complete(Result.failure(IOException("stale-host-a-delete-error")))
+        runCurrent()
+        assertEquals("bot-same", vm.state.value.bot?.botId)
+        assertEquals(false, vm.state.value.isDeletingBot)
+        assertEquals(null, vm.state.value.detailError)
+        assertEquals(FormSubmitState.Accepted("apr-host-b-2"), vm.formStates.value[blockB2.id])
+        assertTrue(deletedEvents.isEmpty())
+        assertTrue(effects.isEmpty())
+
+        c1.cancel()
+        c2.cancel()
+        c3.cancel()
+    }
+
+    @Test
+    fun resetConnectionDrainsBufferedSubmittedDeletedAndEffectChannels() = runTest(mainDispatcher) {
+        val calls = AtomicInteger(0)
+        val genUi = object : GenUiRepository {
+            override suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission> {
+                val n = calls.incrementAndGet()
+                return Result.success(GenUiSubmission(blockId, "apr-$n", "apr:apr-$n", "write_external"))
+            }
+        }
+        val vm = makeBotLiveViewModel(genUi)
+        val bot = sampleBot(botId = "bot-drain", displayName = "Drain Bot")
+        val block = formBlock("blk-drain")
+
+        vm.attach(bot)
+        runCurrent()
+        vm.submitForm(bot.botId, block, mapOf("target" to "old-host"))
+        runCurrent()
+        vm.deleteBot(bot.botId)
+        runCurrent()
+
+        vm.resetConnection()
+        runCurrent()
+
+        val approvals = mutableListOf<String>()
+        val deleted = mutableListOf<String>()
+        val effects = mutableListOf<String>()
+        val c1 = launch { vm.submittedApprovals.collect { approvals += it } }
+        val c2 = launch { vm.deletedBots.collect { deleted += it } }
+        val c3 = launch { vm.effects.collect { effects += it } }
+        runCurrent()
+
+        assertTrue(approvals.isEmpty())
+        assertTrue(deleted.isEmpty())
+        assertTrue(effects.isEmpty())
+
+        vm.attach(bot)
+        runCurrent()
+        vm.submitForm(bot.botId, block, mapOf("target" to "new-host"))
+        runCurrent()
+        assertEquals(listOf("apr-2"), approvals)
+        assertTrue(deleted.isEmpty())
+        assertEquals(listOf("접수했습니다 · 승인 카드로 올라갔습니다"), effects)
+
+        c1.cancel()
+        c2.cancel()
+        c3.cancel()
     }
 
     @Test

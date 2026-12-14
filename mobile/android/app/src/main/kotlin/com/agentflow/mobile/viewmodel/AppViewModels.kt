@@ -611,6 +611,7 @@ class BotLiveViewModel @Inject constructor(
     private var historyJob: Job? = null
     private var historySyncJob: Job? = null
     private var pendingReplyPollJob: Job? = null
+    private var deleteBotJob: Job? = null
     private var attachedRunId: String? = null
     private var isThreadVisible: Boolean = true
     private var botGeneration = 0L
@@ -642,6 +643,8 @@ class BotLiveViewModel @Inject constructor(
         botSubmitEpoch.clear()
         formSubmitJobsByBot.values.flatten().forEach { it.cancel() }
         formSubmitJobsByBot.clear()
+        deleteBotJob?.cancel()
+        deleteBotJob = null
         streamJob?.cancel()
         streamJob = null
         realtimeJob?.cancel()
@@ -661,6 +664,9 @@ class BotLiveViewModel @Inject constructor(
         formsByBot.clear()
         activeFormBotId = null
         mutableForms.value = persistentMapOf()
+        while (submittedChannel.tryReceive().isSuccess) {}
+        while (deletedChannel.tryReceive().isSuccess) {}
+        while (effectChannel.tryReceive().isSuccess) {}
         mutableBrowserScreenshots.value = persistentMapOf()
         mutableState.value = BotLiveUiState()
         mutableComposerState.value = BotChatComposerState()
@@ -1594,13 +1600,16 @@ class BotLiveViewModel @Inject constructor(
 
     fun deleteBot(botId: String) {
         if (mutableState.value.isDeletingBot) return
+        val connGeneration = connectionGeneration
         mutableState.value = BotLiveReducer.reduce(
             mutableState.value,
             BotLiveUiIntent.BotDeleteStarted,
         ).state
-        viewModelScope.launch {
+        deleteBotJob?.cancel()
+        deleteBotJob = viewModelScope.launch {
             botOperations.deleteBot(botId)
                 .onSuccess {
+                    if (connGeneration != connectionGeneration) return@onSuccess
                     botGeneration++
                     botSubmitEpoch[botId] = (botSubmitEpoch[botId] ?: 0L) + 1L
                     formSubmitJobsByBot.remove(botId)?.toList()?.forEach { it.cancel() }
@@ -1623,6 +1632,8 @@ class BotLiveViewModel @Inject constructor(
                     effectChannel.trySend("봇을 삭제했습니다")
                 }
                 .onFailure { error ->
+                    if (error is CancellationException) throw error
+                    if (connGeneration != connectionGeneration) return@onFailure
                     val msg = error.message ?: "봇을 삭제하지 못했습니다"
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
@@ -1646,6 +1657,10 @@ class BotLiveViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        formSubmitJobsByBot.values.flatten().forEach { it.cancel() }
+        formSubmitJobsByBot.clear()
+        deleteBotJob?.cancel()
+        deleteBotJob = null
         replyRefreshJob?.cancel()
         historyJob?.cancel()
         historySyncJob?.cancel()
