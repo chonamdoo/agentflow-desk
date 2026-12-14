@@ -164,6 +164,55 @@ for (const size of SIZES) {
   });
 }
 
+for (const viewport of [
+  { width: 360, height: 740 },
+  { width: 390, height: 844 },
+]) {
+  test(`right panel keeps the active tab visible at ${viewport.width}px by touch and keyboard`, async ({
+    browser,
+  }) => {
+    const context = await browser.newContext({ viewport, isMobile: true, hasTouch: true });
+    try {
+      const page = await context.newPage();
+      await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+      await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${sessionId}`);
+      await page
+        .getByRole("button", { name: /^(더보기|More)$/ })
+        .first()
+        .tap();
+      await page.getByRole("menuitem", { name: /세션 세부 정보|Session details/ }).tap();
+
+      const sheet = page.getByTestId("right-sheet");
+      const tabs = sheet.getByRole("tablist").first();
+      const close = sheet.getByRole("button", { name: "Close panel" });
+      const details = /^(세부 정보|Details)$/;
+      const expectVisible = async (name: RegExp) => {
+        const active = tabs.getByRole("tab", { name, selected: true });
+        await expect(active.getByText(name)).toBeInViewport({ ratio: 1 });
+        await expect(close).toBeInViewport({ ratio: 1 });
+        await close.tap({ trial: true });
+        await expectNoHorizontalScroll(page, `right panel ${name}`);
+      };
+
+      await expectVisible(details);
+      const issues = /^(이슈 · PR|Issue \/ PR)$/;
+      for (const name of [issues, /^(브라우저|Browser)$/, /^(폴더|Files)$/, /^(변경|Diff)$/]) {
+        await tabs.getByRole("tab", { name }).tap();
+        await expectVisible(name);
+      }
+      await tabs.getByRole("tab", { name: issues }).focus();
+      await page.keyboard.press("Tab");
+      await expect(tabs.getByRole("tab", { name: details })).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expectVisible(details);
+      await close.tap();
+      await expect(sheet).toBeHidden();
+    } finally {
+      await context.close();
+    }
+  });
+}
+
 test("the Agents page's files get the whole screen on a phone", async ({ browser }) => {
   const phone = SIZES[0];
   // A user skill, so the Skills tab has a row with an on/off switch.
