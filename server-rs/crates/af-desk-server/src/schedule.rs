@@ -3503,10 +3503,10 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Batch3State, Batch4State, BotChatRuntime, ParsedCron, ScheduleCalendarQuery,
-        build_schedule_calendar, dispatch_bot_routine_run, expand_routine_occurrences,
-        format_schedule_summary, parse_natural_language_schedule, resolve_timezone_offset,
-        select_due_slots,
+        ActiveRoutineRunGuard, Batch3State, Batch4State, BotChatRuntime, ParsedCron,
+        ScheduleCalendarQuery, build_schedule_calendar, dispatch_bot_routine_run,
+        expand_routine_occurrences, format_schedule_summary, parse_natural_language_schedule,
+        resolve_timezone_offset, select_due_slots,
     };
 
     fn ts_ms(iso: &str) -> i64 {
