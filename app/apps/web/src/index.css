@@ -483,6 +483,16 @@
     word-break: keep-all;
     overflow-wrap: anywhere;
   }
+  [data-slot="dialog-overlay"] {
+    --sheet-scrim: rgba(10, 8, 18, 0.54);
+    background: var(--sheet-scrim);
+    backdrop-filter: blur(3px);
+  }
+  [data-slot="alert-dialog-overlay"] {
+    --modal-scrim: rgba(12, 10, 20, 0.62);
+    background: var(--modal-scrim);
+    backdrop-filter: none;
+  }
   .t-h2 {
     font-size: var(--t-h2);
     line-height: var(--lh-h2);
