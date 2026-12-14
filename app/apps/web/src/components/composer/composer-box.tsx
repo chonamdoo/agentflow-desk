@@ -75,6 +75,7 @@ export function ComposerBox({
   onCaret,
   onOpenSuggestions,
   textareaRef,
+  focusOnMount,
   combobox,
   shortcuts,
   menu,
@@ -91,6 +92,7 @@ export function ComposerBox({
   onCaret?: (caret: number) => void;
   onOpenSuggestions?: () => void;
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
+  focusOnMount?: boolean;
   combobox?: { listId: string; open: boolean; activeId?: string };
   shortcuts?: "all" | "commands" | "mentions";
   menu?: ReactNode;
@@ -119,6 +121,16 @@ export function ComposerBox({
   });
   const ownRef = useRef<HTMLTextAreaElement>(null);
   const ref = textareaRef ?? ownRef;
+  const initialFocusDoneRef = useRef(false);
+  const bindTextareaRef = (node: HTMLTextAreaElement | null) => {
+    ref.current = node;
+    if (!node || !focusOnMount || initialFocusDoneRef.current) return;
+    initialFocusDoneRef.current = true;
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement) return;
+    if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+    node.focus({ preventScroll: true });
+  };
   const fileInput = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLFieldSetElement>(null);
   const [dragging, setDragging] = useState(false);
@@ -234,7 +246,7 @@ export function ComposerBox({
             </div>
           )}
           <textarea
-            ref={ref}
+            ref={bindTextareaRef}
             value={draft.text}
             rows={1}
             onChange={(e) => {
