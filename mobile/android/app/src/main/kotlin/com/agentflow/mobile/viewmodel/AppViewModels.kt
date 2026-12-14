@@ -2213,7 +2213,7 @@ class BriefingViewModel internal constructor(
             resultIsError = false,
         )
         viewModelScope.launch {
-            quickInstruction.send(targetSessionId, trimmedChoice, current.selectedModel, emptyList())
+            quickInstruction.send(targetSessionId, trimmedChoice, current.selectedModel)
                 .onSuccess { receipt ->
                     val latest = mutableState.value
                     if (activeSendId != sendId) return@onSuccess
@@ -2369,7 +2369,12 @@ class BriefingViewModel internal constructor(
         preSendMessageCount = current.messages.size
         mutableState.value = BriefingReducer.sending(current)
         viewModelScope.launch {
-            quickInstruction.send(targetSessionId, sentText, current.selectedModel, sentAttachments)
+            val sendResult = if (sentAttachments.isEmpty()) {
+                quickInstruction.send(targetSessionId, sentText, current.selectedModel)
+            } else {
+                quickInstruction.send(targetSessionId, sentText, current.selectedModel, sentAttachments)
+            }
+            sendResult
                 .onSuccess { receipt ->
                     val latest = mutableState.value
                     if (activeSendId != sendId) return@onSuccess
