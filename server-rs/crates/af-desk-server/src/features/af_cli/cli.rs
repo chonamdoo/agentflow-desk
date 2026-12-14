@@ -611,34 +611,23 @@ pub async fn handle(
             })
             .await;
         }
-        if op == "project-remove" {
-            return Some(match res {
-                Ok(out) => project_remove_result_response(&out, ctx),
-                Err(err) => json_error_opts(
-                    StatusCode::BAD_GATEWAY,
-                    err.code,
-                    &err.message,
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
-            });
+        let mutated = kind == AfCallKind::Write
+            && res
+                .as_ref()
+                .is_ok_and(|out| !out.timed_out && out.code == Some(0));
+        let response = match (op, res) {
+            ("project-add", result) => project_add_result_response(result, ctx).await,
+            ("project-remove", Ok(out)) => project_remove_result_response(&out, ctx),
+            ("start", Ok(out)) => af_start_result_response(&out, ctx),
+            (_, result) => af_result_response(result, ctx),
+        };
+        if mutated
+            && let Some(state) = &ctx.server_state
+            && let Some(projector) = &state.af_projector
+        {
+            projector.notify_refresh();
         }
-        if op == "project-add" {
-            return Some(project_add_result_response(res, ctx).await);
-        }
-        if op == "start" {
-            return Some(match res {
-                Ok(out) => af_start_result_response(&out, ctx),
-                Err(err) => json_error_opts(
-                    StatusCode::BAD_GATEWAY,
-                    err.code,
-                    &err.message,
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
-            });
-        }
-        return Some(af_result_response(res, ctx));
+        return Some(response);
     }
 
     None

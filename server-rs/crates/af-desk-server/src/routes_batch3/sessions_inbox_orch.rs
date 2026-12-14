@@ -27,6 +27,7 @@ use crate::event_hub::sync_db_events_and_notify;
 use crate::features::af_cli::attach_inbox::{
     AF_INBOX_READ_ONLY_CODE, af_inbox_read_only_message, is_af_inbox_id, split_af_inbox_ids,
 };
+use crate::features::read_api::registry::Registry;
 use crate::orchestration::home_binding::{
     AmbiguityReason, TargetCandidate, TargetResolution, ambiguous_target_card, message_text,
     raw_message_sha256, resolve_named_target,
@@ -930,14 +931,20 @@ async fn wake_response(
     ctx: &Batch3Context<'_>,
     b1: &crate::routes_batch1::Batch1Context<'_>,
     request: WakeRequest,
+    registry: &Registry,
 ) -> Response<Full<Bytes>> {
     match wake_role(&RouteRoleWakePort { ctx }, ctx.db, request).await {
-        Ok(outcome) => json_response_opts(
-            StatusCode::OK,
-            &outcome.delivery,
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
+        Ok(mut outcome) => {
+            if let Some(Value::String(id)) = outcome.delivery.pointer_mut("/wake/projectId") {
+                registry.public_id(id);
+            }
+            json_response_opts(
+                StatusCode::OK,
+                &outcome.delivery,
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
         Err(err) => session_turn_error_response(ctx, err, b1),
     }
 }
@@ -982,7 +989,7 @@ fn resolve_target_epoch(
 }
 
 enum HomeRequestPlan {
-    Deliver(Box<HomeTargetBinding>, String),
+    Deliver(Box<HomeTargetBinding>, String, String),
     Card(Value),
 }
 
@@ -1016,8 +1023,10 @@ async fn handle_home_project_request(
     let request_id = body_str(&body, "requestId").map_or_else(new_uuid, str::to_string);
     let sha = raw_sha256.clone();
     let planned = run_db(ctx.db, move |db| {
+        let registry = Registry::aliases(db)?;
         let resolution = match target_project_id {
-            Some(project_id) => {
+            Some(mut project_id) => {
+                registry.storage_id(&mut project_id);
                 let epoch = resolve_target_epoch(db, &project_id, target_epoch)?;
                 TargetResolution::Exact(TargetCandidate {
                     project_id,
@@ -1030,6 +1039,8 @@ async fn handle_home_project_request(
         match resolution {
             TargetResolution::Exact(target) => {
                 let project_id = target.project_id.clone();
+                let mut public_id = project_id.clone();
+                registry.public_id(&mut public_id);
                 db.create_home_target_binding(NewHomeTargetBinding {
                     home_message_id,
                     request_id,
@@ -1037,9 +1048,12 @@ async fn handle_home_project_request(
                     target: Some((target.project_id, target.target_epoch)),
                     candidates: Vec::new(),
                 })
-                .map(|binding| HomeRequestPlan::Deliver(Box::new(binding), project_id))
+                .map(|binding| HomeRequestPlan::Deliver(Box::new(binding), project_id, public_id))
             }
-            TargetResolution::Ambiguous { reason, candidates } => {
+            TargetResolution::Ambiguous {
+                reason,
+                mut candidates,
+            } => {
                 let binding = db.create_home_target_binding(NewHomeTargetBinding {
                     home_message_id,
                     request_id,
@@ -1051,6 +1065,9 @@ async fn handle_home_project_request(
                         Vec::new()
                     },
                 })?;
+                for candidate in &mut candidates {
+                    registry.public_id(&mut candidate.project_id);
+                }
                 Ok(HomeRequestPlan::Card(ambiguous_target_card(
                     &binding,
                     reason,
@@ -1061,9 +1078,9 @@ async fn handle_home_project_request(
     })
     .await;
     match planned {
-        Ok(HomeRequestPlan::Deliver(binding, project_id)) => {
+        Ok(HomeRequestPlan::Deliver(binding, project_id, public_id)) => {
             let body = forwarded_home_body(&body);
-            deliver_home_binding(ctx, b1, *binding, project_id, raw_sha256, body).await
+            deliver_home_binding(ctx, b1, *binding, project_id, public_id, raw_sha256, body).await
         }
         Ok(HomeRequestPlan::Card(card)) => {
             json_response_opts(StatusCode::OK, &card, ctx.csp_host, ctx.skip_csp)
@@ -1097,7 +1114,6 @@ async fn handle_home_project_confirm(
         );
     };
     let target_epoch = body_str(&body, "targetEpoch").map(str::to_string);
-    let target_id = project_id.clone();
     let sha = raw_sha256.clone();
     let host_mode_confirm = ctx.host_state.current_mode();
     let confirmed = run_db(ctx.db, move |db| {
@@ -1113,14 +1129,20 @@ async fn handle_home_project_confirm(
                 message: "Confirmation text differs from the original home message.".to_string(),
             });
         }
+        let mut project_id = project_id;
+        let registry = Registry::aliases(db)?;
+        registry.storage_id(&mut project_id);
         let epoch = resolve_target_epoch(db, &project_id, target_epoch)?;
-        db.confirm_home_target_binding(&binding_id, &project_id, &epoch)
+        let binding = db.confirm_home_target_binding(&binding_id, &project_id, &epoch)?;
+        let mut public_id = project_id.clone();
+        registry.public_id(&mut public_id);
+        Ok((binding, project_id, public_id))
     })
     .await;
     match confirmed {
-        Ok(binding) => {
+        Ok((binding, target_id, public_id)) => {
             let body = forwarded_home_body(&body);
-            deliver_home_binding(ctx, b1, binding, target_id, raw_sha256, body).await
+            deliver_home_binding(ctx, b1, binding, target_id, public_id, raw_sha256, body).await
         }
         Err(err) => db_error_response(err, b1),
     }
@@ -1131,6 +1153,7 @@ async fn deliver_home_binding(
     b1: &crate::routes_batch1::Batch1Context<'_>,
     binding: HomeTargetBinding,
     project_id: String,
+    public_id: String,
     raw_sha256: String,
     body: Value,
 ) -> Response<Full<Bytes>> {
@@ -1143,20 +1166,27 @@ async fn deliver_home_binding(
         body,
     };
     match wake_role(&RouteRoleWakePort { ctx }, ctx.db, request).await {
-        Ok(outcome) => json_response_opts(
-            StatusCode::OK,
-            &json!({
-                "kind": "delivered",
-                "bindingId": binding.binding_id,
-                "homeMessageId": binding.home_message_id,
-                "projectId": outcome.grant.target().project_id(),
-                "sessionId": outcome.session_id,
-                "wake": outcome.grant.to_json(),
-                "turn": outcome.delivery,
-            }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
+        Ok(mut outcome) => {
+            let mut wake = outcome.grant.to_json();
+            wake["projectId"] = json!(public_id);
+            if let Some(id) = outcome.delivery.pointer_mut("/wake/projectId") {
+                *id = json!(public_id);
+            }
+            json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "kind": "delivered",
+                    "bindingId": binding.binding_id,
+                    "homeMessageId": binding.home_message_id,
+                    "projectId": public_id,
+                    "sessionId": outcome.session_id,
+                    "wake": wake,
+                    "turn": outcome.delivery,
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
         Err(err) => session_turn_error_response(ctx, err, b1),
     }
 }
@@ -1295,6 +1325,13 @@ pub async fn handle(
             {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
             }
+            let registry = if let Some(Value::String(id)) = body_create.get_mut("projectId") {
+                let registry = Registry::aliases(db)?;
+                registry.storage_id(id);
+                registry
+            } else {
+                Registry::default()
+            };
             let project_id = body_create
                 .get("projectId")
                 .and_then(Value::as_str)
@@ -1425,10 +1462,10 @@ pub async fn handle(
                 grant: effective_grant,
                 attended: autonomy_input.attended,
             };
-            Ok((resolved, initial_guard, create_provenance))
+            Ok((resolved, initial_guard, create_provenance, registry))
         })
         .await;
-        let (mut resolved, initial_guard, create_provenance) = match resolved_res {
+        let (mut resolved, initial_guard, create_provenance, registry) = match resolved_res {
             Ok(pair) => pair,
             Err(DbError::Conflict { code, .. })
                 if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
@@ -1570,6 +1607,7 @@ pub async fn handle(
         } else {
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
         }
+        registry.session(&mut session);
         return Some(json_response_opts(
             StatusCode::CREATED,
             &json!({
@@ -3195,7 +3233,15 @@ async fn handle_orchestration(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        return Some(wake_response(ctx, &b1, user_wake(RoleTarget::Orchestrator, body)).await);
+        return Some(
+            wake_response(
+                ctx,
+                &b1,
+                user_wake(RoleTarget::Orchestrator, body),
+                &Registry::default(),
+            )
+            .await,
+        );
     }
     if *method == Method::POST && sub == "/home/project-request" {
         return Some(handle_home_project_request(ctx, &b1).await);
@@ -3211,11 +3257,21 @@ async fn handle_orchestration(
     if let Some(rest) = sub.strip_prefix("/projects/")
         && let Some((pid, tail)) = rest.split_once('/')
     {
-        let project_id = pid.to_string();
+        let registry = match run_db(ctx.db, Registry::aliases).await {
+            Ok(registry) => registry,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        let mut project_id = pid.to_string();
+        registry.storage_id(&mut project_id);
         if tail == "status" && *method == Method::GET {
             let res = run_db(ctx.db, move |db| {
-                let project = db.get_project(&project_id)?;
-                let sessions = db.list_visible_sessions(Some(&project.id), None, None, false)?;
+                let mut project = db.get_project(&project_id)?;
+                let mut sessions =
+                    db.list_visible_sessions(Some(&project.id), None, None, false)?;
+                registry.public_id(&mut project.id);
+                for session in &mut sessions {
+                    registry.session(session);
+                }
                 Ok(json!({ "project": project, "sessions": sessions }))
             })
             .await;
@@ -3285,7 +3341,8 @@ async fn handle_orchestration(
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             }
             return Some(match res {
-                Ok((session, seq, archived_session_id)) => {
+                Ok((mut session, seq, archived_session_id)) => {
+                    registry.session(&mut session);
                     let mut payload = json!({ "session": session, "seq": seq });
                     if let Some(archived_id) = archived_session_id {
                         payload["archivedSessionId"] = Value::String(archived_id);
@@ -3310,13 +3367,20 @@ async fn handle_orchestration(
                 Err(r) => return Some(*r),
             };
             return Some(
-                wake_response(ctx, &b1, user_wake(RoleTarget::Pm(project_id), body)).await,
+                wake_response(
+                    ctx,
+                    &b1,
+                    user_wake(RoleTarget::Pm(project_id), body),
+                    &registry,
+                )
+                .await,
             );
         }
     }
     if sub == "/overview" && *method == Method::GET {
         let res = run_db(ctx.db, |db| {
-            let (orch, pms) = db.role_session_refs()?;
+            let (orch, mut pms) = db.role_session_refs()?;
+            Registry::aliases(db)?.public_keys(&mut pms);
             let notices = db.list_notices(None)?;
             let conflicts = db.list_conflicts(None)?;
             Ok(json!({

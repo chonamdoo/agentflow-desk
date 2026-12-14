@@ -39,9 +39,8 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 let matrix = crate::policy_api::execution_matrix(
                     db, &data_dir, &settings, host_mode, grant,
                 )?;
-                let projects = db.list_projects(false)?;
-                let sessions = db.snapshot_sessions()?;
-                let archived_counts = db.archived_session_counts()?;
+                let mut sessions = db.snapshot_sessions()?;
+                let mut archived_counts = db.archived_session_counts()?;
                 let mut inbox = db.list_inbox(Some("open"), None, 500)?;
                 let af_inbox_version = af_view.as_deref().map(|view| {
                     let (computed, version) = view.versioned_inbox();
@@ -73,7 +72,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 } else {
                     (Vec::new(), json!([]))
                 };
-                let (orchestrator, pms) = db.role_session_refs()?;
+                let (orchestrator, mut pms) = db.role_session_refs()?;
                 let providers = match discovery {
                     Some(cache) => {
                         let items = cache.snapshot_providers(&data_dir, &accounts);
@@ -119,6 +118,18 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     None
                 };
 
+                let registry = super::registry::Registry::snapshot(db, af_state.as_ref())?;
+                for session in &mut sessions {
+                    registry.session(session);
+                }
+                for item in &mut inbox {
+                    if let Some(id) = &mut item.project_id {
+                        registry.public_id(id);
+                    }
+                }
+                registry.public_keys(&mut archived_counts);
+                registry.public_keys(&mut pms);
+
                 let disabled = disabled_providers_from_settings(&settings);
                 let provider_descriptors = all_provider_dtos(Some(&data_dir), &disabled);
 
@@ -128,7 +139,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     "serverVersion": version,
                     "generatedAt": Utc::now().to_rfc3339(),
                     "settings": settings,
-                    "projects": projects,
+                    "projects": registry.projects,
                     "sessions": sessions,
                     "archivedSessionCounts": archived_counts,
                     "inbox": inbox,

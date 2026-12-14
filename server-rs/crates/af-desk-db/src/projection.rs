@@ -99,6 +99,25 @@ impl ProjectionReader {
         has_projection_tables(&conn)
     }
 
+    pub fn registered_projects(&self) -> Result<Option<Vec<(String, String)>>, DbError> {
+        let Some(conn) = self.open_readonly() else {
+            return Ok(None);
+        };
+        if !has_projection_tables(&conn) {
+            return Ok(None);
+        }
+        let tx = conn.unchecked_transaction()?;
+        let order = read_project_order(&tx);
+        let mut stmt = tx.prepare("SELECT id, path FROM projects ORDER BY rowid")?;
+        let mut rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<(String, String)>, _>>()?;
+        if !order.is_empty() {
+            rows.sort_by_key(|(id, _)| order.get(id).copied().unwrap_or(usize::MAX));
+        }
+        Ok(Some(rows))
+    }
+
     pub fn read_run_completion_map(&self) -> ProjectedRunCompletionMap {
         let Some(conn) = self.open_readonly() else {
             return ProjectedRunCompletionMap::default();

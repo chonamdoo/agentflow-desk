@@ -127,16 +127,25 @@ test("AF registration defines the project order and an empty registry hides SQLi
   const second = await addProject(page, "af-zeta");
   const legacy = await addProject(page, "sqlite-only");
   await api(page, "PATCH", `/projects/${first.id}`, { pinned: true });
-  const registered: string[] = [];
-  for (const project of [second, first]) {
+  const { sessionId } = await api<{ sessionId: string }>(page, "POST", "/sessions", {
+    projectId: first.id,
+    role: "agent",
+    provider: "claude",
+    purpose: "AF registration child task",
+    workKey: `task:e2e-registration-child-${Date.now()}`,
+  });
+  const register = async (path: string) => {
     const result = await api<{ registration: { project: { id: string } } }>(
       page,
       "POST",
       "/af/project-add",
-      { path: project.path },
+      { path },
     );
-    registered.push(result.registration.project.id);
-  }
+    return result.registration.project.id;
+  };
+  const secondAfId = await register(second.path);
+  const firstAfId = await register(first.path);
+  const registered = [secondAfId, firstAfId];
 
   await page.goto(server.url);
   const sidebar = page.locator("aside").first();
@@ -145,12 +154,31 @@ test("AF registration defines the project order and an empty registry hides SQLi
   await expect(sidebar.locator(`[data-project-id="${legacy.id}"]`)).toHaveCount(0);
   const listIds = async () =>
     (await api<{ id: string }[]>(page, "GET", "/projects")).map((project) => project.id);
-  const snapshotIds = async () =>
-    (await api<{ projects: { id: string }[] }>(page, "GET", "/snapshot")).projects.map(
-      (project) => project.id,
-    );
+  type Session = { id: string; projectId: string };
+  const snapshot = () =>
+    api<{ projects: { id: string }[]; sessions: Session[] }>(page, "GET", "/snapshot");
+  const projectDetail = (id: string) =>
+    api<{ id: string; path: string; pinned: boolean }>(page, "GET", `/projects/${id}`);
   expect(await listIds()).toEqual(registered);
-  expect(await snapshotIds()).toEqual(registered);
+  const active = await snapshot();
+  expect(active.projects.map((project) => project.id)).toEqual(registered);
+  expect(active.sessions.find((session) => session.id === sessionId)?.projectId).toBe(firstAfId);
+  expect(await projectDetail(firstAfId)).toMatchObject({ path: first.path, pinned: true });
+  const filtered = await api<Session[]>(page, "GET", `/sessions?projectId=${firstAfId}`);
+  expect(filtered).toContainEqual(expect.objectContaining({ id: sessionId, projectId: firstAfId }));
+  const updated = await api<{ id: string; pinned: boolean }>(
+    page,
+    "PATCH",
+    `/projects/${firstAfId}`,
+    {
+      pinned: false,
+    },
+  );
+  expect(updated).toMatchObject({ id: firstAfId, pinned: false });
+  expect((await projectDetail(first.id)).pinned).toBe(false);
+  await api(page, "PATCH", `/projects/${first.id}`, { pinned: true });
+  expect((await projectDetail(firstAfId)).pinned).toBe(true);
+  expect(await listIds()).toEqual(registered);
 
   writeFileSync(
     join(server.afStateDir, "board.json"),
@@ -161,7 +189,14 @@ test("AF registration defines the project order and an empty registry hides SQLi
     `${JSON.stringify({ event: "projects_removed" })}\n`,
   );
   await expect.poll(listIds).toEqual([]);
-  expect(await snapshotIds()).toEqual([]);
+  expect((await snapshot()).projects).toEqual([]);
   await expect.poll(() => rowIds(sidebar)).toEqual([]);
-  expect((await api<{ id: string }>(page, "GET", `/projects/${legacy.id}`)).id).toBe(legacy.id);
+  expect((await projectDetail(legacy.id)).id).toBe(legacy.id);
+  expect(await projectDetail(first.id)).toMatchObject({
+    id: first.id,
+    path: first.path,
+    pinned: true,
+  });
+  const child = await api<{ session: Session }>(page, "GET", `/sessions/${sessionId}/snapshot`);
+  expect(child.session).toMatchObject({ id: sessionId, projectId: first.id });
 });
