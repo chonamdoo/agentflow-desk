@@ -2916,6 +2916,7 @@ fn discover_native_skill_file_entries(
     let user_claude_skills = home.join(".claude").join("skills");
     let user_codex_skills = home.join(".codex").join("skills");
     let user_agy_skills = home.join(".gemini").join("antigravity-cli").join("skills");
+    let user_agy_config_skills = home.join(".gemini").join("config").join("skills");
     for (dir, root, provider, scope, pid, rel_prefix) in [
         (
             user_claude_skills.as_path(),
@@ -2940,6 +2941,14 @@ fn discover_native_skill_file_entries(
             "user",
             None,
             ".gemini/antigravity-cli/skills",
+        ),
+        (
+            user_agy_config_skills.as_path(),
+            "home",
+            SupportedProvider::Agy.id(),
+            "user",
+            None,
+            ".gemini/config/skills",
         ),
     ] {
         collect_native_skill_files(

@@ -1960,3 +1960,159 @@ async fn agent_config_mcp_promotes_legacy_servers_without_duplicates_or_cross_pr
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn migrated_agy_config_skills_discovered_editable_and_boundary_enforced() {
+    if run_with_isolated_home(
+        "migrated_agy_config_skills_discovered_editable_and_boundary_enforced",
+    ) {
+        return;
+    }
+
+    let home = PathBuf::from(std::env::var("HOME").expect("isolated HOME"));
+    let root = unique_temp_dir("agy-migrated-skills");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&lock_dir).expect("lock dir");
+
+    let config_dir = home.join(".gemini").join("config");
+    let config_skills = config_dir.join("skills");
+    let agy_plan_dir = config_skills.join("agy-plan");
+    let legacy_cli_dir = home.join(".gemini").join("antigravity-cli");
+    fs::create_dir_all(&agy_plan_dir).expect("agy-plan dir");
+    fs::create_dir_all(&legacy_cli_dir).expect("legacy cli dir");
+
+    let initial_skill =
+        "---\nname: agy-plan\ndescription: AGY planning workflow\n---\n# AGY Plan\n";
+    let settings_body = "{\"theme\":\"dark\"}\n";
+    let secrets_body = "{\"apiKey\":\"never-expose\"}\n";
+    fs::write(agy_plan_dir.join("SKILL.md"), initial_skill).expect("write skill");
+    fs::write(config_dir.join("settings.json"), settings_body).expect("write settings");
+    fs::write(config_dir.join("secrets.json"), secrets_body).expect("write secrets");
+    symlink(&config_skills, legacy_cli_dir.join("skills")).expect("symlink legacy skills");
+
+    let srv = spawn_server(test_config(data_dir, lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st_files, files_body) = http_req(port, Method::GET, "/api/agent-config/files", None).await;
+    assert_eq!(st_files, StatusCode::OK, "{files_body}");
+    let agy_files: Vec<&Value> = files_body["files"]
+        .as_array()
+        .expect("files array")
+        .iter()
+        .filter(|f| f["kind"] == "skill" && f["provider"] == "agy")
+        .collect();
+    assert_eq!(agy_files.len(), 1, "{agy_files:?}");
+    assert_eq!(agy_files[0]["name"], "agy-plan");
+    assert_eq!(agy_files[0]["root"], "home");
+    assert_eq!(
+        agy_files[0]["path"],
+        ".gemini/config/skills/agy-plan/SKILL.md"
+    );
+
+    let (st_skills, skills_body) =
+        http_req(port, Method::GET, "/api/agent-config/skills", None).await;
+    assert_eq!(st_skills, StatusCode::OK, "{skills_body}");
+    let agy_skills: Vec<&Value> = skills_body["skills"]
+        .as_array()
+        .expect("skills array")
+        .iter()
+        .filter(|s| s["provider"] == "agy")
+        .collect();
+    assert_eq!(agy_skills.len(), 1, "{agy_skills:?}");
+    assert_eq!(agy_skills[0]["name"], "agy-plan");
+    assert_eq!(agy_skills[0]["file"]["root"], "home");
+    assert_eq!(
+        agy_skills[0]["file"]["path"],
+        ".gemini/config/skills/agy-plan/SKILL.md"
+    );
+
+    let (st_get, file_body) = http_req(
+        port,
+        Method::GET,
+        "/api/agent-config/file?root=home&path=.gemini/config/skills/agy-plan/SKILL.md",
+        None,
+    )
+    .await;
+    assert_eq!(st_get, StatusCode::OK, "{file_body}");
+    assert_eq!(file_body["exists"], true);
+    assert_eq!(file_body["content"], initial_skill);
+    let sha = file_body["sha256"].as_str().expect("sha256").to_string();
+
+    let updated_skill =
+        "---\nname: agy-plan\ndescription: AGY planning workflow updated\n---\n# AGY Plan v2\n";
+    let (st_put, put_body) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/file",
+        Some(json!({
+            "root": "home",
+            "path": ".gemini/config/skills/agy-plan/SKILL.md",
+            "content": updated_skill,
+            "expectedSha256": sha,
+        })),
+    )
+    .await;
+    assert_eq!(st_put, StatusCode::OK, "{put_body}");
+    assert_eq!(put_body["ok"], true);
+    assert_eq!(
+        fs::read_to_string(agy_plan_dir.join("SKILL.md")).expect("read updated skill"),
+        updated_skill
+    );
+
+    for forbidden_path in [
+        ".gemini/config/settings.json",
+        ".gemini/config/secrets.json",
+        ".gemini/config/skills/../settings.json",
+        ".gemini/antigravity-cli/skills/agy-plan/SKILL.md",
+    ] {
+        let (st_fget, fget_body) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/agent-config/file?root=home&path={forbidden_path}"),
+            None,
+        )
+        .await;
+        assert!(
+            st_fget == StatusCode::BAD_REQUEST || st_fget == StatusCode::FORBIDDEN,
+            "GET {forbidden_path} must be rejected, got {st_fget}: {fget_body}"
+        );
+
+        let (st_fput, fput_body) = http_req(
+            port,
+            Method::PUT,
+            "/api/agent-config/file",
+            Some(json!({
+                "root": "home",
+                "path": forbidden_path,
+                "content": "tampered\n",
+            })),
+        )
+        .await;
+        assert!(
+            st_fput == StatusCode::BAD_REQUEST || st_fput == StatusCode::FORBIDDEN,
+            "PUT {forbidden_path} must be rejected, got {st_fput}: {fput_body}"
+        );
+    }
+
+    assert_eq!(
+        fs::read_to_string(config_dir.join("settings.json")).expect("settings unchanged"),
+        settings_body
+    );
+    assert_eq!(
+        fs::read_to_string(config_dir.join("secrets.json")).expect("secrets unchanged"),
+        secrets_body
+    );
+    assert_eq!(
+        fs::read_to_string(agy_plan_dir.join("SKILL.md"))
+            .expect("skill unchanged after rejected symlink put"),
+        updated_skill
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
