@@ -44,19 +44,38 @@ test("C30 (#840 / #1292): real server builtin catalog + installed row, /installs
     const measureLayout = async (
       page: import("@playwright/test").Page,
       theme: "dark" | "light",
+      scrollRowIntoView = false,
     ) => {
       await page.evaluate((mode) => {
         document.documentElement.classList.toggle("dark", mode === "dark");
         document.documentElement.style.colorScheme = mode;
       }, theme);
-      await page.waitForTimeout(120);
+      if (scrollRowIntoView) {
+        const rowLoc = page.getByTestId("mcp-installed-row-playwright");
+        await rowLoc.scrollIntoViewIfNeeded();
+        await rowLoc.evaluate((el) => el.scrollIntoView({ block: "center", inline: "nearest" }));
+      }
+      await page.waitForTimeout(150);
       return page.evaluate(() => {
         const overflowX = document.documentElement.scrollWidth - window.innerWidth;
         const view = document.querySelector<HTMLElement>('[data-testid="mcp-marketplace-view"]');
         const errBox = document.querySelector<HTMLElement>('[data-testid="mcp-marketplace-error"]');
         const errStyle = errBox ? getComputedStyle(errBox) : null;
+        const row = document.querySelector<HTMLElement>(
+          '[data-testid="mcp-installed-row-playwright"]',
+        );
+        const infoCol = row?.firstElementChild as HTMLElement | null;
+        const actionsCol = row?.lastElementChild as HTMLElement | null;
+        const providers = document.querySelector<HTMLElement>(
+          '[data-testid="mcp-install-providers-playwright"]',
+        );
+        const versionEl = providers?.previousElementSibling as HTMLElement | null;
+        const rowRect = row?.getBoundingClientRect();
+        const infoRect = infoCol?.getBoundingClientRect();
+        const actRect = actionsCol?.getBoundingClientRect();
         return {
           overflowX,
+          viewportHeight: window.innerHeight,
           viewVisible: Boolean(view && view.getBoundingClientRect().width > 0),
           errPadDiffX: errStyle
             ? Math.abs(
@@ -68,6 +87,28 @@ test("C30 (#840 / #1292): real server builtin catalog + installed row, /installs
                 Number.parseFloat(errStyle.paddingTop) - Number.parseFloat(errStyle.paddingBottom),
               )
             : 0,
+          rowTop: rowRect ? Math.round(rowRect.top * 10) / 10 : -1,
+          rowBottom: rowRect ? Math.round(rowRect.bottom * 10) / 10 : -1,
+          rowFullyInViewport: Boolean(
+            rowRect && rowRect.top >= 0 && rowRect.bottom <= window.innerHeight,
+          ),
+          infoColWidth: infoRect ? Math.round(infoRect.width * 10) / 10 : 0,
+          infoColClippedX: Boolean(infoCol && infoCol.scrollWidth > infoCol.clientWidth + 1),
+          versionClippedX: Boolean(versionEl && versionEl.scrollWidth > versionEl.clientWidth + 1),
+          providersWidth: providers
+            ? Math.round(providers.getBoundingClientRect().width * 10) / 10
+            : 0,
+          infoActionsOverlap: Boolean(
+            infoRect &&
+              actRect &&
+              infoRect.left < actRect.right &&
+              infoRect.right > actRect.left &&
+              infoRect.top < actRect.bottom &&
+              infoRect.bottom > actRect.top,
+          ),
+          actionsStackedBelowInfo: Boolean(
+            infoRect && actRect && actRect.top >= infoRect.bottom - 1,
+          ),
           bodyBg: getComputedStyle(document.body).backgroundColor,
         };
       });
@@ -178,12 +219,18 @@ test("C30 (#840 / #1292): real server builtin catalog + installed row, /installs
     expect(wideDarkErr.overflowX).toBeLessThanOrEqual(0);
     expect(wideDarkErr.errPadDiffX).toBeLessThanOrEqual(1.5);
     expect(wideDarkErr.errPadDiffY).toBeLessThanOrEqual(1.5);
+    expect(wideDarkErr.infoColClippedX).toBe(false);
+    expect(wideDarkErr.versionClippedX).toBe(false);
+    expect(wideDarkErr.infoActionsOverlap).toBe(false);
     if (evidDir) {
       await widePage.screenshot({ path: join(evidDir, "c30-840-wide1280-dark-installs503.png") });
     }
 
     const wideLightErr = await measureLayout(widePage, "light");
     expect(wideLightErr.overflowX).toBeLessThanOrEqual(0);
+    expect(wideLightErr.infoColClippedX).toBe(false);
+    expect(wideLightErr.versionClippedX).toBe(false);
+    expect(wideLightErr.infoActionsOverlap).toBe(false);
     if (evidDir) {
       await widePage.screenshot({ path: join(evidDir, "c30-840-wide1280-light-installs503.png") });
     }
@@ -239,26 +286,54 @@ test("C30 (#840 / #1292): real server builtin catalog + installed row, /installs
     await expect(touchPage.getByTestId("mcp-marketplace-catalog-error")).toHaveCount(0);
     await expect(touchPage.getByTestId("mcp-installed-row-playwright")).toBeVisible();
 
-    const touchDarkErr = await measureLayout(touchPage, "dark");
+    const touchDarkErr = await measureLayout(touchPage, "dark", true);
     expect(touchDarkErr.overflowX).toBeLessThanOrEqual(0);
     expect(touchDarkErr.errPadDiffX).toBeLessThanOrEqual(1.5);
     expect(touchDarkErr.errPadDiffY).toBeLessThanOrEqual(1.5);
+    expect(touchDarkErr.rowTop).toBeGreaterThanOrEqual(0);
+    expect(touchDarkErr.rowBottom).toBeLessThanOrEqual(touchDarkErr.viewportHeight);
+    expect(touchDarkErr.rowFullyInViewport).toBe(true);
+    expect(touchDarkErr.infoColWidth).toBeGreaterThanOrEqual(250);
+    expect(touchDarkErr.infoColClippedX).toBe(false);
+    expect(touchDarkErr.versionClippedX).toBe(false);
+    expect(touchDarkErr.infoActionsOverlap).toBe(false);
+    expect(touchDarkErr.actionsStackedBelowInfo).toBe(true);
     if (evidDir) {
-      await touchPage.screenshot({ path: join(evidDir, "c30-840-touch390-dark-installs503.png") });
+      await touchPage.screenshot({ path: join(evidDir, "452c-touch390-dark-row-in-view.png") });
     }
 
-    const touchLightErr = await measureLayout(touchPage, "light");
+    const touchLightErr = await measureLayout(touchPage, "light", true);
     expect(touchLightErr.overflowX).toBeLessThanOrEqual(0);
+    expect(touchLightErr.rowTop).toBeGreaterThanOrEqual(0);
+    expect(touchLightErr.rowBottom).toBeLessThanOrEqual(touchLightErr.viewportHeight);
+    expect(touchLightErr.rowFullyInViewport).toBe(true);
+    expect(touchLightErr.infoColWidth).toBeGreaterThanOrEqual(250);
+    expect(touchLightErr.infoColClippedX).toBe(false);
+    expect(touchLightErr.versionClippedX).toBe(false);
+    expect(touchLightErr.infoActionsOverlap).toBe(false);
+    expect(touchLightErr.actionsStackedBelowInfo).toBe(true);
     if (evidDir) {
-      await touchPage.screenshot({ path: join(evidDir, "c30-840-touch390-light-installs503.png") });
+      await touchPage.screenshot({ path: join(evidDir, "452c-touch390-light-row-in-view.png") });
     }
 
     touchInject503 = false;
-    await touchPage.getByRole("button", { name: "새로고침" }).click();
+    await touchPage.getByRole("button", { name: "새로고침" }).tap();
     await expect(touchPage.getByTestId("mcp-marketplace-error")).toHaveCount(0, {
       timeout: 15_000,
     });
     await expect(touchPage.getByTestId("mcp-installed-row-playwright")).toBeVisible();
+    const toggleBtn = touchPage.getByTestId("mcp-toggle-playwright");
+    await toggleBtn.scrollIntoViewIfNeeded();
+    await expect(toggleBtn).toHaveText("끄기");
+    await toggleBtn.tap();
+    await expect(toggleBtn).toHaveText("켜기", { timeout: 15_000 });
+    await toggleBtn.tap();
+    await expect(toggleBtn).toHaveText("끄기", { timeout: 15_000 });
+    const touchRecoveredInView = await measureLayout(touchPage, "dark", true);
+    expect(touchRecoveredInView.rowFullyInViewport).toBe(true);
+    expect(touchRecoveredInView.infoColClippedX).toBe(false);
+    expect(touchRecoveredInView.versionClippedX).toBe(false);
+    expect(touchRecoveredInView.actionsStackedBelowInfo).toBe(true);
     if (evidDir) {
       await touchPage.screenshot({ path: join(evidDir, "c30-840-touch390-recovered.png") });
       writeFileSync(
