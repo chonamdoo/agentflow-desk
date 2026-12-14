@@ -7160,6 +7160,7 @@ impl DeskApp {
                         self.surface_state
                             .on_transport_closed("realtime disconnected");
                         self.home_project_request_state.dismiss();
+                        self.pending_target_suggestion = None;
                         self.factory_stop
                             .update(cx, |control, cx| control.lost_transport(cx));
                         self.bots_pane
@@ -14658,9 +14659,9 @@ impl DeskApp {
         }
     }
 
-    fn current_bots_draft_target_key(
+    pub(crate) fn current_bots_draft_target_key(
         &self,
-        cx: &Context<Self>,
+        cx: &App,
     ) -> Option<project_home_starters::DraftTargetKey> {
         let pane = self.bots_pane.read(cx);
         if let Some(room_id) = pane.active_room_id() {
@@ -14670,7 +14671,6 @@ impl DeskApp {
         } else {
             pane.selected_bot_id()
                 .map(str::to_string)
-                .or_else(|| self.active_bot_id.clone())
                 .map(project_home_starters::DraftTargetKey::Bot)
         }
     }
@@ -15130,15 +15130,16 @@ impl DeskApp {
         })
     }
 
-    fn render_bots_pre_send_strip(
+    pub(crate) fn current_bots_pre_send_target_summary(
         &self,
-        workspace_width: f32,
-        palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
+        cx: &App,
+    ) -> Option<project_home_confirm::PreSendTargetSummary> {
         let bots_pane = self.bots_pane.read(cx);
-        let summary = if let Some(room_id) = bots_pane.active_room_id() {
-            let room = self.rooms_snapshot.iter().find(|r| r.room_id == room_id)?;
+        if let Some(room) = bots_pane.active_room().or_else(|| {
+            bots_pane
+                .active_room_id()
+                .and_then(|rid| self.rooms_snapshot.iter().find(|r| r.room_id == rid))
+        }) {
             let readers = room
                 .member_bot_ids()
                 .into_iter()
@@ -15152,22 +15153,31 @@ impl DeskApp {
                 })
                 .collect();
             let replier = bots_pane.room_reply_target_label(room);
-            project_home_confirm::build_group_room_target_summary(
+            Some(project_home_confirm::build_group_room_target_summary(
                 &room.room_id,
                 &room.name,
                 readers,
                 replier,
-            )
-        } else if let Some(bot_id) = self.active_bot_id.as_deref() {
+            ))
+        } else if let Some(bot_id) = bots_pane.selected_bot_id() {
             let bot = bots_pane.bots().iter().find(|b| b.bot_id == bot_id)?;
-            project_home_confirm::build_personal_bot_target_summary(
+            Some(project_home_confirm::build_personal_bot_target_summary(
                 &bot.bot_id,
                 display_bot_title(bot),
                 &bot.role,
-            )
+            ))
         } else {
-            return None;
-        };
+            None
+        }
+    }
+
+    fn render_bots_pre_send_strip(
+        &self,
+        workspace_width: f32,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let summary = self.current_bots_pre_send_target_summary(cx)?;
         let readiness = project_home_confirm::evaluate_pre_send_readiness(
             self.surface_state.connection.connected,
             self.surface_state.can_start_work(),

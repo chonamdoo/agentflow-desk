@@ -5,7 +5,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use desk_protocol::{CreateBotRequest, CreateRoomRequest, DeskClient, DeskConfig, HostMode};
+use desk_protocol::{
+    ConnectionState, CreateBotRequest, CreateRoomRequest, DeskClient, DeskConfig, HostMode,
+};
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, Bounds, Entity, WindowBounds, WindowOptions,
     point, px, size,
@@ -17,8 +19,10 @@ use crate::bench::BenchTracker;
 use crate::cli::Args;
 use crate::composer::{ComposerAttachment, ComposerAttachmentKind};
 use crate::icons::DeskAssets;
-use crate::project_home_confirm::PreSendReadiness;
-use crate::project_home_starters::{StarterAction, StarterResolutionMode, home_starter_cards};
+use crate::project_home_confirm::{PreSendReadiness, PreSendTargetKind};
+use crate::project_home_starters::{
+    DraftTargetKey, StarterAction, StarterResolutionMode, home_starter_cards,
+};
 use crate::thread_pane::can_interrupt_session;
 use crate::ui_components::home_project_request::{HomeProjectRequestUiState, HomeProjectTarget};
 use crate::{CenterMode, DeskApp, build_app_keybindings};
@@ -810,13 +814,16 @@ pub fn run() {
                     "S1 bypass lost session A attachment"
                 );
 
+                backend_flow.refresh_bots();
                 let _ = ui_tx_flow.try_send(BackendMsg::SelectBot(bot_a_id.clone()));
-                wait_for_ui(cx, &app_entity, "return to Bot A", |cx| {
+                wait_for_ui(cx, &app_entity, "return to Bot A with hydrated bot roster", |cx| {
                     app_entity
                         .read_with(cx, |app, cx| {
+                            let pane = app.bots_pane.read(cx);
                             app.center_mode == CenterMode::Bots
-                                && app.bots_pane.read(cx).selected_bot_id()
-                                    == Some(bot_a_id.as_str())
+                                && pane.selected_bot_id() == Some(bot_a_id.as_str())
+                                && pane.has_bot(&bot_a_id)
+                                && pane.has_bot(&bot_b_id)
                         })
                         .expect("read Bot A return")
                 })
@@ -854,6 +861,25 @@ pub fn run() {
                     })
                     .expect("bypassed select_room");
                 settle_and_draw(cx, any_win).await;
+                let (room_priority_summary, room_priority_draft_key) = app_entity
+                    .read_with(cx, |app, cx| {
+                        (
+                            app.current_bots_pre_send_target_summary(cx),
+                            app.current_bots_draft_target_key(cx),
+                        )
+                    })
+                    .expect("read room priority pre-send target");
+                assert_eq!(
+                    room_priority_summary.map(|s| s.target),
+                    Some(PreSendTargetKind::GroupRoom {
+                        room_id: room_id.clone(),
+                    }),
+                    "Room must take priority over selected_bot_id and active_bot_id"
+                );
+                assert_eq!(
+                    room_priority_draft_key,
+                    Some(DraftTargetKey::Room(room_id.clone()))
+                );
                 let (room_init_text, room_init_files) = read_bots_draft(cx, &app_entity);
                 assert_eq!(room_init_text, "");
                 assert!(room_init_files.is_empty());
@@ -934,6 +960,160 @@ pub fn run() {
                     handoff_files,
                     vec!["bot-b.txt".to_string()],
                     "handoff_to_bot dropped Bot B attachment"
+                );
+                let (active_bot_after_handoff, pre_send_summary_after_handoff) = app_entity
+                    .read_with(cx, |app, cx| {
+                        (
+                            app.active_bot_id.clone(),
+                            app.current_bots_pre_send_target_summary(cx),
+                        )
+                    })
+                    .expect("read pre-send target summary after handoff_to_bot");
+                assert_eq!(
+                    active_bot_after_handoff.as_deref(),
+                    Some(bot_a_id.as_str()),
+                    "test precondition: handoff_to_bot leaves DeskApp::active_bot_id on Bot A"
+                );
+                let summary_after_handoff = pre_send_summary_after_handoff
+                    .expect("render_bots_pre_send_strip summary after handoff_to_bot");
+                assert_eq!(
+                    summary_after_handoff.target,
+                    PreSendTargetKind::PersonalBot {
+                        bot_id: bot_b_id.clone(),
+                    },
+                    "pre-send target strip must resolve selected Bot B after handoff_to_bot"
+                );
+                let bot_a_msgs_before_handoff_send = runtime_flow
+                    .block_on(client_flow.list_bot_messages(&bot_a_id))
+                    .expect("list Bot A messages before handoff send")
+                    .len();
+                let bot_b_msgs_before_handoff_send = runtime_flow
+                    .block_on(client_flow.list_bot_messages(&bot_b_id))
+                    .expect("list Bot B messages before handoff send")
+                    .len();
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.trigger_submit(cx);
+                        });
+                    })
+                    .expect("submit handoff message to selected Bot B");
+                let handoff_send_deadline = Instant::now() + Duration::from_secs(10);
+                let mut handoff_received_on_b = false;
+                while Instant::now() < handoff_send_deadline {
+                    let b_msgs = runtime_flow
+                        .block_on(client_flow.list_bot_messages(&bot_b_id))
+                        .expect("poll Bot B messages after handoff send");
+                    if b_msgs.len() > bot_b_msgs_before_handoff_send
+                        && b_msgs
+                            .iter()
+                            .any(|m| m.content.contains("핵심 요약 본문"))
+                    {
+                        handoff_received_on_b = true;
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                }
+                assert!(
+                    handoff_received_on_b,
+                    "real server did not receive handoff message on displayed Bot B"
+                );
+                let bot_a_msgs_after_handoff_send = runtime_flow
+                    .block_on(client_flow.list_bot_messages(&bot_a_id))
+                    .expect("list Bot A messages after handoff send")
+                    .len();
+                assert_eq!(
+                    bot_a_msgs_after_handoff_send, bot_a_msgs_before_handoff_send,
+                    "handoff submit leaked to stale DeskApp::active_bot_id (Bot A)"
+                );
+                set_bots_draft(
+                    cx,
+                    &app_entity,
+                    "봇 B 기존 초안",
+                    Some(make_attachment(&root_flow, "bot-b.txt")),
+                );
+                settle_and_draw(cx, any_win).await;
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.clear_selection(cx);
+                        });
+                    })
+                    .expect("deselect bots_pane while bots exist and active_bot_id is Bot A");
+                settle_and_draw(cx, any_win).await;
+                let (
+                    deselect_active_bot,
+                    deselect_selected_bot,
+                    deselect_room,
+                    deselect_summary,
+                    deselect_draft_key,
+                    deselect_bots_len,
+                ) = app_entity
+                    .read_with(cx, |app, cx| {
+                        let pane = app.bots_pane.read(cx);
+                        (
+                            app.active_bot_id.clone(),
+                            pane.selected_bot_id().map(str::to_string),
+                            pane.active_room_id().map(str::to_string),
+                            app.current_bots_pre_send_target_summary(cx),
+                            app.current_bots_draft_target_key(cx),
+                            pane.bots().len(),
+                        )
+                    })
+                    .expect("read deselected state");
+                assert_eq!(deselect_active_bot.as_deref(), Some(bot_a_id.as_str()));
+                assert!(deselect_bots_len >= 2);
+                assert_eq!(deselect_selected_bot, None);
+                assert_eq!(deselect_room, None);
+                assert_eq!(
+                    deselect_summary, None,
+                    "deselected BotsPane must never fall back to stale active_bot_id"
+                );
+                assert_eq!(
+                    deselect_draft_key, None,
+                    "deselected BotsPane draft target must be None without active_bot_id fallback"
+                );
+                let (deselect_text, deselect_files) = read_bots_draft(cx, &app_entity);
+                assert_eq!(deselect_text, "");
+                assert!(deselect_files.is_empty());
+                let bot_a_msgs_before_deselect_submit = runtime_flow
+                    .block_on(client_flow.list_bot_messages(&bot_a_id))
+                    .expect("list Bot A messages before deselected submit")
+                    .len();
+                let bot_b_msgs_before_deselect_submit = runtime_flow
+                    .block_on(client_flow.list_bot_messages(&bot_b_id))
+                    .expect("list Bot B messages before deselected submit")
+                    .len();
+                set_bots_draft(cx, &app_entity, "선택 해제 중 발송 금지", None);
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.trigger_submit(cx);
+                        });
+                    })
+                    .expect("trigger_submit while deselected must be a no-op");
+                settle_and_draw(cx, any_win).await;
+                let bot_a_msgs_after_deselect_submit = runtime_flow
+                    .block_on(client_flow.list_bot_messages(&bot_a_id))
+                    .expect("list Bot A messages after deselected submit")
+                    .len();
+                let bot_b_msgs_after_deselect_submit = runtime_flow
+                    .block_on(client_flow.list_bot_messages(&bot_b_id))
+                    .expect("list Bot B messages after deselected submit")
+                    .len();
+                assert_eq!(
+                    bot_a_msgs_after_deselect_submit,
+                    bot_a_msgs_before_deselect_submit
+                );
+                assert_eq!(
+                    bot_b_msgs_after_deselect_submit,
+                    bot_b_msgs_before_deselect_submit
+                );
+                println!(
+                    "BOTS_PRE_SEND_SINGLE_SOURCE_VERIFIED room_priority=true handoff_target_bot_b=true server_received_bot_b=true deselect_no_active_bot_fallback=true"
                 );
 
                 app_entity
@@ -1757,8 +1937,52 @@ pub fn run() {
                         .expect("read cancel cleared")
                 })
                 .await;
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.thread_pane.update(cx, |pane, cx| {
+                            pane.composer.clear();
+                            pane.composer
+                                .replace_text_in_range(None, "/pm ambiguous-disconnect 연결 해제 확인");
+                            pane.trigger_send(cx);
+                        });
+                    })
+                    .expect("send 5th ambiguous request before disconnect");
+                wait_for_ui(
+                    cx,
+                    &app_entity,
+                    "5th Ambiguous + pending_target_suggestion before disconnect",
+                    |cx| {
+                        app_entity
+                            .read_with(cx, |app, _| {
+                                matches!(
+                                    app.home_project_request_state,
+                                    HomeProjectRequestUiState::Ambiguous { .. }
+                                ) && app.pending_target_suggestion.is_some()
+                            })
+                            .expect("read 5th ambiguous before disconnect")
+                    },
+                )
+                .await;
+                let _ = ui_tx_flow.try_send(BackendMsg::RealtimeConnectionChanged(
+                    ConnectionState::Disconnected,
+                ));
+                wait_for_ui(
+                    cx,
+                    &app_entity,
+                    "ConnectionState::Disconnected clears ambiguous and pending_target_suggestion",
+                    |cx| {
+                        app_entity
+                            .read_with(cx, |app, _| {
+                                app.home_project_request_state == HomeProjectRequestUiState::Idle
+                                    && app.pending_target_suggestion.is_none()
+                            })
+                            .expect("read disconnected cleared")
+                    },
+                )
+                .await;
                 println!(
-                    "AMBIGUOUS_PROPOSAL_CONFIRM_E2E_VERIFIED binding_id={ambig_binding_id} project_id={ambig_cand_id} auto_send=false detach_restore=true new_draft_preserved=true cancel_cleared=true"
+                    "AMBIGUOUS_PROPOSAL_CONFIRM_E2E_VERIFIED binding_id={ambig_binding_id} project_id={ambig_cand_id} auto_send=false detach_restore=true new_draft_preserved=true cancel_cleared=true disconnect_cleared=true"
                 );
 
                 backend_flow.shutdown();

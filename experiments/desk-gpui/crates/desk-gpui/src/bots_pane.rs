@@ -4878,6 +4878,19 @@ impl BotsPane {
         self.selection.active_room_id()
     }
 
+    pub fn active_room(&self) -> Option<&RoomSummary> {
+        self.active_room_and_messages_ref().map(|(room, _)| room)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.update_selection(false, |sel, _| {
+            sel.set_active_room_id(None);
+            sel.set_selected_bot_id(None);
+        });
+        cx.notify();
+    }
+
     fn update_selection<R>(
         &mut self,
         discard_previous_draft: bool,
@@ -7149,7 +7162,7 @@ impl BotsPane {
         cx.notify();
     }
 
-    fn trigger_submit(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn trigger_submit(&mut self, cx: &mut Context<Self>) {
         if self.is_input_disabled() || self.composer.is_composing() {
             return;
         }
