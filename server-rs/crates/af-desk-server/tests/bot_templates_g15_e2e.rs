@@ -2373,5 +2373,57 @@ async fn duplicate_explicit_bot_id_returns_409_conflict_without_sqlite_leak() {
         .collect();
     assert_eq!(race_matches.len(), 1, "{listed}");
 
+    let (st_p1, p1) = req_json(
+        p,
+        "POST",
+        "/api/bots",
+        Some(json!({
+            "botId": "c09-primary-http-1",
+            "slug": "c09-primary-http-1",
+            "displayName": "Primary HTTP 1",
+            "kind": "primary",
+            "role": "assistant"
+        })),
+    )
+    .await;
+    assert_eq!(st_p1, StatusCode::CREATED, "{p1}");
+
+    let (st_p2, p2) = req_json(
+        p,
+        "POST",
+        "/api/bots",
+        Some(json!({
+            "botId": "c09-primary-http-2",
+            "slug": "c09-primary-http-2",
+            "displayName": "Primary HTTP 2",
+            "kind": "primary",
+            "role": "assistant"
+        })),
+    )
+    .await;
+    assert_eq!(st_p2, StatusCode::CONFLICT, "{p2}");
+    assert_eq!(p2["error"]["code"], "primary_bot_already_exists");
+    let p2_text = p2.to_string();
+    assert!(!p2_text.contains("UNIQUE"), "{p2_text}");
+    assert!(!p2_text.contains("bots.kind"), "{p2_text}");
+
+    let (st_p1_arch, _) = req_json(p, "DELETE", "/api/bots/c09-primary-http-1", None).await;
+    assert_eq!(st_p1_arch, StatusCode::OK);
+    let (st_p3, p3) = req_json(
+        p,
+        "POST",
+        "/api/bots",
+        Some(json!({
+            "botId": "c09-primary-http-3",
+            "slug": "c09-primary-http-3",
+            "displayName": "Primary HTTP 3",
+            "kind": "primary",
+            "role": "assistant"
+        })),
+    )
+    .await;
+    assert_eq!(st_p3, StatusCode::CREATED, "{p3}");
+    assert_eq!(p3["bot"]["botId"], "c09-primary-http-3");
+
     h.shutdown().await;
 }
