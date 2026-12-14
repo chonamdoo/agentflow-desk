@@ -47,7 +47,7 @@ export function WebRefreshGuideDialog({
             aria-label={t("settings.updates.guideClose")}
             data-testid="web-refresh-guide-close"
             onClick={() => onOpenChange(false)}
-            className="size-[var(--sz-control-lg)] rounded-[var(--r-md)] text-[var(--fg3,var(--muted-foreground))] hover:bg-[var(--s2,var(--muted))] focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--sealed,var(--ring))]"
+            className="size-[var(--sz-control-lg)] rounded-[var(--r-md)] text-[var(--fg3,var(--muted-foreground))] hover:bg-[var(--s2,var(--muted))] focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ember,var(--ring))]"
           >
             <X className="size-[var(--sz-icon-lg)]" strokeWidth={1.8} />
           </Button>
@@ -73,7 +73,7 @@ export function WebRefreshGuideDialog({
             {unsaved.hasUnsavedWork && (
               <div
                 data-testid="web-refresh-guide-unsaved"
-                className="mb-[var(--s3u)] rounded-[var(--r-lg)] bg-[color-mix(in_oklch,var(--sealed)_15%,transparent)] px-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-ui)] font-medium text-[var(--sealed)]"
+                className="mb-[var(--s3u)] rounded-[var(--r-lg)] bg-[color-mix(in_oklch,var(--ember)_15%,transparent)] px-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-ui)] font-medium text-[var(--ember)]"
               >
                 {t("settings.updates.guideUnsavedWarning", {
                   drafts: unsaved.draftCount,
@@ -92,7 +92,7 @@ export function WebRefreshGuideDialog({
             size="lg"
             data-testid="web-refresh-guide-confirm"
             onClick={() => onOpenChange(false)}
-            className="min-h-[var(--sz-control-lg)] w-full rounded-[var(--r-lg)] bg-[var(--sealed)] px-[var(--s4u)] text-[length:var(--t-body)] font-semibold text-[var(--action-ink,var(--primary-foreground))] hover:bg-[var(--sealed)] hover:brightness-[1.08]"
+            className="min-h-[var(--sz-control-lg)] w-full rounded-[var(--r-lg)] px-[var(--s4u)] text-[length:var(--t-body)] font-semibold"
           >
             {t("settings.updates.guideConfirm")}
           </Button>

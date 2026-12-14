@@ -200,7 +200,7 @@ export function WebUpdateCard({
               "flex size-[var(--s8u)] shrink-0 items-center justify-center rounded-[var(--r-lg)]",
               isError || isDisabled
                 ? "bg-[var(--s2,var(--muted))] text-[var(--fg,var(--foreground))]"
-                : "bg-[color-mix(in_oklch,var(--sealed)_15%,transparent)] text-[var(--sealed)]",
+                : "bg-[color-mix(in_oklch,var(--ember)_15%,transparent)] text-[var(--ember)]",
             )}
           >
             {isCurrent ? (
@@ -232,7 +232,7 @@ export function WebUpdateCard({
               {isAvailable && targetVersion && (
                 <>
                   <span aria-hidden="true">→</span>
-                  <b className="font-semibold text-[var(--sealed)]">{targetVersion}</b>
+                  <b className="font-semibold text-[var(--ember)]">{targetVersion}</b>
                 </>
               )}
               {evaluation.versionMismatch && evaluation.serverVersion && (
@@ -273,7 +273,7 @@ export function WebUpdateCard({
             onToggle={(e) => setNotesOpen(e.currentTarget.open)}
             data-testid="web-update-notes-details"
           >
-            <summary className="flex min-h-[var(--sz-control-lg)] cursor-pointer list-none items-center justify-between gap-[var(--s2_5u)] border-y border-[var(--line-2,var(--border))] pr-[var(--s1_5u)] font-semibold focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--sealed,var(--ring))] [&::-webkit-details-marker]:hidden">
+            <summary className="flex min-h-[var(--sz-control-lg)] cursor-pointer list-none items-center justify-between gap-[var(--s2_5u)] border-y border-[var(--line-2,var(--border))] pr-[var(--s1_5u)] font-semibold focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ember,var(--ring))] [&::-webkit-details-marker]:hidden">
               <span>{t("settings.updates.notesSummary")}</span>
               <ChevronRight
                 className={cn(
@@ -307,7 +307,7 @@ export function WebUpdateCard({
                     href={notesQuery.data.url}
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex items-center gap-[var(--s1u)] font-medium text-[var(--sealed)] underline-offset-2 hover:underline"
+                    className="inline-flex items-center gap-[var(--s1u)] font-medium text-[var(--ember)] underline-offset-2 hover:underline"
                   >
                     <ExternalLink className="size-3.5" aria-hidden="true" />
                     {t("settings.updates.notesLink")}
@@ -327,7 +327,7 @@ export function WebUpdateCard({
                 size="lg"
                 data-testid="web-update-guide-btn"
                 onClick={() => setGuideOpen(true)}
-                className="min-h-[var(--sz-control-lg)] gap-[var(--s2_5u)] rounded-[var(--r-lg)] bg-[var(--sealed)] px-[var(--s4u)] text-[length:var(--t-body)] font-semibold text-[var(--action-ink,var(--primary-foreground))] hover:bg-[var(--sealed)] hover:brightness-[1.08]"
+                className="min-h-[var(--sz-control-lg)] gap-[var(--s2_5u)] rounded-[var(--r-lg)] px-[var(--s4u)] text-[length:var(--t-body)] font-semibold"
               >
                 {t("settings.updates.refreshGuideBtn")}
               </Button>
@@ -359,7 +359,7 @@ export function WebUpdateCard({
               data-testid="web-update-check-btn"
               disabled={isDisabled}
               onClick={() => void handleCheckUpdates()}
-              className="min-h-[var(--sz-control-lg)] gap-[var(--s2_5u)] rounded-[var(--r-lg)] bg-[var(--sealed)] px-[var(--s4u)] text-[length:var(--t-body)] font-semibold text-[var(--action-ink,var(--primary-foreground))] hover:bg-[var(--sealed)] hover:brightness-[1.08]"
+              className="min-h-[var(--sz-control-lg)] gap-[var(--s2_5u)] rounded-[var(--r-lg)] px-[var(--s4u)] text-[length:var(--t-body)] font-semibold"
             >
               {isError ? t("settings.updates.retryBtn") : t("settings.updates.checkBtn")}
             </Button>
@@ -401,7 +401,7 @@ export function WebUpdateSection() {
 
   return (
     <div data-testid="web-update-section" className="pb-[var(--s5u)]">
-      <h4 className="mt-[var(--s2u)] text-[length:var(--t-ui)] leading-[var(--lh-ui)] font-semibold text-[var(--sealed)]">
+      <h4 className="mt-[var(--s2u)] text-[length:var(--t-ui)] leading-[var(--lh-ui)] font-semibold text-[var(--ember)]">
         {t("settings.updates.sectionHeading")}
       </h4>
       <WebUpdateCard />

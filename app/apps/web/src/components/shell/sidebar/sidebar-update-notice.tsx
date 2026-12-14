@@ -65,7 +65,7 @@ export function SidebarUpdateNotice({
               params={{ section: "updates" }}
               aria-label={label}
               data-testid="sidebar-rail-update-notice"
-              className="mb-[var(--s2u)] flex size-9 items-center justify-center rounded-[var(--r-lg)] bg-[color-mix(in_oklch,var(--sealed)_15%,transparent)] text-[var(--sealed)] transition-[filter] hover:brightness-[1.08] focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--sealed,var(--ring))]"
+              className="mb-[var(--s2u)] flex size-9 items-center justify-center rounded-[var(--r-lg)] bg-[color-mix(in_oklch,var(--ember)_15%,transparent)] text-[var(--ember)] transition-[filter] hover:brightness-[1.08] focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ember,var(--ring))]"
             >
               <Download className="size-4" strokeWidth={1.8} aria-hidden="true" />
             </Link>
@@ -83,7 +83,7 @@ export function SidebarUpdateNotice({
         params={{ section: "updates" }}
         data-testid="sidebar-update-notice"
         data-target-version={evaluation.targetVersion}
-        className="mx-[var(--s3u)] mt-[var(--s1u)] mb-[var(--s2u)] flex min-h-[var(--sz-control-lg)] w-[calc(100%-var(--s6u))] shrink-0 items-center justify-start gap-[var(--s2u)] self-center rounded-[var(--r-lg)] bg-[color-mix(in_oklch,var(--sealed)_15%,transparent)] px-[var(--s3u)] text-[length:var(--t-body)] font-semibold text-[var(--sealed)] transition-[filter] hover:brightness-[1.08] focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--sealed,var(--ring))]"
+        className="mx-[var(--s3u)] mt-[var(--s1u)] mb-[var(--s2u)] flex min-h-[var(--sz-control-lg)] w-[calc(100%-var(--s6u))] shrink-0 items-center justify-start gap-[var(--s2u)] self-center rounded-[var(--r-lg)] bg-[color-mix(in_oklch,var(--ember)_15%,transparent)] px-[var(--s3u)] text-[length:var(--t-body)] font-semibold text-[var(--ember)] transition-[filter] hover:brightness-[1.08] focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ember,var(--ring))]"
       >
         <Download
           className="size-[var(--sz-icon-lg)] shrink-0"

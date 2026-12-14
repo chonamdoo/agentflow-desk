@@ -114,6 +114,14 @@
 | Android | 전용 `testTag` 없음 (Compose 의미 라벨·텍스트 계층으로 확인) | 페어링된 Android 설정 화면 | 호스트 연결 상태와 인증된 `api:/api/snapshot` 프로젝트 조회 일치 확인(재연결 필요 배너가 뜨면 실패) |
 | Server API | `api:/api/network/tailscale`, `api:/api/network/tailscale/enable`, `api:/api/network/tailscale/disable`, `api:/api/network/tailscale/pair`, `api:/api/network/tailscale/probe`, `api:/api/auth/pair/exchange` | 로컬 소유자 세션(발급), 일회용 코드(교환) | 페어링 발급·교환 후 새 세션 토큰으로 `api:/api/snapshot` 200 확인, 회수 후 `401` 확인 |
 
+### 6.1 웹 업데이트 안내 (Web Updates)
+
+사이드바 하단 알림 배지·축소 레일 아이콘과 설정 앱 업데이트 화면(`/settings/updates`)에서 웹 번들 버전과 서버 버전을 구분 표시하고, 자동 새로고침 없이 릴리스 노트와 초안·첨부 경고 포함 새로고침 안내를 제공하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web | `testid:sidebar-update-notice`, `testid:sidebar-rail-update-notice`, `testid:web-update-check-btn`, `testid:web-update-guide-btn`, `testid:web-update-later-btn`, `testid:web-update-notes-details`, `testid:web-update-notice-toggle`, `testid:web-refresh-guide-close`, `testid:web-refresh-guide-confirm` | 격리 로컬 서버, `/settings/updates` 진입 | 사이드바 `testid:sidebar-update-notice`(접힌 레일에서는 `testid:sidebar-rail-update-notice`) 클릭 → `testid:web-update-notes-details`로 릴리스 노트 확인 → `testid:web-update-guide-btn`으로 새로고침 안내 열고 작성 중인 초안·첨부 경고 확인 후 `testid:web-refresh-guide-confirm` 또는 `testid:web-refresh-guide-close`로 닫기(자동 새로고침·초안 손실 0건) → `testid:web-update-later-btn` 숨기기/취소, `testid:web-update-check-btn` 수동 확인·재시도, `testid:web-update-notice-toggle` 알림 켜기/끄기 동작 |
+
 ---
 
 ## 7. 시장 조사 봇·스킬·MCP 마켓플레이스 (Market Research Bot + Skills)

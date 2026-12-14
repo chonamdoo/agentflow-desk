@@ -172,6 +172,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
       ),
     ).toBe("alive");
 
+    await page.getByTestId("settings-exit-btn").click();
     await page.locator('a[href="/bots/update-draft-bot"]').first().click();
     const botPromptInput = page.getByTestId("bot-run-prompt-input");
     await expect(botPromptInput).toBeVisible({ timeout: 15_000 });
@@ -191,6 +192,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
       ),
     ).toBe("alive");
 
+    await page.getByTestId("settings-exit-btn").click();
     await page.locator('a[href="/bots/update-draft-bot"]').first().click();
     await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue("  \n  ");
 
@@ -249,20 +251,30 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     expect(tokenAfterGuide).toBe("alive");
 
     await page.getByTestId("web-update-later-btn").click();
-    await expect(page.getByTestId("sidebar-update-notice")).toBeHidden();
     await expect(page.getByTestId("web-update-deferred-note")).toBeVisible();
+    await page.getByTestId("settings-exit-btn").click();
+    await expect(page.getByTestId("sidebar-update-notice")).toHaveCount(0);
+
+    await page.locator('a[href="/settings/general"]').first().click();
+    await page.locator('[data-testid="settings-rail"] a[href="/settings/updates"]').click();
+    await expect(page.getByTestId("web-update-card")).toBeVisible();
     await page.getByTestId("web-update-later-btn").click();
-    await expect(page.getByTestId("sidebar-update-notice")).toBeVisible();
+    await expect(page.getByTestId("web-update-deferred-note")).toHaveCount(0);
 
     const noticeToggle = page.getByTestId("web-update-notice-toggle");
     await noticeToggle.click();
     await expect(page.getByTestId("web-update-card")).toHaveAttribute("data-phase", "disabled");
-    await expect(page.getByTestId("sidebar-update-notice")).toBeHidden();
-    await noticeToggle.click();
-    await expect(page.getByTestId("web-update-card")).toHaveAttribute("data-phase", "available");
-    await expect(page.getByTestId("sidebar-update-notice")).toBeVisible();
+    await page.getByTestId("settings-exit-btn").click();
+    await expect(page.getByTestId("sidebar-update-notice")).toHaveCount(0);
 
-    await page.goBack();
+    await page.locator('a[href="/settings/general"]').first().click();
+    await page.locator('[data-testid="settings-rail"] a[href="/settings/updates"]').click();
+    await expect(page.getByTestId("web-update-card")).toHaveAttribute("data-phase", "disabled");
+    await page.getByTestId("web-update-notice-toggle").click();
+    await expect(page.getByTestId("web-update-card")).toHaveAttribute("data-phase", "available");
+
+    await page.getByTestId("settings-exit-btn").click();
+    await expect(page.getByTestId("sidebar-update-notice")).toBeVisible();
     await expect(page.locator(".message-box textarea.message-body").first()).toHaveValue(
       "첫째 줄 초안\n둘째 줄 초안\n셋째 줄 초안   ",
     );
