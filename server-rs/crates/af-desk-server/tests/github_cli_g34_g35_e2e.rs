@@ -563,11 +563,63 @@ exit 1
         assert_eq!(pr_after["state"], "open", "{pr_after}");
     }
 
+    af_desk_db::ProjectionWriter::for_data_dir(&data_dir)
+        .apply_snapshot_value(&json!({"schema":"af-board/1","projects":[
+            {"id":"af-demo","path":proj.path,"board":{"runs":[]}}
+        ]}))
+        .expect("register existing repo");
+
+    let (st, cached) = http_req(
+        port,
+        token,
+        Method::GET,
+        "/api/projects/af-demo/github/prs",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cached}");
+    assert_eq!(cached["sync"]["projectId"], "af-demo");
+    assert_eq!(cached["prs"][0]["id"], "af-demo:7");
+    let (st, links) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/sessions/{}/github", sess.id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{links}");
+    assert_eq!(links["pr"]["id"], "af-demo:7");
+    assert_eq!(links["pr"]["projectId"], "af-demo");
+    let (st, detail) = http_req(
+        port,
+        token,
+        Method::GET,
+        "/api/prs/af-demo%3A7?projectId=af-demo",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    assert_eq!(detail["projectId"], "af-demo");
+    assert_eq!(detail["id"], "af-demo:7");
+    let (st, sync) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/projects/af-demo/github/sync",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sync}");
+    assert_eq!(sync["projectId"], "af-demo");
+    assert_eq!(sync["issues"][0]["projectId"], "af-demo");
+    assert_eq!(sync["prs"][0]["id"], "af-demo:7");
+
     let (st, merged) = http_req(
         port,
         token,
         Method::POST,
-        &format!("/api/prs/{}:7/merge", proj.id),
+        "/api/prs/af-demo:7/merge",
         Some(json!({ "method": "squash", "sha": LIVE_HEAD_SHA })),
     )
     .await;
@@ -577,6 +629,19 @@ exit 1
     assert!(merged_obj.contains_key("sha"), "{merged}");
     assert!(merged_obj["sha"].is_null(), "{merged}");
     assert_eq!(merged["pr"]["state"], "merged");
+    assert_eq!(merged["pr"]["id"], "af-demo:7");
+    assert_eq!(merged["pr"]["projectId"], "af-demo");
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("reopen db");
+    assert_eq!(
+        db.find_github_pr("7", Some(&proj.id)).expect("retained PR")["state"],
+        "merged"
+    );
+    assert!(
+        db.list_github_prs("af-demo")
+            .expect("no duplicate PR")
+            .is_empty()
+    );
+    drop(db);
 
     let calls = fs::read_to_string(&log_file).expect("read gh log");
     assert!(calls.contains("api user"), "{calls}");

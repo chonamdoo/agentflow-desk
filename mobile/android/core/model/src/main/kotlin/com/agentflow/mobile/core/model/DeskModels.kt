@@ -529,6 +529,7 @@ data class DeskSnapshot(
     val hostMode: HostMode = HostMode.NORMAL,
     val projects: List<RegisteredProject> = emptyList(),
     val approvalFeedState: ApprovalFeedState = ApprovalFeedState.Loaded(approvals),
+    val parallelReviewAvailable: Boolean = false,
 ) {
     val isApprovalFeedAuthoritative: Boolean
         get() = approvalFeedState is ApprovalFeedState.Loaded

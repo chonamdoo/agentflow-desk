@@ -5,6 +5,8 @@ import UniformTypeIdentifiers
 #if os(iOS)
 import PhotosUI
 import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
 
 struct ComposerActionFramePreferenceKey: PreferenceKey {
@@ -56,6 +58,52 @@ struct UnifiedComposerReplyTargetConfig {
     }
 }
 
+enum ComposerLayoutMetrics {
+    static let inputFontSize: CGFloat = 16
+    static let inputMinHeight: CGFloat = 24
+    static let visibleLines = 4
+    static let inputMaxHeight = inputMinHeight * CGFloat(visibleLines)
+    static let buttonTouchTarget: CGFloat = 44
+    static let buttonTextGap: CGFloat = 10
+    static let modelChevronRightInset: CGFloat = 10
+    static let permissionChevronRightInset: CGFloat = AgentFlowSpace.u3
+}
+
+private struct ComposerTypography: ViewModifier {
+    func body(content: Content) -> some View {
+        let field = content
+            .font(.system(size: ComposerLayoutMetrics.inputFontSize, weight: .regular))
+            .padding(.horizontal, AgentFlowSpace.u1)
+        if #available(iOS 26, macOS 26, *) {
+            field.lineHeight(.exact(points: ComposerLayoutMetrics.inputMinHeight))
+        } else {
+            field.modifier(ComposerFallbackTypography())
+        }
+    }
+}
+
+struct ComposerFallbackTypography: ViewModifier {
+    #if os(macOS)
+    private static let naturalHeight = NSHostingView(
+        rootView: Text("Ag").font(.system(size: ComposerLayoutMetrics.inputFontSize, weight: .regular)).fixedSize()
+    ).fittingSize.height
+    #endif
+
+    private static func centeredVerticalInset(for leading: CGFloat) -> CGFloat {
+        leading / 2
+    }
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        let natural = UIFont.systemFont(ofSize: ComposerLayoutMetrics.inputFontSize).lineHeight
+        #else
+        let natural = Self.naturalHeight
+        #endif
+        let leading = max(0, ComposerLayoutMetrics.inputMinHeight - natural)
+        content.lineSpacing(leading).padding(.vertical, Self.centeredVerticalInset(for: leading))
+    }
+}
+
 struct UnifiedChatComposer: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
@@ -82,6 +130,8 @@ struct UnifiedChatComposer: View {
     let modelConfig: UnifiedComposerModelConfig?
     let replyTargetConfig: UnifiedComposerReplyTargetConfig?
     let footerLabel: String?
+    let footerStyle: ComposerFooterStyle
+    let cursorEndRequestToken: Int
     let textFieldIdentifier: String
     let sendButtonIdentifier: String
     let voiceButtonIdentifier: String
@@ -104,6 +154,8 @@ struct UnifiedChatComposer: View {
         modelConfig: UnifiedComposerModelConfig? = nil,
         replyTargetConfig: UnifiedComposerReplyTargetConfig? = nil,
         footerLabel: String? = nil,
+        footerStyle: ComposerFooterStyle = .workspace,
+        cursorEndRequestToken: Int = 0,
         textFieldIdentifier: String = "composer-field",
         sendButtonIdentifier: String = "composer-send",
         voiceButtonIdentifier: String = "composer-voice-mic",
@@ -125,6 +177,8 @@ struct UnifiedChatComposer: View {
         self.modelConfig = modelConfig
         self.replyTargetConfig = replyTargetConfig
         self.footerLabel = footerLabel
+        self.footerStyle = footerStyle
+        self.cursorEndRequestToken = cursorEndRequestToken
         self.textFieldIdentifier = textFieldIdentifier
         self.sendButtonIdentifier = sendButtonIdentifier
         self.voiceButtonIdentifier = voiceButtonIdentifier
@@ -157,27 +211,52 @@ struct UnifiedChatComposer: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: AgentFlowSpace.u2) {
                             ForEach(attachmentsBinding.wrappedValue) { item in
-                                HStack(spacing: 6) {
+                                HStack(alignment: .center, spacing: AgentFlowSpace.u1) {
                                     Image(systemName: item.isImage ? "photo" : "doc")
                                         .font(.system(size: 12, weight: .medium))
                                         .foregroundStyle(palette.fg2)
+                                        .accessibilityHidden(true)
                                     Text(item.name)
                                         .font(AgentFlowFont.xxs)
                                         .foregroundStyle(palette.fg)
                                         .lineLimit(1)
                                         .frame(maxWidth: 150, alignment: .leading)
+                                        .background(
+                                            GeometryReader { proxy in
+                                                Color.clear.preference(
+                                                    key: ComposerActionFramePreferenceKey.self,
+                                                    value: ["composer-attachment-name-\(item.id)": proxy.frame(in: .global)]
+                                                )
+                                            }
+                                        )
+                                        .accessibilityIdentifier("composer-attachment-name-\(item.id)")
                                     Button {
                                         attachmentsBinding.wrappedValue.removeAll { $0.id == item.id }
                                     } label: {
                                         Image(systemName: "xmark")
                                             .font(.system(size: 10, weight: .bold))
                                             .foregroundStyle(palette.fg3)
+                                            .frame(
+                                                minWidth: ComposerLayoutMetrics.buttonTouchTarget,
+                                                minHeight: ComposerLayoutMetrics.buttonTouchTarget
+                                            )
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
+                                    .background(
+                                        GeometryReader { proxy in
+                                            Color.clear.preference(
+                                                key: ComposerActionFramePreferenceKey.self,
+                                                value: ["composer-attachment-remove-\(item.id)": proxy.frame(in: .global)]
+                                            )
+                                        }
+                                    )
                                     .accessibilityLabel("첨부 삭제")
+                                    .accessibilityIdentifier("composer-attachment-remove-\(item.id)")
                                 }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
+                                .padding(.leading, ComposerLayoutMetrics.buttonTextGap)
+                                .padding(.trailing, 0)
+                                .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
                                 .background(
                                     RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
                                         .fill(chipFill)
@@ -186,6 +265,16 @@ struct UnifiedChatComposer: View {
                                     RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
                                         .strokeBorder(palette.line, lineWidth: 1)
                                 )
+                                .background(
+                                    GeometryReader { proxy in
+                                        Color.clear.preference(
+                                            key: ComposerActionFramePreferenceKey.self,
+                                            value: ["composer-attachment-chip-\(item.id)": proxy.frame(in: .global)]
+                                        )
+                                    }
+                                )
+                                .accessibilityElement(children: .contain)
+                                .accessibilityIdentifier("composer-attachment-chip-\(item.id)")
                             }
                         }
                         .padding(.horizontal, AgentFlowSpace.u1)
@@ -193,25 +282,32 @@ struct UnifiedChatComposer: View {
                     }
                 }
 
-                TextField(placeholder, text: $text, axis: .vertical)
-                    .focused(isFocused)
-                    .lineLimit(1...4)
-                    .submitLabel(.send)
-                    .onSubmit {
-                        submitWithVoiceStop()
+                Text(text.isEmpty ? " " : text)
+                    .lineLimit(ComposerLayoutMetrics.visibleLines)
+                    .modifier(ComposerTypography())
+                    .frame(
+                        maxWidth: .infinity,
+                        minHeight: ComposerLayoutMetrics.inputMinHeight,
+                        maxHeight: ComposerLayoutMetrics.inputMaxHeight,
+                        alignment: .topLeading
+                    )
+                    .fixedSize(horizontal: false, vertical: true)
+                    .opacity(0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .overlay(alignment: .topLeading) {
+                        composerTextField(palette: palette)
                     }
-                    .onChange(of: text) { _, updated in
-                        voiceController.handleManualEdit(updatedText: updated)
-                    }
-                    .composerDisabled(isInputDisabled)
-                    .font(AgentFlowFont.body)
-                    .foregroundStyle(palette.fg)
-                    .padding(.horizontal, AgentFlowSpace.u1)
-                    .padding(.vertical, 6)
-                    .frame(minHeight: 38)
-                    .accessibilityIdentifier(textFieldIdentifier)
+                    .background(
+                        GeometryReader { proxy in
+                            Color.clear.preference(
+                                key: ComposerActionFramePreferenceKey.self,
+                                value: [textFieldIdentifier: proxy.frame(in: .global)]
+                            )
+                        }
+                    )
 
-                HStack(spacing: AgentFlowSpace.u2) {
+                HStack(alignment: .center, spacing: ComposerLayoutMetrics.buttonTextGap) {
                     if (!quickActions.isEmpty && onQuickAction != nil) || (attachments != nil && !isInputDisabled) {
                         Menu {
                             if attachments != nil && !isInputDisabled {
@@ -257,9 +353,29 @@ struct UnifiedChatComposer: View {
                                         .font(.system(size: 14, weight: .semibold))
                                         .foregroundStyle(palette.fg2)
                                 }
-                                .frame(minWidth: 44, minHeight: 44)
+                                .frame(
+                                    minWidth: ComposerLayoutMetrics.buttonTouchTarget,
+                                    minHeight: ComposerLayoutMetrics.buttonTouchTarget
+                                )
                                 .contentShape(Circle())
                         }
+                        #if os(macOS)
+                        .menuStyle(.button)
+                        .buttonStyle(.plain)
+                        #endif
+                        .menuIndicator(.hidden)
+                        .frame(
+                            minWidth: ComposerLayoutMetrics.buttonTouchTarget,
+                            minHeight: ComposerLayoutMetrics.buttonTouchTarget
+                        )
+                        .background(
+                            GeometryReader { proxy in
+                                Color.clear.preference(
+                                    key: ComposerActionFramePreferenceKey.self,
+                                    value: ["composer-plus": proxy.frame(in: .global)]
+                                )
+                            }
+                        )
                         .accessibilityLabel(attachments != nil ? "첨부 및 빠른 작업" : "빠른 작업 메뉴")
                         .accessibilityIdentifier(attachments != nil ? "composer-plus" : "home-composer-plus")
                         .fixedSize(horizontal: true, vertical: false)
@@ -306,7 +422,7 @@ struct UnifiedChatComposer: View {
                             }
                         } label: {
                             let isExplicit = replyTargetConfig.selection != .auto
-                            HStack(spacing: AgentFlowSpace.u1) {
+                            HStack(alignment: .center, spacing: AgentFlowSpace.u1) {
                                 Text(replyTargetConfig.selection.labelKo)
                                     .font(AgentFlowFont.xxs.weight(.semibold))
                                     .foregroundStyle(isExplicit ? palette.fg : palette.fg2)
@@ -316,15 +432,32 @@ struct UnifiedChatComposer: View {
                                     .font(AgentFlowFont.xxxs.weight(.semibold))
                                     .foregroundStyle(palette.fg3)
                                     .fixedSize()
+                                    .background(
+                                        GeometryReader { proxy in
+                                            Color.clear.preference(
+                                                key: ComposerActionFramePreferenceKey.self,
+                                                value: ["composer-reply-target-chevron": proxy.frame(in: .global)]
+                                            )
+                                        }
+                                    )
                             }
-                            .padding(.horizontal, AgentFlowSpace.u2 + 2)
+                            .padding(.leading, AgentFlowSpace.u3)
+                            .padding(.trailing, ComposerLayoutMetrics.permissionChevronRightInset)
                             .frame(minHeight: 34)
                             .background(Capsule(style: .continuous).fill(chipFill))
                             .overlay(
                                 Capsule(style: .continuous)
                                     .strokeBorder(isExplicit ? palette.fg3 : palette.line, lineWidth: 1)
                             )
-                            .frame(minHeight: 44)
+                            .background(
+                                GeometryReader { proxy in
+                                    Color.clear.preference(
+                                        key: ComposerActionFramePreferenceKey.self,
+                                        value: ["composer-reply-target-chip": proxy.frame(in: .global)]
+                                    )
+                                }
+                            )
+                            .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
                             .contentShape(Capsule())
                         }
                         .composerDisabled(replyTargetConfig.isDisabled)
@@ -363,6 +496,14 @@ struct UnifiedChatComposer: View {
                                 voiceController.toggleListening(currentText: text) { updated in
                                     text = updated
                                 }
+                            }
+                        )
+                        .background(
+                            GeometryReader { proxy in
+                                Color.clear.preference(
+                                    key: ComposerActionFramePreferenceKey.self,
+                                    value: [voiceButtonIdentifier: proxy.frame(in: .global)]
+                                )
                             }
                         )
 
@@ -480,30 +621,37 @@ struct UnifiedChatComposer: View {
             }
             .padding(.horizontal, AgentFlowSpace.u3)
             .padding(.top, AgentFlowSpace.u2)
-            .padding(.bottom, AgentFlowSpace.u1)
+            .padding(.bottom, AgentFlowSpace.u2)
             .background(
                 shape.fill(cardFill.shadow(.drop(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY)))
             )
             .overlay(TopHighlightOverlay(cornerRadius: 24, color: palette.hl))
-            .overlay(shape.strokeBorder(palette.line2, lineWidth: 1))
+            .overlay(
+                shape.strokeBorder(
+                    isFocused.wrappedValue ? palette.ring : palette.line2,
+                    lineWidth: isFocused.wrappedValue ? 1.5 : 1
+                )
+            )
 
             if let cleanFooter = footerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanFooter.isEmpty {
                 HStack(spacing: AgentFlowSpace.u1) {
-                    Image(systemName: "folder")
+                    Image(systemName: footerStyle.systemImage)
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg4)
                         .fixedSize()
+                        .accessibilityHidden(true)
                     Text(cleanFooter)
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
-                        .lineLimit(1)
+                        .lineLimit(2)
                         .truncationMode(.middle)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, AgentFlowSpace.u2)
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel("작업 폴더 \(cleanFooter)")
-                .accessibilityIdentifier("room-workspace-footer")
+                .accessibilityLabel(footerStyle.accessibilityLabel(for: cleanFooter))
+                .accessibilityIdentifier(footerStyle.accessibilityIdentifier)
             }
         }
         .padding(.horizontal, AgentFlowSpace.u4)
@@ -551,6 +699,48 @@ struct UnifiedChatComposer: View {
             allowsMultipleSelection: true
         ) { result in
             handleImportedFiles(result)
+        }
+    }
+
+    @ViewBuilder
+    private func composerTextField(palette: AgentFlowPalette) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            SelectableComposerTextField(
+                placeholder: placeholder,
+                text: $text,
+                isFocused: isFocused,
+                isInputDisabled: isInputDisabled,
+                cursorEndRequestToken: cursorEndRequestToken,
+                textFieldIdentifier: textFieldIdentifier,
+                foregroundColor: palette.fg,
+                onTextEdited: { updated in
+                    voiceController.handleManualEdit(updatedText: updated)
+                },
+                onSubmit: submitWithVoiceStop
+            )
+        } else {
+            TextField(placeholder, text: $text, axis: .vertical)
+                .textFieldStyle(.plain)
+                .focusEffectDisabled(true)
+                .focused(isFocused)
+                .lineLimit(nil)
+                .submitLabel(.send)
+                .onSubmit {
+                    submitWithVoiceStop()
+                }
+                .onChange(of: text) { _, updated in
+                    voiceController.handleManualEdit(updatedText: updated)
+                }
+                .composerDisabled(isInputDisabled)
+                .modifier(ComposerTypography())
+                .foregroundStyle(palette.fg)
+                .frame(
+                    maxWidth: .infinity,
+                    maxHeight: .infinity,
+                    alignment: .topLeading
+                )
+                .clipped()
+                .accessibilityIdentifier(textFieldIdentifier)
         }
     }
 
@@ -672,5 +862,55 @@ struct UnifiedChatComposer: View {
                 }
             }
         }
+    }
+}
+
+@available(iOS 18.0, macOS 15.0, *)
+private struct SelectableComposerTextField: View {
+    let placeholder: String
+    @Binding var text: String
+    var isFocused: FocusState<Bool>.Binding
+    let isInputDisabled: Bool
+    let cursorEndRequestToken: Int
+    let textFieldIdentifier: String
+    let foregroundColor: Color
+    let onTextEdited: (String) -> Void
+    let onSubmit: () -> Void
+    @State private var textSelection: TextSelection?
+    @State private var appliedCursorToken: Int = 0
+
+    var body: some View {
+        TextField(placeholder, text: $text, selection: $textSelection, axis: .vertical)
+            .textFieldStyle(.plain)
+            .focusEffectDisabled(true)
+            .focused(isFocused)
+            .lineLimit(nil)
+            .submitLabel(.send)
+            .onSubmit(onSubmit)
+            .onChange(of: text) { _, updated in
+                onTextEdited(updated)
+            }
+            .onChange(of: cursorEndRequestToken) { _, token in
+                guard token > appliedCursorToken else { return }
+                textSelection = TextSelection(insertionPoint: text.endIndex)
+                if isFocused.wrappedValue {
+                    appliedCursorToken = token
+                }
+            }
+            .onChange(of: isFocused.wrappedValue) { _, focused in
+                guard focused, cursorEndRequestToken > 0, appliedCursorToken < cursorEndRequestToken else { return }
+                appliedCursorToken = cursorEndRequestToken
+                textSelection = TextSelection(insertionPoint: text.endIndex)
+            }
+            .composerDisabled(isInputDisabled)
+            .modifier(ComposerTypography())
+            .foregroundStyle(foregroundColor)
+            .frame(
+                maxWidth: .infinity,
+                maxHeight: .infinity,
+                alignment: .topLeading
+            )
+            .clipped()
+            .accessibilityIdentifier(textFieldIdentifier)
     }
 }

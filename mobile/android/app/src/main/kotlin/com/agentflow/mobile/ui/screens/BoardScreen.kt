@@ -328,5 +328,18 @@ private fun BoardCardRow(card: BoardCard, nowMs: Long, onClick: () -> Unit) {
             }
             card.kindTag?.let { MonoTag(it) }
         }
+        card.parallelReview?.let { review ->
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                MonoTag(review.quorumSummaryLabel())
+                if (review.isSingleIndependence) MonoTag("단일 리뷰")
+                review.slots.forEach { slot ->
+                    MonoTag(slot.displayChipLabel(review.headSha))
+                }
+            }
+        }
     }
 }

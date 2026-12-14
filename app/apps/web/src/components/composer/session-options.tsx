@@ -7,8 +7,9 @@ import {
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
-import { AUTONOMY, supportsReadOnly } from "@/components/thread/autonomy";
+import { supportsReadOnly } from "@/components/thread/autonomy";
 import { useClient } from "@/lib/api";
+import { t } from "@/lib/i18n";
 import { sessionRecordKey, snapshotKey, useEnabledProviders } from "@/lib/queries";
 import { NOT_A_REPO_ACTION_REASON, useHandoffBlocked } from "@/lib/session-actions";
 import { useUiStore } from "@/stores/ui";
@@ -20,12 +21,12 @@ import { AutonomyPicker, PlanToggle } from "./pickers";
 import { applySession, confirmAccount } from "./session-account";
 
 function changeSummary(patch: UpdateSessionRequest): string {
-  if (patch.planMode !== undefined) return patch.planMode ? "Plan mode on" : "Plan mode off";
+  if (patch.planMode !== undefined) return t(patch.planMode ? "composer.planOn" : "composer.planOff");
   if (patch.untilChecksPass === false) return "Keep going until checks pass: off";
   if (patch.untilChecksPass !== undefined || patch.checkRounds !== undefined) {
     return `Keep going until checks pass${patch.checkRounds ? `, up to ${patch.checkRounds} ${patch.checkRounds === 1 ? "round" : "rounds"}` : ""}`;
   }
-  if (patch.autonomy !== undefined) return `Permissions: ${AUTONOMY[patch.autonomy].label}`;
+  if (patch.autonomy !== undefined) return `${t("composer.permissions")}: ${t(`composer.level.${patch.autonomy}`)}`;
   if (patch.model !== undefined && patch.effort !== undefined) return "Model and effort changed";
   return patch.model !== undefined ? "Model changed" : "Effort changed";
 }

@@ -23,9 +23,9 @@ use crate::agy_routing::{
 };
 use crate::bot_chat_runner::{
     bot_progress_label, build_bot_identity_prompt, build_deep_drill_pass1_role_prompt,
-    collect_pinned_skill_events_from_db, extract_rewritten_prompt, is_deep_drill_bot,
-    is_mention_prefix_boundary, resolve_bot_provider, strip_mention_boundary,
-    strip_prefix_case_insensitive, strip_rewritten_prompt_tags, tool_profile_for_bot,
+    extract_rewritten_prompt, is_deep_drill_bot, is_mention_prefix_boundary, resolve_bot_provider,
+    strip_mention_boundary, strip_prefix_case_insensitive, strip_rewritten_prompt_tags,
+    tool_profile_for_bot,
 };
 use crate::chat_attachments::SavedChatAttachment;
 use crate::decision_evidence::{
@@ -1422,6 +1422,7 @@ struct RoomCliRunParams<'a> {
     bot_id: &'a str,
     display_name: &'a str,
     prompt: &'a str,
+    skill_request: &'a str,
     instructions: &'a TurnInstructions,
     transcript_context: Option<&'a str>,
     tool_profile: ToolProfile,
@@ -2057,17 +2058,16 @@ async fn run_room_cli_pass(
             Some(params.readonly_mcp_budget.clone()),
         )
         .await;
-    let skill_mcp_session = if effective_permission.allows_skill_mcp(IsolationScope::Bot) {
-        crate::skill_mcp::maybe_prepare_bot_skill_mcp(
-            Arc::clone(&params.runtime.db),
-            params.runtime.data_dir.clone(),
-            params.bot_id,
-            params.provider,
-        )
-        .await
-    } else {
-        None
-    };
+    let skill_context = crate::skill_mcp::BotSkillContext::prepare(
+        Arc::clone(&params.runtime.db),
+        params.runtime.data_dir.clone(),
+        params.bot_id,
+        Some(params.provider.skill_transport()),
+        effective_permission,
+        params.turn_context,
+        (params.prompt, params.skill_request),
+    )
+    .await;
     let external_mcp_session = crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
         &params.runtime.db,
         &params.runtime.data_dir,
@@ -2078,17 +2078,12 @@ async fn run_room_cli_pass(
         Some(params.bot_id),
     )
     .await;
-    let effective_instructions = match skill_mcp_session.as_ref() {
-        Some(active) if !active.compact_index_section.is_empty() => params
-            .instructions
-            .with_section(&active.compact_index_section),
-        _ => params.instructions.clone(),
-    };
+    let effective_instructions = skill_context.instructions(params.instructions);
     let build_transport = |model_override: Option<&str>| {
         params.provider.try_launch_in(
             Some(&params.runtime.data_dir),
             &TurnRequest {
-                prompt: params.prompt,
+                prompt: &skill_context.prompt,
                 resume_token: None,
                 model: model_override,
                 effort: params.effort,
@@ -2102,9 +2097,7 @@ async fn run_room_cli_pass(
                     .as_ref()
                     .map(|session| session.attachment.clone()),
                 session_work_items_mcp: None,
-                skill_mcp: skill_mcp_session
-                    .as_ref()
-                    .map(|session| session.attachment.clone()),
+                skill_mcp: skill_context.attachment(),
                 external_mcp: external_mcp_session
                     .as_ref()
                     .map(|session| session.attachment.clone()),
@@ -2585,7 +2578,6 @@ async fn run_room_cli_pass(
     if let Some(session) = readonly_mcp_session {
         session.server.close();
     }
-    drop(skill_mcp_session);
 
     match pass_outcome {
         RoomPassOutcome::Cancelled => {
@@ -2665,11 +2657,16 @@ async fn run_room_cli_pass(
                         tokens_used,
                     })
                 } else {
+                    let mut events = out.parsed.tool_events;
+                    crate::session_runner::merge_activity_events(
+                        &mut events,
+                        &skill_context.events,
+                    );
                     TurnExecutionResult::Succeeded(BotTurnOutput {
                         raw_text: out.parsed.text,
                         provider: provider_id.to_string(),
                         model: effective_model_used.clone(),
-                        tool_events: out.parsed.tool_events,
+                        tool_events: events,
                         routing_call: out.routing_call.map(|call| *call),
                         tokens_used,
                     })
@@ -2708,6 +2705,7 @@ struct RoomBotExecParams<'a> {
     active_members: &'a [String],
     bots_by_id: &'a HashMap<String, Value>,
     turn_prompt: &'a str,
+    skill_request: &'a str,
     exclude_message_id: Option<&'a str>,
     targeted_single: bool,
     reply_all: bool,
@@ -2731,6 +2729,7 @@ async fn execute_single_room_bot_cli(
         active_members,
         bots_by_id,
         turn_prompt,
+        skill_request,
         exclude_message_id,
         targeted_single,
         reply_all,
@@ -2761,24 +2760,18 @@ async fn execute_single_room_bot_cli(
     let write_mode = BotWriteMode::from_bot(bot);
     let bot_id_for_db = bot_id.clone();
     let resolved = run_db(&runtime.db, move |db| {
-        let context = resolve_room_bot_execution_context(db, &bot_id_for_db)?;
-        let mut skill_events = Vec::new();
-        collect_pinned_skill_events_from_db(db, &bot_id_for_db, &mut skill_events);
-        Ok((context, skill_events))
+        resolve_room_bot_execution_context(db, &bot_id_for_db)
     })
     .await;
 
-    let (
-        RoomBotDbResolution {
-            provider: raw_provider,
-            model: raw_model,
-            account_id,
-            effort,
-            instructions,
-            bot_tone_section,
-        },
-        skill_events,
-    ) = match resolved {
+    let RoomBotDbResolution {
+        provider: raw_provider,
+        model: raw_model,
+        account_id,
+        effort,
+        instructions,
+        bot_tone_section,
+    } = match resolved {
         Ok(pair) => pair,
         Err(err) => {
             return TurnExecutionResult::Failed(BotTurnFailure {
@@ -2956,7 +2949,7 @@ async fn execute_single_room_bot_cli(
                 TurnInstructions::compose(Some(role_prompt), shared_instructions);
             let prompt_with_budget = append_room_hop_budget_notice(turn_prompt, remaining_hops);
             let label = format!("{display_name} 응답 생성 중…");
-            return match run_room_cli_pass(
+            return run_room_cli_pass(
                 &RoomCliRunParams {
                     runtime,
                     snapshot,
@@ -2970,6 +2963,7 @@ async fn execute_single_room_bot_cli(
                     bot_id: &bot_id,
                     display_name: &display_name,
                     prompt: &prompt_with_budget,
+                    skill_request,
                     instructions: &turn_instructions,
                     transcript_context: transcript_context.as_deref(),
                     tool_profile,
@@ -2992,16 +2986,7 @@ async fn execute_single_room_bot_cli(
                 },
                 cancel_rx,
             )
-            .await
-            {
-                TurnExecutionResult::Succeeded(mut out) => {
-                    let mut combined_events = skill_events;
-                    merge_activity_events(&mut combined_events, &out.tool_events);
-                    out.tool_events = combined_events;
-                    TurnExecutionResult::Succeeded(out)
-                }
-                other => other,
-            };
+            .await;
         }
 
         let role = bot["role"].as_str().unwrap_or("assistant");
@@ -3038,6 +3023,7 @@ async fn execute_single_room_bot_cli(
                 bot_id: &bot_id,
                 display_name: &display_name,
                 prompt: &pass1_prompt,
+                    skill_request,
                 instructions: &pass1_turn_instructions,
                 transcript_context: transcript_context.as_deref(),
                 tool_profile: ToolProfile::NoTools,
@@ -3128,6 +3114,7 @@ async fn execute_single_room_bot_cli(
                 bot_id: &bot_id,
                 display_name: &display_name,
                 prompt: &pass2_prompt_with_budget,
+                    skill_request,
                 instructions: &pass2_turn_instructions,
                 transcript_context: transcript_context.as_deref(),
                 tool_profile,
@@ -3150,7 +3137,7 @@ async fn execute_single_room_bot_cli(
         .await
         {
             TurnExecutionResult::Succeeded(mut out) => {
-                let mut combined_events = skill_events;
+                let mut combined_events = Vec::new();
                 merge_activity_events(&mut combined_events, &pass1_output.tool_events);
                 merge_activity_events(&mut combined_events, &out.tool_events);
                 out.tool_events = combined_events;
@@ -3627,6 +3614,7 @@ async fn run_room_deep_drill_entry_pass1(
             bot_id: &bot_id,
             display_name: &display_name,
             prompt: &pass1_prompt,
+            skill_request: raw_prompt,
             instructions: &pass1_turn_instructions,
             transcript_context: None,
             tool_profile: ToolProfile::NoTools,
@@ -3806,6 +3794,7 @@ async fn execute_room_chain(
         }
     };
 
+    let mut owner_request = initial_task_prompt.clone();
     let mut effective_max_hops = if let Some(ref seq) = sequential_targets {
         seq.len().max(1)
     } else {
@@ -4214,6 +4203,9 @@ async fn execute_room_chain(
             reserved_chain,
         );
 
+        let skill_request = latest_steer
+            .as_ref()
+            .map_or(owner_request.as_str(), |(_, text)| text.as_str());
         let (turn_prompt, exclude_msg_id) = if turns_executed == 0 {
             let prompt_text = if initial_task_prompt.trim().is_empty() {
                 "Please review the shared room transcript and provide your response.".to_string()
@@ -4225,7 +4217,7 @@ async fn execute_room_chain(
             let safe_room_name =
                 neutralize_room_prompt_text(&snapshot.name.replace(['\r', '\n'], " "));
             let safe_initial = neutralize_room_prompt_text(&initial_task_prompt);
-            let prompt_text = match latest_steer {
+            let prompt_text = match &latest_steer {
                 Some((_, steer_text)) => format!(
                     "It is now your turn in group room '{safe_room_name}'. Review the shared room transcript above (including the latest bot replies and the owner's mid-chain steering note). Original request: {safe_initial}\nLatest owner steering note: {steer_text}"
                 ),
@@ -4251,6 +4243,7 @@ async fn execute_room_chain(
                 active_members: &active_members,
                 bots_by_id: &bots_by_id,
                 turn_prompt: &turn_prompt,
+                skill_request,
                 exclude_message_id: exclude_msg_id,
                 targeted_single,
                 reply_all: sequential_targets.is_some(),
@@ -4655,6 +4648,7 @@ async fn execute_room_chain(
                                             }
                                         }
                                     }
+                                    owner_request.clone_from(&initial_task_prompt);
                                     turns_executed = 0;
                                     local_visits.clear();
                                     continue;
@@ -4825,6 +4819,7 @@ async fn execute_room_chain(
                                     }
                                 }
                             }
+                            owner_request.clone_from(&initial_task_prompt);
                             turns_executed = 0;
                             local_visits.clear();
                             continue;
@@ -5489,6 +5484,7 @@ mod tests {
             bot_id: "bot-a",
             display_name: "Alpha",
             prompt: "Review proposal",
+            skill_request: "Review proposal",
             instructions: &turn_instructions,
             transcript_context: None,
             tool_profile: ToolProfile::NoTools,
@@ -5604,6 +5600,7 @@ mod tests {
                 bot_id: "bot-a",
                 display_name: "Alpha",
                 prompt: "edit the repo",
+                skill_request: "edit the repo",
                 instructions: &turn_instructions,
                 transcript_context: None,
                 tool_profile: ToolProfile::ReadOnlyExplorer,
@@ -5798,6 +5795,7 @@ mod tests {
             bot_id: "bot-a",
             display_name: "Alpha",
             prompt: "Review",
+            skill_request: "Review",
             instructions: &turn_instructions,
             transcript_context: None,
             tool_profile: ToolProfile::NoTools,

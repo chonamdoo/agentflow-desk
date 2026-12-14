@@ -13,56 +13,12 @@ import type {
 import type { Tone } from "@/lib/format";
 
 /** The autonomy ladder (§10.1), climbed one step at a time. */
-export const MODES: {
-  id: AutonomyMode;
-  label: string;
-  summary: string;
-  finds: string;
-  merges: string;
-  experimental: boolean;
-}[] = [
-  {
-    id: "manual",
-    label: "Manual",
-    summary: "You drive every session. Automations only run when you start them.",
-    finds: "You",
-    merges: "You",
-    experimental: false,
-  },
-  {
-    id: "assisted",
-    label: "Assisted",
-    summary: "You, the PM and automations find work; you review and merge every PR.",
-    finds: "You, the PM, automations",
-    merges: "You",
-    experimental: false,
-  },
-  {
-    id: "software_factory",
-    label: "Software factory",
-    summary:
-      "Issues filed on GitHub by you or trusted people are classified as a bug, feature or docs change and built by a pool of agents. Each ends in a PR with test results and screenshots.",
-    finds: "You and trusted authors, on GitHub",
-    merges: "You (or AgentFlow, with auto-merge)",
-    experimental: true,
-  },
-  {
-    id: "dark_factory",
-    label: "Dark factory",
-    summary:
-      "The software factory, plus a scheduled scout that reviews the app against the vision and files the issues itself. You can step away.",
-    finds: "The scout, you and trusted authors",
-    merges: "You (or AgentFlow, with auto-merge)",
-    experimental: true,
-  },
+export const MODES: readonly AutonomyMode[] = [
+  "manual",
+  "assisted",
+  "software_factory",
+  "dark_factory",
 ];
-
-export const MODE_LABEL: Record<AutonomyMode, string> = {
-  manual: "Manual",
-  assisted: "Assisted",
-  software_factory: "Software factory",
-  dark_factory: "Dark factory",
-};
 
 export const LOOP_LABEL: Record<FactoryLoopState, { label: string; tone: Tone }> = {
   idle: { label: "Idle", tone: "idle" },

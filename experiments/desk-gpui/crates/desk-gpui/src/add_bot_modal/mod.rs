@@ -8537,8 +8537,69 @@ mod tests {
     }
 
     #[test]
+    fn writing_editor_gallery_and_quick_preset_match_the_builtin_catalog() {
+        let catalog: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../../server-rs/crates/af-desk-server/src/routes_batch3/bot_templates_catalog.json"
+        )).expect("builtin catalog");
+        let entry = catalog["templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["listing"]["templateId"] == "writing-editor")
+            .unwrap();
+        let mut state = AddBotModalState::default();
+        state.selected_category = PickerCategory::PlanningDocs;
+        state.search_composer.replace_text_in_range(None, "퇴고");
+        let tpl = state
+            .filtered_templates()
+            .into_iter()
+            .find(|tpl| tpl.id == "writing-editor")
+            .unwrap();
+        assert_eq!(entry["listing"]["titleKo"], tpl.title);
+        assert_eq!(entry["instructionsMd"], tpl.default_instructions);
+        assert_eq!(
+            entry["listing"]["bundledSkills"][0]["skillId"],
+            tpl.bundle_items[0].detail
+        );
+        assert_eq!(
+            entry["listing"]["bundledSkills"][1]["skillId"],
+            tpl.bundle_items[1].detail
+        );
+        assert_eq!(tpl.bundle_items[1].status, BundleItemStatus::Included);
+        assert_eq!(
+            entry["listing"]["defaultTriggers"][0]["whenKo"],
+            tpl.bundle_items[2].title
+        );
+        assert_eq!(tpl.bundle_items[0].status, BundleItemStatus::Included);
+        state.apply_template(tpl);
+        let index = BOT_QUICK_PRESETS
+            .iter()
+            .position(|p| p.slug_base == tpl.id)
+            .unwrap();
+        let mut quick = AddBotModalState::default();
+        quick.apply_preset(index);
+        for mut form in [state, quick] {
+            let request = form.build_request().expect("writing editor");
+            assert_eq!(request.display_name, "글쓰기");
+            assert_eq!(entry["listing"]["summaryKo"], request.role);
+            assert_eq!(request.origin_template_id.as_deref(), Some(tpl.id));
+            assert_eq!(request.write_mode.as_deref(), Some("read_only"));
+            assert_eq!(request.autonomy_level, 0);
+            assert_eq!(request.execution_mode.as_deref(), Some("single_pass"));
+            assert_eq!(
+                request.instructions_md.as_deref(),
+                Some(tpl.default_instructions)
+            );
+            assert_eq!(
+                resolve_latest_template_instructions(&request.slug, Some(tpl.id), "내 편집자"),
+                Some(tpl.default_instructions)
+            );
+        }
+    }
+
+    #[test]
     fn quick_presets_populate_korean_fields_and_valid_slugs() {
-        assert_eq!(BOT_QUICK_PRESETS.len(), 19);
+        assert_eq!(BOT_QUICK_PRESETS.len(), 20);
         for (idx, preset) in BOT_QUICK_PRESETS.iter().enumerate() {
             let mut state = AddBotModalState::default();
             state.apply_preset(idx);
@@ -9219,9 +9280,9 @@ mod tests {
         use std::collections::HashSet;
 
         assert_eq!(PickerCategory::TEMPLATE_GROUPS.len(), 6);
-        assert_eq!(BOT_TEMPLATES.len(), 35);
+        assert_eq!(BOT_TEMPLATES.len(), 36);
 
-        let expected_curated: [(&str, PickerCategory, Option<bool>); 35] = [
+        let expected_curated: [(&str, PickerCategory, Option<bool>); 36] = [
             ("PR 리뷰", PickerCategory::Coding, None),
             ("버그 조사", PickerCategory::Coding, None),
             ("의존성 업데이트", PickerCategory::Coding, None),
@@ -9269,6 +9330,7 @@ mod tests {
                 Some(false),
             ),
             ("경쟁 레포 감시", PickerCategory::PlanningDocs, Some(false)),
+            ("글쓰기", PickerCategory::PlanningDocs, Some(false)),
         ];
 
         let mut seen_ids = HashSet::new();

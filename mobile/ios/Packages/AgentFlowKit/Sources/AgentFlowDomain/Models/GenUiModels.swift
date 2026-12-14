@@ -184,7 +184,9 @@ public enum A2UiSpec {
         "ProgressBar"
     ]
 
-    public static let rejectedCatalogComponents: Set<String> = ["Tabs", "Modal"]
+    public static let rejectedCatalogComponents: Set<String> = [
+        "Tabs", "Modal", "Map", "Favicon", "LinkCard", "Citation"
+    ]
 
     public static let serverMessageTypes: Set<String> = [
         "createSurface", "updateComponents", "updateDataModel",

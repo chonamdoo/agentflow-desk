@@ -1647,7 +1647,7 @@ async fn hill_climb_bundled_multifile_skill_materializes_all_files_without_missi
         "expected PASS verdict: {raw}"
     );
     assert_eq!(
-        body["run"]["skillVersion"], "1.0.4",
+        body["run"]["skillVersion"], "1.0.5",
         "expected latest active bundled control-desk version: {raw}"
     );
     assert_eq!(

@@ -132,6 +132,9 @@ fun PairingScreen(
     devices: com.agentflow.mobile.domain.mvi.Loadable<com.agentflow.mobile.core.model.DeviceOverview>,
     nowMs: Long,
     modifier: Modifier = Modifier,
+    installedAppVersion: String? = null,
+    availableAppVersion: String? = null,
+    onOpenAppUpdates: (() -> Unit)? = null,
 ) {
     val pending = state.pendingPairingConfirmation
     val clockMs by rememberPairingClock(state.pairingStep, nowMs)
@@ -182,6 +185,15 @@ fun PairingScreen(
                 state.errorMessage?.let { item { NoticeBox("연결할 수 없습니다", it, tone = NoticeTone.DANGER) } }
                 item { LinkEntry(state, actions) }
                 item { ManualConnect(state, actions) }
+                if (onOpenAppUpdates != null && !installedAppVersion.isNullOrBlank()) {
+                    item {
+                        AppDeviceConnectionUpdateEntryRow(
+                            installedVersion = installedAppVersion,
+                            availableVersion = availableAppVersion,
+                            onOpenUpdates = onOpenAppUpdates,
+                        )
+                    }
+                }
             }
 
             PairingStep.QR_SUMMARY -> {
@@ -217,6 +229,15 @@ fun PairingScreen(
             PairingStep.DONE -> {
                 item { PairedHeader(state.activeProfile, devices) }
                 item { DevicesSection(devices, nowMs, actions.onLoadDevices, actions.onRevokeCurrentDevice) }
+                if (onOpenAppUpdates != null && !installedAppVersion.isNullOrBlank()) {
+                    item {
+                        AppDeviceConnectionUpdateEntryRow(
+                            installedVersion = installedAppVersion,
+                            availableVersion = availableAppVersion,
+                            onOpenUpdates = onOpenAppUpdates,
+                        )
+                    }
+                }
                 item { PrimaryActionButton("홈으로", actions.onClose, Modifier.fillMaxWidth()) }
             }
 
