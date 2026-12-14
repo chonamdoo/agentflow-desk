@@ -602,6 +602,10 @@ final class AppUpdateAndComposerTests: XCTestCase {
         let replyChevronRect = try XCTUnwrap(composerFrames["composer-reply-target-chevron"])
         XCTAssertLessThanOrEqual(abs(replyChevronRect.midY - replyChipRect.midY), 0.5)
         XCTAssertEqual(replyChipRect.maxX - replyChevronRect.maxX, 12, accuracy: 1.0)
+        let fieldRect = try XCTUnwrap(composerFrames["composer-field"])
+        XCTAssertLessThan(replyChipRect.midY, removeRect.midY)
+        XCTAssertLessThan(removeRect.midY, fieldRect.midY)
+        XCTAssertLessThan(fieldRect.midY, plusRect.midY)
 
         let modelChipRect = try XCTUnwrap(composerFrames["composer-model-chip-box"])
         let modelChevronRect = try XCTUnwrap(composerFrames["composer-model-chevron"])
@@ -647,6 +651,30 @@ final class AppUpdateAndComposerTests: XCTestCase {
         XCTAssertEqual(fourLineField.height, 96)
         XCTAssertEqual(fiveLineField.height, fourLineField.height)
         #endif
+    }
+
+    func testRoomOfflineConnectionErrorClassificationAndReplyTargetContextLabels() {
+        XCTAssertTrue(RoomDetailView.isOfflineConnectionError("Could not connect to the server."))
+        XCTAssertTrue(RoomDetailView.isOfflineConnectionError("The network connection was lost."))
+        XCTAssertTrue(RoomDetailView.isOfflineConnectionError("오프라인 · 다시 연결"))
+        XCTAssertFalse(RoomDetailView.isOfflineConnectionError(nil))
+        XCTAssertFalse(RoomDetailView.isOfflineConnectionError(""))
+        XCTAssertFalse(RoomDetailView.isOfflineConnectionError("지정한 봇이 이 그룹방의 활성 멤버가 아닙니다."))
+
+        let autoConfig = UnifiedComposerReplyTargetConfig(selection: .auto, candidates: [], visibilityMemberCount: 2, onSelect: { _ in })
+        XCTAssertEqual(autoConfig.contextLabelKo, "답장할 봇 선택")
+        XCTAssertEqual(autoConfig.visibilityMemberCount, 2)
+
+        let allConfig = UnifiedComposerReplyTargetConfig(selection: .all, candidates: [], visibilityMemberCount: 3, onSelect: { _ in })
+        XCTAssertEqual(allConfig.contextLabelKo, "모든 봇에게 답장")
+
+        let botConfig = UnifiedComposerReplyTargetConfig(
+            selection: .bot(botId: "b1", displayName: "PR 리뷰"),
+            candidates: [],
+            visibilityMemberCount: 2,
+            onSelect: { _ in }
+        )
+        XCTAssertEqual(botConfig.contextLabelKo, "PR 리뷰만 답장")
     }
 
     #if os(macOS)
@@ -728,6 +756,7 @@ private struct ComposerGeometryHarness: View {
             replyTargetConfig: UnifiedComposerReplyTargetConfig(
                 selection: .bot(botId: "b1", displayName: "PR 리뷰"),
                 candidates: [RoomMentionParser.MentionCandidate(botId: "b1", slug: "pr-review", displayName: "PR 리뷰")],
+                visibilityMemberCount: 2,
                 onSelect: { _ in }
             ),
             onSubmit: {}

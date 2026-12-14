@@ -448,7 +448,7 @@ public struct RoomDetailView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                if let error = state.errorMessage {
+                if let error = state.errorMessage, !Self.isOfflineConnectionError(error) {
                     RefusalNoticeBanner(title: "그룹 대화 오류", detail: error)
                 }
 
@@ -1256,6 +1256,11 @@ public struct RoomDetailView: View {
             && !store.state.isSending
             && (!store.state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.state.attachments.isEmpty)
 
+        let isOfflineError = Self.isOfflineConnectionError(store.state.errorMessage)
+        let hasDraft = !store.state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !store.state.attachments.isEmpty
+        let visibilityCount = max(candidates.count, room?.memberCount ?? 0)
+
         VStack(spacing: 0) {
             if let record = store.state.pending {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
@@ -1269,10 +1274,15 @@ public struct RoomDetailView: View {
                         }
                     }
                     .font(.footnote)
-                    HStack {
+                    HStack(spacing: AgentFlowSpace.u3) {
                         if !record.damaged && !record.confirmed && canMutate {
                             Button("같은 요청 다시 보내기") { store.send(.retryDelivery(record)) }
                                 .accessibilityIdentifier("room-send-retry")
+                        }
+                        if isOfflineError {
+                            Button("다시 연결") { store.send(.refresh) }
+                                .foregroundStyle(palette.accent)
+                                .accessibilityIdentifier("room-offline-reconnect")
                         }
                         Button("기록 지우기", role: .destructive) { store.send(.discardDelivery(record)) }
                             .accessibilityIdentifier("room-send-discard")
@@ -1280,6 +1290,7 @@ public struct RoomDetailView: View {
                     .disabled(store.state.isSending)
                 }
                 .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u2)
             }
             if isRoomRunning && canCompose {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -1331,6 +1342,27 @@ public struct RoomDetailView: View {
                 .padding(.top, AgentFlowSpace.u2)
             }
 
+            if isOfflineError && store.state.pending == nil {
+                HStack(spacing: AgentFlowSpace.u3) {
+                    Text(hasDraft ? "오프라인 · 초안 보관 중" : "오프라인")
+                        .font(AgentFlowFont.xxs.weight(.medium))
+                        .foregroundStyle(palette.accent)
+                        .lineLimit(1)
+                    Button("다시 연결") {
+                        store.send(.refresh)
+                    }
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.accent)
+                    .buttonStyle(.plain)
+                    .frame(minHeight: 44)
+                    .accessibilityIdentifier("room-offline-reconnect")
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("room-offline-banner")
+            }
+
             UnifiedChatComposer(
                 text: Binding(
                     get: { store.state.composerText },
@@ -1357,6 +1389,7 @@ public struct RoomDetailView: View {
                 replyTargetConfig: UnifiedComposerReplyTargetConfig(
                     selection: store.state.replyTarget,
                     candidates: activeReplyCandidates(for: room, from: candidates),
+                    visibilityMemberCount: visibilityCount > 0 ? visibilityCount : nil,
                     isDisabled: !canCompose || store.state.isSending,
                     onSelect: { store.send(.selectReplyTarget($0)) }
                 ),
@@ -1371,6 +1404,28 @@ public struct RoomDetailView: View {
                 }
             )
         }
+    }
+
+    public nonisolated static func isOfflineConnectionError(_ errorMessage: String?) -> Bool {
+        guard let raw = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return false
+        }
+        let lower = raw.lowercased()
+        let markers = [
+            "could not connect",
+            "cannot connect",
+            "network connection was lost",
+            "not connected to the internet",
+            "timed out",
+            "offline",
+            "connection refused",
+            "오프라인",
+            "연결할 수 없",
+            "서버에 연결",
+            "네트워크 연결"
+        ]
+        return markers.contains { lower.contains($0) }
     }
 
     public nonisolated static func resolvedFooterLabel(for room: RoomSummary?) -> String? {

@@ -42,19 +42,34 @@ struct UnifiedComposerModelConfig {
 struct UnifiedComposerReplyTargetConfig {
     let selection: RoomReplyTarget
     let candidates: [RoomMentionParser.MentionCandidate]
+    let visibilityMemberCount: Int?
     let isDisabled: Bool
     let onSelect: (RoomReplyTarget) -> Void
 
     init(
         selection: RoomReplyTarget,
         candidates: [RoomMentionParser.MentionCandidate],
+        visibilityMemberCount: Int? = nil,
         isDisabled: Bool = false,
         onSelect: @escaping (RoomReplyTarget) -> Void
     ) {
         self.selection = selection
         self.candidates = candidates
+        self.visibilityMemberCount = visibilityMemberCount
         self.isDisabled = isDisabled
         self.onSelect = onSelect
+    }
+
+    var contextLabelKo: String {
+        switch selection {
+        case .auto:
+            return "답장할 봇 선택"
+        case .all:
+            return "모든 봇에게 답장"
+        case .bot(_, let displayName):
+            let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "\(trimmed.isEmpty ? "봇" : trimmed)만 답장"
+        }
     }
 }
 
@@ -199,6 +214,102 @@ struct UnifiedChatComposer: View {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                 if voiceController.state.isListening {
                     VoiceListeningStrip(onStop: { voiceController.stopListening() })
+                }
+
+                if let replyTargetConfig {
+                    HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
+                        Menu {
+                            Button {
+                                replyTargetConfig.onSelect(.auto)
+                            } label: {
+                                if replyTargetConfig.selection == .auto {
+                                    Label("자동 (기본)", systemImage: "checkmark")
+                                } else {
+                                    Text("자동 (기본)")
+                                }
+                            }
+                            Button {
+                                replyTargetConfig.onSelect(.all)
+                            } label: {
+                                if replyTargetConfig.selection == .all {
+                                    Label("모든 봇", systemImage: "checkmark")
+                                } else {
+                                    Text("모든 봇")
+                                }
+                            }
+                            if !replyTargetConfig.candidates.isEmpty {
+                                Divider()
+                                ForEach(replyTargetConfig.candidates) { candidate in
+                                    let candidateTarget = RoomReplyTarget.bot(
+                                        botId: candidate.botId,
+                                        displayName: candidate.displayName
+                                    )
+                                    Button {
+                                        replyTargetConfig.onSelect(candidateTarget)
+                                    } label: {
+                                        if replyTargetConfig.selection == candidateTarget {
+                                            Label(candidate.displayName, systemImage: "checkmark")
+                                        } else {
+                                            Text(candidate.displayName)
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            let isExplicit = replyTargetConfig.selection != .auto
+                            HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
+                                Image(systemName: "bubble.left.and.bubble.right")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(isExplicit ? palette.accent : palette.fg2)
+                                    .fixedSize()
+                                Text(replyTargetConfig.contextLabelKo)
+                                    .font(AgentFlowFont.xxs.weight(.semibold))
+                                    .foregroundStyle(isExplicit ? palette.accent : palette.fg2)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Image(systemName: "chevron.down")
+                                    .font(AgentFlowFont.xxxs.weight(.semibold))
+                                    .foregroundStyle(isExplicit ? palette.accent : palette.fg3)
+                                    .fixedSize()
+                                    .background(
+                                        GeometryReader { proxy in
+                                            Color.clear.preference(
+                                                key: ComposerActionFramePreferenceKey.self,
+                                                value: ["composer-reply-target-chevron": proxy.frame(in: .global)]
+                                            )
+                                        }
+                                    )
+                            }
+                            .padding(.leading, AgentFlowSpace.u1)
+                            .padding(.trailing, ComposerLayoutMetrics.permissionChevronRightInset)
+                            .frame(minHeight: 40)
+                            .background(
+                                GeometryReader { proxy in
+                                    Color.clear.preference(
+                                        key: ComposerActionFramePreferenceKey.self,
+                                        value: ["composer-reply-target-chip": proxy.frame(in: .global)]
+                                    )
+                                }
+                            )
+                            .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
+                            .contentShape(Rectangle())
+                        }
+                        .composerDisabled(replyTargetConfig.isDisabled)
+                        .accessibilityLabel(replyTargetConfig.contextLabelKo)
+                        .accessibilityIdentifier("room-reply-target-menu")
+
+                        Spacer(minLength: AgentFlowSpace.u2)
+
+                        if let count = replyTargetConfig.visibilityMemberCount, count > 0 {
+                            Text("\(count)명에게 공개")
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg3)
+                                .lineLimit(1)
+                                .fixedSize()
+                                .accessibilityIdentifier("room-composer-visibility-scope")
+                        }
+                    }
+                    .padding(.horizontal, AgentFlowSpace.u1)
                 }
 
                 if let attachmentsBinding = attachments, !attachmentsBinding.wrappedValue.isEmpty {
@@ -377,89 +488,6 @@ struct UnifiedChatComposer: View {
                         .layoutPriority(1)
                     }
 
-                    if let replyTargetConfig {
-                        Menu {
-                            Button {
-                                replyTargetConfig.onSelect(.auto)
-                            } label: {
-                                if replyTargetConfig.selection == .auto {
-                                    Label("자동 (기본)", systemImage: "checkmark")
-                                } else {
-                                    Text("자동 (기본)")
-                                }
-                            }
-                            Button {
-                                replyTargetConfig.onSelect(.all)
-                            } label: {
-                                if replyTargetConfig.selection == .all {
-                                    Label("모든 봇", systemImage: "checkmark")
-                                } else {
-                                    Text("모든 봇")
-                                }
-                            }
-                            if !replyTargetConfig.candidates.isEmpty {
-                                Divider()
-                                ForEach(replyTargetConfig.candidates) { candidate in
-                                    let candidateTarget = RoomReplyTarget.bot(
-                                        botId: candidate.botId,
-                                        displayName: candidate.displayName
-                                    )
-                                    Button {
-                                        replyTargetConfig.onSelect(candidateTarget)
-                                    } label: {
-                                        if replyTargetConfig.selection == candidateTarget {
-                                            Label(candidate.displayName, systemImage: "checkmark")
-                                        } else {
-                                            Text(candidate.displayName)
-                                        }
-                                    }
-                                }
-                            }
-                        } label: {
-                            let isExplicit = replyTargetConfig.selection != .auto
-                            HStack(alignment: .center, spacing: AgentFlowSpace.u1) {
-                                Text(replyTargetConfig.selection.labelKo)
-                                    .font(AgentFlowFont.xxs.weight(.semibold))
-                                    .foregroundStyle(isExplicit ? palette.fg : palette.fg2)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                Image(systemName: "chevron.down")
-                                    .font(AgentFlowFont.xxxs.weight(.semibold))
-                                    .foregroundStyle(palette.fg3)
-                                    .fixedSize()
-                                    .background(
-                                        GeometryReader { proxy in
-                                            Color.clear.preference(
-                                                key: ComposerActionFramePreferenceKey.self,
-                                                value: ["composer-reply-target-chevron": proxy.frame(in: .global)]
-                                            )
-                                        }
-                                    )
-                            }
-                            .padding(.leading, AgentFlowSpace.u3)
-                            .padding(.trailing, ComposerLayoutMetrics.permissionChevronRightInset)
-                            .frame(minHeight: 34)
-                            .background(Capsule(style: .continuous).fill(chipFill))
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .strokeBorder(isExplicit ? palette.fg3 : palette.line, lineWidth: 1)
-                            )
-                            .background(
-                                GeometryReader { proxy in
-                                    Color.clear.preference(
-                                        key: ComposerActionFramePreferenceKey.self,
-                                        value: ["composer-reply-target-chip": proxy.frame(in: .global)]
-                                    )
-                                }
-                            )
-                            .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
-                            .contentShape(Capsule())
-                        }
-                        .composerDisabled(replyTargetConfig.isDisabled)
-                        .accessibilityLabel(replyTargetConfig.selection.labelKo)
-                        .accessibilityIdentifier("room-reply-target-menu")
-                    }
-
                     if let modelConfig {
                         if let target = modelConfig.target {
                             ComposerModelPicker(
@@ -631,6 +659,8 @@ struct UnifiedChatComposer: View {
                     lineWidth: isFocused.wrappedValue ? 1.5 : 1
                 )
             )
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("composer-container")
 
             if let cleanFooter = footerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanFooter.isEmpty {
                 HStack(spacing: AgentFlowSpace.u1) {
