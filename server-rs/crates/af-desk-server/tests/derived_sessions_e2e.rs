@@ -2776,9 +2776,24 @@ async fn c04_session_branch_persists_across_restart_for_git_detached_non_git_and
 
     let (st_snap, snap) = harness.call(Method::GET, "/api/snapshot", None).await;
     assert_eq!(st_snap, StatusCode::OK, "{snap}");
-    let providers = snap["providers"].as_array().expect("providers array");
-    assert!(!providers.is_empty(), "expected providers in snapshot");
-    for prov in providers {
+    let runner_providers = snap["runner"]["providers"]
+        .as_array()
+        .expect("runner.providers array");
+    assert!(
+        !runner_providers.is_empty(),
+        "expected runner.providers in snapshot: {snap}"
+    );
+    let provider_ids: Vec<&str> = runner_providers
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    for expected_id in ["claude", "codex", "agy"] {
+        assert!(
+            provider_ids.contains(&expected_id),
+            "missing {expected_id} in runner.providers: {provider_ids:?}"
+        );
+    }
+    for prov in runner_providers {
         assert_eq!(
             prov["capabilities"]["fork"],
             json!(false),
