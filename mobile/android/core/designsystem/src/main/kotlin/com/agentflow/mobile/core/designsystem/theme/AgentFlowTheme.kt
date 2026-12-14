@@ -79,6 +79,13 @@ object AgentFlowDockMetrics {
     val capsulePadding = 6.dp
 }
 
+object AgentFlowWorkingCardMetrics {
+    val horizontalInset = 15.dp
+    val compactVerticalInset = 11.dp
+    val detailVerticalInset = 13.dp
+    val headerGap = 11.dp
+}
+
 object AgentFlowDuration {
     const val dur1Ms = GeneratedAgentFlowDuration.dur1Ms
     const val dur2Ms = GeneratedAgentFlowDuration.dur2Ms

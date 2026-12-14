@@ -32,6 +32,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowWorkingCardMetrics
 import com.agentflow.mobile.core.model.CardState
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -142,11 +143,12 @@ class Ds6CommonTokensPropagationRealServerE2eTest {
         val doneBounds = composeRule.onNodeWithTag("ds6-unrelated-done-badge").fetchSemanticsNode().boundsInRoot
         val workingCardBounds = composeRule.onNodeWithTag("ds6-working-card").fetchSemanticsNode().boundsInRoot
         val noteRowBounds = composeRule.onNodeWithTag("working-note-row").fetchSemanticsNode().boundsInRoot
-        val noteTextBounds = composeRule.onNodeWithTag("working-note-text").fetchSemanticsNode().boundsInRoot
-        val noteLeftInsetPx = noteRowBounds.left - workingCardBounds.left
-        val noteRightInsetPx = workingCardBounds.right - noteRowBounds.right
-        val noteTextRightMarginPx = workingCardBounds.right - noteTextBounds.right
-        val expectedNotePadPx = (AgentFlowSpacing.s4u.value * densityPx).roundToInt()
+        val noteIconBounds = composeRule.onNodeWithTag("working-note-icon", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val noteTextBounds = composeRule.onNodeWithTag("working-note-text", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val noteLeftMarginPx = noteIconBounds.left - workingCardBounds.left
+        val noteRightMarginPx = workingCardBounds.right - noteTextBounds.right
+        val noteSymDiffPx = abs(noteLeftMarginPx - noteRightMarginPx)
+        val expectedNotePadPx = (AgentFlowWorkingCardMetrics.horizontalInset.value * densityPx).roundToInt()
 
         val expectedMdPx = (observedControlMdDp * densityPx).roundToInt()
         val expectedLgPx = (observedControlLgDp * densityPx).roundToInt()
@@ -156,7 +158,7 @@ class Ds6CommonTokensPropagationRealServerE2eTest {
 
         Log.i(
             TAG,
-            "MEASURE theme=$prefix widthDp=$viewportDp runningArgb=#${Integer.toHexString(observedRunningArgb).uppercase()} doneArgb=#${Integer.toHexString(observedDoneArgb).uppercase()} controlMdDp=$observedControlMdDp filterH=${filterBounds.height} actionH=${actionBounds.height} primaryH=${primaryBounds.height} expectedMdPx=$expectedMdPx expectedLgPx=$expectedLgPx padL=$padLeft padR=$padRight symDiff=$symDiff noteRowW=${noteRowBounds.width} noteTextH=${noteTextBounds.height} noteLeftInset=$noteLeftInsetPx noteRightInset=$noteRightInsetPx noteTextRightMargin=$noteTextRightMarginPx expectedNotePadPx=$expectedNotePadPx runningRight=${runningBounds.right} doneRight=${doneBounds.right} rootRight=${rootBounds.right}",
+            "MEASURE theme=$prefix widthDp=$viewportDp runningArgb=#${Integer.toHexString(observedRunningArgb).uppercase()} doneArgb=#${Integer.toHexString(observedDoneArgb).uppercase()} controlMdDp=$observedControlMdDp filterH=${filterBounds.height} actionH=${actionBounds.height} primaryH=${primaryBounds.height} expectedMdPx=$expectedMdPx expectedLgPx=$expectedLgPx padL=$padLeft padR=$padRight symDiff=$symDiff noteRowW=${noteRowBounds.width} noteTextH=${noteTextBounds.height} noteLeftMargin=$noteLeftMarginPx noteRightMargin=$noteRightMarginPx noteSymDiff=$noteSymDiffPx expectedNotePadPx=$expectedNotePadPx runningRight=${runningBounds.right} doneRight=${doneBounds.right} rootRight=${rootBounds.right}",
         )
 
         assertEquals(expectedMdPx, filterBounds.height.roundToInt())
@@ -167,7 +169,9 @@ class Ds6CommonTokensPropagationRealServerE2eTest {
         assertTrue("Running badge clipped horizontally", runningBounds.left >= rootBounds.left && runningBounds.right <= rootBounds.right)
         assertTrue("Done badge clipped horizontally", doneBounds.left >= rootBounds.left && doneBounds.right <= rootBounds.right)
         assertTrue("WorkingNoteRow clipped horizontally", noteRowBounds.left >= workingCardBounds.left && noteRowBounds.right <= workingCardBounds.right)
-        assertTrue("WorkingNoteRow text right margin mismatch: $noteTextRightMarginPx vs $expectedNotePadPx", abs(noteTextRightMarginPx - expectedNotePadPx) <= 1.5f)
+        assertTrue("WorkingNoteRow left margin mismatch: $noteLeftMarginPx vs $expectedNotePadPx", abs(noteLeftMarginPx - expectedNotePadPx) <= 1.5f)
+        assertTrue("WorkingNoteRow right margin mismatch: $noteRightMarginPx vs $expectedNotePadPx", abs(noteRightMarginPx - expectedNotePadPx) <= 1.5f)
+        assertTrue("WorkingNoteRow horizontal margins asymmetric: $noteSymDiffPx", noteSymDiffPx <= 1.5f)
 
         val pfd = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(
             "screencap -p /data/local/tmp/af1280ds6/$prefix.png",
