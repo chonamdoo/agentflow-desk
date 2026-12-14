@@ -8,11 +8,24 @@ import XCTest
 import AppKit
 #endif
 
-private final class StarterCreateSessionTokenStore: TokenStore, @unchecked Sendable {
+private final class StarterCreateSessionTokenStore: SecureTokenStore, @unchecked Sendable {
+    private let lock = NSLock()
     private var tokens: [String: String] = [:]
-    func readToken(account: String) async throws -> String? { tokens[account] }
-    func saveToken(_ token: String, account: String) async throws { tokens[account] = token }
-    func deleteToken(account: String) async throws { tokens.removeValue(forKey: account) }
+    func saveToken(_ token: String, forKey key: String) throws {
+        lock.lock()
+        tokens[key] = token
+        lock.unlock()
+    }
+    func loadToken(forKey key: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return tokens[key]
+    }
+    func deleteToken(forKey key: String) {
+        lock.lock()
+        tokens.removeValue(forKey: key)
+        lock.unlock()
+    }
 }
 
 private final class StarterCreateSessionURLProtocol: URLProtocol, @unchecked Sendable {
@@ -312,7 +325,7 @@ final class NewProjectSessionStarterUiTests: XCTestCase {
             name: "korean-note.txt",
             mimeType: "text/plain",
             dataBase64: Data("첨부 본문".utf8).base64EncodedString(),
-            byteCount: 13
+            sizeBytes: 13
         )
         vm.draftText = "실패해도 보존될 한글 초안"
         vm.attachments = [attachment]
@@ -354,7 +367,7 @@ final class NewProjectSessionStarterUiTests: XCTestCase {
             name: "spec.txt",
             mimeType: "text/plain",
             dataBase64: Data("첨부 데이터".utf8).base64EncodedString(),
-            byteCount: 16
+            sizeBytes: 16
         )
         let session = try await workspace.createGeneralSession(
             projectId: "proj-ko",
