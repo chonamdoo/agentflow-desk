@@ -3,6 +3,7 @@ use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::{DbError, DeskDb};
@@ -219,9 +220,9 @@ pub struct MaterialDetailResponse {
     pub content: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct MaterialGuardContext<'a> {
-    pub db: &'a DeskDb,
+    pub db: &'a Arc<DeskDb>,
     pub b2: &'a Batch2State,
     pub data_dir: &'a Path,
     pub actor: &'a str,
