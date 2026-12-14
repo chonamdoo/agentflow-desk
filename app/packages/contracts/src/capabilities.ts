@@ -68,6 +68,8 @@ export const CapabilityId = z.enum([
   "projects.materials",
   "sessions.material_ref_guard",
   "bots.result_checklists",
+  "lsp.manager",
+  "lsp.bridge",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 

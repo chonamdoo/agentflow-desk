@@ -85,6 +85,8 @@ const EXPECTED_IDS: &[&str] = &[
     "projects.materials",
     "sessions.material_ref_guard",
     "bots.result_checklists",
+    "lsp.manager",
+    "lsp.bridge",
 ];
 
 const RUNTIME_PROBED_IDS: &[&str] = &[
@@ -95,6 +97,8 @@ const RUNTIME_PROBED_IDS: &[&str] = &[
     "qa.ios_simulator_input",
     "oncall.repro",
     "automations.power_gate",
+    "lsp.manager",
+    "lsp.bridge",
 ];
 
 const BUILT_PROBES: &[(&str, &str, &str)] = &[

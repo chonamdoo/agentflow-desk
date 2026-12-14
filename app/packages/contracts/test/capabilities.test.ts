@@ -69,6 +69,8 @@ describe("capability contract", () => {
       "af.unverified_start_models",
       "sessions.conversation_quote",
       "sessions.approved_recall",
+      "lsp.manager",
+      "lsp.bridge",
     ] as const) {
       expect(capabilityState(known, id)).toEqual(closed);
       expect(capabilityState(undefined, id)).toEqual(closed);

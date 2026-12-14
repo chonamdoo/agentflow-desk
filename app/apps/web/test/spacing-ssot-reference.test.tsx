@@ -75,7 +75,7 @@ describe("DS2 Web spacing SSOT reference migration", () => {
     }
 
     expect(leftover).toEqual([]);
-    expect(totalVarRefs).toBe(165);
+    expect(totalVarRefs).toBe(169);
 
     const editorSource = readFileSync(
       resolve(WEB_ROOT, "src/components/editor/code-editor.tsx"),

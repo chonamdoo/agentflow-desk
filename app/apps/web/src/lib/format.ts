@@ -1,4 +1,4 @@
-import type { SessionStatus, SubagentStats } from "@codeden/contracts";
+import type { SessionStatus, SubagentStats, UiLanguage } from "@codeden/contracts";
 
 /** "now", "3m", "2h", "4d" — compact age for dense lists. */
 export function ageShort(iso: string, now = Date.now()): string {
@@ -19,6 +19,16 @@ export function ago(iso: string, now = Date.now()): string {
   if (short.endsWith("h")) return `${short.slice(0, -1)} h ago`;
   const d = Number(short.slice(0, -1));
   return d === 1 ? "yesterday" : `${d} days ago`;
+}
+
+export function agoLocalized(iso: string, lang: UiLanguage, now = Date.now()): string {
+  if (lang !== "ko") return ago(iso, now);
+  const short = ageShort(iso, now);
+  if (short === "now") return "방금 전";
+  if (short.endsWith("m")) return `${short.slice(0, -1)}분 전`;
+  if (short.endsWith("h")) return `${short.slice(0, -1)}시간 전`;
+  const d = Number(short.slice(0, -1));
+  return d === 1 ? "어제" : `${d}일 전`;
 }
 
 /** "in 38 min", "in 2 h 30 min", "tomorrow 09:00", "Mon 09:00". */
