@@ -143,6 +143,8 @@ fun AgentFlowAppShell(
     onPairingUriConsumed: () -> Unit,
     incomingQaAnchor: QaResumeAnchor? = null,
     onQaAnchorConsumed: () -> Unit = {},
+    incomingNotificationRoute: com.agentflow.mobile.core.model.NotificationDeepLinkGateState.ReadyToRoute? = null,
+    onNotificationTargetConsumed: () -> Unit = {},
     onRequestBiometric: (title: String, subtitle: String, onResult: (Boolean) -> Unit) -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -281,6 +283,64 @@ fun AgentFlowAppShell(
             ),
         )
         onQaAnchorConsumed()
+    }
+
+    LaunchedEffect(incomingNotificationRoute) {
+        val route = incomingNotificationRoute ?: return@LaunchedEffect
+        val target = route.request.target
+        backStack.clear()
+        backStack.add(AppDestination.Home)
+        when (target) {
+            is com.agentflow.mobile.core.model.NotificationDeepLinkTarget.Approval -> {
+                backStack.add(AppDestination.Approvals)
+                backStack.add(AppDestination.Approval(target.approvalId))
+            }
+            is com.agentflow.mobile.core.model.NotificationDeepLinkTarget.BotThread -> {
+                backStack.add(AppDestination.Bots)
+                backStack.add(AppDestination.BotThread(target.botId))
+            }
+            is com.agentflow.mobile.core.model.NotificationDeepLinkTarget.ProjectSession -> {
+                backStack.add(AppDestination.Projects)
+                backStack.add(AppDestination.ProjectSession(sessionId = target.sessionId, projectName = target.projectName))
+            }
+            is com.agentflow.mobile.core.model.NotificationDeepLinkTarget.RoomThread -> {
+                backStack.add(AppDestination.Bots)
+                backStack.add(AppDestination.RoomThread(target.roomId))
+            }
+            is com.agentflow.mobile.core.model.NotificationDeepLinkTarget.QaDetail -> {
+                val anchor = target.anchor
+                qaViewModel.openDetail(
+                    afRun = anchor.afRun,
+                    requestId = anchor.requestId,
+                    attempt = anchor.attempt,
+                    platform = anchor.platform,
+                )
+                backStack.add(AppDestination.QaList)
+                backStack.add(
+                    AppDestination.QaDetail(
+                        afRun = anchor.afRun,
+                        requestId = anchor.requestId,
+                        attempt = anchor.attempt,
+                        platform = anchor.platform?.wire,
+                    ),
+                )
+            }
+            com.agentflow.mobile.core.model.NotificationDeepLinkTarget.NotificationsInbox -> {
+                backStack.add(AppDestination.Notifications)
+            }
+        }
+        onNotificationTargetConsumed()
+        if (route.requiresOnlineVerification) {
+            snackbarHostState.showAgentFlowSnackbar(
+                message = "오프라인 상태입니다 · 연결 복구 뒤 최신 상태를 확인하세요",
+                tone = SnackbarTone.ERROR,
+            )
+        } else if (route.readOnlyMode) {
+            snackbarHostState.showAgentFlowSnackbar(
+                message = "보기만 권한으로 열었습니다 · 승인·실행은 잠겨 있습니다",
+                tone = SnackbarTone.INFO,
+            )
+        }
     }
 
     LaunchedEffect(inboxViewModel) {
@@ -936,8 +996,17 @@ fun AgentFlowAppShell(
                         onSelectFilter = notificationsViewModel::selectFilter,
                         onMarkAllRead = notificationsViewModel::markAllRead,
                         onOpenEntry = { entry ->
-                            snapshot?.evidence?.firstOrNull { it.sessionId != null && it.sessionId == entry.sessionId }
-                                ?.let { push(AppDestination.EvidenceDetail(it.runId)) }
+                            when (val route = com.agentflow.mobile.core.model.NotificationEntryRouteResolver.resolve(entry, snapshot)) {
+                                is com.agentflow.mobile.core.model.NotificationEntryRoute.Approval ->
+                                    push(AppDestination.Approval(route.approvalId))
+                                is com.agentflow.mobile.core.model.NotificationEntryRoute.EvidenceDetail ->
+                                    push(AppDestination.EvidenceDetail(route.runId))
+                                is com.agentflow.mobile.core.model.NotificationEntryRoute.BotThread ->
+                                    push(AppDestination.BotThread(route.botId))
+                                is com.agentflow.mobile.core.model.NotificationEntryRoute.ProjectSession ->
+                                    push(AppDestination.ProjectSession(sessionId = route.sessionId, projectName = route.projectName))
+                                null -> Unit
+                            }
                         },
                         onBack = ::pop,
                     )
