@@ -720,16 +720,15 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool, DbError> {
         .is_some())
 }
 
+type OpenInboxSignalMaps = (
+    BTreeMap<String, OpenInboxSignal>,
+    BTreeMap<String, OpenInboxSignal>,
+);
+
 fn load_open_inbox_signals(
     conn: &Connection,
     project_id: &str,
-) -> Result<
-    (
-        BTreeMap<String, OpenInboxSignal>,
-        BTreeMap<String, OpenInboxSignal>,
-    ),
-    DbError,
-> {
+) -> Result<OpenInboxSignalMaps, DbError> {
     let mut by_session: BTreeMap<String, OpenInboxSignal> = BTreeMap::new();
     let mut by_item: BTreeMap<String, OpenInboxSignal> = BTreeMap::new();
     let mut stmt = conn.prepare(
