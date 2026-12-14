@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { McpServerSpec } from "./agent-config";
-import { McpTestTool } from "./agent-config-mcp-test";
+import { McpServerTestResult, McpTestTool } from "./agent-config-mcp-test";
 import { ActionClassSchema } from "./bots/schemas";
 
 const SHELL_METACHAR_RE = /(?:[;|&`<>]|\$\(|\$(?!\{[A-Za-z_][A-Za-z0-9_]*\})|\r|\n|\0)/;
@@ -345,3 +345,26 @@ export const McpMarketplaceRemoteRefreshResponse = z
 export type McpMarketplaceRemoteRefreshResponse = z.infer<
   typeof McpMarketplaceRemoteRefreshResponse
 >;
+
+export const McpMarketplaceInstallEnvelope = z.object({
+  install: McpMarketplaceInstallView,
+});
+export type McpMarketplaceInstallEnvelope = z.infer<typeof McpMarketplaceInstallEnvelope>;
+
+export const McpMarketplaceTestInstallEnvelope = z.object({
+  install: McpMarketplaceInstallView,
+  result: McpServerTestResult,
+});
+export type McpMarketplaceTestInstallEnvelope = z.infer<typeof McpMarketplaceTestInstallEnvelope>;
+
+export const McpMarketplaceUninstallResponse = z.union([
+  z.object({
+    uninstalled: z.literal(true),
+    installId: z.string(),
+  }),
+  z.object({
+    ok: z.literal(true),
+    installId: z.string().optional(),
+  }),
+]);
+export type McpMarketplaceUninstallResponse = z.infer<typeof McpMarketplaceUninstallResponse>;

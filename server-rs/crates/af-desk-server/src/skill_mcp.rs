@@ -341,11 +341,6 @@ fn write_claude_stdio_mcp_config(
     fs::canonicalize(&path)
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn sandbox_catalog_root() -> std::io::Result<PathBuf> {
-    Ok(fs::canonicalize(std::env::temp_dir())?.join("af-private-skill-catalogs"))
-}
-
 fn catalog_dir(data_dir: &Path, transport: SkillTransport) -> std::io::Result<PathBuf> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -357,7 +352,7 @@ fn catalog_dir(data_dir: &Path, transport: SkillTransport) -> std::io::Result<Pa
         #[cfg(target_os = "macos")]
         SkillTransport::SandboxedStdio => {
             use std::os::unix::fs::MetadataExt;
-            let root = sandbox_catalog_root()?;
+            let root = crate::providers::agy_sandbox_profile::sandbox_catalog_root()?;
             let temp = fs::metadata(root.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
             if temp.mode() & 0o077 != 0 {
                 return Err(std::io::ErrorKind::PermissionDenied.into());

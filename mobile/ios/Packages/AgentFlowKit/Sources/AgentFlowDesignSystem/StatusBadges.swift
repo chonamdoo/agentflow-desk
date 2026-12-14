@@ -92,8 +92,8 @@ public struct WaitingKindChip: View {
                     .foregroundStyle(palette.fg3)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
+        .padding(.horizontal, AgentFlowSpace.u2_5)
+        .padding(.vertical, AgentFlowSpace.u1)
         .background(Capsule(style: .continuous).fill(tint.opacity(0.13)))
         .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.26), lineWidth: 1))
         .accessibilityElement(children: .combine)
@@ -156,7 +156,7 @@ public struct FilterChip: View {
                     .font(AgentFlowFont.xxs.weight(.semibold))
             }
             .foregroundStyle(isSelected ? palette.accentTintInk : palette.fg2)
-            .padding(.horizontal, 12)
+            .padding(.horizontal, AgentFlowSpace.u3)
             .frame(minHeight: 34)
             .background(Capsule(style: .continuous).fill(isSelected ? palette.accentTint : palette.s1))
             .overlay {
@@ -185,7 +185,7 @@ public struct ExitCodeBadge: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let tint = palette.color(for: exitCode.tone)
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
             Text("\(exitCode.rawValue)")
                 .font(AgentFlowFont.monoSmall.weight(.bold))
                 .foregroundStyle(tint)
@@ -265,11 +265,11 @@ public struct InlineNotice: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let tint = palette.color(for: tone)
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: AgentFlowSpace.u2_5) {
             Image(systemName: icon)
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(tint)
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                 Text(title)
                     .font(AgentFlowFont.xxs.weight(.bold))
                     .foregroundStyle(palette.fg)
@@ -319,7 +319,7 @@ public struct ResultButton: View {
         switch phase {
         case .idle:
             Button(action: action) {
-                HStack(spacing: 6) {
+                HStack(spacing: AgentFlowSpace.u1_5) {
                     if let systemImage { Image(systemName: systemImage) }
                     Text(title)
                 }
@@ -341,7 +341,7 @@ public struct ResultButton: View {
                 Text(code)
                     .font(AgentFlowFont.monoSmall.weight(.semibold))
                     .foregroundStyle(palette.refusal)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, AgentFlowSpace.u2_5)
                     .frame(minHeight: 44)
                     .background(Capsule(style: .continuous).fill(palette.refusal.opacity(0.14)))
                     .overlay(Capsule(style: .continuous).strokeBorder(palette.refusal.opacity(0.4), lineWidth: 1))
@@ -350,7 +350,7 @@ public struct ResultButton: View {
     }
 
     private func statusRow(icon: String?, text: String, tint: Color, palette: AgentFlowPalette, spinner: Bool) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: AgentFlowSpace.u2) {
             if spinner {
                 ProgressView().controlSize(.small)
             } else if let icon {
@@ -435,7 +435,7 @@ public struct AgentFlowTabBar: View {
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .padding(6)
+        .padding(AgentFlowSpace.u1_5)
         .background(
             Capsule(style: .continuous)
                 .fill(palette.s1.shadow(.drop(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY)))
@@ -502,12 +502,12 @@ public struct BotToolActivityStrip: View {
         if !summarized.isEmpty {
             let palette = AgentFlowPalette.resolved(for: colorScheme)
             let isDark = colorScheme == .dark
-            AgentFlowWrapLayout(spacing: 6) {
+            AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
                 ForEach(summarized) { entry in
                     let tone = Self.tone(for: entry.activity.kind)
                     let tint = palette.color(for: tone)
                     let textColor = palette.badgeTextColor(for: tone, isDark: isDark)
-                    HStack(spacing: 4) {
+                    HStack(spacing: AgentFlowSpace.u1) {
                         Image(systemName: Self.symbolName(for: entry.activity.kind))
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(tint)
@@ -517,7 +517,7 @@ public struct BotToolActivityStrip: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, AgentFlowSpace.u2)
                     .padding(.vertical, 3)
                     .background(Capsule(style: .continuous).fill(tint.opacity(0.14)))
                     .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.28), lineWidth: 1))

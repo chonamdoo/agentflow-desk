@@ -2,6 +2,9 @@ import {
   BotChatMessageEnvelope as BotChatMessageEnvelopeSchema,
   type BotChatMessageEvent,
   BotChatMessageEvent as BotChatMessageEventSchema,
+  BotChatProgressEnvelope as BotChatProgressEnvelopeSchema,
+  type BotChatProgressEvent,
+  BotChatProgressEvent as BotChatProgressEventSchema,
   type BotRealtimeEvent,
   BotRealtimeEvent as BotRealtimeEventSchema,
   type EventEnvelope,
@@ -12,6 +15,12 @@ import {
   type Snapshot,
 } from "@codeden/contracts";
 import type { QueryClient } from "@tanstack/react-query";
+import {
+  recordBotChatProgress,
+  recordBotChatTerminal,
+  resetBotChatProgressStore,
+} from "@/components/bots/bot-chat-progress";
+import { isBotChatRowTerminal } from "@/components/bots/bot-chat-state";
 import { usageKeys } from "@/components/usage/api";
 import { purgePersistedComposerDrafts } from "@/stores/composer";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
@@ -40,10 +49,12 @@ import { updatesKey } from "./updates";
 type EnvelopeListener = (env: EventEnvelope) => void;
 type BotEventListener = (event: BotRealtimeEvent) => void;
 type BotChatMessageListener = (event: BotChatMessageEvent) => void;
+type BotChatProgressListener = (event: BotChatProgressEvent) => void;
 const GITHUB_EVENTS = new Set<string>(GITHUB_EVENT_TYPES);
 const listeners = new Set<EnvelopeListener>();
 const botListeners = new Set<BotEventListener>();
 const botChatMessageListeners = new Set<BotChatMessageListener>();
+const botChatProgressListeners = new Set<BotChatProgressListener>();
 
 /** Subscribe to every parsed live event (toasts, notifications, cache invalidation). */
 export function onLiveEvent(listener: EnvelopeListener): () => void {
@@ -61,16 +72,48 @@ export function onBotChatMessageEvent(listener: BotChatMessageListener): () => v
   return () => botChatMessageListeners.delete(listener);
 }
 
+export function onBotChatProgressEvent(listener: BotChatProgressListener): () => void {
+  botChatProgressListeners.add(listener);
+  return () => botChatProgressListeners.delete(listener);
+}
+
 export function dispatchBotEvent(event: BotRealtimeEvent): void {
   const parsed = BotRealtimeEventSchema.safeParse(event);
   if (!parsed.success) return;
+  if (parsed.data.type === "bot.chat.done") {
+    recordBotChatTerminal(
+      parsed.data.payload.botId,
+      parsed.data.payload.messageId,
+      parsed.data.payload.conversationId ?? "",
+    );
+  }
   for (const listener of botListeners) listener(parsed.data);
 }
 
 export function dispatchBotChatMessageEvent(event: BotChatMessageEvent): void {
   const parsed = BotChatMessageEventSchema.safeParse(event);
   if (!parsed.success) return;
+  if (
+    isBotChatRowTerminal({
+      phase: parsed.data.payload.phase,
+      statusCode: parsed.data.payload.statusCode,
+      isFinal: parsed.data.payload.isFinal,
+    })
+  ) {
+    recordBotChatTerminal(
+      parsed.data.payload.botId,
+      parsed.data.payload.messageId,
+      parsed.data.payload.conversationId,
+    );
+  }
   for (const listener of botChatMessageListeners) listener(parsed.data);
+}
+
+export function dispatchBotChatProgressEvent(event: BotChatProgressEvent): void {
+  const parsed = BotChatProgressEventSchema.safeParse(event);
+  if (!parsed.success) return;
+  recordBotChatProgress(parsed.data);
+  for (const listener of botChatProgressListeners) listener(parsed.data);
 }
 
 /** Queries that depend on a session's working tree, refreshed when it changes. */
@@ -210,6 +253,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     previousSocketState = state;
     conn().setSocket(state);
     if (reconnected && !stopped) {
+      resetBotChatProgressStore();
       void verifyDrafts();
       invalidateOtherQueries();
     }
@@ -224,6 +268,17 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       }
       return;
     }
+    const botChatProgress = BotChatProgressEnvelopeSchema.safeParse(raw);
+    if (botChatProgress.success) {
+      const event: BotChatProgressEvent = {
+        type: botChatProgress.data.type,
+        payload: botChatProgress.data.payload,
+        ts: botChatProgress.data.ts,
+      };
+      recordBotChatProgress(event);
+      for (const listener of botChatProgressListeners) listener(event);
+      return;
+    }
     const botChatMessage = BotChatMessageEnvelopeSchema.safeParse(raw);
     if (botChatMessage.success) {
       const env = botChatMessage.data;
@@ -233,12 +288,32 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         payload: env.payload,
         ts: env.ts,
       };
+      if (
+        isBotChatRowTerminal({
+          phase: event.payload.phase,
+          statusCode: event.payload.statusCode,
+          isFinal: event.payload.isFinal,
+        })
+      ) {
+        recordBotChatTerminal(
+          event.payload.botId,
+          event.payload.messageId,
+          event.payload.conversationId,
+        );
+      }
       for (const listener of botChatMessageListeners) listener(event);
       return;
     }
     const parsed = EventEnvelopeSchema.safeParse(raw);
-    if (!parsed.success) return; // Unknown event types are skipped (newer server).
+    if (!parsed.success) return;
     const env = parsed.data;
+    if (env.type === "bot.chat.done") {
+      recordBotChatTerminal(
+        env.payload.botId,
+        env.payload.messageId,
+        env.payload.conversationId ?? "",
+      );
+    }
     if (isAgentEnvelope(env)) {
       useTranscriptsStore.getState().apply(env.sessionId, env.payload, env.seq, env.ts);
       if (env.payload.type === "session.updated" && env.payload.commands !== undefined) {
@@ -437,7 +512,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           if (!restartInProgress) for (const e of msg.events) apply(e);
           break;
         case "resync":
-          // The server can't replay the gap: reload everything and resubscribe.
+          resetBotChatProgressStore();
           if (msg.reason === "server_restarted") {
             if (!restartInProgress) {
               restartInProgress = true;
@@ -493,5 +568,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     stopHeartbeat();
     offState();
     unsubscribe?.();
+    resetBotChatProgressStore();
   };
 }

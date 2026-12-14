@@ -51,7 +51,7 @@ import {
   type RoomState,
 } from "@/components/ui/fsm";
 import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
-import { type CodeDenClient, serverOrigin } from "@/lib/api";
+import type { CodeDenClient } from "@/lib/api";
 import { useCommitRoomCardMutation } from "@/lib/decision-queries";
 import { useI18n } from "@/lib/i18n";
 import { applySuggestionDraftText, getStarterCopy } from "@/lib/new-session-starters";
@@ -65,6 +65,7 @@ import {
 } from "@/stores/composer-draft-storage";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { useNewSessionStore } from "@/stores/new-session";
+import { type BotPinnedSkillsState, fetchBotPinnedSkills } from "../agents/skill-sync-api";
 import { BotConnectorBindings } from "../channels/bot-connector-bindings";
 import { type ExternalConnectorStatus, fetchUnifiedConnectors } from "../channels/channels-api";
 import {
@@ -95,13 +96,15 @@ import {
   type BotBrowserPendingApproval,
   createEmptyBotBrowserState,
 } from "./bot-browser-card";
+import { BotC10PersonaPanel } from "./bot-c10-persona-panel";
 import { type BotCardItem, BotCardView, type CardTicketDispatch } from "./bot-cards";
 import { BotCharacter, deriveBotCharacterState } from "./bot-character";
+import { useBotChatProgress } from "./bot-chat-progress";
 import {
   compareBotChatMessages,
-  isBotMessageFinal,
-  isBotMessageInProgress,
-  resolveBotMessagePhase,
+  formatBotChatTimestamp,
+  resolveBotChatPhaseMeta,
+  resolveBotChatSpeaker,
 } from "./bot-chat-state";
 import {
   AF_BTN_ACTION,
@@ -118,6 +121,7 @@ import {
   toneSurfaceStyle,
 } from "./bot-design-tokens";
 import { resolveLocalizedPackCopy } from "./bot-pack-copy";
+import { BotPinnedSkillsSection } from "./bot-pinned-skills-section";
 import { BotRoutingPanel } from "./bot-routing-panel";
 import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
 import type { RoutineScheduleMode, WorkflowDefinitionRecordWeb } from "./bot-templates-api";
@@ -506,6 +510,9 @@ interface BotSlashEntry {
   readonly description: string;
   readonly kind: "command" | "skill";
   readonly argumentHint?: string;
+  readonly pinned?: boolean;
+  readonly version?: string | null;
+  readonly origin?: string;
 }
 
 const BOT_WORKSPACE_COMMANDS: ReadonlyArray<BotSlashEntry> = [
@@ -1135,7 +1142,13 @@ export function BotWorkspace({
   const [slashActive, setSlashActive] = useState(0);
   const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
   const [mentionActive, setMentionActive] = useState(0);
-  const [botCatalogSkills, setBotCatalogSkills] = useState<BotSlashEntry[]>([]);
+  const [botPinnedSkillsState, setBotPinnedSkillsState] = useState<BotPinnedSkillsState>({
+    kind: "idle",
+    botId: null,
+  });
+  const activeBotIdRef = useRef<string | null>(null);
+  const botSkillsSeqRef = useRef(0);
+  const botSkillsAbortRef = useRef<AbortController | null>(null);
   const [localCommandView, setLocalCommandView] = useState<{
     readonly kind: "status" | "skills";
     readonly botId: string;
@@ -1613,6 +1626,14 @@ export function BotWorkspace({
   const chronologicalMessages = useMemo(() => {
     return [...botMessages].sort(compareBotChatMessages);
   }, [botMessages]);
+
+  const activeBotConversationId = chronologicalMessages.at(-1)?.conversationId || null;
+
+  const liveBotProgress = useBotChatProgress(
+    activeBot?.botId ?? null,
+    activeBotConversationId,
+    chronologicalMessages,
+  );
 
   const normalizedGenUiBlocks = useMemo(() => {
     return genUiBlocks
@@ -2179,60 +2200,75 @@ export function BotWorkspace({
       ? liveComputerFrame.arbiterOwner
       : (activeComputerMeta?.owner ?? "none");
 
-  useEffect(() => {
-    if (selectedView !== "bot" || !activeBotId) {
-      setBotCatalogSkills([]);
+  activeBotIdRef.current = selectedView === "bot" ? (activeBotId ?? null) : null;
+
+  const refreshBotSkills = useCallback(async (targetBotId: string) => {
+    if (!targetBotId || activeBotIdRef.current !== targetBotId) {
       return;
     }
+    const seq = ++botSkillsSeqRef.current;
+    botSkillsAbortRef.current?.abort();
     const controller = new AbortController();
-    fetch(`${serverOrigin}/api/bots/${encodeURIComponent(activeBotId)}/skills`, {
-      credentials: "include",
-      signal: controller.signal,
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then(
-        (
-          payload: {
-            skills?: Array<{
-              skillId?: string;
-              name?: string;
-              description?: string;
-              argumentHint?: string;
-            }>;
-          } | null,
-        ) => {
-          if (controller.signal.aborted) return;
-          const rows = Array.isArray(payload?.skills) ? payload.skills : [];
-          setBotCatalogSkills(
-            rows
-              .filter(
-                (
-                  r,
-                ): r is {
-                  name: string;
-                  skillId?: string;
-                  description?: string;
-                  argumentHint?: string;
-                } => typeof r?.name === "string" && r.name.trim().length > 0,
-              )
-              .map((r) => ({
-                name: r.name.trim(),
-                description: typeof r.description === "string" ? r.description : "",
-                argumentHint: typeof r.argumentHint === "string" ? r.argumentHint : undefined,
-                kind: "skill" as const,
-              })),
-          );
-        },
-      )
-      .catch(() => {
-        if (!controller.signal.aborted) {
-          setBotCatalogSkills([]);
-        }
+    botSkillsAbortRef.current = controller;
+    setBotPinnedSkillsState((prev) =>
+      prev.botId === targetBotId && prev.kind === "ready"
+        ? prev
+        : { kind: "loading", botId: targetBotId },
+    );
+    const result = await fetchBotPinnedSkills(targetBotId, controller.signal);
+    if (
+      controller.signal.aborted ||
+      activeBotIdRef.current !== targetBotId ||
+      botSkillsSeqRef.current !== seq
+    ) {
+      return;
+    }
+    if (result.kind === "ready") {
+      setBotPinnedSkillsState({
+        kind: "ready",
+        botId: targetBotId,
+        skills: result.skills,
       });
-    return () => {
-      controller.abort();
+    } else {
+      setBotPinnedSkillsState({
+        kind: "error",
+        botId: targetBotId,
+        status: result.status,
+        code: result.code,
+        message: result.message,
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (selectedView !== "bot" || !activeBotId) {
+      botSkillsSeqRef.current += 1;
+      botSkillsAbortRef.current?.abort();
+      botSkillsAbortRef.current = null;
+      setBotPinnedSkillsState({ kind: "idle", botId: null });
+      return;
+    }
+    void refreshBotSkills(activeBotId);
+    const handleFocusSync = () => {
+      if (activeBotIdRef.current === activeBotId) {
+        void refreshBotSkills(activeBotId);
+      }
     };
-  }, [selectedView, activeBotId]);
+    const handleVisibilitySync = () => {
+      if (document.visibilityState === "visible" && activeBotIdRef.current === activeBotId) {
+        void refreshBotSkills(activeBotId);
+      }
+    };
+    window.addEventListener("focus", handleFocusSync);
+    document.addEventListener("visibilitychange", handleVisibilitySync);
+    return () => {
+      window.removeEventListener("focus", handleFocusSync);
+      document.removeEventListener("visibilitychange", handleVisibilitySync);
+      botSkillsSeqRef.current += 1;
+      botSkillsAbortRef.current?.abort();
+      botSkillsAbortRef.current = null;
+    };
+  }, [selectedView, activeBotId, refreshBotSkills]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -2263,28 +2299,41 @@ export function BotWorkspace({
 
   const availableBotSkills = useMemo<BotSlashEntry[]>(() => {
     const skillMap = new Map<string, BotSlashEntry>();
-    for (const skill of activeBot?.skills ?? []) {
-      const name = (skill.name || skill.skillId).trim();
-      if (!name) continue;
-      skillMap.set(name, {
-        name,
-        description: skill.description ?? "",
-        argumentHint: skill.argumentHint,
-        kind: "skill",
-      });
-    }
-    for (const skill of botCatalogSkills) {
-      if (!skillMap.has(skill.name)) {
-        skillMap.set(skill.name, skill);
+    const stateMatchesBot = activeBotId !== null && botPinnedSkillsState.botId === activeBotId;
+    if (stateMatchesBot && botPinnedSkillsState.kind === "ready") {
+      for (const skill of botPinnedSkillsState.skills) {
+        const name = (skill.name || skill.skillId).trim();
+        if (!name) continue;
+        skillMap.set(name, {
+          name,
+          description: skill.description,
+          argumentHint: skill.argumentHint,
+          kind: "skill",
+          pinned: true,
+          version: skill.version,
+          origin: skill.origin,
+        });
+      }
+    } else if (!stateMatchesBot || botPinnedSkillsState.kind === "loading") {
+      for (const skill of activeBot?.skills ?? []) {
+        const name = (skill.name || skill.skillId).trim();
+        if (!name) continue;
+        skillMap.set(name, {
+          name,
+          description: skill.description ?? "",
+          argumentHint: skill.argumentHint,
+          kind: "skill",
+          pinned: true,
+        });
       }
     }
     for (const skill of BOT_BUILTIN_SKILLS) {
       if (!skillMap.has(skill.name)) {
-        skillMap.set(skill.name, skill);
+        skillMap.set(skill.name, { ...skill, pinned: false });
       }
     }
     return [...skillMap.values()];
-  }, [activeBot?.skills, botCatalogSkills]);
+  }, [activeBotId, activeBot?.skills, botPinnedSkillsState]);
 
   const slashSuggestions: Suggestion[] = useMemo(() => {
     if (!slashTrigger) return [];
@@ -3155,6 +3204,7 @@ export function BotWorkspace({
               {chronologicalMessages.length === 0 &&
               chronologicalRuns.length === 0 &&
               !streamingChatMessage &&
+              !liveBotProgress &&
               !runBusy ? (
                 <div
                   className={`${AF_SURFACE_WELL} flex flex-col items-center justify-center gap-1.5 px-4 py-8 text-center text-xs text-muted-foreground`}
@@ -3183,25 +3233,46 @@ export function BotWorkspace({
                   ) : null}
                   <ul className="flex flex-col gap-3.5 pb-3">
                     {chronologicalMessages.map((msg) => {
-                      const isUser = msg.role === "user";
+                      const speaker = resolveBotChatSpeaker(msg, activeBot, orderedBots);
                       const isCtxOpen = msgContextMenu?.messageId === msg.messageId;
-                      if (isUser) {
+                      const timestampLabel = formatBotChatTimestamp(msg.createdAt);
+                      const timestampIso =
+                        Number.isFinite(msg.createdAt) && msg.createdAt > 0
+                          ? new Date(msg.createdAt).toISOString()
+                          : undefined;
+                      if (speaker.kind === "user") {
                         return (
                           <li
                             key={msg.messageId}
                             data-testid={`bot-chat-msg-${msg.messageId}`}
-                            className="ds-card-enter flex justify-end text-xs"
+                            data-message-role="user"
+                            data-message-owner={speaker.ownerId}
+                            className="ds-card-enter flex flex-col items-end gap-[var(--s0_5u)] text-xs"
                             onContextMenu={(event) => {
                               event.preventDefault();
                               setMsgContextMenu({
                                 messageId: msg.messageId,
-                                sender: "나",
+                                sender: speaker.label,
                                 content: msg.content,
                                 x: event.clientX,
                                 y: event.clientY,
                               });
                             }}
                           >
+                            <div className="flex items-center gap-[var(--s1_5u)] px-[var(--s1u)] t-3xs text-muted-foreground">
+                              <span data-testid={`bot-chat-msg-speaker-${msg.messageId}`}>
+                                {speaker.label}
+                              </span>
+                              {timestampLabel ? (
+                                <time
+                                  dateTime={timestampIso}
+                                  data-testid={`bot-chat-msg-time-${msg.messageId}`}
+                                  className="font-mono tabular-nums"
+                                >
+                                  {timestampLabel}
+                                </time>
+                              ) : null}
+                            </div>
                             <div
                               data-ctx-open={isCtxOpen ? "" : undefined}
                               className="keep max-w-[85%] rounded-[14px] rounded-br-[4px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3.5 py-2 text-[13px] leading-relaxed tracking-normal text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),var(--lift-1)]"
@@ -3214,43 +3285,105 @@ export function BotWorkspace({
                           </li>
                         );
                       }
-                      const messagePhase = resolveBotMessagePhase(msg);
-                      const messageFinal = isBotMessageFinal(msg);
-                      const messageInProgress = isBotMessageInProgress(msg);
+                      const phaseMeta = resolveBotChatPhaseMeta(msg);
                       const statusMeta =
                         msg.phase !== undefined
-                          ? messageInProgress
-                            ? {
-                                tone: "running" as const,
-                                glyph: "working" as const,
-                                label: "진행 중",
-                              }
-                            : messagePhase === "failed"
-                              ? { tone: "failed" as const, glyph: "alert" as const, label: "실패" }
-                              : messagePhase === "done"
-                                ? { tone: "done" as const, glyph: "done" as const, label: "완료" }
-                                : mapRunStateMeta(msg.statusCode ?? "completed")
+                          ? {
+                              tone: phaseMeta.tone,
+                              glyph: phaseMeta.glyph,
+                              label: phaseMeta.label,
+                            }
                           : mapRunStateMeta(msg.statusCode ?? "completed");
                       const showStatusBadge =
                         msg.phase !== undefined
-                          ? messageInProgress || messagePhase === "failed"
+                          ? phaseMeta.isInProgress ||
+                            phaseMeta.phase === "failed" ||
+                            (phaseMeta.phase === "done" && Boolean(msg.linkedRunId))
                           : Boolean(msg.statusCode && msg.statusCode !== "completed");
                       const toolEvents = msg.toolEvents ?? [];
                       const botCallItems = parseBotCallToolEvents(toolEvents);
                       const regularToolEvents = toolEvents.filter((ev) => !isBotCallToolEvent(ev));
                       const cleanContent = sanitizeBotSummaryDisplay(msg.content);
+                      if (!speaker.isBot) {
+                        return (
+                          <li
+                            key={msg.messageId}
+                            data-testid={`bot-chat-msg-${msg.messageId}`}
+                            data-message-role={msg.role}
+                            data-message-owner={speaker.ownerId}
+                            data-message-phase={phaseMeta.phase}
+                            data-message-final={phaseMeta.isFinal ? "true" : "false"}
+                            data-coding-run-complete="false"
+                            className="flex items-start gap-[var(--s2u)] text-xs"
+                            onContextMenu={(event) => {
+                              event.preventDefault();
+                              setMsgContextMenu({
+                                messageId: msg.messageId,
+                                sender: speaker.label,
+                                content: cleanContent,
+                                x: event.clientX,
+                                y: event.clientY,
+                              });
+                            }}
+                          >
+                            <div
+                              data-ctx-open={isCtxOpen ? "" : undefined}
+                              className="min-w-0 flex-1 space-y-[var(--s1_5u)] rounded-[var(--r-lg)] border border-dashed border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-[var(--s3_5u)] py-[var(--s2u)]"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)]">
+                                <div className="flex items-center gap-[var(--s2u)]">
+                                  <span
+                                    data-testid={`bot-chat-msg-speaker-${msg.messageId}`}
+                                    className="t-2xs font-semibold text-muted-foreground"
+                                  >
+                                    {speaker.label}
+                                  </span>
+                                  {timestampLabel ? (
+                                    <time
+                                      dateTime={timestampIso}
+                                      data-testid={`bot-chat-msg-time-${msg.messageId}`}
+                                      className="font-mono t-3xs text-muted-foreground tabular-nums"
+                                    >
+                                      {timestampLabel}
+                                    </time>
+                                  ) : null}
+                                </div>
+                                {showStatusBadge ? (
+                                  <ToneBadge tone={statusMeta.tone} glyph={statusMeta.glyph}>
+                                    {statusMeta.label}
+                                  </ToneBadge>
+                                ) : null}
+                              </div>
+                              <div className="text-xs leading-relaxed text-foreground">
+                                <Markdown>{cleanContent}</Markdown>
+                              </div>
+                              {phaseMeta.phase === "failed" && msg.reasonCode ? (
+                                <p
+                                  data-testid={`bot-chat-msg-reason-${msg.messageId}`}
+                                  className="font-mono t-3xs text-muted-foreground"
+                                >
+                                  사유: {msg.reasonCode}
+                                </p>
+                              ) : null}
+                            </div>
+                          </li>
+                        );
+                      }
                       return (
                         <li
                           key={msg.messageId}
                           data-testid={`bot-chat-msg-${msg.messageId}`}
-                          data-message-phase={messagePhase}
-                          data-message-final={messageFinal ? "true" : "false"}
+                          data-message-role={msg.role}
+                          data-message-owner={speaker.ownerId}
+                          data-message-phase={phaseMeta.phase}
+                          data-message-final={phaseMeta.isFinal ? "true" : "false"}
+                          data-coding-run-complete="false"
                           className="flex items-start gap-2.5 text-xs"
                           onContextMenu={(event) => {
                             event.preventDefault();
                             setMsgContextMenu({
                               messageId: msg.messageId,
-                              sender: activeBot.name,
+                              sender: speaker.label,
                               content: cleanContent,
                               x: event.clientX,
                               y: event.clientY,
@@ -3258,9 +3391,9 @@ export function BotWorkspace({
                           }}
                         >
                           <BotCharacter
-                            seed={`${activeBot.botId}:${activeBot.name}`}
+                            seed={speaker.avatarSeed ?? `${activeBot.botId}:${activeBot.name}`}
                             state={
-                              messageInProgress
+                              phaseMeta.isInProgress
                                 ? "WORKING"
                                 : statusMeta.tone === "needs"
                                   ? "NEEDS_YOU"
@@ -3275,10 +3408,24 @@ export function BotWorkspace({
                             data-ctx-open={isCtxOpen ? "" : undefined}
                             className="min-w-0 flex-1 space-y-1.5 rounded-[14px] rounded-tl-[4px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5"
                           >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[11px] font-semibold text-muted-foreground">
-                                {activeBot.name}
-                              </span>
+                            <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)]">
+                              <div className="flex items-center gap-[var(--s2u)]">
+                                <span
+                                  data-testid={`bot-chat-msg-speaker-${msg.messageId}`}
+                                  className="t-2xs font-semibold text-muted-foreground"
+                                >
+                                  {speaker.label}
+                                </span>
+                                {timestampLabel ? (
+                                  <time
+                                    dateTime={timestampIso}
+                                    data-testid={`bot-chat-msg-time-${msg.messageId}`}
+                                    className="font-mono t-3xs text-muted-foreground tabular-nums"
+                                  >
+                                    {timestampLabel}
+                                  </time>
+                                ) : null}
+                              </div>
                               {showStatusBadge ? (
                                 <ToneBadge tone={statusMeta.tone} glyph={statusMeta.glyph}>
                                   {statusMeta.label}
@@ -3288,6 +3435,23 @@ export function BotWorkspace({
                             <div className="text-[13px] leading-relaxed text-foreground">
                               <Markdown>{cleanContent}</Markdown>
                             </div>
+                            {phaseMeta.phase === "done" && msg.linkedRunId ? (
+                              <p
+                                data-testid={`bot-chat-coding-non-promotion-${msg.messageId}`}
+                                className="t-3xs text-muted-foreground"
+                              >
+                                대화 응답 완료 · 코딩 실행({msg.linkedRunId.slice(0, 12)}) 완료는
+                                run.done 기준 별도 확인
+                              </p>
+                            ) : null}
+                            {phaseMeta.phase === "failed" && msg.reasonCode ? (
+                              <p
+                                data-testid={`bot-chat-msg-reason-${msg.messageId}`}
+                                className="font-mono t-3xs text-muted-foreground"
+                              >
+                                사유: {msg.reasonCode}
+                              </p>
+                            ) : null}
                             <BotCallCardList items={botCallItems} />
                             {regularToolEvents.length > 0 ? (
                               <details
@@ -3392,6 +3556,7 @@ export function BotWorkspace({
                       <li
                         key={`streaming-${streamingChatMessage.messageId}`}
                         data-testid="bot-chat-streaming"
+                        data-progress-phase={liveBotProgress?.phase ?? "streaming"}
                         className="flex flex-col"
                       >
                         <WorkingCard
@@ -3399,24 +3564,37 @@ export function BotWorkspace({
                           stage={streamingChatMessage.content.length > 0 ? "writing" : "thinking"}
                           startedAt={
                             streamingChatMessage.startedAt ??
+                            liveBotProgress?.startedAt ??
                             streamFallbackStartedAt ??
                             runBusyStartedAt ??
-                            Date.now()
+                            roomStartedAt
                           }
+                          lastActivityAt={liveBotProgress?.updatedAt}
+                          liveText={liveBotProgress?.label}
                           streamingText={streamingChatMessage.content}
                           testId="bot-chat-streaming-card"
                         />
                       </li>
-                    ) : runBusy ? (
+                    ) : runBusy || liveBotProgress ? (
                       <li
-                        key={`working-${activeBot.botId}`}
-                        data-testid="bot-chat-working"
+                        key={`working-${activeBot.botId}-${liveBotProgress?.messageId ?? "busy"}`}
+                        data-testid={liveBotProgress ? "bot-chat-progress" : "bot-chat-working"}
+                        data-progress-phase={liveBotProgress?.phase ?? "thinking"}
                         className="flex flex-col"
                       >
                         <WorkingCard
                           bot={{ id: activeBot.botId, name: activeBot.name }}
-                          stage="thinking"
-                          startedAt={runBusyStartedAt ?? Date.now()}
+                          stage={
+                            liveBotProgress?.phase === "pass2" || liveBotProgress?.hasOutput
+                              ? "writing"
+                              : "thinking"
+                          }
+                          startedAt={
+                            liveBotProgress?.startedAt ?? runBusyStartedAt ?? roomStartedAt
+                          }
+                          lastActivityAt={liveBotProgress?.updatedAt}
+                          liveText={liveBotProgress?.label}
+                          statusText={liveBotProgress?.label}
                           testId="bot-chat-working-card"
                         />
                       </li>
@@ -3723,21 +3901,48 @@ export function BotWorkspace({
             {localCommandView?.botId === activeBot.botId && localCommandView.kind === "skills" ? (
               <div
                 data-testid="bot-skills-panel"
-                className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3 text-xs"
+                className="flex flex-col gap-(--s2u) rounded-md border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-(--s3u) text-xs"
               >
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center justify-between gap-(--s2u)">
                   <span className="font-semibold text-foreground">
                     사용 가능한 스킬 ({availableBotSkills.length})
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setLocalCommandView(null)}
-                    className={AF_BTN_SECONDARY}
-                  >
-                    닫기
-                  </button>
+                  <div className="flex items-center gap-(--s2u)">
+                    <button
+                      type="button"
+                      onClick={() => void refreshBotSkills(activeBot.botId)}
+                      className={AF_BTN_SECONDARY}
+                    >
+                      새로고침
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLocalCommandView(null)}
+                      className={AF_BTN_SECONDARY}
+                    >
+                      닫기
+                    </button>
+                  </div>
                 </div>
-                <ul className="flex flex-col gap-1.5">
+                <p className="text-3xs text-muted-foreground">
+                  명시적 고정 스킬과 자동 추천 스킬을 구분합니다. 카탈로그 표시만으로 비승인 스킬은
+                  실행되지 않습니다.
+                </p>
+                {botPinnedSkillsState.botId === activeBot.botId &&
+                botPinnedSkillsState.kind === "error" ? (
+                  <div
+                    role="alert"
+                    data-testid="bot-skills-panel-error"
+                    className="rounded-sm border border-[var(--failed)]/40 bg-[var(--failed)]/10 px-(--s3u) py-(--s2u) text-3xs text-[var(--failed)]"
+                  >
+                    고정 스킬 조회 오류 (
+                    {botPinnedSkillsState.status > 0
+                      ? `HTTP ${botPinnedSkillsState.status} · `
+                      : ""}
+                    {botPinnedSkillsState.code}): {botPinnedSkillsState.message}
+                  </div>
+                ) : null}
+                <ul className="flex flex-col gap-(--s2u)">
                   {availableBotSkills.map((skill) => {
                     const insertPrefix = skill.name.startsWith("skill:")
                       ? `/${skill.name} `
@@ -3745,14 +3950,31 @@ export function BotWorkspace({
                     return (
                       <li
                         key={skill.name}
-                        className="flex items-center justify-between gap-2 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1.5"
+                        className="flex items-center justify-between gap-(--s2u) rounded-md border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-(--s3u) py-(--s2u)"
                       >
                         <div className="min-w-0 flex-1">
-                          <div className="font-mono text-[11.5px] font-semibold text-foreground">
-                            {insertPrefix.trim()}
+                          <div className="flex flex-wrap items-center gap-(--s1u)">
+                            <span className="font-mono text-2xs font-semibold text-foreground">
+                              {insertPrefix.trim()}
+                            </span>
+                            {skill.pinned ? (
+                              <span
+                                data-testid="bot-skills-panel-pinned-badge"
+                                className="rounded-sm border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-(--s1u) font-mono text-3xs text-foreground"
+                              >
+                                고정됨{skill.version ? ` v${skill.version}` : ""}
+                              </span>
+                            ) : (
+                              <span
+                                data-testid="bot-skills-panel-suggested-badge"
+                                className="rounded-sm border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-(--s1u) font-mono text-3xs text-muted-foreground"
+                              >
+                                자동 추천 · 미고정
+                              </span>
+                            )}
                           </div>
                           {skill.description ? (
-                            <p className="truncate text-[11px] text-muted-foreground">
+                            <p className="mt-(--s1u) truncate text-3xs text-muted-foreground">
                               {skill.description}
                             </p>
                           ) : null}
@@ -4719,6 +4941,16 @@ export function BotWorkspace({
                   </div>
                 </div>
 
+                <BotC10PersonaPanel
+                  key={`persona:${activeBot.botId}`}
+                  botId={activeBot.botId}
+                  initialRole={activeBot.role}
+                  initialInstructionsMd={activeBot.instructionsMd}
+                  estopActive={estopActive}
+                  bootHold={bootHold}
+                  onRefreshWorkspace={onRefreshWorkspace}
+                />
+
                 {activeBotPackCopy?.summary ? (
                   <div
                     data-testid="inspector-bot-description"
@@ -4890,6 +5122,16 @@ export function BotWorkspace({
                     />
                   </div>
                 </details>
+
+                <BotPinnedSkillsSection
+                  key={`pinned-skills-${activeBot.botId}`}
+                  botId={activeBot.botId}
+                  skillsState={botPinnedSkillsState}
+                  estopActive={estopActive}
+                  bootHold={bootHold}
+                  onRefreshSkills={refreshBotSkills}
+                  onMutationCompleted={() => onRefreshWorkspace?.()}
+                />
 
                 <BotRoutingPanel
                   key={activeBot.botId}

@@ -178,8 +178,8 @@ export function ProviderAccountsSettings() {
         title="프로바이더 계정 프로필"
         description="같은 프로바이더에 개인·회사 계정을 여러 개 연결하고, 각 계정의 격리된 로그인 폴더와 사용량 한도를 따로 추적합니다."
       >
-        <div className="space-y-3 p-[17px]">
-          <div className="flex items-center justify-between gap-2">
+        <div className="space-y-[var(--s3u)] p-[var(--s4u)]">
+          <div className="flex items-center justify-between gap-[var(--s2u)]">
             <p className="text-xs text-muted-foreground">
               {hostKind === "cloud_vm"
                 ? "원격/클라우드 호스트: API 키 기반 계정을 우선 권장합니다."
@@ -200,7 +200,7 @@ export function ProviderAccountsSettings() {
           ) : accounts.length === 0 ? (
             <p className="text-xs text-muted-foreground">등록된 프로바이더 계정이 없습니다.</p>
           ) : (
-            <ul className="space-y-2" data-testid="provider-accounts-list">
+            <ul className="space-y-[var(--s2u)]" data-testid="provider-accounts-list">
               {accounts.map((item, idx) => {
                 const { account, status } = item;
                 const quota = isBOff
@@ -210,9 +210,9 @@ export function ProviderAccountsSettings() {
                   <li
                     key={account.id}
                     data-testid={`provider-account-row-${account.id}`}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card px-3.5 py-2.5"
+                    className="flex flex-wrap items-center justify-between gap-[var(--s3u)] rounded-lg border border-border bg-card px-3.5 py-2.5"
                   >
-                    <div className="flex min-w-0 flex-1 items-center gap-3">
+                    <div className="flex min-w-0 flex-1 items-center gap-[var(--s3u)]">
                       <ProviderMark provider={account.providerKind} className="size-5 shrink-0" />
                       <div className="min-w-0 space-y-0.5">
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -237,7 +237,7 @@ export function ProviderAccountsSettings() {
                             </span>
                           )}
                         </div>
-                        <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+                        <div className="flex flex-wrap items-center gap-[var(--s3u)] text-xs text-muted-foreground">
                           {status.accountEmail && <span>{status.accountEmail}</span>}
                           {status.authState === "not_connected" ? (
                             <span>연결되지 않음</span>
@@ -289,7 +289,7 @@ export function ProviderAccountsSettings() {
                           size="sm"
                           onClick={() => void handleLoginCommand(account.id)}
                         >
-                          <Terminal className="mr-1 size-3.5" />
+                          <Terminal className="mr-[var(--s1u)] size-3.5" />
                           로그인
                         </Button>
                       )}
@@ -356,10 +356,10 @@ export function ProviderAccountsSettings() {
             </DialogDescription>
           </DialogHeader>
           {loginInfo && (
-            <div className="space-y-2 text-xs">
+            <div className="space-y-[var(--s2u)] text-xs">
               <pre
                 data-testid="login-command-text"
-                className="overflow-x-auto rounded-md border border-border bg-muted/50 p-3 font-mono text-xs text-foreground"
+                className="overflow-x-auto rounded-md border border-border bg-muted/50 p-[var(--s3u)] font-mono text-xs text-foreground"
               >
                 {formattedLoginCommand}
               </pre>

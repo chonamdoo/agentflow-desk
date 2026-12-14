@@ -67,6 +67,59 @@ object ActionButtonReducer {
 
 data class NotificationsUiState(val filter: NotificationFilter = NotificationFilter.ALL)
 
+private const val NETWORK_UNREACHABLE_KO =
+    "호스트에 연결할 수 없습니다. 데스크톱 상태를 확인한 뒤 다시 시도해 주세요."
+
+private val RAW_NETWORK_ERROR_PATTERNS = listOf(
+    "unexpected end of stream",
+    "failed to connect",
+    "connection refused",
+    "connection reset",
+    "unable to resolve host",
+    "timed out",
+    "sockettimeout",
+    "socket timeout",
+    "socket closed",
+    "socketexception",
+    "eofexception",
+    "connectexception",
+    "unknownhostexception",
+    "no route to host",
+    "econnrefused",
+    "ehostunreach",
+    "enetunreach",
+    "stream was reset",
+    "broken pipe",
+    "network is unreachable",
+    "cleartext",
+    "end of stream",
+    "http://127.0.0.1",
+    "https://127.0.0.1",
+    "http://localhost",
+    "https://localhost",
+    "127.0.0.1:",
+)
+
+fun formatUserFacingNetworkError(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) {
+        return NETWORK_UNREACHABLE_KO
+    }
+    val lower = trimmed.lowercase()
+    if (RAW_NETWORK_ERROR_PATTERNS.any { it in lower }) {
+        return NETWORK_UNREACHABLE_KO
+    }
+    return trimmed
+}
+
+fun formatUserFacingUnreachableBody(raw: String): String {
+    val formatted = formatUserFacingNetworkError(raw)
+    if ("데스크톱" in formatted || "다시 연결" in formatted) {
+        return formatted
+    }
+    return "$formatted\n데스크톱이 켜져 있는지 확인하거나 기기를 다시 연결하세요."
+}
+
 @Stable
 sealed interface HomeContentState {
     @Immutable
