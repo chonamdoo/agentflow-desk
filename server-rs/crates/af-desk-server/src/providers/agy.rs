@@ -72,6 +72,7 @@ pub struct AcpPermission {
 pub struct AgyAdapter;
 
 impl ProviderAdapter for AgyAdapter {
+    const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::SandboxedStdio;
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: "agy",
         aliases: &["antigravity"],

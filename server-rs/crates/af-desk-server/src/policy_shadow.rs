@@ -1967,7 +1967,13 @@ fn resolve_unattended_automation_stop_flags_inner(
     };
     let settings = read_settings_json(data_dir);
     let auto_global_paused = if is_auto_retry || !is_manual_run {
-        db.is_automation_paused(&auto_id, None).unwrap_or(true)
+        db.load_automation_schedule_snapshot()
+            .map(|snap| {
+                snap.schedules
+                    .get(&(auto_id.clone(), "_global".to_string()))
+                    .is_some_and(|r| r.paused)
+            })
+            .unwrap_or(true)
     } else {
         false
     };
