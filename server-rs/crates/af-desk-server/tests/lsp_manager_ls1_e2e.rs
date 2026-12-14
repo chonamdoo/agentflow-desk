@@ -34,6 +34,11 @@ impl LspE2eFixture {
         for dir in [&data, &lock, &home, &bin, &worktree] {
             fs::create_dir_all(dir).expect("mkdir fixture");
         }
+        fs::write(
+            data.join("settings.json"),
+            serde_json::to_vec_pretty(&json!({ "lsp": { "enabled": true } })).expect("settings"),
+        )
+        .expect("write settings.json");
         fs::create_dir_all(worktree.join("src")).expect("mkdir src");
         fs::create_dir_all(worktree.join(".gemini")).expect("mkdir .gemini");
         fs::create_dir_all(worktree.join(".git")).expect("mkdir .git");

@@ -122,6 +122,7 @@ pub struct Batch3State {
     #[cfg(any(test, feature = "test-support"))]
     pub connector_egress_overrides: Mutex<HashMap<String, std::net::SocketAddr>>,
     pub live_browser: Mutex<Option<Arc<crate::features::browser_live::LiveBrowserManager>>>,
+    pub lsp_manager: Mutex<Option<Arc<crate::lsp_manager::LspManager>>>,
     pub storage_gate: Arc<crate::disk_guard::StorageGate>,
     pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
     pub tool_approvals: Arc<crate::tool_approvals::ToolApprovalBroker>,
@@ -573,6 +574,16 @@ impl Batch3State {
             .lock()
             .ok()
             .and_then(|guard| guard.clone())
+    }
+
+    pub fn set_lsp_manager(&self, manager: Option<Arc<crate::lsp_manager::LspManager>>) {
+        if let Ok(mut guard) = self.lsp_manager.lock() {
+            *guard = manager;
+        }
+    }
+
+    pub fn lsp_manager(&self) -> Option<Arc<crate::lsp_manager::LspManager>> {
+        self.lsp_manager.lock().ok().and_then(|guard| guard.clone())
     }
 }
 

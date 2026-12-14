@@ -35,6 +35,7 @@ import { useTranscriptsStore } from "@/stores/transcripts";
 import { FirstMessage } from "./first-message";
 import { McpNotice } from "./mcp-notice";
 import { QueuedMessages } from "./queued-messages";
+import { SessionToolApprovalsList } from "./session-tool-approvals";
 import { ThreadHeader } from "./thread-header";
 import { Transcript } from "./transcript";
 
@@ -269,9 +270,17 @@ export function ThreadView({
           showTimestamps={session.role === "pm" || session.role === "orchestrator"}
           scrollToBottomSignal={history ? undefined : scrollSignal}
           contentClassName="pb-12"
+          footer={history ? undefined : <SessionToolApprovalsList sessionId={sessionId} />}
         />
       ) : firstMessage ? (
-        <FirstMessage input={firstMessage} status={session.status} />
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin">
+          <FirstMessage input={firstMessage} status={session.status} />
+          {!history ? (
+            <div className="mx-auto w-full max-w-[808px] px-[var(--s6u)] pb-[var(--s6u)]">
+              <SessionToolApprovalsList sessionId={sessionId} />
+            </div>
+          ) : null}
+        </div>
       ) : isLoading || !transcript || !threadId ? (
         <div className="flex-1">
           <TranscriptSkeleton />
@@ -279,6 +288,11 @@ export function ThreadView({
       ) : (
         <div className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-10 scroll-thin">
           {empty}
+          {!history ? (
+            <div className="mx-auto w-full max-w-[808px] px-[var(--s6u)] pb-[var(--s6u)]">
+              <SessionToolApprovalsList sessionId={sessionId} />
+            </div>
+          ) : null}
         </div>
       )}
       {!history &&
