@@ -2377,8 +2377,54 @@ impl DeskDb {
             if let Ok(raw) = fs::read_to_string(&cfg_path)
                 && let Ok(val) = serde_json::from_str::<Value>(&raw)
             {
-                let servers_val = val.get("servers").unwrap_or(&val);
-                collect_mcp_entries_from_json(servers_val, "user", bot_id, &mut seen_ids, &mut out);
+                let mut entry_user_names = HashSet::new();
+                if let Some(entries) = val.get("entries").and_then(Value::as_array) {
+                    let user_only: Vec<Value> = entries
+                        .iter()
+                        .filter(|item| item.get("scope").and_then(Value::as_str) == Some("user"))
+                        .filter_map(|item| {
+                            let name = item.get("name").and_then(Value::as_str)?;
+                            let provider = item
+                                .get("provider")
+                                .and_then(Value::as_str)
+                                .unwrap_or("claude");
+                            let spec = item.get("spec").and_then(Value::as_object)?;
+                            entry_user_names.insert(name.to_string());
+                            let mut flat = spec.clone();
+                            flat.insert(
+                                "id".to_string(),
+                                Value::String(format!("{provider}:user:{name}")),
+                            );
+                            flat.insert("name".to_string(), Value::String(name.to_string()));
+                            Some(Value::Object(flat))
+                        })
+                        .collect();
+                    if !user_only.is_empty() {
+                        collect_mcp_entries_from_json(
+                            &Value::Array(user_only),
+                            "user",
+                            bot_id,
+                            &mut seen_ids,
+                            &mut out,
+                        );
+                    }
+                }
+                if let Some(servers_map) = val.get("servers").and_then(Value::as_object) {
+                    let remaining: serde_json::Map<String, Value> = servers_map
+                        .iter()
+                        .filter(|(name, _)| !entry_user_names.contains(*name))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    if !remaining.is_empty() {
+                        collect_mcp_entries_from_json(
+                            &Value::Object(remaining),
+                            "user",
+                            bot_id,
+                            &mut seen_ids,
+                            &mut out,
+                        );
+                    }
+                }
             }
         }
 

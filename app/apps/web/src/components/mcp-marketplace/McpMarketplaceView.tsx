@@ -5,7 +5,7 @@ import type {
 } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PlugZap, RefreshCw, Search, Settings2, ShieldCheck, Trash2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   type ExternalConnectorKind,
   type ExternalConnectorState,
@@ -17,6 +17,11 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { type BotOptionItem, McpInstallDrawer } from "./McpInstallDrawer";
+import {
+  evaluateMcpInstallState,
+  MCP_PROVIDER_LABELS,
+  searchUsableMcpTools,
+} from "./mcp-install-state";
 
 type MarketplaceFilterCategory = McpMarketplaceCategory | "all" | "social";
 
@@ -127,18 +132,52 @@ function connectorStatusLabel(state: ExternalConnectorState | null): string {
 
 export interface McpMarketplaceViewProps {
   readonly bots?: readonly BotOptionItem[];
+  readonly projectId?: string | null;
 }
 
-export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
+export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketplaceViewProps) {
   const client = useClient();
   const queryClient = useQueryClient();
   const [category, setCategory] = useState<MarketplaceFilterCategory>("all");
   const [search, setSearch] = useState("");
+  const [toolSearch, setToolSearch] = useState("");
   const [selectedEntry, setSelectedEntry] = useState<McpCatalogEntry | null>(null);
   const [selectedExisting, setSelectedExisting] = useState<McpMarketplaceInstallView | null>(null);
   const [wizardKind, setWizardKind] = useState<ExternalConnectorKind | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [pendingTestIds, setPendingTestIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [pendingToggleIds, setPendingToggleIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [pendingUninstallIds, setPendingUninstallIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const inFlightTestRef = useRef<Set<string>>(new Set());
+  const inFlightToggleRef = useRef<Set<string>>(new Set());
+  const inFlightUninstallRef = useRef<Set<string>>(new Set());
+
+  const addPendingId = (
+    setter: React.Dispatch<React.SetStateAction<ReadonlySet<string>>>,
+    installId: string,
+  ) => {
+    setter((prev) => {
+      if (prev.has(installId)) return prev;
+      const next = new Set(prev);
+      next.add(installId);
+      return next;
+    });
+  };
+
+  const removePendingId = (
+    setter: React.Dispatch<React.SetStateAction<ReadonlySet<string>>>,
+    installId: string,
+  ) => {
+    setter((prev) => {
+      if (!prev.has(installId)) return prev;
+      const next = new Set(prev);
+      next.delete(installId);
+      return next;
+    });
+  };
 
   const catalogQuery = useQuery({
     queryKey: ["mcp-marketplace", "catalog"],
@@ -168,40 +207,110 @@ export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
       client.mcpMarketplace.toggleInstall(installId, { enabled }),
     onSuccess: (res) => {
       setActionError(null);
-      setStatusMessage(`${res.install.titleKo} ${res.install.enabled ? "활성화됨" : "비활성화됨"}`);
+      setStatusMessage(
+        `${res.install.titleKo} (${res.install.installId}) ${res.install.enabled ? "활성화됨" : "권한 철회·비활성화됨"}`,
+      );
       void queryClient.invalidateQueries({ queryKey: ["mcp-marketplace", "installs"] });
     },
-    onError: (err) => setActionError(err instanceof Error ? err.message : String(err)),
+    onError: (err) => {
+      setStatusMessage(null);
+      setActionError(err instanceof Error ? err.message : String(err));
+    },
+    onSettled: (_data, _err, { installId }) => {
+      inFlightToggleRef.current.delete(installId);
+      removePendingId(setPendingToggleIds, installId);
+    },
   });
 
   const testMutation = useMutation({
     mutationFn: (installId: string) => client.mcpMarketplace.testInstall(installId),
     onSuccess: (res) => {
-      setActionError(null);
-      setStatusMessage(
-        res.result.ok
-          ? `${res.install.titleKo} 연결 확인됨 (${res.result.toolCount}개 도구)`
-          : `${res.install.titleKo} 연결 오류: ${res.result.error}`,
-      );
+      if (res.result.ok) {
+        setActionError(null);
+        setStatusMessage(
+          res.result.toolCount > 0 || res.result.morePages
+            ? `${res.install.titleKo} (${res.install.installId}) 연결 확인됨 (${res.result.toolCount}개 도구 · 사용 가능)`
+            : `${res.install.titleKo} (${res.install.installId}) 연결되었으나 도구가 0개여서 사용할 수 없습니다.`,
+        );
+      } else {
+        setStatusMessage(null);
+        setActionError(
+          `${res.install.titleKo} (${res.install.installId}) 연결 오류: ${res.result.error}`,
+        );
+      }
       void queryClient.invalidateQueries({ queryKey: ["mcp-marketplace", "installs"] });
     },
-    onError: (err) => setActionError(err instanceof Error ? err.message : String(err)),
+    onError: (err) => {
+      setStatusMessage(null);
+      setActionError(err instanceof Error ? err.message : String(err));
+    },
+    onSettled: (_data, _err, installId) => {
+      inFlightTestRef.current.delete(installId);
+      removePendingId(setPendingTestIds, installId);
+    },
   });
 
   const uninstallMutation = useMutation({
     mutationFn: (installId: string) => client.mcpMarketplace.uninstall(installId),
-    onSuccess: () => {
+    onSuccess: (res) => {
       setActionError(null);
-      setStatusMessage("MCP 서버를 제거했습니다.");
+      setStatusMessage(`MCP 서버(${res.installId})를 제거했습니다.`);
+      if (selectedExisting?.installId === res.installId) {
+        setSelectedEntry(null);
+        setSelectedExisting(null);
+      }
       void queryClient.invalidateQueries({ queryKey: ["mcp-marketplace", "installs"] });
+      void queryClient.invalidateQueries({ queryKey: ["agent-config-mcp"] });
     },
-    onError: (err) => setActionError(err instanceof Error ? err.message : String(err)),
+    onError: (err) => {
+      setStatusMessage(null);
+      setActionError(err instanceof Error ? err.message : String(err));
+    },
+    onSettled: (_data, _err, installId) => {
+      inFlightUninstallRef.current.delete(installId);
+      removePendingId(setPendingUninstallIds, installId);
+    },
   });
+
+  const runTestInstall = (installId: string) => {
+    if (inFlightTestRef.current.has(installId) || inFlightUninstallRef.current.has(installId)) {
+      return;
+    }
+    inFlightTestRef.current.add(installId);
+    addPendingId(setPendingTestIds, installId);
+    testMutation.mutate(installId);
+  };
+
+  const runToggleInstall = (installId: string, enabled: boolean) => {
+    if (inFlightToggleRef.current.has(installId) || inFlightUninstallRef.current.has(installId)) {
+      return;
+    }
+    inFlightToggleRef.current.add(installId);
+    addPendingId(setPendingToggleIds, installId);
+    toggleMutation.mutate({ installId, enabled });
+  };
+
+  const runUninstall = (installId: string) => {
+    if (
+      inFlightUninstallRef.current.has(installId) ||
+      inFlightTestRef.current.has(installId) ||
+      inFlightToggleRef.current.has(installId)
+    ) {
+      return;
+    }
+    inFlightUninstallRef.current.add(installId);
+    addPendingId(setPendingUninstallIds, installId);
+    uninstallMutation.mutate(installId);
+  };
 
   const entries = catalogQuery.data?.entries ?? [];
   const installs = installsQuery.data?.installs ?? [];
   const connectors = connectorsQuery.data?.connectors ?? [];
   const connectorGateBlocked = Boolean(connectorsQuery.data?.gate?.blocked);
+  const usableToolMatches = useMemo(
+    () => searchUsableMcpTools(installs, toolSearch),
+    [installs, toolSearch],
+  );
 
   const connectorByKind = useMemo(() => {
     const map = new Map<ExternalConnectorKind, ExternalConnectorStatus>();
@@ -243,7 +352,12 @@ export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
     <div className="flex flex-col gap-5" data-testid="mcp-marketplace-view">
       <div className="card flex flex-wrap items-center justify-between gap-3 p-4">
         <div>
-          <h2 className="text-sm font-bold text-fg">MCP · 커넥터 마켓플레이스</h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-sm font-bold text-fg">MCP · 커넥터 마켓플레이스</h2>
+            <span className="badge text-3xs" data-testid="mcp-marketplace-scope-badge">
+              {projectId ? `사용자 전역 설치 · 선택 프로젝트 ${projectId}` : "사용자 전역 설치"}
+            </span>
+          </div>
           <p className="mt-0.5 text-xs text-fg3">
             검증된 공식 MCP 도구와 메일·메신저·소셜 채널(Gmail · Telegram · Discord · X · Threads ·
             LinkedIn)을 안전하게 연결합니다.
@@ -287,6 +401,10 @@ export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
           <div className="flex flex-col gap-2">
             {installs.map((install) => {
               const catEntry = entries.find((e) => e.id === install.catalogId) ?? null;
+              const evaluation = evaluateMcpInstallState(install);
+              const testingThis = pendingTestIds.has(install.installId);
+              const togglingThis = pendingToggleIds.has(install.installId);
+              const uninstallingThis = pendingUninstallIds.has(install.installId);
               return (
                 <div
                   key={install.installId}
@@ -296,20 +414,57 @@ export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-xs font-semibold text-fg">{install.titleKo}</span>
-                      <span className="badge text-2xs">{install.enabled ? "활성" : "비활성"}</span>
-                      <span className="badge text-2xs">
-                        {install.lastTestOk === true
-                          ? `정상 · ${install.lastToolCount ?? 0}도구`
-                          : install.lastTestOk === false
-                            ? "연결 오류"
-                            : "미점검"}
+                      <code
+                        className="rounded border border-line bg-s2 px-1.5 py-0.5 font-mono text-3xs text-fg3"
+                        data-testid={`mcp-install-id-${install.installId}`}
+                      >
+                        {install.installId}
+                      </code>
+                      <span
+                        className={
+                          evaluation.usability === "usable"
+                            ? "badge text-2xs text-[var(--done)]"
+                            : "badge text-2xs text-[var(--failed)]"
+                        }
+                        data-testid={`mcp-install-usability-${install.installId}`}
+                      >
+                        {evaluation.usabilityLabel}
+                      </span>
+                      <span
+                        className="badge text-2xs"
+                        data-testid={`mcp-install-connection-${install.installId}`}
+                      >
+                        {evaluation.connectionLabel}
+                      </span>
+                      <span
+                        className="badge text-2xs"
+                        data-testid={`mcp-install-permission-${install.installId}`}
+                      >
+                        {evaluation.permissionLabel}
                       </span>
                     </div>
-                    <div className="mt-1 truncate font-mono text-2xs text-fg3">
-                      {install.pinnedVersion}
+                    <div className="mt-1 flex flex-wrap items-center gap-2 text-2xs text-fg3">
+                      <span className="truncate font-mono">{install.pinnedVersion}</span>
+                      <span data-testid={`mcp-install-providers-${install.installId}`}>
+                        제공자:{" "}
+                        {install.targetProviders.length > 0
+                          ? install.targetProviders.map((p) => MCP_PROVIDER_LABELS[p]).join(" · ")
+                          : "없음"}
+                      </span>
                     </div>
+                    {evaluation.unusableReason ? (
+                      <div
+                        className="mt-1 text-2xs text-fg3"
+                        data-testid={`mcp-install-unusable-reason-${install.installId}`}
+                      >
+                        {evaluation.unusableReason}
+                      </div>
+                    ) : null}
                     {install.lastTestError ? (
-                      <div className="mt-1 text-2xs text-[var(--failed)]">
+                      <div
+                        className="mt-1 text-2xs text-[var(--failed)]"
+                        data-testid={`mcp-install-error-${install.installId}`}
+                      >
                         {install.lastTestError}
                       </div>
                     ) : null}
@@ -319,23 +474,20 @@ export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
                       type="button"
                       size="xs"
                       variant="outline"
-                      disabled={testMutation.isPending}
-                      onClick={() => testMutation.mutate(install.installId)}
+                      data-testid={`mcp-test-${install.installId}`}
+                      disabled={testingThis || uninstallingThis}
+                      onClick={() => runTestInstall(install.installId)}
                     >
                       <PlugZap className="mr-1 size-3" />
-                      연결 테스트
+                      {testingThis ? "테스트 중…" : "연결 테스트"}
                     </Button>
                     <Button
                       type="button"
                       size="xs"
                       variant="outline"
-                      disabled={toggleMutation.isPending}
-                      onClick={() =>
-                        toggleMutation.mutate({
-                          installId: install.installId,
-                          enabled: !install.enabled,
-                        })
-                      }
+                      data-testid={`mcp-toggle-${install.installId}`}
+                      disabled={togglingThis || uninstallingThis}
+                      onClick={() => runToggleInstall(install.installId, !install.enabled)}
                     >
                       {install.enabled ? "끄기" : "켜기"}
                     </Button>
@@ -344,7 +496,10 @@ export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
                         type="button"
                         size="xs"
                         variant="ghost"
+                        data-testid={`mcp-configure-${install.installId}`}
+                        disabled={uninstallingThis}
                         onClick={() => {
+                          if (inFlightUninstallRef.current.has(install.installId)) return;
                           setSelectedEntry(catEntry);
                           setSelectedExisting(install);
                         }}
@@ -357,8 +512,9 @@ export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
                       type="button"
                       size="xs"
                       variant="ghost"
-                      disabled={uninstallMutation.isPending}
-                      onClick={() => uninstallMutation.mutate(install.installId)}
+                      data-testid={`mcp-uninstall-${install.installId}`}
+                      disabled={uninstallingThis || testingThis || togglingThis}
+                      onClick={() => runUninstall(install.installId)}
                     >
                       <Trash2 className="mr-1 size-3 text-[var(--failed)]" />
                       제거
@@ -367,6 +523,40 @@ export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
                 </div>
               );
             })}
+          </div>
+          <div className="well flex flex-col gap-2 p-3" data-testid="mcp-tool-search-section">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-fg2">호출 가능한 MCP 도구 검색</span>
+              <span className="text-2xs text-fg3" data-testid="mcp-tool-search-count">
+                {usableToolMatches.length}개 도구
+              </span>
+            </div>
+            <Input
+              data-testid="mcp-tool-search-input"
+              value={toolSearch}
+              placeholder="도구 이름, 설명, 설치본 ID 검색"
+              onChange={(e) => setToolSearch(e.target.value)}
+            />
+            {usableToolMatches.length === 0 ? (
+              <div className="text-2xs text-fg3" data-testid="mcp-tool-search-empty">
+                {toolSearch.trim()
+                  ? "검색 조건에 맞는 호출 가능 도구가 없습니다."
+                  : "호출 가능한 도구가 없습니다. 연결 시험을 통과하고 활성화된 설치본의 도구만 표시됩니다."}
+              </div>
+            ) : (
+              <div className="flex flex-wrap gap-1.5" data-testid="mcp-tool-search-list">
+                {usableToolMatches.map((match) => (
+                  <span
+                    key={`${match.installId}:${match.tool.name}`}
+                    data-testid={`mcp-tool-item-${match.installId}-${match.tool.name}`}
+                    title={match.tool.description ?? undefined}
+                    className="badge font-mono text-3xs"
+                  >
+                    {match.tool.name} · {match.installId} · {match.permissionLabel}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         </section>
       ) : null}
@@ -402,7 +592,8 @@ export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
           })}
         </div>
 
-        {filteredEntries.length === 0 && filteredConnectors.length === 0 ? (
+        {catalogQuery.isError ? null : filteredEntries.length === 0 &&
+          filteredConnectors.length === 0 ? (
           <div className="well p-4 text-xs text-fg3" data-testid="mcp-marketplace-empty">
             {entries.length === 0 && !search.trim()
               ? "카탈로그가 비어 있습니다. 새로고침을 눌러 주세요."
@@ -532,13 +723,18 @@ export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
       <McpInstallDrawer
         entry={selectedEntry}
         existingInstall={selectedExisting}
+        projectId={projectId}
         bots={bots}
         onClose={() => {
           setSelectedEntry(null);
           setSelectedExisting(null);
         }}
         onInstalled={(installed) => {
-          setStatusMessage(`${installed.titleKo} 설치가 완료되었습니다.`);
+          setActionError(null);
+          setStatusMessage(
+            `${installed.titleKo} (${installed.installId}) 설치가 완료되었습니다. 연결 시험 후 사용할 수 있습니다.`,
+          );
+          void queryClient.invalidateQueries({ queryKey: ["agent-config-mcp"] });
           void refreshAll();
         }}
       />
