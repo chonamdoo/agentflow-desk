@@ -24,10 +24,10 @@ struct HomeTopChrome: View {
             Button(action: onOpenDrawer) {
                 ZStack(alignment: .topTrailing) {
                     Circle()
-                        .fill(palette.s2.opacity(isDark ? 0.92 : 0.96))
+                        .fill(palette.s1)
                         .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
-                        .overlay(Circle().strokeBorder(palette.line2, lineWidth: 1))
-                        .frame(width: 40, height: 40)
+                        .overlay(Circle().strokeBorder(palette.line, lineWidth: 1))
+                        .frame(width: 44, height: 44)
                         .overlay {
                             VStack(alignment: .leading, spacing: 4.5) {
                                 Capsule(style: .continuous)

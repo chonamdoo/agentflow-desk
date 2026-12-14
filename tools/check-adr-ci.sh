@@ -165,6 +165,7 @@ SERVER_TEST_TARGETS=(
   "starter_issues_e2e"
   "c37_usage_unknown_vs_zero_e2e"
   "session_role_policy_e2e"
+  "provider_contract_n02_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(
