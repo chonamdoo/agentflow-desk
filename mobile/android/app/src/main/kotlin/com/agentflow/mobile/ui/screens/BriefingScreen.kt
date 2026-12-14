@@ -63,6 +63,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -306,8 +307,9 @@ fun BriefingScreen(
             onClickStatusPill = { handlePillAction(topStatusPill.action) },
         )
 
+        val hasConversation = state.messages.isNotEmpty() || state.pendingPrompt != null || state.isAwaitingReply
+        val showStarters = !hasConversation && showFollowUps && contentState is HomeContentState.Loaded && !hostOffline
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            val hasConversation = state.messages.isNotEmpty() || state.pendingPrompt != null || state.isAwaitingReply
             if (hasConversation) {
                 HomeConversationStream(
                     sessionId = sessionId,
@@ -333,7 +335,7 @@ fun BriefingScreen(
                     heroStatusPill = heroStatusPill,
                     attentionSection = attentionSection,
                     isLoading = contentState == HomeContentState.Loading,
-                    showStarters = showFollowUps && contentState is HomeContentState.Loaded && !hostOffline,
+                    showStarters = showStarters,
                     hostStatus = hostStatus,
                     activeScope = activeScope,
                     isResumingHost = isResumingHost,
@@ -392,6 +394,18 @@ fun BriefingScreen(
         val canSelectModel = writable && !BriefingReducer.isProjectTargetedInput(state)
         val showHeaderContext = isConnected && (projects.isNotEmpty() || state.selectedProjectId != null)
         UnifiedChatComposer(
+            modifier = if (showStarters) {
+                Modifier
+                    .layout { measurable, constraints ->
+                        val starterHeight = AgentFlowSpacing.s8u + AgentFlowSpacing.s4u * 2
+                        val reserved = minOf(starterHeight.roundToPx(), constraints.maxHeight / 2)
+                        val composer = measurable.measure(constraints.copy(maxHeight = constraints.maxHeight - reserved))
+                        layout(composer.width, composer.height) { composer.placeRelative(0, 0) }
+                    }
+                    .verticalScroll(rememberScrollState(), reverseScrolling = true)
+            } else {
+                Modifier
+            },
             value = state.input,
             placeholder = if (selectedProject != null) "요청을 입력하세요" else "메시지를 입력하세요",
             canSend = canSend,
