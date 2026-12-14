@@ -12,6 +12,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.ApprovalFeedState
 import com.agentflow.mobile.core.model.ApprovalReadFailureKind
 import com.agentflow.mobile.core.model.ApprovalScreenReadState
@@ -142,6 +143,17 @@ class ApprovalEmptyErrorParityTest {
         )
         val mapped = DeskMappers.mapApproval(dto, null)
         assertEquals("README.md 변경을 반영하기 전에 소유자 확인을 요청합니다.", mapped.botProseNote)
+        assertEquals(ActionClass.WRITE_EXTERNAL, mapped.descriptor.actionClass)
+
+        val scopedDto = dto.copy(
+            approvalId = "apr-811-scoped",
+            actionId = "file.edit",
+            actionClass = "write_scoped",
+            descriptor = NeedsYouDescriptorDto(tool = "file.edit", target = "README.md", actionClass = "write_scoped"),
+        )
+        val scopedMapped = DeskMappers.mapApproval(scopedDto, null)
+        assertEquals(ActionClass.WRITE_LOCAL, scopedMapped.descriptor.actionClass)
+        assertEquals(ActionClass.WRITE_LOCAL, ActionClass.fromWire("write_scoped"))
     }
 
     @Test
