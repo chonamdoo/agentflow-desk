@@ -421,3 +421,538 @@ fn quorum_and_error_code_roundtrip_match_contract() {
     assert_eq!(unusable_err.code, ReviewPolicyErrorCode::ProviderUnusable);
     assert_eq!(unusable_err.reason.as_deref(), Some("logged_out"));
 }
+
+#[test]
+fn quota_overlap_and_fallback_selection_contract_roundtrips_and_enforces_quorum() {
+    use af_protocol::review_policy::{
+        BackupSkipReason, CandidateAvailability, CandidateQuotaInput,
+        DEFAULT_QUOTA_CACHE_MAX_AGE_MS, ReviewCandidateAccessState, ReviewCandidateBillingMode,
+        ReviewCandidateProbe, ReviewCandidateRuntimeSignal, ReviewFallbackTrigger,
+        ReviewQuotaHoldReason, ReviewQuotaTelemetryState, ReviewQuotaWindow, ReviewQuotaWindowKind,
+        ReviewQuotaWindowStatus, RoundSlotAssignment, SlotReviewerDecision,
+        SlotReviewerSelectionInput, evaluate_candidate_quota, select_slot_reviewer_candidate,
+    };
+
+    let catalog = full_catalog();
+    let now = 1_765_000_000_000i64;
+    let reset_5h = now + 18_000_000;
+    let reset_weekly = now + 604_800_000;
+
+    let slot_a = ReviewSlot {
+        id: "slot-a".to_string(),
+        primary: ReviewCandidate {
+            provider: "claude".to_string(),
+            account_id: "acc-c1".to_string(),
+            model: Some("claude-opus-5-5".to_string()),
+            effort: Some("high".to_string()),
+        },
+        backups: vec![
+            ReviewCandidate {
+                provider: "codex".to_string(),
+                account_id: "acc-x1".to_string(),
+                model: Some("gpt-6-3-astra".to_string()),
+                effort: Some("high".to_string()),
+            },
+            ReviewCandidate {
+                provider: "agy".to_string(),
+                account_id: "acc-g1".to_string(),
+                model: Some("gemini-4-neon".to_string()),
+                effort: Some("high".to_string()),
+            },
+        ],
+    };
+
+    let probe = |provider: &str, account_id: &str| ReviewCandidateProbe {
+        provider: provider.to_string(),
+        account_id: account_id.to_string(),
+        model: None,
+        access: ReviewCandidateAccessState::Active,
+        billing_mode: ReviewCandidateBillingMode::Subscription,
+        telemetry: ReviewQuotaTelemetryState::Supported,
+        signal: ReviewCandidateRuntimeSignal::Ok,
+        resolved_model: None,
+    };
+    let probes = vec![
+        probe("claude", "acc-c1"),
+        probe("codex", "acc-x1"),
+        probe("agy", "acc-g1"),
+    ];
+
+    let windows = vec![
+        ReviewQuotaWindow {
+            provider: "claude".to_string(),
+            account_id: "acc-c1".to_string(),
+            window_id: "5h".to_string(),
+            kind: ReviewQuotaWindowKind::FiveHour,
+            model_scope: None,
+            status: ReviewQuotaWindowStatus::Exhausted,
+            resets_at_ms: Some(reset_5h),
+            resets_at_raw: Some("2026-12-13T17:00:00Z".to_string()),
+            resets_at_invalid: false,
+            observed_at_ms: Some(now - 500),
+            stale: false,
+        },
+        ReviewQuotaWindow {
+            provider: "claude".to_string(),
+            account_id: "acc-c1".to_string(),
+            window_id: "weekly".to_string(),
+            kind: ReviewQuotaWindowKind::Weekly,
+            model_scope: None,
+            status: ReviewQuotaWindowStatus::Exhausted,
+            resets_at_ms: Some(reset_weekly),
+            resets_at_raw: Some("2026-12-20T00:00:00Z".to_string()),
+            resets_at_invalid: false,
+            observed_at_ms: Some(now - 500),
+            stale: false,
+        },
+    ];
+
+    let primary_eval = evaluate_candidate_quota(&CandidateQuotaInput {
+        candidate: &slot_a.primary,
+        probe: Some(&probes[0]),
+        windows: &windows,
+        now_ms: now,
+        max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+    });
+    assert_eq!(
+        primary_eval.availability,
+        CandidateAvailability::BlockedConfirmedExhausted
+    );
+    assert_eq!(primary_eval.earliest_recheck_at_ms, Some(reset_5h));
+    assert!(!primary_eval.recheck_confirms_availability);
+
+    let selection = select_slot_reviewer_candidate(&SlotReviewerSelectionInput {
+        slot: &slot_a,
+        floor: ReviewFloor::CrossProvider,
+        min_approvals: 2,
+        total_policy_slots: 2,
+        catalog: &catalog,
+        probes: &probes,
+        windows: &windows,
+        attempted_candidates: &[],
+        other_slot_assignments: &[RoundSlotAssignment {
+            slot_id: "slot-b".to_string(),
+            provider: "codex".to_string(),
+            account_id: "acc-x1".to_string(),
+        }],
+        trigger: ReviewFallbackTrigger::Initial,
+        now_ms: now,
+        max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+    });
+
+    assert_eq!(
+        selection.skipped_backups[0].reason,
+        BackupSkipReason::DuplicateReviewerAccount
+    );
+    let chosen = match &selection.decision {
+        SlotReviewerDecision::UseBackup {
+            backup_index,
+            candidate,
+        } => {
+            assert_eq!(*backup_index, 1);
+            candidate.clone()
+        }
+        other => panic!("expected UseBackup(agy), got {other:?}"),
+    };
+    assert_eq!(chosen.provider, "agy");
+
+    let encoded = serde_json::to_string(&selection).expect("serialize selection");
+    let decoded: af_protocol::review_policy::SlotReviewerSelection =
+        serde_json::from_str(&encoded).expect("deserialize selection");
+    assert_eq!(decoded, selection);
+
+    let quorum = evaluate_review_quorum(
+        ReviewFloor::CrossProvider,
+        2,
+        &["slot-a", "slot-b"],
+        &[
+            SlotQuorumReceipt {
+                slot_id: "slot-a".to_string(),
+                provider: chosen.provider,
+                outcome: SlotReviewOutcome::Approve,
+                current_head: true,
+                valid_entitlement: true,
+            },
+            SlotQuorumReceipt {
+                slot_id: "slot-b".to_string(),
+                provider: "codex".to_string(),
+                outcome: SlotReviewOutcome::Approve,
+                current_head: true,
+                valid_entitlement: true,
+            },
+        ],
+    );
+    assert!(quorum.approved);
+    assert_eq!(quorum.distinct_approved_providers, 2);
+
+    let at_5h_reset_unrechecked = select_slot_reviewer_candidate(&SlotReviewerSelectionInput {
+        slot: &ReviewSlot {
+            id: "slot-single".to_string(),
+            primary: slot_a.primary.clone(),
+            backups: vec![slot_a.backups[1].clone()],
+        },
+        floor: ReviewFloor::Single,
+        min_approvals: 1,
+        total_policy_slots: 1,
+        catalog: &catalog,
+        probes: &probes,
+        windows: &[windows[0].clone()],
+        attempted_candidates: &[],
+        other_slot_assignments: &[],
+        trigger: ReviewFallbackTrigger::Initial,
+        now_ms: reset_5h,
+        max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+    });
+    assert_eq!(
+        at_5h_reset_unrechecked.decision,
+        SlotReviewerDecision::Hold {
+            reason: ReviewQuotaHoldReason::ResetRecheckRequired
+        }
+    );
+}
+
+#[test]
+fn entitlement_lifecycle_late_approval_and_parallel_retention_contract_roundtrip() {
+    use af_protocol::review_policy::{
+        BeginSlotAttemptInput, DEFAULT_ENTITLEMENT_MAX_AGE_MS, QueueSlotAttemptInput,
+        ReviewAdoptionDecision, ReviewAdoptionRejection, ReviewAttemptDelivery,
+        ReviewAttemptInvalidationReason, ReviewAttemptTransition, ReviewCandidateAccessState,
+        ReviewCandidateBillingMode, ReviewEntitlementCheckpoint, ReviewEntitlementRevocationReason,
+        ReviewEntitlementSnapshot, ReviewEntitlementStatus, ReviewEntitlementUnknownReason,
+        ReviewPlanEligibility, ReviewRoundLedger, RoundRetentionEvalInput, SlotRetentionStatus,
+    };
+
+    let now = 1_765_000_000_000i64;
+    let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tree_a = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let sha_b = "cccccccccccccccccccccccccccccccccccccccc";
+    let tree_b = "dddddddddddddddddddddddddddddddddddddddd";
+
+    let mut ledger = ReviewRoundLedger::new(
+        "run-rp3-1",
+        1,
+        3,
+        "owner-1",
+        sha_a,
+        tree_a,
+        &["slot-a", "slot-b"],
+    )
+    .expect("create round ledger");
+
+    let cand_a = ReviewCandidate {
+        provider: "claude".to_string(),
+        account_id: "acc-c1".to_string(),
+        model: Some("claude-opus-5-5".to_string()),
+        effort: Some("high".to_string()),
+    };
+    let cand_b = ReviewCandidate {
+        provider: "codex".to_string(),
+        account_id: "acc-x1".to_string(),
+        model: Some("gpt-6-3-astra".to_string()),
+        effort: Some("high".to_string()),
+    };
+    let cand_b_backup = ReviewCandidate {
+        provider: "agy".to_string(),
+        account_id: "acc-g1".to_string(),
+        model: Some("gemini-4-neon".to_string()),
+        effort: Some("high".to_string()),
+    };
+
+    let snap_a_ending = ReviewEntitlementSnapshot {
+        provider: "claude".to_string(),
+        account_id: "acc-c1".to_string(),
+        owner_id: "owner-1".to_string(),
+        entitlement_epoch: 1,
+        billing_mode: ReviewCandidateBillingMode::Subscription,
+        status: ReviewEntitlementStatus::EndingAtPeriodEnd {
+            period_end_ms: Some(now + 60_000),
+            period_end_invalid: false,
+        },
+        plan_eligibility: ReviewPlanEligibility::Allowed,
+        observed_at_ms: Some(now - 500),
+        stale: false,
+    };
+    let snap_b_active = ReviewEntitlementSnapshot {
+        provider: "codex".to_string(),
+        account_id: "acc-x1".to_string(),
+        owner_id: "owner-1".to_string(),
+        entitlement_epoch: 1,
+        billing_mode: ReviewCandidateBillingMode::Subscription,
+        status: ReviewEntitlementStatus::Active {
+            period_end_ms: None,
+            period_end_invalid: false,
+        },
+        plan_eligibility: ReviewPlanEligibility::Allowed,
+        observed_at_ms: Some(now - 500),
+        stale: false,
+    };
+    let snap_g_active = ReviewEntitlementSnapshot {
+        provider: "agy".to_string(),
+        account_id: "acc-g1".to_string(),
+        owner_id: "owner-1".to_string(),
+        entitlement_epoch: 1,
+        billing_mode: ReviewCandidateBillingMode::Subscription,
+        status: ReviewEntitlementStatus::Active {
+            period_end_ms: None,
+            period_end_invalid: false,
+        },
+        plan_eligibility: ReviewPlanEligibility::Allowed,
+        observed_at_ms: Some(now - 500),
+        stale: false,
+    };
+
+    assert_eq!(
+        ledger
+            .queue_slot_attempt(&QueueSlotAttemptInput {
+                slot_id: "slot-a",
+                attempt_id: "att-a1",
+                candidate: &cand_a,
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_a_ending),
+                now_ms: now,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .expect("queue a1"),
+        ReviewAttemptTransition::Queued {
+            attempt_id: "att-a1".to_string(),
+            entitlement_epoch: 1,
+        }
+    );
+    assert_eq!(
+        ledger
+            .queue_slot_attempt(&QueueSlotAttemptInput {
+                slot_id: "slot-b",
+                attempt_id: "att-b1",
+                candidate: &cand_b,
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_b_active),
+                now_ms: now,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .expect("queue b1"),
+        ReviewAttemptTransition::Queued {
+            attempt_id: "att-b1".to_string(),
+            entitlement_epoch: 1,
+        }
+    );
+
+    assert_eq!(
+        ledger.begin_slot_attempt_execution(&BeginSlotAttemptInput {
+            slot_id: "slot-a",
+            attempt_id: "att-a1",
+            snapshot: Some(&snap_a_ending),
+            now_ms: now + 100,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        }),
+        ReviewAttemptTransition::Started {
+            attempt_id: "att-a1".to_string(),
+        }
+    );
+    assert_eq!(
+        ledger.begin_slot_attempt_execution(&BeginSlotAttemptInput {
+            slot_id: "slot-b",
+            attempt_id: "att-b1",
+            snapshot: Some(&snap_b_active),
+            now_ms: now + 100,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        }),
+        ReviewAttemptTransition::Started {
+            attempt_id: "att-b1".to_string(),
+        }
+    );
+
+    assert_eq!(
+        ledger.adopt_slot_attempt_result(&ReviewAttemptDelivery {
+            run_id: "run-rp3-1",
+            round_number: 1,
+            slot_id: "slot-a",
+            attempt_id: "att-a1",
+            delivery_id: "del-a1",
+            delivered_sha: sha_a,
+            delivered_tree_hash: tree_a,
+            outcome: SlotReviewOutcome::Approve,
+            snapshot: Some(&snap_a_ending),
+            now_ms: now + 200,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        }),
+        ReviewAdoptionDecision::Adopted {
+            attempt_id: "att-a1".to_string(),
+            outcome: SlotReviewOutcome::Approve,
+        }
+    );
+
+    let mut snap_b_revoked = snap_b_active.clone();
+    snap_b_revoked.status = ReviewEntitlementStatus::Revoked {
+        reason: ReviewEntitlementRevocationReason::TokenRefreshFailed,
+    };
+    assert_eq!(
+        ledger.adopt_slot_attempt_result(&ReviewAttemptDelivery {
+            run_id: "run-rp3-1",
+            round_number: 1,
+            slot_id: "slot-b",
+            attempt_id: "att-b1",
+            delivery_id: "del-b1",
+            delivered_sha: sha_a,
+            delivered_tree_hash: tree_a,
+            outcome: SlotReviewOutcome::Approve,
+            snapshot: Some(&snap_b_revoked),
+            now_ms: now + 300,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        }),
+        ReviewAdoptionDecision::Rejected {
+            reason: ReviewAdoptionRejection::EntitlementRevokedAtAdoption {
+                reason: ReviewEntitlementRevocationReason::TokenRefreshFailed,
+            },
+        }
+    );
+
+    let wire = serde_json::to_string(&ledger).expect("serialize ledger");
+    let mut restored: ReviewRoundLedger = serde_json::from_str(&wire).expect("deserialize ledger");
+    assert_eq!(restored, ledger);
+
+    let mut snap_b_reauthed = snap_b_active;
+    snap_b_reauthed.entitlement_epoch = 2;
+    assert_eq!(
+        restored.adopt_slot_attempt_result(&ReviewAttemptDelivery {
+            run_id: "run-rp3-1",
+            round_number: 1,
+            slot_id: "slot-b",
+            attempt_id: "att-b1",
+            delivery_id: "del-b1-late",
+            delivered_sha: sha_a,
+            delivered_tree_hash: tree_a,
+            outcome: SlotReviewOutcome::Approve,
+            snapshot: Some(&snap_b_reauthed),
+            now_ms: now + 350,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        }),
+        ReviewAdoptionDecision::Rejected {
+            reason: ReviewAdoptionRejection::AttemptAlreadyInvalidated {
+                reason: ReviewAttemptInvalidationReason::EntitlementRevoked {
+                    reason: ReviewEntitlementRevocationReason::TokenRefreshFailed,
+                },
+            },
+        }
+    );
+
+    restored
+        .queue_slot_attempt(&QueueSlotAttemptInput {
+            slot_id: "slot-b",
+            attempt_id: "att-b2",
+            candidate: &cand_b_backup,
+            expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+            snapshot: Some(&snap_g_active),
+            now_ms: now + 400,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        })
+        .expect("queue backup b2");
+    restored.begin_slot_attempt_execution(&BeginSlotAttemptInput {
+        slot_id: "slot-b",
+        attempt_id: "att-b2",
+        snapshot: Some(&snap_g_active),
+        now_ms: now + 410,
+        max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+    });
+    assert_eq!(
+        restored.adopt_slot_attempt_result(&ReviewAttemptDelivery {
+            run_id: "run-rp3-1",
+            round_number: 1,
+            slot_id: "slot-b",
+            attempt_id: "att-b2",
+            delivery_id: "del-b2",
+            delivered_sha: sha_a,
+            delivered_tree_hash: tree_a,
+            outcome: SlotReviewOutcome::Approve,
+            snapshot: Some(&snap_g_active),
+            now_ms: now + 450,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        }),
+        ReviewAdoptionDecision::Adopted {
+            attempt_id: "att-b2".to_string(),
+            outcome: SlotReviewOutcome::Approve,
+        }
+    );
+
+    let summary = restored.evaluate_round_retention_and_quorum(&RoundRetentionEvalInput {
+        current_target_sha: sha_a,
+        current_target_tree_hash: tree_a,
+        current_owner_id: "owner-1",
+        floor: ReviewFloor::CrossProvider,
+        min_approvals: 2,
+        snapshots: &[snap_a_ending.clone(), snap_g_active.clone()],
+        now_ms: now + 500,
+        max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+    });
+    let summary_json = serde_json::to_string(&summary).expect("serialize summary");
+    let summary_decoded: af_protocol::review_policy::RoundRetentionSummary =
+        serde_json::from_str(&summary_json).expect("deserialize summary");
+    assert_eq!(summary_decoded, summary);
+    assert!(summary.quorum.approved);
+    assert_eq!(
+        summary.slots[0].status,
+        SlotRetentionStatus::Retained {
+            attempt_id: "att-a1".to_string(),
+            outcome: SlotReviewOutcome::Approve,
+        }
+    );
+
+    let after_expiry = restored.evaluate_round_retention_and_quorum(&RoundRetentionEvalInput {
+        current_target_sha: sha_a,
+        current_target_tree_hash: tree_a,
+        current_owner_id: "owner-1",
+        floor: ReviewFloor::CrossProvider,
+        min_approvals: 2,
+        snapshots: &[snap_a_ending.clone(), snap_g_active.clone()],
+        now_ms: now + 60_000,
+        max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+    });
+    assert!(!after_expiry.quorum.approved);
+    assert_eq!(
+        after_expiry.slots[0].status,
+        SlotRetentionStatus::DroppedEntitlementRevoked {
+            attempt_id: "att-a1".to_string(),
+            reason: ReviewEntitlementRevocationReason::PeriodExpired,
+        }
+    );
+
+    let on_new_sha = restored.evaluate_round_retention_and_quorum(&RoundRetentionEvalInput {
+        current_target_sha: sha_b,
+        current_target_tree_hash: tree_b,
+        current_owner_id: "owner-1",
+        floor: ReviewFloor::CrossProvider,
+        min_approvals: 2,
+        snapshots: &[snap_a_ending, snap_g_active],
+        now_ms: now + 500,
+        max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+    });
+    assert!(!on_new_sha.quorum.approved);
+    assert_eq!(
+        on_new_sha.slots[0].status,
+        SlotRetentionStatus::DroppedTargetChanged {
+            attempt_id: "att-a1".to_string(),
+        }
+    );
+
+    let unknown_verdict = af_protocol::review_policy::evaluate_review_entitlement(
+        &af_protocol::review_policy::ReviewEntitlementCheckInput {
+            checkpoint: ReviewEntitlementCheckpoint::BeforeAdoption,
+            expected_owner_id: "owner-1",
+            candidate: &cand_a,
+            expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+            bound_epoch: Some(1),
+            snapshot: None,
+            now_ms: now,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        },
+    );
+    assert_eq!(
+        unknown_verdict.to_access_state(),
+        ReviewCandidateAccessState::Unknown
+    );
+    assert_eq!(
+        unknown_verdict,
+        af_protocol::review_policy::ReviewEntitlementVerdict::Unknown {
+            reason: ReviewEntitlementUnknownReason::Unverified,
+        }
+    );
+}

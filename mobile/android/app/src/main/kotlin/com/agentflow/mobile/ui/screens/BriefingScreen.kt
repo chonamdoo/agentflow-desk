@@ -1387,7 +1387,7 @@ private fun HomeUserBubble(text: String) {
 private fun HomeAssistantProse(text: String) {
     val tokens = AgentFlowTokens.colors
     Row(
-        modifier = Modifier.fillMaxWidth().padding(end = 24.dp),
+        modifier = Modifier.fillMaxWidth().padding(end = AgentFlowSpacing.s6u),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.Top,
     ) {
@@ -1454,7 +1454,7 @@ private fun HomeAttentionSection(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -1496,7 +1496,7 @@ private fun HomeAttentionSection(
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
                     if (model.pendingConfirmCount > 0) {
                         CompactSectionLink(
@@ -1531,7 +1531,7 @@ private fun CompactWorkCardRow(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(
-                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                modifier = Modifier.weight(1f).padding(end = AgentFlowSpacing.s2u),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
@@ -1609,8 +1609,8 @@ private fun HomeQuickMenuSheet(
     var query by rememberSaveable { mutableStateOf("") }
     AgentFlowModalBottomSheet(onDismissRequest = onDismiss) {
         androidx.compose.foundation.lazy.LazyColumn(
-            modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(horizontal = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(horizontal = AgentFlowSpacing.s5u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         ) {
             item {
             Row(
@@ -1712,7 +1712,7 @@ private fun QuickMenuSheetRow(
             .border(1.dp, tokens.line, rowShape)
             .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(20.dp))
@@ -2044,7 +2044,7 @@ private fun HomeProjectRequestCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1u)
                     .clip(cardShape)
                     .background(tokens.s1, cardShape)
                     .border(1.dp, tokens.line, cardShape)
@@ -2079,13 +2079,13 @@ private fun HomeProjectRequestCard(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1u)
                     .clip(cardShape)
                     .background(tokens.s1, cardShape)
                     .border(1.dp, tokens.needs.copy(alpha = 0.45f), cardShape)
-                    .padding(horizontal = 14.dp, vertical = 12.dp)
+                    .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s3u)
                     .testTag("home-project-ambiguity-card"),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -2093,11 +2093,11 @@ private fun HomeProjectRequestCard(
                     verticalAlignment = Alignment.Top,
                 ) {
                     Column(
-                        modifier = Modifier.weight(1f).padding(end = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.weight(1f).padding(end = AgentFlowSpacing.s2u),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                     ) {
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             StatusPill(text = "프로젝트 선택 필요", tone = StatusTone.NEEDS)
@@ -2134,8 +2134,8 @@ private fun HomeProjectRequestCard(
                 if (state.candidates.isNotEmpty()) {
                     FlowRow(
                         modifier = Modifier.fillMaxWidth().testTag("home-project-ambiguity-candidates"),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     ) {
                         state.candidates.forEach { candidate ->
                             val isSelected = state.confirmingProjectId == candidate.projectId
@@ -2149,7 +2149,7 @@ private fun HomeProjectRequestCard(
                                     .clickable(enabled = writable && !busy, role = Role.Button) {
                                         onConfirmCandidate(candidate)
                                     }
-                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)
                                     .testTag("home-project-candidate-${candidate.projectId}"),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -2192,7 +2192,7 @@ private fun HomeProjectRequestCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1u)
                     .clip(cardShape)
                     .background(tokens.s1, cardShape)
                     .border(1.dp, tokens.done.copy(alpha = 0.40f), cardShape)
@@ -2202,7 +2202,7 @@ private fun HomeProjectRequestCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(
-                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    modifier = Modifier.weight(1f).padding(end = AgentFlowSpacing.s2u),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Text(
@@ -2232,7 +2232,7 @@ private fun HomeProjectRequestCard(
                             .clickable(role = Role.Button) {
                                 onOpenSession(state.projectId, state.projectName, state.sessionId)
                             }
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)
                             .testTag("home-project-open-session"),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -2263,7 +2263,7 @@ private fun HomeProjectRequestCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1u)
                     .clip(cardShape)
                     .background(tokens.s1, cardShape)
                     .border(1.dp, tokens.failed.copy(alpha = 0.42f), cardShape)
@@ -2273,7 +2273,7 @@ private fun HomeProjectRequestCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(
-                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    modifier = Modifier.weight(1f).padding(end = AgentFlowSpacing.s2u),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Text(

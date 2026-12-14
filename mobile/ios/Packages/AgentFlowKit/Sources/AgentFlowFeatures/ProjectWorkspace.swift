@@ -18,6 +18,7 @@ struct ProjectWorkspace: View {
     let store: ProjectsStore
     let connection: ConnectionStore
     let open: ((ProjectSessionSummary, ProjectSummary) -> Void)?
+    let onNewSession: ((ProjectSummary) -> Void)?
     @Binding var page: ProjectPage
     @State private var action = WorkspaceAction()
     @State private var name = ""
@@ -51,6 +52,16 @@ struct ProjectWorkspace: View {
                 .frame(minHeight: 44)
                 .disabled(!connection.state.canEditWorkspace || action.busy)
                 KeyValueCard(rows: [("대화", "\(project.sessions.count)개"), ("확인 필요", "\(project.needsYouCount)개"), ("기본 브랜치", project.defaultBranch ?? "정보 없음")])
+                if let onNewSession {
+                    Button {
+                        onNewSession(project)
+                    } label: {
+                        Label("새 대화 시작", systemImage: "square.and.pencil")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(AchromaticPrimaryButtonStyle())
+                    .accessibilityIdentifier("project-new-session-button")
+                }
                 SectionHeading(text: "최근 대화")
             case .tasks:
                 SectionHeading(text: UserFacingCopy.projectWorkPrSectionTitle)

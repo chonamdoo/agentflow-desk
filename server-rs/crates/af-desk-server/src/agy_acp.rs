@@ -133,6 +133,7 @@ pub struct AcpTurnPlan {
     pub routing: Option<RoutingToolset>,
     pub readonly_mcp: Option<Box<ReadOnlyMcpAttachment>>,
     pub session_work_items_mcp: Option<Box<SessionWorkItemsMcpAttachment>>,
+    pub lsp_bridge_mcp: Option<Box<crate::lsp_manager::bridge::LspBridgeMcpAttachment>>,
     pub skill_mcp: Option<Box<SkillMcpAttachment>>,
     pub external_mcp: Option<Box<ExternalMcpAttachment>>,
     pub attachments: Vec<SavedChatAttachment>,
@@ -1748,6 +1749,7 @@ struct TurnState<F> {
     routing: Option<RoutingAttachment>,
     readonly_mcp: Option<ReadOnlyMcpAttachment>,
     session_work_items_mcp: Option<SessionWorkItemsMcpAttachment>,
+    lsp_bridge_mcp: Option<crate::lsp_manager::bridge::LspBridgeMcpAttachment>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     skill_mcp: Option<SkillMcpAttachment>,
     external_mcp: Option<ExternalMcpAttachment>,
@@ -1803,6 +1805,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
             tool_approval: None,
             skill_mcp: None,
             external_mcp: None,
@@ -2004,6 +2007,17 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         })
     }
 
+    fn is_lsp_bridge_mcp_permission(&self, params: &Value) -> bool {
+        if self.tool_profile == ToolProfile::NoTools
+            || self.permission_policy == TurnPermissionPolicy::UnattendedReject
+        {
+            return false;
+        }
+        self.lsp_bridge_mcp.as_ref().is_some_and(|lsp| {
+            self.matches_allowed_mcp_tool(params, &lsp.server_name, &lsp.allowed_tool_names)
+        })
+    }
+
     fn is_skill_mcp_permission(&self, params: &Value) -> bool {
         if self.tool_profile == ToolProfile::NoTools
             || self.permission_policy == TurnPermissionPolicy::UnattendedReject
@@ -2126,6 +2140,14 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             servers.push(wi.acp_server_entry());
             eager.push(Value::String(wi.server_name.clone()));
         }
+        if let Some(lsp) = &self.lsp_bridge_mcp
+            && http_supported
+            && self.tool_profile != ToolProfile::NoTools
+            && self.permission_policy != TurnPermissionPolicy::UnattendedReject
+        {
+            servers.push(lsp.acp_server_entry());
+            eager.push(Value::String(lsp.server_name.clone()));
+        }
         if let Some(sm) = &self.skill_mcp
             && self.tool_profile != ToolProfile::NoTools
             && self.permission_policy != TurnPermissionPolicy::UnattendedReject
@@ -2239,6 +2261,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             && !self.is_routing_permission(params)
             && !self.is_role_or_brief_mcp_permission(params)
             && !self.is_session_work_items_mcp_permission(params)
+            && !self.is_lsp_bridge_mcp_permission(params)
             && !self.is_skill_mcp_permission(params)
             && !self.is_readable_dir_read_permission(params)
         {
@@ -2312,6 +2335,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 } else if self.is_routing_permission(params)
                     || self.is_role_or_brief_mcp_permission(params)
                     || self.is_session_work_items_mcp_permission(params)
+                    || self.is_lsp_bridge_mcp_permission(params)
                     || self.is_skill_mcp_permission(params)
                     || self.is_external_readonly_bot_mcp_permission(params)
                     || self.is_readable_dir_read_permission(params)
@@ -3922,6 +3946,24 @@ fn filter_sandbox_work_items_mcp(
     }
 }
 
+fn filter_sandbox_lsp_bridge_mcp(
+    lsp_bridge: Option<&crate::lsp_manager::bridge::LspBridgeMcpAttachment>,
+    sandbox_session: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxSession>,
+) -> Option<crate::lsp_manager::bridge::LspBridgeMcpAttachment> {
+    let attachment = lsp_bridge?;
+    let Some(session) = sandbox_session else {
+        return Some(attachment.clone());
+    };
+    let port_allowed =
+        crate::providers::agy_sandbox_profile::extract_loopback_http_port(&attachment.url)
+            .is_some_and(|port| session.allows_loopback_port(port));
+    if port_allowed {
+        Some(attachment.clone())
+    } else {
+        None
+    }
+}
+
 async fn run_agy_acp_turn_with_sandbox<F>(
     mut command: Command,
     mut request: AcpTurnRequest<'_, '_>,
@@ -3968,6 +4010,14 @@ where
                     && request.plan.permission_policy != TurnPermissionPolicy::UnattendedReject))
             && let Some(port) =
                 crate::providers::agy_sandbox_profile::extract_loopback_http_port(&wi.url)
+        {
+            allowed_loopback_ports.push(port);
+        }
+        if let Some(lsp) = request.plan.lsp_bridge_mcp.as_deref()
+            && request.plan.tool_profile != ToolProfile::NoTools
+            && request.plan.permission_policy != TurnPermissionPolicy::UnattendedReject
+            && let Some(port) =
+                crate::providers::agy_sandbox_profile::extract_loopback_http_port(&lsp.url)
         {
             allowed_loopback_ports.push(port);
         }
@@ -4085,6 +4135,10 @@ where
     }
     state.session_work_items_mcp = filter_sandbox_work_items_mcp(
         request.plan.session_work_items_mcp.as_deref(),
+        sandbox_session.as_ref(),
+    );
+    state.lsp_bridge_mcp = filter_sandbox_lsp_bridge_mcp(
+        request.plan.lsp_bridge_mcp.as_deref(),
         sandbox_session.as_ref(),
     );
     state.tool_approval = request.tool_approval.clone();
@@ -4216,6 +4270,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments,
@@ -4243,6 +4298,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: Vec::new(),
@@ -4891,6 +4947,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: Vec::new(),

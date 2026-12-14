@@ -62,7 +62,14 @@ export const CapabilityId = z.enum([
   "channels.webhook_bot_wake",
   "af.unverified_start_models",
   "providers.cli_update",
+  "sessions.conversation_quote",
+  "sessions.approved_recall",
   "sessions.starter_issues",
+  "projects.materials",
+  "sessions.material_ref_guard",
+  "bots.result_checklists",
+  "lsp.manager",
+  "lsp.bridge",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 

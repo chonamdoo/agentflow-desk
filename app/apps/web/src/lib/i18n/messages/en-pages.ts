@@ -194,7 +194,8 @@ export const enPages = {
   "composer.level.supervised": "Supervised",
   "composer.level.auto": "Auto",
   "composer.level.full": "Full",
-  "composer.levelHint.read_only": "Can read and run checks, but never edits files, commits or pushes.",
+  "composer.levelHint.read_only":
+    "Can read and run checks, but never edits files, commits or pushes.",
   "composer.levelHint.supervised": "Asks before edits and commands.",
   "composer.levelHint.auto": "Works freely in its worktree and asks only for risky actions.",
   "composer.levelHint.full": "Never asks.",
@@ -203,8 +204,10 @@ export const enPages = {
   "composer.planMode": "Plan mode",
   "composer.planOn": "Plan mode on",
   "composer.planOff": "Plan mode off",
-  "composer.planEnabled": "Plan mode is on: the agent plans without editing, and starts once you approve the plan.",
-  "composer.planHint": "Plan first: the agent explores and proposes a plan before it changes anything.",
+  "composer.planEnabled":
+    "Plan mode is on: the agent plans without editing, and starts once you approve the plan.",
+  "composer.planHint":
+    "Plan first: the agent explores and proposes a plan before it changes anything.",
   "composer.noPlan": "{provider} can't plan first.",
   "composer.planPaused": "Plan mode is off: {reason}",
   "composer.planSwitch": "Pick a provider that can plan to use it.",
@@ -213,13 +216,15 @@ export const enPages = {
   "project.modeCurrent": "Current",
   "project.modeSwitch": "Switch to {mode}",
   "project.modeBefore": "Before {mode} can run",
-  "project.modeLeaving": "Leaving {mode} stops the factory loop; its open pull requests stay open for you.",
+  "project.modeLeaving":
+    "Leaving {mode} stops the factory loop; its open pull requests stay open for you.",
   "project.modeChanged": "{project} is now in {mode} mode",
   "project.modeSave": "Save settings",
   "project.modeSaved": "Settings saved",
   "project.modeFailed": "Couldn't change the mode",
   "project.modeCancel": "Cancel",
-  "project.modeDescription": "How much {project} runs on its own. Protected areas always come back to you.",
+  "project.modeDescription":
+    "How much {project} runs on its own. Protected areas always come back to you.",
   "bots.roomTargetUnavailable": "Choose a new reply target before sending.",
   "project.autonomyMode": "Autonomy mode: {mode}",
   "project.mode.manual": "Manual",
@@ -227,20 +232,28 @@ export const enPages = {
   "project.mode.software_factory": "Software factory",
   "project.mode.dark_factory": "Dark factory",
   "project.modeExperimental": "experimental",
-  "project.modeSummary.manual": "You drive every session. Automations only run when you start them.",
-  "project.modeSummary.assisted": "You, the PM and automations find work; you review and merge every PR.",
-  "project.modeSummary.software_factory": "Agents work on GitHub issues filed by you or trusted authors and open pull requests with test results.",
-  "project.modeSummary.dark_factory": "The software factory also runs a scheduled scout that checks the app against the vision and files issues.",
+  "project.modeSummary.manual":
+    "You drive every session. Automations only run when you start them.",
+  "project.modeSummary.assisted":
+    "You, the PM and automations find work; you review and merge every PR.",
+  "project.modeSummary.software_factory":
+    "Agents work on GitHub issues filed by you or trusted authors and open pull requests with test results.",
+  "project.modeSummary.dark_factory":
+    "The software factory also runs a scheduled scout that checks the app against the vision and files issues.",
   "project.modeRoles.manual": "Finds work: You · Merges: You",
   "project.modeRoles.assisted": "Finds work: You, the PM, automations · Merges: You",
-  "project.modeRoles.software_factory": "Finds work: You and trusted authors on GitHub · Merges: You (or AgentFlow, with auto-merge)",
-  "project.modeRoles.dark_factory": "Finds work: The scout, you and trusted authors · Merges: You (or AgentFlow, with auto-merge)",
+  "project.modeRoles.software_factory":
+    "Finds work: You and trusted authors on GitHub · Merges: You (or AgentFlow, with auto-merge)",
+  "project.modeRoles.dark_factory":
+    "Finds work: The scout, you and trusted authors · Merges: You (or AgentFlow, with auto-merge)",
   "project.modeGitHub": "A GitHub project",
-  "project.modeNoRemote": "— this folder has no GitHub remote, so there are no issues or PRs to merge",
+  "project.modeNoRemote":
+    "— this folder has no GitHub remote, so there are no issues or PRs to merge",
   "project.modeVision": "A vision file",
   "project.modeWriteVision": "Write the vision →",
   "project.modeBudget": "A daily budget (set below)",
-  "project.modePipeline": "Agents reproduce, fix and review bugs; analyze, implement and review features; or update documentation. Every pull request includes test results and, for UI changes, screenshots.",
+  "project.modePipeline":
+    "Agents reproduce, fix and review bugs; analyze, implement and review features; or update documentation. Every pull request includes test results and, for UI changes, screenshots.",
   "newSession.newWorktree": "New worktree",
   "newSession.noProvider": "No provider",
   "newSession.planFirst": "Plan first",
@@ -248,6 +261,12 @@ export const enPages = {
   "newSession.checksCount": "Checks ×{rounds}",
   "newSession.checksOff": "Checks: off",
   "newSession.placeholder": "Describe the task — @ to mention files, / for commands and skills",
+  "composer.effort.heading": "Effort",
+  "composer.effort.default": "Default",
+  "composer.model.defaultRecommended": "Default (recommended)",
+  "composer.model.defaultWithName": "Default ({name})",
+  "composer.model.defaultShort": "Default",
+  "composer.model.choose": "Choose a model",
   "think.title": "Think / Ideas",
   "think.noRepo": "No repository required",
   "think.modeAria": "Session mode",
@@ -401,6 +420,7 @@ export const enPages = {
   "composer.boxAria": "Message composer",
   "composer.messageAria": "Message",
   "composer.attachAria": "Attach files",
+  "composer.mention": "Mention",
   "composer.attachTooltip": "Attach files or paste an image",
   "composer.tooLargeTitle": "Files can be up to {maxMb} MB each.",
   "composer.whileRunning": "While a turn runs",
@@ -428,9 +448,12 @@ export const enPages = {
   "composer.sideDesc": "Open a read-only side chat beside this session",
   "composer.sideChatNeedsReply": "Available after the first reply.",
   "composer.sideChatNested": "Not available inside a side chat.",
-  "composer.reviewHomeTarget": "Open Home to review the selected project before sending this draft.",
-  "composer.reviewPmIssue": "Open this project’s PM conversation to check the linked issue before sending.",
-  "composer.unlinkBeforeSideChat": "Remove the linked issue or project before starting a side chat.",
+  "composer.reviewHomeTarget":
+    "Open Home to review the selected project before sending this draft.",
+  "composer.reviewPmIssue":
+    "Open this project’s PM conversation to check the linked issue before sending.",
+  "composer.unlinkBeforeSideChat":
+    "Remove the linked issue or project before starting a side chat.",
   "composer.sideChatStartError": "Couldn't start side chat",
   "composer.sideChatNoAttachments": "Side chats don't support attachments yet",
   "composer.sideChatPlaceholder": "Ask a follow-up in this side chat…",

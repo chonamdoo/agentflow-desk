@@ -49,10 +49,11 @@ pub enum IconName {
     Link,
     Trash,
     Calendar,
+    Download,
 }
 
 impl IconName {
-    pub const ALL: [IconName; 38] = [
+    pub const ALL: [IconName; 39] = [
         IconName::BrandMark,
         IconName::Home,
         IconName::Folder,
@@ -91,6 +92,7 @@ impl IconName {
         IconName::Link,
         IconName::Trash,
         IconName::Calendar,
+        IconName::Download,
     ];
 
     pub const BOT_SHAPES: [IconName; 7] = [
@@ -143,6 +145,7 @@ impl IconName {
             IconName::Link => "icons/link.svg",
             IconName::Trash => "icons/trash.svg",
             IconName::Calendar => "icons/calendar.svg",
+            IconName::Download => "icons/download.svg",
         }
     }
 
@@ -156,7 +159,9 @@ impl IconName {
             IconName::Sessions => include_bytes!("../../../assets/icons/sessions.svg"),
             IconName::Bots => include_bytes!("../../../assets/icons/bots.svg"),
             IconName::BotCharacter => include_bytes!("../../../assets/icons/bot-character.svg"),
-            IconName::BotCharacterSm => include_bytes!("../../../assets/icons/bot-character-sm.svg"),
+            IconName::BotCharacterSm => {
+                include_bytes!("../../../assets/icons/bot-character-sm.svg")
+            }
             IconName::BotHex => include_bytes!("../../../assets/icons/bot-hex.svg"),
             IconName::BotDrop => include_bytes!("../../../assets/icons/bot-drop.svg"),
             IconName::BotTri => include_bytes!("../../../assets/icons/bot-tri.svg"),
@@ -186,6 +191,7 @@ impl IconName {
             IconName::Link => include_bytes!("../../../assets/icons/link.svg"),
             IconName::Trash => include_bytes!("../../../assets/icons/trash.svg"),
             IconName::Calendar => include_bytes!("../../../assets/icons/calendar.svg"),
+            IconName::Download => include_bytes!("../../../assets/icons/download.svg"),
         }
     }
 }
@@ -230,12 +236,7 @@ pub fn bot_character_avatar(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(
-                    div()
-                        .size(px(pip_size))
-                        .rounded_full()
-                        .bg(rgb(pip_hex)),
-                )
+                .child(div().size(px(pip_size)).rounded_full().bg(rgb(pip_hex)))
                 .p(px(offset)),
         );
     }

@@ -70,14 +70,15 @@ describe("PageHeader and SettingsPage back navigation", () => {
     const router = await renderAt(["/inbox"]);
     await screen.findByTestId("inbox-route");
     await router.navigate({ to: "/settings/$section", params: { section: "about" } });
-    const backButton = await screen.findByRole("button", { name: "Back" });
+    const backButton = await screen.findByTestId("settings-exit-btn");
+    expect(backButton.textContent).toContain("Back to work");
     fireEvent.click(backButton);
     await waitFor(() => expect(screen.getByTestId("inbox-route")).toBeTruthy());
   });
 
   it("falls back to home route when SettingsPage is opened directly without history", async () => {
     await renderAt(["/settings/about"]);
-    const backButton = await screen.findByRole("button", { name: "Back" });
+    const backButton = await screen.findByTestId("settings-exit-btn");
     fireEvent.click(backButton);
     await waitFor(() => expect(screen.getByTestId("home-route")).toBeTruthy());
   });

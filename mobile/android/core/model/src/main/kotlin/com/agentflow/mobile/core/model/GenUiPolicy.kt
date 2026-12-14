@@ -184,6 +184,12 @@ data class GenUiSubmission(
     val actionClass: String,
 )
 
+class GenUiAlreadySubmittedException(
+    val blockId: String,
+    val errorCode: String,
+    message: String,
+) : IllegalStateException(message)
+
 object GenUiStatus {
     const val OPEN = "open"
     const val SUBMITTED = "submitted"

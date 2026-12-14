@@ -92,6 +92,14 @@ public struct RootView: View {
                                     )
                                 )
                             },
+                            onNewSession: { project in
+                                router.push(
+                                    .newProjectSession(
+                                        projectId: project.id,
+                                        projectName: project.name
+                                    )
+                                )
+                            },
                             onOpenQa: { router.push(.qaList) },
                             onPair: { router.isPairingPresented = true }
                         )
@@ -331,6 +339,38 @@ public struct RootView: View {
                 hostId: stores.connection.state.activeProfile?.id,
                 workItemsAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none"):\(stores.connection.state.shouldPollInForeground ? "1" : "0")",
                 workItemsRepository: stores.connection.state.workspace?.workItemsRepository()
+            )
+        case .newProjectSession(let projectId, let projectName):
+            NewProjectSessionView(
+                projectId: projectId,
+                projectName: projectName,
+                connection: stores.connection,
+                estopActive: stores.halt.state.estop.active,
+                hostMode: stores.hostMode.state.status?.mode,
+                onCreatedSession: { created in
+                    stores.projects.send(.load)
+                    if router.projectsPath.last == .newProjectSession(projectId: projectId, projectName: projectName) {
+                        router.projectsPath.removeLast()
+                    }
+                    router.push(
+                        .projectSession(
+                            sessionId: created.id,
+                            projectName: projectName,
+                            initialTitle: created.title
+                        )
+                    )
+                },
+                onOpenExistingSession: { existingProjectId, existingProjectName, sessionId, fallbackTitle in
+                    let project = stores.projects.state.projects.first { $0.id == existingProjectId }
+                    let session = project?.sessions.first { $0.id == sessionId }
+                    router.push(
+                        .projectSession(
+                            sessionId: sessionId,
+                            projectName: existingProjectName,
+                            initialTitle: session?.title ?? fallbackTitle ?? existingProjectName
+                        )
+                    )
+                }
             )
         case .botThread(let botId, let botName, let runId):
             let sessionScope = stores.connection.state.activeProfile?.scope

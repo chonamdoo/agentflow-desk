@@ -931,7 +931,7 @@ async fn g08_outbound_send_request_and_send_execute_approval_tamper_and_estop_ga
     .await;
     assert_eq!(st_estop_off, StatusCode::OK);
 
-    let (st_exec, _, exec_res) = http_req(
+    let (st_stale_exec, _, stale_exec_err) = http_req(
         srv.port(),
         Method::POST,
         "/api/connectors/slack-send/send-execute",
@@ -940,6 +940,80 @@ async fn g08_outbound_send_request_and_send_execute_approval_tamper_and_estop_ga
             "botId": "bot-allow-send",
             "runId": "run-send-1",
             "policyEpoch": policy_epoch,
+            "preview": preview_input
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_stale_exec,
+        StatusCode::CONFLICT,
+        "stale_exec_err={stale_exec_err}"
+    );
+    assert_eq!(stale_exec_err["error"]["code"], "approval_already_consumed");
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
+
+    let mut pre_estop_statuses = BTreeMap::new();
+    db.with_conn(|conn| {
+        let o_st: String = conn.query_row(
+            "SELECT status FROM outbound_send_approvals WHERE approval_id = ?1",
+            [&approval_id],
+            |r| r.get(0),
+        )?;
+        let b_st: String = conn.query_row(
+            "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+            [&approval_id],
+            |r| r.get(0),
+        )?;
+        pre_estop_statuses.insert("outbound", o_st);
+        pre_estop_statuses.insert("bot", b_st);
+        Ok(())
+    })
+    .expect("read pre-estop statuses");
+    assert_eq!(pre_estop_statuses["outbound"], "rejected");
+    assert_eq!(pre_estop_statuses["bot"], "void");
+
+    let (st_post_req, _, post_req_res) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-send/send-request",
+        Some(json!({
+            "botId": "bot-allow-send",
+            "runId": "run-send-post-estop-1",
+            "preview": preview_input
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_post_req,
+        StatusCode::CREATED,
+        "post_req_res={post_req_res}"
+    );
+    let post_estop_approval_id = post_req_res["approvalId"]
+        .as_str()
+        .expect("post_estop_approval_id")
+        .to_string();
+    let post_estop_policy_epoch = post_req_res["policyEpoch"]
+        .as_i64()
+        .expect("post_estop_policy_epoch");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_approvals SET status = 'approved', approved_at = 1733600000000, approved_by = 'owner' \
+             WHERE approval_id = ?1",
+            [&post_estop_approval_id],
+        )?;
+        Ok(())
+    })
+    .expect("approve post-estop bot_approval");
+
+    let (st_exec, _, exec_res) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-send/send-execute",
+        Some(json!({
+            "approvalId": post_estop_approval_id,
+            "botId": "bot-allow-send",
+            "runId": "run-send-post-estop-1",
+            "policyEpoch": post_estop_policy_epoch,
             "preview": preview_input
         })),
     )
@@ -954,10 +1028,10 @@ async fn g08_outbound_send_request_and_send_execute_approval_tamper_and_estop_ga
         Method::POST,
         "/api/connectors/slack-send/send-execute",
         Some(json!({
-            "approvalId": approval_id,
+            "approvalId": post_estop_approval_id,
             "botId": "bot-allow-send",
-            "runId": "run-send-1",
-            "policyEpoch": policy_epoch,
+            "runId": "run-send-post-estop-1",
+            "policyEpoch": post_estop_policy_epoch,
             "preview": preview_input
         })),
     )
@@ -970,12 +1044,12 @@ async fn g08_outbound_send_request_and_send_execute_approval_tamper_and_estop_ga
     db.with_conn(|conn| {
         let o_st: String = conn.query_row(
             "SELECT status FROM outbound_send_approvals WHERE approval_id = ?1",
-            [&approval_id],
+            [&post_estop_approval_id],
             |r| r.get(0),
         )?;
         let b_st: String = conn.query_row(
             "SELECT status FROM bot_approvals WHERE approval_id = ?1",
-            [&approval_id],
+            [&post_estop_approval_id],
             |r| r.get(0),
         )?;
         statuses.insert("outbound", o_st);

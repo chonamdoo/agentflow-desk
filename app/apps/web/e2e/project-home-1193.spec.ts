@@ -625,7 +625,7 @@ for (const theme of ["dark", "light"] as const) {
         await message.fill(content);
         const writesBefore = writeRequests.length;
         await message.press("Enter");
-        const blocked = "PM 직접 요청에는 첨부 파일을 함께 보낼 수 없어요";
+        const blocked = "프로젝트 담당자 직접 요청에는 첨부 파일을 함께 보낼 수 없어요";
         await expect(page.getByTestId("home-project-request-error")).toContainText(blocked);
         await expect(page.getByText(blocked)).toHaveCount(1);
         await expect(message).toHaveValue(content);

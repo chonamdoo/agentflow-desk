@@ -493,7 +493,7 @@ public struct WorkingCardView: View {
         .background(palette.s1)
         .clipShape(shape)
         .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.lg, color: palette.hl))
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
+        .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
         .opacity(model.state == .waiting ? 0.62 : 1.0)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("working-card-\(model.id)")
@@ -565,7 +565,7 @@ public struct WorkingCardView: View {
         .background(headerBg)
         .overlay(alignment: .bottom) {
             if let bottomLine {
-                Rectangle().fill(bottomLine).frame(height: 1)
+                Rectangle().fill(bottomLine).frame(height: AgentFlowBorder.hairline)
             }
         }
     }
@@ -633,13 +633,13 @@ public struct WorkingCardView: View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(model.steps.enumerated()), id: \.element.id) { index, step in
                 if index > 0 {
-                    Rectangle().fill(palette.line).frame(height: 1)
+                    Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
                 }
                 stepRow(step, palette: palette)
             }
         }
         .overlay(alignment: .top) {
-            Rectangle().fill(palette.line).frame(height: 1)
+            Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
         }
     }
 
@@ -688,7 +688,7 @@ public struct WorkingCardView: View {
             .padding(.horizontal, 15)
             .padding(.vertical, 13)
             .overlay(alignment: .top) {
-                Rectangle().fill(palette.line).frame(height: 1)
+                Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
             }
     }
 
@@ -706,7 +706,7 @@ public struct WorkingCardView: View {
         .padding(.horizontal, 15)
         .padding(.vertical, 11)
         .overlay(alignment: .top) {
-            Rectangle().fill(palette.line).frame(height: 1)
+            Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
         }
         .accessibilityIdentifier("working-card-live-heartbeat")
     }
@@ -725,7 +725,7 @@ public struct WorkingCardView: View {
         .padding(.horizontal, 15)
         .padding(.vertical, AgentFlowSpace.u3)
         .overlay(alignment: .top) {
-            Rectangle().fill(palette.line).frame(height: 1)
+            Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
         }
         .accessibilityIdentifier("working-card-note-\(note.kind.rawValue)")
     }
@@ -778,7 +778,7 @@ public struct WorkingCardView: View {
                     .padding(.horizontal, 13)
                     .padding(.vertical, 11)
                     .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
-                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                 }
             }
 
@@ -844,7 +844,7 @@ public struct WorkingCardView: View {
         .padding(.horizontal, 15)
         .padding(.vertical, 13)
         .overlay(alignment: .top) {
-            Rectangle().fill(palette.line).frame(height: 1)
+            Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
         }
         .accessibilityIdentifier("working-card-details")
     }
@@ -965,7 +965,7 @@ public struct WorkingRoomStackView: View {
                     .padding(.horizontal, AgentFlowSpace.u2_5)
                     .padding(.vertical, 3)
                     .background(Capsule(style: .continuous).fill(palette.running.opacity(0.13)))
-                    .overlay(Capsule(style: .continuous).strokeBorder(palette.running.opacity(0.38), lineWidth: 1))
+                    .overlay(Capsule(style: .continuous).strokeBorder(palette.running.opacity(0.38), lineWidth: AgentFlowBorder.hairline))
                 }
 
                 Spacer(minLength: AgentFlowSpace.u1)
@@ -985,7 +985,7 @@ public struct WorkingRoomStackView: View {
             .frame(minHeight: 50)
             .background(palette.s1)
             .overlay(alignment: .bottom) {
-                Rectangle().fill(palette.line).frame(height: 1)
+                Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
             }
 
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3_5) {
@@ -1003,7 +1003,7 @@ public struct WorkingRoomStackView: View {
         }
         .background(palette.sunk)
         .clipShape(shape)
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
+        .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("working-room-stack")
     }
@@ -1025,7 +1025,7 @@ private struct WorkingCompactButton: View {
 
         Button(action: action) {
             HStack(spacing: 5) {
-                DsGlyphView(glyph, size: 13, color: foreground)
+                DsGlyphView(glyph, size: AgentFlowComponentSize.iconSm, color: foreground)
                 Text(title)
                     .font(AgentFlowFont.xxs.weight(.semibold))
                     .foregroundStyle(foreground)
@@ -1040,7 +1040,7 @@ private struct WorkingCompactButton: View {
                     TopHighlightOverlay(cornerRadius: AgentFlowRadius.md, color: palette.hl)
                 }
             }
-            .overlay(shape.strokeBorder(border, lineWidth: 1))
+            .overlay(shape.strokeBorder(border, lineWidth: AgentFlowBorder.hairline))
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }

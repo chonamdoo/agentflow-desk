@@ -21,7 +21,12 @@ import {
   resetBotChatProgressStore,
 } from "@/components/bots/bot-chat-progress";
 import { isBotChatRowTerminal } from "@/components/bots/bot-chat-state";
+import { sessionToolApprovalsKey } from "@/components/thread/session-tool-approvals";
 import { usageKeys } from "@/components/usage/api";
+import {
+  sessionWorkItemsHistoryKey,
+  sessionWorkItemsKey,
+} from "@/components/workbench/work-items-api";
 import { purgePersistedComposerDrafts } from "@/stores/composer";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
@@ -142,6 +147,22 @@ function invalidateWorkbench(queryClient: QueryClient, env: EventEnvelope): void
       env.type === "message.queued" ? env.payload.message.sessionId : env.payload.sessionId;
     void queryClient.invalidateQueries({ queryKey: ["session-detail", id] });
   }
+  if (env.type === "session.work_items.updated") {
+    const id = env.payload.sessionId || env.sessionId;
+    if (id) {
+      void queryClient.invalidateQueries({ queryKey: sessionWorkItemsKey(id) });
+      void queryClient.invalidateQueries({ queryKey: sessionWorkItemsHistoryKey(id) });
+    }
+  }
+  if (
+    env.type === "session.tool_approval.requested" ||
+    env.type === "session.tool_approval.resolved"
+  ) {
+    const id = env.payload.sessionId || env.sessionId;
+    if (id) {
+      void queryClient.invalidateQueries({ queryKey: sessionToolApprovalsKey(id) });
+    }
+  }
 }
 
 /**
@@ -235,8 +256,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       return;
     }
     if (restartInProgress) return;
-    const hostChanged =
-      next.hostInstanceId !== prev.hostInstanceId && next.hostInstanceId !== null;
+    const hostChanged = next.hostInstanceId !== prev.hostInstanceId && next.hostInstanceId !== null;
     const recovered =
       next.lastHealthyAt !== prev.lastHealthyAt && (prev.disconnected || retryIdentity);
     if ((hostChanged && next.draftScope === prev.draftScope) || recovered) {
@@ -395,7 +415,8 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     try {
       const snap = await client.getSnapshot();
       recordAfSnapshotCards(snap.af, { fromLiveUpdate: true });
-      if (stopped || epoch !== getComposerDraftAuthEpoch() || conn().auth === "unauthorized") return;
+      if (stopped || epoch !== getComposerDraftAuthEpoch() || conn().auth === "unauthorized")
+        return;
       const next = mergeGuardedSnapshot(
         queryClient.getQueryData<Snapshot>(snapshotKey),
         snap,
@@ -538,7 +559,8 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     const epoch = getComposerDraftAuthEpoch();
     try {
       const snap = await loadInitial();
-      if (stopped || epoch !== getComposerDraftAuthEpoch() || conn().auth === "unauthorized") return;
+      if (stopped || epoch !== getComposerDraftAuthEpoch() || conn().auth === "unauthorized")
+        return;
       startupRetryDelay = 1000;
       conn().setAuth("ok");
       void verifyDrafts();

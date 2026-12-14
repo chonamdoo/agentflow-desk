@@ -102,6 +102,7 @@ import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotApprovalItem
@@ -413,7 +414,7 @@ private fun ThreadBotRow(
     val tokens = AgentFlowTokens.colors
     DsCard(onClick = onClick) {
         Row(
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             BotAvatar(seed = bot.botId, state = bot.characterState, size = 44.dp)
@@ -487,25 +488,41 @@ fun BotThreadScreen(
     val allowed = remember(live.genUiBlocks) {
         live.genUiBlocks.filterIsInstance<GenUiGateResult.Allowed>().toImmutableList()
     }
-    val openBlocks = remember(allowed) { allowed.filter { !it.isSubmitted } }
+    val openBlocks = remember(allowed, formStates) {
+        allowed.filter {
+            !it.isSubmitted &&
+                formStates[it.id] !is FormSubmitState.Accepted &&
+                formStates[it.id] !is FormSubmitState.AlreadySubmitted
+        }
+    }
     val inlineForm = remember(openBlocks) {
         openBlocks.firstOrNull {
             it.kind == GenUiAllowedKind.FORM &&
                 GenUiLayout.formPlacement(it.payload.fields.size) == GenUiFormPlacement.INLINE_WITH_KEYBOARD_BAR
         }
     }
-    val inlineValues = inlineForm?.let { rememberGenUiFormValues(it.id, it.payload.fields) }
-    var sheetFormId by remember { mutableStateOf<String?>(null) }
-    val sentValues = remember { mutableStateMapOf<String, Map<String, String>>() }
-    val submit = remember(onSubmitForm) {
+    val inlineValues = inlineForm?.let { rememberGenUiFormValues("${bot?.botId.orEmpty()}:${it.id}", it.payload.fields) }
+    var sheetFormId by remember(bot?.botId) { mutableStateOf<String?>(null) }
+    val sentValues = remember(bot?.botId) { mutableStateMapOf<String, Map<String, String>>() }
+    LaunchedEffect(bot?.botId, sentValues, formStates) {
+        formStates.forEach { (blockId, state) ->
+            if (state is FormSubmitState.AlreadySubmitted || state is FormSubmitState.Failed) {
+                sentValues.remove(blockId)
+            }
+        }
+    }
+    val submit = remember(bot?.botId, sentValues, onSubmitForm) {
         { block: GenUiGateResult.Allowed, values: Map<String, String> ->
             sentValues[block.id] = values.toMap()
             onSubmitForm(block, values.toMap())
         }
     }
     val sheetForm = openBlocks.firstOrNull { it.id == sheetFormId }
-    LaunchedEffect(sheetFormId, formStates[sheetFormId]) {
-        if (sheetFormId != null && formStates[sheetFormId] is FormSubmitState.Accepted) sheetFormId = null
+    LaunchedEffect(bot?.botId, sheetFormId, formStates[sheetFormId]) {
+        val current = formStates[sheetFormId]
+        if (sheetFormId != null && (current is FormSubmitState.Accepted || current is FormSubmitState.AlreadySubmitted)) {
+            sheetFormId = null
+        }
     }
     val isTurnActive = stream.isRunning || bot?.cardState == CardState.WORKING
     var liveNowMs by remember(bot?.botId, stream.activeRunId, bot?.activeRunId) {
@@ -554,12 +571,23 @@ fun BotThreadScreen(
         }.toImmutableList()
     }
     val submittedBlocks = remember(allowed, formStates) {
-        allowed.filter { formStates[it.id] is FormSubmitState.Accepted || it.isSubmitted }.toImmutableList()
+        allowed.filter {
+            formStates[it.id] is FormSubmitState.Accepted ||
+                formStates[it.id] is FormSubmitState.AlreadySubmitted ||
+                it.isSubmitted
+        }.toImmutableList()
     }
-    val framedBlocks = remember(live.genUiBlocks) {
-        live.genUiBlocks.filter { (it as? GenUiGateResult.Allowed)?.isSubmitted != true }.toImmutableList()
+    val framedBlocks = remember(live.genUiBlocks, formStates) {
+        live.genUiBlocks.filter { block ->
+            val allowedBlock = block as? GenUiGateResult.Allowed
+            allowedBlock == null || (
+                !allowedBlock.isSubmitted &&
+                    formStates[allowedBlock.id] !is FormSubmitState.Accepted &&
+                    formStates[allowedBlock.id] !is FormSubmitState.AlreadySubmitted
+                )
+        }.toImmutableList()
     }
-    val onOpenFormSheet = remember { { id: String -> sheetFormId = id } }
+    val onOpenFormSheet = remember(bot?.botId) { { id: String -> sheetFormId = id } }
 
     val onStopWorking: (() -> Unit)? = if (canTogglePause && !live.isTogglingBotState && bot?.isPaused == false) {
         { onToggleBotPaused(true) }
@@ -640,7 +668,12 @@ fun BotThreadScreen(
             onBack = onBack,
             modifier = Modifier.weight(1f),
         )
-        if (inlineForm != null && inlineValues != null && formStates[inlineForm.id] !is FormSubmitState.Accepted) {
+        if (
+            inlineForm != null &&
+            inlineValues != null &&
+            formStates[inlineForm.id] !is FormSubmitState.Accepted &&
+            formStates[inlineForm.id] !is FormSubmitState.AlreadySubmitted
+        ) {
             InlineGenUiSubmitBar(
                 inlineForm = inlineForm,
                 inlineValues = inlineValues,
@@ -678,7 +711,7 @@ fun BotThreadScreen(
     }
 
     if (sheetForm != null) {
-        val values = rememberGenUiFormValues(sheetForm.id, sheetForm.payload.fields)
+        val values = rememberGenUiFormValues("${bot?.botId.orEmpty()}:${sheetForm.id}", sheetForm.payload.fields)
         AgentFlowModalBottomSheet(onDismissRequest = { sheetFormId = null }) {
             Column(
                 modifier = Modifier
@@ -687,9 +720,9 @@ fun BotThreadScreen(
                     .verticalScroll(rememberScrollState())
                     .navigationBarsPadding()
                     .imePadding()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 32.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .padding(horizontal = AgentFlowSpacing.s5u)
+                    .padding(bottom = AgentFlowSpacing.s7u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
                 ScreenTitle(sheetForm.title.ifBlank { "정보 입력" })
                 Text(
@@ -798,7 +831,7 @@ private fun BotThreadMessageList(
         conversationKey = bot?.botId,
         hasMessages = workingCard != null || timelineRows.isNotEmpty(),
         modifier = modifier.then(if (bot == null) Modifier.navigationBarsPadding() else Modifier),
-        bottomPadding = if (bot == null) 48.dp else 24.dp,
+        bottomPadding = if (bot == null) AgentFlowSpacing.s8u else AgentFlowSpacing.s6u,
     ) {
         item(key = "back", contentType = "back") { BackHeader(onBack = onBack, label = "봇") }
         if (bot == null) {
@@ -865,25 +898,51 @@ private fun BotThreadMessageList(
             key = { "sent-" + it.id },
             contentType = { "submitted-form" },
         ) { block ->
-            val approvalId = (formStates[block.id] as? FormSubmitState.Accepted)?.approvalId
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val submitState = formStates[block.id]
+            val approvalId = (submitState as? FormSubmitState.Accepted)?.approvalId
+                ?: approvals.firstOrNull { it.actionId == "genui:${block.blockId}" }?.approvalId
+            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                 BandedFrame(botName = bot.displayName) {
-                    Text("보낸 값", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                    sentValues[block.id]?.let { values ->
-                        block.payload.fields.forEach { field ->
-                            val value = (values[field.id] ?: field.value).trim()
-                            if (value.isNotEmpty()) KeyValueRow(field.label, value)
+                    val frameTitle = when (submitState) {
+                        is FormSubmitState.Accepted -> "보낸 값"
+                        is FormSubmitState.AlreadySubmitted -> "이미 제출된 양식"
+                        else -> "제출된 양식"
+                    }
+                    Text(frameTitle, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    if (submitState is FormSubmitState.Accepted) {
+                        sentValues[block.id]?.let { values ->
+                            block.payload.fields.forEach { field ->
+                                val value = (values[field.id] ?: field.value).trim()
+                                if (value.isNotEmpty()) KeyValueRow(field.label, value)
+                            }
                         }
                     }
-                    Text("접수됨", style = MaterialTheme.typography.labelLarge, color = tokens.done)
+                    when (submitState) {
+                        is FormSubmitState.Accepted -> Text("최초 제출 접수됨 · 승인 대기", style = MaterialTheme.typography.labelLarge, color = tokens.done)
+                        is FormSubmitState.AlreadySubmitted -> Text("이미 제출됨 · 중복 차단", style = MaterialTheme.typography.labelLarge, color = tokens.ember)
+                        else -> Text("제출 기록됨 · 재전송 불가", style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
+                    }
                 }
+                val pending = approvalId != null && approvals.any { it.approvalId == approvalId }
+                val guidance = when (submitState) {
+                    is FormSubmitState.Accepted -> if (pending) {
+                        "보낸 값이 승인 카드로 올라갔습니다. 아래 승인 대기에서 결정합니다."
+                    } else {
+                        "승인 카드가 만들어졌습니다. 다음 스냅샷에서 나타납니다."
+                    }
+                    is FormSubmitState.AlreadySubmitted -> if (pending) {
+                        "${submitState.message} 새 요청을 만들지 않았으며 아래 승인 대기 카드에서 결정합니다."
+                    } else {
+                        "${submitState.message} 새 요청을 만들지 않았으며 확인 화면에서 기존 승인 상태를 확인하세요."
+                    }
+                    else -> if (pending) {
+                        "이미 제출된 양식입니다. 실행은 아래 승인 대기 카드에서 결정합니다."
+                    } else {
+                        "이미 제출된 양식입니다. 실행 승인은 확인 화면의 승인 카드에서 따로 결정합니다."
+                    }
+                }
+                Text(guidance, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
                 if (approvalId != null) {
-                    val pending = approvals.any { it.approvalId == approvalId }
-                    Text(
-                        if (pending) "보낸 값이 승인 카드로 올라갔습니다. 아래 승인 대기에서 결정합니다." else "승인 카드가 만들어졌습니다. 다음 스냅샷에서 나타납니다.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg3,
-                    )
                     val openAction = remember(approvalId, onOpenApproval) { { onOpenApproval(approvalId) } }
                     SecondaryActionButton("승인 카드 열기", openAction, Modifier.fillMaxWidth(), enabled = pending)
                 }
@@ -1086,7 +1145,7 @@ private fun BotThreadMessageList(
                 DsCard(modifier = Modifier.testTag("mcp-row-${install.installId}")) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(
@@ -1273,7 +1332,7 @@ private fun BotThreadHeader(
     )
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             BotAvatar(seed = bot.identitySeed, state = bot.characterState, size = 48.dp, ground = tokens.bg)
@@ -1283,7 +1342,7 @@ private fun BotThreadHeader(
             }
         }
         FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             verticalArrangement = Arrangement.spacedBy(6.dp),
             itemVerticalAlignment = Alignment.CenterVertically,
         ) {
@@ -1299,7 +1358,7 @@ private fun BotThreadHeader(
         if (MobileScope.isMobileOwner(scope)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 SecondaryActionButton(
@@ -1411,7 +1470,7 @@ private fun WorkflowRunCard(
             } else {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
                     PrimaryActionButton(
                         label = "승인",
@@ -1693,8 +1752,8 @@ private fun InlineGenUiSubmitBar(
             .fillMaxWidth()
             .background(tokens.s1)
             .border(1.dp, tokens.line)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
         Text("보내면 승인 카드로 올라갑니다", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
         if (missing.isEmpty()) {
@@ -1831,8 +1890,8 @@ private fun BotChatComposerSlot(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             FilterPill(
@@ -1907,7 +1966,7 @@ private fun BotThreadInlineQaCard(
                 QaPlatform.IOS -> "iPhone 16 Sim"
             }
     }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
         DsCard(borderColorOverride = borderColor) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2028,7 +2087,7 @@ private fun BotThreadInlineQaCard(
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(platform.label, style = MaterialTheme.typography.bodyMedium, color = tokens.fg, modifier = Modifier.weight(1f))
@@ -2148,7 +2207,7 @@ private fun McpPreSendPreviewTray(
         modifier = Modifier
             .fillMaxWidth()
             .background(tokens.s1)
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Text(

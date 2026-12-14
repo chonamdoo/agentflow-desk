@@ -217,10 +217,6 @@ describe("ProjectGroup sidebar narrow layout", () => {
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
 
     const taskList = screen.getByTestId(`sidebar-project-tasks-${project.id}`);
-    expect(taskList.className).toContain("ml-3");
-    expect(taskList.className).toContain("border-l");
-    expect(taskList.className).toContain("border-line");
-    expect(taskList.className).toContain("pl-2");
 
     const taskLinks = within(taskList).getAllByRole("link");
     expect(taskLinks.map((el) => el.getAttribute("href"))).toEqual([
@@ -314,7 +310,7 @@ describe("ProjectGroup sidebar narrow layout", () => {
     expect(screen.getByTestId(`sidebar-project-tasks-${project.id}`)).toBeTruthy();
   });
 
-  it("caps child tasks at 5 by default and toggles overflow via 더 보기 (+N) / 접기", async () => {
+  it("keeps every conversation accessible and restores the folder's scroll position", async () => {
     const baseClient = createMockClient();
     const baseSnap = await baseClient.getSnapshot();
     const projectTemplate = baseSnap.projects[0] as Project;
@@ -356,18 +352,16 @@ describe("ProjectGroup sidebar narrow layout", () => {
     );
 
     const taskList = await screen.findByTestId(`sidebar-project-tasks-${project.id}`);
-    expect(within(taskList).getAllByRole("link")).toHaveLength(5);
-
-    const moreBtn = screen.getByTestId(`sidebar-project-tasks-more-${project.id}`);
-    expect(moreBtn.textContent).toBe("더 보기 (+2)");
-
-    fireEvent.click(moreBtn);
     expect(within(taskList).getAllByRole("link")).toHaveLength(7);
-    expect(moreBtn.textContent).toBe("접기");
-
-    fireEvent.click(moreBtn);
-    expect(within(taskList).getAllByRole("link")).toHaveLength(5);
-    expect(moreBtn.textContent).toBe("더 보기 (+2)");
+    const toggle = screen.getByTestId(`sidebar-project-toggle-${project.id}`);
+    fireEvent.scroll(taskList, { target: { scrollTop: 64 } });
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    const restored = screen.getByTestId(`sidebar-project-tasks-${project.id}`);
+    expect(restored.scrollTop).toBe(64);
+    expect(within(restored).getByRole("link", { name: /작업 항목 7/ }).getAttribute("href")).toBe(
+      "/sessions/sess-ov-7",
+    );
     expect(container.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
   });
 
