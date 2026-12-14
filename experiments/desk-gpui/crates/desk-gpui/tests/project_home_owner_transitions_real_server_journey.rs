@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -2331,7 +2331,7 @@ pub fn run() {
                 );
 
                 let narrow_probe: crate::bots_pane::LayoutProbe =
-                    Arc::new(Mutex::new(HashMap::new()));
+                    Arc::new(Mutex::new(BTreeMap::new()));
                 let (narrow_ui_tx, narrow_ui_rx) = async_channel::unbounded();
                 let narrow_backend = Arc::new(BackendController::new(
                     Arc::clone(&runtime_flow),
@@ -2459,7 +2459,7 @@ pub fn run() {
                         return 0;
                     };
                     runtime_flow
-                        .block_on(client_flow.get_session_snapshot(sid))
+                        .block_on(client_flow.get_session_snapshot(sid, None))
                         .map(|snap| snap.turns.len())
                         .unwrap_or(0)
                 };
