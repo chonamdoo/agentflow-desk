@@ -1,6 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 use af_desk_db::write::{sha256_lower_hex, write_json_atomic};
 use bytes::Bytes;
@@ -31,8 +32,8 @@ use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained
 use crate::routes_batch2::{
     Batch2Context, IssuedPairCode, PAIR_VERIFICATION_VERSION, PairExchangeError, PairExchangeInput,
     PairExchangeTxError, QaNodeGrantScope, SCOPE_MOBILE_STANDARD, SCOPE_QA_NODE, hosts_match,
-    is_loopback_bound_host, is_valid_pair_scope, pair_verification_code, parse_json_body,
-    parse_json_body_or_empty_obj,
+    is_loopback_bound_host, is_valid_mobile_scope, is_valid_pair_scope, pair_verification_code,
+    parse_json_body, parse_json_body_or_empty_obj,
 };
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::ssh_attach::DeviceExchangeInput;
@@ -276,6 +277,15 @@ pub async fn handle(
         ));
     }
     if path == "/auth/ws-ticket" && *method == Method::POST {
+        if ctx.attach_session.is_some() || ctx.actor.starts_with("ssh_attach:") {
+            return Some(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Desktop attach sessions use their session cookie for WebSocket connections.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         let ticket = if ctx.actor.starts_with("mobile:") {
             let Some(ticket) = ctx
                 .bearer_token
@@ -312,7 +322,7 @@ pub async fn handle(
         return Some(handle_device_exchange(ctx));
     }
     if path == "/auth/sign-out" && *method == Method::POST {
-        return Some(handle_sign_out(ctx));
+        return Some(handle_sign_out(ctx).await);
     }
 
     if let Some(did) = path.strip_prefix("/mobile/devices/")
@@ -1055,15 +1065,32 @@ async fn handle_agent_config(
                 ctx.skip_csp,
             ));
         }
+        let query_pid = q
+            .get("projectId")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         return match *method {
             Method::GET => {
-                let raw = fs::read_to_string(&store_path).ok();
-                let val: Value = raw
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or(json!({ "servers": {} }));
+                let _guard = AGENT_CONFIG_MCP_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let (_, doc) = match read_stored_mcp_json(&store_path) {
+                    Ok(res) => res,
+                    Err((status, code, msg)) => {
+                        return Some(json_error_opts(
+                            status,
+                            code,
+                            &msg,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                };
+                let entries = list_stored_mcp_entries(&doc, query_pid);
                 Some(json_response_opts(
                     StatusCode::OK,
-                    &val,
+                    &json!({ "servers": entries }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ))
@@ -1073,7 +1100,51 @@ async fn handle_agent_config(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
-                if let Err(err) = write_json_atomic(&store_path, &body) {
+                let _guard = AGENT_CONFIG_MCP_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if body.get("servers").is_some_and(Value::is_object) {
+                    if let Err(err) = write_json_atomic(&store_path, &body) {
+                        return Some(json_error_opts(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "storage_write_failed",
+                            &err.to_string(),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                    return Some(json_response_opts(
+                        StatusCode::OK,
+                        &body,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                let (_, old_doc) = match read_stored_mcp_json(&store_path) {
+                    Ok(res) => res,
+                    Err((status, code, msg)) => {
+                        return Some(json_error_opts(
+                            status,
+                            code,
+                            &msg,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                };
+                let (next_doc, target_pid) = match apply_scoped_mcp_upsert(&old_doc, &body) {
+                    Ok(res) => res,
+                    Err(msg) => {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            &msg,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                };
+                if let Err(err) = write_json_atomic(&store_path, &next_doc) {
                     return Some(json_error_opts(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "storage_write_failed",
@@ -1082,18 +1153,96 @@ async fn handle_agent_config(
                         ctx.skip_csp,
                     ));
                 }
+                let active_pid = target_pid.as_deref().or(query_pid);
+                let servers = list_stored_mcp_entries(&next_doc, active_pid);
                 Some(json_response_opts(
                     StatusCode::OK,
-                    &body,
+                    &json!({
+                        "file": STORED_MCP_FILE_NAME,
+                        "backupPath": Value::Null,
+                        "servers": servers,
+                    }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ))
             }
             Method::DELETE => {
-                let _ = fs::remove_file(&store_path);
+                let _guard = AGENT_CONFIG_MCP_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let name_param = q
+                    .get("name")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let Some(srv_name) = name_param else {
+                    let _ = fs::remove_file(&store_path);
+                    return Some(json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "ok": true }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                };
+                let provider_param = q
+                    .get("provider")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(SupportedProvider::Claude.id());
+                let scope_param = q
+                    .get("scope")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("user");
+                let (_, old_doc) = match read_stored_mcp_json(&store_path) {
+                    Ok(res) => res,
+                    Err((status, code, msg)) => {
+                        return Some(json_error_opts(
+                            status,
+                            code,
+                            &msg,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                };
+                let next_doc = match apply_scoped_mcp_remove(
+                    &old_doc,
+                    provider_param,
+                    scope_param,
+                    query_pid,
+                    srv_name,
+                ) {
+                    Ok(doc) => doc,
+                    Err(msg) => {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            &msg,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                };
+                if let Err(err) = write_json_atomic(&store_path, &next_doc) {
+                    return Some(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "storage_write_failed",
+                        &err.to_string(),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                let servers = list_stored_mcp_entries(&next_doc, query_pid);
                 Some(json_response_opts(
                     StatusCode::OK,
-                    &json!({ "ok": true }),
+                    &json!({
+                        "file": STORED_MCP_FILE_NAME,
+                        "backupPath": Value::Null,
+                        "servers": servers,
+                    }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ))
@@ -1108,6 +1257,9 @@ async fn handle_agent_config(
             Err(r) => return Some(*r),
         };
         let store_path = ctx.data_dir.join("agent-config-mcp.json");
+        let _guard = AGENT_CONFIG_MCP_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (exists, old_val) = match read_stored_mcp_json(&store_path) {
             Ok(res) => res,
             Err((status, code, msg)) => {
@@ -1168,6 +1320,9 @@ async fn handle_agent_config(
             Err(r) => return Some(*r),
         };
         let store_path = ctx.data_dir.join("agent-config-mcp.json");
+        let _guard = AGENT_CONFIG_MCP_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         return Some(handle_mcp_config_test(&store_path, &body, ctx));
     }
 
@@ -1938,6 +2093,245 @@ fn pretty_json_with_newline(val: &Value) -> String {
     }
 }
 
+static AGENT_CONFIG_MCP_LOCK: Mutex<()> = Mutex::new(());
+const STORED_MCP_FILE_NAME: &str = "agent-config-mcp.json";
+
+fn validate_mcp_provider(raw: &str) -> Result<&'static str, String> {
+    SupportedProvider::from_id(raw.trim())
+        .map(SupportedProvider::id)
+        .map_err(|_| format!("Unsupported MCP provider `{}`", raw.trim()))
+}
+
+fn validate_mcp_scope(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "user" => Ok("user"),
+        "local" => Ok("local"),
+        "project" => Ok("project"),
+        other => Err(format!("Unsupported MCP scope `{other}`")),
+    }
+}
+
+fn mcp_entry_identity(
+    provider: &str,
+    scope: &str,
+    project_id: Option<&str>,
+    name: &str,
+) -> (String, String, Option<String>, String) {
+    let eff_pid = if scope == "user" {
+        None
+    } else {
+        project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    (
+        provider.to_string(),
+        scope.to_string(),
+        eff_pid,
+        name.to_string(),
+    )
+}
+
+fn read_all_stored_mcp_entries(doc: &Value) -> Vec<Value> {
+    let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(arr) = doc.get("entries").and_then(Value::as_array) {
+        for item in arr {
+            let Some(provider) = item.get("provider").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(scope) = item.get("scope").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(spec) = item.get("spec").filter(|v| v.is_object()) else {
+                continue;
+            };
+            let pid = item.get("projectId").and_then(Value::as_str);
+            let key = mcp_entry_identity(provider, scope, pid, name);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let file = item
+                .get("file")
+                .and_then(Value::as_str)
+                .unwrap_or(STORED_MCP_FILE_NAME);
+            entries.push(json!({
+                "provider": key.0,
+                "scope": key.1,
+                "name": key.3,
+                "spec": spec,
+                "file": file,
+                "projectId": key.2,
+            }));
+        }
+    }
+    if let Some(servers_map) = doc.get("servers").and_then(Value::as_object) {
+        let mut names: Vec<&String> = servers_map.keys().collect();
+        names.sort();
+        let default_provider = SupportedProvider::Claude.id();
+        for name in names {
+            let Some(spec) = servers_map.get(name).filter(|v| v.is_object()) else {
+                continue;
+            };
+            let key = mcp_entry_identity(default_provider, "user", None, name);
+            if !seen.insert(key) {
+                continue;
+            }
+            entries.push(json!({
+                "provider": default_provider,
+                "scope": "user",
+                "name": name,
+                "spec": spec,
+                "file": STORED_MCP_FILE_NAME,
+                "projectId": Value::Null,
+            }));
+        }
+    }
+    entries
+}
+
+fn list_stored_mcp_entries(doc: &Value, project_id: Option<&str>) -> Vec<Value> {
+    let clean_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+    read_all_stored_mcp_entries(doc)
+        .into_iter()
+        .filter(|entry| {
+            let scope = entry.get("scope").and_then(Value::as_str).unwrap_or("user");
+            if scope == "user" {
+                return true;
+            }
+            let entry_pid = entry.get("projectId").and_then(Value::as_str);
+            clean_pid.is_some() && entry_pid == clean_pid
+        })
+        .collect()
+}
+
+fn normalize_mcp_doc_root(old_val: &Value) -> Value {
+    let mut next_val = if old_val.is_object() {
+        old_val.clone()
+    } else {
+        json!({ "servers": {}, "entries": [] })
+    };
+    if let Some(obj) = next_val.as_object_mut() {
+        if !obj.get("servers").is_some_and(Value::is_object) {
+            obj.insert("servers".to_string(), json!({}));
+        }
+        if !obj.get("entries").is_some_and(Value::is_array) {
+            obj.insert("entries".to_string(), json!([]));
+        }
+    }
+    next_val
+}
+
+fn apply_scoped_mcp_upsert(
+    old_val: &Value,
+    body: &Value,
+) -> Result<(Value, Option<String>), String> {
+    let Some(body_obj) = body.as_object() else {
+        return Err("Expected a JSON object for MCP upsert request".to_string());
+    };
+    let provider = validate_mcp_provider(
+        body_obj
+            .get("provider")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Field `provider` is required".to_string())?,
+    )?;
+    let scope = validate_mcp_scope(
+        body_obj
+            .get("scope")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Field `scope` is required".to_string())?,
+    )?;
+    let name = body_obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Field `name` must be non-empty".to_string())?;
+    let spec = body_obj
+        .get("spec")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| "Field `spec` must be a JSON object".to_string())?;
+    let raw_pid = body_obj
+        .get("projectId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if scope != "user" && raw_pid.is_none() {
+        return Err("Field `projectId` is required for local and project scopes".to_string());
+    }
+    let key = mcp_entry_identity(provider, scope, raw_pid, name);
+    let mut next_val = normalize_mcp_doc_root(old_val);
+    let mut next_entries = read_all_stored_mcp_entries(&next_val);
+    let new_entry = json!({
+        "provider": key.0,
+        "scope": key.1,
+        "name": key.3,
+        "spec": spec,
+        "file": STORED_MCP_FILE_NAME,
+        "projectId": key.2,
+    });
+    let mut replaced = false;
+    for slot in &mut next_entries {
+        let slot_key = mcp_entry_identity(
+            slot.get("provider").and_then(Value::as_str).unwrap_or(""),
+            slot.get("scope").and_then(Value::as_str).unwrap_or(""),
+            slot.get("projectId").and_then(Value::as_str),
+            slot.get("name").and_then(Value::as_str).unwrap_or(""),
+        );
+        if slot_key == key {
+            *slot = new_entry.clone();
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        next_entries.push(new_entry);
+    }
+    if let Some(root_obj) = next_val.as_object_mut() {
+        root_obj.insert("entries".to_string(), Value::Array(next_entries));
+        root_obj.insert("servers".to_string(), json!({}));
+    }
+    Ok((next_val, key.2))
+}
+
+fn apply_scoped_mcp_remove(
+    old_val: &Value,
+    provider_raw: &str,
+    scope_raw: &str,
+    project_id: Option<&str>,
+    name: &str,
+) -> Result<Value, String> {
+    let provider = validate_mcp_provider(provider_raw)?;
+    let scope = validate_mcp_scope(scope_raw)?;
+    let clean_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+    if scope != "user" && clean_pid.is_none() {
+        return Err("Field `projectId` is required for local and project scopes".to_string());
+    }
+    let key = mcp_entry_identity(provider, scope, clean_pid, name);
+    let mut next_val = normalize_mcp_doc_root(old_val);
+    let next_entries: Vec<Value> = read_all_stored_mcp_entries(&next_val)
+        .into_iter()
+        .filter(|slot| {
+            let slot_key = mcp_entry_identity(
+                slot.get("provider").and_then(Value::as_str).unwrap_or(""),
+                slot.get("scope").and_then(Value::as_str).unwrap_or(""),
+                slot.get("projectId").and_then(Value::as_str),
+                slot.get("name").and_then(Value::as_str).unwrap_or(""),
+            );
+            slot_key != key
+        })
+        .collect();
+    if let Some(root_obj) = next_val.as_object_mut() {
+        root_obj.insert("entries".to_string(), Value::Array(next_entries));
+        root_obj.insert("servers".to_string(), json!({}));
+    }
+    Ok(next_val)
+}
+
 fn read_stored_mcp_json(store_path: &Path) -> Result<(bool, Value), ConfigRouteError> {
     match read_agent_config_file_text(store_path)? {
         None => Ok((false, json!({ "servers": {} }))),
@@ -1966,6 +2360,29 @@ fn build_mcp_diff_candidate(old_val: &Value, body: &Value) -> Result<Value, Stri
             return Err("Field `servers` must be a JSON object".to_string());
         }
         return Ok(body.clone());
+    }
+    if body_obj.contains_key("provider") && body_obj.contains_key("scope") {
+        return match body_obj.get("spec") {
+            Some(spec) if !spec.is_null() => apply_scoped_mcp_upsert(old_val, body).map(|(v, _)| v),
+            _ => {
+                let provider = body_obj
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Field `provider` is required".to_string())?;
+                let scope = body_obj
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Field `scope` is required".to_string())?;
+                let name = body_obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Field `name` must be non-empty".to_string())?;
+                let pid = body_obj.get("projectId").and_then(Value::as_str);
+                apply_scoped_mcp_remove(old_val, provider, scope, pid, name)
+            }
+        };
     }
     let Some(name) = body_obj
         .get("name")
@@ -2003,6 +2420,46 @@ fn build_mcp_diff_candidate(old_val: &Value, body: &Value) -> Result<Value, Stri
         }
     }
     Ok(next_val)
+}
+
+fn find_stored_mcp_spec(
+    stored: &Value,
+    body_obj: &serde_json::Map<String, Value>,
+    srv_name: &str,
+) -> Option<Value> {
+    if let (Some(provider_raw), Some(scope_raw)) = (
+        body_obj.get("provider").and_then(Value::as_str),
+        body_obj.get("scope").and_then(Value::as_str),
+    ) {
+        let provider = validate_mcp_provider(provider_raw).ok()?;
+        let scope = validate_mcp_scope(scope_raw).ok()?;
+        let pid = body_obj.get("projectId").and_then(Value::as_str);
+        let key = mcp_entry_identity(provider, scope, pid, srv_name);
+        for entry in read_all_stored_mcp_entries(stored) {
+            let entry_key = mcp_entry_identity(
+                entry.get("provider").and_then(Value::as_str).unwrap_or(""),
+                entry.get("scope").and_then(Value::as_str).unwrap_or(""),
+                entry.get("projectId").and_then(Value::as_str),
+                entry.get("name").and_then(Value::as_str).unwrap_or(""),
+            );
+            if entry_key == key {
+                return entry.get("spec").cloned();
+            }
+        }
+        return None;
+    }
+    if let Some(found) = stored
+        .get("servers")
+        .and_then(Value::as_object)
+        .and_then(|map| map.get(srv_name))
+        .cloned()
+    {
+        return Some(found);
+    }
+    read_all_stored_mcp_entries(stored)
+        .into_iter()
+        .find(|entry| entry.get("name").and_then(Value::as_str) == Some(srv_name))
+        .and_then(|entry| entry.get("spec").cloned())
 }
 
 fn handle_mcp_config_test(
@@ -2071,12 +2528,7 @@ fn handle_mcp_config_test(
                     return json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp);
                 }
             };
-            let Some(found) = stored
-                .get("servers")
-                .and_then(Value::as_object)
-                .and_then(|map| map.get(srv_name))
-                .cloned()
-            else {
+            let Some(found) = find_stored_mcp_spec(&stored, body_obj, srv_name) else {
                 return json_error_opts(
                     StatusCode::NOT_FOUND,
                     "server_not_found",
@@ -4092,7 +4544,7 @@ fn handle_device_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     }
 }
 
-fn handle_sign_out(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+async fn handle_sign_out(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let mut resp = with_no_store(json_response_opts(
         StatusCode::OK,
         &json!({ "ok": true }),
@@ -4110,18 +4562,36 @@ fn handle_sign_out(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         }
         return resp;
     }
-    if ctx.tailscale_ingress_host.is_some()
-        && let Some(bearer) = ctx.bearer_token
+    if let Some(bearer) = ctx.bearer_token
         && let Some(verified) = ctx.state.verify_cds_token(bearer)
+        && is_valid_mobile_scope(&verified.scope)
     {
-        let sid = verified.session_id;
-        let _ = ctx.state.revoke_device_with_persist(&sid, || {
-            let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
-            if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
-                arr.retain(|d| d.get("id").and_then(Value::as_str) != Some(sid.as_str()));
+        let host_matches = match ctx.tailscale_ingress_host {
+            Some(ts_host) => hosts_match(&verified.bound_host, ts_host),
+            None => ctx
+                .csp_host
+                .is_some_and(|req_host| hosts_match(&verified.bound_host, req_host)),
+        };
+        if host_matches {
+            let sid = verified.session_id;
+            if let Err(err) = ctx.state.revoke_device_with_persist(&sid, || {
+                let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
+                if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
+                    arr.retain(|d| d.get("id").and_then(Value::as_str) != Some(sid.as_str()));
+                }
+                persist_network_json(ctx.data_dir, &net)
+            }) {
+                return with_no_store(json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "storage_write_failed",
+                    &err,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
             }
-            persist_network_json(ctx.data_dir, &net)
-        });
+            let sid_push = sid;
+            let _ = run_db(ctx.db, move |db| db.delete_mobile_push_token(&sid_push)).await;
+        }
     }
     resp
 }

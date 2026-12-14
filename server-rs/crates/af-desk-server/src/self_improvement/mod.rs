@@ -14,13 +14,16 @@ use af_arch_lint::bootstrap::build_bootstrap_plan;
 use af_arch_lint::schema::validate_config;
 use af_arch_lint::toml_io::parse_rules_toml;
 use af_desk_db::migrate::DbError;
-use af_desk_db::self_improvement::validate_proposal_status_or_stage;
+use af_desk_db::self_improvement::{
+    ProposalAuditUpdate, ReplayAttemptInput, validate_proposal_status_or_stage,
+};
 use af_desk_db::{SelfImprovementSettingsData, read_self_improvement_settings, read_settings_json};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch2::af_cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
@@ -30,8 +33,9 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 use self::retro_proposals::{
     AfRetroRecommendation, AfRetroReport, AttachedLxLesson, ExistingRetroProposalRef,
-    IncidentCohortLinkageInput, RetroProposalContext, RetroProposalError,
-    derive_verified_ledger_model, link_incident_cohort, parse_af_retro_json, parse_af_retro_value,
+    IncidentCohortLinkageInput, RetroProposalContext, RetroProposalError, RetroProposalReviewInput,
+    RetroProposalReviewProposalRef, derive_verified_ledger_model, evaluate_retro_proposal_review,
+    is_valid_code, link_incident_cohort, parse_af_retro_json, parse_af_retro_value,
     project_retro_proposals, render_experience_markdown,
 };
 
@@ -417,12 +421,8 @@ pub(crate) async fn record_harness_issue(
             json!(af_redact::RedactedText::redact(&masked).as_str()),
         );
     }
-    let seq = run_db(db, move |db| {
-        db.append_event(
-            session_id.as_deref(),
-            "self_improvement.harness_issue",
-            &Value::Object(issue),
-        )
+    let (seq, _deduplicated) = run_db(db, move |db| {
+        db.append_harness_issue_dedup(session_id.as_deref(), &Value::Object(issue))
     })
     .await?;
     Ok(json!({"seq":seq}))
@@ -513,8 +513,38 @@ pub(crate) async fn capture_rollback(
     );
     let lesson = mask_install_token(&lesson, ctx.install_token);
     let source = format!("{}:{checkpoint}", session.id);
+    let masked_cause = mask_install_token(&session.purpose, ctx.install_token);
+    let masked_changed: Vec<String> = changed
+        .iter()
+        .take(16)
+        .map(|f| mask_install_token(f, ctx.install_token))
+        .collect();
+    let masked_deleted: Vec<String> = deleted
+        .iter()
+        .take(16)
+        .map(|f| mask_install_token(f, ctx.install_token))
+        .collect();
+    let affected: Vec<String> = masked_changed
+        .iter()
+        .chain(masked_deleted.iter())
+        .take(16)
+        .cloned()
+        .collect();
+    let rollback_meta = json!({
+        "originSessionId": session.id,
+        "checkpoint": checkpoint,
+        "cause": masked_cause,
+        "changedFiles": masked_changed,
+        "deletedFiles": masked_deleted,
+        "affectedFiles": affected,
+    });
     run_db(ctx.db, move |db| {
-        db.upsert_self_improvement_lesson(&pid, &lesson, Some(&source))
+        db.upsert_self_improvement_lesson_with_metadata(
+            &pid,
+            &lesson,
+            Some(&source),
+            Some(&rollback_meta),
+        )
     })
     .await?;
     Ok(())
@@ -524,22 +554,83 @@ fn field<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
     body[key].as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
+fn has_auto_execute_or_deploy_request(body: &Value) -> bool {
+    let keys = [
+        "autoExecute",
+        "auto_execute",
+        "execute",
+        "runNow",
+        "run_now",
+        "autoDeploy",
+        "auto_deploy",
+        "apply",
+        "promote",
+        "autoApply",
+        "auto_apply",
+        "writeFiles",
+        "write_files",
+    ];
+    keys.iter()
+        .any(|key| body.get(*key).is_some_and(is_non_false_write_request_value))
+}
+
+fn normalize_ws_lower(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn compute_impossible_dedup_key(
+    reason: &str,
+    asked: &str,
+    went_wrong: &str,
+    failed_provider: Option<&str>,
+    failed_model: Option<&str>,
+    source_session_id: Option<&str>,
+) -> String {
+    let mut hasher = Sha256::new();
+    for part in [
+        normalize_ws_lower(reason),
+        normalize_ws_lower(asked),
+        normalize_ws_lower(went_wrong),
+        normalize_ws_lower(failed_provider.unwrap_or("")),
+        normalize_ws_lower(failed_model.unwrap_or("")),
+        normalize_ws_lower(source_session_id.unwrap_or("")),
+    ] {
+        hasher.update(part.as_bytes());
+        hasher.update(b"\x1f");
+    }
+    let hex = format!("{:x}", hasher.finalize());
+    format!("imp_{}", &hex[..24])
+}
+
 async fn save_impossible(
     ctx: &Batch3Context<'_>,
     pid: String,
     id: String,
+    dedup_key: Option<String>,
     mut payload: Value,
-) -> Result<Value, DbError> {
+) -> Result<(Value, bool), DbError> {
     for key in [
         "asked",
         "wentWrong",
         "failedModel",
         "failedProvider",
         "sourceSessionId",
+        "sourcePrId",
     ] {
         if let Some(text) = payload[key].as_str() {
             payload[key] = json!(mask_install_token(text, ctx.install_token));
         }
+    }
+    if let Some(arr) = payload.get("evidence").and_then(Value::as_array) {
+        let masked: Vec<Value> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| json!(mask_install_token(s, ctx.install_token)))
+            .collect();
+        payload["evidence"] = Value::Array(masked);
     }
     payload["id"] = json!(id);
     payload["kind"] = json!("impossible_task");
@@ -548,8 +639,7 @@ async fn save_impossible(
     payload["lesson"] = payload["wentWrong"].clone();
     run_db(ctx.db, move |db| {
         db.get_project(&pid)?;
-        db.upsert_self_improvement_proposals(&pid, &[payload])?;
-        db.get_self_improvement_proposal(&pid, &id)
+        db.record_impossible_task(&pid, &id, dedup_key.as_deref(), &payload)
     })
     .await
 }
@@ -563,11 +653,27 @@ pub(crate) async fn record_review_cap(
         && !class_b_off()
     {
         let cap = af_protocol::MAX_REVIEW_ROUNDS;
-        save_impossible(ctx, pid, format!("review-cap-{}",session.id), json!({
-            "asked":asked, "wentWrong":format!("Exceeded MAX_REVIEW_ROUNDS ({cap}) without convergence — step back and reconsider the approach"),
-            "reasonCategory":"verification_gap", "failedModel":session.model, "failedProvider":session.provider,
-            "sourceSessionId":session.id, "roundsAttempted":cap
-        })).await?;
+        let id = format!("review-cap-{}", session.id);
+        let dedup_key = Some(format!("review-cap:{}", session.id));
+        save_impossible(
+            ctx,
+            pid,
+            id,
+            dedup_key,
+            json!({
+                "asked": asked,
+                "wentWrong": format!("Exceeded MAX_REVIEW_ROUNDS ({cap}) without convergence — step back and reconsider the approach"),
+                "reasonCategory": "verification_gap",
+                "failedModel": session.model,
+                "modelObserved": session.model,
+                "failedProvider": session.provider,
+                "sourceSessionId": session.id,
+                "roundsAttempted": cap,
+                "provenance": "ledger",
+                "authorId": "system:review_cap",
+            }),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -644,6 +750,13 @@ async fn impossible_route(
     if let Some(id) = replay_id {
         return prepare_replay(ctx, pid, id.to_owned(), body).await;
     }
+    if has_auto_execute_or_deploy_request(&body) {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "auto_execution_blocked",
+            "Automatic execution or deployment before human approval is blocked",
+        );
+    }
     let (Some(asked), Some(went_wrong)) = (field(&body, "asked"), field(&body, "wentWrong")) else {
         return ctx.err(
             StatusCode::BAD_REQUEST,
@@ -660,12 +773,53 @@ async fn impossible_route(
             "Choose unclear_request, verification_gap or real_model_limit",
         );
     };
-    let payload = json!({"asked":asked,"wentWrong":went_wrong,"reasonCategory":reason,"failedProvider":field(&body,"failedProvider"),
-        "failedModel":field(&body,"failedModel"),"sourceSessionId":field(&body,"sourceSessionId")});
-    match save_impossible(ctx, pid, af_desk_db::write::new_uuid(), payload).await {
-        Ok(proposal) => json_response_opts(
-            StatusCode::CREATED,
-            &json!({"proposal":proposal}),
+    let failed_provider = field(&body, "failedProvider");
+    let failed_model = field(&body, "failedModel");
+    let source_session_id = field(&body, "sourceSessionId");
+    let source_pr_id = field(&body, "sourcePrId").or_else(|| field(&body, "prId"));
+    let rounds_attempted = body.get("roundsAttempted").and_then(Value::as_u64);
+    let dedup_key = compute_impossible_dedup_key(
+        reason,
+        asked,
+        went_wrong,
+        failed_provider,
+        failed_model,
+        source_session_id,
+    );
+    let mut payload = json!({
+        "asked": asked,
+        "wentWrong": went_wrong,
+        "reasonCategory": reason,
+        "failedProvider": failed_provider,
+        "failedModel": failed_model,
+        "sourceSessionId": source_session_id,
+        "sourcePrId": source_pr_id,
+        "roundsAttempted": rounds_attempted,
+        "provenance": "client",
+        "authorId": ctx.actor,
+    });
+    if let Some(ev) = body.get("evidence") {
+        payload["evidence"] = ev.clone();
+    }
+    if let Some(runs) = body.get("sourceRunIds") {
+        payload["sourceRunIds"] = runs.clone();
+    }
+    match save_impossible(
+        ctx,
+        pid,
+        af_desk_db::write::new_uuid(),
+        Some(dedup_key),
+        payload,
+    )
+    .await
+    {
+        Ok((proposal, deduplicated)) => json_response_opts(
+            if deduplicated {
+                StatusCode::OK
+            } else {
+                StatusCode::CREATED
+            },
+            &json!({"proposal": proposal, "deduplicated": deduplicated}),
             ctx.csp_host,
             ctx.skip_csp,
         ),
@@ -679,6 +833,13 @@ async fn prepare_replay(
     id: String,
     body: Value,
 ) -> Response<Full<Bytes>> {
+    if has_auto_execute_or_deploy_request(&body) {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "auto_execution_blocked",
+            "Replay preparation cannot auto-execute or auto-deploy before human approval",
+        );
+    }
     let Some(model) = field(&body, "model") else {
         return ctx.err(
             StatusCode::BAD_REQUEST,
@@ -712,11 +873,13 @@ async fn prepare_replay(
             "Supply a verification command",
         );
     };
+    let target_pr_id = field(&body, "prId").or_else(|| field(&body, "targetPrId"));
     if !ctx.install_token.is_empty()
         && criteria
             .iter()
             .copied()
             .chain([command, model])
+            .chain(target_pr_id)
             .any(|v| v.contains(ctx.install_token))
     {
         return ctx.err(
@@ -726,25 +889,43 @@ async fn prepare_replay(
         );
     }
     let allow_same = body["allowSameModelWithNewVerification"].as_bool() == Some(true);
-    let replay = json!({"model":model,"acceptanceCriteria":criteria,"verifyCommand":command,"allowSameModelWithNewVerification":allow_same});
+    let same_pr_flag = body["samePr"].as_bool() == Some(true);
+    let requested_patch_round = body
+        .get("patchRound")
+        .or_else(|| body.get("round"))
+        .and_then(Value::as_u64);
+    let max_rounds = af_protocol::MAX_REVIEW_ROUNDS as u64;
+    if requested_patch_round.is_some_and(|r| r > max_rounds) {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "same_pr_round_cap_reached",
+            "A 4th incremental patch on the same PR is not allowed; start a fresh approach",
+        );
+    }
+    let mut replay = json!({
+        "model": model,
+        "acceptanceCriteria": criteria,
+        "verifyCommand": command,
+        "allowSameModelWithNewVerification": allow_same,
+    });
+    if let Some(pr_id) = target_pr_id {
+        replay["prId"] = json!(pr_id);
+    }
+    let target_pr_owned = target_pr_id.map(ToString::to_string);
     let result = run_db(ctx.db, move |db| {
-        let proposal = db.get_self_improvement_proposal(&pid, &id)?;
-        if proposal["kind"] != "impossible_task" {
-            return Err(DbError::NotFound {
-                code: "proposal_not_found",
-                message: "Impossible task not found".into(),
-            });
-        }
-        let payload = &proposal["payload"];
-        if payload["failedModel"] == replay["model"] && !allow_same {
-            return Err(DbError::InvalidInput {
-                code: "different_model_required",
-                message: "Choose a different model or explicitly enable same-model verification"
-                    .into(),
-            });
-        }
-        let spec = db.record_impossible_replay(&pid, &id, &replay)?;
-        Ok(render_replay_spec(spec, payload))
+        let (spec, payload) = db.record_impossible_replay(
+            &pid,
+            &id,
+            &ReplayAttemptInput {
+                replay: &replay,
+                allow_same_model: allow_same,
+                same_pr_flag,
+                target_pr_id: target_pr_owned.as_deref(),
+                requested_patch_round,
+                max_rounds,
+            },
+        )?;
+        Ok(render_replay_spec(spec, &payload))
     })
     .await;
     match result {
@@ -762,6 +943,16 @@ fn render_replay_spec(mut spec: Value, payload: &Value) -> Value {
     let asked = payload["asked"].as_str().unwrap_or_default();
     let failure = payload["wentWrong"].as_str().unwrap_or_default();
     let command = spec["verifyCommand"].as_str().unwrap_or_default();
+    let rounds_attempted = payload
+        .get("roundsAttempted")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let pr_attempt_total = spec
+        .get("prAttemptTotal")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cap_reached =
+        pr_attempt_total.max(rounds_attempted) >= af_protocol::MAX_REVIEW_ROUNDS as u64;
     let checklist = spec["acceptanceCriteria"]
         .as_array()
         .into_iter()
@@ -776,6 +967,12 @@ fn render_replay_spec(mut spec: Value, payload: &Value) -> Value {
     spec["asked"] = json!(asked);
     spec["wentWrong"] = json!(failure);
     spec["prompt"] = json!(prompt);
+    spec["lifecyclePhase"] = json!("verification");
+    spec["autoExecuted"] = json!(false);
+    spec["approvalRequired"] = json!(true);
+    spec["autoDeployBlocked"] = json!(true);
+    spec["samePrPatchBlocked"] = json!(cap_reached);
+    spec["requiresFreshApproach"] = json!(cap_reached);
     spec
 }
 
@@ -872,6 +1069,13 @@ pub async fn handle_project_route(
             && matches!(*method, Method::GET | Method::HEAD)
         {
             return Some(handle_proposal_export(&pid, proposal_id, ctx).await);
+        }
+        if let Some(proposal_id) = prop_tail.strip_suffix("/review")
+            && !proposal_id.is_empty()
+            && !proposal_id.contains('/')
+            && *method == Method::POST
+        {
+            return Some(handle_proposal_review(&pid, proposal_id, ctx).await);
         }
         if !prop_tail.is_empty() && !prop_tail.contains('/') && *method == Method::PATCH {
             return Some(handle_proposal_patch(&pid, prop_tail, ctx).await);
@@ -1116,6 +1320,7 @@ fn map_arch_proposals_to_values(items: &[ArchRuleProposal]) -> Vec<Value> {
                 "status": "proposed",
                 "maxAllowedStage": "proposed",
                 "provenance": p.provenance,
+                "authorId": "system:arch_backtest",
                 "llmCallsUsed": 0,
                 "cue": p.cue,
                 "lesson": p.lesson,
@@ -1342,6 +1547,145 @@ async fn handle_project_refresh(
             Ok(c) => c,
             Err(err) => return retro_error_response(err, ctx.csp_host, ctx.skip_csp),
         };
+    if proj_ctx.existing_proposals.is_empty() && body.get("existingProposals").is_none() {
+        let pid_existing = project_id.to_string();
+        if let Ok(existing_rows) = run_db(ctx.db, move |db| {
+            db.list_self_improvement_proposals(&pid_existing)
+        })
+        .await
+        {
+            let mut seen_existing: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for row in existing_rows {
+                let kind = row.get("kind").and_then(Value::as_str).unwrap_or("");
+                if !matches!(
+                    kind,
+                    "defect_or_design_change" | "gate_first_note" | "lx_experience_draft"
+                ) {
+                    continue;
+                }
+                let Some(prop_id) = row.get("id").and_then(Value::as_str).map(str::trim) else {
+                    continue;
+                };
+                let payload = row.get("payload");
+                let Some(cat) = payload
+                    .and_then(|p| p.get("category"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let Some(code) = payload
+                    .and_then(|p| p.get("recommendationCode"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if !is_valid_code(code) {
+                    continue;
+                }
+                let device_class = row
+                    .get("deviceClass")
+                    .and_then(Value::as_str)
+                    .and_then(crate::self_improvement::retro_proposals::normalize_device_class)
+                    .unwrap_or("unknown");
+                let key = format!("{kind}:{device_class}:{cat}:{code}");
+                if !seen_existing.insert(key) {
+                    continue;
+                }
+                let prior_evidence: Vec<String> = row
+                    .get("evidence")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let recurrence_count = payload
+                    .and_then(|p| p.get("recurrenceCount"))
+                    .and_then(Value::as_u64);
+                let report_count = row.get("reportCount").and_then(Value::as_u64).or_else(|| {
+                    payload
+                        .and_then(|p| p.get("reportCount"))
+                        .and_then(Value::as_u64)
+                });
+                let has_active_approval = row.get("status").and_then(Value::as_str)
+                    != Some("dismissed")
+                    && row
+                        .get("approvedBy")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                let effective_ref_review_status = if has_active_approval {
+                    row.get("reviewStatus")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                } else {
+                    row.get("reviewStatus")
+                        .and_then(Value::as_str)
+                        .filter(|rs| *rs != "reviewed")
+                        .map(ToString::to_string)
+                };
+                proj_ctx.existing_proposals.push(ExistingRetroProposalRef {
+                    proposal_id: prop_id.to_string(),
+                    category: cat,
+                    recommendation_code: code.to_string(),
+                    kind: Some(kind.to_string()),
+                    device_class: Some(device_class.to_string()),
+                    target_surface: payload
+                        .and_then(|p| p.get("targetSurface"))
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty()),
+                    lesson_id: payload
+                        .and_then(|p| p.get("lessonId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                    suggested_command: row
+                        .get("suggestedCommand")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                    author_id: payload
+                        .and_then(|p| p.get("authorId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                    review_status: effective_ref_review_status,
+                    target_path: row
+                        .get("targetPath")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                    cue: row
+                        .get("cue")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    lesson: row
+                        .get("lesson")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    remove_when: row
+                        .get("removeWhen")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    prior_evidence,
+                    recurrence_count,
+                    report_count,
+                });
+            }
+        }
+    }
     if provenance == "ledger" {
         proj_ctx.model_observed = derive_verified_ledger_model(&report);
         proj_ctx.verified_run_models.clear();
@@ -1350,11 +1694,22 @@ async fn handle_project_refresh(
         Ok(p) => p,
         Err(err) => return retro_error_response(err, ctx.csp_host, ctx.skip_csp),
     };
-    let projected_items = projection
+    let default_author = if provenance == "ledger" {
+        "system:af_retro"
+    } else {
+        ctx.actor
+    };
+    let mut projected_items = projection
         .get("proposals")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    for item in &mut projected_items {
+        if let Some(obj) = item.as_object_mut() {
+            obj.entry("authorId".to_string())
+                .or_insert_with(|| json!(default_author));
+        }
+    }
 
     let pid_upsert = project_id.to_string();
     let proposals = match run_db(ctx.db, move |db| {
@@ -1432,6 +1787,14 @@ async fn handle_proposal_patch(
         Err(r) => return *r,
     };
 
+    if has_auto_execute_or_deploy_request(&body) {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "promotion_gated_by_m7_g7",
+            "Automated apply or promotion is blocked by M7/G7",
+        );
+    }
+
     if let Some(stage_val) = body.get("stage") {
         let Some(stage_str) = stage_val.as_str() else {
             return ctx.err(
@@ -1465,11 +1828,22 @@ async fn handle_proposal_patch(
     let lesson = body
         .get("lesson")
         .and_then(Value::as_str)
-        .map(ToString::to_string);
+        .map(|s| mask_install_token(s, ctx.install_token));
     let remove_when = body
         .get("removeWhen")
         .and_then(Value::as_str)
+        .map(|s| mask_install_token(s, ctx.install_token));
+    let cancel_reason = body
+        .get("cancelReason")
+        .or_else(|| body.get("dismissReason"))
+        .or_else(|| body.get("reason"))
+        .and_then(Value::as_str)
+        .map(|s| mask_install_token(s, ctx.install_token));
+    let reason_category = body
+        .get("reasonCategory")
+        .and_then(Value::as_str)
         .map(ToString::to_string);
+    let actor = ctx.actor.to_string();
 
     let pid = project_id.to_string();
     let prop_id = proposal_id.to_string();
@@ -1477,9 +1851,14 @@ async fn handle_proposal_patch(
         db.update_self_improvement_proposal(
             &pid,
             &prop_id,
-            status.as_deref(),
-            lesson.as_deref(),
-            remove_when.as_deref(),
+            &ProposalAuditUpdate {
+                status: status.as_deref(),
+                lesson: lesson.as_deref(),
+                remove_when: remove_when.as_deref(),
+                actor: Some(actor.as_str()),
+                cancel_reason: cancel_reason.as_deref(),
+                reason_category: reason_category.as_deref(),
+            },
         )
     })
     .await
@@ -1489,6 +1868,228 @@ async fn handle_proposal_patch(
             &json!({
                 "proposal": proposal,
                 "g7PromotionBlocked": true,
+                "autoDeployBlocked": true,
+                "maxAllowedStage": "proposed",
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(err) => db_error_response(err, &b1),
+    }
+}
+
+async fn handle_proposal_review(
+    project_id: &str,
+    proposal_id: &str,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    let b1 = ctx.as_batch1();
+    if let Err(resp) = require_self_improvement_enabled(ctx) {
+        return *resp;
+    }
+    let body = match ctx.parse_json() {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    if has_auto_execute_or_deploy_request(&body) {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "promotion_gated_by_m7_g7",
+            "Proposal review cannot auto-apply, auto-execute, or promote before M7/G7",
+        );
+    }
+
+    let authenticated_actor = match validate_reviewer_actor(ctx.actor) {
+        Ok(actor) => actor,
+        Err(code) => {
+            return ctx.err(
+                StatusCode::FORBIDDEN,
+                code,
+                "Authenticated reviewer identity is required",
+            );
+        }
+    };
+
+    let pid_get = project_id.to_string();
+    let prop_get = proposal_id.to_string();
+    let existing = match run_db(ctx.db, move |db| {
+        db.get_self_improvement_proposal(&pid_get, &prop_get)
+    })
+    .await
+    {
+        Ok(p) => p,
+        Err(err) => return db_error_response(err, &b1),
+    };
+
+    if existing.get("status").and_then(Value::as_str) == Some("dismissed") {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "proposal_dismissed",
+            "Dismissed proposal cannot be approved or reviewed",
+        );
+    }
+
+    let provenance = existing
+        .get("provenance")
+        .and_then(Value::as_str)
+        .unwrap_or("client");
+    let raw_stored_author = existing
+        .get("payload")
+        .and_then(|p| p.get("authorId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "unknown" | "anonymous" | "none" | "null"
+                )
+        });
+    let Some(stored_author_str) = raw_stored_author else {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "author_unknown_review_blocked",
+            "Proposal author is unknown or missing; approval and self-approval checks cannot proceed",
+        );
+    };
+    if stored_author_str
+        .to_ascii_lowercase()
+        .starts_with("system:")
+        && provenance != "ledger"
+    {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "unverified_system_author_blocked",
+            "System author requires verified ledger provenance",
+        );
+    }
+    let stored_author = stored_author_str.to_string();
+
+    if let Some(body_reviewer) = field(&body, "reviewerId")
+        && !body_reviewer.eq_ignore_ascii_case(authenticated_actor)
+    {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "identity_spoofing_rejected",
+            "reviewerId must match the authenticated actor",
+        );
+    }
+    if let Some(body_author) = field(&body, "authorId")
+        && !body_author.eq_ignore_ascii_case(&stored_author)
+    {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "identity_spoofing_rejected",
+            "authorId cannot override the stored proposal author",
+        );
+    }
+
+    let device_class = existing
+        .get("deviceClass")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let confirmed_device_class = field(&body, "confirmedDeviceClass")
+        .unwrap_or("")
+        .to_string();
+    let author_id = stored_author;
+    let reviewer_id = authenticated_actor.to_string();
+    let decision = field(&body, "decision").unwrap_or("").to_string();
+    let intent = field(&body, "intent").map(ToString::to_string);
+    let target_stage = field(&body, "targetStage")
+        .or_else(|| field(&body, "stage"))
+        .map(ToString::to_string);
+    let verified_model = if provenance == "ledger" {
+        existing
+            .get("modelObserved")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+    } else {
+        None
+    };
+
+    let review_result = evaluate_retro_proposal_review(&RetroProposalReviewInput {
+        proposal: RetroProposalReviewProposalRef {
+            proposal_id: proposal_id.to_string(),
+            device_class,
+        },
+        confirmed_device_class,
+        author_id: author_id.clone(),
+        reviewer_id: reviewer_id.clone(),
+        decision: decision.clone(),
+        intent,
+        target_stage,
+        model_observed: verified_model,
+    });
+
+    if !review_result.allowed {
+        let status_code = match review_result.code {
+            "stage_locked_before_m7_g7"
+            | "self_approval_forbidden"
+            | "class_a_or_unknown_must_route_to_defect"
+            | "class_j_text_proposal_only" => StatusCode::FORBIDDEN,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        return json_response_opts(
+            status_code,
+            &json!({
+                "error": {
+                    "code": review_result.code,
+                    "message": review_result.message,
+                },
+                "review": review_result,
+                "g7PromotionBlocked": true,
+                "autoDeployBlocked": true,
+                "maxAllowedStage": "proposed",
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+
+    let next_status = if decision == "reject" {
+        Some("dismissed")
+    } else {
+        None
+    };
+    let cancel_reason = field(&body, "reason")
+        .or_else(|| field(&body, "cancelReason"))
+        .map(|s| mask_install_token(s, ctx.install_token));
+    let review_record = json!({
+        "authorId": mask_install_token(&author_id, ctx.install_token),
+        "reviewerId": authenticated_actor,
+        "authenticatedActor": authenticated_actor,
+        "decision": decision,
+        "verdict": review_result.verdict,
+        "code": review_result.code,
+        "resultingStatus": review_result.resulting_status,
+        "reason": cancel_reason,
+        "expectedSnapshot": {
+            "updatedAt": existing.get("updatedAt").cloned().unwrap_or(Value::Null),
+            "deviceClass": existing.get("deviceClass").cloned().unwrap_or(Value::Null),
+            "modelObserved": existing.get("modelObserved").cloned().unwrap_or(Value::Null),
+            "provenance": provenance,
+            "authorId": author_id,
+            "cue": existing.get("cue").cloned().unwrap_or(Value::Null),
+            "lesson": existing.get("lesson").cloned().unwrap_or(Value::Null),
+            "removeWhen": existing.get("removeWhen").cloned().unwrap_or(Value::Null),
+        },
+    });
+    let pid_save = project_id.to_string();
+    let prop_save = proposal_id.to_string();
+    let verdict = review_result.verdict;
+    match run_db(ctx.db, move |db| {
+        db.record_proposal_review(&pid_save, &prop_save, &review_record, verdict, next_status)
+    })
+    .await
+    {
+        Ok(proposal) => json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "review": review_result,
+                "proposal": proposal,
+                "g7PromotionBlocked": true,
+                "autoDeployBlocked": true,
                 "maxAllowedStage": "proposed",
             }),
             ctx.csp_host,
@@ -1784,6 +2385,15 @@ async fn handle_project_arch_proposals(
     )
 }
 
+fn validate_reviewer_actor(raw: &str) -> Result<&str, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || matches!(trimmed, "anonymous" | "proxy") {
+        Err("unauthorized_reviewer")
+    } else {
+        Ok(trimmed)
+    }
+}
+
 fn is_non_false_write_request_value(val: &Value) -> bool {
     match val {
         Value::Null => false,
@@ -1796,5 +2406,94 @@ fn is_non_false_write_request_value(val: &Value) -> bool {
             !norm.is_empty() && norm != "false" && norm != "0" && norm != "no"
         }
         Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use af_arch_lint::backtest::ArchRuleProposal;
+    use af_arch_lint::schema::{RuleFixtures, RuleMode};
+
+    use super::{map_arch_proposals_to_values, render_replay_spec, validate_reviewer_actor};
+
+    #[test]
+    fn rejects_unauthenticated_reviewer_actors() {
+        for bad in ["", "   ", "anonymous", "proxy"] {
+            assert_eq!(validate_reviewer_actor(bad), Err("unauthorized_reviewer"));
+        }
+        assert_eq!(
+            validate_reviewer_actor("desktop_owner:local-human"),
+            Ok("desktop_owner:local-human")
+        );
+        assert_eq!(
+            validate_reviewer_actor("mobile:standard"),
+            Ok("mobile:standard")
+        );
+    }
+
+    #[test]
+    fn map_arch_proposals_places_author_id_at_top_level() {
+        let proposal = ArchRuleProposal {
+            proposal_id: "arch-prop-1".to_string(),
+            kind: "gate_first_note".to_string(),
+            rule_id: "no-raw-sql".to_string(),
+            device_class: "J".to_string(),
+            routing_target: "text_proposal_only".to_string(),
+            apply_candidate: false,
+            status: "proposed".to_string(),
+            max_allowed_stage: "proposed".to_string(),
+            provenance: "git_history".to_string(),
+            llm_calls_used: 0,
+            recommended_mode: RuleMode::Shadow,
+            fp_ratio: 0.0,
+            shadow_hits: 2,
+            true_positive_hits: 2,
+            estimated_false_positives: 0,
+            target_path: ".agent-flow/arch-rules.toml".to_string(),
+            cue: "When writing DB queries".to_string(),
+            lesson: "Use parameterized statements".to_string(),
+            evidence: vec!["commit abc".to_string()],
+            remove_when: "Zero violations over 5 runs".to_string(),
+            paired_fixtures: RuleFixtures {
+                positive: "bad_sql()".to_string(),
+                negative: "good_sql()".to_string(),
+            },
+            proposed_toml_patch: "mode = \"blocking\"".to_string(),
+            suggested_command: "af-arch-lint check".to_string(),
+        };
+        let mapped = map_arch_proposals_to_values(&[proposal]);
+        assert_eq!(mapped.len(), 1);
+        assert_eq!(mapped[0]["authorId"], "system:arch_backtest");
+        assert!(mapped[0]["payload"].get("authorId").is_none());
+    }
+
+    #[test]
+    fn render_replay_spec_sets_cap_reached_from_pr_attempt_total() {
+        let payload = serde_json::json!({
+            "asked": "Fix flaky replay",
+            "wentWrong": "Failed on round 2",
+            "roundsAttempted": 2,
+        });
+        let spec_at_cap = render_replay_spec(
+            serde_json::json!({
+                "verifyCommand": "cargo test",
+                "acceptanceCriteria": ["Pass tests"],
+                "prAttemptTotal": 3,
+            }),
+            &payload,
+        );
+        assert_eq!(spec_at_cap["samePrPatchBlocked"], true);
+        assert_eq!(spec_at_cap["requiresFreshApproach"], true);
+
+        let spec_below_cap = render_replay_spec(
+            serde_json::json!({
+                "verifyCommand": "cargo test",
+                "acceptanceCriteria": ["Pass tests"],
+                "prAttemptTotal": 2,
+            }),
+            &payload,
+        );
+        assert_eq!(spec_below_cap["samePrPatchBlocked"], false);
+        assert_eq!(spec_below_cap["requiresFreshApproach"], false);
     }
 }

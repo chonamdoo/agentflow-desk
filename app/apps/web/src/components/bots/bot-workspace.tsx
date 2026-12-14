@@ -18,11 +18,14 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { toast } from "sonner";
+import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Markdown } from "@/components/thread/markdown";
 import { WorkingCard, WorkingRoom, type WorkingRoomItem } from "@/components/thread/working-card";
 import { DsContextMenu } from "@/components/ui/context-menu";
@@ -48,14 +51,21 @@ import {
   type RoomState,
 } from "@/components/ui/fsm";
 import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
-import { type CodeDenClient, serverOrigin } from "@/lib/api";
+import type { CodeDenClient } from "@/lib/api";
 import { useCommitRoomCardMutation } from "@/lib/decision-queries";
 import { useI18n } from "@/lib/i18n";
+import { applySuggestionDraftText, getStarterCopy } from "@/lib/new-session-starters";
+import { isClientDisconnected, offlineActionErrorMessage } from "@/lib/offline-guard";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { type ComposerAttachment, newSessionDraftKey, useComposerStore } from "@/stores/composer";
-import { useConnectionStore } from "@/stores/connection";
+import {
+  getComposerDraftAuthEpoch,
+  useComposerDraftAuthEpoch,
+} from "@/stores/composer-draft-storage";
+import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { useNewSessionStore } from "@/stores/new-session";
+import { type BotPinnedSkillsState, fetchBotPinnedSkills } from "../agents/skill-sync-api";
 import { BotConnectorBindings } from "../channels/bot-connector-bindings";
 import { type ExternalConnectorStatus, fetchUnifiedConnectors } from "../channels/channels-api";
 import {
@@ -111,6 +121,7 @@ import {
   toneSurfaceStyle,
 } from "./bot-design-tokens";
 import { resolveLocalizedPackCopy } from "./bot-pack-copy";
+import { BotPinnedSkillsSection } from "./bot-pinned-skills-section";
 import { BotRoutingPanel } from "./bot-routing-panel";
 import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
 import type { RoutineScheduleMode, WorkflowDefinitionRecordWeb } from "./bot-templates-api";
@@ -140,8 +151,11 @@ import {
 } from "./bots-api";
 import { DiagnosticsDrawer } from "./diagnostics-drawer";
 import { ReviewAlphaCard } from "./review-alpha-card";
+import { roomRequestId } from "./room-outbox";
+import type { PendingRoomRetry, RoomDeliveryLookupOutcome } from "./room-outbox-coordinator";
 import { RoutineEditor } from "./routine-editor";
 import { StopReasonBanner } from "./stop-reason-banner";
+import { useRoomOutbox } from "./use-room-outbox";
 import { WorkflowBuilder } from "./workflow-builder";
 
 export type BotInspectorTab = "overview" | "permissions" | "history";
@@ -286,6 +300,7 @@ export interface RoomOwnerCard {
 
 export interface BotRoomSummary {
   roomId: string;
+  roomSendScope?: string;
   name: string;
   memberCount: number;
   members?: readonly string[];
@@ -389,6 +404,10 @@ export interface BotWorkspaceProps {
     payload: PostBotRoomMessagePayload,
   ) => Promise<PostBotRoomMessageResult>;
   readonly onRefreshRoom?: (roomId: string) => void;
+  readonly onRecheckRoomDelivery?: (
+    roomId: string,
+    clientMessageId: string,
+  ) => Promise<RoomDeliveryLookupOutcome>;
   readonly onOpenCodingSessionPrefill?: (prefill: {
     readonly projectId: string | null;
     readonly task: string;
@@ -491,6 +510,9 @@ interface BotSlashEntry {
   readonly description: string;
   readonly kind: "command" | "skill";
   readonly argumentHint?: string;
+  readonly pinned?: boolean;
+  readonly version?: string | null;
+  readonly origin?: string;
 }
 
 const BOT_WORKSPACE_COMMANDS: ReadonlyArray<BotSlashEntry> = [
@@ -515,6 +537,21 @@ const BOT_WORKSPACE_COMMANDS: ReadonlyArray<BotSlashEntry> = [
     kind: "command",
   },
 ];
+
+function subscribeBotConnectivity(notify: () => void) {
+  const unsubscribe = useConnectionStore.subscribe(notify);
+  window.addEventListener("online", notify);
+  window.addEventListener("offline", notify);
+  return () => {
+    unsubscribe();
+    window.removeEventListener("online", notify);
+    window.removeEventListener("offline", notify);
+  };
+}
+
+function canEditBotPrompt(epoch: number) {
+  return epoch === getComposerDraftAuthEpoch() && !draftsLocked(useConnectionStore.getState());
+}
 
 function isPausedAllowedLocalCommand(prompt: string): boolean {
   const token = prompt.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? "";
@@ -1000,6 +1037,7 @@ export function BotWorkspace({
   onCommitRoomCard,
   onSendRoomMessage,
   onRefreshRoom,
+  onRecheckRoomDelivery,
   onOpenCodingSessionPrefill,
 }: BotWorkspaceProps) {
   const orderedBots = useMemo(() => {
@@ -1024,7 +1062,7 @@ export function BotWorkspace({
   roomAttachmentsRef.current = roomAttachmentsByRoomId;
   const [roomDragging, setRoomDragging] = useState(false);
   const [roomReplyTargetByRoomId, setRoomReplyTargetByRoomId] = useState<
-    Record<string, RoomReplyTarget | null>
+    Record<string, RoomReplyTarget | "reselect" | null>
   >({});
   const [roomReplyMenuOpen, setRoomReplyMenuOpen] = useState(false);
   const [roomSendBusyByRoomId, setRoomSendBusyByRoomId] = useState<Record<string, boolean>>({});
@@ -1085,13 +1123,32 @@ export function BotWorkspace({
   const storeHostMode = useConnectionStore((s) => s.hostMode);
   const bootHold = snapshotHostMode === "boot-hold" || storeHostMode === "boot-hold";
   const [liveComputerOpen, setLiveComputerOpen] = useState(false);
+  const draftEpoch = useComposerDraftAuthEpoch();
+  const authLocked = useConnectionStore(draftsLocked);
+  const botSendLocked = authLocked || storeHostMode !== "normal" || snapshotHostMode !== "normal";
+  const disconnected = useSyncExternalStore(
+    subscribeBotConnectivity,
+    isClientDisconnected,
+    isClientDisconnected,
+  );
+  const [promptEpoch, setPromptEpoch] = useState(draftEpoch);
+  const promptLocked = authLocked || promptEpoch !== draftEpoch;
   const [runPromptByBotId, setRunPromptByBotId] = useState<Record<string, string>>({});
+  const [pendingStarter, setPendingStarter] = useState<string | null>(null);
+  const [starterUndo, setStarterUndo] = useState<{ before: string; after: string } | null>(null);
+  const composingPrompt = useRef(false);
   const [runPromptCaret, setRunPromptCaret] = useState(0);
   const [slashDismissedAt, setSlashDismissedAt] = useState<number | null>(null);
   const [slashActive, setSlashActive] = useState(0);
   const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
   const [mentionActive, setMentionActive] = useState(0);
-  const [botCatalogSkills, setBotCatalogSkills] = useState<BotSlashEntry[]>([]);
+  const [botPinnedSkillsState, setBotPinnedSkillsState] = useState<BotPinnedSkillsState>({
+    kind: "idle",
+    botId: null,
+  });
+  const activeBotIdRef = useRef<string | null>(null);
+  const botSkillsSeqRef = useRef(0);
+  const botSkillsAbortRef = useRef<AbortController | null>(null);
   const [localCommandView, setLocalCommandView] = useState<{
     readonly kind: "status" | "skills";
     readonly botId: string;
@@ -1166,13 +1223,13 @@ export function BotWorkspace({
     [orderedBots, effectiveBotId],
   );
   const activeBotId = activeBot?.botId ?? null;
-  const runPrompt = activeBotId ? (runPromptByBotId[activeBotId] ?? "") : "";
+  const runPrompt = activeBotId && !promptLocked ? (runPromptByBotId[activeBotId] ?? "") : "";
   const setRunPrompt = useCallback(
     (value: string) => {
-      if (!activeBotId) return;
+      if (!activeBotId || !canEditBotPrompt(draftEpoch)) return;
       setRunPromptByBotId((prev) => ({ ...prev, [activeBotId]: value }));
     },
-    [activeBotId],
+    [activeBotId, draftEpoch],
   );
 
   const effectiveRoomId = controlledRoomId ?? internalSelectedRoomId;
@@ -1181,14 +1238,56 @@ export function BotWorkspace({
     [rooms, effectiveRoomId],
   );
 
+  const scope = activeRoom?.roomSendScope;
+  const roomOutbox = useRoomOutbox({
+    activeRoomScope: promptLocked ? undefined : scope,
+    hasCustomSend: Boolean(onSendRoomMessage),
+    hasRefreshRoom: Boolean(onRefreshRoom),
+    onRestored: (restoredScope, pending, attachments) => {
+      setRoomPromptByRoomId((prev) => ({ ...prev, [restoredScope]: pending.content }));
+      setRoomAttachmentsByRoomId((prev) => {
+        const nextMap = { ...prev, [restoredScope]: attachments };
+        roomAttachmentsRef.current = nextMap;
+        return nextMap;
+      });
+      setRoomReplyTargetByRoomId((prev) => ({
+        ...prev,
+        [restoredScope]: pending.replyTarget ?? null,
+      }));
+    },
+    onClearError: (draftKey) => {
+      setRoomSendErrorByRoomId((prev) => ({ ...prev, [draftKey]: null }));
+    },
+  });
+
   const selectedView: "bot" | "room" | "empty" = activeRoom ? "room" : activeBot ? "bot" : "empty";
+  useLayoutEffect(() => {
+    if (promptEpoch !== draftEpoch) {
+      setPromptEpoch(draftEpoch);
+      setRunPromptByBotId({});
+    }
+    setStarterUndo(null);
+  }, [activeBotId, selectedView, draftEpoch, promptEpoch]);
+
+  useLayoutEffect(() => {
+    setPendingStarter(null);
+    composingPrompt.current = false;
+    setRoomReplyMenuOpen(false);
+    setRoomDragging(false);
+  }, [activeBotId, selectedView, promptLocked]);
 
   const activeBotPackCopy = useMemo(
     () => (activeBot ? resolveLocalizedPackCopy(activeBot, lang) : null),
     [activeBot, lang],
   );
 
-  const runPromptInputDisabled = estopActive || runBusy;
+  const runPromptInputDisabled = promptLocked || estopActive || runBusy;
+  const directSendDisabled =
+    botSendLocked ||
+    disconnected ||
+    estopActive ||
+    runBusy ||
+    Boolean(controlledBotId && controlledBotId !== activeBotId);
 
   useEffect(() => {
     void focusBotTrigger;
@@ -1552,25 +1651,27 @@ export function BotWorkspace({
     setRoutinesDisclosureOpen(false);
   };
 
+  const botsById = useMemo(
+    () => new Map(orderedBots.map((bot) => [bot.botId, bot])),
+    [orderedBots],
+  );
   const activeRoomMembers = useMemo(() => {
-    if (!activeRoom) return [];
-    const botMap = new Map(orderedBots.map((b) => [b.botId, b]));
-    if (Array.isArray(activeRoom.members) && activeRoom.members.length > 0) {
-      return activeRoom.members
-        .filter((memberId) => {
-          const bot = botMap.get(memberId);
-          return bot !== undefined && bot.status !== "paused";
-        })
-        .map((memberId) => ({
-          botId: memberId,
-          name: botMap.get(memberId)?.name ?? memberId,
-        }));
-    }
-    return orderedBots
-      .filter((b) => b.status !== "paused")
-      .slice(0, Math.max(0, activeRoom.memberCount))
-      .map((b) => ({ botId: b.botId, name: b.name }));
-  }, [activeRoom, orderedBots]);
+    return (activeRoom?.members ?? []).flatMap((id) => {
+      const bot = botsById.get(id);
+      return bot && bot.status !== "paused" ? [{ botId: id, name: bot.name }] : [];
+    });
+  }, [activeRoom?.members, botsById]);
+  const roomAudience = useMemo(
+    () => activeRoom?.members?.map((id) => botsById.get(id)?.name ?? id).join(", "),
+    [activeRoom?.members, botsById],
+  );
+  const roomTarget = useRef({ activeRoom, activeRoomMembers, estopActive, botSendLocked });
+  useLayoutEffect(() => {
+    roomTarget.current = { activeRoom, activeRoomMembers, estopActive, botSendLocked };
+    return () => {
+      roomTarget.current.activeRoom = null;
+    };
+  }, [activeRoom, activeRoomMembers, estopActive, botSendLocked]);
 
   const handleRoomReplyToBot = (roomId: string, botId: string) => {
     setRoomReplyTargetByRoomId((prev) => ({
@@ -1591,9 +1692,10 @@ export function BotWorkspace({
   };
 
   const handleAttachRoomFiles = async (roomId: string, files: File[]) => {
-    if (files.length === 0) return;
+    if (files.length === 0 || !canEditBotPrompt(draftEpoch)) return;
     const existing = roomAttachmentsRef.current[roomId] ?? [];
     const { attachments, tooLarge, issues } = await filesToAttachments(files, existing);
+    if (draftEpoch !== getComposerDraftAuthEpoch()) return;
     if (attachments.length > 0) {
       setRoomAttachmentsByRoomId((prev) => {
         const nextList = [...(prev[roomId] ?? []), ...attachments];
@@ -1632,6 +1734,7 @@ export function BotWorkspace({
   };
 
   const handleRoomPaste = (roomId: string, event: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (estopActive || roomOutbox.isSendingSync(roomId) || roomOutbox.hasPending(roomId)) return;
     const files = Array.from(event.clipboardData.files);
     if (files.length === 0) return;
     event.preventDefault();
@@ -1641,7 +1744,7 @@ export function BotWorkspace({
   const handleRoomDrop = (roomId: string, event: DragEvent<HTMLFormElement>) => {
     event.preventDefault();
     setRoomDragging(false);
-    if (estopActive || roomSendBusyByRoomId[roomId]) return;
+    if (estopActive || roomOutbox.isSendingSync(roomId) || roomOutbox.hasPending(roomId)) return;
     const files = Array.from(event.dataTransfer.files);
     if (files.length === 0) return;
     void handleAttachRoomFiles(roomId, files);
@@ -1651,60 +1754,116 @@ export function BotWorkspace({
     room: BotRoomSummary,
     action: PostBotRoomMessagePayload["sendMode"] | "resume" = "steer",
   ) => {
-    const resume = action === "resume";
-    if (roomComposerMode(room) !== (resume ? "resume" : "send")) return;
-    const roomId = room.roomId;
-    const rawText = roomPromptByRoomId[roomId] ?? "";
-    const trimmed = rawText.trim();
-    const currentAttachments = roomAttachmentsRef.current[roomId] ?? [];
     if (
-      (trimmed.length === 0 && currentAttachments.length === 0) ||
-      estopActive ||
-      roomSendBusyByRoomId[roomId]
+      roomOutbox.restoring ||
+      botSendLocked ||
+      !canEditBotPrompt(draftEpoch) ||
+      (!room.roomSendScope && !onSendRoomMessage)
+    )
+      return;
+    const draftKey = room.roomSendScope ?? room.roomId;
+    const pending = roomOutbox.getPending(draftKey);
+    if (pending && pending.deliveryState !== "retryable") return;
+    const retry = pending?.payload;
+    const resume = retry ? retry.resume === true : action === "resume";
+    const mode = roomComposerMode(room);
+    if (
+      mode === "blocked" ||
+      (!retry && mode === "resume" && !resume) ||
+      (!retry && resume && mode !== "resume")
     ) {
       return;
     }
-    const rawReplyTarget = roomReplyTargetByRoomId[roomId] ?? null;
-    const reconciledReplyTarget = reconcileRoomReplyTarget(rawReplyTarget, activeRoomMembers);
-    if (rawReplyTarget !== null && reconciledReplyTarget === null) {
-      setRoomReplyTargetByRoomId((prev) => ({ ...prev, [roomId]: null }));
+    const rawText = roomPromptByRoomId[draftKey] ?? "";
+    const trimmed = rawText.trim();
+    const currentAttachments = roomAttachmentsRef.current[draftKey] ?? [];
+    if (
+      (!retry && trimmed.length === 0 && currentAttachments.length === 0) ||
+      estopActive ||
+      roomOutbox.isSendingSync(draftKey)
+    ) {
+      return;
     }
-    const replyTarget = reconciledReplyTarget ?? undefined;
-    const inputAttachments =
-      currentAttachments.length > 0 ? toInputAttachments(currentAttachments) : undefined;
-    setRoomSendBusyByRoomId((prev) => ({ ...prev, [roomId]: true }));
-    setRoomSendErrorByRoomId((prev) => ({ ...prev, [roomId]: null }));
+    const rawReplyTarget = roomReplyTargetByRoomId[draftKey] ?? null;
+    if (rawReplyTarget === "reselect") return;
+    const replyTarget = retry ? retry.replyTarget : (rawReplyTarget ?? undefined);
+    if (replyTarget && !reconcileRoomReplyTarget(replyTarget, activeRoomMembers)) return;
+    const payload: PostBotRoomMessagePayload = retry ?? {
+      clientMessageId: roomRequestId(),
+      ...(room.roomSendScope ? { roomSendScope: room.roomSendScope } : {}),
+      content: trimmed,
+      sendMode: action === "resume" ? "steer" : action,
+      ...(resume ? { resume: true } : {}),
+      ...(action !== "steer" ? { turnSeq: room.turnSeq } : {}),
+      ...(replyTarget ? { replyTarget } : {}),
+      ...(currentAttachments.length > 0
+        ? { attachments: toInputAttachments(currentAttachments) }
+        : {}),
+    };
+    const ticket = roomOutbox.beginSend(draftKey, payload.clientMessageId);
+    if (!ticket) return;
+    setRoomSendBusyByRoomId((prev) => ({ ...prev, [draftKey]: true }));
+    setRoomSendErrorByRoomId((prev) => ({ ...prev, [draftKey]: null }));
     setRoomReplyMenuOpen(false);
+    let settled = false;
     try {
       const send = onSendRoomMessage ?? postBotRoomMessage;
-      const result = await send(roomId, {
-        content: trimmed,
-        sendMode: resume ? "steer" : action,
-        ...(resume ? { resume: true } : {}),
-        ...(action !== "steer" ? { turnSeq: room.turnSeq } : {}),
-        ...(replyTarget ? { replyTarget } : {}),
-        ...(inputAttachments ? { attachments: inputAttachments } : {}),
-      });
+      await roomOutbox.persistBeforeSend(ticket, payload, Boolean(retry));
+      const current = roomTarget.current;
+      const live = current.activeRoom;
+      const connection = useConnectionStore.getState();
+      if (
+        !live ||
+        live.roomId !== room.roomId ||
+        live.roomSendScope !== room.roomSendScope ||
+        roomComposerMode(live) === "blocked" ||
+        current.estopActive ||
+        current.botSendLocked ||
+        draftEpoch !== getComposerDraftAuthEpoch() ||
+        draftsLocked(connection) ||
+        connection.hostMode !== "normal" ||
+        (replyTarget && !reconcileRoomReplyTarget(replyTarget, current.activeRoomMembers))
+      ) {
+        if (!retry) {
+          roomOutbox.completeSend(ticket);
+          settled = true;
+        }
+        return;
+      }
+      const result: PostBotRoomMessageResult = isClientDisconnected()
+        ? { ok: false, error: offlineActionErrorMessage() }
+        : await send(room.roomId, payload);
       if (!result.ok) {
+        settled = true;
+        roomOutbox.failSend(ticket, payload, result);
+        if (draftEpoch !== getComposerDraftAuthEpoch()) return;
         if (
           replyTarget?.mode === "bot" &&
           (result.code === "invalid_reply_target" ||
             result.error.toLowerCase().includes("invalid_reply_target"))
         ) {
-          setRoomReplyTargetByRoomId((prev) => ({ ...prev, [roomId]: null }));
+          setRoomReplyTargetByRoomId((prev) => ({ ...prev, [draftKey]: "reselect" }));
         }
-        if (resume && result.statusCode === 409) onRefreshRoom?.(roomId);
-        setRoomSendErrorByRoomId((prev) => ({ ...prev, [roomId]: result.error }));
+        if (result.statusCode === 409 || result.statusCode === 401 || result.statusCode === 403) {
+          onRefreshRoom?.(room.roomId);
+        }
+        setRoomSendErrorByRoomId((prev) => ({ ...prev, [draftKey]: result.error }));
         toast.error(result.error);
         return;
       }
+      settled = true;
+      roomOutbox.completeSend(ticket);
+      if (draftEpoch !== getComposerDraftAuthEpoch()) return;
       if (result.queued) toast.success("대기열에 추가했어요.");
-      else if (action === "stop_and_send" && result.message)
+      else if (payload.sendMode === "stop_and_send" && result.message)
         toast.success("이전 답변을 중단하고 새 요청을 보냈어요.");
-      setRoomPromptByRoomId((prev) => ({ ...prev, [roomId]: "" }));
-      if (currentAttachments.length > 0) {
+      setRoomPromptByRoomId((prev) => ({ ...prev, [draftKey]: "" }));
+      if (
+        currentAttachments.length > 0 ||
+        (payload.attachments && payload.attachments.length > 0)
+      ) {
         setRoomAttachmentsByRoomId((prev) => {
-          const nextMap = { ...prev, [roomId]: [] };
+          const nextMap = { ...prev, [draftKey]: [] };
           roomAttachmentsRef.current = nextMap;
           return nextMap;
         });
@@ -1712,15 +1871,53 @@ export function BotWorkspace({
       if (result.message) {
         const sentMessage = result.message;
         setOptimisticMessagesByRoomId((prev) => {
-          const existing = prev[roomId] ?? [];
+          const existing = prev[draftKey] ?? [];
           const nextMerged = mergeRoomMessages(existing, [sentMessage]);
-          return { ...prev, [roomId]: nextMerged };
+          return { ...prev, [draftKey]: nextMerged };
         });
       }
-      onRefreshRoom?.(roomId);
+      onRefreshRoom?.(room.roomId);
       onRefreshWorkspace?.();
     } finally {
-      setRoomSendBusyByRoomId((prev) => ({ ...prev, [roomId]: false }));
+      if (!settled) roomOutbox.abortSendAttempt(ticket);
+      setRoomSendBusyByRoomId((prev) => ({ ...prev, [draftKey]: false }));
+    }
+  };
+
+  const handleRecheckBlockedRoomDelivery = async (
+    room: BotRoomSummary,
+    pending: PendingRoomRetry,
+  ) => {
+    const draftKey = room.roomSendScope ?? room.roomId;
+    onRefreshRoom?.(room.roomId);
+    if (!onRecheckRoomDelivery) return;
+    const outcome = await roomOutbox.recheckBlockedDelivery(
+      draftKey,
+      pending.payload.clientMessageId,
+      (requestId) => onRecheckRoomDelivery(room.roomId, requestId),
+    );
+    if (!outcome) return;
+    if (outcome.status === "accepted") {
+      setRoomPromptByRoomId((prev) => ({ ...prev, [draftKey]: "" }));
+      setRoomAttachmentsByRoomId((prev) => {
+        const nextMap = { ...prev, [draftKey]: [] };
+        roomAttachmentsRef.current = nextMap;
+        return nextMap;
+      });
+      onRefreshRoom?.(room.roomId);
+      onRefreshWorkspace?.();
+      return;
+    }
+    if (
+      (outcome.status === "unknown" ||
+        outcome.status === "reserved" ||
+        outcome.status === "lookup_failed") &&
+      outcome.statusMessage
+    ) {
+      setRoomSendErrorByRoomId((prev) => ({
+        ...prev,
+        [draftKey]: outcome.statusMessage ?? prev[draftKey] ?? null,
+      }));
     }
   };
 
@@ -1740,6 +1937,7 @@ export function BotWorkspace({
     }
   };
 
+  const cardDraftEpochs = useRef<Record<string, number>>({});
   const commitRoomCardMutation = useCommitRoomCardMutation({
     commitFn: (roomId, cardId, payload) =>
       onCommitRoomCard
@@ -1800,6 +1998,7 @@ export function BotWorkspace({
       }
 
       if (resolvedAction === "continue_with_bot") {
+        if (cardDraftEpochs.current[card.cardId] !== getComposerDraftAuthEpoch()) return;
         const paramBotId =
           typeof payload.params?.botId === "string" ? payload.params.botId.trim() : "";
         const targetBotId = result.prefill?.botId?.trim() || paramBotId || card.botId?.trim() || "";
@@ -1961,6 +2160,7 @@ export function BotWorkspace({
       onRefreshWorkspace?.();
     },
     onReleased: (cardId) => {
+      delete cardDraftEpochs.current[cardId];
       setCommittingCardById((prev) => {
         const next = { ...prev };
         delete next[cardId];
@@ -1983,7 +2183,9 @@ export function BotWorkspace({
       delete next[card.cardId];
       return next;
     });
-    if (!commitRoomCardMutation.commit({ roomId: room.roomId, card, payload })) {
+    if (commitRoomCardMutation.commit({ roomId: room.roomId, card, payload })) {
+      cardDraftEpochs.current[card.cardId] = draftEpoch;
+    } else {
       setCommittingCardById((prev) => {
         const next = { ...prev };
         delete next[card.cardId];
@@ -1998,60 +2200,75 @@ export function BotWorkspace({
       ? liveComputerFrame.arbiterOwner
       : (activeComputerMeta?.owner ?? "none");
 
-  useEffect(() => {
-    if (selectedView !== "bot" || !activeBotId) {
-      setBotCatalogSkills([]);
+  activeBotIdRef.current = selectedView === "bot" ? (activeBotId ?? null) : null;
+
+  const refreshBotSkills = useCallback(async (targetBotId: string) => {
+    if (!targetBotId || activeBotIdRef.current !== targetBotId) {
       return;
     }
+    const seq = ++botSkillsSeqRef.current;
+    botSkillsAbortRef.current?.abort();
     const controller = new AbortController();
-    fetch(`${serverOrigin}/api/bots/${encodeURIComponent(activeBotId)}/skills`, {
-      credentials: "include",
-      signal: controller.signal,
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then(
-        (
-          payload: {
-            skills?: Array<{
-              skillId?: string;
-              name?: string;
-              description?: string;
-              argumentHint?: string;
-            }>;
-          } | null,
-        ) => {
-          if (controller.signal.aborted) return;
-          const rows = Array.isArray(payload?.skills) ? payload.skills : [];
-          setBotCatalogSkills(
-            rows
-              .filter(
-                (
-                  r,
-                ): r is {
-                  name: string;
-                  skillId?: string;
-                  description?: string;
-                  argumentHint?: string;
-                } => typeof r?.name === "string" && r.name.trim().length > 0,
-              )
-              .map((r) => ({
-                name: r.name.trim(),
-                description: typeof r.description === "string" ? r.description : "",
-                argumentHint: typeof r.argumentHint === "string" ? r.argumentHint : undefined,
-                kind: "skill" as const,
-              })),
-          );
-        },
-      )
-      .catch(() => {
-        if (!controller.signal.aborted) {
-          setBotCatalogSkills([]);
-        }
+    botSkillsAbortRef.current = controller;
+    setBotPinnedSkillsState((prev) =>
+      prev.botId === targetBotId && prev.kind === "ready"
+        ? prev
+        : { kind: "loading", botId: targetBotId },
+    );
+    const result = await fetchBotPinnedSkills(targetBotId, controller.signal);
+    if (
+      controller.signal.aborted ||
+      activeBotIdRef.current !== targetBotId ||
+      botSkillsSeqRef.current !== seq
+    ) {
+      return;
+    }
+    if (result.kind === "ready") {
+      setBotPinnedSkillsState({
+        kind: "ready",
+        botId: targetBotId,
+        skills: result.skills,
       });
-    return () => {
-      controller.abort();
+    } else {
+      setBotPinnedSkillsState({
+        kind: "error",
+        botId: targetBotId,
+        status: result.status,
+        code: result.code,
+        message: result.message,
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (selectedView !== "bot" || !activeBotId) {
+      botSkillsSeqRef.current += 1;
+      botSkillsAbortRef.current?.abort();
+      botSkillsAbortRef.current = null;
+      setBotPinnedSkillsState({ kind: "idle", botId: null });
+      return;
+    }
+    void refreshBotSkills(activeBotId);
+    const handleFocusSync = () => {
+      if (activeBotIdRef.current === activeBotId) {
+        void refreshBotSkills(activeBotId);
+      }
     };
-  }, [selectedView, activeBotId]);
+    const handleVisibilitySync = () => {
+      if (document.visibilityState === "visible" && activeBotIdRef.current === activeBotId) {
+        void refreshBotSkills(activeBotId);
+      }
+    };
+    window.addEventListener("focus", handleFocusSync);
+    document.addEventListener("visibilitychange", handleVisibilitySync);
+    return () => {
+      window.removeEventListener("focus", handleFocusSync);
+      document.removeEventListener("visibilitychange", handleVisibilitySync);
+      botSkillsSeqRef.current += 1;
+      botSkillsAbortRef.current?.abort();
+      botSkillsAbortRef.current = null;
+    };
+  }, [selectedView, activeBotId, refreshBotSkills]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -2082,28 +2299,41 @@ export function BotWorkspace({
 
   const availableBotSkills = useMemo<BotSlashEntry[]>(() => {
     const skillMap = new Map<string, BotSlashEntry>();
-    for (const skill of activeBot?.skills ?? []) {
-      const name = (skill.name || skill.skillId).trim();
-      if (!name) continue;
-      skillMap.set(name, {
-        name,
-        description: skill.description ?? "",
-        argumentHint: skill.argumentHint,
-        kind: "skill",
-      });
-    }
-    for (const skill of botCatalogSkills) {
-      if (!skillMap.has(skill.name)) {
-        skillMap.set(skill.name, skill);
+    const stateMatchesBot = activeBotId !== null && botPinnedSkillsState.botId === activeBotId;
+    if (stateMatchesBot && botPinnedSkillsState.kind === "ready") {
+      for (const skill of botPinnedSkillsState.skills) {
+        const name = (skill.name || skill.skillId).trim();
+        if (!name) continue;
+        skillMap.set(name, {
+          name,
+          description: skill.description,
+          argumentHint: skill.argumentHint,
+          kind: "skill",
+          pinned: true,
+          version: skill.version,
+          origin: skill.origin,
+        });
+      }
+    } else if (!stateMatchesBot || botPinnedSkillsState.kind === "loading") {
+      for (const skill of activeBot?.skills ?? []) {
+        const name = (skill.name || skill.skillId).trim();
+        if (!name) continue;
+        skillMap.set(name, {
+          name,
+          description: skill.description ?? "",
+          argumentHint: skill.argumentHint,
+          kind: "skill",
+          pinned: true,
+        });
       }
     }
     for (const skill of BOT_BUILTIN_SKILLS) {
       if (!skillMap.has(skill.name)) {
-        skillMap.set(skill.name, skill);
+        skillMap.set(skill.name, { ...skill, pinned: false });
       }
     }
     return [...skillMap.values()];
-  }, [activeBot?.skills, botCatalogSkills]);
+  }, [activeBotId, activeBot?.skills, botPinnedSkillsState]);
 
   const slashSuggestions: Suggestion[] = useMemo(() => {
     if (!slashTrigger) return [];
@@ -2319,7 +2549,14 @@ export function BotWorkspace({
   }, [botFeedVersion, scrollBotChatToBottom]);
 
   const submitDirectRun = useCallback(() => {
-    if (!activeBot || estopActive || runBusy) {
+    if (
+      !activeBot ||
+      directSendDisabled ||
+      composingPrompt.current ||
+      !canEditBotPrompt(draftEpoch) ||
+      useConnectionStore.getState().hostMode !== "normal" ||
+      isClientDisconnected()
+    ) {
       return;
     }
     const trimmed = runPrompt.trim();
@@ -2357,10 +2594,14 @@ export function BotWorkspace({
     requestAnimationFrame(scrollBotChatToBottom);
     const submittedBotId = activeBot.botId;
     const submittedDraft = runPrompt;
-    setRunPromptByBotId((prev) => ({ ...prev, [submittedBotId]: "" }));
-    setRunPromptCaret(0);
-    setSlashDismissedAt(null);
+    clearRunPromptInput();
     const restoreSubmittedDraft = () => {
+      if (
+        draftEpoch !== getComposerDraftAuthEpoch() ||
+        useConnectionStore.getState().auth === "unauthorized"
+      ) {
+        return;
+      }
       setRunPromptByBotId((prev) =>
         prev[submittedBotId] ? prev : { ...prev, [submittedBotId]: submittedDraft },
       );
@@ -2383,10 +2624,10 @@ export function BotWorkspace({
   }, [
     activeBot,
     clearRunPromptInput,
-    estopActive,
+    directSendDisabled,
+    draftEpoch,
     onRunBot,
     onToggleBotState,
-    runBusy,
     runPrompt,
     scrollBotChatToBottom,
   ]);
@@ -2462,12 +2703,20 @@ export function BotWorkspace({
     }
   };
 
-  const handlePickStarterPrompt = (starter: string) => {
-    if (runPromptInputDisabled) return;
-    setRunPrompt(starter);
-    setRunPromptCaret(starter.length);
+  const applyBotStarter = (starter: string, mode: "fill" | "append" | "replace") => {
+    if (runPromptInputDisabled || composingPrompt.current || !canEditBotPrompt(draftEpoch)) return;
+    const after = applySuggestionDraftText(runPrompt, starter, mode);
+    setStarterUndo(runPrompt ? { before: runPrompt, after } : null);
+    setRunPrompt(after);
+    setRunPromptCaret(after.length);
     setSlashDismissedAt(null);
-    schedulePromptSelection(starter, starter.length);
+    schedulePromptSelection(after, after.length);
+  };
+
+  const handlePickStarterPrompt = (starter: string) => {
+    if (runPromptInputDisabled || composingPrompt.current || runPrompt === starter) return;
+    if (runPrompt) setPendingStarter(starter);
+    else applyBotStarter(starter, "fill");
   };
 
   const handleDirectRunSubmit = (event: FormEvent) => {
@@ -2998,7 +3247,7 @@ export function BotWorkspace({
                             data-testid={`bot-chat-msg-${msg.messageId}`}
                             data-message-role="user"
                             data-message-owner={speaker.ownerId}
-                            className="ds-card-enter flex flex-col items-end gap-0.5 text-xs"
+                            className="ds-card-enter flex flex-col items-end gap-[var(--s0_5u)] text-xs"
                             onContextMenu={(event) => {
                               event.preventDefault();
                               setMsgContextMenu({
@@ -3010,7 +3259,7 @@ export function BotWorkspace({
                               });
                             }}
                           >
-                            <div className="flex items-center gap-1.5 px-1 text-[10px] text-muted-foreground">
+                            <div className="flex items-center gap-[var(--s1_5u)] px-[var(--s1u)] t-3xs text-muted-foreground">
                               <span data-testid={`bot-chat-msg-speaker-${msg.messageId}`}>
                                 {speaker.label}
                               </span>
@@ -3065,7 +3314,7 @@ export function BotWorkspace({
                             data-message-phase={phaseMeta.phase}
                             data-message-final={phaseMeta.isFinal ? "true" : "false"}
                             data-coding-run-complete="false"
-                            className="flex items-start gap-2 text-xs"
+                            className="flex items-start gap-[var(--s2u)] text-xs"
                             onContextMenu={(event) => {
                               event.preventDefault();
                               setMsgContextMenu({
@@ -3079,13 +3328,13 @@ export function BotWorkspace({
                           >
                             <div
                               data-ctx-open={isCtxOpen ? "" : undefined}
-                              className="min-w-0 flex-1 space-y-1.5 rounded-[12px] border border-dashed border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3.5 py-2"
+                              className="min-w-0 flex-1 space-y-[var(--s1_5u)] rounded-[var(--r-lg)] border border-dashed border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-[var(--s3_5u)] py-[var(--s2u)]"
                             >
-                              <div className="flex items-center justify-between gap-2">
-                                <div className="flex items-center gap-2">
+                              <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)]">
+                                <div className="flex items-center gap-[var(--s2u)]">
                                   <span
                                     data-testid={`bot-chat-msg-speaker-${msg.messageId}`}
-                                    className="text-[11px] font-semibold text-muted-foreground"
+                                    className="t-2xs font-semibold text-muted-foreground"
                                   >
                                     {speaker.label}
                                   </span>
@@ -3093,7 +3342,7 @@ export function BotWorkspace({
                                     <time
                                       dateTime={timestampIso}
                                       data-testid={`bot-chat-msg-time-${msg.messageId}`}
-                                      className="font-mono text-[10px] text-muted-foreground tabular-nums"
+                                      className="font-mono t-3xs text-muted-foreground tabular-nums"
                                     >
                                       {timestampLabel}
                                     </time>
@@ -3105,13 +3354,13 @@ export function BotWorkspace({
                                   </ToneBadge>
                                 ) : null}
                               </div>
-                              <div className="text-[12.5px] leading-relaxed text-foreground">
+                              <div className="text-xs leading-relaxed text-foreground">
                                 <Markdown>{cleanContent}</Markdown>
                               </div>
                               {phaseMeta.phase === "failed" && msg.reasonCode ? (
                                 <p
                                   data-testid={`bot-chat-msg-reason-${msg.messageId}`}
-                                  className="font-mono text-[10.5px] text-muted-foreground"
+                                  className="font-mono t-3xs text-muted-foreground"
                                 >
                                   사유: {msg.reasonCode}
                                 </p>
@@ -3159,11 +3408,11 @@ export function BotWorkspace({
                             data-ctx-open={isCtxOpen ? "" : undefined}
                             className="min-w-0 flex-1 space-y-1.5 rounded-[14px] rounded-tl-[4px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5"
                           >
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)]">
+                              <div className="flex items-center gap-[var(--s2u)]">
                                 <span
                                   data-testid={`bot-chat-msg-speaker-${msg.messageId}`}
-                                  className="text-[11px] font-semibold text-muted-foreground"
+                                  className="t-2xs font-semibold text-muted-foreground"
                                 >
                                   {speaker.label}
                                 </span>
@@ -3171,7 +3420,7 @@ export function BotWorkspace({
                                   <time
                                     dateTime={timestampIso}
                                     data-testid={`bot-chat-msg-time-${msg.messageId}`}
-                                    className="font-mono text-[10px] text-muted-foreground tabular-nums"
+                                    className="font-mono t-3xs text-muted-foreground tabular-nums"
                                   >
                                     {timestampLabel}
                                   </time>
@@ -3189,7 +3438,7 @@ export function BotWorkspace({
                             {phaseMeta.phase === "done" && msg.linkedRunId ? (
                               <p
                                 data-testid={`bot-chat-coding-non-promotion-${msg.messageId}`}
-                                className="text-[10.5px] text-muted-foreground"
+                                className="t-3xs text-muted-foreground"
                               >
                                 대화 응답 완료 · 코딩 실행({msg.linkedRunId.slice(0, 12)}) 완료는
                                 run.done 기준 별도 확인
@@ -3198,7 +3447,7 @@ export function BotWorkspace({
                             {phaseMeta.phase === "failed" && msg.reasonCode ? (
                               <p
                                 data-testid={`bot-chat-msg-reason-${msg.messageId}`}
-                                className="font-mono text-[10.5px] text-muted-foreground"
+                                className="font-mono t-3xs text-muted-foreground"
                               >
                                 사유: {msg.reasonCode}
                               </p>
@@ -3405,7 +3654,9 @@ export function BotWorkspace({
             >
               <div className="flex items-center justify-between gap-2 px-3.5 pt-3 pb-2">
                 <div className="flex items-center gap-2">
-                  <p className="text-xs font-semibold text-foreground">메시지</p>
+                  <p className="min-w-0 break-all text-xs font-semibold text-foreground">
+                    {t("bots.workspace.toBot", { name: activeBot.name })}
+                  </p>
                   <button
                     type="button"
                     data-testid="bot-run-slash-trigger-btn"
@@ -3440,6 +3691,42 @@ export function BotWorkspace({
                   </ToneBadge>
                 ) : null}
               </div>
+              {pendingStarter && !promptLocked && (
+                <StarterOverwriteDialog
+                  open
+                  lang={lang}
+                  copy={getStarterCopy(lang)}
+                  hasText={runPrompt.length > 0}
+                  existingText={runPrompt}
+                  attachmentCount={0}
+                  onOpenChange={(open) => {
+                    if (!open) setPendingStarter(null);
+                  }}
+                  onAppend={() => applyBotStarter(pendingStarter, "append")}
+                  onReplace={() => applyBotStarter(pendingStarter, "replace")}
+                  onKeep={() => setPendingStarter(null)}
+                  onCloseAutoFocus={(event) => {
+                    event.preventDefault();
+                    runPromptRef.current?.focus();
+                  }}
+                />
+              )}
+              {starterUndo && runPrompt === starterUndo.after && (
+                <button
+                  type="button"
+                  className="min-h-11 self-start px-3 text-xs text-foreground"
+                  disabled={runPromptInputDisabled}
+                  onClick={() => {
+                    if (composingPrompt.current) return;
+                    setRunPrompt(starterUndo.before);
+                    setRunPromptCaret(starterUndo.before.length);
+                    schedulePromptSelection(starterUndo.before, starterUndo.before.length);
+                    setStarterUndo(null);
+                  }}
+                >
+                  {getStarterCopy(lang).undoReplace}
+                </button>
+              )}
               {botMessages.length === 0 &&
               botRuns.length === 0 &&
               activeBotPackCopy &&
@@ -3516,7 +3803,14 @@ export function BotWorkspace({
                     }
                     rows={4}
                     value={runPrompt}
+                    onCompositionStart={() => {
+                      composingPrompt.current = true;
+                    }}
+                    onCompositionEnd={() => {
+                      composingPrompt.current = false;
+                    }}
                     onChange={(event) => {
+                      setStarterUndo(null);
                       if (selectionRafRef.current !== null) {
                         cancelAnimationFrame(selectionRafRef.current);
                         selectionRafRef.current = null;
@@ -3564,8 +3858,7 @@ export function BotWorkspace({
                     type="submit"
                     data-testid="bot-run-submit-btn"
                     disabled={
-                      estopActive ||
-                      runBusy ||
+                      directSendDisabled ||
                       !runPrompt.trim() ||
                       (activeBot.status === "paused" && !isPausedAllowedLocalCommand(runPrompt))
                     }
@@ -3608,21 +3901,48 @@ export function BotWorkspace({
             {localCommandView?.botId === activeBot.botId && localCommandView.kind === "skills" ? (
               <div
                 data-testid="bot-skills-panel"
-                className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3 text-xs"
+                className="flex flex-col gap-(--s2u) rounded-md border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-(--s3u) text-xs"
               >
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center justify-between gap-(--s2u)">
                   <span className="font-semibold text-foreground">
                     사용 가능한 스킬 ({availableBotSkills.length})
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setLocalCommandView(null)}
-                    className={AF_BTN_SECONDARY}
-                  >
-                    닫기
-                  </button>
+                  <div className="flex items-center gap-(--s2u)">
+                    <button
+                      type="button"
+                      onClick={() => void refreshBotSkills(activeBot.botId)}
+                      className={AF_BTN_SECONDARY}
+                    >
+                      새로고침
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLocalCommandView(null)}
+                      className={AF_BTN_SECONDARY}
+                    >
+                      닫기
+                    </button>
+                  </div>
                 </div>
-                <ul className="flex flex-col gap-1.5">
+                <p className="text-3xs text-muted-foreground">
+                  명시적 고정 스킬과 자동 추천 스킬을 구분합니다. 카탈로그 표시만으로 비승인 스킬은
+                  실행되지 않습니다.
+                </p>
+                {botPinnedSkillsState.botId === activeBot.botId &&
+                botPinnedSkillsState.kind === "error" ? (
+                  <div
+                    role="alert"
+                    data-testid="bot-skills-panel-error"
+                    className="rounded-sm border border-[var(--failed)]/40 bg-[var(--failed)]/10 px-(--s3u) py-(--s2u) text-3xs text-[var(--failed)]"
+                  >
+                    고정 스킬 조회 오류 (
+                    {botPinnedSkillsState.status > 0
+                      ? `HTTP ${botPinnedSkillsState.status} · `
+                      : ""}
+                    {botPinnedSkillsState.code}): {botPinnedSkillsState.message}
+                  </div>
+                ) : null}
+                <ul className="flex flex-col gap-(--s2u)">
                   {availableBotSkills.map((skill) => {
                     const insertPrefix = skill.name.startsWith("skill:")
                       ? `/${skill.name} `
@@ -3630,14 +3950,31 @@ export function BotWorkspace({
                     return (
                       <li
                         key={skill.name}
-                        className="flex items-center justify-between gap-2 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1.5"
+                        className="flex items-center justify-between gap-(--s2u) rounded-md border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-(--s3u) py-(--s2u)"
                       >
                         <div className="min-w-0 flex-1">
-                          <div className="font-mono text-[11.5px] font-semibold text-foreground">
-                            {insertPrefix.trim()}
+                          <div className="flex flex-wrap items-center gap-(--s1u)">
+                            <span className="font-mono text-2xs font-semibold text-foreground">
+                              {insertPrefix.trim()}
+                            </span>
+                            {skill.pinned ? (
+                              <span
+                                data-testid="bot-skills-panel-pinned-badge"
+                                className="rounded-sm border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-(--s1u) font-mono text-3xs text-foreground"
+                              >
+                                고정됨{skill.version ? ` v${skill.version}` : ""}
+                              </span>
+                            ) : (
+                              <span
+                                data-testid="bot-skills-panel-suggested-badge"
+                                className="rounded-sm border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-(--s1u) font-mono text-3xs text-muted-foreground"
+                              >
+                                자동 추천 · 미고정
+                              </span>
+                            )}
                           </div>
                           {skill.description ? (
-                            <p className="truncate text-[11px] text-muted-foreground">
+                            <p className="mt-(--s1u) truncate text-3xs text-muted-foreground">
                               {skill.description}
                             </p>
                           ) : null}
@@ -3680,28 +4017,49 @@ export function BotWorkspace({
                 return optimisticCardMap[card.cardId] ?? card;
               });
               const baseRoomMessages = activeRoom.messages ?? [];
-              const extraRoomMessages = optimisticMessagesByRoomId[activeRoom.roomId] ?? [];
+              const draftKey = activeRoom.roomSendScope ?? activeRoom.roomId;
+              const extraRoomMessages = optimisticMessagesByRoomId[draftKey] ?? [];
               const roomMessages = mergeRoomMessages(baseRoomMessages, extraRoomMessages);
-              const activeRoomPrompt = roomPromptByRoomId[activeRoom.roomId] ?? "";
-              const activeRoomAttachments = roomAttachmentsByRoomId[activeRoom.roomId] ?? [];
-              const activeRoomReplyTarget = reconcileRoomReplyTarget(
-                roomReplyTargetByRoomId[activeRoom.roomId] ?? null,
-                activeRoomMembers,
-              );
+              const activeRoomPrompt = promptLocked ? "" : (roomPromptByRoomId[draftKey] ?? "");
+              const activeRoomAttachments = promptLocked
+                ? []
+                : (roomAttachmentsByRoomId[draftKey] ?? []);
+              const selectedTarget = promptLocked
+                ? null
+                : (roomReplyTargetByRoomId[draftKey] ?? null);
+              const activeRoomReplyTarget =
+                selectedTarget === "reselect"
+                  ? null
+                  : reconcileRoomReplyTarget(selectedTarget, activeRoomMembers);
+              const staleTarget = Boolean(selectedTarget && !activeRoomReplyTarget);
               const activeRoomMemberIds = new Set(activeRoomMembers.map((m) => m.botId));
-              const activeRoomSendBusy = Boolean(roomSendBusyByRoomId[activeRoom.roomId]);
-              const sendDisabled =
+              const activeRoomSendBusy = Boolean(roomSendBusyByRoomId[draftKey]);
+              const pendingRetry = promptLocked ? null : roomOutbox.getPending(draftKey);
+              const retry = pendingRetry?.payload;
+              const retryBlockedByLaunchState =
+                pendingRetry !== null && pendingRetry.deliveryState !== "retryable";
+              const draftLocked =
+                promptLocked ||
+                roomOutbox.restoring ||
                 estopActive ||
                 activeRoomSendBusy ||
-                (!activeRoomPrompt.trim() && activeRoomAttachments.length === 0);
-              const activeRoomSendError = roomSendErrorByRoomId[activeRoom.roomId] ?? null;
+                Boolean(pendingRetry);
+              const sendDisabled =
+                staleTarget ||
+                botSendLocked ||
+                roomOutbox.restoring ||
+                (!scope && !onSendRoomMessage) ||
+                estopActive ||
+                activeRoomSendBusy ||
+                retryBlockedByLaunchState ||
+                (!retry && !activeRoomPrompt.trim() && activeRoomAttachments.length === 0);
+              const activeRoomSendError = promptLocked
+                ? null
+                : (roomSendErrorByRoomId[draftKey] ?? null);
               const resolvedWorkspaceLabel = resolveRoomWorkspaceLabel(activeRoom);
-              const replyTargetLabel = formatRoomReplyTargetLabel(
-                activeRoomReplyTarget,
-                activeRoomMembers,
-                orderedBots,
-              );
-              const botsById = new Map(orderedBots.map((b) => [b.botId, b]));
+              const replyTargetLabel = staleTarget
+                ? t("bots.workspace.reselectReply")
+                : formatRoomReplyTargetLabel(activeRoomReplyTarget, activeRoomMembers, orderedBots);
               const roomWorkingItemsResolved: readonly WorkingRoomItem[] =
                 roomWorkingItems && roomWorkingItems.length > 0
                   ? roomWorkingItems.map(({ onStop: _onStop, ...item }) => item)
@@ -4091,7 +4449,7 @@ export function BotWorkspace({
                                   aria-label={`${senderLabel}에게 답장`}
                                   title="이 봇에게 답장"
                                   onClick={() =>
-                                    handleRoomReplyToBot(activeRoom.roomId, replyableBotId)
+                                    !draftLocked && handleRoomReplyToBot(draftKey, replyableBotId)
                                   }
                                   className="inline-flex shrink-0 items-center gap-1 rounded-[7px] border border-transparent px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:border-[var(--line,var(--border))] hover:bg-[var(--s2,var(--secondary))] hover:text-foreground"
                                 >
@@ -4110,11 +4468,12 @@ export function BotWorkspace({
 
                   <div className="flex flex-col gap-1.5">
                     <form
+                      ref={roomOutbox.composerFormRef}
                       data-testid="room-composer-form"
                       onSubmit={handleRoomComposerSubmit}
                       onDragOver={(event) => {
                         event.preventDefault();
-                        if (estopActive || activeRoomSendBusy) {
+                        if (draftLocked) {
                           if (event.dataTransfer) {
                             event.dataTransfer.dropEffect = "none";
                           }
@@ -4124,7 +4483,9 @@ export function BotWorkspace({
                         setRoomDragging(true);
                       }}
                       onDragLeave={() => setRoomDragging(false)}
-                      onDrop={(event) => handleRoomDrop(activeRoom.roomId, event)}
+                      onDrop={(event) =>
+                        draftLocked ? event.preventDefault() : handleRoomDrop(draftKey, event)
+                      }
                       className={`rounded-[15px] border bg-[var(--s1,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))] transition-colors ${
                         roomDragging
                           ? "border-[var(--ring)] ring-2 ring-[var(--ring)]/25"
@@ -4137,16 +4498,18 @@ export function BotWorkspace({
                         multiple
                         data-testid="room-file-input"
                         className="sr-only"
-                        disabled={estopActive || activeRoomSendBusy}
+                        disabled={draftLocked}
                         onChange={(event) => {
                           const picked = Array.from(event.target.files ?? []);
                           event.target.value = "";
-                          void handleAttachRoomFiles(activeRoom.roomId, picked);
+                          void handleAttachRoomFiles(draftKey, picked);
                         }}
                       />
                       <AttachmentStrip
                         items={activeRoomAttachments}
-                        onRemove={(id) => handleRemoveRoomAttachment(activeRoom.roomId, id)}
+                        onRemove={(id) => {
+                          if (!draftLocked) handleRemoveRoomAttachment(draftKey, id);
+                        }}
                       />
                       <div className="px-3.5 pt-3">
                         <textarea
@@ -4156,18 +4519,47 @@ export function BotWorkspace({
                           rows={3}
                           value={activeRoomPrompt}
                           onChange={(event) => {
+                            if (draftLocked || !canEditBotPrompt(draftEpoch)) return;
                             const nextVal = event.target.value;
+                            roomOutbox.dismissRecoveryNotice(draftKey);
                             setRoomPromptByRoomId((prev) => ({
                               ...prev,
-                              [activeRoom.roomId]: nextVal,
+                              [draftKey]: nextVal,
                             }));
                           }}
-                          onPaste={(event) => handleRoomPaste(activeRoom.roomId, event)}
+                          onPaste={(event) => handleRoomPaste(draftKey, event)}
                           onKeyDown={handleRoomPromptKeyDown}
-                          disabled={estopActive || activeRoomSendBusy}
+                          disabled={draftLocked}
                           placeholder="그룹에 메시지 보내기, @로 봇 멘션"
                           className="block min-h-[76px] max-h-48 w-full resize-y border-0 bg-transparent px-1 py-1 text-[13px] leading-relaxed text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-none disabled:opacity-45"
                         />
+                        {!promptLocked && roomOutbox.restoring && !scope ? (
+                          <button
+                            type="button"
+                            className="text-xs text-muted-foreground"
+                            onClick={() => onRefreshRoom?.(activeRoom.roomId)}
+                          >
+                            전송 정보 다시 불러오기
+                          </button>
+                        ) : null}
+                        {roomOutbox.outboxUnavailable ? (
+                          <p
+                            data-testid="room-outbox-unavailable-notice"
+                            className="text-xs text-muted-foreground"
+                          >
+                            {roomOutbox.unavailableReason === "ownership_conflict"
+                              ? "다른 탭이 이 세션의 전송 기록을 소유하고 있어요. 이 탭의 전송은 현재 화면에서만 유지되며 결과를 확인할 때까지 화면을 유지하세요."
+                              : "이 환경에서는 새로고침하면 재전송 정보가 사라져요. 결과를 확인할 때까지 화면을 유지하세요."}
+                          </p>
+                        ) : null}
+                        {roomOutbox.recoveryNotice ? (
+                          <p
+                            data-testid="room-outbox-recovery-lost-notice"
+                            className="text-xs text-muted-foreground"
+                          >
+                            {roomOutbox.recoveryNotice}
+                          </p>
+                        ) : null}
                         {activeRoomSendError ? (
                           <p
                             data-testid="room-composer-error"
@@ -4178,8 +4570,33 @@ export function BotWorkspace({
                           </p>
                         ) : null}
                       </div>
-                      {responding &&
-                      (activeRoomPrompt.trim() || activeRoomAttachments.length > 0) ? (
+                      {pendingRetry ? (
+                        <div className="flex flex-wrap items-center gap-2 px-3.5 pt-2 text-xs">
+                          <span>
+                            {pendingRetry.deliveryState === "unknown"
+                              ? "이전 요청의 실행 여부를 서버에서 확인하고 있어요."
+                              : pendingRetry.deliveryState === "reserved"
+                                ? "예약된 요청이 서버에서 진행 중이에요."
+                                : "이전 요청의 결과를 확인하지 못했어요."}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={activeRoomSendBusy}
+                            className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
+                            onClick={() => {
+                              if (!roomOutbox.isSendingSync(draftKey)) {
+                                roomOutbox.cancelPending(
+                                  draftKey,
+                                  pendingRetry.payload.clientMessageId,
+                                );
+                              }
+                            }}
+                          >
+                            새 요청으로 편집
+                          </button>
+                        </div>
+                      ) : responding &&
+                        (activeRoomPrompt.trim() || activeRoomAttachments.length > 0) ? (
                         <div className="flex flex-wrap items-center gap-2 px-3.5 pt-2 text-xs">
                           <span className="text-muted-foreground">보내기: 답변을 이어서 진행</span>
                           <button
@@ -4200,109 +4617,121 @@ export function BotWorkspace({
                           </button>
                         </div>
                       ) : null}
-                      <div className="mt-2.5 flex min-w-0 items-center justify-between gap-2 rounded-b-[15px] border-t border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))]/35 px-3.5 py-2">
-                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                      <div className="@container mt-2.5 flex min-w-0 flex-wrap items-center gap-2 rounded-b-[15px] border-t border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))]/35 px-3.5 py-2">
+                        <button
+                          type="button"
+                          data-testid="room-attach-btn"
+                          aria-label="파일 첨부"
+                          title="파일 첨부"
+                          disabled={draftLocked}
+                          onClick={() => roomFileInputRef.current?.click()}
+                          className="inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] text-muted-foreground transition-colors hover:bg-[var(--s3,var(--accent))] hover:text-foreground disabled:opacity-45"
+                        >
+                          <Plus className="size-3.5" />
+                        </button>
+                        {roomAudience ? (
+                          <div className="order-first flex min-w-0 basis-full @sm:order-none @sm:max-w-1/2 @sm:basis-auto">
+                            <span
+                              data-testid="room-audience-pill"
+                              className="inline-flex max-w-full min-w-0 items-center rounded-2xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1 text-[11px] font-medium text-[var(--fg3,var(--muted-foreground))]"
+                              title={roomAudience}
+                            >
+                              <span className="max-h-24 min-w-0 overflow-y-auto wrap-anywhere">
+                                {t("bots.roomAudienceLabel", { members: roomAudience })}
+                              </span>
+                            </span>
+                          </div>
+                        ) : null}
+                        <div className="relative min-w-24 flex-1">
                           <button
                             type="button"
-                            data-testid="room-attach-btn"
-                            aria-label="파일 첨부"
-                            title="파일 첨부"
-                            disabled={estopActive || activeRoomSendBusy}
-                            onClick={() => roomFileInputRef.current?.click()}
-                            className="inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] text-muted-foreground transition-colors hover:bg-[var(--s3,var(--accent))] hover:text-foreground disabled:opacity-45"
+                            data-testid="room-reply-target-pill"
+                            aria-haspopup="menu"
+                            aria-expanded={roomReplyMenuOpen}
+                            disabled={draftLocked}
+                            onClick={() => setRoomReplyMenuOpen((open) => !open)}
+                            className="flex max-w-full min-w-0 items-center gap-1 rounded-2xl border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--s3,var(--accent))] disabled:opacity-45"
                           >
-                            <Plus className="size-3.5" />
+                            <span className="min-w-0 text-left break-all">
+                              {replyTargetLabel}
+                            </span>
+                            <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
                           </button>
-                          <div className="relative min-w-0 max-w-full flex-1">
-                            <button
-                              type="button"
-                              data-testid="room-reply-target-pill"
-                              aria-haspopup="menu"
-                              aria-expanded={roomReplyMenuOpen}
-                              disabled={estopActive || activeRoomSendBusy}
-                              onClick={() => setRoomReplyMenuOpen((open) => !open)}
-                              className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--s3,var(--accent))] disabled:opacity-45"
+                          {roomReplyMenuOpen && !draftLocked ? (
+                            <div
+                              role="menu"
+                              data-testid="room-reply-target-menu"
+                              className="absolute bottom-full left-0 z-30 mb-1.5 w-max min-w-[min(180px,100%)] max-w-[min(18rem,calc(100cqw-3.25rem))] rounded-[11px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-1 shadow-[var(--lift-2)] @sm:max-w-[min(18rem,calc(50cqw-3.75rem))]"
                             >
-                              <span className="min-w-0 truncate">{replyTargetLabel}</span>
-                              <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
-                            </button>
-                            {roomReplyMenuOpen ? (
-                              <div
-                                role="menu"
-                                data-testid="room-reply-target-menu"
-                                className="absolute bottom-full left-0 z-30 mb-1.5 min-w-[180px] max-w-[calc(100vw-3rem)] rounded-[11px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-1 shadow-[var(--lift-2)]"
+                              <button
+                                type="button"
+                                role="menuitemradio"
+                                aria-checked={!staleTarget && activeRoomReplyTarget === null}
+                                data-testid="room-reply-option-auto"
+                                onClick={() => handleRoomReplyTargetChange(draftKey, null)}
+                                className={`flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
+                                  !staleTarget && activeRoomReplyTarget === null
+                                    ? "bg-[var(--s3,var(--accent))] font-semibold text-foreground"
+                                    : "text-foreground/90 hover:bg-[var(--s2,var(--secondary))]"
+                                }`}
                               >
-                                <button
-                                  type="button"
-                                  role="menuitemradio"
-                                  aria-checked={activeRoomReplyTarget === null}
-                                  data-testid="room-reply-option-auto"
-                                  onClick={() =>
-                                    handleRoomReplyTargetChange(activeRoom.roomId, null)
-                                  }
-                                  className={`flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
-                                    activeRoomReplyTarget === null
-                                      ? "bg-[var(--s3,var(--accent))] font-semibold text-foreground"
-                                      : "text-foreground/90 hover:bg-[var(--s2,var(--secondary))]"
-                                  }`}
+                                <span>자동 (기본)</span>
+                              </button>
+                              <button
+                                type="button"
+                                role="menuitemradio"
+                                aria-checked={activeRoomReplyTarget?.mode === "all"}
+                                data-testid="room-reply-option-all"
+                                onClick={() =>
+                                  handleRoomReplyTargetChange(draftKey, { mode: "all" })
+                                }
+                                className={`flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
+                                  activeRoomReplyTarget?.mode === "all"
+                                    ? "bg-[var(--s3,var(--accent))] font-semibold text-foreground"
+                                    : "text-foreground/90 hover:bg-[var(--s2,var(--secondary))]"
+                                }`}
+                              >
+                                <span>모든 봇</span>
+                              </button>
+                              {activeRoomMembers.length > 0 ? (
+                                <div
+                                  data-testid="room-reply-target-members"
+                                  className="mt-1 max-h-64 overflow-y-auto border-t border-[var(--line-2,var(--border))] pt-1"
                                 >
-                                  <span>자동 (기본)</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  role="menuitemradio"
-                                  aria-checked={activeRoomReplyTarget?.mode === "all"}
-                                  data-testid="room-reply-option-all"
-                                  onClick={() =>
-                                    handleRoomReplyTargetChange(activeRoom.roomId, { mode: "all" })
-                                  }
-                                  className={`flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
-                                    activeRoomReplyTarget?.mode === "all"
-                                      ? "bg-[var(--s3,var(--accent))] font-semibold text-foreground"
-                                      : "text-foreground/90 hover:bg-[var(--s2,var(--secondary))]"
-                                  }`}
-                                >
-                                  <span>모든 봇</span>
-                                </button>
-                                {activeRoomMembers.length > 0 ? (
-                                  <div
-                                    data-testid="room-reply-target-members"
-                                    className="mt-1 max-h-64 overflow-y-auto border-t border-[var(--line-2,var(--border))] pt-1"
-                                  >
-                                    {activeRoomMembers.map((member) => {
-                                      const isSelected =
-                                        activeRoomReplyTarget?.mode === "bot" &&
-                                        activeRoomReplyTarget.botId === member.botId;
-                                      return (
-                                        <button
-                                          key={member.botId}
-                                          type="button"
-                                          role="menuitemradio"
-                                          aria-checked={isSelected}
-                                          data-testid={`room-reply-option-bot-${member.botId}`}
-                                          onClick={() =>
-                                            handleRoomReplyTargetChange(activeRoom.roomId, {
-                                              mode: "bot",
-                                              botId: member.botId,
-                                            })
-                                          }
-                                          className={`flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
-                                            isSelected
-                                              ? "bg-[var(--s3,var(--accent))] font-semibold text-foreground"
-                                              : "text-foreground/90 hover:bg-[var(--s2,var(--secondary))]"
-                                          }`}
-                                        >
-                                          <span className="truncate">{member.name}</span>
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                ) : null}
-                              </div>
-                            ) : null}
-                          </div>
+                                  {activeRoomMembers.map((member) => {
+                                    const isSelected =
+                                      activeRoomReplyTarget?.mode === "bot" &&
+                                      activeRoomReplyTarget.botId === member.botId;
+                                    return (
+                                      <button
+                                        key={member.botId}
+                                        type="button"
+                                        role="menuitemradio"
+                                        aria-checked={isSelected}
+                                        data-testid={`room-reply-option-bot-${member.botId}`}
+                                        onClick={() =>
+                                          handleRoomReplyTargetChange(draftKey, {
+                                            mode: "bot",
+                                            botId: member.botId,
+                                          })
+                                        }
+                                        className={`flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
+                                          isSelected
+                                            ? "bg-[var(--s3,var(--accent))] font-semibold text-foreground"
+                                            : "text-foreground/90 hover:bg-[var(--s2,var(--secondary))]"
+                                        }`}
+                                      >
+                                        <span className="min-w-0 wrap-anywhere">{member.name}</span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              ) : null}
+                            </div>
+                          ) : null}
                         </div>
-                        {responding &&
+                        {!pendingRetry &&
+                        responding &&
                         !estopActive &&
                         !activeRoomSendBusy &&
                         !activeRoomPrompt.trim() &&
@@ -4316,6 +4745,27 @@ export function BotWorkspace({
                             className="ds-press inline-flex size-8 shrink-0 items-center justify-center rounded-full border border-[var(--line-2,var(--border))] bg-[var(--s3,var(--secondary))] text-foreground shadow-[var(--lift-1)] hover:shadow-[var(--lift-2)]"
                           >
                             <Square className="size-3 fill-current" />
+                          </button>
+                        ) : pendingRetry && retryBlockedByLaunchState ? (
+                          <button
+                            type="button"
+                            data-testid="room-composer-recheck-btn"
+                            disabled={activeRoomSendBusy}
+                            onClick={() =>
+                              void handleRecheckBlockedRoomDelivery(activeRoom, pendingRetry)
+                            }
+                            className="ds-press shrink-0 rounded-full bg-[var(--action,var(--foreground))] px-3 py-2 text-xs font-medium text-[var(--action-ink,var(--background))] disabled:opacity-40"
+                          >
+                            전송 상태 다시 확인
+                          </button>
+                        ) : pendingRetry ? (
+                          <button
+                            type="submit"
+                            data-testid="room-composer-retry-btn"
+                            disabled={sendDisabled || composerMode === "blocked"}
+                            className="ds-press shrink-0 rounded-full bg-[var(--action,var(--foreground))] px-3 py-2 text-xs font-medium text-[var(--action-ink,var(--background))] disabled:opacity-40"
+                          >
+                            같은 요청 다시 보내기
                           </button>
                         ) : composerMode === "resume" ? (
                           <button
@@ -4672,6 +5122,16 @@ export function BotWorkspace({
                     />
                   </div>
                 </details>
+
+                <BotPinnedSkillsSection
+                  key={`pinned-skills-${activeBot.botId}`}
+                  botId={activeBot.botId}
+                  skillsState={botPinnedSkillsState}
+                  estopActive={estopActive}
+                  bootHold={bootHold}
+                  onRefreshSkills={refreshBotSkills}
+                  onMutationCompleted={() => onRefreshWorkspace?.()}
+                />
 
                 <BotRoutingPanel
                   key={activeBot.botId}

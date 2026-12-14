@@ -74,6 +74,14 @@ impl InlineGenUiBlock {
 
     /// Builds the validated core `choice_list` surface bound to `block_id`, if present and safe.
     pub fn choice_surface(&self, block_id: &str) -> Option<CoreChoiceSurface> {
+        let is_legacy_choice = self
+            .block
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("choice_list"));
+        if !is_legacy_choice {
+            return None;
+        }
         CoreChoiceSurface::from_value(self.a2ui.as_ref()?, block_id)
     }
 }

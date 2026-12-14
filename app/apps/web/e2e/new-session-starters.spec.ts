@@ -281,16 +281,22 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
     await input.fill("Run explicit starter send check");
     await input.press("Enter");
     await expect(page).toHaveURL(/\/sessions\//);
-    expect(sessionPosts).toHaveLength(1);
+    const sessionPath = `/api${new URL(page.url()).pathname}`;
+    expect(
+      sessionPosts
+        .map((url) => new URL(url).pathname)
+        .filter((path) => path !== `${sessionPath}/diff`),
+    ).toEqual(["/api/sessions"]);
     expect(githubIssueCalls).toEqual([]);
   } finally {
     await context.close();
   }
 });
 
-test("github-kind project with an explicitly issue-linked session: zero unapproved GitHub issue API calls before SC1 (#1008) and clean project teardown", async ({
+test("github-kind project reads only starter issues before sync and never posts on suggestion selection", async ({
   browser,
 }, testInfo) => {
+  const starterIssueCalls: string[] = [];
   const repoDir = makeTempGithubRemoteRepo(testInfo.outputPath("sc2-gh-repo"));
   const context = await browser.newContext({
     viewport: { width: 1440, height: 900 },
@@ -343,6 +349,9 @@ test("github-kind project with an explicitly issue-linked session: zero unapprov
 
     page.on("request", (req) => {
       const url = req.url();
+      if (/\/api\/projects\/[^/]+\/starter-issues/.test(url)) {
+        starterIssueCalls.push(req.method());
+      }
       if (/\/api\/projects\/[^/]+\/github\/(issues|issue|sync)/.test(url)) {
         githubIssueCalls.push(`${req.method()} ${url}`);
       }
@@ -355,7 +364,8 @@ test("github-kind project with an explicitly issue-linked session: zero unapprov
     await expect(page.getByTestId("new-session")).toBeVisible();
     const status = page.getByTestId("starter-issue-status");
     await expect(status).toBeVisible();
-    await expect(status).toHaveAttribute("data-issue-status", "sc1_pending");
+    await expect(status).toHaveAttribute("data-issue-status", "never_synced");
+    expect([...new Set(starterIssueCalls)]).toEqual(["GET"]);
 
     await page.getByTestId("starter-card-guide").click();
     await expect(page.getByTestId("new-session-guide")).toBeVisible();

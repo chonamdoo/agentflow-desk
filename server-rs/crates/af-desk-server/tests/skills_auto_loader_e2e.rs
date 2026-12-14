@@ -440,7 +440,8 @@ async fn desk_merges_owner_pins_without_duplicates_switches_to_code_review_and_r
         .create_session(&json!({
             "projectId": proj.id,
             "provider": "codex",
-            "role": "reviewer",
+            "role": "worker",
+            "purpose": "code review",
             "cwd": env.workspace.display().to_string(),
         }))
         .expect("review session");
@@ -1233,9 +1234,9 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
             .create_session(&json!({
                 "projectId": proj.id,
                 "provider": provider,
-                "role": "reviewer",
+                "role": "worker",
                 "cwd": env.workspace.display().to_string(),
-                "startMeta": { "maxAutoSkills": 1 }
+                "startMeta": { "maxAutoSkills": 1, "taskKind": "code_review" }
             }))
             .expect("review session");
         let review_prepared = prepare_session_turn_context(
@@ -1344,7 +1345,7 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
         ),
         (
             "settings-autoLoad-false-review",
-            "reviewer",
+            "worker",
             json!({}),
             "Review PR diff",
         ),
@@ -1365,7 +1366,7 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
         ),
         (
             "disable-auto-skills-review",
-            "reviewer",
+            "worker",
             json!({ "disableAutoSkills": true }),
             "Code review changes",
         ),
@@ -2426,7 +2427,7 @@ async fn coding_and_review_principles_applies_to_manifestless_languages_but_skip
         .create_session(&json!({
             "projectId": proj.id,
             "provider": "agy",
-            "role": "reviewer",
+            "role": "worker",
             "cwd": env.workspace.display().to_string(),
         }))
         .expect("review session");

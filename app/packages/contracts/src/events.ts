@@ -690,6 +690,19 @@ const EventEnvelopeUnion = z.discriminatedUnion("type", [
     "automation.updated",
     z.object({ automationId: Id.nullable(), projectId: Id.nullable() }),
   ),
+  globalEvent(
+    "schedule.updated",
+    z.object({
+      action: z.string().optional(),
+      automationId: Id.nullable().optional(),
+      projectId: Id.nullable().optional(),
+      botId: Id.nullable().optional(),
+      routineId: Id.nullable().optional(),
+      runId: Id.nullable().optional(),
+      paused: z.boolean().nullable().optional(),
+      estop: z.boolean().nullable().optional(),
+    }),
+  ),
   globalEvent("artifact.created", z.object({ artifact: Artifact })),
   globalEvent("settings.updated", z.object({ settings: Settings })),
   /**

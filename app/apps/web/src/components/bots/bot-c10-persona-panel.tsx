@@ -186,20 +186,20 @@ export function BotC10PersonaPanel({
   };
 
   const settingsLinkClass =
-    "shrink-0 text-[10.5px] font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline";
+    "shrink-0 t-3xs font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline";
 
   return (
     <div
       data-testid="bot-c10-persona-panel"
-      className="flex flex-col gap-2.5 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3"
+      className="flex flex-col gap-[var(--s2_5u)] rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-[var(--s3u)]"
     >
       <div
         data-testid="bot-c10-user-instructions-scope"
-        className={`${AF_SURFACE_WELL} flex items-center justify-between gap-2 px-2.5 py-2 text-[11px]`}
+        className={`${AF_SURFACE_WELL} flex flex-wrap items-center justify-between gap-[var(--s2u)] px-[var(--s2_5u)] py-[var(--s2u)] t-2xs`}
       >
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <p className="font-semibold text-foreground">사용자 공통 지침과 분리됨</p>
-          <p className="text-[10.5px] text-muted-foreground">
+          <p className="t-3xs text-muted-foreground">
             사용자 공통 지침(INSTRUCTIONS.md·공통 말투)은 설정에서 관리하며, 아래 설정은 이 봇
             전용으로만 적용됩니다.
           </p>
@@ -223,10 +223,10 @@ export function BotC10PersonaPanel({
         )}
       </div>
 
-      <div className="flex flex-col gap-1.5">
+      <div className="flex flex-col gap-[var(--s1_5u)]">
         <label
           htmlFor={`bot-c10-role-${botId}`}
-          className="text-[10.5px] font-bold tracking-[0.06em] text-muted-foreground uppercase"
+          className="t-3xs font-bold tracking-[0.06em] text-muted-foreground uppercase"
         >
           봇 역할
         </label>
@@ -241,11 +241,11 @@ export function BotC10PersonaPanel({
             setPersonaSaved(null);
           }}
           placeholder="예: 릴리스 점검 담당"
-          className={`${AF_INPUT_CLASS} py-1.5 text-xs`}
+          className={`${AF_INPUT_CLASS} py-[var(--s1_5u)] text-xs`}
         />
         <label
           htmlFor={`bot-c10-instructions-${botId}`}
-          className="mt-1 text-[10.5px] font-bold tracking-[0.06em] text-muted-foreground uppercase"
+          className="mt-[var(--s1u)] t-3xs font-bold tracking-[0.06em] text-muted-foreground uppercase"
         >
           이 봇 전용 지침
         </label>
@@ -260,15 +260,15 @@ export function BotC10PersonaPanel({
             setPersonaSaved(null);
           }}
           placeholder="이 봇에만 적용할 역할 지침을 입력하세요."
-          className={`${AF_INPUT_CLASS} resize-y py-1.5 text-xs`}
+          className={`${AF_INPUT_CLASS} resize-y py-[var(--s1_5u)] text-xs`}
         />
-        <div className="flex items-center justify-end gap-2 pt-0.5">
+        <div className="flex flex-wrap items-center justify-end gap-[var(--s2u)] pt-[var(--s0_5u)]">
           <button
             type="button"
             data-testid="bot-c10-persona-save-btn"
             disabled={locked || personaBusy}
             onClick={() => void handleSavePersona()}
-            className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
+            className={`${AF_BTN_SECONDARY} px-[var(--s2_5u)] py-[var(--s1u)] t-2xs`}
           >
             {personaBusy ? "저장 중..." : "역할 · 전용 지침 저장"}
           </button>
@@ -277,7 +277,7 @@ export function BotC10PersonaPanel({
           <p
             role="alert"
             data-testid="bot-c10-persona-error"
-            className="text-[10.5px] text-[var(--failed,var(--status-failed))]"
+            className="t-3xs text-[var(--failed,var(--status-failed))]"
           >
             {personaError}
           </p>
@@ -286,25 +286,22 @@ export function BotC10PersonaPanel({
           <p
             role="status"
             data-testid="bot-c10-persona-saved"
-            className="text-[10.5px] text-muted-foreground"
+            className="t-3xs text-muted-foreground"
           >
             {personaSaved}
           </p>
         ) : null}
       </div>
 
-      <div className="flex flex-col gap-1.5 border-t border-[var(--line,var(--border))] pt-2.5">
-        <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-col gap-[var(--s1_5u)] border-t border-[var(--line,var(--border))] pt-[var(--s2_5u)]">
+        <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)]">
           <label
             htmlFor={`bot-c10-tone-content-${botId}`}
-            className="text-[10.5px] font-bold tracking-[0.06em] text-muted-foreground uppercase"
+            className="t-3xs font-bold tracking-[0.06em] text-muted-foreground uppercase"
           >
             이 봇 말투 지침
           </label>
-          <span
-            data-testid="bot-c10-tone-status"
-            className="font-mono text-[10px] text-muted-foreground"
-          >
+          <span data-testid="bot-c10-tone-status" className="font-mono t-3xs text-muted-foreground">
             {toneStatusLabel}
           </span>
         </div>
@@ -319,7 +316,7 @@ export function BotC10PersonaPanel({
             setToneSaved(null);
           }}
           placeholder="tone.md"
-          className={`${AF_INPUT_CLASS} py-1 font-mono text-[11px]`}
+          className={`${AF_INPUT_CLASS} py-[var(--s1u)] font-mono t-2xs`}
         />
         <textarea
           id={`bot-c10-tone-content-${botId}`}
@@ -332,16 +329,16 @@ export function BotC10PersonaPanel({
             setToneSaved(null);
           }}
           placeholder="예: 모든 답변 끝에 [TONE-OK] 표식을 붙이고 존댓말로 간결하게 답하세요."
-          className={`${AF_INPUT_CLASS} resize-y py-1.5 text-xs`}
+          className={`${AF_INPUT_CLASS} resize-y py-[var(--s1_5u)] text-xs`}
         />
-        <div className="flex items-center justify-end gap-2 pt-0.5">
+        <div className="flex flex-wrap items-center justify-end gap-[var(--s2u)] pt-[var(--s0_5u)]">
           {activeTone ? (
             <button
               type="button"
               data-testid="bot-c10-tone-delete-btn"
               disabled={locked || toneBusy}
               onClick={() => void handleDeleteTone()}
-              className={`${AF_BTN_DANGER} px-2.5 py-1 text-[11px]`}
+              className={`${AF_BTN_DANGER} px-[var(--s2_5u)] py-[var(--s1u)] t-2xs`}
             >
               말투 제거
             </button>
@@ -351,7 +348,7 @@ export function BotC10PersonaPanel({
             data-testid="bot-c10-tone-save-btn"
             disabled={locked || toneBusy}
             onClick={() => void handleSaveTone()}
-            className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
+            className={`${AF_BTN_SECONDARY} px-[var(--s2_5u)] py-[var(--s1u)] t-2xs`}
           >
             {toneBusy ? "저장 중..." : "말투 저장"}
           </button>
@@ -360,17 +357,13 @@ export function BotC10PersonaPanel({
           <p
             role="alert"
             data-testid="bot-c10-tone-error"
-            className="text-[10.5px] text-[var(--failed,var(--status-failed))]"
+            className="t-3xs text-[var(--failed,var(--status-failed))]"
           >
             {visibleToneError}
           </p>
         ) : null}
         {toneSaved ? (
-          <p
-            role="status"
-            data-testid="bot-c10-tone-saved"
-            className="text-[10.5px] text-muted-foreground"
-          >
+          <p role="status" data-testid="bot-c10-tone-saved" className="t-3xs text-muted-foreground">
             {toneSaved}
           </p>
         ) : null}

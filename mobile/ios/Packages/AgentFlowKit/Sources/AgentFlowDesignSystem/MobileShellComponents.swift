@@ -4,21 +4,24 @@ public struct AgentFlowCircleIconButton: View {
     @Environment(\.colorScheme) private var colorScheme
     private let systemName: String
     private let accessibilityLabelText: String
+    private let accessibilityIdentifierText: String?
     private let action: () -> Void
 
     public init(
         systemName: String,
         accessibilityLabel: String,
+        accessibilityIdentifier: String? = nil,
         action: @escaping () -> Void
     ) {
         self.systemName = systemName
         self.accessibilityLabelText = accessibilityLabel
+        self.accessibilityIdentifierText = accessibilityIdentifier
         self.action = action
     }
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        Button(action: action) {
+        let button = Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 18, weight: .medium))
                 .foregroundStyle(palette.fg)
@@ -29,6 +32,11 @@ public struct AgentFlowCircleIconButton: View {
         }
         .buttonStyle(TactilePillButtonStyle())
         .accessibilityLabel(accessibilityLabelText)
+        if let accessibilityIdentifierText {
+            button.accessibilityIdentifier(accessibilityIdentifierText)
+        } else {
+            button
+        }
     }
 }
 
@@ -36,17 +44,20 @@ public struct AgentFlowMobileHeader<Leading: View, Trailing: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     private let title: String
     private let subtitle: String?
+    private let subtitleIdentifier: String?
     private let leading: Leading
     private let trailing: Trailing
 
     public init(
         title: String,
         subtitle: String? = nil,
+        subtitleIdentifier: String? = nil,
         @ViewBuilder leading: () -> Leading,
         @ViewBuilder trailing: () -> Trailing
     ) {
         self.title = title
         self.subtitle = subtitle
+        self.subtitleIdentifier = subtitleIdentifier
         self.leading = leading()
         self.trailing = trailing()
     }
@@ -65,11 +76,16 @@ public struct AgentFlowMobileHeader<Leading: View, Trailing: View>: View {
                     .truncationMode(.tail)
                     .accessibilityAddTraits(.isHeader)
                 if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
+                    let subtitleText = Text(subtitle)
                         .font(AgentFlowFont.xxxs.weight(.regular))
                         .foregroundStyle(palette.fg3)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                    if let subtitleIdentifier {
+                        subtitleText.accessibilityIdentifier(subtitleIdentifier)
+                    } else {
+                        subtitleText
+                    }
                 }
             }
             .multilineTextAlignment(.center)

@@ -1,12 +1,15 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -34,11 +37,14 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.RegisteredProject
 
@@ -50,12 +56,31 @@ internal fun SearchInput(
     modifier: Modifier = Modifier,
     onSearch: (() -> Unit)? = null,
 ) {
+    val tokens = AgentFlowTokens.colors
     OutlinedTextField(
         value = query,
         onValueChange = onChange,
         label = { Text(label) },
         singleLine = true,
-        trailingIcon = if (query.isEmpty()) null else ({ TextButton({ onChange("") }) { Text("지우기") } }),
+        trailingIcon = if (query.isEmpty()) null else ({
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = "검색어 지우기"
+                        role = Role.Button
+                    }
+                    .clickable(onClickLabel = "검색어 지우기") { onChange("") }
+                    .padding(horizontal = AgentFlowSpacing.s2u),
+            ) {
+                Text(
+                    text = "지우기",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = tokens.accent,
+                )
+            }
+        }),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { onSearch?.invoke() ?: defaultKeyboardAction(ImeAction.Search) }),
         modifier = modifier.fillMaxWidth(),
@@ -97,6 +122,7 @@ internal fun ProjectTargetList(
         }
         Text(
             when {
+                projects.isEmpty() -> "연결된 프로젝트가 아직 없어요"
                 term.isEmpty() -> "프로젝트 ${projects.size}개"
                 matches.isEmpty() -> "검색 결과가 없습니다"
                 else -> "검색 결과 ${matches.size}개"

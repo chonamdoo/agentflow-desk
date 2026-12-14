@@ -1,12 +1,16 @@
-import type { SessionSnapshot, TranscriptMessage } from "@codeden/contracts";
+import type { SessionSnapshot, Snapshot, TranscriptMessage } from "@codeden/contracts";
+import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { rankMentions } from "@/lib/api/http-client";
 import { RealtimeSocket } from "@/lib/api/realtime-socket";
 import { openTerminalSocket } from "@/lib/api/terminal-channel";
 import { buildFileTree } from "@/lib/file-tree";
+import { snapshotKey } from "@/lib/queries";
+import { startRealtime } from "@/lib/realtime";
 import { applyTranscriptMessage } from "@/lib/transcript/apply-transcript";
 import { transcriptFromSnapshot } from "@/lib/transcript/reducer";
 import { buildTimeline } from "@/lib/transcript/timeline";
+import { liveClient } from "./support/realtime";
 
 /** Minimal WebSocket double: records sent frames, lets the test push server frames. */
 class FakeSocket {
@@ -77,6 +81,65 @@ describe("RealtimeSocket", () => {
     if (!again) throw new Error("no reconnect");
     again.open();
     expect(again.sent).toEqual([{ type: "subscribe", fromSeq: 9, agentEvents: false }]);
+  });
+
+  it("resumes worker updates past an unknown legacy role without admitting it", async () => {
+    const initial = liveClient();
+    await vi.runOnlyPendingTimersAsync();
+    const { snapshot, client } = await initial;
+    const agent = snapshot.sessions.find((session) => session.role === "agent");
+    if (!agent) throw new Error("Missing agent in mock snapshot");
+    const worker = { ...agent, id: "worker-1", role: "worker", status: "running", archivedAt: null };
+    const socket = new RealtimeSocket("ws://127.0.0.1:1/ws");
+    client.subscribe = socket.subscribe.bind(socket);
+    client.onConnectionChange = socket.onState.bind(socket);
+    const queries = new QueryClient();
+    const stop = startRealtime(client, queries);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const first = FakeSocket.instances[0];
+      if (!first) throw new Error("no socket");
+      const hello = { type: "hello", protocolVersion: 1, serverVersion: "1", seq: snapshot.seq };
+      first.open();
+      first.push(hello);
+      const created = {
+        seq: snapshot.seq + 1,
+        ts,
+        type: "session.created",
+        sessionId: worker.id,
+        payload: { session: worker },
+      };
+      const legacy = {
+        ...created,
+        seq: created.seq + 1,
+        sessionId: "legacy",
+        payload: { session: { ...worker, id: "legacy", role: "legacy-custom" } },
+      };
+      first.push({ type: "events", events: [created, legacy] });
+      first.drop();
+      await vi.advanceTimersByTimeAsync(600);
+      const second = FakeSocket.instances[1];
+      if (!second) throw new Error("no reconnect");
+      second.open();
+      expect(second.sent).toEqual([{ type: "subscribe", fromSeq: legacy.seq, agentEvents: false }]);
+      second.push({ ...hello, seq: legacy.seq + 1 });
+      const completed = {
+        ...created,
+        seq: legacy.seq + 1,
+        type: "session.updated",
+        payload: { session: { ...worker, status: "completed" } },
+      };
+      second.push({ type: "events", events: [completed, created] });
+      const cached = queries.getQueryData<Snapshot>(snapshotKey);
+      const ids = [worker.id, legacy.sessionId];
+      expect(cached?.sessions.filter((s) => ids.includes(s.id))).toEqual([
+        expect.objectContaining({ id: worker.id, role: "worker", status: "completed" }),
+      ]);
+      expect(cached?.seq).toBe(completed.seq);
+    } finally {
+      stop();
+      queries.clear();
+    }
   });
 
   it("stops reconnecting and invokes onAuthRevoked on close code 4001", () => {

@@ -200,20 +200,13 @@ pub fn is_primary_shortcut_modifier(mods: &gpui::Modifiers) -> bool {
     is_primary_shortcut_modifier_for_os(IS_MACOS, mods)
 }
 
+#[path = "generated_spacing.rs"]
+mod generated_spacing;
+
 pub mod space {
-    pub const S0_5U: f32 = 2.0;
-    pub const S1U: f32 = 4.0;
-    pub const S1_5U: f32 = 6.0;
-    pub const S2U: f32 = 8.0;
-    pub const S2_5U: f32 = 10.0;
-    pub const S3U: f32 = 12.0;
-    pub const S3_5U: f32 = 14.0;
-    pub const S4U: f32 = 16.0;
-    pub const S5U: f32 = 20.0;
-    pub const S6U: f32 = 24.0;
-    pub const S7U: f32 = 32.0;
-    pub const S8U: f32 = 48.0;
-    pub const S9U: f32 = 72.0;
+    pub use super::generated_spacing::{
+        S0_5U, S1_5U, S1U, S2_5U, S2U, S3_5U, S3U, S4U, S5U, S6U, S7U, S8U, S9U,
+    };
 
     pub mod legacy {
         pub const PX0_5: f32 = 0.5;
@@ -242,21 +235,7 @@ pub mod space {
     }
 }
 
-pub const SPACE_SCALE: [f32; 13] = [
-    space::S0_5U,
-    space::S1U,
-    space::S1_5U,
-    space::S2U,
-    space::S2_5U,
-    space::S3U,
-    space::S3_5U,
-    space::S4U,
-    space::S5U,
-    space::S6U,
-    space::S7U,
-    space::S8U,
-    space::S9U,
-];
+pub const SPACE_SCALE: [f32; generated_spacing::SPACE_SCALE.len()] = generated_spacing::SPACE_SCALE;
 
 pub mod border {
     pub const HAIRLINE: f32 = 1.0;

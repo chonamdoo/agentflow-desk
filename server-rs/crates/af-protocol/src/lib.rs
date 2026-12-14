@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod a2ui_express;
 pub mod bots;
 pub mod capabilities;
 pub mod delegation;
@@ -13,6 +14,28 @@ pub use af_policy::{policy_scalars, swarm_scalars};
 pub mod settings;
 pub mod usage;
 
+pub use a2ui_express::{
+    A2UI_ALLOWED_EXPRESSION_FUNCTIONS, A2UI_ALLOWED_LEGACY_KINDS, A2UI_CATALOG_ID,
+    A2UI_CORE_CATALOG_COMPONENTS, A2UI_EXPRESS_EXCLUDED_SYNTAX, A2UI_EXPRESS_SUPPORTED_SYNTAX,
+    A2UI_EXTENDED_CATALOG_COMPONENTS, A2UI_EXTENDED_LEGACY_KINDS, A2UI_LEGACY_WIRE_VERSION,
+    A2UI_MAX_BLOCKS_PER_DOCUMENT, A2UI_MAX_BRANCH_COMBINATIONS, A2UI_MAX_COMPONENTS,
+    A2UI_MAX_DATA_DEPTH, A2UI_MAX_DATA_ENTRIES, A2UI_MAX_EVAL_STEPS, A2UI_MAX_EVALUATED_BYTES,
+    A2UI_MAX_EXPR_ARRAY_LEN, A2UI_MAX_EXPR_DEPTH, A2UI_MAX_FMT_CHARS, A2UI_MAX_FMT_PLACEHOLDERS,
+    A2UI_MAX_GRAPH_VISITS, A2UI_MAX_IDENTIFIER_LEN, A2UI_MAX_NESTING_DEPTH, A2UI_MAX_POINTER_LEN,
+    A2UI_MAX_SOURCE_BYTES, A2UI_MAX_STATEMENTS, A2UI_MAX_STRING_LEN,
+    A2UI_REJECTED_CATALOG_COMPONENTS, A2UI_WIRE_VERSION, A2UiActionAuthorizationRequest,
+    A2UiActionDenyReason, A2UiActorSessionKind, A2UiAuthorizedActionGrant, A2UiCatalogProfile,
+    A2UiCompileOptions, A2UiCompiledSurface, A2UiCreateSurfacePayload, A2UiDataModelUpdate,
+    A2UiDeleteSurfacePayload, A2UiExpressError, A2UiInputSizeLimits, A2UiRejectionCode,
+    A2UiReplayMode, A2UiServerApprovalRecord, A2UiSurfaceIssuer, A2UiUpdateComponentsPayload,
+    A2UiUpdateDataModelPayload, A2UiValidatedSurface, A2UiWireComponent, A2UiWireFormat,
+    A2UiWireMessage, A2UiWorkBudgetLimits, ExtractedA2UiBlock, ExtractedDocumentBlocks,
+    authorize_privileged_action, canonical_number_string, coerce_a2ui_string, compile_a2ui_express,
+    evaluate_a2ui_expression, extract_a2ui_document_blocks, is_forbidden_approval_copy,
+    is_forbidden_component_name, is_forbidden_title, is_privileged_action_name,
+    is_rejected_catalog_component, is_secret_field_hint, resolve_json_pointer,
+    revalidate_surface_with_data_update, validate_stored_record, validate_wire_messages,
+};
 pub use bots::{BotDirectWriteScope, BotEffectiveWriteScope, BotWriteScopeReason};
 pub use capabilities::{
     CAPABILITIES_SCHEMA, CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId, CapabilityState,

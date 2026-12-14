@@ -962,7 +962,35 @@ impl<'a> Scanner<'a> {
                 break;
             }
         }
+        self.scan_jsx_generic_arguments();
         self.scan_jsx_open_tag_tail();
+    }
+
+    fn scan_jsx_generic_arguments(&mut self) {
+        if self.peek(0) != Some(b'<') {
+            return;
+        }
+        let mut angle = 0usize;
+        let mut brace = 0usize;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' || b == b'\'' {
+                self.scan_js_quoted_string(b);
+                continue;
+            }
+            let after_equals = self.pos > 0 && self.bytes[self.pos - 1] == b'=';
+            match b {
+                b'{' => brace += 1,
+                b'}' => brace = brace.saturating_sub(1),
+                b'<' => angle += 1,
+                b'>' if !after_equals => angle = angle.saturating_sub(1),
+                _ => {}
+            }
+            self.push_code_byte(b);
+            if angle == 0 && brace == 0 {
+                return;
+            }
+        }
     }
 
     fn scan_jsx_open_tag_tail(&mut self) {

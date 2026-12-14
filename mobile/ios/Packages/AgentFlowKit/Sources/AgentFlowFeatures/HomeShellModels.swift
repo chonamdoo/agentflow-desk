@@ -106,6 +106,115 @@ public struct HomeComposerQuickAction: Identifiable, Sendable, Equatable {
     }
 }
 
+public enum HomeStartCopy {
+    public static let title = "무엇을 도와드릴까요?"
+    public static let subtitle = "한 줄의 메모부터 함께 시작해요."
+    public static let editBeforeSendHint = "보내기 전에 내용을 고칠 수 있어요."
+    public static let loadingTitle = "이전 대화를 불러오고 있어요."
+}
+
+public struct HomeStarterItem: Identifiable, Sendable, Equatable {
+    public enum Action: Sendable, Equatable {
+        case fillPrompt(String)
+        case openProjectPicker
+    }
+
+    public enum IconTone: Sendable, Equatable {
+        case accent
+        case done
+        case running
+        case ember
+    }
+
+    public let id: String
+    public let title: String
+    public let systemImage: String
+    public let trailingSystemImage: String
+    public let iconTone: IconTone
+    public let action: Action
+
+    public init(
+        id: String,
+        title: String,
+        systemImage: String,
+        trailingSystemImage: String,
+        iconTone: IconTone = .accent,
+        action: Action
+    ) {
+        self.id = id
+        self.title = title
+        self.systemImage = systemImage
+        self.trailingSystemImage = trailingSystemImage
+        self.iconTone = iconTone
+        self.action = action
+    }
+
+    public static let defaultItems: [HomeStarterItem] = [
+        HomeStarterItem(
+            id: "polish-writing",
+            title: "글 다듬기",
+            systemImage: "pencil.line",
+            trailingSystemImage: "arrow.up.right",
+            iconTone: .accent,
+            action: .fillPrompt("아래 초안을 읽는 사람이 바로 이해할 수 있게 문장을 다듬어 줘.")
+        ),
+        HomeStarterItem(
+            id: "organize-todos",
+            title: "할 일 정리하기",
+            systemImage: "checklist",
+            trailingSystemImage: "arrow.up.right",
+            iconTone: .done,
+            action: .fillPrompt("아래 메모에서 해야 할 일을 순서와 우선순위로 정리해 줘.")
+        ),
+        HomeStarterItem(
+            id: "continue-project",
+            title: "프로젝트 이어가기",
+            systemImage: "folder",
+            trailingSystemImage: "chevron.right",
+            iconTone: .running,
+            action: .openProjectPicker
+        )
+    ]
+}
+
+public enum ComposerFooterStyle: Sendable, Equatable {
+    case workspace
+    case status
+
+    public var systemImage: String {
+        switch self {
+        case .workspace:
+            return "folder"
+        case .status:
+            return "info.circle"
+        }
+    }
+
+    public var accessibilityIdentifier: String {
+        switch self {
+        case .workspace:
+            return "room-workspace-footer"
+        case .status:
+            return "home-composer-footer"
+        }
+    }
+
+    public func accessibilityLabel(for cleanFooter: String) -> String {
+        switch self {
+        case .workspace:
+            return "작업 폴더 \(cleanFooter)"
+        case .status:
+            return cleanFooter
+        }
+    }
+}
+
+public enum TargetSheetDismissPolicy {
+    public static func shouldFocusComposer(didSelectTarget: Bool) -> Bool {
+        didSelectTarget
+    }
+}
+
 public enum HomeComposerStateHelper {
     public static let placeholder = "메시지나 작업을 입력하세요"
 
@@ -113,8 +222,59 @@ public enum HomeComposerStateHelper {
         rawText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    public static func canSend(text: String, isConnected: Bool, isSending: Bool) -> Bool {
-        isConnected && !isSending && !trimmedPrompt(text).isEmpty
+    public static func canSend(
+        text: String,
+        attachments: [ChatAttachmentDraft] = [],
+        isConnected: Bool,
+        isSending: Bool
+    ) -> Bool {
+        isConnected && !isSending && (!trimmedPrompt(text).isEmpty || !attachments.isEmpty)
+    }
+
+    public static func allowsHomeAttachments(
+        selectedProjectId: String?,
+        composerText: String,
+        attachments: [ChatAttachmentDraft]
+    ) -> Bool {
+        let hasProject = selectedProjectId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let hasDirective = !hasProject && parseHomeProjectDirective(composerText) != nil
+        return (!hasProject && !hasDirective) || !attachments.isEmpty
+    }
+
+    public static func footerStyle(
+        selectedProjectName: String?,
+        hasDirective: Bool,
+        needsTarget: Bool,
+        estopActive: Bool,
+        canEditWorkspace: Bool
+    ) -> ComposerFooterStyle {
+        guard !needsTarget, !estopActive, canEditWorkspace else {
+            return .status
+        }
+        if let selectedProjectName,
+           !selectedProjectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .workspace
+        }
+        return hasDirective ? .workspace : .status
+    }
+
+    public static func footerAccessibilityLabel(
+        footerText: String,
+        selectedProjectName: String?,
+        hasDirective: Bool,
+        needsTarget: Bool,
+        estopActive: Bool,
+        canEditWorkspace: Bool
+    ) -> String {
+        let clean = footerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let style = footerStyle(
+            selectedProjectName: selectedProjectName,
+            hasDirective: hasDirective,
+            needsTarget: needsTarget,
+            estopActive: estopActive,
+            canEditWorkspace: canEditWorkspace
+        )
+        return style.accessibilityLabel(for: clean)
     }
 
     public static func quickActions(isConnected: Bool) -> [HomeComposerQuickAction] {
