@@ -135,7 +135,7 @@ export function AgentsPage({ tab, projectId }: { tab: AgentTab; projectId: strin
                   </button>
                 </div>
                 {mcpSubTab === "marketplace" ? (
-                  <McpMarketplaceView />
+                  <McpMarketplaceView projectId={scope} />
                 ) : (
                   <McpServers projectId={scope} />
                 )}

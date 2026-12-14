@@ -46,9 +46,13 @@ final class IosFourVisualParityFixesTests: XCTestCase {
         XCTAssertTrue(RoomDetailView.isRawRoomIdentifier("room-a8f3d4a4-a2f0-40b9-86db-4591518f4b36"))
         XCTAssertTrue(RoomDetailView.isRawRoomIdentifier("a8f3d4a4-a2f0-40b9-86db-4591518f4b36"))
         XCTAssertTrue(RoomDetailView.isRawRoomIdentifier("room_deadbeef"))
+        XCTAssertTrue(RoomDetailView.isRawRoomIdentifier("room-release-check"))
+        XCTAssertTrue(RoomDetailView.isRawRoomIdentifier("room-incident-triage"))
+        XCTAssertTrue(RoomDetailView.isRawRoomIdentifier("room_release_check"))
         XCTAssertFalse(RoomDetailView.isRawRoomIdentifier("room-w2"))
         XCTAssertFalse(RoomDetailView.isRawRoomIdentifier("agentflow-desk"))
         XCTAssertFalse(RoomDetailView.isRawRoomIdentifier("릴리즈 점검"))
+        XCTAssertFalse(RoomDetailView.isRawRoomIdentifier("room-디자인-검토"))
 
         let roomWithRawPath = RoomSummary(
             id: rawId,
@@ -60,6 +64,28 @@ final class IosFourVisualParityFixesTests: XCTestCase {
             workspacePath: "/state/rooms/\(rawId)"
         )
         XCTAssertEqual(RoomDetailView.resolvedFooterLabel(for: roomWithRawPath), "릴리즈 점검")
+
+        let roomWithSlugIdPath = RoomSummary(
+            id: "room-release-check",
+            name: "릴리즈 점검",
+            mode: "coordinator",
+            state: "IDLE",
+            memberCount: 2,
+            maxHops: 4,
+            workspacePath: "/state/rooms/room-release-check"
+        )
+        XCTAssertEqual(RoomDetailView.resolvedFooterLabel(for: roomWithSlugIdPath), "릴리즈 점검")
+
+        let roomWithOnlySlugIdName = RoomSummary(
+            id: "room-release-check",
+            name: "room-release-check",
+            mode: "coordinator",
+            state: "IDLE",
+            memberCount: 2,
+            maxHops: 4,
+            workspacePath: "/state/rooms/room-release-check"
+        )
+        XCTAssertNil(RoomDetailView.resolvedFooterLabel(for: roomWithOnlySlugIdName))
 
         let roomWithNamedWorkspace = RoomSummary(
             id: rawId,

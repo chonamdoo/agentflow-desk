@@ -499,7 +499,7 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let items: [SessionItemDTO]?
 }
 
-public struct ChatAttachmentUploadDTO: Encodable, Sendable {
+public struct ChatAttachmentUploadDTO: Codable, Sendable {
     public let name: String
     public let mimeType: String
     public let dataBase64: String

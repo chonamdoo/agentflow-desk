@@ -196,12 +196,25 @@ async fn drain_ws_events_to_head(
 
     while *cursor_seq < target {
         let since = *cursor_seq;
-        let Ok(events) = run_db(db, move |d| {
-            d.list_events_in_range(since, target, EVENT_DRAIN_PAGE_SIZE)
+        let events = match run_db(db, move |d| {
+            let mut events = d.list_events_in_range(since, target, EVENT_DRAIN_PAGE_SIZE)?;
+            crate::features::read_api::registry::Registry::events(d, &mut events)?;
+            Ok(events)
         })
         .await
-        else {
-            return Ok(());
+        {
+            Ok(events) => events,
+            Err(err) => {
+                eprintln!("WS event drain failed at {since}: {err}");
+                let frame = json!({
+                    "type": "resync", "reason": "gap", "seq": target,
+                    "requestedFromSeq": since, "headSeq": target
+                });
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .map_err(|_| ())?;
+                return Err(());
+            }
         };
         if events.is_empty() {
             *cursor_seq = target;

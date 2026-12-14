@@ -886,11 +886,13 @@ public enum RoomCardActionKind: String, Sendable, Equatable, Hashable, Codable, 
 public enum RoomSendMode: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
     case steer = "steer"
     case stopAndSend = "stop_and_send"
+    case queue
 
     public var labelKo: String {
         switch self {
         case .steer: return "진행 중 방향 전달"
         case .stopAndSend: return "멈추고 새로 보내기"
+        case .queue: return "대기열에 추가"
         }
     }
 }

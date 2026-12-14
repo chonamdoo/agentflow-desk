@@ -14,6 +14,7 @@ import {
   fetchChannelPairings,
   fetchChannelTickets,
   fetchUnifiedConnectors,
+  isMessengerAdapterStatus,
   issueChannelTicket,
   type McpConnectorSummary,
   type MessengerAdapterStatus,
@@ -84,7 +85,11 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
         fetchUnifiedConnectors(signal).catch(() => null),
       ]);
       if (signal?.aborted) return;
-      setConnectors(Array.isArray(connectorData.connectors) ? connectorData.connectors : []);
+      setConnectors(
+        Array.isArray(connectorData.connectors)
+          ? connectorData.connectors.filter(isMessengerAdapterStatus)
+          : [],
+      );
       setRecentEvents(Array.isArray(connectorData.recentEvents) ? connectorData.recentEvents : []);
       if (unifiedData) {
         setUnifiedConnectors(Array.isArray(unifiedData.connectors) ? unifiedData.connectors : []);
@@ -159,7 +164,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
         }
       />
 
-      <div className="flex items-center gap-0.5 border-b border-line px-4 sm:px-6">
+      <div className="flex shrink-0 flex-wrap items-center gap-0.5 border-b border-line px-4 sm:px-6">
         {CHANNEL_TABS.map((tab) => {
           const active = activeTab === tab.id;
           return (
@@ -195,12 +200,12 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
           <div className="flex flex-col gap-6">
             <ConnectorCards
               connectors={connectors}
-              onConfigure={async (provider, config) => {
-                await configureChannelConnector(provider, config);
+              onConfigure={async (provider, config, connectorId) => {
+                await configureChannelConnector(provider, config, connectorId);
                 await reloadAll();
               }}
-              onDisconnect={async (provider) => {
-                await removeChannelConnector(provider);
+              onDisconnect={async (provider, connectorId) => {
+                await removeChannelConnector(provider, connectorId);
                 await reloadAll();
               }}
               onTestDelivery={async (provider, input) => {

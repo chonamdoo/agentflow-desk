@@ -363,8 +363,10 @@ public struct RoomDetailView: View {
     private let sessionScope: MobileScope?
     private let estopActive: Bool
     private let onOpenBotHandoff: ((RoomBotHandoff) -> Void)?
+    private let onOpenConnection: (() -> Void)?
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dismiss) private var dismiss
     @State private var editSheetPresented = false
     @FocusState private var composerFocused: Bool
 
@@ -376,7 +378,8 @@ public struct RoomDetailView: View {
         realtimeClient: any RoomRealtimeClient,
         sessionScope: MobileScope? = .standard,
         estopActive: Bool = false,
-        onOpenBotHandoff: ((RoomBotHandoff) -> Void)? = nil
+        onOpenBotHandoff: ((RoomBotHandoff) -> Void)? = nil,
+        onOpenConnection: (() -> Void)? = nil
     ) {
         self.roomId = roomId
         self.initialRoomName = initialRoomName
@@ -386,6 +389,7 @@ public struct RoomDetailView: View {
         self.sessionScope = sessionScope
         self.estopActive = estopActive
         self.onOpenBotHandoff = onOpenBotHandoff
+        self.onOpenConnection = onOpenConnection
     }
 
     private var canMutate: Bool {
@@ -445,15 +449,70 @@ public struct RoomDetailView: View {
         let state = store.state
         let room = state.room
         let candidates = memberCandidates(for: room)
+        let memberSubtitle = Self.memberSubtitle(
+            for: room,
+            resolvedNames: room.map { currentRoom in
+                resolvedMemberDetails(for: currentRoom).map { member in
+                    member.displayName ?? botById[member.botId]?.displayName ?? member.botId
+                }
+            } ?? []
+        )
 
-        ScrollView {
+        VStack(spacing: 0) {
+            #if os(iOS)
+            AgentFlowMobileHeader(
+                title: room?.name ?? initialRoomName,
+                subtitle: memberSubtitle,
+                subtitleIdentifier: "room-member-subtitle"
+            ) {
+                AgentFlowCircleIconButton(
+                    systemName: "arrow.left",
+                    accessibilityLabel: "뒤로",
+                    accessibilityIdentifier: "room-back-button"
+                ) {
+                    dismiss()
+                }
+            } trailing: {
+                if let onOpenConnection {
+                    AgentFlowCircleIconButton(
+                        systemName: "laptopcomputer",
+                        accessibilityLabel: "기기 연결",
+                        accessibilityIdentifier: "room-connection-button",
+                        action: onOpenConnection
+                    )
+                } else if canMutate, room != nil {
+                    AgentFlowCircleIconButton(
+                        systemName: "person.2",
+                        accessibilityLabel: UserFacingCopy.editRoomMembersTitle,
+                        accessibilityIdentifier: "room-edit-members-button"
+                    ) {
+                        editSheetPresented = true
+                    }
+                } else {
+                    Color.clear.frame(width: 44, height: 44)
+                }
+            }
+            #endif
+
+            ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                if let error = state.errorMessage {
+                if let error = state.errorMessage, !Self.isOfflineConnectionError(error) {
                     RefusalNoticeBanner(title: "그룹 대화 오류", detail: error)
                 }
 
                 if let room {
-                    roomHeaderCard(room, palette: palette)
+                    let isIdleStarterRoom = room.messages.isEmpty
+                        && !room.isActive
+                        && !room.isHalted
+                        && state.liveProgress == nil
+                        && room.activeChainTokensUsed == 0
+                        && room.ownerCards.isEmpty
+                        && state.pendingCommitHandoff == nil
+                        && (state.commitStatusBanner?.isEmpty ?? true)
+                        && (room.starterPrompt?.isEmpty ?? true)
+                    if !isIdleStarterRoom {
+                        roomHeaderCard(room, palette: palette)
+                    }
 
                     let now = Date()
                     let hasActiveHaltedCard = room.ownerCards.contains {
@@ -470,7 +529,7 @@ public struct RoomDetailView: View {
                             )
                             .accessibilityIdentifier("room-halt-reason-banner")
 
-                            if room.canResume && !hasActiveHaltedCard && canMutate {
+                            if room.canResume && !hasActiveHaltedCard && canMutate && state.canStartDelivery {
                                 Button {
                                     guard !state.isSending else { return }
                                     store.send(.resumeRoom(prompt: nil, now: Date()))
@@ -538,10 +597,14 @@ public struct RoomDetailView: View {
 
                 if let room {
                     if room.messages.isEmpty && state.liveProgress == nil {
-                        EmptyStateCard(
-                            title: "아직 메시지가 없습니다",
-                            detail: "아래 입력창에서 @봇 이름으로 특정 봇을 부르거나 전체 그룹에 메시지를 보내 보세요."
-                        )
+                        let participantCount = max(resolvedMemberDetails(for: room).count, room.memberCount)
+                        Text(Self.participantIntroCopy(memberCount: participantCount))
+                            .font(AgentFlowFont.body)
+                            .foregroundStyle(palette.fg)
+                            .lineSpacing(AgentFlowSpace.u1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, AgentFlowSpace.u1)
+                            .accessibilityIdentifier("room-participant-intro")
                     } else {
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                             if state.hasMoreMessages {
@@ -631,17 +694,45 @@ public struct RoomDetailView: View {
             .background(ChatBottomAnchor())
             #endif
         }
-        .refreshable {
-            store.send(.refresh)
+            .refreshable {
+                store.send(.refresh)
+            }
+            .scrollDismissesKeyboard(.immediately)
         }
-        .scrollDismissesKeyboard(.immediately)
         .screenBackground(palette)
-        .navigationTitle(room?.name ?? initialRoomName)
         #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
+        .toolbar(.hidden, for: .navigationBar)
+        #else
+        .navigationTitle(room?.name ?? initialRoomName)
         .toolbar {
-            if canMutate, room != nil {
+            ToolbarItem(placement: .principal) {
+                VStack(spacing: AgentFlowSpace.u0_5) {
+                    Text(room?.name ?? initialRoomName)
+                        .font(AgentFlowFont.title)
+                        .foregroundStyle(palette.fg)
+                        .lineLimit(1)
+                    if let memberSubtitle {
+                        Text(memberSubtitle)
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg3)
+                            .lineLimit(1)
+                            .accessibilityIdentifier("room-member-subtitle")
+                    }
+                }
+            }
+            if let onOpenConnection {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(action: onOpenConnection) {
+                        Image(systemName: "laptopcomputer")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(palette.fg)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Circle())
+                    }
+                    .accessibilityLabel("기기 연결")
+                    .accessibilityIdentifier("room-connection-button")
+                }
+            } else if canMutate, room != nil {
                 ToolbarItem(placement: .primaryAction) {
                     Button(UserFacingCopy.editRoomMembersTitle) {
                         editSheetPresented = true
@@ -650,6 +741,7 @@ public struct RoomDetailView: View {
                 }
             }
         }
+        #endif
         .safeAreaInset(edge: .bottom, spacing: 0) {
             composerBar(room: room, candidates: candidates, palette: palette)
         }
@@ -666,6 +758,11 @@ public struct RoomDetailView: View {
         }
         .onAppear {
             store.send(.open(roomId: roomId))
+        }
+        .onChange(of: store.state.roomId) { previous, current in
+            if previous == roomId, current == nil {
+                store.send(.open(roomId: roomId))
+            }
         }
         .onChange(of: store.state.pendingBotHandoff) { _, handoff in
             guard let handoff else { return }
@@ -1013,7 +1110,7 @@ public struct RoomDetailView: View {
             } else {
                 switch card.kind {
                 case .haltedLoop, .haltedBudget:
-                    if room.canResume {
+                    if room.canResume && store.state.canStartDelivery {
                         Button {
                             guard !store.state.isSending else { return }
                             store.send(.resumeRoom(prompt: nil, now: Date()))
@@ -1242,7 +1339,8 @@ public struct RoomDetailView: View {
         let suggestionList = activeQuery.map {
             RoomMentionParser.matchingCandidates(for: $0, candidates: candidates)
         } ?? candidates
-        let canCompose = canMutate && (room?.canSendMessage == true || room?.canResume == true)
+        let canCompose = canMutate && store.state.delivery != nil && store.state.pending == nil
+            && (room?.canSendMessage == true || room?.canResume == true)
         let hasPendingAskOwner = room?.pendingAskOwnerCard(at: Date()) != nil
         let isRoomRunning = room?.isActive == true
         let canSendNow = canCompose
@@ -1250,10 +1348,75 @@ public struct RoomDetailView: View {
             && !store.state.isSending
             && (!store.state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.state.attachments.isEmpty)
 
+        let isOfflineError = Self.isOfflineConnectionError(store.state.errorMessage)
+        let hasDraft = !store.state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !store.state.attachments.isEmpty
+        let visibilityCount = max(candidates.count, room?.memberCount ?? 0)
+        let composerRoomTools: [ComposerRoomToolAction] = {
+            var tools: [ComposerRoomToolAction] = []
+            if canCompose {
+                tools.append(
+                    ComposerRoomToolAction(
+                        id: "room-deep-drill-toggle",
+                        title: store.state.deepDrill ? "딥 드릴 끄기" : "딥 드릴 켜기",
+                        systemImage: "scope",
+                        action: { store.send(.toggleDeepDrill) }
+                    )
+                )
+            }
+            if canMutate, room != nil {
+                tools.append(
+                    ComposerRoomToolAction(
+                        id: "room-edit-members-button",
+                        title: UserFacingCopy.editRoomMembersTitle,
+                        systemImage: "person.2",
+                        action: { editSheetPresented = true }
+                    )
+                )
+            }
+            return tools
+        }()
+        let resolvedWorkspaceFooter: String? = {
+            guard let label = Self.resolvedFooterLabel(for: room) else { return nil }
+            let roomTitle = room?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return label == roomTitle ? nil : label
+        }()
+
         VStack(spacing: 0) {
+            if let record = store.state.pending {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    Group {
+                        if record.confirmed {
+                            Text("전송됐지만 기기에서 기록을 지우지 못했어요. 기록만 지워 주세요.")
+                        } else if record.damaged {
+                            Text("보류 기록이 손상됐어요. 대화 내역을 확인한 뒤 기록을 지워 주세요.")
+                        } else {
+                            Text("전송 결과를 확인하지 못했어요. 대화 내역을 먼저 확인하세요. 기록을 지우면 같은 요청으로 다시 보낼 수 없어요.")
+                        }
+                    }
+                    .font(.footnote)
+                    HStack(spacing: AgentFlowSpace.u3) {
+                        if !record.damaged && !record.confirmed && canMutate {
+                            Button("같은 요청 다시 보내기") { store.send(.retryDelivery(record)) }
+                                .accessibilityIdentifier("room-send-retry")
+                        }
+                        if isOfflineError {
+                            Button("다시 연결") { store.send(.refresh) }
+                                .foregroundStyle(palette.accent)
+                                .frame(minHeight: 44)
+                                .accessibilityIdentifier("room-offline-reconnect")
+                        }
+                        Button("기록 지우기", role: .destructive) { store.send(.discardDelivery(record)) }
+                            .accessibilityIdentifier("room-send-discard")
+                    }
+                    .disabled(store.state.isSending)
+                }
+                .padding(.horizontal, AgentFlowSpace.u3_5)
+                .padding(.top, AgentFlowSpace.u2)
+            }
             if isRoomRunning && canCompose {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: AgentFlowSpace.u1_5) {
                         ForEach(RoomSendMode.allCases, id: \.rawValue) { mode in
                             FilterChip(
                                 title: mode.labelKo,
@@ -1264,39 +1427,43 @@ public struct RoomDetailView: View {
                             .accessibilityIdentifier("room-send-mode-\(mode.rawValue)")
                         }
                     }
-                    .padding(.horizontal, AgentFlowSpace.u4)
+                    .padding(.horizontal, AgentFlowSpace.u3_5)
                 }
                 .padding(.top, AgentFlowSpace.u2)
             }
 
-            if canCompose {
+            if canCompose && (activeQuery != nil || store.state.deepDrill) {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        FilterChip(
-                            title: store.state.deepDrill ? "딥 드릴 ON" : "딥 드릴",
-                            isSelected: store.state.deepDrill
-                        ) {
-                            store.send(.toggleDeepDrill)
-                        }
-                        .accessibilityIdentifier("room-deep-drill-toggle")
-
-                        ForEach(suggestionList) { candidate in
-                            Button {
-                                store.send(.insertMention(token: candidate.insertToken))
-                            } label: {
-                                Text("@\(candidate.displayName)")
-                                    .font(AgentFlowFont.xxxs.weight(.semibold))
-                                    .foregroundStyle(palette.fg2)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 5)
-                                    .background(Capsule(style: .continuous).fill(palette.s1))
-                                    .overlay(Capsule(style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                    HStack(spacing: AgentFlowSpace.u1_5) {
+                        if store.state.deepDrill {
+                            FilterChip(
+                                title: "딥 드릴 ON",
+                                isSelected: true
+                            ) {
+                                store.send(.toggleDeepDrill)
                             }
-                            .buttonStyle(TactilePillButtonStyle())
-                            .accessibilityIdentifier("room-mention-chip-\(candidate.botId)")
+                            .accessibilityIdentifier("room-deep-drill-active-badge")
+                        }
+
+                        if activeQuery != nil {
+                            ForEach(suggestionList) { candidate in
+                                Button {
+                                    store.send(.insertMention(token: candidate.insertToken))
+                                } label: {
+                                    Text("@\(candidate.displayName)")
+                                        .font(AgentFlowFont.xxxs.weight(.semibold))
+                                        .foregroundStyle(palette.fg2)
+                                        .padding(.horizontal, AgentFlowSpace.u2_5)
+                                        .padding(.vertical, AgentFlowSpace.u1_5)
+                                        .background(Capsule(style: .continuous).fill(palette.s1))
+                                        .overlay(Capsule(style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                                }
+                                .buttonStyle(TactilePillButtonStyle())
+                                .accessibilityIdentifier("room-mention-chip-\(candidate.botId)")
+                            }
                         }
                     }
-                    .padding(.horizontal, AgentFlowSpace.u4)
+                    .padding(.horizontal, AgentFlowSpace.u3_5)
                 }
                 .padding(.top, AgentFlowSpace.u2)
             }
@@ -1311,6 +1478,14 @@ public struct RoomDetailView: View {
                 )
                 .padding(.horizontal, AgentFlowSpace.u4)
                 .padding(.top, AgentFlowSpace.u2)
+            }
+
+            if isOfflineError && store.state.pending == nil {
+                RoomOfflineReconnectButton(
+                    hasDraft: hasDraft,
+                    palette: palette,
+                    onReconnect: { store.send(.refresh) }
+                )
             }
 
             UnifiedChatComposer(
@@ -1336,13 +1511,15 @@ public struct RoomDetailView: View {
                     set: { store.send(.updateAttachments($0)) }
                 ),
                 onAttachmentError: { store.send(.reportAttachmentError($0)) },
+                roomTools: composerRoomTools,
                 replyTargetConfig: UnifiedComposerReplyTargetConfig(
                     selection: store.state.replyTarget,
                     candidates: activeReplyCandidates(for: room, from: candidates),
+                    visibilityMemberCount: visibilityCount > 0 ? visibilityCount : nil,
                     isDisabled: !canCompose || store.state.isSending,
                     onSelect: { store.send(.selectReplyTarget($0)) }
                 ),
-                footerLabel: Self.resolvedFooterLabel(for: room),
+                footerLabel: resolvedWorkspaceFooter,
                 textFieldIdentifier: "room-composer-field",
                 sendButtonIdentifier: "room-composer-send",
                 voiceButtonIdentifier: "room-composer-voice-mic",
@@ -1355,18 +1532,63 @@ public struct RoomDetailView: View {
         }
     }
 
+    public nonisolated static func memberSubtitle(for room: RoomSummary?, resolvedNames: [String]) -> String? {
+        let cleaned = resolvedNames
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return nil }
+        return cleaned.joined(separator: " · ")
+    }
+
+    public nonisolated static func participantIntroCopy(memberCount: Int) -> String {
+        let count = max(1, memberCount)
+        return "\(count)명이 함께 보는 대화입니다. 답장할 봇은 아래에서 지정하세요."
+    }
+
+    public nonisolated static func isOfflineConnectionError(_ errorMessage: String?) -> Bool {
+        guard let raw = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return false
+        }
+        let lower = raw.lowercased()
+        let markers = [
+            "could not connect",
+            "cannot connect",
+            "network connection was lost",
+            "not connected to the internet",
+            "timed out",
+            "offline",
+            "connection refused",
+            "오프라인",
+            "연결할 수 없",
+            "서버에 연결",
+            "네트워크 연결"
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
     public nonisolated static func resolvedFooterLabel(for room: RoomSummary?) -> String? {
+        let roomId = room?.id.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if let workspace = room?.displayWorkspaceLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
            !workspace.isEmpty,
-           !isRawRoomIdentifier(workspace) {
+           !isRawRoomIdentifier(workspace),
+           !matchesMachineRoomId(workspace, roomId: roomId) {
             return workspace
         }
         if let name = room?.name.trimmingCharacters(in: .whitespacesAndNewlines),
            !name.isEmpty,
-           !isRawRoomIdentifier(name) {
+           !isRawRoomIdentifier(name),
+           !matchesMachineRoomId(name, roomId: roomId) {
             return name
         }
         return nil
+    }
+
+    private nonisolated static func matchesMachineRoomId(_ value: String, roomId: String) -> Bool {
+        guard !roomId.isEmpty else { return false }
+        let lowerValue = value.lowercased()
+        let lowerRoomId = roomId.lowercased()
+        return lowerValue == lowerRoomId && (lowerRoomId.hasPrefix("room_") || lowerRoomId.hasPrefix("room-"))
     }
 
     public nonisolated static func isRawRoomIdentifier(_ value: String) -> Bool {
@@ -1379,6 +1601,12 @@ public struct RoomDetailView: View {
                 return true
             }
             if suffix.count >= 8 && suffix.allSatisfy({ $0.isHexDigit || $0 == "-" }) {
+                return true
+            }
+            let segments = suffix.split(whereSeparator: { $0 == "-" || $0 == "_" })
+            if segments.count >= 2 &&
+               suffix.count >= 8 &&
+               suffix.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) {
                 return true
             }
         }
@@ -1457,9 +1685,11 @@ public struct RoomDetailView: View {
             return "확인이 필요한 질문에 답변하세요…"
         }
         if isRunning {
-            return sendMode == .steer
-                ? "진행 중인 대화에 방향 추가 또는 @봇 호출"
-                : "멈추고 새 지시 보내기 또는 @봇 호출"
+            switch sendMode {
+            case .steer: return "진행 중인 대화에 방향 추가 또는 @봇 호출"
+            case .stopAndSend: return "멈추고 새 지시 보내기 또는 @봇 호출"
+            case .queue: return "현재 작업이 끝나면 보낼 메시지 입력"
+            }
         }
         return isCompleted ? "후속 메시지 입력 또는 @봇 호출" : "그룹에 메시지 보내기, @로 봇 멘션"
     }
@@ -1493,5 +1723,51 @@ enum RoomAwaitingReplyCard {
             liveHeartbeatLabel: cardState == .running ? label : nil,
             note: isLate ? .lateSilence(seconds: max(20, Int(elapsedSeconds.rounded(.down)))) : nil
         )
+    }
+}
+
+struct RoomOfflineReconnectButton: View {
+    let hasDraft: Bool
+    let palette: AgentFlowPalette
+    let onReconnect: () -> Void
+
+    var statusText: String {
+        hasDraft ? "오프라인 · 초안 보관 중" : "오프라인"
+    }
+
+    var accessibilityText: String {
+        "\(statusText) 다시 연결"
+    }
+
+    var body: some View {
+        Button(action: onReconnect) {
+            HStack(spacing: AgentFlowSpace.u3) {
+                Text(statusText)
+                    .font(AgentFlowFont.xxs.weight(.medium))
+                    .foregroundStyle(palette.accent)
+                    .lineLimit(1)
+                Text("다시 연결")
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.accent)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .background(palette.bg.opacity(0.001))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: ComposerActionFramePreferenceKey.self,
+                    value: ["room-offline-reconnect": proxy.frame(in: .global)]
+                )
+            }
+        )
+        .accessibilityLabel(accessibilityText)
+        .accessibilityIdentifier("room-offline-reconnect")
+        .padding(.horizontal, AgentFlowSpace.u3_5)
     }
 }

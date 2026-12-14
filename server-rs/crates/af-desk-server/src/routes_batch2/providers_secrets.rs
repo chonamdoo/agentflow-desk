@@ -791,16 +791,159 @@ pub async fn handle(
         }
     }
 
+    if path == "/providers/contracts" && *method == Method::GET {
+        let disabled_list = read_disabled_providers(ctx.data_dir);
+        let contracts: Vec<Value> = crate::providers::contract::all_registered_provider_contracts()
+            .into_iter()
+            .map(|spec| {
+                let disabled = is_provider_disabled(spec.id, &disabled_list);
+                let class_str = match spec.class {
+                    crate::providers::contract::ProviderClass::OfficialCli => "official_cli",
+                    crate::providers::contract::ProviderClass::LocalHttp => "local_http",
+                    crate::providers::contract::ProviderClass::ExternalHttp => "external_http",
+                    crate::providers::contract::ProviderClass::ExternalBridge => "external_bridge",
+                };
+                let invariants_valid = crate::providers::contract::contract_invariants_valid(&spec);
+                let chat_turn_allowed =
+                    crate::providers::contract::evaluate_provider_contract_action(
+                        Some(ctx.data_dir),
+                        &disabled_list,
+                        &crate::providers::contract::ProviderContractAction {
+                            provider_id: spec.id,
+                            feature: crate::providers::contract::ContractFeature::ChatTurn,
+                            requested_permission: None,
+                            parent_permission_ceiling: None,
+                            requested_owner_id: None,
+                            actual_parent_owner_id: None,
+                            forwards_credentials: false,
+                            claims_coding_done_from_provider_signal: false,
+                        },
+                    )
+                    .is_ok();
+                let read_only_ok = crate::providers::contract::evaluate_provider_contract_action(
+                    Some(ctx.data_dir),
+                    &disabled_list,
+                    &crate::providers::contract::ProviderContractAction {
+                        provider_id: spec.id,
+                        feature: crate::providers::contract::ContractFeature::ReadOnlyPermission,
+                        requested_permission: None,
+                        parent_permission_ceiling: None,
+                        requested_owner_id: None,
+                        actual_parent_owner_id: None,
+                        forwards_credentials: false,
+                        claims_coding_done_from_provider_signal: false,
+                    },
+                )
+                .is_ok();
+                let skill_delivery_ok =
+                    crate::providers::contract::evaluate_provider_contract_action(
+                        Some(ctx.data_dir),
+                        &disabled_list,
+                        &crate::providers::contract::ProviderContractAction {
+                            provider_id: spec.id,
+                            feature: crate::providers::contract::ContractFeature::SkillDelivery,
+                            requested_permission: None,
+                            parent_permission_ceiling: None,
+                            requested_owner_id: None,
+                            actual_parent_owner_id: None,
+                            forwards_credentials: false,
+                            claims_coding_done_from_provider_signal: false,
+                        },
+                    )
+                    .is_ok();
+                json!({
+                    "id": spec.id,
+                    "aliases": spec.aliases,
+                    "class": class_str,
+                    "enabled": !disabled,
+                    "disabled": disabled,
+                    "invariantsValid": invariants_valid,
+                    "chatTurnAllowed": chat_turn_allowed,
+                    "supportsChatTurns": spec.supports_chat_turns,
+                    "readOnlySupported": read_only_ok,
+                    "auth": {
+                        "allowsCliLogin": spec.auth.allows_cli_login,
+                        "allowsApiKey": spec.auth.allows_api_key,
+                        "allowsUnauthenticatedLocal": spec.auth.allows_unauthenticated_local,
+                        "allowsCredentialForwarding": spec.auth.allows_credential_forwarding,
+                        "requiresTlsForRemoteCredentials": spec.auth.requires_tls_for_remote_credentials,
+                        "forbidsTcpOnlyProbe": spec.auth.forbids_tcp_only_probe,
+                    },
+                    "modelEffort": {
+                        "supportsReasoningEffort": spec.model_effort.supports_reasoning_effort,
+                        "forbidsImplicitSubstitution": spec.model_effort.forbids_implicit_substitution,
+                    },
+                    "context": {
+                        "supportsCompactionReporting": spec.context.supports_compaction_reporting,
+                        "supportsResponseStylePresets": spec.context.supports_response_style_presets,
+                        "unknownUsageDistinctFromZero": spec.context.unknown_usage_distinct_from_zero,
+                    },
+                    "events": {
+                        "supportsTurnStream": spec.events.supports_turn_stream,
+                        "forbidsCompletionSpoofing": spec.events.forbids_completion_spoofing,
+                    },
+                    "checklist": {
+                        "liveTodoStream": spec.checklist.live_todo_stream.is_supported(),
+                        "checklistIsCompletionTruth": spec.checklist.checklist_is_completion_truth,
+                    },
+                    "delegation": {
+                        "afCodingDelegation": spec.delegation.af_coding_delegation,
+                        "liveSubagentStream": spec.delegation.live_subagent_stream.is_supported(),
+                        "parentOwnershipEnforced": spec.delegation.parent_ownership_enforced,
+                        "childCannotEscalateParent": spec.delegation.child_cannot_escalate_parent,
+                    },
+                    "cancelRecovery": {
+                        "supportsTurnCancel": spec.cancel_recovery.supports_turn_cancel,
+                        "supportsIsolatedResume": spec.cancel_recovery.supports_isolated_resume,
+                        "disabledProviderForbidsResume": spec.cancel_recovery.disabled_provider_forbids_resume,
+                    },
+                    "usage": {
+                        "unknownDistinctFromZero": spec.usage.unknown_distinct_from_zero,
+                        "deduplicatesReplayedEvents": spec.usage.deduplicates_replayed_events,
+                    },
+                    "skillDelivery": {
+                        "transport": crate::providers::contract::skill_transport_name(
+                            spec.skill_delivery.transport,
+                        ),
+                        "hostBodyAndEventVerified": spec.skill_delivery.host_body_and_event_verified,
+                        "supported": skill_delivery_ok,
+                    },
+                })
+            })
+            .collect();
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "contracts": contracts,
+                "knownProviderIds": KNOWN_PROVIDER_IDS,
+                "defaultSkillTransport": crate::providers::contract::skill_transport_name(
+                    crate::providers::SkillTransport::Host,
+                ),
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
     if path == "/providers" && *method == Method::GET {
         let disabled_list = read_disabled_providers(ctx.data_dir);
         let providers: Vec<Value> = KNOWN_PROVIDER_IDS
             .iter()
             .map(|id| {
                 let is_disabled = is_provider_disabled(id, &disabled_list);
+                let contract = crate::providers::contract::lookup_provider_contract(id);
+                let contract_class = contract.map(|spec| match spec.class {
+                    crate::providers::contract::ProviderClass::OfficialCli => "official_cli",
+                    crate::providers::contract::ProviderClass::LocalHttp => "local_http",
+                    crate::providers::contract::ProviderClass::ExternalHttp => "external_http",
+                    crate::providers::contract::ProviderClass::ExternalBridge => "external_bridge",
+                });
                 json!({
                     "id": id,
                     "enabled": !is_disabled,
                     "disabled": is_disabled,
+                    "contractRegistered": contract.is_some(),
+                    "contractClass": contract_class,
                 })
             })
             .collect();
@@ -2279,7 +2422,33 @@ fn build_endpoint_probe_path(provider_kind: &str, url: &Url) -> String {
     }
 }
 
-async fn probe_http_endpoint_account(
+fn escape_curl_probe_config_value(raw: &str) -> Result<String, &'static str> {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c if c.is_control() => return Err("control_char_forbidden"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    Ok(out)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub async fn probe_http_endpoint_auth_state(
+    provider_kind: &str,
+    auth_mode: &str,
+    raw_endpoint: Option<&str>,
+    api_key: Option<&str>,
+) -> (String, Option<String>) {
+    let snap = probe_http_endpoint_account(provider_kind, auth_mode, raw_endpoint, api_key).await;
+    (snap.auth_state, snap.error_message)
+}
+
+pub(crate) async fn probe_http_endpoint_account(
     provider_kind: &str,
     auth_mode: &str,
     raw_endpoint: Option<&str>,
@@ -2299,6 +2468,11 @@ async fn probe_http_endpoint_account(
     if scheme != "http" && scheme != "https" {
         return AccountProbeSnapshot::error("http 또는 https 엔드포인트만 지원합니다".to_string());
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return AccountProbeSnapshot::error(
+            "엔드포인트 URL에 사용자 정보(userinfo)를 포함할 수 없습니다".to_string(),
+        );
+    }
     let Some(host) = url.host_str() else {
         return AccountProbeSnapshot::error("엔드포인트 호스트가 비어 있습니다".to_string());
     };
@@ -2306,34 +2480,165 @@ async fn probe_http_endpoint_account(
         return AccountProbeSnapshot::error("엔드포인트 포트를 확인할 수 없습니다".to_string());
     };
     let host_owned = host.trim_matches(['[', ']']).to_string();
+    let key_owned = api_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
 
+    if let Some(ref key) = key_owned
+        && key.chars().any(char::is_control)
+    {
+        return AccountProbeSnapshot::error(
+            "API 키에 제어 문자나 개행을 포함할 수 없습니다".to_string(),
+        );
+    }
+
+    if auth_mode == "api_key" && key_owned.is_none() {
+        return AccountProbeSnapshot {
+            auth_state: "missing_key".to_string(),
+            account_email: None,
+            login_expires_at: None,
+            last_checked_at: now_iso(),
+            error_message: Some("API 키가 설정되지 않았습니다".to_string()),
+            quota_status: None,
+        };
+    }
+
+    if crate::providers::contract::validate_http_endpoint_credential_policy(
+        provider_kind,
+        scheme,
+        &host_owned,
+        key_owned.is_some(),
+    )
+    .is_err()
+    {
+        return AccountProbeSnapshot::error(
+            "원격 HTTP 엔드포인트에는 인증 정보를 평문 전송할 수 없습니다. HTTPS를 사용하세요"
+                .to_string(),
+        );
+    }
+
+    let target_path = build_endpoint_probe_path(provider_kind, &url);
     if scheme == "https" {
-        return match tokio::time::timeout(
-            HTTP_PROBE_TIMEOUT,
-            TcpStream::connect((host_owned.as_str(), port)),
-        )
-        .await
-        {
-            Ok(Ok(_)) => AccountProbeSnapshot::ready(None),
-            Ok(Err(err)) => AccountProbeSnapshot::error(redact_sensitive_text(&format!(
-                "엔드포인트 연결 실패: {err}"
-            ))),
+        let mut probe_url = url.clone();
+        probe_url.set_path(&target_path);
+        probe_url.set_query(None);
+        probe_url.set_fragment(None);
+        let Ok(escaped_url) = escape_curl_probe_config_value(probe_url.as_str()) else {
+            return AccountProbeSnapshot::error("올바르지 않은 엔드포인트 URL입니다".to_string());
+        };
+        let mut curl_cfg = format!("url = {escaped_url}\n");
+        if let Some(ref key) = key_owned {
+            let header_val = format!("Authorization: Bearer {key}");
+            let Ok(escaped_header) = escape_curl_probe_config_value(&header_val) else {
+                return AccountProbeSnapshot::error(
+                    "API 키에 제어 문자나 개행을 포함할 수 없습니다".to_string(),
+                );
+            };
+            curl_cfg.push_str("header = ");
+            curl_cfg.push_str(&escaped_header);
+            curl_cfg.push('\n');
+        }
+        let curl_cfg = crate::vault::Zeroizing::new(curl_cfg);
+        let probe_res = tokio::time::timeout(HTTP_PROBE_TIMEOUT, async {
+            let mut cmd = tokio::process::Command::new("curl");
+            cmd.env_clear();
+            for env_key in [
+                "PATH",
+                "SYSTEMROOT",
+                "SSL_CERT_FILE",
+                "SSL_CERT_DIR",
+                "CURL_CA_BUNDLE",
+            ] {
+                if let Some(val) = std::env::var_os(env_key) {
+                    cmd.env(env_key, val);
+                }
+            }
+            crate::vault::scrub_child_command_env(&mut cmd);
+            cmd.env_remove(crate::config::TOKEN_ENV_VAR);
+            cmd.args([
+                "-q",
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "3",
+                "--proto",
+                "=https",
+                "--max-redirs",
+                "0",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{http_code}",
+                "-K",
+                "-",
+            ]);
+            cmd.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            let mut child = cmd
+                .spawn()
+                .map_err(|err| format!("HTTPS 프로브 실행 실패: {err}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                use tokio::io::AsyncWriteExt;
+                stdin
+                    .write_all(curl_cfg.as_bytes())
+                    .await
+                    .map_err(|err| format!("HTTPS 프로브 설정 전달 실패: {err}"))?;
+                let _ = stdin.shutdown().await;
+            }
+            let out = child
+                .wait_with_output()
+                .await
+                .map_err(|err| format!("HTTPS 프로브 응답 실패: {err}"))?;
+            let code_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let code = code_str.parse::<u16>().unwrap_or(0);
+            if !out.status.success() || code == 0 {
+                let err_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if err_msg.is_empty() {
+                    "HTTPS 엔드포인트 검증에 실패했습니다".to_string()
+                } else {
+                    format!("HTTPS 엔드포인트 검증 실패: {err_msg}")
+                });
+            }
+            StatusCode::from_u16(code).map_err(|_| format!("잘못된 HTTP 상태 코드: {code}"))
+        })
+        .await;
+        return match probe_res {
+            Ok(Ok(status)) if status.is_success() => AccountProbeSnapshot::ready(None),
+            Ok(Ok(status))
+                if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN =>
+            {
+                if auth_mode == "api_key" {
+                    AccountProbeSnapshot::error(format!(
+                        "엔드포인트 인증 실패 (HTTP {})",
+                        status.as_u16()
+                    ))
+                } else {
+                    AccountProbeSnapshot::needs_login(
+                        None,
+                        None,
+                        format!("엔드포인트 인증이 필요합니다 (HTTP {})", status.as_u16()),
+                    )
+                }
+            }
+            Ok(Ok(status)) => AccountProbeSnapshot::error(format!(
+                "엔드포인트 응답 오류 (HTTP {})",
+                status.as_u16()
+            )),
+            Ok(Err(msg)) => AccountProbeSnapshot::error(redact_sensitive_text(&msg)),
             Err(_) => {
                 AccountProbeSnapshot::error("엔드포인트 연결 시간이 초과되었습니다".to_string())
             }
         };
     }
 
-    let target_path = build_endpoint_probe_path(provider_kind, &url);
     let host_header = if url.port().is_some() {
         format!("{host}:{port}")
     } else {
         host.to_string()
     };
-    let key_owned = api_key
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
 
     let probe_res = tokio::time::timeout(HTTP_PROBE_TIMEOUT, async {
         let stream = TcpStream::connect((host_owned.as_str(), port))
@@ -2503,6 +2808,7 @@ fn build_account_quota_snapshot(
         return json!({
             "windows": [],
             "worstRemainingPercent": Value::Null,
+            "worstRemainingMetric": crate::providers::contract::normalize_usage_metric(None),
             "status": fallback_status.unwrap_or("unknown"),
             "resetsAt": Value::Null,
         });
@@ -2551,6 +2857,7 @@ fn build_account_quota_snapshot(
     json!({
         "windows": list,
         "worstRemainingPercent": worst_remaining,
+        "worstRemainingMetric": crate::providers::contract::normalize_usage_metric(worst_remaining),
         "status": status,
         "resetsAt": resets_at,
     })

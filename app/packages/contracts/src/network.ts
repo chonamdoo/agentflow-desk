@@ -297,6 +297,32 @@ export const AuthStatus = z.object({
 });
 export type AuthStatus = z.infer<typeof AuthStatus>;
 
+export const DeskEnvironment = z.object({
+  ok: z.literal(true),
+  schema: z.literal(1),
+  environmentId: z.string().trim().min(1),
+  instanceId: z.string().trim().min(1),
+});
+
+export const DeskSessionIdentity = z
+  .object({
+    authenticated: z.boolean().optional(),
+    signedIn: z.boolean().optional(),
+    mode: z.enum(["loopback", "ssh-attach", "tailscale"]).optional(),
+    remote: z.boolean().optional(),
+    userId: z.string().trim().min(1).optional(),
+    accountId: z.string().trim().min(1).optional(),
+    deviceId: z.string().trim().min(1).optional(),
+  })
+  .refine((s) => s.authenticated !== undefined || s.signedIn !== undefined)
+  .refine(
+    (s) =>
+      s.authenticated === false ||
+      s.signedIn === false ||
+      s.remote !== undefined ||
+      s.mode !== undefined,
+  );
+
 export const MOBILE_SESSION_DAYS = 30;
 
 export const MobileScope = z.enum([

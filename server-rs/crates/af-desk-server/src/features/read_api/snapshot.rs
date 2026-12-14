@@ -39,9 +39,8 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 let matrix = crate::policy_api::execution_matrix(
                     db, &data_dir, &settings, host_mode, grant,
                 )?;
-                let projects = db.list_projects(false)?;
-                let sessions = db.snapshot_sessions()?;
-                let archived_counts = db.archived_session_counts()?;
+                let mut sessions = db.snapshot_sessions()?;
+                let mut archived_counts = db.archived_session_counts()?;
                 let mut inbox = db.list_inbox(Some("open"), None, 500)?;
                 let af_inbox_version = af_view.as_deref().map(|view| {
                     let (computed, version) = view.versioned_inbox();
@@ -60,7 +59,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                             .and_then(Value::as_bool)
                     })
                     .unwrap_or(false);
-                let (automations, scheduled) = if automations_enabled {
+                let (mut automations, mut scheduled) = if automations_enabled {
                     let records = db.list_automations()?;
                     let scheduled = crate::automations_catalog::upcoming_for_automations(
                         db, &records, None, 20,
@@ -73,7 +72,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 } else {
                     (Vec::new(), json!([]))
                 };
-                let (orchestrator, pms) = db.role_session_refs()?;
+                let (orchestrator, mut pms) = db.role_session_refs()?;
                 let providers = match discovery {
                     Some(cache) => {
                         let items = cache.snapshot_providers(&data_dir, &accounts);
@@ -111,13 +110,33 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     .ok()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
-                let af_state = if projection.is_initialized() {
+                let af_state = if projection.registered_projects()?.is_some() {
                     let mut af = projection.build_af_state_json(machine_state_root.as_deref());
                     insert_attach_state(&mut af, af_view.as_deref());
                     Some(af)
                 } else {
                     None
                 };
+
+                let registry = super::registry::Registry::snapshot(db, af_state.as_ref())?;
+                for session in &mut sessions {
+                    registry.session(session);
+                }
+                for item in &mut inbox {
+                    if let Some(id) = &mut item.project_id {
+                        registry.public_id(id);
+                    }
+                }
+                registry.public_keys(&mut archived_counts);
+                registry.public_keys(&mut pms);
+                for automation in &mut automations {
+                    if let Some(Value::String(id)) = automation.pointer_mut("/target/projectId") {
+                        registry.public_id(id);
+                    }
+                }
+                if let Some(rows) = scheduled.as_array_mut() {
+                    registry.public_rows(rows);
+                }
 
                 let disabled = disabled_providers_from_settings(&settings);
                 let provider_descriptors = all_provider_dtos(Some(&data_dir), &disabled);
@@ -128,7 +147,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     "serverVersion": version,
                     "generatedAt": Utc::now().to_rfc3339(),
                     "settings": settings,
-                    "projects": projects,
+                    "projects": registry.projects,
                     "sessions": sessions,
                     "archivedSessionCounts": archived_counts,
                     "inbox": inbox,

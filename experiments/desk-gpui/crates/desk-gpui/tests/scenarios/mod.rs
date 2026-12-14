@@ -22,6 +22,9 @@ pub mod channels_ops_real_server_journey;
 pub mod chat_scroll_reachability;
 #[path = "../composer_real_server_journey.rs"]
 pub mod composer_real_server_journey;
+#[cfg(unix)]
+#[path = "../ds3_spacing_real_server_journey.rs"]
+pub mod ds3_spacing_real_server_journey;
 #[path = "../evidence_decision_card_layout.rs"]
 pub mod evidence_decision_card_layout;
 #[cfg(unix)]

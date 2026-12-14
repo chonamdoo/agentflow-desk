@@ -36,6 +36,15 @@
 
 ---
 
+### 1.2 프로젝트 확인과 이슈 질문 초안
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web | `testid:new-session-project-name` | 프로젝트에서 새 대화 열기 | 상단 프로젝트 이름과 본문 이름을 대조한 뒤 이름을 눌러 해당 프로젝트로 돌아간다. 세션은 생성되지 않는다. |
+| Web | `testid:starter-issue-detail-close`, `testid:starter-issue-open-session`, `testid:starter-issue-draft-from-detail` | 연결된 대화가 있는 열린 이슈 | 상세를 열어 저장소와 번호를 확인하고 닫는다. 다시 열어 연결된 대화를 확인한다. 새 대화에서 상세를 다시 열고 질문을 초안에 넣는다. 어느 단계에서도 전송하지 않는다. |
+| Web | `testid:starter-issue-unlink`, `testid:starter-issue-blocked-unlink` | 첨부가 있는 새 대화의 이슈 질문 초안 | 연결을 직접 해제하거나 이슈가 닫혀 전송이 차단된 뒤 해제한다. 두 경우 모두 글과 첨부를 유지하고 자동으로 보내지 않는다. |
+| Web | `testid:pm-starter-undo-replace`, `testid:pm-starter-issue-unlink`, `testid:pm-starter-issue-blocked-unlink` | 프로젝트 담당자 대화에 글과 첨부가 있는 상태 | 이슈 질문으로 교체한 뒤 되돌려 원문과 첨부를 확인한다. 이슈를 다시 선택해 직접 연결을 해제하거나 전송 전 재검증에서 차단된 뒤 해제한다. 글과 첨부는 남는다. |
+
 ## 2. 1:1 봇 대화·스트리밍·단계 상태 (1:1 Bot Chat + Phase / Streaming)
 
 사용자가 개별 봇을 열거나 생성해 1:1 대화를 보내고, 작업 중(working)·스트리밍(streaming)·완료 단계 및 브라우저 승인 벽 상태를 확인하는 여정입니다.
@@ -148,6 +157,13 @@
 | Server API | `api:/api/orchestration` | 인증된 세션, 활성 프로젝트 등록 | `POST /api/orchestration/home/project-request`(단일 대상 즉시 전달 `delivered` 또는 모호 대상 `ambiguous_project_target` 카드 반환, `wakes: 0`), `POST /api/orchestration/home/project-request/{binding_id}/confirm`(보류 중인 확인 요청을 1회 확정해 `delivered` 반환, 중복 확정·원문 불일치·대상 상태 변경(`targetEpoch` 불일치) 시 `409` 거부) |
 
 ---
+
+### 9.1 홈에서 프로젝트 찾기와 전달 근거 확인
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web | `testid:home-project-picker-search` | 등록한 활성 프로젝트가 있는 홈 | 프로젝트 이어가기에서 이름이나 경로로 검색한다. 일치하는 프로젝트를 열어도 전송하거나 새 대화를 만들지 않는다. |
+| Web | `testid:home-project-delivered-project`, `testid:home-project-evidence-link` | 홈에서 특정 프로젝트 담당자에게 요청을 전달한 상태 | 전달 카드의 프로젝트 이름으로 대상 프로젝트를 연다. 담당자 대화 보기로 서버가 반환한 세션을 열어 요청 원문을 확인한다. 이력을 열어도 다시 전송하지 않는다. |
 
 ## 10. 정책·안전 약속 원장 (Policy & Safety Promise Ledger, ADR-0035)
 

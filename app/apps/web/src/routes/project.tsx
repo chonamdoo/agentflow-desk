@@ -632,7 +632,9 @@ export function ProjectPage({
       <PageHeader
         icon={<ProjectTile project={project} className="size-5 text-2xs" />}
         title={
-          <span className="block whitespace-normal [overflow-wrap:anywhere]">{project.name}</span>
+          <span className="block truncate" title={project.name}>
+            {project.name}
+          </span>
         }
         badges={
           <>

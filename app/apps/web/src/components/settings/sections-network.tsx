@@ -650,14 +650,21 @@ export function NetworkSettings() {
   });
   const signOut = useMutation({
     mutationFn: async (id: string | null) => {
+      const devices = status?.devices ?? [];
       if (id) {
-        const res = await client.network.signOutDevice(id);
+        const isCurrent = devices.some((d) => d.id === id && d.current);
+        const res = await (isCurrent
+          ? client.network.signOutDevice(id, { isCurrent: true })
+          : client.network.signOutDevice(id));
         if (!res.ok || !res.revoked || res.id !== id) {
           throw new Error(t("settings.network.signOutError"));
         }
         return res;
       }
-      const res = await client.network.signOutAll();
+      const includesCurrent = devices.some((d) => d.current);
+      const res = await (includesCurrent
+        ? client.network.signOutAll({ includesCurrent: true })
+        : client.network.signOutAll());
       if (!res.ok) {
         throw new Error(t("settings.network.signOutError"));
       }
