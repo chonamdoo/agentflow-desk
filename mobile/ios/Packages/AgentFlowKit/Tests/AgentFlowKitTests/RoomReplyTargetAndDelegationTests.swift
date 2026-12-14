@@ -138,8 +138,10 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
     func testRoomReplyTargetPayloadEncodingForBotAllAndAuto() throws {
         let encoder = JSONEncoder()
 
+        let scope = String(repeating: "b", count: 64)
         let botDTO = SendRoomMessageRequestDTO(
             content: "설계 검토 부탁",
+            roomSendScope: scope,
             replyTarget: .bot(botId: "bot-arch", displayName: "설계 봇")
         )
         let botJson = try XCTUnwrap(
@@ -149,7 +151,7 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         XCTAssertEqual(botReplyTarget["mode"] as? String, "bot")
         XCTAssertEqual(botReplyTarget["botId"] as? String, "bot-arch")
 
-        let allDTO = SendRoomMessageRequestDTO(content: "모두 의견 주세요", replyTarget: .all)
+        let allDTO = SendRoomMessageRequestDTO(content: "모두 의견 주세요", roomSendScope: scope, replyTarget: .all)
         let allJson = try XCTUnwrap(
             try JSONSerialization.jsonObject(with: encoder.encode(allDTO)) as? [String: Any]
         )
@@ -157,7 +159,7 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         XCTAssertEqual(allReplyTarget["mode"] as? String, "all")
         XCTAssertNil(allReplyTarget["botId"])
 
-        let autoDTO = SendRoomMessageRequestDTO(content: "자동 라우팅", replyTarget: .auto)
+        let autoDTO = SendRoomMessageRequestDTO(content: "자동 라우팅", roomSendScope: scope, replyTarget: .auto)
         let autoJson = try XCTUnwrap(
             try JSONSerialization.jsonObject(with: encoder.encode(autoDTO)) as? [String: Any]
         )
@@ -165,6 +167,7 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
 
         let blankBotDTO = SendRoomMessageRequestDTO(
             content: "빈 대상",
+            roomSendScope: scope,
             replyTarget: .bot(botId: "   ", displayName: "빈 봇")
         )
         let blankJson = try XCTUnwrap(
@@ -179,6 +182,10 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
 
         RoomReplyMockURLProtocol.configure { request in
             let url = try XCTUnwrap(request.url)
+            if request.httpMethod == "GET" {
+                let json = #"{"roomId":"room-1","roomSendScope":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","maxHops":6}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
             let body = try XCTUnwrap(
                 try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any]
             )
@@ -231,6 +238,8 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         XCTAssertNil(secondTarget["botId"])
 
         XCTAssertNil(capturedBodies[2]["replyTarget"])
+        XCTAssertEqual(Set(capturedBodies.compactMap { $0["clientMessageId"] as? String }).count, 3)
+        XCTAssertTrue(capturedBodies.allSatisfy { $0["roomSendScope"] as? String == String(repeating: "b", count: 64) })
     }
 
     func testDecodesWorkspaceLabelDurationMsDelegatedAfRunIdAndBotWriteMode() throws {
@@ -527,7 +536,7 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
             reducer: RoomDetailReducer()
         ) { effect, dispatch in
             Task {
-                if case .postMessage(let roomId, let content, let turnSeq, let targetBotId, let attachments, let sendMode, let resume, let deepDrill, let replyTarget) = effect {
+                if case .postMessage(let roomId, let content, let turnSeq, let targetBotId, let attachments, let sendMode, let resume, let deepDrill, let replyTarget, _) = effect {
                     do {
                         let updated = try await repo.sendRoomMessage(
                             roomId: roomId,
