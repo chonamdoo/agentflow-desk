@@ -8,7 +8,7 @@
     "experiments/desk-gpui/crates/desk-gpui/src/banners.rs": { "P1": 8, "P2": 0, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/bot_avatars.rs": { "P1": 4, "P2": 0, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/bot_import_views.rs": { "P1": 1, "P2": 0, "P3": 0, "P4": 0 },
-    "experiments/desk-gpui/crates/desk-gpui/src/bots_pane.rs": { "P1": 855, "P2": 20, "P3": 0, "P4": 19 },
+    "experiments/desk-gpui/crates/desk-gpui/src/bots_pane.rs": { "P1": 841, "P2": 1, "P3": 0, "P4": 19 },
     "experiments/desk-gpui/crates/desk-gpui/src/channels_ops_view.rs": { "P1": 21, "P2": 0, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/composer.rs": { "P1": 10, "P2": 0, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/connect_wizard_modal.rs": { "P1": 11, "P2": 0, "P3": 0, "P4": 0 },
@@ -47,7 +47,7 @@
     "experiments/desk-gpui/crates/desk-gpui/src/setup_view.rs": { "P1": 7, "P2": 0, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/studios_think_pane.rs": { "P1": 22, "P2": 0, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/task_pane.rs": { "P1": 34, "P2": 0, "P3": 0, "P4": 0 },
-    "experiments/desk-gpui/crates/desk-gpui/src/thread_pane.rs": { "P1": 96, "P2": 19, "P3": 0, "P4": 83 },
+    "experiments/desk-gpui/crates/desk-gpui/src/thread_pane.rs": { "P1": 95, "P2": 1, "P3": 0, "P4": 79 },
     "experiments/desk-gpui/crates/desk-gpui/src/workbench_git_pane.rs": { "P1": 66, "P2": 0, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/working_card.rs": { "P1": 16, "P2": 1, "P3": 0, "P4": 0 }
   }
