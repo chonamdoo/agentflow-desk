@@ -222,6 +222,7 @@ export function useStartDraft(
     (BlockedMaterialSend & { origin: typeof visit }) | null
   >(null);
   const [refreshingMaterial, setRefreshingMaterial] = useState(false);
+  const materialRefreshSeqRef = useRef(0);
   const issueBlocked =
     rawIssueBlocked?.origin === visit && rawIssueBlocked.issue === options.starterIssue
       ? rawIssueBlocked
@@ -247,21 +248,41 @@ export function useStartDraft(
     if (!isCurrent(visit) || !options.materialRef) return;
     const sessions = useNewSessionStore.getState();
     if (getNewSessionDraft(sessions, projectId).materialRef !== options.materialRef) return;
+    materialRefreshSeqRef.current += 1;
     sessions.setMaterialRef(projectId, null);
     setRawMaterialBlocked(null);
+    setRefreshingMaterial(false);
   }, [isCurrent, options.materialRef, projectId, visit]);
   const refreshMaterial = useCallback(async () => {
     const linked = getNewSessionDraft(useNewSessionStore.getState(), projectId).materialRef ?? null;
     if (!linked || !client.projectMaterials || !isCurrent(visit)) return;
     const origin = visit;
+    const refreshSeq = ++materialRefreshSeqRef.current;
     setRefreshingMaterial(true);
     try {
       const fresh = await client.projectMaterials.preview(projectId, linked.id, { forSend: false });
-      if (!isCurrent(origin)) return;
+      const liveMaterial =
+        getNewSessionDraft(useNewSessionStore.getState(), projectId).materialRef ?? null;
+      if (
+        !isCurrent(origin) ||
+        materialRefreshSeqRef.current !== refreshSeq ||
+        liveMaterial !== linked
+      ) {
+        return;
+      }
       useNewSessionStore.getState().setMaterialRef(projectId, toMaterialDraftRef(fresh));
       setRawMaterialBlocked(null);
     } catch (error) {
-      if (lockIfUnauthorized(error, origin.epoch) || !isCurrent(origin)) return;
+      const liveMaterial =
+        getNewSessionDraft(useNewSessionStore.getState(), projectId).materialRef ?? null;
+      if (
+        lockIfUnauthorized(error, origin.epoch) ||
+        !isCurrent(origin) ||
+        materialRefreshSeqRef.current !== refreshSeq ||
+        liveMaterial !== linked
+      ) {
+        return;
+      }
       const reason = classifyMaterialApiError(error) ?? "request_failed";
       setRawMaterialBlocked({
         projectId,
@@ -271,7 +292,7 @@ export function useStartDraft(
         origin,
       });
     } finally {
-      if (active.current === origin) {
+      if (active.current === origin && materialRefreshSeqRef.current === refreshSeq) {
         setRefreshingMaterial(false);
       }
     }

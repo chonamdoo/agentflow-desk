@@ -20,6 +20,7 @@ export type MaterialSendErrorKind =
   | MaterialRefErrorCode
   | "offline"
   | "unsupported"
+  | "route_unsupported"
   | "request_failed";
 
 export interface BlockedMaterialSend {
@@ -196,6 +197,8 @@ const KO_COPY: ProjectMaterialsCopy = {
     offline: "오프라인 상태라 연결된 자료를 확인할 수 없습니다. 연결 후 다시 시도해 주세요.",
     unsupported:
       "현재 서버에서는 연결된 자료 검증 기능을 사용할 수 없습니다. 자료 연결을 해제한 뒤 보내 주세요.",
+    route_unsupported:
+      "이 전송 경로에서는 연결된 자료 검증을 지원하지 않습니다. 초안과 첨부는 그대로 유지됩니다. 자료 연결을 해제하거나 새 세션·홈 프로젝트 요청·봇/룸 경로를 사용해 주세요.",
     request_failed:
       "연결된 자료를 확인하지 못했습니다. 초안과 첨부는 그대로 유지되니 잠시 후 다시 시도해 주세요.",
   },
@@ -258,6 +261,8 @@ const EN_COPY: ProjectMaterialsCopy = {
     offline: "You are offline and the linked material could not be verified. Reconnect and retry.",
     unsupported:
       "This server does not support material verification. Unlink the material to send normally.",
+    route_unsupported:
+      "This send route does not support verified material references yet. Your draft and attachments were kept intact. Unlink the material or send via New Session, Home Project Request, or Bot/Room.",
     request_failed:
       "Could not verify the linked material. Your draft and attachments were kept intact.",
   },

@@ -44,6 +44,15 @@ const HOME_PROJECT_READONLY_BLOCKED_MESSAGE =
 const HOME_PROJECT_LOCKED_BLOCKED_MESSAGE =
   "읽기 전용 또는 잠금 상태에서는 프로젝트 담당자 요청을 보낼 수 없어요.";
 
+const HOME_MATERIAL_ROUTE_UNSUPPORTED_MESSAGE =
+  getProjectMaterialsCopy("ko").errorNotices.route_unsupported;
+
+function materialRetryKey(material: MaterialDraftRef | null): string {
+  return material
+    ? `${material.projectId}:${material.id}:${material.sha256}:${material.kind}`
+    : "none";
+}
+
 const HOME_PROJECT_INVALID_TARGET_MESSAGE =
   "저장된 프로젝트에 보낼 수 없어요. 대상을 다시 선택하거나 지정을 해제해 주세요.";
 
@@ -261,6 +270,7 @@ interface PendingRetryRequest {
   readonly homeMessageId: string;
   readonly targetKey: string;
   readonly content: string;
+  readonly materialKey: string;
 }
 
 export interface HomeProjectRequestController {
@@ -313,30 +323,66 @@ export function useHomeProjectRequestController(
   const pendingConfirmRef = useRef<number | null>(null);
   const lastFailedRequestRef = useRef<PendingRetryRequest | null>(null);
   const requestSeqRef = useRef(0);
+  const materialSeqRef = useRef(0);
+  const materialRefreshSeqRef = useRef(0);
   const selectedMaterialRef = useRef(selectedMaterial);
   selectedMaterialRef.current = selectedMaterial;
 
   const setSelectedMaterial = useCallback((material: MaterialDraftRef | null) => {
+    materialSeqRef.current += 1;
+    materialRefreshSeqRef.current += 1;
+    lastFailedRequestRef.current = null;
+    selectedMaterialRef.current = material;
     setSelectedMaterialState(material);
     setMaterialBlocked(null);
+    setRefreshingMaterial(false);
   }, []);
 
   const unlinkMaterial = useCallback(() => {
+    materialSeqRef.current += 1;
+    materialRefreshSeqRef.current += 1;
+    lastFailedRequestRef.current = null;
+    selectedMaterialRef.current = null;
     setSelectedMaterialState(null);
     setMaterialBlocked(null);
+    setRefreshingMaterial(false);
   }, []);
 
   const refreshMaterial = useCallback(async () => {
     const linked = selectedMaterialRef.current;
     if (!linked || !client.projectMaterials) return;
+    const capturedMaterialSeq = materialSeqRef.current;
+    const refreshSeq = ++materialRefreshSeqRef.current;
     setRefreshingMaterial(true);
     try {
       const fresh = await client.projectMaterials.preview(linked.projectId, linked.id, {
         forSend: false,
       });
-      setSelectedMaterialState(toMaterialDraftRef(fresh));
+      if (
+        materialSeqRef.current !== capturedMaterialSeq ||
+        materialRefreshSeqRef.current !== refreshSeq ||
+        activeScope.current !== scope ||
+        scope.authLocked ||
+        scope.epoch !== getComposerDraftAuthEpoch()
+      ) {
+        return;
+      }
+      const refreshed = toMaterialDraftRef(fresh);
+      materialSeqRef.current += 1;
+      lastFailedRequestRef.current = null;
+      selectedMaterialRef.current = refreshed;
+      setSelectedMaterialState(refreshed);
       setMaterialBlocked(null);
     } catch (error) {
+      if (
+        materialSeqRef.current !== capturedMaterialSeq ||
+        materialRefreshSeqRef.current !== refreshSeq ||
+        activeScope.current !== scope ||
+        scope.authLocked ||
+        scope.epoch !== getComposerDraftAuthEpoch()
+      ) {
+        return;
+      }
       setMaterialBlocked({
         projectId: linked.projectId,
         reason: classifyMaterialApiError(error) ?? "request_failed",
@@ -344,9 +390,11 @@ export function useHomeProjectRequestController(
         serverMessage: error instanceof Error ? error.message : undefined,
       });
     } finally {
-      setRefreshingMaterial(false);
+      if (materialRefreshSeqRef.current === refreshSeq) {
+        setRefreshingMaterial(false);
+      }
     }
-  }, [client.projectMaterials]);
+  }, [client.projectMaterials, scope]);
 
   const show = useCallback((next: HomeProjectRequestUiState) => {
     stateRef.current = next;
@@ -360,9 +408,12 @@ export function useHomeProjectRequestController(
     return () => {
       activeScope.current = null;
       requestSeqRef.current += 1;
+      materialSeqRef.current += 1;
+      materialRefreshSeqRef.current += 1;
       pendingSendRef.current = null;
       pendingConfirmRef.current = null;
       lastFailedRequestRef.current = null;
+      setRefreshingMaterial(false);
     };
   }, [scope, show]);
 
@@ -430,7 +481,17 @@ export function useHomeProjectRequestController(
       }
       const live = getDraft(useComposerStore.getState(), draftKey).recipient;
       const directive = recipient ? null : parseHomeProjectDirective(input.text);
-      if (!recipient && !live && !directive) return { kind: "none" };
+      if (!recipient && !live && !directive) {
+        if (selectedMaterialRef.current) {
+          return {
+            kind: "blocked",
+            targetLabel: "홈",
+            content: input.text.trim(),
+            message: HOME_MATERIAL_ROUTE_UNSUPPORTED_MESSAGE,
+          };
+        }
+        return { kind: "none" };
+      }
       const content = directive?.content ?? input.text.trim();
       const project = recipient
         ? queryClient
@@ -483,15 +544,25 @@ export function useHomeProjectRequestController(
       if (!isCurrent()) return;
       requestSeqRef.current += 1;
       const errorCode =
-        message === HOME_PROJECT_ATTACHMENTS_UNSUPPORTED_MESSAGE
-          ? "attachments_unsupported"
-          : message === offlineActionErrorMessage()
-            ? "offline"
-            : message === HOME_PROJECT_READONLY_BLOCKED_MESSAGE
-              ? "forbidden"
-              : message === HOME_PROJECT_LOCKED_BLOCKED_MESSAGE
-                ? "host_locked"
-                : "blocked";
+        message === HOME_MATERIAL_ROUTE_UNSUPPORTED_MESSAGE
+          ? "route_unsupported"
+          : message === HOME_PROJECT_ATTACHMENTS_UNSUPPORTED_MESSAGE
+            ? "attachments_unsupported"
+            : message === offlineActionErrorMessage()
+              ? "offline"
+              : message === HOME_PROJECT_READONLY_BLOCKED_MESSAGE
+                ? "forbidden"
+                : message === HOME_PROJECT_LOCKED_BLOCKED_MESSAGE
+                  ? "host_locked"
+                  : "blocked";
+      if (errorCode === "route_unsupported" && selectedMaterialRef.current) {
+        const linked = selectedMaterialRef.current;
+        setMaterialBlocked({
+          projectId: linked.projectId,
+          reason: "route_unsupported",
+          material: linked,
+        });
+      }
       show({
         phase: "error",
         targetLabel,
@@ -565,19 +636,24 @@ export function useHomeProjectRequestController(
       const targetKey = targetProjectId
         ? `id:${targetProjectId}:${targetEpoch}`
         : `name:${projectName}`;
+      const linkedMaterial = selectedMaterialRef.current;
+      const capturedMaterialSeq = materialSeqRef.current;
+      const materialKey = materialRetryKey(linkedMaterial);
       const previous = lastFailedRequestRef.current;
       const retry =
-        previous?.targetKey === targetKey && previous.content === content
+        previous?.targetKey === targetKey &&
+        previous.content === content &&
+        previous.materialKey === materialKey
           ? previous
           : {
               requestId: nextRequestId("home-req"),
               homeMessageId: nextRequestId("home-msg"),
               targetKey,
               content,
+              materialKey,
             };
       const seq = ++requestSeqRef.current;
       pendingSendRef.current = seq;
-      const linkedMaterial = selectedMaterialRef.current;
       setMaterialBlocked(null);
       show({ phase: "sending", targetLabel, content });
       try {
@@ -589,7 +665,9 @@ export function useHomeProjectRequestController(
         });
         if (requestSeqRef.current !== seq || !isCurrent()) return null;
         lastFailedRequestRef.current = null;
-        if (result.kind === "delivered") {
+        if (result.kind === "delivered" && materialSeqRef.current === capturedMaterialSeq) {
+          materialSeqRef.current += 1;
+          selectedMaterialRef.current = null;
           setSelectedMaterialState(null);
           setMaterialBlocked(null);
         }
@@ -657,35 +735,34 @@ export function useHomeProjectRequestController(
         show({ ...state, error: reason, errorFailedAt: new Date().toISOString() });
         return;
       }
+      const linkedMaterial = selectedMaterialRef.current;
+      if (linkedMaterial) {
+        setMaterialBlocked({
+          projectId: linkedMaterial.projectId,
+          reason: "route_unsupported",
+          material: linkedMaterial,
+        });
+        show({
+          ...state,
+          error: HOME_MATERIAL_ROUTE_UNSUPPORTED_MESSAGE,
+          errorFailedAt: new Date().toISOString(),
+        });
+        return;
+      }
       const seq = ++requestSeqRef.current;
       pendingConfirmRef.current = seq;
       setConfirmingBindingId(bindingId);
-      const linkedMaterial = selectedMaterialRef.current;
       try {
         const result = await client.orchestration.confirmHomeProjectRequest(bindingId, {
           content,
           targetProjectId: selected.projectId,
           targetEpoch: selected.targetEpoch,
-          ...(linkedMaterial ? { materialRef: toWireMaterialRef(linkedMaterial) } : {}),
         });
         if (requestSeqRef.current !== seq || !isCurrent()) return;
-        if (result.kind === "delivered") {
-          setSelectedMaterialState(null);
-          setMaterialBlocked(null);
-        }
         showResult(result, content, selected.projectName);
       } catch (error) {
         if (requestSeqRef.current !== seq || !isCurrent()) return;
         const classified = classifyHomeProjectRequestError(error);
-        const materialReason = linkedMaterial ? classifyMaterialApiError(error) : null;
-        if (linkedMaterial && materialReason) {
-          setMaterialBlocked({
-            projectId: linkedMaterial.projectId,
-            reason: materialReason,
-            material: linkedMaterial,
-            serverMessage: error instanceof Error ? error.message : undefined,
-          });
-        }
         if (classified.readOnly) setReadOnlyEpoch(epoch);
         show({ ...state, error: classified.message, errorFailedAt: new Date().toISOString() });
       } finally {

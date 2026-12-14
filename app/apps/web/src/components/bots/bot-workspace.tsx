@@ -1761,6 +1761,10 @@ export function BotWorkspace({
   >({});
   const [botMaterialBlocked, setBotMaterialBlocked] = useState<BlockedMaterialSend | null>(null);
   const [roomMaterialBlocked, setRoomMaterialBlocked] = useState<BlockedMaterialSend | null>(null);
+  const botMaterialRefRef = useRef(botMaterialRef);
+  botMaterialRefRef.current = botMaterialRef;
+  const roomMaterialRefRef = useRef(roomMaterialRef);
+  roomMaterialRefRef.current = roomMaterialRef;
 
   const toggleBlockIds = useMemo(() => {
     if (!activeBot || !resultChecklistsSupported) return [];
@@ -2015,7 +2019,23 @@ export function BotWorkspace({
     const draftKey = room.roomSendScope ?? room.roomId;
     const pending = roomOutbox.getPending(draftKey);
     if (pending && pending.deliveryState !== "retryable") return;
-    const retry = pending?.payload;
+    const attachedRoomMaterial = roomMaterialRef;
+    const expectedWireMaterial = attachedRoomMaterial
+      ? toWireMaterialRef(attachedRoomMaterial)
+      : undefined;
+    const pendingMaterial = pending?.payload.materialRef;
+    const pendingMaterialMatches =
+      (!pendingMaterial && !expectedWireMaterial) ||
+      (Boolean(pendingMaterial) &&
+        Boolean(expectedWireMaterial) &&
+        pendingMaterial?.id === expectedWireMaterial?.id &&
+        pendingMaterial?.projectId === expectedWireMaterial?.projectId &&
+        pendingMaterial?.sha256 === expectedWireMaterial?.sha256 &&
+        pendingMaterial?.kind === expectedWireMaterial?.kind);
+    if (pending && !pendingMaterialMatches) {
+      roomOutbox.cancelPending(draftKey, pending.payload.clientMessageId);
+    }
+    const retry = pending && pendingMaterialMatches ? pending.payload : undefined;
     const resume = retry ? retry.resume === true : action === "resume";
     const mode = roomComposerMode(room);
     if (
@@ -2039,7 +2059,6 @@ export function BotWorkspace({
     if (rawReplyTarget === "reselect") return;
     const replyTarget = retry ? retry.replyTarget : (rawReplyTarget ?? undefined);
     if (replyTarget && !reconcileRoomReplyTarget(replyTarget, activeRoomMembers)) return;
-    const attachedRoomMaterial = roomMaterialRef;
     const payload: PostBotRoomMessagePayload = retry ?? {
       clientMessageId: roomRequestId(),
       ...(room.roomSendScope ? { roomSendScope: room.roomSendScope } : {}),
@@ -2051,7 +2070,7 @@ export function BotWorkspace({
       ...(currentAttachments.length > 0
         ? { attachments: toInputAttachments(currentAttachments) }
         : {}),
-      ...(attachedRoomMaterial ? { materialRef: toWireMaterialRef(attachedRoomMaterial) } : {}),
+      ...(expectedWireMaterial ? { materialRef: expectedWireMaterial } : {}),
     };
     const ticket = roomOutbox.beginSend(draftKey, payload.clientMessageId);
     if (!ticket) return;
@@ -2118,7 +2137,16 @@ export function BotWorkspace({
       if (draftEpoch !== getComposerDraftAuthEpoch()) return;
       if (attachedRoomMaterial) {
         setRoomMaterialBlocked(null);
-        onChangeRoomMaterialRef?.(null);
+        const liveRoomMaterial = roomMaterialRefRef.current;
+        if (
+          liveRoomMaterial &&
+          liveRoomMaterial.id === attachedRoomMaterial.id &&
+          liveRoomMaterial.projectId === attachedRoomMaterial.projectId &&
+          liveRoomMaterial.sha256 === attachedRoomMaterial.sha256 &&
+          liveRoomMaterial.kind === attachedRoomMaterial.kind
+        ) {
+          onChangeRoomMaterialRef?.(null);
+        }
       }
       if (result.queued) toast.success("대기열에 추가했어요.");
       else if (payload.sendMode === "stop_and_send" && result.message)
@@ -2909,7 +2937,16 @@ export function BotWorkspace({
           useBotDraftStore.getState().clearDraftWithHandle(submittedHandle);
         }
         setBotMaterialBlocked(null);
-        onChangeBotMaterialRef?.(null);
+        const liveBotMaterial = botMaterialRefRef.current;
+        if (
+          liveBotMaterial &&
+          liveBotMaterial.id === attachedBotMaterial.id &&
+          liveBotMaterial.projectId === attachedBotMaterial.projectId &&
+          liveBotMaterial.sha256 === attachedBotMaterial.sha256 &&
+          liveBotMaterial.kind === attachedBotMaterial.kind
+        ) {
+          onChangeBotMaterialRef?.(null);
+        }
       }
     };
     const result = attachedBotMaterial
@@ -4938,6 +4975,18 @@ export function BotWorkspace({
                             busy={activeRoomSendBusy}
                             onUnlink={() => {
                               setRoomMaterialBlocked(null);
+                              const retryablePending = roomOutbox.getPending(draftKey);
+                              if (
+                                retryablePending &&
+                                retryablePending.deliveryState === "retryable" &&
+                                retryablePending.payload.materialRef &&
+                                !roomOutbox.isSendingSync(draftKey)
+                              ) {
+                                roomOutbox.cancelPending(
+                                  draftKey,
+                                  retryablePending.payload.clientMessageId,
+                                );
+                              }
                               onChangeRoomMaterialRef?.(null);
                             }}
                             testIdPrefix="room-material"

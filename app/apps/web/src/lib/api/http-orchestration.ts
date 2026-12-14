@@ -163,7 +163,6 @@ export function confirmHomeProjectRequest(
     return Promise.reject(new Error("targetProjectId and targetEpoch are required"));
   }
   const body: Record<string, unknown> = { content, targetProjectId, targetEpoch };
-  if (req.materialRef) body.materialRef = req.materialRef;
   return http.post(
     `/orchestration/home/project-request/${enc(cleanBindingId)}/confirm`,
     body,

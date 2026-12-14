@@ -42,12 +42,7 @@ import {
   starterIssueFailure,
 } from "@/lib/new-session-starters";
 import { isClientDisconnected } from "@/lib/offline-guard";
-import {
-  type BlockedMaterialSend,
-  classifyMaterialApiError,
-  type MaterialDraftRef,
-  toMaterialDraftRef,
-} from "@/lib/project-materials";
+import type { BlockedMaterialSend, MaterialDraftRef } from "@/lib/project-materials";
 import { useProject, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import {
@@ -664,7 +659,6 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
   >({});
   const [blockedSend, setBlockedSend] = useState<PmBlockedIssueSend | null>(null);
   const [blockedMaterialSend, setBlockedMaterialSend] = useState<BlockedMaterialSend | null>(null);
-  const [refreshingMaterial, setRefreshingMaterial] = useState(false);
 
   const selectedIssue = useComposerStore((s) => getDraft(s, key).pmIssue ?? null);
   const selectedMaterial = selectedMaterialsByProject[projectId] ?? null;
@@ -676,8 +670,6 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
     blockedMaterialSend?.projectId === projectId ? blockedMaterialSend : null;
   const starterIssuesSupported =
     Boolean(client.starterIssues) && isCapabilityAvailable(capabilities, "sessions.starter_issues");
-  const materialsSupported =
-    Boolean(client.projectMaterials) && isCapabilityAvailable(capabilities, "projects.materials");
   const locked = useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal");
   const blocked = locked || !project || Boolean(project.archivedAt || project.killSwitch);
   const visit = useRef(0);
@@ -690,27 +682,13 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
       selectedMaterial,
       blocked,
       starterIssuesSupported,
-      materialsSupported,
       epoch,
     ];
     visit.current += 1;
     return () => {
       visit.current += 1;
     };
-  }, [
-    projectId,
-    key,
-    selectedIssue,
-    selectedMaterial,
-    blocked,
-    starterIssuesSupported,
-    materialsSupported,
-    epoch,
-  ]);
-  const activeProjectIdRef = useRef(projectId);
-  activeProjectIdRef.current = projectId;
-  const activeMaterialRef = useRef(selectedMaterial);
-  activeMaterialRef.current = selectedMaterial;
+  }, [projectId, key, selectedIssue, selectedMaterial, blocked, starterIssuesSupported, epoch]);
 
   const setProjectIssue = useCallback(
     (issue: StarterIssueDraftRef | null) => {
@@ -727,33 +705,6 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
     },
     [projectId],
   );
-
-  const refreshProjectMaterial = useCallback(async () => {
-    const linked = activeMaterialRef.current;
-    if (!linked || !client.projectMaterials) return;
-    setRefreshingMaterial(true);
-    try {
-      const fresh = await client.projectMaterials.preview(projectId, linked.id, { forSend: false });
-      if (activeProjectIdRef.current !== projectId) return;
-      setSelectedMaterialsByProject((prev) => ({
-        ...prev,
-        [projectId]: toMaterialDraftRef(fresh),
-      }));
-      setBlockedMaterialSend((prev) => (prev?.projectId === projectId ? null : prev));
-    } catch (error) {
-      if (activeProjectIdRef.current !== projectId) return;
-      setBlockedMaterialSend({
-        projectId,
-        reason: classifyMaterialApiError(error) ?? "request_failed",
-        material: linked,
-        serverMessage: error instanceof Error ? error.message : undefined,
-      });
-    } finally {
-      if (activeProjectIdRef.current === projectId) {
-        setRefreshingMaterial(false);
-      }
-    }
-  }, [client.projectMaterials, projectId]);
 
   const handleSendSuccess = useCallback(
     (sentProjectId: string | null) => {
@@ -830,73 +781,18 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
       }
     }
     if (capturedMaterial) {
-      if (capturedMaterial.projectId !== capturedProjectId) {
-        setBlockedMaterialSend({
-          projectId: capturedProjectId,
-          reason: "material_recipient_mismatch",
-          material: capturedMaterial,
-        });
-        return false;
-      }
-      if (
-        isClientDisconnected() ||
-        (typeof navigator !== "undefined" && navigator.onLine === false)
-      ) {
-        setBlockedMaterialSend({
-          projectId: capturedProjectId,
-          reason: "offline",
-          material: capturedMaterial,
-        });
-        return false;
-      }
-      if (!materialsSupported || !client.projectMaterials) {
-        setBlockedMaterialSend({
-          projectId: capturedProjectId,
-          reason: "unsupported",
-          material: capturedMaterial,
-        });
-        return false;
-      }
-      try {
-        const live = await client.projectMaterials.preview(capturedProjectId, capturedMaterial.id, {
-          forSend: true,
-        });
-        if (generation !== visit.current || !draftActionAllowed(epoch)) {
-          return false;
-        }
-        const liveMaterial = activeMaterialRef.current;
-        if (!liveMaterial || liveMaterial.id !== capturedMaterial.id) {
-          return false;
-        }
-        if (live.sha256 !== capturedMaterial.sha256 || live.kind !== capturedMaterial.kind) {
-          setBlockedMaterialSend({
-            projectId: capturedProjectId,
-            reason: "material_version_mismatch",
-            material: capturedMaterial,
-          });
-          return false;
-        }
-        setBlockedMaterialSend((prev) => (prev?.projectId === capturedProjectId ? null : prev));
-      } catch (error) {
-        if (generation !== visit.current || !draftActionAllowed(epoch)) {
-          return false;
-        }
-        setBlockedMaterialSend({
-          projectId: capturedProjectId,
-          reason: classifyMaterialApiError(error) ?? "request_failed",
-          material: capturedMaterial,
-          serverMessage: error instanceof Error ? error.message : undefined,
-        });
-        return false;
-      }
+      setBlockedMaterialSend({
+        projectId: capturedProjectId,
+        reason: "route_unsupported",
+        material: capturedMaterial,
+      });
+      return false;
     }
     return true;
   }, [
     blocked,
-    client.projectMaterials,
     client.starterIssues,
     epoch,
-    materialsSupported,
     projectId,
     selectedIssue,
     selectedMaterial,
@@ -977,9 +873,7 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
           lang={lang}
           material={selectedMaterial}
           blocked={activeMaterialBlocked}
-          refreshing={refreshingMaterial}
           onUnlink={() => setProjectMaterial(null)}
-          onRefresh={() => void refreshProjectMaterial()}
           testIdPrefix="pm-material"
         />
       </div>

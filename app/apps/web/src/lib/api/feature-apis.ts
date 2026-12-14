@@ -208,7 +208,6 @@ export interface ConfirmHomeProjectRequestInput {
   content: string;
   targetProjectId: string;
   targetEpoch: string;
-  materialRef?: MaterialRef;
 }
 
 export interface HomeProjectCandidate {

@@ -28,6 +28,7 @@ import type { CodeDenClient } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { type MaterialDraftRef, toMaterialDraftRef } from "@/lib/project-materials";
+import { sendToSession } from "@/lib/send-to-session";
 import { HomePage } from "@/routes/home";
 import { NewSessionPage } from "@/routes/new-session";
 import { PmPage } from "@/routes/pm";
@@ -372,18 +373,14 @@ describe("Issue #1194 Phase B Web: B1 recent materials browse, preview, and draf
     expect(sendRole).not.toHaveBeenCalled();
   });
 
-  it("blocks PM send on 403 readonly_forbidden during forSend=true check while preserving draft and attachments", async () => {
+  it("blocks PM initial send client-side with 0 POSTs when materialRef is linked, preserves draft and attachments, and sends normally after unlink", async () => {
     const base = createMockClient();
     const baseSnap = await base.getSnapshot();
     const template = baseSnap.projects[0];
     if (!template) throw new Error("expected mock project");
     const localProject = makeLocalProject(template, "p-notes", "행사 준비", "/work/event");
-    const sendRole = vi.fn(base.orchestration.send);
-    const previewMaterial = vi
-      .fn()
-      .mockRejectedValue(
-        new ApiRequestError(403, "readonly_forbidden", "readonly token cannot prepare send"),
-      );
+    const sendRole = vi.fn().mockResolvedValue(undefined);
+    const previewMaterial = vi.fn();
     const client: CodeDenClient = {
       ...base,
       orchestration: { ...base.orchestration, send: sendRole },
@@ -414,11 +411,135 @@ describe("Issue #1194 Phase B Web: B1 recent materials browse, preview, and draf
 
     fireEvent.click(screen.getByRole("button", { name: "전송" }));
     const blocked = await screen.findByTestId("pm-material-send-blocked");
-    expect(blocked.getAttribute("data-error-code")).toBe("readonly_forbidden");
-    expect(previewMaterial).toHaveBeenCalledWith("p-notes", "mat-event-plan", { forSend: true });
+    expect(blocked.getAttribute("data-error-code")).toBe("route_unsupported");
+    expect(screen.queryByTestId("pm-material-blocked-refresh")).toBeNull();
+    expect(previewMaterial).not.toHaveBeenCalled();
     expect(sendRole).not.toHaveBeenCalled();
     expect(getDraft(useComposerStore.getState(), draftKey).text).toBe(draftBeforeSend);
     expect(getDraft(useComposerStore.getState(), draftKey).attachments).toHaveLength(1);
+
+    fireEvent.click(screen.getByTestId("pm-material-blocked-unlink"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("pm-material-send-blocked")).toBeNull();
+      expect(screen.queryByTestId("pm-material-draft-pill")).toBeNull();
+    });
+    expect(getDraft(useComposerStore.getState(), draftKey).text).toBe(draftBeforeSend);
+    expect(getDraft(useComposerStore.getState(), draftKey).attachments).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "전송" }));
+    await waitFor(() => {
+      expect(sendRole).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("blocks existing PM session send with 0 POSTs when materialRef is linked and allows sendToSession only on agent/worker routes", async () => {
+    const base = createMockClient();
+    const baseSnap = await base.getSnapshot();
+    const template = baseSnap.projects[0];
+    const agentTemplate = baseSnap.sessions.find((s) => s.role === "agent");
+    if (!template || !agentTemplate) throw new Error("expected mock project and agent session");
+    const localProject = makeLocalProject(template, "p-notes", "행사 준비", "/work/event");
+    const pmSession: Session = {
+      ...agentTemplate,
+      id: "s-pm-notes",
+      role: "pm",
+      projectId: "p-notes",
+      status: "idle",
+    };
+    const sendRole = vi.fn().mockResolvedValue(undefined);
+    const sendMessage = vi.fn().mockResolvedValue(undefined);
+    const client: CodeDenClient = {
+      ...base,
+      sendMessage,
+      orchestration: { ...base.orchestration, send: sendRole },
+      getSnapshot: async () => ({
+        ...baseSnap,
+        projects: [localProject],
+        sessions: [agentTemplate, pmSession],
+        roleSessions: { orchestrator: null, pms: { "p-notes": pmSession.id } },
+        capabilities: makePhaseBCapabilities({ materials: true, materialRefGuard: true }),
+      }),
+      getSessionDetail: async (id) => ({
+        session: id === pmSession.id ? pmSession : agentTemplate,
+        items: [],
+        pendingApprovals: [],
+        queuedMessages: 0,
+        usage: null,
+        followups: null,
+        startMeta: null,
+      }),
+      projectMaterials: {
+        list: vi.fn().mockResolvedValue({ projectId: "p-notes", items: [MATERIAL_DOC] }),
+        preview: vi.fn(),
+      },
+    };
+
+    const sampleMaterialRef: MaterialRef = {
+      id: "mat-event-plan",
+      projectId: "p-notes",
+      sha256: SHA_V1,
+      kind: "document",
+    };
+
+    await expect(
+      sendToSession(client, pmSession, { text: "PM direct" }, "send", {
+        materialRef: sampleMaterialRef,
+      }),
+    ).rejects.toMatchObject({ status: 501, code: "unsupported" });
+    expect(sendRole).not.toHaveBeenCalled();
+    expect(sendMessage).not.toHaveBeenCalled();
+
+    await sendToSession(client, agentTemplate, { text: "Agent steer" }, "steer", {
+      materialRef: sampleMaterialRef,
+    });
+    await sendToSession(client, agentTemplate, { text: "Agent queue" }, "queue", {
+      materialRef: sampleMaterialRef,
+    });
+    expect(sendMessage).toHaveBeenNthCalledWith(
+      1,
+      agentTemplate.id,
+      { text: "Agent steer" },
+      "steer",
+      { materialRef: sampleMaterialRef },
+    );
+    expect(sendMessage).toHaveBeenNthCalledWith(
+      2,
+      agentTemplate.id,
+      { text: "Agent queue" },
+      "queue",
+      { materialRef: sampleMaterialRef },
+    );
+
+    renderWithClient(<PmPage projectId="p-notes" />, client, { withRouter: true });
+    await screen.findByTestId("pm-materials-select-mat-event-plan");
+    fireEvent.click(screen.getByTestId("pm-materials-select-mat-event-plan"));
+
+    const textarea = await waitFor(() => {
+      const el = document.querySelector("textarea");
+      if (!el) throw new Error("expected PM session composer textarea");
+      return el;
+    });
+    pasteImage(textarea, "existing-pm.png");
+    await waitFor(() => {
+      expect(getDraft(useComposerStore.getState(), pmSession.id).attachments).toHaveLength(1);
+    });
+    const draftBeforeSend = getDraft(useComposerStore.getState(), pmSession.id).text;
+
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    const blocked = await screen.findByTestId("pm-material-send-blocked");
+    expect(blocked.getAttribute("data-error-code")).toBe("route_unsupported");
+    expect(sendRole).not.toHaveBeenCalled();
+    expect(getDraft(useComposerStore.getState(), pmSession.id).text).toBe(draftBeforeSend);
+    expect(getDraft(useComposerStore.getState(), pmSession.id).attachments).toHaveLength(1);
+
+    fireEvent.click(screen.getByTestId("pm-material-blocked-unlink"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("pm-material-send-blocked")).toBeNull();
+    });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() => {
+      expect(sendRole).toHaveBeenCalledTimes(1);
+    });
   });
 });
 
@@ -731,6 +852,261 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
     await waitFor(() => {
       expect(screen.getByTestId("room-mat-state").textContent).toBe("none");
     });
+  });
+
+  it("prevents stale Home refreshMaterial from overwriting newer unlink/selection and never reuses requestId after materialRef change or unlink", async () => {
+    const base = createMockClient();
+    const baseSnap = await base.getSnapshot();
+    const template = baseSnap.projects[0];
+    if (!template) throw new Error("expected mock project");
+    const localProject = makeLocalProject(template, "p-notes", "행사 준비", "/work/event");
+
+    let resolveSlowRefresh: ((value: unknown) => void) | null = null;
+    const previewMaterial = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSlowRefresh = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        ...MATERIAL_DOC,
+        sha256: SHA_V2,
+        content: "Updated content",
+        previewAvailable: true,
+      });
+
+    const sendHomeProjectRequest = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiRequestError(409, "material_version_mismatch", "stale"))
+      .mockRejectedValueOnce(new ApiRequestError(503, "temporarily_unavailable", "retry later"))
+      .mockResolvedValueOnce({
+        kind: "delivered",
+        bindingId: "bind-fresh-1",
+        homeMessageId: "hm-fresh-1",
+        projectId: "p-notes",
+        sessionId: "s-pm-1",
+      });
+
+    const client: CodeDenClient = {
+      ...base,
+      orchestration: { ...base.orchestration, sendHomeProjectRequest },
+      getSnapshot: async () => ({
+        ...baseSnap,
+        projects: [localProject],
+        sessions: [],
+        roleSessions: { orchestrator: null, pms: {} },
+        capabilities: makePhaseBCapabilities({ materials: true, materialRefGuard: true }),
+      }),
+      projectMaterials: {
+        list: vi.fn().mockResolvedValue({
+          projectId: "p-notes",
+          items: [MATERIAL_DOC, MATERIAL_NOTES],
+        }),
+        preview: previewMaterial,
+      },
+    };
+
+    renderWithClient(<HomePage />, client);
+    await screen.findByTestId("home-d-guide");
+
+    const targetSelect = await screen.findByTestId("home-project-target-select");
+    fireEvent.change(targetSelect, { target: { value: "p-notes" } });
+    await screen.findByTestId("home-materials-select-mat-event-plan");
+    fireEvent.click(screen.getByTestId("home-materials-select-mat-event-plan"));
+
+    fireEvent.click(screen.getByRole("button", { name: "전송" }));
+    await screen.findByTestId("home-material-send-blocked");
+
+    fireEvent.click(screen.getByTestId("home-material-blocked-refresh"));
+    await waitFor(() => {
+      expect(previewMaterial).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(screen.getByTestId("home-material-blocked-unlink"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("home-material-draft-pill")).toBeNull();
+    });
+
+    await act(async () => {
+      resolveSlowRefresh?.({
+        ...MATERIAL_DOC,
+        sha256: SHA_V2,
+        content: "Late response",
+        previewAvailable: true,
+      });
+    });
+    expect(screen.queryByTestId("home-material-draft-pill")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("home-materials-select-mat-event-plan"));
+    const replaceDialog = await screen.findByTestId("starter-overwrite-dialog");
+    fireEvent.click(within(replaceDialog).getByTestId("starter-overwrite-replace"));
+    expect(screen.getByTestId("home-material-draft-pill").getAttribute("data-material-id")).toBe(
+      "mat-event-plan",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "전송" }));
+    await waitFor(() => {
+      expect(sendHomeProjectRequest).toHaveBeenCalledTimes(2);
+    });
+    const transientReq = sendHomeProjectRequest.mock.calls[1]?.[0];
+    expect(transientReq?.requestId).toBeTruthy();
+    expect(transientReq?.homeMessageId).toBeTruthy();
+    expect(transientReq?.materialRef?.sha256).toBe(SHA_V1);
+
+    fireEvent.click(screen.getByTestId("home-material-draft-unlink"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("home-material-draft-pill")).toBeNull();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "전송" }));
+    await waitFor(() => {
+      expect(sendHomeProjectRequest).toHaveBeenCalledTimes(3);
+    });
+    const afterUnlinkReq = sendHomeProjectRequest.mock.calls[2]?.[0];
+    expect(afterUnlinkReq?.materialRef).toBeUndefined();
+    expect(afterUnlinkReq?.requestId).not.toBe(transientReq?.requestId);
+    expect(afterUnlinkReq?.homeMessageId).not.toBe(transientReq?.homeMessageId);
+  });
+
+  it("blocks Home /confirm and untargeted orchestrator routes with 0 POSTs when materialRef is linked, and allows normal confirm after unlink", async () => {
+    const base = createMockClient();
+    const baseSnap = await base.getSnapshot();
+    const template = baseSnap.projects[0];
+    if (!template) throw new Error("expected mock project");
+    const projectA = makeLocalProject(template, "p-notes", "행사 준비", "/work/event");
+    const projectB = makeLocalProject(template, "p-notes-2", "행사 준비 2", "/work/event-2");
+
+    const sendRole = vi.fn().mockResolvedValue(undefined);
+    const sendHomeProjectRequest = vi.fn().mockResolvedValueOnce({
+      kind: "ambiguous_project_target",
+      bindingId: "bind-ambig-1",
+      homeMessageId: "hm-ambig-1",
+      reason: "multiple_matches",
+      candidates: [
+        { projectId: projectA.id, projectName: projectA.name, targetEpoch: projectA.createdAt },
+        { projectId: projectB.id, projectName: projectB.name, targetEpoch: projectB.createdAt },
+      ],
+      wakes: 0,
+    });
+    const confirmHomeProjectRequest = vi.fn().mockResolvedValueOnce({
+      kind: "delivered",
+      bindingId: "bind-ambig-1",
+      homeMessageId: "hm-ambig-1",
+      projectId: projectA.id,
+      sessionId: "s-pm-a",
+    });
+
+    const client: CodeDenClient = {
+      ...base,
+      orchestration: {
+        ...base.orchestration,
+        send: sendRole,
+        sendHomeProjectRequest,
+        confirmHomeProjectRequest,
+      },
+      getSnapshot: async () => ({
+        ...baseSnap,
+        projects: [projectA, projectB],
+        sessions: [],
+        roleSessions: { orchestrator: null, pms: {} },
+        capabilities: makePhaseBCapabilities({ materials: true, materialRefGuard: true }),
+      }),
+      projectMaterials: {
+        list: vi.fn().mockResolvedValue({ projectId: projectA.id, items: [MATERIAL_DOC] }),
+        preview: vi.fn(),
+      },
+    };
+
+    renderWithClient(<HomePage />, client);
+    await screen.findByTestId("home-d-guide");
+
+    const targetSelect = await screen.findByTestId("home-project-target-select");
+    fireEvent.change(targetSelect, { target: { value: projectA.id } });
+    await screen.findByTestId("home-materials-select-mat-event-plan");
+    fireEvent.click(screen.getByTestId("home-materials-select-mat-event-plan"));
+
+    fireEvent.change(targetSelect, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "전송" }));
+    const untargetedBlocked = await screen.findByTestId("home-material-send-blocked");
+    expect(untargetedBlocked.getAttribute("data-error-code")).toBe("route_unsupported");
+    expect(sendRole).not.toHaveBeenCalled();
+
+    fireEvent.change(targetSelect, { target: { value: projectA.id } });
+    fireEvent.click(screen.getByRole("button", { name: "전송" }));
+    const confirmBtn = await screen.findByTestId(`home-project-candidate-${projectA.id}`);
+    fireEvent.click(confirmBtn);
+    const confirmBlocked = await screen.findByTestId("home-material-send-blocked");
+    expect(confirmBlocked.getAttribute("data-error-code")).toBe("route_unsupported");
+    expect(confirmHomeProjectRequest).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("home-material-blocked-unlink"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("home-material-send-blocked")).toBeNull();
+    });
+    fireEvent.click(screen.getByTestId(`home-project-candidate-${projectA.id}`));
+    await waitFor(() => {
+      expect(confirmHomeProjectRequest).toHaveBeenCalledTimes(1);
+    });
+    expect(confirmHomeProjectRequest.mock.calls[0]?.[1]).not.toHaveProperty("materialRef");
+  });
+
+  it("issues a fresh clientMessageId on room send after unlinking materialRef following a retryable failure", async () => {
+    const client = makeBotClient(
+      makePhaseBCapabilities({ materials: true, materialRefGuard: true, resultChecklists: true }),
+    );
+    const botMaterial: MaterialDraftRef = toMaterialDraftRef(MATERIAL_DOC);
+    const onSendRoomMessage = vi
+      .fn<
+        (
+          roomId: string,
+          payload: PostBotRoomMessagePayload,
+        ) => Promise<
+          | { ok: true; room: null; message: null }
+          | { ok: false; error: string; statusCode: number; code: string }
+        >
+      >()
+      .mockResolvedValueOnce({
+        ok: false,
+        error: "temporary error",
+        statusCode: 503,
+        code: "service_unavailable",
+      })
+      .mockResolvedValueOnce({ ok: true, room: null, message: null });
+
+    renderWithClient(
+      <BotMaterialHarness
+        initialMaterial={botMaterial}
+        onRunBot={vi.fn()}
+        onSendRoomMessage={onSendRoomMessage}
+      />,
+      client,
+    );
+
+    fireEvent.click(screen.getByTestId("switch-to-room"));
+    const roomInput = await screen.findByTestId("room-composer-input");
+    fireEvent.change(roomInput, { target: { value: "룸 자료 재시도 검증" } });
+    fireEvent.submit(roomInput.closest("form") as HTMLFormElement);
+
+    await waitFor(() => {
+      expect(onSendRoomMessage).toHaveBeenCalledTimes(1);
+    });
+    const firstPayload = onSendRoomMessage.mock.calls[0]?.[1];
+    expect(firstPayload?.materialRef?.id).toBe("mat-event-plan");
+
+    fireEvent.click(screen.getByTestId("room-material-draft-unlink"));
+    await waitFor(() => {
+      expect(screen.getByTestId("room-mat-state").textContent).toBe("none");
+    });
+
+    fireEvent.submit(roomInput.closest("form") as HTMLFormElement);
+    await waitFor(() => {
+      expect(onSendRoomMessage).toHaveBeenCalledTimes(2);
+    });
+    const secondPayload = onSendRoomMessage.mock.calls[1]?.[1];
+    expect(secondPayload?.materialRef).toBeUndefined();
+    expect(secondPayload?.clientMessageId).not.toBe(firstPayload?.clientMessageId);
   });
 });
 

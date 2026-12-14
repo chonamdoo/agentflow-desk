@@ -600,4 +600,59 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
     expect(overflow).toBeLessThanOrEqual(0);
     expect(pageErrors).toEqual([]);
   });
+
+  test("Scenario 5 (B3 §46.2 unsupported PM route guard): blocks PM send with 0 POSTs while material is linked, preserves draft, and sends normally after unlink", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await authenticateAndConfigureKo(page);
+    const { projectId } = await createIsolatedMaterialProject(
+      page,
+      "b3-pm-unsupported-project",
+      "PM 자료 경계 폴더",
+    );
+
+    const pmPosts: string[] = [];
+    page.on("request", (req) => {
+      if (req.method() === "POST" && req.url().includes("/pm/messages")) {
+        pmPosts.push(req.url());
+      }
+    });
+
+    await page.goto(`${server.url}/projects/${projectId}`);
+    const materialsPanel = page.getByTestId("pm-materials");
+    await expect(materialsPanel).toBeVisible();
+    const firstCard = materialsPanel.locator("article[data-material-id]").first();
+    const materialId = await firstCard.getAttribute("data-material-id");
+    expect(materialId).toBeTruthy();
+
+    await page.getByTestId(`pm-materials-select-${materialId}`).click();
+    await expect(page.getByTestId("pm-material-draft-pill")).toBeVisible();
+
+    const composer = page.getByLabel("메시지", { exact: true });
+    const draftText = "PM 경로 자료 연결 차단 검증 초안";
+    await composer.fill(draftText);
+
+    await page.getByRole("button", { name: "전송", exact: true }).click();
+    const blocked = page.getByTestId("pm-material-send-blocked");
+    await expect(blocked).toBeVisible();
+    await expect(blocked).toHaveAttribute("data-error-code", "route_unsupported");
+    await expect(composer).toHaveValue(draftText);
+    expect(pmPosts).toHaveLength(0);
+
+    await page.getByTestId("pm-material-blocked-unlink").click();
+    await expect(blocked).toBeHidden();
+    await expect(composer).toHaveValue(draftText);
+
+    const pmResPromise = page.waitForResponse(
+      (res) => res.request().method() === "POST" && res.url().includes("/pm/messages"),
+    );
+    await page.getByRole("button", { name: "전송", exact: true }).click();
+    const pmRes = await pmResPromise;
+    expect(pmRes.status()).toBeLessThan(300);
+    expect(pmPosts).toHaveLength(1);
+    expect(pageErrors).toEqual([]);
+  });
 });
