@@ -61,6 +61,7 @@ fn property_p08_capability_routes() {
                     ],
                     Verb::Get => &[Method::GET, Method::HEAD],
                     Verb::Post => &[Method::POST],
+                    Verb::GetPost => &[Method::GET, Method::HEAD, Method::POST],
                 };
                 for method in methods {
                     if capability::match_route(method, &path).map(|r| r.capability) != Some(id) {

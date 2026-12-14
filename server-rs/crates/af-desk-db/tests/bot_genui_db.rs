@@ -200,4 +200,112 @@ fn bot_genui_rejects_tampered_values_hash_and_supports_cancel() {
         .expect("read cancelled")
         .expect("present");
     assert_eq!(cancelled_block["status"], "cancelled");
+
+    let resurrect_err = db
+        .create_bot_genui_block(
+            "bot-genui-2",
+            &json!({
+                "blockId": "blk-cancel",
+                "kind": "form",
+                "title": "Resurrect Attempt",
+                "status": "open"
+            }),
+        )
+        .expect_err("cancelled block must not be resurrected");
+    assert!(
+        matches!(
+            resurrect_err,
+            af_desk_db::DbError::Conflict {
+                code: "block_already_settled",
+                ..
+            }
+        ),
+        "{resurrect_err}"
+    );
+
+    let non_obj_err = db
+        .create_bot_genui_block("bot-genui-2", &json!(["not-an-object"]))
+        .expect_err("non-object block must be rejected");
+    assert!(
+        matches!(
+            non_obj_err,
+            af_desk_db::DbError::InvalidInput {
+                code: "invalid_genui_block",
+                ..
+            }
+        ),
+        "{non_obj_err}"
+    );
+
+    let sanitized = db
+        .create_bot_genui_block(
+            "bot-genui-2",
+            &json!({
+                "blockId": "blk-spoof-fields",
+                "kind": "choice_list",
+                "title": "Spoofed Host Fields",
+                "status": "submitted",
+                "approvalId": "apr-fake",
+                "submittedValues": { "choice": "a" },
+                "deliveredAt": 123456789
+            }),
+        )
+        .expect("create sanitized draft");
+    assert_eq!(sanitized["status"], "open");
+    assert!(sanitized.get("approvalId").is_none());
+    assert!(sanitized.get("submittedValues").is_none());
+    assert!(sanitized.get("deliveredAt").is_none());
+
+    let fetched = db
+        .get_bot_genui_block("bot-genui-2", "blk-spoof-fields")
+        .expect("fetch sanitized")
+        .expect("present");
+    assert_eq!(fetched["status"], "open");
+    assert!(fetched.get("approvalId").is_none());
+    assert!(fetched.get("submittedValues").is_none());
+    assert!(fetched.get("deliveredAt").is_none());
+
+    let sub_invalid = db
+        .submit_bot_genui_block(
+            "bot-genui-2",
+            "blk-spoof-fields",
+            &json!({ "choice": "a" }),
+            "owner",
+        )
+        .expect("submit sanitized");
+    for bad_decision in ["reject", "cancel", "", "bogus", " approve ", " deny "] {
+        let err = db
+            .consume_bot_approval_cas(af_desk_db::write_bots::ConsumeBotApprovalInput {
+                bot_id: "bot-genui-2",
+                approval_id: &sub_invalid.approval_id,
+                decision: bad_decision,
+                run_id: None,
+                step_id: None,
+                expected_payload_sha256: None,
+                expected_policy_epoch: None,
+                channel: None,
+                actor: "owner",
+            })
+            .expect_err("invalid decision must fail closed");
+        assert!(
+            matches!(
+                err,
+                af_desk_db::DbError::InvalidInput {
+                    code: "invalid_decision",
+                    ..
+                }
+            ),
+            "{bad_decision}: {err}"
+        );
+    }
+    let approval_status: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                params![sub_invalid.approval_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("read approval status");
+    assert_eq!(approval_status, "pending");
 }

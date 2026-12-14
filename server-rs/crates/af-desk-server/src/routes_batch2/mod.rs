@@ -17,7 +17,6 @@ use af_desk_db::DeskDb;
 use af_desk_db::write::{new_uuid, now_iso};
 use bytes::Bytes;
 use chrono::{DateTime, SecondsFormat, Utc};
-use futures_util::{Stream, StreamExt};
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
@@ -27,6 +26,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::auth::SessionSubscription;
 use crate::capability::ProbeCtx;
 use crate::model_discovery::ModelDiscoveryCache;
 use crate::routes_batch1::Batch1Context;
@@ -79,40 +79,8 @@ impl Drop for MobileSessionRecord {
 }
 
 impl MobileSessionRecord {
-    fn subscribe(&self) -> MobileSubscription {
-        MobileSubscription {
-            active: self.active.subscribe(),
-            expires_at: self.expires_at,
-        }
-    }
-}
-
-pub(crate) struct MobileSubscription {
-    active: watch::Receiver<bool>,
-    expires_at: Instant,
-}
-
-impl MobileSubscription {
-    pub(crate) fn is_active(&self) -> bool {
-        *self.active.borrow() && self.expires_at > Instant::now()
-    }
-
-    pub(crate) fn guard<S: Stream + Unpin>(self, mut stream: S) -> impl Stream<Item = S::Item> {
-        let mut revoked = self.active.clone();
-        let deadline = tokio::time::Instant::from_std(self.expires_at);
-        futures_util::stream::poll_fn(move |cx| {
-            let active = self.active.borrow();
-            if !*active || self.expires_at <= Instant::now() {
-                return std::task::Poll::Ready(None);
-            }
-            stream.poll_next_unpin(cx)
-        })
-        .take_until(async move {
-            tokio::select! {
-                _ = revoked.changed() => {}
-                _ = tokio::time::sleep_until(deadline) => {}
-            }
-        })
+    fn subscribe(&self) -> SessionSubscription {
+        SessionSubscription::new(self.active.subscribe(), self.expires_at)
     }
 }
 
@@ -381,16 +349,26 @@ impl Batch2State {
         })
     }
 
-    pub(crate) fn take_mobile_ws_ticket(&self, ticket: &str) -> Option<MobileSubscription> {
+    pub(crate) fn take_mobile_ws_ticket_for_host(
+        &self,
+        ticket: &str,
+        request_host: &str,
+    ) -> Option<SessionSubscription> {
         let mut sessions = self.mobile_sessions.lock().ok()?;
         let now = Instant::now();
         sessions.values_mut().find_map(|session| {
+            if !is_valid_mobile_scope(&session.scope)
+                || session.expires_at <= now
+                || !hosts_match(&session.bound_host, request_host)
+            {
+                return None;
+            }
             let expiry = session.ws_tickets.remove(ticket)?;
-            (expiry > now && session.expires_at > now).then(|| session.subscribe())
+            (expiry > now).then(|| session.subscribe())
         })
     }
 
-    pub(crate) fn mobile_subscription(&self, token: &str) -> Option<MobileSubscription> {
+    pub(crate) fn mobile_subscription(&self, token: &str) -> Option<SessionSubscription> {
         self.with_mobile_session(token, |session| session.subscribe())
     }
 
@@ -1271,6 +1249,9 @@ pub async fn try_handle_batch2(
     }
     if trimmed.starts_with("/skills/sync/") {
         return handle_skills_sync_route(method, trimmed, ctx).await;
+    }
+    if let Some(resp) = crate::starter_issues::handle(method, trimmed, ctx).await {
+        return Some(resp);
     }
     if trimmed == "/projects"
         || trimmed.starts_with("/projects/")

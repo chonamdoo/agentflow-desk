@@ -18,6 +18,7 @@ export interface E2eServer {
   userHome: string;
   /** A fresh git repo the tests add as a project. */
   repo: string;
+  restart(): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -121,81 +122,95 @@ exec ${script} "$@"
   };
   const env = opts.env ? opts.env(base, baseEnv) : baseEnv;
   const repo = makeTempRepo(base, seamBin ? env : undefined);
-  const child: ChildProcess = spawn(
-    process.execPath,
-    [
-      "--import",
-      "tsx",
-      join(here, "start-server.ts"),
-      "--home",
-      home,
-      "--user-home",
-      userHome,
-      "--port",
-      "0",
-      "--exit-with-stdin",
-      ...(opts.builtin ? ["--builtin"] : []),
-      ...(opts.pinPath ? ["--no-path-refresh"] : []),
-      ...(opts.legacyFixture ? ["--legacy-fixture"] : []),
-    ],
-    {
-      cwd: repoRoot,
-      stdio: ["pipe", "pipe", "pipe"],
-      env,
-    },
-  );
-  let log = "";
-  const ready = await new Promise<{ url: string; launchUrl: string; token: string }>(
-    (resolveReady, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error(`server did not start in time:\n${log}`)),
-        90_000,
-      );
-      const onData = (chunk: Buffer) => {
-        log += chunk.toString();
-        const line = log.split(/\r?\n/).find((l) => l.startsWith("CODEDEN_E2E_READY "));
-        if (!line) return;
-        clearTimeout(timer);
-        resolveReady(JSON.parse(line.slice("CODEDEN_E2E_READY ".length)));
-      };
-      child.stdout?.on("data", onData);
-      child.stderr?.on("data", (c: Buffer) => {
-        log += c.toString();
-      });
-      child.once("exit", (code) => {
-        clearTimeout(timer);
-        reject(new Error(`server exited early (${code}):\n${log}`));
-      });
-    },
-  );
-  if (process.env.CODEDEN_E2E_LOG) child.stdout?.pipe(process.stdout);
+  async function boot(port: string) {
+    const child: ChildProcess = spawn(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        join(here, "start-server.ts"),
+        "--home",
+        home,
+        "--user-home",
+        userHome,
+        "--port",
+        port,
+        "--exit-with-stdin",
+        ...(opts.builtin ? ["--builtin"] : []),
+        ...(opts.pinPath ? ["--no-path-refresh"] : []),
+        ...(opts.legacyFixture ? ["--legacy-fixture"] : []),
+      ],
+      {
+        cwd: repoRoot,
+        stdio: ["pipe", "pipe", "pipe"],
+        env,
+      },
+    );
+    let log = "";
+    const ready = await new Promise<{ url: string; launchUrl: string; token: string }>(
+      (resolveReady, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error(`server did not start in time:\n${log}`)),
+          90_000,
+        );
+        const onData = (chunk: Buffer) => {
+          log += chunk.toString();
+          const line = log.split(/\r?\n/).find((l) => l.startsWith("CODEDEN_E2E_READY "));
+          if (!line) return;
+          clearTimeout(timer);
+          resolveReady(JSON.parse(line.slice("CODEDEN_E2E_READY ".length)));
+        };
+        child.stdout?.on("data", onData);
+        child.stderr?.on("data", (c: Buffer) => {
+          log += c.toString();
+        });
+        child.once("exit", (code) => {
+          clearTimeout(timer);
+          reject(new Error(`server exited early (${code}):\n${log}`));
+        });
+      },
+    );
+    if (process.env.CODEDEN_E2E_LOG) child.stdout?.pipe(process.stdout);
 
-  return {
-    ...ready,
+    return {
+      ready,
+      async shutdown() {
+        await fetch(`${ready.url}/api/shutdown`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${ready.token}`, "content-type": "application/json" },
+          body: JSON.stringify({ stopRunner: true }),
+        }).catch(() => undefined);
+        await new Promise<void>((done) => {
+          if (child.exitCode !== null) return done();
+          const timer = setTimeout(() => {
+            child.kill();
+            done();
+          }, 15_000);
+          child.once("exit", () => {
+            clearTimeout(timer);
+            done();
+          });
+        });
+        await sweepProcesses(base, 5_000);
+      },
+    };
+  }
+  let current = await boot("0");
+  const server: E2eServer = {
+    ...current.ready,
     home,
     userHome,
     repo,
     afStateDir,
     afBin,
+    async restart() {
+      const port = new URL(current.ready.url).port;
+      await current.shutdown();
+      current = await boot(port);
+      Object.assign(server, current.ready);
+    },
     async stop() {
-      await fetch(`${ready.url}/api/shutdown`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${ready.token}`, "content-type": "application/json" },
-        body: JSON.stringify({ stopRunner: true }),
-      }).catch(() => undefined);
-      await new Promise<void>((done) => {
-        if (child.exitCode !== null) return done();
-        const timer = setTimeout(() => {
-          child.kill();
-          done();
-        }, 15_000);
-        child.once("exit", () => {
-          clearTimeout(timer);
-          done();
-        });
-      });
-      // Backstop: nothing started from this run's temp folder (runner, terminals) survives it.
-      await sweepProcesses(base, 5_000);
+      await current.shutdown();
       try {
         rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
       } catch {
@@ -203,4 +218,5 @@ exec ${script} "$@"
       }
     },
   };
+  return server;
 }

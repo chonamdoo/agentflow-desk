@@ -13,8 +13,11 @@ export const JsonValue = z.json();
 export type JsonValue = z.infer<typeof JsonValue>;
 
 /** The three agent roles (§8.1). All are the same kind of session with different tools/prompts. */
-export const Role = z.enum(["orchestrator", "pm", "agent"]);
+export const Role = z.enum(["orchestrator", "pm", "agent", "worker"]);
 export type Role = z.infer<typeof Role>;
+
+export const TranscriptSearchRole = z.enum(["orchestrator", "pm", "agent"]);
+export type TranscriptSearchRole = z.infer<typeof TranscriptSearchRole>;
 
 /**
  * Permission levels of an agent session (§11.2), mapped onto each provider's native enforcement.

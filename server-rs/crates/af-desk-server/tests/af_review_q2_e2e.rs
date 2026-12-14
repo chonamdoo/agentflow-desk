@@ -694,6 +694,154 @@ async fn t_d2_put_config_invokes_af_review_set_and_never_writes_local_yaml() {
     );
 }
 
+fn seed_slug(db: &af_desk_db::DeskDb, path: &Path, slug: &str) -> String {
+    let (project, _) = db
+        .create_project(&json!({"name": "Legacy", "path": path}))
+        .expect("create desk project");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE projects SET slug = ? WHERE id = ?",
+            (slug, &project.id),
+        )?;
+        Ok(())
+    })
+    .expect("seed legacy slug");
+    let row = db.get_project(&project.id).expect("read legacy project");
+    json!(row)["slug"].as_str().expect("wire slug").to_owned()
+}
+
+#[tokio::test]
+async fn start_rejects_a_regular_file_before_running_af() {
+    let h = Q2Harness::start("start-file").await;
+    let file = h.repo_dir.join("not-a-project");
+    fs::write(&file, b"not a directory").expect("write file");
+    h.clear_af_log();
+    let (status, body) = http_req(
+        h.server.port(),
+        Method::POST,
+        "/api/af/start",
+        Some(json!({"project": file, "task": "t1", "provider": "claude"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_request");
+    assert!(h.read_af_log().iter().all(|line| !line.starts_with("start ")));
+}
+
+#[tokio::test]
+async fn legacy_alias_resolves_registered_af_project_for_compositions_and_review() {
+    let h = Q2Harness::start("legacy-alias").await;
+    let port = h.server.port();
+    let db = af_desk_db::DeskDb::open(
+        &h.data_dir.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open desk db");
+    let alias = seed_slug(&db, &h.repo_dir, &"legacy-project-".repeat(4));
+    assert!(alias.starts_with("p--"));
+    let af_id = "registered-repo";
+    h.seed_projection_project(af_id);
+    db.with_conn(|conn| {
+        conn.execute(
+            "ATTACH DATABASE ? AS projection",
+            [h.data_dir.join("projection.db").to_str().expect("db path")],
+        )?;
+        conn.execute_batch(
+            "CREATE TABLE projection.runs (project TEXT, row_json TEXT);
+             INSERT INTO projection.runs SELECT id, '{\"desired\":\"live\"}' FROM projection.projects;
+             DETACH DATABASE projection;",
+        )?;
+        Ok(())
+    })
+    .expect("seed live run");
+
+    for key in [&alias[..], af_id] {
+        let (st, list) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/af/compositions?project={key}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        assert_eq!(list["project"], af_id);
+        assert_eq!(list["activeRunCount"], 1);
+        assert_eq!(list["hasLiveRuns"], true);
+    }
+
+    let dir = h.repo_dir.join(".agent-flow/compositions");
+    fs::create_dir_all(&dir).expect("composition directory");
+    fs::write(dir.join("sample.yaml"), "version: 2").expect("custom composition");
+    let (st, deleted) = http_req(
+        port,
+        Method::DELETE,
+        &format!("/api/af/compositions/sample?project={alias}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{deleted}");
+    let event = db
+        .list_events_after(0, 100)
+        .expect("read events")
+        .into_iter()
+        .find(|e| e.event_type == "af.compositions.updated")
+        .expect("composition deletion event");
+    assert_eq!(event.payload["projectId"], af_id);
+
+    h.write_kit(&["afdesk/1", "afdesk/6"], &["claude"]);
+    h.write_af_review_show(&default_show_payload(
+        "single",
+        json!([{"provider":"claude"}]),
+        1,
+    ));
+    h.clear_af_log();
+    let (st, floor) = http_req(
+        port,
+        Method::POST,
+        "/api/af/review/floor",
+        Some(json!({"projectId": alias, "floor": "single", "confirm": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{floor}");
+    assert_eq!(floor["status"]["projectId"], af_id);
+    assert!(
+        h.read_af_log()
+            .contains(&format!("project set {af_id} --review-floor single"))
+    );
+
+    h.clear_af_log();
+    let (st, started) = http_req(
+        port,
+        Method::POST,
+        "/api/af/start",
+        Some(json!({"project": alias, "task": "t1", "provider": "claude"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{started}");
+    assert_eq!(started["reviewPreflight"]["supportsReviewConfig"], true);
+    assert!(
+        h.read_af_log()
+            .contains(&format!("review show --json --project {af_id}"))
+    );
+
+    let other = h.data_dir.join("other");
+    fs::create_dir(&other).expect("other project");
+    seed_slug(&db, &other, &alias);
+    h.clear_af_log();
+    for url in [
+        format!("/api/af/compositions?project={alias}"),
+        format!("/api/af/review/status?projectId={alias}"),
+    ] {
+        let (st, body) = http_req(port, Method::GET, &url, None).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    }
+    assert!(
+        h.read_af_log()
+            .iter()
+            .all(|line| !line.starts_with("review "))
+    );
+}
+
 #[tokio::test]
 async fn t_d3_start_preflight_reports_drift_without_mutating_review_set() {
     let h = Q2Harness::start("td3").await;

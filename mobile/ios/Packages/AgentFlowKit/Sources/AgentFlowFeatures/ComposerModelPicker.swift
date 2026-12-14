@@ -136,7 +136,7 @@ struct ComposerModelChipLabel: View {
         let isDark = colorScheme == .dark
         let fill = isDark ? palette.s3 : palette.s2
 
-        HStack(spacing: 5) {
+        HStack(alignment: .center, spacing: AgentFlowSpace.u1) {
             Text(title)
                 .font(AgentFlowFont.xxs.weight(.semibold))
                 .foregroundStyle(palette.fg2)
@@ -145,13 +145,31 @@ struct ComposerModelChipLabel: View {
             Image(systemName: "chevron.down")
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(palette.fg3)
+                .fixedSize()
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear.preference(
+                            key: ComposerActionFramePreferenceKey.self,
+                            value: ["composer-model-chevron": proxy.frame(in: .global)]
+                        )
+                    }
+                )
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 7)
+        .padding(.leading, AgentFlowSpace.u3)
+        .padding(.trailing, ComposerLayoutMetrics.modelChevronRightInset)
+        .padding(.vertical, AgentFlowSpace.u2)
         .background(Capsule(style: .continuous).fill(fill))
         .overlay(
             Capsule(style: .continuous)
                 .strokeBorder(isEmphasized ? palette.action.opacity(0.6) : palette.line, lineWidth: 1)
+        )
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: ComposerActionFramePreferenceKey.self,
+                    value: ["composer-model-chip-box": proxy.frame(in: .global)]
+                )
+            }
         )
         .opacity(isDisabled ? 0.55 : 1.0)
     }
