@@ -361,10 +361,17 @@ pub async fn handle(
         };
         let cwd = if needs_project {
             let pid = body.get("project").and_then(Value::as_str).unwrap_or("");
-            match resolve_af_project_cwd(ctx.data_dir, pid) {
-                Some(p) => p,
-                None if !pid.is_empty() => PathBuf::from(pid),
-                None => ctx.data_dir.to_path_buf(),
+            if op == "start" && !pid.is_empty() {
+                match super::review::resolve_start_project(pid.trim(), ctx).await {
+                    Ok((_, root)) => root,
+                    Err(resp) => return Some(resp),
+                }
+            } else {
+                match resolve_af_project_cwd(ctx.data_dir, pid) {
+                    Some(p) => p,
+                    None if !pid.is_empty() => PathBuf::from(pid),
+                    None => ctx.data_dir.to_path_buf(),
+                }
             }
         } else {
             ctx.data_dir.to_path_buf()
