@@ -1528,10 +1528,29 @@ mod c30_per_bot_mcp {
                         if argv.lines().next() != Some("acp") {
                             continue;
                         }
+                        let prompt_path = self.root.join(format!("call-{idx}.acp-prompt.json"));
+                        if !prompt_path.is_file() {
+                            continue;
+                        }
+                        let prompt_raw = fs::read_to_string(&prompt_path).unwrap_or_else(|e| {
+                            panic!(
+                                "failed to read agy prompt capture {}: {e}",
+                                prompt_path.display()
+                            )
+                        });
+                        assert!(
+                            prompt_raw.contains("\"method\":\"session/prompt\""),
+                            "unexpected agy prompt capture {}: {prompt_raw}",
+                            prompt_path.display()
+                        );
                         turn_calls += 1;
                         let path = self.root.join(format!("call-{idx}.acp-new.json"));
                         let raw = fs::read_to_string(&path).unwrap_or_else(|e| {
-                            panic!("missing agy session/new capture {}: {e}", path.display())
+                            panic!(
+                                "missing correlated agy session/new|load capture {} for turn {}: {e}",
+                                path.display(),
+                                prompt_path.display()
+                            )
                         });
                         if raw.contains(server_needle) {
                             return true;
@@ -1678,7 +1697,7 @@ if [ "${{1:-}}" = "acp" ]; then
       *'"method":"initialize"'*)
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"mcpCapabilities":{{"http":true}}}}}}}}\n' "$id"
         ;;
-      *'"method":"session/new"'*|*'"method":"session/load"'*)
+      *'"method":"session/new"'*|*'"method":"session/load"'*|*'"method":"session/resume"'*)
         printf '%s\n' "$line" > "$ROOT/call-$N.acp-new.json.tmp.$$"
         /bin/mv -f "$ROOT/call-$N.acp-new.json.tmp.$$" "$ROOT/call-$N.acp-new.json"
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-c30-1","modes":{{"availableModes":[{{"id":"code","name":"Code"}},{{"id":"plan","name":"Plan"}}]}},"configOptions":[{{"id":"mode","type":"select","options":[{{"value":"code"}},{{"value":"plan"}}]}}]}}}}\n' "$id"
@@ -1687,6 +1706,8 @@ if [ "${{1:-}}" = "acp" ]; then
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
         ;;
       *'"method":"session/prompt"'*)
+        printf '%s\n' "$line" > "$ROOT/call-$N.acp-prompt.json.tmp.$$"
+        /bin/mv -f "$ROOT/call-$N.acp-prompt.json.tmp.$$" "$ROOT/call-$N.acp-prompt.json"
         printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-c30-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"C30_AGY_OK"}}}}}}}}\n'
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
         ;;
