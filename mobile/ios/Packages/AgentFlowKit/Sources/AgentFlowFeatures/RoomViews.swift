@@ -96,7 +96,7 @@ public struct CreateRoomSheetView: View {
                     TextField("예: 릴리스 점검 그룹", text: $name)
                         .font(AgentFlowFont.ui)
                         .foregroundStyle(palette.fg)
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, AgentFlowSpace.u3)
                         .frame(minHeight: 44)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
                         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
@@ -137,7 +137,7 @@ public struct CreateRoomSheetView: View {
                                             size: 32,
                                             groundColor: palette.s1
                                         )
-                                        VStack(alignment: .leading, spacing: 2) {
+                                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                                             Text(bot.displayName)
                                                 .font(AgentFlowFont.ui.weight(.semibold))
                                                 .foregroundStyle(palette.fg)
@@ -163,7 +163,7 @@ public struct CreateRoomSheetView: View {
                     TextField("그룹에서 다룰 주제나 목표", text: $starterPrompt)
                         .font(AgentFlowFont.ui)
                         .foregroundStyle(palette.fg)
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, AgentFlowSpace.u3)
                         .frame(minHeight: 44)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
                         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
@@ -256,7 +256,7 @@ public struct EditRoomMembersSheetView: View {
                     TextField("그룹 이름", text: $name)
                         .font(AgentFlowFont.ui)
                         .foregroundStyle(palette.fg)
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, AgentFlowSpace.u3)
                         .frame(minHeight: 44)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
                         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
@@ -288,7 +288,7 @@ public struct EditRoomMembersSheetView: View {
                                         size: 32,
                                         groundColor: palette.s1
                                     )
-                                    VStack(alignment: .leading, spacing: 2) {
+                                    VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                                         Text(bot.displayName)
                                             .font(AgentFlowFont.ui.weight(.semibold))
                                             .foregroundStyle(palette.fg)
@@ -577,7 +577,7 @@ public struct RoomDetailView: View {
                     }
 
                     if let starterPrompt = room.starterPrompt, !starterPrompt.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                             Text("시작 주제")
                                 .font(AgentFlowFont.xxxs.weight(.bold))
                                 .foregroundStyle(palette.fg4)
@@ -612,7 +612,7 @@ public struct RoomDetailView: View {
                                     guard !state.isLoadingOlderMessages else { return }
                                     store.send(.loadOlderMessages)
                                 } label: {
-                                    HStack(spacing: 6) {
+                                    HStack(spacing: AgentFlowSpace.u1_5) {
                                         if state.isLoadingOlderMessages {
                                             ProgressView()
                                                 .controlSize(.small)
@@ -791,7 +791,7 @@ public struct RoomDetailView: View {
                 Text(UserFacingCopy.roomStateLabelKo(room.state))
                     .font(AgentFlowFont.xxxs.weight(.semibold))
                     .foregroundStyle(palette.badgeTextColor(for: tone, isDark: isDark))
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, AgentFlowSpace.u2)
                     .padding(.vertical, 3)
                     .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
                     .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 1))
@@ -807,7 +807,7 @@ public struct RoomDetailView: View {
 
             let details = resolvedMemberDetails(for: room)
             if !details.isEmpty {
-                AgentFlowWrapLayout(spacing: 6) {
+                AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
                     ForEach(details) { member in
                         let resolvedName = member.displayName ?? botById[member.botId]?.displayName ?? member.botId
                         let isSpeaking = room.isActive && room.turnOwner == member.botId
@@ -827,8 +827,8 @@ public struct RoomDetailView: View {
                                     .foregroundStyle(palette.fg3)
                             }
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
+                        .padding(.horizontal, AgentFlowSpace.u2)
+                        .padding(.vertical, AgentFlowSpace.u1)
                         .background(Capsule(style: .continuous).fill(palette.s2))
                         .overlay(
                             Capsule(style: .continuous)
@@ -851,8 +851,8 @@ public struct RoomDetailView: View {
     ) -> some View {
         switch message.senderRole {
         case .user:
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                HStack(spacing: AgentFlowSpace.u1_5) {
                     Text("나")
                         .font(AgentFlowFont.xxxs.weight(.bold))
                         .foregroundStyle(palette.fg3)
@@ -917,8 +917,8 @@ public struct RoomDetailView: View {
                             .foregroundStyle(palette.fg3)
                             .lineLimit(1)
                             .fixedSize()
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
+                            .padding(.horizontal, AgentFlowSpace.u1_5)
+                            .padding(.vertical, AgentFlowSpace.u0_5)
                             .background(Capsule(style: .continuous).fill(palette.s2))
                             .overlay(Capsule(style: .continuous).strokeBorder(palette.line, lineWidth: 1))
                             .layoutPriority(1)
@@ -958,7 +958,7 @@ public struct RoomDetailView: View {
                 }
 
                 if providerBadge != nil || message.hop > 0 {
-                    HStack(spacing: 6) {
+                    HStack(spacing: AgentFlowSpace.u1_5) {
                         if let providerBadge {
                             KindTag(providerBadge)
                                 .lineLimit(1)
@@ -984,7 +984,7 @@ public struct RoomDetailView: View {
 
                 if let handoffTo = message.handoffTo, !handoffTo.isEmpty {
                     let nextName = botById[handoffTo]?.displayName ?? handoffTo
-                    HStack(spacing: 6) {
+                    HStack(spacing: AgentFlowSpace.u1_5) {
                         Image(systemName: "arrow.turn.down.right")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(palette.fg3)
@@ -1046,7 +1046,7 @@ public struct RoomDetailView: View {
                 Text(effectiveStatus.labelKo)
                     .font(AgentFlowFont.xxxs.weight(.semibold))
                     .foregroundStyle(palette.badgeTextColor(for: statusTone, isDark: isDark))
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, AgentFlowSpace.u2)
                     .padding(.vertical, 3)
                     .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
                     .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 1))
@@ -1222,7 +1222,7 @@ public struct RoomDetailView: View {
                                 .font(AgentFlowFont.xxs.weight(.semibold))
                                 .foregroundStyle(palette.fg3)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
+                                .padding(.vertical, AgentFlowSpace.u2)
                         }
                         .buttonStyle(.plain)
                         .allowsHitTesting(!isCommitting)

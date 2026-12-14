@@ -26,7 +26,7 @@ struct HomeTopChrome: View {
                 .foregroundStyle(palette.fg)
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .padding(.horizontal, 116)
+                .padding(.horizontal, AgentFlowSpace.u9 + AgentFlowSpace.u8)
                 .frame(maxWidth: .infinity, alignment: .center)
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("home-header-title")
@@ -40,7 +40,7 @@ struct HomeTopChrome: View {
                             .overlay(Circle().strokeBorder(palette.line, lineWidth: 1))
                             .frame(width: 44, height: 44)
                             .overlay {
-                                VStack(alignment: .leading, spacing: 4.5) {
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                                     Capsule(style: .continuous)
                                         .fill(palette.fg)
                                         .frame(width: 15, height: 1.8)
@@ -67,7 +67,7 @@ struct HomeTopChrome: View {
                 Spacer(minLength: AgentFlowSpace.u2)
 
                 Button(action: onTapPill) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: AgentFlowSpace.u1_5) {
                         Circle()
                             .fill(estopActive ? palette.failed : pillTint)
                             .frame(width: 7, height: 7)
@@ -77,7 +77,7 @@ struct HomeTopChrome: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, AgentFlowSpace.u3)
                     .frame(minHeight: 36)
                     .background(
                         Capsule(style: .continuous)
@@ -169,7 +169,7 @@ struct HomeStartSection: View {
                 Button {
                     onTapPill(idlePill.action)
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: AgentFlowSpace.u1_5) {
                         Circle()
                             .fill(tint)
                             .frame(width: 7, height: 7)
@@ -486,7 +486,7 @@ struct HomeIdleHero: View {
                 Button {
                     onTapPill(idlePill.action)
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: AgentFlowSpace.u1_5) {
                         Circle()
                             .fill(tint)
                             .frame(width: 7, height: 7)

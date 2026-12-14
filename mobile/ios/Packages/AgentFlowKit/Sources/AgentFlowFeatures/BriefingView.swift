@@ -147,7 +147,7 @@ public struct BriefingView: View {
             .background(palette.bg)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 2) {
+            VStack(spacing: AgentFlowSpace.u0_5) {
                 HomeProjectRequestCardView(
                     state: state.projectRequestState,
                     onConfirmCandidate: { candidate in

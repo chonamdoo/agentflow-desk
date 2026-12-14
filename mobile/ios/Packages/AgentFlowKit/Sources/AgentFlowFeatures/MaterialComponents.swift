@@ -20,7 +20,7 @@ struct AttachedMaterialBar: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(palette.accent)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                     Text(material.title)
                         .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.fg)
@@ -172,7 +172,7 @@ struct ProjectMaterialsBrowserSheet: View {
                                 Button {
                                     projects.send(.previewMaterial(projectId: projectId, materialId: item.materialId, forSend: false))
                                 } label: {
-                                    VStack(alignment: .leading, spacing: 5) {
+                                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                                         HStack(spacing: AgentFlowSpace.u2) {
                                             Text(item.title)
                                                 .font(AgentFlowFont.ui.weight(.semibold))
