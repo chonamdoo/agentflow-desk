@@ -76,6 +76,7 @@ export * from "./search";
 export * from "./search-text";
 export * from "./session-files";
 export * from "./settings";
+export * from "./skills-sync";
 export * from "./slash-commands";
 export * from "./starter-issues";
 export * from "./token-saver";

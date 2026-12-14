@@ -12,6 +12,7 @@ import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
+import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.domain.repository.RoomRepository
 import com.agentflow.mobile.domain.repository.PendingRoomDelivery
 import com.agentflow.mobile.domain.repository.RoomDeliveryContext
@@ -128,7 +129,7 @@ class RoomThreadViewModel @Inject constructor(
                     )
                 }
                 .onFailure { error ->
-                    val msg = error.message ?: "그룹 대화를 불러오지 못했습니다"
+                    val msg = formatUserFacingNetworkError(error.message ?: "그룹 대화를 불러오지 못했습니다")
                     mutableState.value = RoomThreadReducer.loadFailed(mutableState.value, msg, roomId = roomId)
                 }
         }
@@ -159,7 +160,7 @@ class RoomThreadViewModel @Inject constructor(
                     mutableState.value = RoomThreadReducer.olderMessagesLoaded(mutableState.value, page)
                 }
                 .onFailure { error ->
-                    val msg = error.message ?: "이전 메시지를 불러오지 못했습니다"
+                    val msg = formatUserFacingNetworkError(error.message ?: "이전 메시지를 불러오지 못했습니다")
                     mutableState.value = RoomThreadReducer.olderMessagesLoadFailed(
                         state = mutableState.value,
                         message = msg,
@@ -173,8 +174,12 @@ class RoomThreadViewModel @Inject constructor(
     }
 
     fun refresh() {
-        val roomId = mutableState.value.roomId ?: return
-        openRoom(roomId, mutableState.value.room)
+        val current = mutableState.value
+        val roomId = current.roomId ?: return
+        if (current.errorMessage != null) {
+            mutableState.value = current.copy(isLoading = true)
+        }
+        openRoom(roomId, current.room)
     }
 
     fun editInput(text: String) {
@@ -249,7 +254,7 @@ class RoomThreadViewModel @Inject constructor(
                     messageChannel.trySend("그룹 대화를 만들었습니다")
                 }
                 .onFailure { error ->
-                    val msg = error.message ?: "그룹 대화를 만들지 못했습니다"
+                    val msg = formatUserFacingNetworkError(error.message ?: "그룹 대화를 만들지 못했습니다")
                     mutableState.value = mutableState.value.copy(isCreating = false, errorMessage = msg)
                     messageChannel.trySend(msg)
                 }
@@ -320,7 +325,7 @@ class RoomThreadViewModel @Inject constructor(
         viewModelScope.launch {
             val result = roomRepository.discard(context, record)
             if (!currentDelivery(epoch, context)) return@launch
-            val error = result.exceptionOrNull()?.message
+            val error = result.exceptionOrNull()?.message?.let(::formatUserFacingNetworkError)
             val next = RoomThreadReducer.sendFailed(mutableState.value, error.orEmpty(), context.roomId)
             if (next.roomId == context.roomId) {
                 mutableState.value = next.copy(errorMessage = error, pending = if (result.isSuccess) null else record)
@@ -364,7 +369,7 @@ class RoomThreadViewModel @Inject constructor(
                 )
             }
             if (error != null) {
-                val message = error.message ?: "그룹 메시지를 보내지 못했습니다"
+                val message = formatUserFacingNetworkError(error.message ?: "그룹 메시지를 보내지 못했습니다")
                 next = RoomThreadReducer.sendFailed(next, message, roomId)
                 if (next.roomId == roomId) {
                     if (error is RoomDeliveryDeferred) next = next.copy(pending = error.pending)
@@ -461,7 +466,7 @@ class RoomThreadViewModel @Inject constructor(
                             }
                         }
                     } else {
-                        val msg = error.message ?: "카드 작업을 처리하지 못했습니다."
+                        val msg = formatUserFacingNetworkError(error.message ?: "카드 작업을 처리하지 못했습니다.")
                         mutableState.value = RoomThreadReducer.cardCommitFailed(
                             state = mutableState.value,
                             cardId = cleanCardId,
@@ -511,7 +516,7 @@ class RoomThreadViewModel @Inject constructor(
                     messageChannel.trySend("그룹 대화 멤버를 업데이트했습니다")
                 }
                 .onFailure { error ->
-                    val msg = error.message ?: "그룹 대화 설정을 변경하지 못했습니다"
+                    val msg = formatUserFacingNetworkError(error.message ?: "그룹 대화 설정을 변경하지 못했습니다")
                     mutableState.value = RoomThreadReducer.updateFailed(mutableState.value, msg, roomId = roomId)
                     if (mutableState.value.roomId == roomId) {
                         messageChannel.trySend(msg)
@@ -534,7 +539,7 @@ class RoomThreadViewModel @Inject constructor(
                     messageChannel.trySend(feedback)
                 }
                 .onFailure { error ->
-                    val msg = error.message ?: "그룹 대화를 멈추지 못했습니다"
+                    val msg = formatUserFacingNetworkError(error.message ?: "그룹 대화를 멈추지 못했습니다")
                     mutableState.value = RoomThreadReducer.stopFailed(mutableState.value, msg, roomId = roomId)
                     if (mutableState.value.roomId == roomId) {
                         messageChannel.trySend(msg)
