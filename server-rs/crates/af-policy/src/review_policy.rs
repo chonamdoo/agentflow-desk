@@ -6,6 +6,7 @@ use core::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::normalize_provider_key;
+pub use crate::review_entitlement::*;
 pub use crate::review_quota::*;
 
 pub const AFDESK_REVIEW_CAPABILITY: &str = "afdesk/6";
