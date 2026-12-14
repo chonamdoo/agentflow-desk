@@ -497,7 +497,8 @@ class BotLiveViewModel @Inject constructor(
     private val formsByBot = mutableMapOf<String, MutableMap<String, FormSubmitState>>()
     private var activeFormBotId: String? = null
     private var connectionGeneration = 0L
-    private val formSubmitJobs = mutableSetOf<Job>()
+    private val botSubmitEpoch = mutableMapOf<String, Long>()
+    private val formSubmitJobsByBot = mutableMapOf<String, MutableSet<Job>>()
     private val mutableForms = MutableStateFlow<ImmutableMap<String, FormSubmitState>>(persistentMapOf())
     val formStates: StateFlow<ImmutableMap<String, FormSubmitState>> = mutableForms.asStateFlow()
 
@@ -535,6 +536,7 @@ class BotLiveViewModel @Inject constructor(
         }
         val generation = botGeneration
         val connGeneration = connectionGeneration
+        val targetBotEpoch = botSubmitEpoch[botId] ?: 0L
         if (activeFormBotId == null) {
             activeFormBotId = botId
         }
@@ -545,7 +547,7 @@ class BotLiveViewModel @Inject constructor(
         submitJob = viewModelScope.launch {
             genUi.submit(botId, block.blockId, submitted)
                 .onSuccess {
-                    if (connGeneration != connectionGeneration) return@onSuccess
+                    if (connGeneration != connectionGeneration || targetBotEpoch != (botSubmitEpoch[botId] ?: 0L)) return@onSuccess
                     updateFormState(botId, block.id, FormSubmitState.Accepted(it.approvalId))
                     submittedChannel.trySend(it.approvalId)
                     if (generation == botGeneration && activeFormBotId == botId) {
@@ -554,7 +556,7 @@ class BotLiveViewModel @Inject constructor(
                 }
                 .onFailure { error ->
                     if (error is CancellationException) throw error
-                    if (connGeneration != connectionGeneration) return@onFailure
+                    if (connGeneration != connectionGeneration || targetBotEpoch != (botSubmitEpoch[botId] ?: 0L)) return@onFailure
                     when (error) {
                         is GenUiAlreadySubmittedException -> {
                             val message = error.message ?: "이미 보낸 폼입니다"
@@ -588,8 +590,14 @@ class BotLiveViewModel @Inject constructor(
                     }
                 }
         }
-        formSubmitJobs.add(submitJob)
-        submitJob.invokeOnCompletion { formSubmitJobs.remove(submitJob) }
+        val jobsForBot = formSubmitJobsByBot.getOrPut(botId) { mutableSetOf() }
+        jobsForBot.add(submitJob)
+        submitJob.invokeOnCompletion {
+            formSubmitJobsByBot[botId]?.let { set ->
+                set.remove(submitJob)
+                if (set.isEmpty()) formSubmitJobsByBot.remove(botId)
+            }
+        }
     }
 
     private val mutableState = MutableStateFlow(BotLiveUiState())
@@ -631,8 +639,9 @@ class BotLiveViewModel @Inject constructor(
         botGeneration++
         connectionGeneration++
         loadHistoryGeneration++
-        formSubmitJobs.toList().forEach { it.cancel() }
-        formSubmitJobs.clear()
+        botSubmitEpoch.clear()
+        formSubmitJobsByBot.values.flatten().forEach { it.cancel() }
+        formSubmitJobsByBot.clear()
         streamJob?.cancel()
         streamJob = null
         realtimeJob?.cancel()
@@ -1593,6 +1602,8 @@ class BotLiveViewModel @Inject constructor(
             botOperations.deleteBot(botId)
                 .onSuccess {
                     botGeneration++
+                    botSubmitEpoch[botId] = (botSubmitEpoch[botId] ?: 0L) + 1L
+                    formSubmitJobsByBot.remove(botId)?.toList()?.forEach { it.cancel() }
                     formsByBot.remove(botId)
                     if (activeFormBotId == botId) {
                         activeFormBotId = null
