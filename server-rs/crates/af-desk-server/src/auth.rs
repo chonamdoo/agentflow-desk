@@ -1038,6 +1038,7 @@ pub fn is_ssh_attach_denied_path(method: &Method, path: &str) -> bool {
         || matches_path_prefix(path, "/api/files")
         || matches_path_prefix(path, "/api/directories")
         || matches_path_prefix(path, "/api/fs")
+        || matches_path_prefix(path, "/api/lsp")
     {
         return true;
     }
@@ -1065,6 +1066,7 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         || matches_path_prefix(path, "/api/skills/sync/trust-key")
         || matches_path_prefix(path, "/api/bots/backups")
         || matches_path_prefix(path, "/api/studios/backup")
+        || matches_path_prefix(path, "/api/lsp")
         || is_provider_update_path(path)
     {
         return true;
