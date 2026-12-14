@@ -72,6 +72,7 @@ import {
   postBotRun,
   postControlHandoff,
   postCreateBot,
+  postCreateBotRoom,
   postStopBotRoom,
   postToggleEstop,
   previewPackInstall,
@@ -83,6 +84,7 @@ import { BotPackInstallerModal } from "@/components/bots/p45-pages/BotPackInstal
 import { BotPagesViewer, PreviewBlobLru } from "@/components/bots/p45-pages/BotPagesViewer";
 import { usePagePreview } from "@/components/bots/p45-pages/use-page-preview";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
+import { ActionSheetDialog } from "@/components/ui/action-sheet-dialog";
 import { useI18n } from "@/lib/i18n";
 import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
@@ -222,6 +224,11 @@ function ScopedBotsPage({
   }, [botTranscriptsByBotId]);
   const [pendingPackPolicyEpoch, setPendingPackPolicyEpoch] = useState<number | null>(null);
   const [boardSnapshot, setBoardSnapshot] = useState<WorkBoardSnapshot | null>(null);
+  const [roomCreateOpen, setRoomCreateOpen] = useState(false);
+  const [roomCreateName, setRoomCreateName] = useState("");
+  const [roomCreateMembers, setRoomCreateMembers] = useState<string[]>([]);
+  const [roomCreateBusy, setRoomCreateBusy] = useState(false);
+  const [roomCreateError, setRoomCreateError] = useState<string | null>(null);
   const socketState = useConnectionStore((s) => s.socket);
   const prevSocketStateRef = useRef(socketState);
 
@@ -353,6 +360,7 @@ function ScopedBotsPage({
   const hydrationAbortRef = useRef<AbortController | null>(null);
   const botScopeSeqRef = useRef(0);
   const prevSelectedBotIdRef = useRef(effectiveSelectedBotId);
+  const openCreateRoomTriggerRef = useRef<HTMLButtonElement>(null);
 
   const commitTranscript = useCallback((botId: string, next: BotTranscriptState) => {
     const updated = { ...botTranscriptsRef.current, [botId]: next };
@@ -1398,6 +1406,37 @@ function ScopedBotsPage({
     [openPage],
   );
 
+  const handleCreateRoom = useCallback(async () => {
+    const trimmedName = roomCreateName.trim();
+    if (!trimmedName || roomCreateMembers.length < 2 || roomCreateBusy) return;
+    setRoomCreateBusy(true);
+    setRoomCreateError(null);
+    try {
+      const result = await postCreateBotRoom({
+        name: trimmedName,
+        memberBotIds: roomCreateMembers,
+        mode: "pipeline",
+        autoRun: false,
+      });
+      if (!result.ok) {
+        setRoomCreateError(result.error);
+        return;
+      }
+      setRoomCreateOpen(false);
+      setRoomCreateName("");
+      setRoomCreateMembers([]);
+      setRooms((prev) => [
+        result.room,
+        ...prev.filter((item) => item.roomId !== result.room.roomId),
+      ]);
+      setSelectedRoomId(result.room.roomId);
+      void loadRoomDetailRef.current(result.room.roomId);
+      triggerRefresh();
+    } finally {
+      setRoomCreateBusy(false);
+    }
+  }, [roomCreateBusy, roomCreateMembers, roomCreateName, triggerRefresh]);
+
   return (
     <div
       ref={pageScrollRef}
@@ -1415,6 +1454,21 @@ function ScopedBotsPage({
               {bots.length}
             </span>
           </div>
+          <button
+            ref={openCreateRoomTriggerRef}
+            type="button"
+            data-testid="open-create-room-btn"
+            disabled={status?.estop === true || bots.length < 2}
+            onClick={() => {
+              setRoomCreateError(null);
+              setRoomCreateName("");
+              setRoomCreateMembers(bots.slice(0, Math.min(2, bots.length)).map((b) => b.botId));
+              setRoomCreateOpen(true);
+            }}
+            className="inline-flex items-center justify-center rounded-[var(--r-md)] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-[var(--s3u)] py-[var(--s1u)] text-xs font-semibold text-foreground transition-opacity hover:opacity-90 disabled:opacity-45"
+          >
+            + 새 그룹
+          </button>
           <button
             type="button"
             data-testid="open-create-bot-btn"
@@ -1693,6 +1747,115 @@ function ScopedBotsPage({
             setCreateModalOpen(false);
           }}
         />
+
+        <ActionSheetDialog
+          open={roomCreateOpen}
+          onOpenChange={(nextOpen) => {
+            setRoomCreateOpen(nextOpen);
+            if (!nextOpen) {
+              setRoomCreateError(null);
+            }
+          }}
+          returnFocusTo={openCreateRoomTriggerRef}
+          testId="room-create-modal"
+          title="새 그룹 대화"
+          description="두 명 이상 선택하세요. 참여한 봇은 그룹의 모든 메시지를 볼 수 있어요."
+          footer={
+            <>
+              <button
+                type="button"
+                data-testid="room-create-cancel-btn"
+                onClick={() => {
+                  setRoomCreateError(null);
+                  setRoomCreateOpen(false);
+                }}
+                className="rounded-[var(--r-md,9px)] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-[var(--s3u)] py-[var(--s2u)] text-xs font-medium text-foreground"
+              >
+                취소
+              </button>
+              <button
+                type="submit"
+                form="room-create-sheet-form"
+                data-testid="room-create-submit-btn"
+                disabled={roomCreateBusy || !roomCreateName.trim() || roomCreateMembers.length < 2}
+                className="rounded-[var(--r-md,9px)] border-0 bg-[var(--action,var(--foreground))] px-[var(--s3u)] py-[var(--s2u)] text-xs font-semibold text-[var(--action-ink,var(--background))] disabled:opacity-45"
+              >
+                {roomCreateBusy ? "만드는 중..." : "그룹 만들기"}
+              </button>
+            </>
+          }
+        >
+          <form
+            id="room-create-sheet-form"
+            className="flex flex-col gap-[var(--s4u)]"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleCreateRoom();
+            }}
+          >
+            {roomCreateError ? (
+              <div
+                role="alert"
+                data-testid="room-create-error"
+                className="rounded-[var(--r-md,9px)] border border-destructive/40 bg-destructive/10 px-[var(--s3u)] py-[var(--s2u)] text-xs text-destructive"
+              >
+                {roomCreateError}
+              </div>
+            ) : null}
+            <label className="flex flex-col gap-[var(--s1u)] text-xs">
+              <span className="font-semibold text-muted-foreground">그룹 이름</span>
+              <input
+                type="text"
+                aria-label="그룹 이름"
+                data-testid="room-create-name-input"
+                maxLength={60}
+                value={roomCreateName}
+                onChange={(event) => setRoomCreateName(event.target.value)}
+                placeholder="예시 · 배포 점검"
+                className="h-10 rounded-[var(--r-md,9px)] border border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--panel))] px-[var(--s3u)] text-sm text-foreground outline-none focus:border-[var(--ring)]"
+              />
+            </label>
+            <div className="flex flex-col gap-[var(--s2u)] text-xs">
+              <div className="flex items-center justify-between gap-[var(--s2u)]">
+                <span className="font-semibold text-muted-foreground">참여할 봇</span>
+                <span
+                  role="status"
+                  data-testid="room-create-member-count"
+                  className="text-[var(--t-3xs)] text-muted-foreground"
+                >
+                  {roomCreateMembers.length}명 선택
+                </span>
+              </div>
+              <div className="flex max-h-48 flex-col gap-[var(--s1u)] overflow-y-auto rounded-[var(--r-md,9px)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-[var(--s2u)]">
+                {bots.map((bot) => {
+                  const checked = roomCreateMembers.includes(bot.botId);
+                  return (
+                    <label
+                      key={bot.botId}
+                      data-testid={`room-member-option-${bot.botId}`}
+                      className="flex cursor-pointer items-center gap-[var(--s2u)] rounded-[var(--r-sm,7px)] px-[var(--s2u)] py-[var(--s1u)] hover:bg-[var(--s2)]"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(event) => {
+                          setRoomCreateMembers((prev) =>
+                            event.target.checked
+                              ? [...prev, bot.botId]
+                              : prev.filter((id) => id !== bot.botId),
+                          );
+                        }}
+                      />
+                      <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                        {bot.name}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          </form>
+        </ActionSheetDialog>
       </div>
     </div>
   );

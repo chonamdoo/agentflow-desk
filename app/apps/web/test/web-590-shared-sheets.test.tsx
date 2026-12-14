@@ -1,0 +1,325 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  type BotRoomSummary,
+  type BotRosterItem,
+  BotWorkspace,
+} from "@/components/bots/bot-workspace";
+import { mapBotStateToStatus } from "@/components/bots/bots-api";
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { ClientProvider } from "@/lib/api";
+import { createMockClient } from "@/lib/api/mock";
+import { BotsPage } from "@/routes/bots";
+import { renderWithClient } from "./utils";
+
+const TWO_BOTS: BotRosterItem[] = [
+  {
+    botId: "bot-alpha",
+    name: "알파 봇",
+    role: "planner",
+    isPrimary: true,
+    status: "idle",
+    autonomyLevel: 1,
+    soulSha256: "a".repeat(64),
+    modelLabel: "gpt-5",
+    harnessLabel: "default",
+    ephemeralSessions: [],
+    computerState: "idle",
+    memoryNotes: [],
+    guards: [],
+    capabilities: [],
+    routines: [],
+    deliverables: [],
+    vaultCredentialRefs: [],
+    usageSummary: { tokens24h: 0, costUsd24h: 0 },
+  },
+  {
+    botId: "bot-beta",
+    name: "베타 봇",
+    role: "reviewer",
+    isPrimary: false,
+    status: "idle",
+    autonomyLevel: 1,
+    soulSha256: "b".repeat(64),
+    modelLabel: "gpt-5",
+    harnessLabel: "default",
+    ephemeralSessions: [],
+    computerState: "idle",
+    memoryNotes: [],
+    guards: [],
+    capabilities: [],
+    routines: [],
+    deliverables: [],
+    vaultCredentialRefs: [],
+    usageSummary: { tokens24h: 0, costUsd24h: 0 },
+  },
+];
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+describe("Shared 590px ActionSheetDialog migration & scrim separation", () => {
+  it("opens reply-target selector in 590px sheet with --sheet-scrim, handles Escape/cancel without mutating target, supports keyboard nav, and selects recipient", async () => {
+    const room: BotRoomSummary = {
+      roomId: "room-sheet-1",
+      name: "배포 점검 방",
+      memberCount: 2,
+      members: ["bot-alpha", "bot-beta"],
+      activeChainStatus: "idle",
+      workspacePath: "/tmp/deploy-check",
+      messages: [],
+    };
+
+    render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={TWO_BOTS}
+          rooms={[room]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="room-sheet-1"
+          onSendRoomMessage={vi.fn()}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    const pill = screen.getByTestId("room-reply-target-pill");
+    expect(pill.textContent).toBe("답장: 자동");
+    pill.focus();
+    fireEvent.click(pill);
+
+    const sheet = await screen.findByTestId("room-reply-target-menu");
+    expect(sheet.getAttribute("data-sheet-width")).toBe("590");
+    expect(sheet.className).toContain("max-w-[590px]");
+    expect(sheet.getAttribute("role")).toBe("dialog");
+
+    const overlay = document.querySelector('[data-slot="dialog-overlay"]');
+    expect(overlay).toBeTruthy();
+    expect(overlay?.className).toContain("bg-[var(--sheet-scrim)]");
+    expect(overlay?.className).toContain("backdrop-blur-[3px]");
+
+    const autoOpt = within(sheet).getByTestId("room-reply-option-auto");
+    const allOpt = within(sheet).getByTestId("room-reply-option-all");
+    autoOpt.focus();
+    fireEvent.keyDown(autoOpt, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(allOpt);
+    fireEvent.keyDown(allOpt, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(autoOpt);
+
+    fireEvent.keyDown(sheet, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("room-reply-target-menu")).toBeNull();
+      expect(document.activeElement).toBe(pill);
+    });
+    expect(pill.textContent).toBe("답장: 자동");
+
+    pill.focus();
+    fireEvent.click(pill);
+    const reopened = await screen.findByTestId("room-reply-target-menu");
+    fireEvent.click(within(reopened).getByTestId("room-reply-cancel-btn"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("room-reply-target-menu")).toBeNull();
+      expect(document.activeElement).toBe(pill);
+    });
+    expect(pill.textContent).toBe("답장: 자동");
+
+    pill.focus();
+    fireEvent.click(pill);
+    const selectSheet = await screen.findByTestId("room-reply-target-menu");
+    fireEvent.click(within(selectSheet).getByTestId("room-reply-option-bot-bot-beta"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("room-reply-target-menu")).toBeNull();
+      expect(document.activeElement).toBe(pill);
+    });
+    expect(pill.textContent).toBe("답장: 베타 봇");
+  });
+
+  it("opens 새 그룹 대화 in shared 590px sheet, preserves cancel/Escape with zero POSTs, validates 2+ members, and submits POST /api/bots/rooms", async () => {
+    const createRoomCalls: Array<{ url: string; body: unknown }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/api/bots/rooms") && method === "POST") {
+        const parsed = typeof init?.body === "string" ? JSON.parse(init.body) : null;
+        createRoomCalls.push({ url, body: parsed });
+        return jsonResponse({
+          ok: true,
+          room: {
+            roomId: "room-new-1",
+            name: "배포 점검",
+            mode: "pipeline",
+            state: "IDLE",
+            memberBotIds: ["bot-alpha", "bot-beta"],
+            maxHops: 4,
+          },
+        });
+      }
+      if (url.includes("/api/bots/status")) {
+        return jsonResponse({
+          estop: false,
+          runDriverRunning: true,
+          classBEnabled: true,
+          estopEpoch: 1,
+          policyEpoch: 1,
+        });
+      }
+      if (url.includes("/api/bots/packs")) {
+        return jsonResponse({ packs: [] });
+      }
+      if (url.includes("/api/bots/rooms")) {
+        return jsonResponse({ rooms: [] });
+      }
+      if (url.includes("/api/bots/needs-you")) {
+        return jsonResponse({ cards: [] });
+      }
+      if (url.includes("/api/bots/library")) {
+        return jsonResponse({ entries: [] });
+      }
+      if (url.includes("/api/work-board")) {
+        return jsonResponse({ items: [] });
+      }
+      if (url.includes("/api/bots") && method === "GET") {
+        return jsonResponse({
+          bots: [
+            {
+              botId: "bot-alpha",
+              slug: "bot-alpha",
+              displayName: "알파 봇",
+              kind: "primary",
+              role: "planner",
+              state: "active",
+              execTier: 0,
+              policyEpoch: 1,
+              autonomyLevel: 1,
+              soulSha256: "a".repeat(64),
+            },
+            {
+              botId: "bot-beta",
+              slug: "bot-beta",
+              displayName: "베타 봇",
+              kind: "custom",
+              role: "reviewer",
+              state: "active",
+              execTier: 0,
+              policyEpoch: 1,
+              autonomyLevel: 1,
+              soulSha256: "b".repeat(64),
+            },
+          ],
+        });
+      }
+      return jsonResponse({});
+    });
+
+    renderWithClient(<BotsPage />);
+
+    const trigger = await screen.findByTestId("open-create-room-btn");
+    await waitFor(() => {
+      expect((trigger as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    trigger.focus();
+    fireEvent.click(trigger);
+    const modal = await screen.findByTestId("room-create-modal");
+    expect(modal.getAttribute("data-sheet-width")).toBe("590");
+    expect(modal.className).toContain("max-w-[590px]");
+
+    const overlay = document.querySelector('[data-slot="dialog-overlay"]');
+    expect(overlay).toBeTruthy();
+    expect(overlay?.className).toContain("bg-[var(--sheet-scrim)]");
+    expect(overlay?.className).toContain("backdrop-blur-[3px]");
+
+    const submitBtn = within(modal).getByTestId("room-create-submit-btn") as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true);
+
+    fireEvent.click(within(modal).getByTestId("room-create-cancel-btn"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("room-create-modal")).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+    });
+    expect(createRoomCalls).toHaveLength(0);
+
+    trigger.focus();
+    fireEvent.click(trigger);
+    const reopened = await screen.findByTestId("room-create-modal");
+    fireEvent.keyDown(reopened, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("room-create-modal")).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+    });
+    expect(createRoomCalls).toHaveLength(0);
+
+    fireEvent.click(trigger);
+    const submitModal = await screen.findByTestId("room-create-modal");
+    fireEvent.change(within(submitModal).getByTestId("room-create-name-input"), {
+      target: { value: "배포 점검" },
+    });
+    const betaCheckbox = within(
+      within(submitModal).getByTestId("room-member-option-bot-beta"),
+    ).getByRole("checkbox");
+    fireEvent.click(betaCheckbox);
+    expect(
+      (within(submitModal).getByTestId("room-create-submit-btn") as HTMLButtonElement).disabled,
+    ).toBe(true);
+    fireEvent.click(betaCheckbox);
+    expect(
+      (within(submitModal).getByTestId("room-create-submit-btn") as HTMLButtonElement).disabled,
+    ).toBe(false);
+
+    fireEvent.click(within(submitModal).getByTestId("room-create-submit-btn"));
+    await waitFor(() => {
+      expect(createRoomCalls).toHaveLength(1);
+    });
+    expect(createRoomCalls[0]?.body).toEqual({
+      name: "배포 점검",
+      memberBotIds: ["bot-alpha", "bot-beta"],
+      mode: "pipeline",
+      autoRun: false,
+    });
+  });
+
+  it("keeps AlertDialog overlay on --modal-scrim with zero backdrop-blur separate from 590px sheets", () => {
+    render(
+      <AlertDialog open onOpenChange={vi.fn()}>
+        <AlertDialogContent data-testid="starter-overwrite-dialog">
+          <AlertDialogHeader>
+            <AlertDialogTitle>작성 중인 내용 확인</AlertDialogTitle>
+            <AlertDialogDescription>기존 초안을 유지할지 선택하세요.</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>취소</AlertDialogCancel>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>,
+    );
+
+    const overlay = document.querySelector('[data-slot="alert-dialog-overlay"]');
+    expect(overlay).toBeTruthy();
+    expect(overlay?.className).toContain("bg-[var(--modal-scrim)]");
+    expect(overlay?.className).not.toContain("backdrop-blur");
+    expect(overlay?.className).not.toContain("--sheet-scrim");
+    expect(mapBotStateToStatus(undefined)).toBe("idle");
+    expect(mapBotStateToStatus(null)).toBe("idle");
+    expect(mapBotStateToStatus("paused")).toBe("paused");
+    expect(mapBotStateToStatus("estopped")).toBe("paused");
+  });
+});
