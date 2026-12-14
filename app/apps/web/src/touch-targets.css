@@ -17,7 +17,7 @@
     a.chip,
     .seg > button,
     .set-row,
-    a[data-touch-target="true"] {
+    [data-touch-target="true"] {
       min-height: calc(var(--s8u) - var(--s1u));
       min-width: calc(var(--s8u) - var(--s1u));
     }
@@ -34,6 +34,7 @@
   [data-slot="context-menu-item"]:not([class*="min-h-"]),
   [data-slot="select-item"]:not([class*="min-h-"]),
   [data-slot="command-item"]:not([class*="min-h-"]),
+  [data-touch-target="true"]:not([class*="min-h-"]),
   input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([class*="min-h-"]),
   textarea:not([class*="min-h-"]),
   select:not([class*="min-h-"]) {

@@ -1,14 +1,17 @@
-import type { Session, SessionFileEntry } from "@codeden/contracts";
+import type { Session, SessionFileEntry, Snapshot } from "@codeden/contracts";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as attachmentsMod from "@/components/composer/attachments";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { FilesPanel } from "@/components/workbench/files-panel";
 import { RightPanel, useRightPanelAutoOpen } from "@/components/workbench/right-panel";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
+import { snapshotKey } from "@/lib/queries";
+import { getDraft, useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
@@ -205,6 +208,212 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
     expect(await screen.findByText("worktree 없이 저장소에서 바로 작업 중")).toBeTruthy();
     expect(await screen.findByText("99+")).toBeTruthy();
     expect(screen.getByRole("button", { name: "+100개 더 · 변경 탭에서 보기" })).toBeTruthy();
+  });
+
+  it("finds content on distinct lines and attaches the open text only once to its session", async () => {
+    const id = IN_PLACE_SESSION.id;
+    const content = "first\nNeedle needle\n\nNEEDLE";
+    const client = makeClient([IN_PLACE_SESSION], { files: { "README.md": content } });
+    const store = useComposerStore.getState();
+    store.setText(id, "pending");
+    try {
+      renderWithClient(<FilesPanel sessionId={id} />, client);
+      fireEvent.click(within(await screen.findByTestId("files-tree")).getByText("README.md"));
+      const attach = await screen.findByRole("button", { name: "README.md 첨부" });
+      fireEvent.change(screen.getByLabelText("파일 찾기"), { target: { value: "needle" } });
+      expect(screen.getByText("열린 파일 내용 · 2줄 일치")).toBeTruthy();
+      expect(screen.getByText("2행")).toBeTruthy();
+      expect(screen.getByText("4행")).toBeTruthy();
+      fireEvent.click(attach);
+      await waitFor(() =>
+        expect(getDraft(useComposerStore.getState(), id).attachments).toHaveLength(1),
+      );
+      fireEvent.click(attach);
+      await waitFor(() => expect(attach.hasAttribute("disabled")).toBe(false));
+      expect(getDraft(useComposerStore.getState(), id)).toMatchObject({
+        text: "pending",
+        attachments: [{ name: "README.md", path: "README.md", data: btoa(content) }],
+      });
+    } finally {
+      store.clear(id);
+    }
+  });
+
+  it("attaches same-basename files from distinct directories while deduplicating identical paths", async () => {
+    const id = IN_PLACE_SESSION.id;
+    const shared = "export const same = 1;\n";
+    const client = makeClient([IN_PLACE_SESSION], {
+      entries: [
+        { path: "a", kind: "dir" },
+        { path: "a/index.ts", kind: "file", sizeBytes: shared.length },
+        { path: "b", kind: "dir" },
+        { path: "b/index.ts", kind: "file", sizeBytes: shared.length },
+      ],
+      files: {
+        "a/index.ts": shared,
+        "b/index.ts": shared,
+      },
+    });
+    const store = useComposerStore.getState();
+    try {
+      renderWithClient(<FilesPanel sessionId={id} />, client);
+      const tree = await screen.findByTestId("files-tree");
+      const [nodeA, nodeB] = within(tree).getAllByText("index.ts");
+      if (!nodeA || !nodeB) throw new Error("expected two index.ts nodes");
+      fireEvent.click(nodeA);
+      const attachA = await screen.findByRole("button", { name: "a/index.ts 첨부" });
+      fireEvent.click(attachA);
+      await waitFor(() =>
+        expect(getDraft(useComposerStore.getState(), id).attachments).toHaveLength(1),
+      );
+      fireEvent.click(nodeB);
+      const attachB = await screen.findByRole("button", { name: "b/index.ts 첨부" });
+      fireEvent.click(attachB);
+      await waitFor(() =>
+        expect(getDraft(useComposerStore.getState(), id).attachments).toHaveLength(2),
+      );
+      fireEvent.click(attachB);
+      await waitFor(() => expect(attachB.hasAttribute("disabled")).toBe(false));
+      expect(getDraft(useComposerStore.getState(), id).attachments).toMatchObject([
+        { name: "index.ts", path: "a/index.ts", data: btoa(shared) },
+        { name: "index.ts", path: "b/index.ts", data: btoa(shared) },
+      ]);
+    } finally {
+      store.clear(id);
+    }
+  });
+
+  it("aborts in-flight attach when the project is archived before conversion resolves", async () => {
+    const id = IN_PLACE_SESSION.id;
+    const content = "archive race check";
+    const client = makeClient([IN_PLACE_SESSION], { files: { "README.md": content } });
+    const store = useComposerStore.getState();
+    let release!: (value: Awaited<ReturnType<typeof attachmentsMod.filesToAttachments>>) => void;
+    const spy = vi.spyOn(attachmentsMod, "filesToAttachments").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    try {
+      const { queryClient } = renderWithClient(<FilesPanel sessionId={id} />, client);
+      fireEvent.click(within(await screen.findByTestId("files-tree")).getByText("README.md"));
+      const attach = await screen.findByRole("button", { name: "README.md 첨부" });
+      fireEvent.click(attach);
+      await waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+      const snap = queryClient.getQueryData<Snapshot>(snapshotKey);
+      if (!snap) throw new Error("expected snapshot");
+      act(() => {
+        queryClient.setQueryData<Snapshot>(snapshotKey, { ...snap, projects: [] });
+      });
+      await act(async () => {
+        release({
+          attachments: [
+            {
+              id: "att-1",
+              type: "file",
+              name: "README.md",
+              path: "README.md",
+              data: btoa(content),
+            },
+          ],
+          tooLarge: [],
+          errors: [],
+          issues: [],
+        });
+      });
+      expect(getDraft(useComposerStore.getState(), id).attachments).toHaveLength(0);
+    } finally {
+      spy.mockRestore();
+      store.clear(id);
+    }
+  });
+
+  it("aborts in-flight attach when switching sessions before conversion resolves", async () => {
+    const idA = IN_PLACE_SESSION.id;
+    const idB = WORKTREE_SESSION.id;
+    const content = "session switch race check";
+    const client = makeClient([IN_PLACE_SESSION, WORKTREE_SESSION], {
+      files: { "README.md": content },
+    });
+    const store = useComposerStore.getState();
+    let release!: (value: Awaited<ReturnType<typeof attachmentsMod.filesToAttachments>>) => void;
+    const spy = vi.spyOn(attachmentsMod, "filesToAttachments").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    try {
+      const { rerender, queryClient } = renderWithClient(<FilesPanel sessionId={idA} />, client);
+      fireEvent.click(within(await screen.findByTestId("files-tree")).getByText("README.md"));
+      const attach = await screen.findByRole("button", { name: "README.md 첨부" });
+      fireEvent.click(attach);
+      await waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <ClientProvider client={client}>
+            <TooltipProvider>
+              <FilesPanel sessionId={idB} />
+            </TooltipProvider>
+          </ClientProvider>
+        </QueryClientProvider>,
+      );
+      await act(async () => {
+        release({
+          attachments: [
+            {
+              id: "att-2",
+              type: "file",
+              name: "README.md",
+              path: "README.md",
+              data: btoa(content),
+            },
+          ],
+          tooLarge: [],
+          errors: [],
+          issues: [],
+        });
+      });
+      expect(getDraft(useComposerStore.getState(), idA).attachments).toHaveLength(0);
+      expect(getDraft(useComposerStore.getState(), idB).attachments).toHaveLength(0);
+    } finally {
+      spy.mockRestore();
+      store.clear(idA);
+      store.clear(idB);
+    }
+  });
+
+  it("keeps archived files readable without adding to an inaccessible draft", async () => {
+    const client = makeClient([IN_PLACE_SESSION]);
+    const snapshot = await client.getSnapshot();
+    client.getSnapshot = async () => ({ ...snapshot, projects: [] });
+    renderWithClient(<FilesPanel sessionId={IN_PLACE_SESSION.id} />, client);
+    fireEvent.click(within(await screen.findByTestId("files-tree")).getByText("README.md"));
+    await screen.findByTestId("files-markdown-preview");
+    expect(screen.queryByRole("button", { name: "README.md 첨부" })).toBeNull();
+  });
+
+  it("distinguishes an empty workspace from an empty change list", async () => {
+    const client = makeClient([IN_PLACE_SESSION], { entries: [] });
+    renderWithClient(<FilesPanel sessionId={IN_PLACE_SESSION.id} />, client);
+    await screen.findByText("작업 공간에 파일이 없습니다");
+    expect(screen.queryByText("변경된 파일이 없습니다")).toBeNull();
+  });
+
+  it("never offers a partial text preview as a complete attachment", async () => {
+    const client = makeClient([IN_PLACE_SESSION]);
+    client.readFile = async (_, path) => ({
+      path,
+      content: "partial",
+      sizeBytes: 100,
+      binary: false,
+      truncated: true,
+    });
+    renderWithClient(<FilesPanel sessionId={IN_PLACE_SESSION.id} />, client);
+    fireEvent.click(within(await screen.findByTestId("files-tree")).getByText("README.md"));
+    await screen.findByTestId("files-markdown-preview");
+    expect(screen.queryByRole("button", { name: "README.md 첨부" })).toBeNull();
   });
 
   it("propagates warm amber indicator dots to ancestor directories with modified descendants", async () => {
