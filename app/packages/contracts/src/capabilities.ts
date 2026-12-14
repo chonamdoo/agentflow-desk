@@ -63,6 +63,9 @@ export const CapabilityId = z.enum([
   "af.unverified_start_models",
   "providers.cli_update",
   "sessions.starter_issues",
+  "projects.materials",
+  "sessions.material_ref_guard",
+  "bots.result_checklists",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 

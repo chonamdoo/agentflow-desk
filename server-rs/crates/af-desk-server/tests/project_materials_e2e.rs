@@ -1,0 +1,1458 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use af_desk_db::DeskDb;
+use af_desk_db::rusqlite::params;
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::project_materials::encode_material_id;
+use af_desk_server::routes_batch2::{SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
+use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
+use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
+use http::header::CACHE_CONTROL;
+use http_body_util::{BodyExt, Full};
+use hyper::{HeaderMap, Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::net::TcpStream;
+
+const TOKEN: &str = "project-materials-e2e-token-0123456789abcdef";
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct Harness {
+    server: RunningServer,
+    data_dir: PathBuf,
+    root: PathBuf,
+    discovery_home: PathBuf,
+    discovery_bin: PathBuf,
+}
+
+impl Harness {
+    async fn start(label: &str, pre_seed_remote: Option<(&str, &str, Vec<&str>)>) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "af-project-materials-{label}-{}-{}-{nanos}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let lock_home = root.join("home");
+        let data_dir = root.join("data");
+        let discovery_home = root.join("discovery-home");
+        let discovery_bin = root.join("discovery-bin");
+        fs::create_dir_all(&lock_home).expect("lock home");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        fs::create_dir_all(&discovery_home).expect("discovery home");
+        fs::create_dir_all(&discovery_bin).expect("discovery bin");
+
+        let port = if let Some((raw_token, scope, project_ids)) = pre_seed_remote {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+            let reserved = listener.local_addr().expect("local addr").port();
+            drop(listener);
+            write_scoped_mobile_session(&data_dir, reserved, raw_token, scope, &project_ids);
+            reserved
+        } else {
+            0
+        };
+
+        let server =
+            spawn_harness_server(port, &lock_home, &data_dir, &discovery_home, &discovery_bin)
+                .await;
+        let fake_cli = root.join("fake-provider.sh");
+        write_fake_provider_script(&fake_cli);
+        server.set_test_provider_bin(Some(fake_cli));
+
+        Self {
+            server,
+            data_dir,
+            root,
+            discovery_home,
+            discovery_bin,
+        }
+    }
+
+    async fn restart(&mut self) {
+        let old = std::mem::replace(
+            &mut self.server,
+            spawn_harness_server(
+                0,
+                &self.root.join("home-tmp"),
+                &self.data_dir,
+                &self.discovery_home,
+                &self.discovery_bin,
+            )
+            .await,
+        );
+        old.shutdown().await;
+        let fake_cli = self.root.join("fake-provider.sh");
+        self.server.set_test_provider_bin(Some(fake_cli));
+    }
+
+    fn port(&self) -> u16 {
+        self.server.port()
+    }
+
+    fn open_db(&self) -> DeskDb {
+        DeskDb::open(
+            &self.data_dir.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db")
+    }
+
+    async fn pair_token(&self, scope: &str) -> String {
+        let mut issue_payload = json!({
+            "allowLoopback": true,
+            "scope": scope,
+        });
+        if scope == SCOPE_QA_NODE {
+            issue_payload["nodeId"] = json!("qa-node-materials-test");
+        }
+        let (st, _, issued) = request_with_body(
+            self.port(),
+            Some(TOKEN),
+            Method::POST,
+            "/api/network/mobile-pair",
+            Some(&issue_payload),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "issue pair: {issued}");
+        let code = issued["code"].as_str().expect("code");
+        let env_id = issued["environmentId"].as_str().expect("env");
+        let mut ex_payload = json!({
+            "code": code,
+            "deviceName": format!("dev-{scope}"),
+            "platform": "ios",
+            "scope": scope,
+            "env": env_id,
+        });
+        if scope == SCOPE_QA_NODE {
+            ex_payload["nodeId"] = json!("qa-node-materials-test");
+        }
+        let (ex_st, _, exchanged) = request_with_body(
+            self.port(),
+            None,
+            Method::POST,
+            "/api/auth/pair/exchange",
+            Some(&ex_payload),
+        )
+        .await;
+        assert_eq!(ex_st, StatusCode::OK, "exchange pair: {exchanged}");
+        exchanged["sessionToken"]
+            .as_str()
+            .expect("sessionToken")
+            .to_string()
+    }
+
+    async fn shutdown(self) {
+        self.server.shutdown().await;
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+async fn spawn_harness_server(
+    port: u16,
+    lock_home: &Path,
+    data_dir: &Path,
+    discovery_home: &Path,
+    discovery_bin: &Path,
+) -> RunningServer {
+    fs::create_dir_all(lock_home).expect("lock home");
+    let config = Config {
+        port,
+        host: "127.0.0.1".to_string(),
+        token: TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_home.to_path_buf(),
+        data_dir: Some(data_dir.to_path_buf()),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "0.0.0-materials".to_string(),
+        instance_id: "materials-e2e-inst".to_string(),
+        attach_port: None,
+        headless_host: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    spawn_server_with_isolated_discovery(
+        config,
+        discovery_home.to_path_buf(),
+        discovery_bin.to_path_buf(),
+        true,
+    )
+    .await
+    .expect("spawn server")
+}
+
+fn write_fake_provider_script(script_path: &Path) {
+    let body = r#"#!/bin/sh
+set -eu
+printf '%s\n' '{"type":"thread.started","thread_id":"t-mat"}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"ok"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":5}}'
+"#;
+    fs::write(script_path, body).expect("write fake provider");
+    #[cfg(unix)]
+    fs::set_permissions(script_path, fs::Permissions::from_mode(0o755)).expect("chmod provider");
+}
+
+fn write_scoped_mobile_session(
+    data_dir: &Path,
+    port: u16,
+    raw_token: &str,
+    scope: &str,
+    project_ids: &[&str],
+) {
+    let digest = Sha256::digest(raw_token.as_bytes());
+    let mut hash_hex = String::with_capacity(64);
+    for b in digest {
+        hash_hex.push_str(&format!("{b:02x}"));
+    }
+    let expires_at =
+        (Utc::now() + ChronoDuration::hours(2)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    let payload = json!({
+        "devices": [{
+            "id": "dev-scoped-mat",
+            "tokenHash": hash_hex,
+            "label": "Scoped Mobile",
+            "scope": scope,
+            "boundHost": format!("127.0.0.1:{port}"),
+            "expiresAt": expires_at,
+            "projectIds": project_ids
+        }]
+    });
+    fs::write(
+        data_dir.join("remote-access.json"),
+        serde_json::to_vec(&payload).expect("serialize remote-access"),
+    )
+    .expect("write remote-access");
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+async fn request_with_body(
+    port: u16,
+    token: Option<&str>,
+    method: Method,
+    path: &str,
+    body: Option<&Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"));
+    if let Some(tok) = token {
+        req = req.header("authorization", format!("Bearer {tok}"));
+    }
+    let payload_bytes = match body {
+        Some(v) => {
+            req = req.header("content-type", "application/json");
+            serde_json::to_vec(v).expect("serialize body")
+        }
+        None => Vec::new(),
+    };
+    let resp = sender
+        .send_request(
+            req.body(Full::new(bytes::Bytes::from(payload_bytes)))
+                .expect("build req"),
+        )
+        .await
+        .expect("send req");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let json_val = serde_json::from_slice(&raw)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&raw).to_string() }));
+    (status, headers, json_val)
+}
+
+fn db_counts(db: &DeskDb) -> (i64, i64, i64, i64, i64) {
+    db.with_conn(|conn| {
+        let sessions: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+        let turns: i64 = conn.query_row("SELECT COUNT(*) FROM turns", [], |r| r.get(0))?;
+        let bot_msgs: i64 =
+            conn.query_row("SELECT COUNT(*) FROM bot_chat_messages", [], |r| r.get(0))?;
+        let room_msgs: i64 =
+            conn.query_row("SELECT COUNT(*) FROM p4_room_messages", [], |r| r.get(0))?;
+        let home_bindings: i64 =
+            conn.query_row("SELECT COUNT(*) FROM home_target_bindings", [], |r| {
+                r.get(0)
+            })?;
+        Ok((sessions, turns, bot_msgs, room_msgs, home_bindings))
+    })
+    .expect("query db counts")
+}
+
+#[tokio::test]
+async fn b1_materials_read_api_enforces_security_ordering_cache_and_scopes() {
+    let scoped_token = "cds_scoped_materials_token_0123456789abcdef";
+    let harness = Harness::start(
+        "b1",
+        Some((scoped_token, "mobile:standard", vec!["proj-a"])),
+    )
+    .await;
+
+    let (snap_st, _, snap) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::GET,
+        "/api/snapshot",
+        None,
+    )
+    .await;
+    assert_eq!(snap_st, StatusCode::OK, "{snap}");
+    assert_eq!(
+        snap["capabilities"]["items"]["projects.materials"],
+        json!({ "state": "available" })
+    );
+    assert_eq!(
+        snap["capabilities"]["items"]["sessions.material_ref_guard"],
+        json!({ "state": "available" })
+    );
+    assert_eq!(
+        snap["capabilities"]["items"]["bots.result_checklists"],
+        json!({ "state": "available" })
+    );
+
+    let proj_a_dir = harness.root.join("proj-a");
+    let proj_b_dir = harness.root.join("proj-b");
+    let outside_dir = harness.root.join("outside");
+    fs::create_dir_all(proj_a_dir.join("docs")).expect("docs dir");
+    fs::create_dir_all(proj_a_dir.join("notes")).expect("notes dir");
+    fs::create_dir_all(proj_a_dir.join("src")).expect("src dir");
+    fs::create_dir_all(proj_a_dir.join(".git")).expect("git dir");
+    fs::create_dir_all(proj_a_dir.join(".agent-flow")).expect("af dir");
+    fs::create_dir_all(proj_a_dir.join("certs")).expect("certs dir");
+    fs::create_dir_all(&proj_b_dir).expect("proj-b dir");
+    fs::create_dir_all(&outside_dir).expect("outside dir");
+
+    let older_bytes = b"# Old Spec\nOlder draft content";
+    fs::write(proj_a_dir.join("docs/older.md"), older_bytes).expect("write older");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let notes_bytes = b"Event preparation checklist memo";
+    fs::write(proj_a_dir.join("notes/event-memo.md"), notes_bytes).expect("write notes");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let newer_bytes = b"# Launch Draft\nLatest manuscript paragraph";
+    fs::write(proj_a_dir.join("docs/draft.md"), newer_bytes).expect("write draft");
+    fs::write(proj_a_dir.join("src/main.rs"), b"fn main() {}\n").expect("write code");
+    fs::write(proj_a_dir.join("binary.bin"), b"\x00\x01\x02\x03").expect("write bin");
+    fs::write(proj_a_dir.join(".env"), b"SECRET=1").expect("write .env");
+    fs::write(proj_a_dir.join(".env.local"), b"SECRET=2").expect("write .env.local");
+    fs::write(proj_a_dir.join(".git/config"), b"[core]\n").expect("write .git/config");
+    fs::write(proj_a_dir.join(".agent-flow/state.json"), b"{}").expect("write .agent-flow");
+    fs::write(proj_a_dir.join("certs/server.pem"), b"PRIVATE").expect("write pem");
+    fs::write(outside_dir.join("escape.txt"), b"outside secret").expect("write outside");
+    fs::write(proj_b_dir.join("secret-b.md"), b"# Project B Doc").expect("write proj-b");
+
+    #[cfg(unix)]
+    {
+        symlink(
+            outside_dir.join("escape.txt"),
+            proj_a_dir.join("docs/link-escape.md"),
+        )
+        .expect("create file symlink");
+        symlink(&outside_dir, proj_a_dir.join("linked-dir")).expect("create dir symlink");
+    }
+
+    for (id, name, dir) in [
+        ("proj-a", "Alpha", &proj_a_dir),
+        ("proj-b", "Beta", &proj_b_dir),
+    ] {
+        let (st, _, body) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::POST,
+            "/api/projects",
+            Some(&json!({ "id": id, "name": name, "path": dir.display().to_string() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create {id}: {body}");
+    }
+
+    let (st, headers, listed) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::GET,
+        "/api/projects/proj-a/materials?limit=20",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{listed}");
+    assert_eq!(
+        headers.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let items = listed["items"].as_array().expect("items array");
+    let rels: Vec<&str> = items
+        .iter()
+        .filter_map(|it| it["relPath"].as_str())
+        .collect();
+    assert!(rels.contains(&"docs/draft.md"), "{rels:?}");
+    assert!(rels.contains(&"docs/older.md"), "{rels:?}");
+    assert!(rels.contains(&"notes/event-memo.md"), "{rels:?}");
+    assert!(rels.contains(&"src/main.rs"), "{rels:?}");
+    for forbidden in [
+        ".env",
+        ".env.local",
+        ".git/config",
+        ".agent-flow/state.json",
+        "certs/server.pem",
+        "docs/link-escape.md",
+        "linked-dir/escape.txt",
+    ] {
+        assert!(
+            !rels.contains(&forbidden),
+            "must exclude {forbidden}: {rels:?}"
+        );
+    }
+
+    let draft_idx = rels
+        .iter()
+        .position(|r| *r == "docs/draft.md")
+        .expect("draft idx");
+    let older_idx = rels
+        .iter()
+        .position(|r| *r == "docs/older.md")
+        .expect("older idx");
+    assert!(draft_idx < older_idx, "expected mtime DESC order: {rels:?}");
+
+    let draft_item = &items[draft_idx];
+    assert_eq!(draft_item["kind"], json!("document"));
+    assert_eq!(draft_item["sha256"], json!(sha256_hex(newer_bytes)));
+    let draft_id = draft_item["materialId"].as_str().expect("materialId");
+
+    let (det_st, det_headers, detail) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::GET,
+        &format!("/api/projects/proj-a/materials/{draft_id}?forSend=false"),
+        None,
+    )
+    .await;
+    assert_eq!(det_st, StatusCode::OK, "{detail}");
+    assert_eq!(
+        det_headers.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(detail["previewAvailable"], json!(true));
+    assert_eq!(
+        detail["content"],
+        json!("# Launch Draft\nLatest manuscript paragraph")
+    );
+    assert_eq!(detail["sha256"], json!(sha256_hex(newer_bytes)));
+
+    let bin_id = encode_material_id("binary.bin");
+    let (bin_st, _, bin_detail) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::GET,
+        &format!("/api/projects/proj-a/materials/{bin_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(bin_st, StatusCode::OK, "{bin_detail}");
+    assert_eq!(bin_detail["previewAvailable"], json!(false));
+    assert!(bin_detail["content"].is_null());
+
+    for forbidden_rel in [
+        ".env",
+        ".env.local",
+        ".git/config",
+        ".agent-flow/state.json",
+        "certs/server.pem",
+        "../outside/escape.txt",
+    ] {
+        let encoded = encode_material_id(forbidden_rel);
+        let (fst, _, fbody) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::GET,
+            &format!("/api/projects/proj-a/materials/{encoded}"),
+            None,
+        )
+        .await;
+        assert_eq!(fst, StatusCode::FORBIDDEN, "{forbidden_rel}: {fbody}");
+        assert_eq!(fbody["error"]["code"], json!("material_permission_denied"));
+    }
+
+    #[cfg(unix)]
+    for symlink_rel in ["docs/link-escape.md", "linked-dir/escape.txt"] {
+        let encoded = encode_material_id(symlink_rel);
+        let (sst, _, sbody) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::GET,
+            &format!("/api/projects/proj-a/materials/{encoded}"),
+            None,
+        )
+        .await;
+        assert_eq!(sst, StatusCode::FORBIDDEN, "{symlink_rel}: {sbody}");
+        assert_eq!(sbody["error"]["code"], json!("material_permission_denied"));
+    }
+
+    let (mob_ok_st, mob_ok_headers, mob_ok_body) = request_with_body(
+        harness.port(),
+        Some(scoped_token),
+        Method::GET,
+        "/api/projects/proj-a/materials",
+        None,
+    )
+    .await;
+    assert_eq!(mob_ok_st, StatusCode::OK, "{mob_ok_body}");
+    assert_eq!(
+        mob_ok_headers
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    let (mob_forbid_st, _, mob_forbid_body) = request_with_body(
+        harness.port(),
+        Some(scoped_token),
+        Method::GET,
+        "/api/projects/proj-b/materials",
+        None,
+    )
+    .await;
+    assert_eq!(mob_forbid_st, StatusCode::FORBIDDEN, "{mob_forbid_body}");
+    assert_eq!(mob_forbid_body["error"]["code"], json!("project_forbidden"));
+
+    for denied_fs in ["/api/files", "/api/directories", "/api/fs"] {
+        let (fs_st, _, fs_body) = request_with_body(
+            harness.port(),
+            Some(scoped_token),
+            Method::GET,
+            denied_fs,
+            None,
+        )
+        .await;
+        assert_eq!(fs_st, StatusCode::FORBIDDEN, "{denied_fs}: {fs_body}");
+    }
+
+    let ro_token = harness.pair_token(SCOPE_MOBILE_READONLY).await;
+    let (ro_read_st, _, ro_read_body) = request_with_body(
+        harness.port(),
+        Some(&ro_token),
+        Method::GET,
+        &format!("/api/projects/proj-a/materials/{draft_id}?forSend=false"),
+        None,
+    )
+    .await;
+    assert_eq!(ro_read_st, StatusCode::OK, "{ro_read_body}");
+
+    let (ro_send_st, _, ro_send_body) = request_with_body(
+        harness.port(),
+        Some(&ro_token),
+        Method::GET,
+        &format!("/api/projects/proj-a/materials/{draft_id}?forSend=true"),
+        None,
+    )
+    .await;
+    assert_eq!(ro_send_st, StatusCode::FORBIDDEN, "{ro_send_body}");
+    assert_eq!(ro_send_body["error"]["code"], json!("readonly_forbidden"));
+
+    let qa_token = harness.pair_token(SCOPE_QA_NODE).await;
+    let (qa_st, _, qa_body) = request_with_body(
+        harness.port(),
+        Some(&qa_token),
+        Method::GET,
+        "/api/projects/proj-a/materials",
+        None,
+    )
+    .await;
+    assert_eq!(qa_st, StatusCode::FORBIDDEN, "{qa_body}");
+    assert_eq!(qa_body["error"]["code"], json!("forbidden"));
+
+    let (sessions, turns, bot_msgs, room_msgs, home_bindings) = db_counts(&harness.open_db());
+    assert_eq!(
+        (sessions, turns, bot_msgs, room_msgs, home_bindings),
+        (0, 0, 0, 0, 0)
+    );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn b3_material_ref_guard_enforces_five_step_verification_across_all_five_routes() {
+    let scoped_token = "cds_scoped_guard_token_0123456789abcdef";
+    let harness = Harness::start(
+        "b3",
+        Some((scoped_token, "mobile:standard", vec!["proj-a"])),
+    )
+    .await;
+
+    let proj_a_dir = harness.root.join("proj-a");
+    let proj_b_dir = harness.root.join("proj-b");
+    fs::create_dir_all(proj_a_dir.join("docs")).expect("proj-a docs");
+    fs::create_dir_all(proj_a_dir.join("src")).expect("proj-a src");
+    fs::create_dir_all(proj_b_dir.join("docs")).expect("proj-b docs");
+
+    let doc_bytes = b"# Event Proposal\nOutline for spring workshop";
+    let doc_path = proj_a_dir.join("docs/draft.md");
+    fs::write(&doc_path, doc_bytes).expect("write draft");
+    let gone_path = proj_a_dir.join("docs/removed.md");
+    fs::write(&gone_path, b"# Temp\nto be deleted").expect("write removed");
+    let gone_sha = sha256_hex(b"# Temp\nto be deleted");
+    fs::remove_file(&gone_path).expect("remove file");
+    fs::write(proj_a_dir.join(".env"), b"TOKEN=secret").expect("write env");
+    fs::write(proj_b_dir.join("docs/other.md"), b"# Other Project Doc").expect("write other");
+
+    for (id, name, dir) in [
+        ("proj-a", "Alpha", &proj_a_dir),
+        ("proj-b", "Beta", &proj_b_dir),
+    ] {
+        let (st, _, body) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::POST,
+            "/api/projects",
+            Some(&json!({ "id": id, "name": name, "path": dir.display().to_string() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create {id}: {body}");
+    }
+
+    let (st, _, bot_a) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        "/api/bots",
+        Some(&json!({
+            "botId": "bot-a",
+            "slug": "bot-a",
+            "displayName": "Alpha Bot",
+            "role": "general",
+            "agentHarness": "codex",
+            "projectId": "proj-a"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_a}");
+
+    let (st, _, bot_b) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        "/api/bots",
+        Some(&json!({
+            "botId": "bot-b",
+            "slug": "bot-b",
+            "displayName": "Beta Bot",
+            "role": "general",
+            "agentHarness": "codex",
+            "projectId": "proj-b"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_b}");
+
+    let (st, _, room_a) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        "/api/bots/rooms",
+        Some(&json!({
+            "roomId": "room-a",
+            "name": "Alpha Room",
+            "mode": "coordinator",
+            "members": ["bot-a"],
+            "autoRun": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{room_a}");
+
+    let (st, _, room_b) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        "/api/bots/rooms",
+        Some(&json!({
+            "roomId": "room-b",
+            "name": "Beta Room",
+            "mode": "coordinator",
+            "members": ["bot-b"],
+            "autoRun": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{room_b}");
+
+    let (st, _, sess_a_resp) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        "/api/sessions",
+        Some(&json!({
+            "projectId": "proj-a",
+            "role": "agent",
+            "provider": "codex",
+            "purpose": "alpha session"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_a_resp}");
+    let sess_a = sess_a_resp["sessionId"]
+        .as_str()
+        .expect("sess_a")
+        .to_string();
+
+    let (st, _, sess_b_resp) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        "/api/sessions",
+        Some(&json!({
+            "projectId": "proj-b",
+            "role": "agent",
+            "provider": "codex",
+            "purpose": "beta session"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_b_resp}");
+    let sess_b = sess_b_resp["sessionId"]
+        .as_str()
+        .expect("sess_b")
+        .to_string();
+
+    let (st, _, sess_unbound_resp) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        "/api/sessions",
+        Some(&json!({
+            "role": "worker",
+            "provider": "codex",
+            "purpose": "unbound session"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_unbound_resp}");
+    let sess_unbound = sess_unbound_resp["sessionId"]
+        .as_str()
+        .expect("sess_unbound")
+        .to_string();
+
+    let doc_id = encode_material_id("docs/draft.md");
+    let doc_sha = sha256_hex(doc_bytes);
+    let valid_ref = json!({
+        "id": doc_id,
+        "projectId": "proj-a",
+        "sha256": doc_sha,
+        "kind": "document"
+    });
+    let env_ref = json!({
+        "id": encode_material_id(".env"),
+        "projectId": "proj-a",
+        "sha256": sha256_hex(b"TOKEN=secret"),
+        "kind": "other"
+    });
+    let gone_ref = json!({
+        "id": encode_material_id("docs/removed.md"),
+        "projectId": "proj-a",
+        "sha256": gone_sha,
+        "kind": "document"
+    });
+    let stale_sha_ref = json!({
+        "id": doc_id,
+        "projectId": "proj-a",
+        "sha256": sha256_hex(b"stale bytes"),
+        "kind": "document"
+    });
+    let forged_kind_ref = json!({
+        "id": doc_id,
+        "projectId": "proj-a",
+        "sha256": doc_sha,
+        "kind": "code"
+    });
+    let proj_b_ref = json!({
+        "id": encode_material_id("docs/other.md"),
+        "projectId": "proj-b",
+        "sha256": sha256_hex(b"# Other Project Doc"),
+        "kind": "document"
+    });
+
+    let baseline = db_counts(&harness.open_db());
+
+    for bad_material_ref in [
+        json!("not-an-object"),
+        json!({ "id": doc_id, "projectId": "proj-a", "kind": "document" }),
+        json!({
+            "id": doc_id,
+            "projectId": "proj-a",
+            "sha256": "not-64-hex",
+            "kind": "document"
+        }),
+    ] {
+        let (bad_st, _, bad_resp) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::POST,
+            "/api/sessions",
+            Some(&json!({
+                "projectId": "proj-a",
+                "role": "agent",
+                "provider": "codex",
+                "purpose": "Summarize event draft",
+                "materialRef": bad_material_ref
+            })),
+        )
+        .await;
+        assert_eq!(bad_st, StatusCode::BAD_REQUEST, "{bad_resp}");
+        assert_eq!(bad_resp["error"]["code"], json!("invalid_material_ref"));
+    }
+    assert_eq!(db_counts(&harness.open_db()), baseline);
+
+    let routes_under_test: Vec<(&str, Value, Value, Value)> = vec![
+        (
+            "/api/sessions",
+            json!({
+                "projectId": "proj-a",
+                "role": "agent",
+                "provider": "codex",
+                "purpose": "Summarize event draft"
+            }),
+            json!({
+                "projectId": "proj-b",
+                "role": "agent",
+                "provider": "codex",
+                "purpose": "Summarize event draft"
+            }),
+            json!({
+                "projectId": "proj-a",
+                "role": "agent",
+                "provider": "codex",
+                "purpose": "이 원고로 코드 변경하고 PR 검토해줘"
+            }),
+        ),
+        (
+            &format!("/api/sessions/{sess_a}/messages"),
+            json!({ "content": "이 초안 문단을 다듬어줘" }),
+            json!({ "content": "이 초안 문단을 다듬어줘", "projectId": "proj-b" }),
+            json!({ "content": "이 원고로 코드 변경하고 PR 검토해줘" }),
+        ),
+        (
+            "/api/orchestration/home/project-request",
+            json!({
+                "content": "이 행사 초안을 정리해줘",
+                "targetProjectId": "proj-a"
+            }),
+            json!({
+                "content": "이 행사 초안을 정리해줘",
+                "targetProjectId": "proj-b"
+            }),
+            json!({
+                "content": "이 원고로 코드 변경하고 PR 검토해줘",
+                "targetProjectId": "proj-a"
+            }),
+        ),
+        (
+            "/api/bots/bot-a/messages",
+            json!({ "content": "이 초안을 요약해줘", "autoRun": false }),
+            json!({ "content": "이 초안을 요약해줘", "autoRun": false, "projectId": "proj-b" }),
+            json!({ "content": "이 원고로 코드 변경하고 PR 검토해줘", "autoRun": false }),
+        ),
+        (
+            "/api/bots/rooms/room-a/messages",
+            json!({ "content": "이 초안을 함께 검토해줘", "autoRun": false }),
+            json!({ "content": "이 초안을 함께 검토해줘", "autoRun": false, "projectId": "proj-b" }),
+            json!({ "content": "이 원고로 코드 변경하고 PR 검토해줘", "autoRun": false }),
+        ),
+        (
+            "/api/rooms/room-a/messages",
+            json!({ "content": "이 초안을 함께 검토해줘", "autoRun": false }),
+            json!({ "content": "이 초안을 함께 검토해줘", "autoRun": false, "projectId": "proj-b" }),
+            json!({ "content": "이 원고로 코드 변경하고 PR 검토해줘", "autoRun": false }),
+        ),
+    ];
+
+    for (path, base_ok, base_mismatch, base_req_mismatch) in &routes_under_test {
+        let mut body_env = base_ok.clone();
+        body_env["materialRef"] = env_ref.clone();
+        let (st, _, resp) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::POST,
+            path,
+            Some(&body_env),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{path} env: {resp}");
+        assert_eq!(resp["error"]["code"], json!("material_permission_denied"));
+
+        let mut body_forbid = base_ok.clone();
+        body_forbid["materialRef"] = proj_b_ref.clone();
+        let (st, _, resp) = request_with_body(
+            harness.port(),
+            Some(scoped_token),
+            Method::POST,
+            path,
+            Some(&body_forbid),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{path} scoped: {resp}");
+        assert_eq!(resp["error"]["code"], json!("project_forbidden"));
+
+        let mut body_gone = base_ok.clone();
+        body_gone["materialRef"] = gone_ref.clone();
+        let (st, _, resp) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::POST,
+            path,
+            Some(&body_gone),
+        )
+        .await;
+        assert_eq!(st, StatusCode::GONE, "{path} gone: {resp}");
+        assert_eq!(resp["error"]["code"], json!("material_unavailable"));
+
+        let mut body_stale = base_ok.clone();
+        body_stale["materialRef"] = stale_sha_ref.clone();
+        let (st, _, resp) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::POST,
+            path,
+            Some(&body_stale),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{path} stale sha: {resp}");
+        assert_eq!(resp["error"]["code"], json!("material_version_mismatch"));
+
+        let mut body_forged = base_ok.clone();
+        body_forged["materialRef"] = forged_kind_ref.clone();
+        let (st, _, resp) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::POST,
+            path,
+            Some(&body_forged),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{path} forged kind: {resp}");
+        assert_eq!(resp["error"]["code"], json!("material_version_mismatch"));
+
+        let mut body_recip = base_mismatch.clone();
+        body_recip["materialRef"] = valid_ref.clone();
+        let (st, _, resp) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::POST,
+            path,
+            Some(&body_recip),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{path} recipient: {resp}");
+        assert_eq!(resp["error"]["code"], json!("material_recipient_mismatch"));
+
+        let mut body_req = base_req_mismatch.clone();
+        body_req["materialRef"] = valid_ref.clone();
+        let (st, _, resp) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::POST,
+            path,
+            Some(&body_req),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{path} req mismatch: {resp}");
+        assert_eq!(resp["error"]["code"], json!("material_request_mismatch"));
+
+        assert_eq!(
+            db_counts(&harness.open_db()),
+            baseline,
+            "rejections on {path} must leave 0 side effects"
+        );
+    }
+
+    for (path, body) in [
+        (
+            format!("/api/sessions/{sess_b}/messages"),
+            json!({ "content": "요약해줘", "materialRef": valid_ref }),
+        ),
+        (
+            format!("/api/sessions/{sess_unbound}/messages"),
+            json!({ "content": "요약해줘", "materialRef": valid_ref }),
+        ),
+        (
+            "/api/bots/bot-b/messages".to_string(),
+            json!({ "content": "요약해줘", "autoRun": false, "materialRef": valid_ref }),
+        ),
+        (
+            "/api/bots/rooms/room-b/messages".to_string(),
+            json!({ "content": "요약해줘", "autoRun": false, "materialRef": valid_ref }),
+        ),
+    ] {
+        let (st, _, resp) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::POST,
+            &path,
+            Some(&body),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{path}: {resp}");
+        assert_eq!(resp["error"]["code"], json!("material_recipient_mismatch"));
+    }
+    assert_eq!(db_counts(&harness.open_db()), baseline);
+
+    fs::write(
+        &doc_path,
+        b"# Event Proposal\nModified on disk right before send",
+    )
+    .expect("modify draft");
+    let (drift_st, _, drift_resp) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        "/api/sessions",
+        Some(&json!({
+            "projectId": "proj-a",
+            "role": "agent",
+            "provider": "codex",
+            "purpose": "Summarize event draft",
+            "materialRef": valid_ref
+        })),
+    )
+    .await;
+    assert_eq!(drift_st, StatusCode::CONFLICT, "{drift_resp}");
+    assert_eq!(
+        drift_resp["error"]["code"],
+        json!("material_version_mismatch")
+    );
+    assert_eq!(db_counts(&harness.open_db()), baseline);
+
+    let fresh_sha = sha256_hex(b"# Event Proposal\nModified on disk right before send");
+    let fresh_ref = json!({
+        "id": doc_id,
+        "projectId": "proj-a",
+        "sha256": fresh_sha,
+        "kind": "document"
+    });
+
+    let (pm_st, _, pm_body) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        "/api/orchestration/projects/proj-a/pm",
+        Some(&json!({ "provider": "codex" })),
+    )
+    .await;
+    assert_eq!(pm_st, StatusCode::OK, "{pm_body}");
+
+    for (path, payload) in [
+        (
+            "/api/sessions".to_string(),
+            json!({
+                "projectId": "proj-a",
+                "role": "agent",
+                "provider": "codex",
+                "purpose": "Summarize updated draft",
+                "materialRef": fresh_ref
+            }),
+        ),
+        (
+            format!("/api/sessions/{sess_a}/messages"),
+            json!({ "content": "이 초안 문단을 다듬어줘", "materialRef": fresh_ref }),
+        ),
+        (
+            "/api/orchestration/home/project-request".to_string(),
+            json!({
+                "content": "이 행사 초안을 정리해줘",
+                "targetProjectId": "proj-a",
+                "materialRef": fresh_ref
+            }),
+        ),
+        (
+            "/api/bots/bot-a/messages".to_string(),
+            json!({ "content": "이 초안을 요약해줘", "autoRun": false, "materialRef": fresh_ref }),
+        ),
+        (
+            "/api/bots/rooms/room-a/messages".to_string(),
+            json!({ "content": "이 초안을 함께 검토해줘", "autoRun": false, "materialRef": fresh_ref }),
+        ),
+        (
+            "/api/rooms/room-a/messages".to_string(),
+            json!({ "content": "별칭 경로로 초안 검토해줘", "autoRun": false, "materialRef": fresh_ref }),
+        ),
+    ] {
+        let (st, _, resp) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::POST,
+            &path,
+            Some(&payload),
+        )
+        .await;
+        assert!(
+            st.is_success(),
+            "expected valid materialRef accepted on {path}: {st} {resp}"
+        );
+    }
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn b2_bot_result_checklists_persist_without_approvals_and_enforce_guards() {
+    let scoped_token = "cds_scoped_checklist_token_0123456789abcdef";
+    let mut harness = Harness::start(
+        "b2",
+        Some((scoped_token, "mobile:standard", vec!["proj-a"])),
+    )
+    .await;
+
+    let proj_a_dir = harness.root.join("proj-a");
+    let proj_b_dir = harness.root.join("proj-b");
+    fs::create_dir_all(&proj_a_dir).expect("proj-a");
+    fs::create_dir_all(&proj_b_dir).expect("proj-b");
+    for (id, name, dir) in [
+        ("proj-a", "Alpha", &proj_a_dir),
+        ("proj-b", "Beta", &proj_b_dir),
+    ] {
+        let (st, _, body) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::POST,
+            "/api/projects",
+            Some(&json!({ "id": id, "name": name, "path": dir.display().to_string() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+    }
+
+    for (bid, slug, pid) in [("bot-a", "bot-a", "proj-a"), ("bot-b", "bot-b", "proj-b")] {
+        let (st, _, body) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::POST,
+            "/api/bots",
+            Some(&json!({
+                "botId": bid,
+                "slug": slug,
+                "displayName": bid,
+                "role": "general",
+                "agentHarness": "codex",
+                "projectId": pid
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+    }
+
+    {
+        let db = harness.open_db();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at)
+                 VALUES ('conv-a-1', 'bot-a', 'Event Prep', 1000, 1000)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at)
+                 VALUES ('conv-a-2', 'bot-a', 'Second Thread', 1000, 1000)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at)
+                 VALUES ('conv-b-1', 'bot-b', 'Other Bot', 1000, 1000)",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed conversations");
+    }
+
+    let (missing_st, _, _) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::GET,
+        "/api/bots/bot-does-not-exist/result-checklists/blk-1",
+        None,
+    )
+    .await;
+    assert_eq!(missing_st, StatusCode::NOT_FOUND);
+
+    let (empty_st, empty_headers, empty_body) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::GET,
+        "/api/bots/bot-a/result-checklists/blk-event-1",
+        None,
+    )
+    .await;
+    assert_eq!(empty_st, StatusCode::OK, "{empty_body}");
+    assert_eq!(
+        empty_headers
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(empty_body["isRunDoneTruth"], json!(false));
+    assert_eq!(empty_body["createsApproval"], json!(false));
+    assert_eq!(empty_body["items"], json!([]));
+
+    let (patch_st, patch_headers, patched) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::PATCH,
+        "/api/bots/bot-a/result-checklists/blk-event-1/items/item-venue",
+        Some(&json!({ "checked": true, "conversationId": "conv-a-1" })),
+    )
+    .await;
+    assert_eq!(patch_st, StatusCode::OK, "{patched}");
+    assert_eq!(
+        patch_headers
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(patched["isRunDoneTruth"], json!(false));
+    assert_eq!(patched["createsApproval"], json!(false));
+    assert_eq!(patched["conversationId"], json!("conv-a-1"));
+    assert_eq!(patched["items"][0]["itemId"], json!("item-venue"));
+    assert_eq!(patched["items"][0]["checked"], json!(true));
+    assert!(patched["items"][0]["updatedAt"].as_str().is_some());
+
+    let (extra_field_st, _, extra_body) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::PATCH,
+        "/api/bots/bot-a/result-checklists/blk-event-1/items/item-venue",
+        Some(&json!({ "checked": false, "label": "unpersisted" })),
+    )
+    .await;
+    assert_eq!(extra_field_st, StatusCode::BAD_REQUEST, "{extra_body}");
+    assert_eq!(
+        extra_body["error"]["code"],
+        json!("invalid_checklist_input")
+    );
+
+    let bad_long = "a".repeat(129);
+    for bad_path in [
+        format!("/api/bots/bot-a/result-checklists/{bad_long}"),
+        "/api/bots/bot-a/result-checklists/bad%20space".to_string(),
+        "/api/bots/bot-a/result-checklists/blk-event-1/items/bad!item".to_string(),
+    ] {
+        let method = if bad_path.contains("/items/") {
+            Method::PATCH
+        } else {
+            Method::GET
+        };
+        let body = if method == Method::PATCH {
+            Some(json!({ "checked": true }))
+        } else {
+            None
+        };
+        let (st, _, resp) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            method,
+            &bad_path,
+            body.as_ref(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_path}: {resp}");
+        assert_eq!(resp["error"]["code"], json!("invalid_checklist_input"));
+    }
+
+    for bad_conv in ["conv-a-2", "conv-b-1", "conv-unknown"] {
+        let (st, _, resp) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::PATCH,
+            "/api/bots/bot-a/result-checklists/blk-event-1/items/item-catering",
+            Some(&json!({ "checked": true, "conversationId": bad_conv })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{bad_conv}: {resp}");
+        assert_eq!(
+            resp["error"]["code"],
+            json!("checklist_conversation_mismatch")
+        );
+    }
+
+    let (scoped_ok_st, _, _) = request_with_body(
+        harness.port(),
+        Some(scoped_token),
+        Method::PATCH,
+        "/api/bots/bot-a/result-checklists/blk-event-1/items/item-sound",
+        Some(&json!({ "checked": true, "conversationId": "conv-a-1" })),
+    )
+    .await;
+    assert_eq!(scoped_ok_st, StatusCode::OK);
+
+    let (scoped_forbid_st, _, scoped_forbid_body) = request_with_body(
+        harness.port(),
+        Some(scoped_token),
+        Method::PATCH,
+        "/api/bots/bot-b/result-checklists/blk-b-1/items/item-1",
+        Some(&json!({ "checked": true })),
+    )
+    .await;
+    assert_eq!(
+        scoped_forbid_st,
+        StatusCode::FORBIDDEN,
+        "{scoped_forbid_body}"
+    );
+    assert_eq!(
+        scoped_forbid_body["error"]["code"],
+        json!("project_forbidden")
+    );
+
+    let ro_token = harness.pair_token(SCOPE_MOBILE_READONLY).await;
+    let (ro_get_st, _, _) = request_with_body(
+        harness.port(),
+        Some(&ro_token),
+        Method::GET,
+        "/api/bots/bot-a/result-checklists/blk-event-1",
+        None,
+    )
+    .await;
+    assert_eq!(ro_get_st, StatusCode::OK);
+
+    let (ro_patch_st, _, ro_patch_body) = request_with_body(
+        harness.port(),
+        Some(&ro_token),
+        Method::PATCH,
+        "/api/bots/bot-a/result-checklists/blk-event-1/items/item-venue",
+        Some(&json!({ "checked": false })),
+    )
+    .await;
+    assert_eq!(ro_patch_st, StatusCode::FORBIDDEN, "{ro_patch_body}");
+    assert_eq!(ro_patch_body["error"]["code"], json!("readonly_forbidden"));
+
+    for idx in 0..100 {
+        let (st, _, resp) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::PATCH,
+            &format!("/api/bots/bot-a/result-checklists/blk-cap/items/i-{idx:03}"),
+            Some(&json!({ "checked": idx % 2 == 0 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "idx {idx}: {resp}");
+    }
+    let (update_existing_st, _, _) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::PATCH,
+        "/api/bots/bot-a/result-checklists/blk-cap/items/i-000",
+        Some(&json!({ "checked": false })),
+    )
+    .await;
+    assert_eq!(update_existing_st, StatusCode::OK);
+
+    let (overflow_st, _, overflow_body) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::PATCH,
+        "/api/bots/bot-a/result-checklists/blk-cap/items/i-100",
+        Some(&json!({ "checked": true })),
+    )
+    .await;
+    assert_eq!(overflow_st, StatusCode::BAD_REQUEST, "{overflow_body}");
+    assert_eq!(
+        overflow_body["error"]["code"],
+        json!("invalid_checklist_input")
+    );
+
+    let approval_count_before: i64 = harness
+        .open_db()
+        .with_conn(|conn| conn.query_row("SELECT COUNT(*) FROM bot_approvals", [], |r| r.get(0)))
+        .expect("count approvals");
+    assert_eq!(approval_count_before, 0);
+
+    {
+        let db = harness.open_db();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_approvals
+                 (approval_id, bot_id, run_id, action_id, action_class, reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at)
+                 VALUES ('apr-blk-1', 'bot-a', 'run-1', 'act-1', 'send', 0, 0, ?1, 1, 'pending', 1000, 2000)",
+                params![sha256_hex(b"approval")],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_genui_blocks
+                 (bot_id, block_id, run_id, conversation_id, kind, block_json, status, created_at, updated_at)
+                 VALUES ('bot-a', 'genui-apr-1', 'run-1', 'conv-a-1', 'approval_card', '{\"kind\":\"approval_card\"}', 'open', 1000, 1000)",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed approval blocks");
+    }
+
+    for conflict_block in ["apr-blk-1", "genui-apr-1"] {
+        let (cst, _, cbody) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::PATCH,
+            &format!("/api/bots/bot-a/result-checklists/{conflict_block}/items/i-1"),
+            Some(&json!({ "checked": true })),
+        )
+        .await;
+        assert_eq!(cst, StatusCode::CONFLICT, "{conflict_block}: {cbody}");
+        assert_eq!(
+            cbody["error"]["code"],
+            json!("checklist_approval_block_conflict")
+        );
+    }
+
+    harness.restart().await;
+
+    let (rehydrated_st, _, rehydrated) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::GET,
+        "/api/bots/bot-a/result-checklists/blk-event-1",
+        None,
+    )
+    .await;
+    assert_eq!(rehydrated_st, StatusCode::OK, "{rehydrated}");
+    assert_eq!(rehydrated["isRunDoneTruth"], json!(false));
+    assert_eq!(rehydrated["createsApproval"], json!(false));
+    assert_eq!(rehydrated["conversationId"], json!("conv-a-1"));
+    let rehydrated_items = rehydrated["items"].as_array().expect("items");
+    assert_eq!(rehydrated_items.len(), 2);
+    assert_eq!(rehydrated_items[0]["itemId"], json!("item-sound"));
+    assert_eq!(rehydrated_items[0]["checked"], json!(true));
+    assert_eq!(rehydrated_items[1]["itemId"], json!("item-venue"));
+    assert_eq!(rehydrated_items[1]["checked"], json!(true));
+
+    harness.shutdown().await;
+}
