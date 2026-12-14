@@ -1227,7 +1227,7 @@ export function BotWorkspace({
 
   const scope = activeRoom?.roomSendScope;
   const roomOutbox = useRoomOutbox({
-    activeRoomScope: scope,
+    activeRoomScope: promptLocked ? undefined : scope,
     hasCustomSend: Boolean(onSendRoomMessage),
     hasRefreshRoom: Boolean(onRefreshRoom),
     onRestored: (restoredScope, pending, attachments) => {
@@ -1259,6 +1259,8 @@ export function BotWorkspace({
   useLayoutEffect(() => {
     setPendingStarter(null);
     composingPrompt.current = false;
+    setRoomReplyMenuOpen(false);
+    setRoomDragging(false);
   }, [activeBotId, selectedView, promptLocked]);
 
   const activeBotPackCopy = useMemo(
@@ -1669,9 +1671,10 @@ export function BotWorkspace({
   };
 
   const handleAttachRoomFiles = async (roomId: string, files: File[]) => {
-    if (files.length === 0) return;
+    if (files.length === 0 || !canEditBotPrompt(draftEpoch)) return;
     const existing = roomAttachmentsRef.current[roomId] ?? [];
     const { attachments, tooLarge, issues } = await filesToAttachments(files, existing);
+    if (draftEpoch !== getComposerDraftAuthEpoch()) return;
     if (attachments.length > 0) {
       setRoomAttachmentsByRoomId((prev) => {
         const nextList = [...(prev[roomId] ?? []), ...attachments];
@@ -1730,7 +1733,12 @@ export function BotWorkspace({
     room: BotRoomSummary,
     action: PostBotRoomMessagePayload["sendMode"] | "resume" = "steer",
   ) => {
-    if (roomOutbox.restoring || botSendLocked || (!room.roomSendScope && !onSendRoomMessage))
+    if (
+      roomOutbox.restoring ||
+      botSendLocked ||
+      !canEditBotPrompt(draftEpoch) ||
+      (!room.roomSendScope && !onSendRoomMessage)
+    )
       return;
     const draftKey = room.roomSendScope ?? room.roomId;
     const pending = roomOutbox.getPending(draftKey);
@@ -1790,6 +1798,7 @@ export function BotWorkspace({
         roomComposerMode(live) === "blocked" ||
         current.estopActive ||
         current.botSendLocked ||
+        draftEpoch !== getComposerDraftAuthEpoch() ||
         draftsLocked(connection) ||
         connection.hostMode !== "normal" ||
         (replyTarget && !reconcileRoomReplyTarget(replyTarget, current.activeRoomMembers))
@@ -1806,6 +1815,7 @@ export function BotWorkspace({
       if (!result.ok) {
         settled = true;
         roomOutbox.failSend(ticket, payload, result);
+        if (draftEpoch !== getComposerDraftAuthEpoch()) return;
         if (
           replyTarget?.mode === "bot" &&
           (result.code === "invalid_reply_target" ||
@@ -1822,6 +1832,7 @@ export function BotWorkspace({
       }
       settled = true;
       roomOutbox.completeSend(ticket);
+      if (draftEpoch !== getComposerDraftAuthEpoch()) return;
       if (result.queued) toast.success("대기열에 추가했어요.");
       else if (payload.sendMode === "stop_and_send" && result.message)
         toast.success("이전 답변을 중단하고 새 요청을 보냈어요.");
@@ -3787,9 +3798,13 @@ export function BotWorkspace({
               const draftKey = activeRoom.roomSendScope ?? activeRoom.roomId;
               const extraRoomMessages = optimisticMessagesByRoomId[draftKey] ?? [];
               const roomMessages = mergeRoomMessages(baseRoomMessages, extraRoomMessages);
-              const activeRoomPrompt = roomPromptByRoomId[draftKey] ?? "";
-              const activeRoomAttachments = roomAttachmentsByRoomId[draftKey] ?? [];
-              const selectedTarget = roomReplyTargetByRoomId[draftKey] ?? null;
+              const activeRoomPrompt = promptLocked ? "" : (roomPromptByRoomId[draftKey] ?? "");
+              const activeRoomAttachments = promptLocked
+                ? []
+                : (roomAttachmentsByRoomId[draftKey] ?? []);
+              const selectedTarget = promptLocked
+                ? null
+                : (roomReplyTargetByRoomId[draftKey] ?? null);
               const activeRoomReplyTarget =
                 selectedTarget === "reselect"
                   ? null
@@ -3797,12 +3812,16 @@ export function BotWorkspace({
               const staleTarget = Boolean(selectedTarget && !activeRoomReplyTarget);
               const activeRoomMemberIds = new Set(activeRoomMembers.map((m) => m.botId));
               const activeRoomSendBusy = Boolean(roomSendBusyByRoomId[draftKey]);
-              const pendingRetry = roomOutbox.getPending(draftKey);
+              const pendingRetry = promptLocked ? null : roomOutbox.getPending(draftKey);
               const retry = pendingRetry?.payload;
               const retryBlockedByLaunchState =
                 pendingRetry !== null && pendingRetry.deliveryState !== "retryable";
               const draftLocked =
-                roomOutbox.restoring || estopActive || activeRoomSendBusy || Boolean(pendingRetry);
+                promptLocked ||
+                roomOutbox.restoring ||
+                estopActive ||
+                activeRoomSendBusy ||
+                Boolean(pendingRetry);
               const sendDisabled =
                 staleTarget ||
                 botSendLocked ||
@@ -3812,7 +3831,9 @@ export function BotWorkspace({
                 activeRoomSendBusy ||
                 retryBlockedByLaunchState ||
                 (!retry && !activeRoomPrompt.trim() && activeRoomAttachments.length === 0);
-              const activeRoomSendError = roomSendErrorByRoomId[draftKey] ?? null;
+              const activeRoomSendError = promptLocked
+                ? null
+                : (roomSendErrorByRoomId[draftKey] ?? null);
               const resolvedWorkspaceLabel = resolveRoomWorkspaceLabel(activeRoom);
               const replyTargetLabel = staleTarget
                 ? t("bots.workspace.reselectReply")
@@ -4276,6 +4297,7 @@ export function BotWorkspace({
                           rows={3}
                           value={activeRoomPrompt}
                           onChange={(event) => {
+                            if (draftLocked || !canEditBotPrompt(draftEpoch)) return;
                             const nextVal = event.target.value;
                             roomOutbox.dismissRecoveryNotice(draftKey);
                             setRoomPromptByRoomId((prev) => ({
@@ -4289,7 +4311,7 @@ export function BotWorkspace({
                           placeholder="그룹에 메시지 보내기, @로 봇 멘션"
                           className="block min-h-[76px] max-h-48 w-full resize-y border-0 bg-transparent px-1 py-1 text-[13px] leading-relaxed text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-none disabled:opacity-45"
                         />
-                        {roomOutbox.restoring && !scope ? (
+                        {!promptLocked && roomOutbox.restoring && !scope ? (
                           <button
                             type="button"
                             className="text-xs text-muted-foreground"
@@ -4389,16 +4411,16 @@ export function BotWorkspace({
                           <div className="order-first flex min-w-0 basis-full @sm:order-none @sm:max-w-1/2 @sm:basis-auto">
                             <span
                               data-testid="room-audience-pill"
-                              className="inline-flex max-w-full min-w-0 items-center rounded-full border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1 text-[11px] font-medium text-[var(--fg3,var(--muted-foreground))]"
+                              className="inline-flex max-w-full min-w-0 items-center rounded-2xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1 text-[11px] font-medium text-[var(--fg3,var(--muted-foreground))]"
                               title={roomAudience}
                             >
-                              <span className="truncate">
+                              <span className="max-h-24 min-w-0 overflow-y-auto wrap-anywhere">
                                 {t("bots.roomAudienceLabel", { members: roomAudience })}
                               </span>
                             </span>
                           </div>
                         ) : null}
-                        <div className="relative min-w-0 max-w-full flex-auto">
+                        <div className="relative min-w-24 flex-1">
                           <button
                             type="button"
                             data-testid="room-reply-target-pill"
@@ -4406,16 +4428,18 @@ export function BotWorkspace({
                             aria-expanded={roomReplyMenuOpen}
                             disabled={draftLocked}
                             onClick={() => setRoomReplyMenuOpen((open) => !open)}
-                            className="flex max-w-full min-w-0 items-center gap-1 rounded-full border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--s3,var(--accent))] disabled:opacity-45"
+                            className="flex max-w-full min-w-0 items-center gap-1 rounded-2xl border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--s3,var(--accent))] disabled:opacity-45"
                           >
-                            <span className="min-w-0 truncate">{replyTargetLabel}</span>
+                            <span className="min-w-0 text-left break-all">
+                              {replyTargetLabel}
+                            </span>
                             <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
                           </button>
-                          {roomReplyMenuOpen ? (
+                          {roomReplyMenuOpen && !draftLocked ? (
                             <div
                               role="menu"
                               data-testid="room-reply-target-menu"
-                              className="absolute bottom-full left-0 z-30 mb-1.5 min-w-[180px] max-w-[calc(100vw-3rem)] rounded-[11px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-1 shadow-[var(--lift-2)]"
+                              className="absolute bottom-full left-0 z-30 mb-1.5 w-max min-w-[min(180px,100%)] max-w-[min(18rem,calc(100cqw-3.25rem))] rounded-[11px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-1 shadow-[var(--lift-2)] @sm:max-w-[min(18rem,calc(50cqw-3.75rem))]"
                             >
                               <button
                                 type="button"
@@ -4475,7 +4499,7 @@ export function BotWorkspace({
                                             : "text-foreground/90 hover:bg-[var(--s2,var(--secondary))]"
                                         }`}
                                       >
-                                        <span className="truncate">{member.name}</span>
+                                        <span className="min-w-0 wrap-anywhere">{member.name}</span>
                                       </button>
                                     );
                                   })}

@@ -452,6 +452,63 @@ describe("Direct bot prompt boundaries", () => {
     expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
   });
 
+  it("hides room drafts during verification and discards them when the owner changes", async () => {
+    useConnectionStore.setState({ auth: "ok", draftScope: scope });
+    const room = {
+      roomId: "shared-room",
+      name: "Group",
+      members: ["bot-a"],
+      memberCount: 1,
+      activeChainStatus: "idle" as const,
+      roomSendScope: "a".repeat(64),
+    };
+    const writes: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (init?.method === "POST" && url.endsWith("/messages")) writes.push(url);
+      if (url.endsWith("/api/bots/rooms")) return jsonResponse({ rooms: [room] });
+      if (url.endsWith("/api/bots/rooms/shared-room")) return jsonResponse({ room });
+      return jsonResponse({});
+    });
+    renderWithClient(
+      <BotsPage
+        routeRoomId={room.roomId}
+        initialRooms={[room]}
+        initialBots={[makeBot("bot-a", "봇 A")]}
+      />,
+    );
+    const input = () => screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+    const reply = () => screen.getByTestId("room-reply-target-pill");
+    await waitFor(() => expect(input().disabled).toBe(false));
+    fireEvent.change(input(), { target: { value: "owner A only" } });
+    fireEvent.change(screen.getByTestId("room-file-input"), {
+      target: { files: [new File(["private"], "owner-a.txt", { type: "text/plain" })] },
+    });
+    await screen.findByText("owner-a.txt");
+    fireEvent.click(reply());
+    fireEvent.click(screen.getByTestId("room-reply-option-all"));
+    fireEvent.click(reply());
+    expect(screen.getByTestId("room-reply-target-menu")).toBeTruthy();
+    act(() => useConnectionStore.setState({ checkingDrafts: true, draftScope: null }));
+    expect(input().disabled).toBe(true);
+    expect(input().value).toBe("");
+    expect(screen.queryByText("owner-a.txt")).toBeNull();
+    expect(screen.queryByTestId("room-reply-target-menu")).toBeNull();
+    expect(reply().textContent).toBe("답장: 자동");
+    fireEvent.change(input(), { target: { value: "blocked edit" } });
+    fireEvent.submit(screen.getByTestId("room-composer-form"));
+    act(() => useConnectionStore.setState({ checkingDrafts: false, draftScope: { ...scope } }));
+    expect(input().value).toBe("owner A only");
+    expect(screen.getByText("owner-a.txt")).toBeTruthy();
+    expect(reply().textContent).toContain("모든 봇");
+    act(() => useConnectionStore.setState({ draftScope: { ...scope, accountScope: "owner-b" } }));
+    await waitFor(() => expect(input().disabled).toBe(false));
+    expect(input().value).toBe("");
+    expect(screen.queryByText("owner-a.txt")).toBeNull();
+    expect(reply().textContent).toBe("답장: 자동");
+    expect(writes).toEqual([]);
+  });
+
   it("discards all bots' local prompts and ignores a late failure after account replacement", async () => {
     const { input, onRunBot } = renderBotPrompt();
     const pending = Promise.withResolvers<boolean>();
