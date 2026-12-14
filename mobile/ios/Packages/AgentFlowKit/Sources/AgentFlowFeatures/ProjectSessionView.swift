@@ -17,6 +17,7 @@ public struct ProjectSessionView: View {
     private let estopActive: Bool
     private let hostMode: HostMode?
     private let hostId: String?
+    private let workItemsAuthContextKey: String?
     private let workItemsRepository: (any SessionWorkItemsRepository)?
     @FocusState private var composerFocused: Bool
 
@@ -32,6 +33,7 @@ public struct ProjectSessionView: View {
         estopActive: Bool = false,
         hostMode: HostMode? = nil,
         hostId: String? = nil,
+        workItemsAuthContextKey: String? = nil,
         workItemsRepository: (any SessionWorkItemsRepository)? = nil
     ) {
         self.sessionId = sessionId
@@ -45,6 +47,7 @@ public struct ProjectSessionView: View {
         self.estopActive = estopActive
         self.hostMode = hostMode
         self.hostId = hostId
+        self.workItemsAuthContextKey = workItemsAuthContextKey
         self.workItemsRepository = workItemsRepository
     }
 
@@ -93,6 +96,7 @@ public struct ProjectSessionView: View {
                     SessionWorkItemsSectionView(
                         sessionId: sessionId,
                         hostId: hostId,
+                        authContextKey: workItemsAuthContextKey,
                         canMutate: SessionWorkItemsPolicy.canMutate(
                             scope: sessionScope,
                             estopActive: estopActive,

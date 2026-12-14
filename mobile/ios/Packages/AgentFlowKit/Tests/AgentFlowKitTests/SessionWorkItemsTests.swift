@@ -11,12 +11,40 @@ private actor FakeSessionWorkItemsRepository: SessionWorkItemsRepository {
     var itemsBySession: [String: [SessionWorkItem]] = [:]
     var historyBySession: [String: [SessionWorkItemHistoryEntry]] = [:]
     var delayNanosBySession: [String: UInt64] = [:]
+    var transitionDelayNanos: UInt64 = 0
+    var historyDelayNanos: UInt64 = 0
     var forcedError: Error?
     private(set) var createCalls = 0
     private(set) var transitionCalls = 0
     private var nextHistId = 1
     private var startedSessions: Set<String> = []
     private var startWaiters: [String: CheckedContinuation<Void, Never>] = [:]
+    private var startedTransitions = 0
+    private var transitionWaiter: CheckedContinuation<Void, Never>?
+    private var startedHistory = 0
+    private var historyWaiter: CheckedContinuation<Void, Never>?
+
+    func setTransitionDelay(_ nanos: UInt64) {
+        transitionDelayNanos = nanos
+    }
+
+    func setHistoryDelay(_ nanos: UInt64) {
+        historyDelayNanos = nanos
+    }
+
+    func waitForTransitionStart() async {
+        if startedTransitions > 0 { return }
+        await withCheckedContinuation { continuation in
+            transitionWaiter = continuation
+        }
+    }
+
+    func waitForHistoryStart() async {
+        if startedHistory > 0 { return }
+        await withCheckedContinuation { continuation in
+            historyWaiter = continuation
+        }
+    }
 
     func waitForFetchStart(sessionId: String) async {
         if startedSessions.contains(sessionId) {
@@ -99,6 +127,14 @@ private actor FakeSessionWorkItemsRepository: SessionWorkItemsRepository {
         input: SessionWorkItemTransitionInput
     ) async throws -> SessionWorkItemMutationResult {
         transitionCalls += 1
+        startedTransitions += 1
+        if let waiter = transitionWaiter {
+            transitionWaiter = nil
+            waiter.resume()
+        }
+        if transitionDelayNanos > 0 {
+            try await Task.sleep(nanoseconds: transitionDelayNanos)
+        }
         if let forcedError {
             throw forcedError
         }
@@ -140,6 +176,14 @@ private actor FakeSessionWorkItemsRepository: SessionWorkItemsRepository {
     }
 
     func fetchHistory(sessionId: String, workItemId: String?) async throws -> SessionWorkItemsHistorySnapshot {
+        startedHistory += 1
+        if let waiter = historyWaiter {
+            historyWaiter = nil
+            waiter.resume()
+        }
+        if historyDelayNanos > 0 {
+            try await Task.sleep(nanoseconds: historyDelayNanos)
+        }
         if let forcedError {
             throw forcedError
         }
@@ -362,6 +406,84 @@ final class SessionWorkItemsTests: XCTestCase {
 
         XCTAssertEqual(vm.items.map(\.id), ["wi-b"])
         XCTAssertEqual(vm.items.first?.status, .verifiedDone)
+    }
+
+    @MainActor
+    func testSameHostRepairingClearsStaleStateAndSuppressesDelayedWriteAndHistory() async {
+        let repo = FakeSessionWorkItemsRepository()
+        let rev1 = SessionWorkItem(
+            id: "wi-1",
+            sessionId: "sess-1",
+            projectId: "proj-1",
+            originTurnSeq: 1,
+            title: "재페어링 대조 항목",
+            assignee: "ios",
+            dependsOn: [],
+            verbatimConstraint: nil,
+            status: .open,
+            evidenceRef: nil,
+            revision: 1,
+            createdAt: "2026-12-15T00:00:00Z",
+            updatedAt: "2026-12-15T00:00:00Z"
+        )
+        let rev3 = SessionWorkItem(
+            id: "wi-1",
+            sessionId: "sess-1",
+            projectId: "proj-1",
+            originTurnSeq: 1,
+            title: "재페어링 대조 항목",
+            assignee: "ios",
+            dependsOn: [],
+            verbatimConstraint: nil,
+            status: .blocked,
+            evidenceRef: nil,
+            revision: 3,
+            createdAt: "2026-12-15T00:00:00Z",
+            updatedAt: "2026-12-15T00:03:00Z"
+        )
+        await repo.seed(sessionId: "sess-1", items: [rev1])
+
+        let vm = SessionWorkItemsViewModel()
+        await vm.load(sessionId: "sess-1", hostId: "host-1", authContextKey: "host-1:1:standard:1", repository: repo)
+        XCTAssertEqual(vm.items.first?.revision, 1)
+        vm.conflictNotice = "이전 자격 충돌"
+
+        await repo.setTransitionDelay(80_000_000)
+        await repo.setHistoryDelay(80_000_000)
+        let delayedWrite = Task {
+            await vm.transitionItem(
+                sessionId: "sess-1",
+                hostId: "host-1",
+                authContextKey: "host-1:1:standard:1",
+                canMutate: true,
+                item: rev1,
+                to: .inProgress,
+                evidenceRef: nil,
+                repository: repo
+            )
+        }
+        let delayedHistory = Task {
+            await vm.loadHistory(
+                sessionId: "sess-1",
+                hostId: "host-1",
+                authContextKey: "host-1:1:standard:1",
+                workItemId: "wi-1",
+                repository: repo
+            )
+        }
+        await repo.waitForTransitionStart()
+        await repo.waitForHistoryStart()
+
+        await repo.seed(sessionId: "sess-1", items: [rev3])
+        await vm.load(sessionId: "sess-1", hostId: "host-1", authContextKey: "host-1:2:readonly:1", repository: repo)
+        let writeOutcome = await delayedWrite.value
+        await delayedHistory.value
+
+        XCTAssertFalse(writeOutcome)
+        XCTAssertNil(vm.conflictNotice)
+        XCTAssertEqual(vm.items.first?.revision, 3)
+        XCTAssertEqual(vm.items.first?.status, .blocked)
+        XCTAssertTrue(vm.historyEntries.isEmpty)
     }
 
     func testSnapshotForcesRunDoneTruthFalse() {

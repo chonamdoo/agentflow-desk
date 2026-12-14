@@ -329,6 +329,7 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
                 hostId: stores.connection.state.activeProfile?.id,
+                workItemsAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none"):\(stores.connection.state.isConnected ? "1" : "0")",
                 workItemsRepository: stores.connection.state.workspace?.workItemsRepository()
             )
         case .botThread(let botId, let botName, let runId):

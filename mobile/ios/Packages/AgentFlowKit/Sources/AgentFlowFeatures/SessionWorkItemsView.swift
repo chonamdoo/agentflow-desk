@@ -20,25 +20,35 @@ public final class SessionWorkItemsViewModel {
 
     private var activeSessionId: String?
     private var activeHostId: String?
+    private var activeAuthContextKey: String?
     private var loadGeneration: UInt64 = 0
     private var historyGeneration: UInt64 = 0
+    private var mutationGeneration: UInt64 = 0
 
     public init() {}
 
     public func load(
         sessionId: String,
         hostId: String?,
+        authContextKey: String? = nil,
         repository: (any SessionWorkItemsRepository)?
     ) async {
+        let resolvedAuthKey = authContextKey ?? hostId ?? "offline"
         loadGeneration &+= 1
         let gen = loadGeneration
-        let switchedContext = activeSessionId != sessionId || activeHostId != hostId
+        let switchedContext = activeSessionId != sessionId
+            || activeHostId != hostId
+            || activeAuthContextKey != resolvedAuthKey
         activeSessionId = sessionId
         activeHostId = hostId
+        activeAuthContextKey = resolvedAuthKey
         if switchedContext {
+            historyGeneration &+= 1
+            mutationGeneration &+= 1
             items = []
             historyEntries = []
             conflictNotice = nil
+            isMutating = false
         }
         errorMessage = nil
 
@@ -55,13 +65,19 @@ public final class SessionWorkItemsViewModel {
         }
         do {
             let snapshot = try await repository.fetchWorkItems(sessionId: sessionId)
-            guard loadGeneration == gen, activeSessionId == sessionId, activeHostId == hostId else {
+            guard loadGeneration == gen,
+                  activeSessionId == sessionId,
+                  activeHostId == hostId,
+                  activeAuthContextKey == resolvedAuthKey else {
                 return
             }
             items = snapshot.workItems
             isRunDoneTruth = false
         } catch {
-            guard loadGeneration == gen, activeSessionId == sessionId, activeHostId == hostId else {
+            guard loadGeneration == gen,
+                  activeSessionId == sessionId,
+                  activeHostId == hostId,
+                  activeAuthContextKey == resolvedAuthKey else {
                 return
             }
             errorMessage = SessionWorkItemsPolicy.userFacingError(error)
@@ -71,9 +87,11 @@ public final class SessionWorkItemsViewModel {
     public func loadHistory(
         sessionId: String,
         hostId: String?,
+        authContextKey: String? = nil,
         workItemId: String?,
         repository: (any SessionWorkItemsRepository)?
     ) async {
+        let resolvedAuthKey = authContextKey ?? hostId ?? "offline"
         historyGeneration &+= 1
         let gen = historyGeneration
         historyFilterItemId = workItemId
@@ -89,13 +107,19 @@ public final class SessionWorkItemsViewModel {
         }
         do {
             let snapshot = try await repository.fetchHistory(sessionId: sessionId, workItemId: workItemId)
-            guard historyGeneration == gen, activeSessionId == sessionId, activeHostId == hostId else {
+            guard historyGeneration == gen,
+                  activeSessionId == sessionId,
+                  activeHostId == hostId,
+                  activeAuthContextKey == resolvedAuthKey else {
                 return
             }
             historyEntries = snapshot.history
             isRunDoneTruth = false
         } catch {
-            guard historyGeneration == gen, activeSessionId == sessionId, activeHostId == hostId else {
+            guard historyGeneration == gen,
+                  activeSessionId == sessionId,
+                  activeHostId == hostId,
+                  activeAuthContextKey == resolvedAuthKey else {
                 return
             }
             errorMessage = SessionWorkItemsPolicy.userFacingError(error)
@@ -106,12 +130,14 @@ public final class SessionWorkItemsViewModel {
     public func createItem(
         sessionId: String,
         hostId: String?,
+        authContextKey: String? = nil,
         canMutate: Bool,
         title: String,
         assignee: String?,
         verbatimConstraint: String?,
         repository: (any SessionWorkItemsRepository)?
     ) async -> Bool {
+        let resolvedAuthKey = authContextKey ?? hostId ?? "offline"
         guard !isMutating else { return false }
         guard canMutate else {
             errorMessage = "읽기 전용 연결 또는 제한 상태에서는 작업 항목을 추가할 수 없습니다."
@@ -127,10 +153,16 @@ public final class SessionWorkItemsViewModel {
             return false
         }
 
+        mutationGeneration &+= 1
+        let mutGen = mutationGeneration
         isMutating = true
         errorMessage = nil
         conflictNotice = nil
-        defer { isMutating = false }
+        defer {
+            if mutationGeneration == mutGen {
+                isMutating = false
+            }
+        }
 
         do {
             let result = try await repository.createWorkItem(
@@ -141,11 +173,22 @@ public final class SessionWorkItemsViewModel {
                     verbatimConstraint: verbatimConstraint?.trimmingCharacters(in: .whitespacesAndNewlines)
                 )
             )
-            guard activeSessionId == sessionId, activeHostId == hostId else { return false }
+            guard mutationGeneration == mutGen,
+                  activeSessionId == sessionId,
+                  activeHostId == hostId,
+                  activeAuthContextKey == resolvedAuthKey else {
+                return false
+            }
             items = result.workItems
             isRunDoneTruth = false
             return true
         } catch {
+            guard mutationGeneration == mutGen,
+                  activeSessionId == sessionId,
+                  activeHostId == hostId,
+                  activeAuthContextKey == resolvedAuthKey else {
+                return false
+            }
             errorMessage = SessionWorkItemsPolicy.userFacingError(error)
             return false
         }
@@ -155,12 +198,14 @@ public final class SessionWorkItemsViewModel {
     public func transitionItem(
         sessionId: String,
         hostId: String?,
+        authContextKey: String? = nil,
         canMutate: Bool,
         item: SessionWorkItem,
         to status: SessionWorkItemStatus,
         evidenceRef: String?,
         repository: (any SessionWorkItemsRepository)?
     ) async -> Bool {
+        let resolvedAuthKey = authContextKey ?? hostId ?? "offline"
         guard !isMutating else { return false }
         guard canMutate else {
             errorMessage = "읽기 전용 연결 또는 제한 상태에서는 작업 항목 상태를 바꿀 수 없습니다."
@@ -175,10 +220,16 @@ public final class SessionWorkItemsViewModel {
             return false
         }
 
+        mutationGeneration &+= 1
+        let mutGen = mutationGeneration
         isMutating = true
         errorMessage = nil
         conflictNotice = nil
-        defer { isMutating = false }
+        defer {
+            if mutationGeneration == mutGen {
+                isMutating = false
+            }
+        }
 
         do {
             let result = try await repository.transitionWorkItem(
@@ -190,14 +241,25 @@ public final class SessionWorkItemsViewModel {
                     expectedRevision: item.revision
                 )
             )
-            guard activeSessionId == sessionId, activeHostId == hostId else { return false }
+            guard mutationGeneration == mutGen,
+                  activeSessionId == sessionId,
+                  activeHostId == hostId,
+                  activeAuthContextKey == resolvedAuthKey else {
+                return false
+            }
             items = result.workItems
             isRunDoneTruth = false
             return true
         } catch {
+            guard mutationGeneration == mutGen,
+                  activeSessionId == sessionId,
+                  activeHostId == hostId,
+                  activeAuthContextKey == resolvedAuthKey else {
+                return false
+            }
             if SessionWorkItemsPolicy.isStaleRevisionConflict(error) {
                 conflictNotice = SessionWorkItemsPolicy.userFacingError(error)
-                await load(sessionId: sessionId, hostId: hostId, repository: repository)
+                await load(sessionId: sessionId, hostId: hostId, authContextKey: resolvedAuthKey, repository: repository)
             } else {
                 errorMessage = SessionWorkItemsPolicy.userFacingError(error)
             }
@@ -210,8 +272,13 @@ public struct SessionWorkItemsSectionView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let sessionId: String
     private let hostId: String?
+    private let authContextKey: String?
     private let canMutate: Bool
     private let repository: (any SessionWorkItemsRepository)?
+
+    private var resolvedAuthContextKey: String {
+        authContextKey ?? "\(hostId ?? "offline"):\(canMutate ? "rw" : "ro")"
+    }
 
     @State private var viewModel = SessionWorkItemsViewModel()
     @State private var isExpanded = false
@@ -226,11 +293,13 @@ public struct SessionWorkItemsSectionView: View {
     public init(
         sessionId: String,
         hostId: String?,
+        authContextKey: String? = nil,
         canMutate: Bool,
         repository: (any SessionWorkItemsRepository)?
     ) {
         self.sessionId = sessionId
         self.hostId = hostId
+        self.authContextKey = authContextKey
         self.canMutate = canMutate
         self.repository = repository
     }
@@ -269,6 +338,7 @@ public struct SessionWorkItemsSectionView: View {
                         await viewModel.loadHistory(
                             sessionId: sessionId,
                             hostId: hostId,
+                            authContextKey: resolvedAuthContextKey,
                             workItemId: nil,
                             repository: repository
                         )
@@ -338,8 +408,18 @@ public struct SessionWorkItemsSectionView: View {
         .padding(AgentFlowSpace.u3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard()
-        .task(id: "\(sessionId)-\(hostId ?? "offline")") {
-            await viewModel.load(sessionId: sessionId, hostId: hostId, repository: repository)
+        .task(id: "\(sessionId)-\(resolvedAuthContextKey)") {
+            await viewModel.load(
+                sessionId: sessionId,
+                hostId: hostId,
+                authContextKey: resolvedAuthContextKey,
+                repository: repository
+            )
+        }
+        .onChange(of: resolvedAuthContextKey) { _, _ in
+            showingCreateSheet = false
+            pendingVerifyItem = nil
+            showingHistorySheet = false
         }
         .sheet(isPresented: $showingCreateSheet) {
             NavigationStack {
@@ -367,6 +447,7 @@ public struct SessionWorkItemsSectionView: View {
                                 let ok = await viewModel.createItem(
                                     sessionId: sessionId,
                                     hostId: hostId,
+                                    authContextKey: resolvedAuthContextKey,
                                     canMutate: canMutate,
                                     title: title,
                                     assignee: assignee,
@@ -406,6 +487,7 @@ public struct SessionWorkItemsSectionView: View {
                                 let ok = await viewModel.transitionItem(
                                     sessionId: sessionId,
                                     hostId: hostId,
+                                    authContextKey: resolvedAuthContextKey,
                                     canMutate: canMutate,
                                     item: item,
                                     to: .verifiedDone,
@@ -504,6 +586,7 @@ public struct SessionWorkItemsSectionView: View {
                         await viewModel.loadHistory(
                             sessionId: sessionId,
                             hostId: hostId,
+                            authContextKey: resolvedAuthContextKey,
                             workItemId: item.id,
                             repository: repository
                         )
@@ -537,6 +620,7 @@ public struct SessionWorkItemsSectionView: View {
                                 await viewModel.transitionItem(
                                     sessionId: sessionId,
                                     hostId: hostId,
+                                    authContextKey: resolvedAuthContextKey,
                                     canMutate: canMutate,
                                     item: item,
                                     to: .inProgress,
@@ -555,6 +639,7 @@ public struct SessionWorkItemsSectionView: View {
                             await viewModel.transitionItem(
                                 sessionId: sessionId,
                                 hostId: hostId,
+                                authContextKey: resolvedAuthContextKey,
                                 canMutate: canMutate,
                                 item: item,
                                 to: .droppedByUser,
