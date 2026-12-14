@@ -2225,10 +2225,10 @@ pub fn render_global_search_surface(
             .border_color(rgba(palette.line))
             .flex()
             .items_center()
-            .gap(px(space::legacy::PX5))
+            .gap(px(space::S1_5U))
             .child(
                 div()
-                    .text_size(px(type_scale::legacy::T10_5))
+                    .text_size(px(type_scale::XS3))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg3))
                     .whitespace_nowrap()
