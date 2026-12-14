@@ -51,13 +51,13 @@ export function cardStateBadgeClass(state: string): string {
     case "READY_TO_MERGE":
       return "border-transparent bg-[color-mix(in_oklch,var(--done,var(--status-done))_15%,transparent)] text-[var(--done,var(--status-done))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--done,var(--status-done))_30%,transparent)]";
     case "PR_OPEN":
-      return "border-transparent bg-[color-mix(in_oklch,var(--human,oklch(0.735_0.145_212))_15%,transparent)] text-[var(--human,oklch(0.735_0.145_212))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--human,oklch(0.735_0.145_212))_30%,transparent)]";
+      return "border-transparent bg-[color-mix(in_oklch,var(--human)_15%,transparent)] text-[var(--human)] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--human)_30%,transparent)]";
     case "MERGED":
-      return "border-transparent bg-[color-mix(in_oklch,var(--merged,oklch(0.745_0.140_302))_15%,transparent)] text-[var(--merged,oklch(0.745_0.140_302))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--merged,oklch(0.745_0.140_302))_30%,transparent)]";
+      return "border-transparent bg-[color-mix(in_oklch,var(--merged)_15%,transparent)] text-[var(--merged)] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--merged)_30%,transparent)]";
     case "BLOCKED":
-      return "border-transparent bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_15%,transparent)] text-[var(--failed,var(--status-failed))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed,var(--status-failed))_30%,transparent)]";
+      return "border-transparent bg-[color-mix(in_oklch,var(--failed)_15%,transparent)] text-[var(--failed)] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed)_30%,transparent)]";
     case "ABORTING":
-      return "border-transparent bg-[color-mix(in_oklch,var(--refusal,oklch(0.705_0.050_250))_15%,transparent)] text-[var(--refusal,oklch(0.705_0.050_250))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--refusal,oklch(0.705_0.050_250))_30%,transparent)]";
+      return "border-transparent bg-[color-mix(in_oklch,var(--refusal)_15%,transparent)] text-[var(--refusal)] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--refusal)_30%,transparent)]";
     default:
       return "border-transparent bg-[var(--s2,var(--muted))] text-[var(--fg3,var(--muted-foreground))] shadow-[inset_0_0_0_1px_var(--line,var(--border))]";
   }

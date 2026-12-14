@@ -2,7 +2,13 @@
 
 import { cn } from "cn";
 import { Tooltip as TooltipPrimitive } from "radix-ui";
-import type * as React from "react";
+import * as React from "react";
+
+const TooltipDisabledContext = React.createContext(false);
+
+function TooltipDisabledProvider({ children }: { children: React.ReactNode }) {
+  return <TooltipDisabledContext.Provider value={true}>{children}</TooltipDisabledContext.Provider>;
+}
 
 function TooltipProvider({
   delayDuration = 0,
@@ -17,8 +23,9 @@ function TooltipProvider({
   );
 }
 
-function Tooltip({ ...props }: React.ComponentProps<typeof TooltipPrimitive.Root>) {
-  return <TooltipPrimitive.Root data-slot="tooltip" {...props} />;
+function Tooltip({ open, ...props }: React.ComponentProps<typeof TooltipPrimitive.Root>) {
+  const disabled = React.useContext(TooltipDisabledContext);
+  return <TooltipPrimitive.Root data-slot="tooltip" open={disabled ? false : open} {...props} />;
 }
 
 function TooltipTrigger({ ...props }: React.ComponentProps<typeof TooltipPrimitive.Trigger>) {
@@ -49,4 +56,4 @@ function TooltipContent({
   );
 }
 
-export { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger };
+export { Tooltip, TooltipContent, TooltipDisabledProvider, TooltipProvider, TooltipTrigger };

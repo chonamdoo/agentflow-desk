@@ -773,6 +773,7 @@ pub enum ObservationFault {
     MutatedOfflineGhostSideEffect,
     MutatedDeniedResponseLeftSideEffect,
     MutatedCommitDropRetryDuplicateRow,
+    MutatedDuplicateBotServer500,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -3863,6 +3864,7 @@ pub async fn run_sequence_against_real_server(
                         Ok(r) => r,
                         Err(e) => return RunOutcome::HarnessError(e),
                     };
+                    let already_exists = oracle.created_bots.contains(slug);
                     let st = match (actor, guard) {
                         (
                             ModelActor::MobileReadonly,
@@ -3876,10 +3878,15 @@ pub async fn run_sequence_against_real_server(
                                 ObservationFault::MutatedRevokedCredentialAccepted,
                             ),
                         ) => StatusCode::CREATED,
+                        (
+                            ModelActor::Owner | ModelActor::MobileStandard,
+                            GuardControl::ObserveFault(
+                                ObservationFault::MutatedDuplicateBotServer500,
+                            ),
+                        ) if already_exists => StatusCode::INTERNAL_SERVER_ERROR,
                         _ => raw_st,
                     };
                     let code = st.as_u16();
-                    let already_exists = oracle.created_bots.contains(slug);
                     match actor {
                         ModelActor::Owner | ModelActor::MobileStandard => {
                             if already_exists {

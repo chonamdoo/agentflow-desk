@@ -43,6 +43,20 @@ beforeEach(() => {
 });
 
 describe("the composer's `/` and `@` menu for screen readers", () => {
+  it("opens the file and command menus without dropping existing draft text", async () => {
+    const box = renderComposer();
+    fireEvent.change(box, { target: { value: "Keep this" } });
+    box.setSelectionRange(9, 9);
+    fireEvent.click(screen.getByRole("button", { name: "@ Mention" }));
+    const file = await screen.findByRole("option", { name: /README.md/ });
+    fireEvent.mouseDown(file);
+    expect(box.value).toBe("Keep this @README.md ");
+    fireEvent.click(screen.getByRole("button", { name: "/ Skills" }));
+    const command = await screen.findByRole("option", { name: "/release, command" });
+    fireEvent.mouseDown(command);
+    expect(box.value).toBe("/release Keep this @README.md ");
+  });
+
   it("is a collapsed list combobox until a trigger is typed", () => {
     const box = renderComposer();
     expect(box.getAttribute("aria-autocomplete")).toBe("list");

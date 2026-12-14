@@ -213,7 +213,7 @@ export function Transcript({
         {/* Safety net: long words wrap, and nothing that still overflows can scroll sideways. */}
         <div
           className={cn(
-            "mx-auto w-full max-w-[46rem] overflow-x-clip px-6 pt-6 pb-10 wrap-break-word",
+            "mx-auto w-full max-w-[808px] overflow-x-clip px-6 pt-6 pb-[var(--s8u)] wrap-break-word",
             contentClassName,
           )}
         >

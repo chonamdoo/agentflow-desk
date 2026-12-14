@@ -66,7 +66,9 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     fireEvent.click(screen.getByTestId("ambient-palette-trigger"));
     expect(useUiStore.getState().paletteOpen).toBe(true);
 
-    fireEvent.click(screen.getByTestId("ambient-estop-btn"));
+    expect(screen.queryByTestId("ambient-estop-btn")).toBeNull();
+    fireEvent.click(screen.getByTestId("ambient-actions"));
+    fireEvent.click(await screen.findByTestId("ambient-estop-btn"));
     const dialog = await screen.findByTestId("ambient-estop-dialog");
     fireEvent.click(within(dialog).getByTestId("ambient-estop-confirm"));
 
@@ -74,7 +76,9 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     expect(estopCalls[0]?.active).toBe(true);
     expect(await screen.findByTestId("ambient-estop-latched")).toBeTruthy();
 
-    fireEvent.click(screen.getByTestId("ambient-estop-btn"));
+    expect(screen.queryByTestId("ambient-estop-btn")).toBeNull();
+    fireEvent.click(screen.getByTestId("ambient-actions"));
+    fireEvent.click(await screen.findByTestId("ambient-estop-btn"));
     const releaseDialog = await screen.findByTestId("ambient-estop-dialog");
     const step2 = within(releaseDialog).getByTestId("ambient-estop-step2") as HTMLButtonElement;
     expect(step2.disabled).toBe(true);

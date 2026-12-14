@@ -1,0 +1,236 @@
+import { useRouterState } from "@tanstack/react-router";
+import type { MessageKey } from "@/lib/i18n";
+import { useViewport } from "@/lib/viewport";
+
+export type MobileTabId = "home" | "inbox" | "projects" | "bots";
+
+export type ShellBottomChrome = "desktop-footer" | "phone-tabs" | "route-footer";
+
+export interface ShellRouteSession {
+  readonly title?: string | null;
+  readonly purpose?: string | null;
+}
+
+export interface ShellRouteInfo {
+  readonly titleKey: MessageKey;
+  readonly customTitle: string | null;
+  readonly showMobileBottomNav: boolean;
+  readonly mobileTab: MobileTabId | null;
+}
+
+export interface ShellChromeState {
+  readonly isPhone: boolean;
+  readonly route: ShellRouteInfo;
+  readonly bottomChrome: ShellBottomChrome;
+}
+
+function normalizePathname(pathname: string): string {
+  if (!pathname) return "/";
+  return pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+}
+
+function hasRoomSearchParam(search: unknown): boolean {
+  if (typeof search === "string") {
+    const params = new URLSearchParams(search);
+    return Boolean(params.get("room")?.trim());
+  }
+  if (search && typeof search === "object") {
+    const room = (search as { room?: unknown }).room;
+    return typeof room === "string" && room.trim().length > 0;
+  }
+  return false;
+}
+
+export function resolveShellRoute(
+  pathname: string,
+  search?: unknown,
+  session?: ShellRouteSession | null,
+): ShellRouteInfo {
+  const path = normalizePathname(pathname);
+
+  if (path === "/") {
+    return {
+      titleKey: "nav.home",
+      customTitle: null,
+      showMobileBottomNav: true,
+      mobileTab: "home",
+    };
+  }
+
+  if (path === "/inbox" || path.startsWith("/inbox/")) {
+    return {
+      titleKey: "nav.inbox",
+      customTitle: null,
+      showMobileBottomNav: true,
+      mobileTab: "inbox",
+    };
+  }
+
+  if (path === "/projects" || path.startsWith("/projects/")) {
+    return {
+      titleKey: "nav.projects",
+      customTitle: null,
+      showMobileBottomNav: true,
+      mobileTab: "projects",
+    };
+  }
+
+  if (path === "/bots") {
+    const inGroupRoom = hasRoomSearchParam(search);
+    return {
+      titleKey: "nav.bots",
+      customTitle: null,
+      showMobileBottomNav: !inGroupRoom,
+      mobileTab: inGroupRoom ? null : "bots",
+    };
+  }
+
+  if (path.startsWith("/bots/")) {
+    return {
+      titleKey: "nav.bots",
+      customTitle: null,
+      showMobileBottomNav: false,
+      mobileTab: null,
+    };
+  }
+
+  if (path === "/sessions" || path.startsWith("/sessions/")) {
+    const title = session?.title?.trim() || session?.purpose?.trim() || null;
+    return {
+      titleKey: "palette.groupSessions",
+      customTitle: title,
+      showMobileBottomNav: false,
+      mobileTab: null,
+    };
+  }
+
+  if (path === "/settings/updates" || path.startsWith("/settings/updates/")) {
+    return {
+      titleKey: "footer.settings",
+      customTitle: null,
+      showMobileBottomNav: false,
+      mobileTab: null,
+    };
+  }
+
+  if (path === "/settings" || path.startsWith("/settings/")) {
+    return {
+      titleKey: "footer.settings",
+      customTitle: null,
+      showMobileBottomNav: true,
+      mobileTab: null,
+    };
+  }
+
+  if (path === "/channels" || path.startsWith("/channels/")) {
+    return {
+      titleKey: "nav.channels",
+      customTitle: null,
+      showMobileBottomNav: true,
+      mobileTab: null,
+    };
+  }
+
+  if (path === "/reports" || path.startsWith("/reports/")) {
+    return {
+      titleKey: "nav.usage",
+      customTitle: null,
+      showMobileBottomNav: true,
+      mobileTab: null,
+    };
+  }
+
+  if (path === "/incidents" || path.startsWith("/incidents/")) {
+    return {
+      titleKey: "nav.incidents",
+      customTitle: null,
+      showMobileBottomNav: true,
+      mobileTab: null,
+    };
+  }
+
+  if (path === "/think" || path.startsWith("/think/")) {
+    return {
+      titleKey: "nav.think",
+      customTitle: null,
+      showMobileBottomNav: true,
+      mobileTab: null,
+    };
+  }
+
+  if (path === "/agents" || path.startsWith("/agents/")) {
+    return {
+      titleKey: "palette.agentConfig",
+      customTitle: null,
+      showMobileBottomNav: true,
+      mobileTab: null,
+    };
+  }
+
+  if (path === "/search" || path.startsWith("/search/")) {
+    return {
+      titleKey: "nav.search",
+      customTitle: null,
+      showMobileBottomNav: true,
+      mobileTab: null,
+    };
+  }
+
+  if (path === "/health-studio" || path.startsWith("/health-studio/")) {
+    return {
+      titleKey: "nav.healthStudio",
+      customTitle: null,
+      showMobileBottomNav: true,
+      mobileTab: null,
+    };
+  }
+
+  if (path === "/schedules" || path.startsWith("/schedules/")) {
+    return {
+      titleKey: "nav.schedules",
+      customTitle: null,
+      showMobileBottomNav: true,
+      mobileTab: null,
+    };
+  }
+
+  return {
+    titleKey: "nav.home",
+    customTitle: null,
+    showMobileBottomNav: true,
+    mobileTab: null,
+  };
+}
+
+export function resolveShellRouteTitle(
+  route: Pick<ShellRouteInfo, "titleKey" | "customTitle">,
+  t: (key: MessageKey) => string,
+): string {
+  return route.customTitle ?? t(route.titleKey);
+}
+
+export function resolveShellBottomChrome(
+  isPhone: boolean,
+  route: Pick<ShellRouteInfo, "showMobileBottomNav">,
+): ShellBottomChrome {
+  if (!isPhone) return "desktop-footer";
+  return route.showMobileBottomNav ? "phone-tabs" : "route-footer";
+}
+
+export function useShellRoute(session?: ShellRouteSession | null): ShellRouteInfo {
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const searchStr = useRouterState({ select: (s) => s.location.searchStr });
+  const search = useRouterState({ select: (s) => s.location.search });
+  return resolveShellRoute(pathname, searchStr || search, session);
+}
+
+export function useShellChromeMode(session?: ShellRouteSession | null): ShellChromeState {
+  const viewport = useViewport();
+  const route = useShellRoute(session);
+  const bottomChrome = resolveShellBottomChrome(viewport.phone, route);
+  return {
+    isPhone: viewport.phone,
+    route,
+    bottomChrome,
+  };
+}

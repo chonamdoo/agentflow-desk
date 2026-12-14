@@ -120,10 +120,10 @@ actions!(
 );
 
 const INSPECTOR_WIDTH_PX: f32 = 296.0;
-const COMPOSER_FONT_SIZE_PX: f32 = 13.0;
-const COMPOSER_LINE_HEIGHT_PX: f32 = 20.0;
+const COMPOSER_FONT_SIZE_PX: f32 = type_scale::BODY;
+const COMPOSER_LINE_HEIGHT_PX: f32 = type_scale::LH_BODY;
 const COMPOSER_PAD_X_PX: f32 = 0.0;
-const COMPOSER_PAD_Y_PX: f32 = 10.0;
+const COMPOSER_PAD_Y_PX: f32 = space::S1_5U;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BotsInspectorTab {
@@ -12836,7 +12836,7 @@ impl BotsPane {
             .bg(rgb(palette.s1))
             .border_1()
             .border_color(if is_focused && !disabled {
-                palette.active_border()
+                rgb(palette.merged).into()
             } else {
                 rgba(palette.line2)
             })
@@ -12895,11 +12895,11 @@ impl BotsPane {
                 div()
                     .id("room-reply-target-btn")
                     .flex_shrink_0()
-                    .max_w(px(184.0))
+                    .max_w(px(space::S9U + space::S9U + space::S8U - space::S2U))
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .px(px(9.0))
-                    .py(px(4.0))
+                    .px(px(space::S3U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::PILL))
                     .bg(if reply_target_active || self.room_reply_picker_open {
                         rgb(palette.s3)
@@ -12915,7 +12915,7 @@ impl BotsPane {
                     })
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(space::S1_5U))
                     .text_size(px(type_scale::XS2))
                     .line_height(px(type_scale::LH_XS2))
                     .font_weight(if reply_target_active {
@@ -12951,7 +12951,7 @@ impl BotsPane {
                     )
                     .child(icon_svg(
                         IconName::ChevronDown,
-                        11.0,
+                        space::S3U,
                         Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg3 })),
                     )),
             )
@@ -13001,7 +13001,7 @@ impl BotsPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(8.0));
+            .gap(px(space::S2_5U));
 
         if !self.picker_providers.is_empty()
             && let Some(target_bot_id) = room_model_bot_id
@@ -13125,8 +13125,11 @@ impl BotsPane {
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
+                    .border_0()
                     .px(px(space::S3_5U))
-                    .pt(px(space::S1U))
+                    .pt(px(space::S3U))
+                    .pb(px(space::S1U))
                     .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
                         let delta_y = event.delta.pixel_delta(px(COMPOSER_LINE_HEIGHT_PX)).y;
                         this.scroll_composer_by(delta_y, cx);
@@ -13152,10 +13155,10 @@ impl BotsPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
-                    .px(px(14.0))
-                    .pt(px(6.0))
-                    .pb(px(12.0))
+                    .gap(px(space::S2_5U))
+                    .px(px(space::S3_5U))
+                    .pt(px(space::S1_5U))
+                    .pb(px(space::S3U))
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = probe.lock() {
@@ -13779,7 +13782,7 @@ impl BotsPane {
             .bg(rgb(palette.s1))
             .border_1()
             .border_color(if is_focused && !disabled {
-                palette.active_border()
+                rgb(palette.merged).into()
             } else {
                 rgba(palette.line2)
             })
@@ -13833,8 +13836,10 @@ impl BotsPane {
                 div()
                     .w_full()
                     .min_w_0()
+                    .border_0()
                     .px(px(space::S3_5U))
-                    .pt(px(space::S1U))
+                    .pt(px(space::S3U))
+                    .pb(px(space::S1U))
                     .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
                         let delta_y = event.delta.pixel_delta(px(COMPOSER_LINE_HEIGHT_PX)).y;
                         this.scroll_composer_by(delta_y, cx);
@@ -13861,10 +13866,10 @@ impl BotsPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
-                    .px(px(14.0))
-                    .pt(px(6.0))
-                    .pb(px(12.0))
+                    .gap(px(space::S2_5U))
+                    .px(px(space::S3_5U))
+                    .pt(px(space::S1_5U))
+                    .pb(px(space::S3U))
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = probe.lock() {
@@ -13885,7 +13890,7 @@ impl BotsPane {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2_5U))
                             .when(!self.picker_providers.is_empty(), |d| {
                                 let bot_id_for_sel = bot.bot_id.clone();
                                 let current_sel =

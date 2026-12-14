@@ -12,11 +12,11 @@ import {
   type Investigation,
   isFactoryMode,
   lessonKey,
-  parseVision,
   type ReviewVerdict,
   type SpecApproval,
 } from "@codeden/contracts";
 import type { FactoryApi } from "../factory-api";
+import { ApiRequestError } from "../http";
 import { demoHeldFollowUps, withoutHeld } from "./factory-follow-ups";
 import { demoScorecard } from "./factory-scorecard";
 import {
@@ -178,7 +178,9 @@ function work(w: FixtureWorkItem, limits?: Pick<FactoryLimits, "itemBudget">): F
 
 /** In-memory factory API over the mock world's fixtures (§10.1). */
 export function mockFactoryApi(world: MockWorld): FactoryApi {
-  const visions = new Map<string, string>();
+  const visions = new Map<string, { vision: string; seq: number }>();
+  const mockVisionRev = (projectId: string, path: string, vision: string, seq: number) =>
+    `v1:mock:${seq}:1:${projectId}:${path.length}:${vision.length}`;
   /** Decisions on specs that waited for approval, by item id. */
   const specs = new Map<string, SpecApproval>();
   reviseSpecLater(world, specs);
@@ -421,14 +423,35 @@ export function mockFactoryApi(world: MockWorld): FactoryApi {
       return { projectId, mode, limits, experimental: isFactoryMode(mode) };
     },
     async vision(projectId) {
-      const contents = visions.get(projectId) ?? visionDoc;
+      const entry = visions.get(projectId) ?? { vision: visionDoc, seq: 0 };
       const path = project(projectId)?.visionPath ?? ".codeden/VISION.md";
-      return { path, exists: true, contents, parsed: parseVision(contents) };
+      const rev = mockVisionRev(projectId, path, entry.vision, entry.seq);
+      return { projectId, path, exists: true, vision: entry.vision, rev };
     },
-    async saveVision(projectId, contents) {
-      visions.set(projectId, contents);
+    async saveVision(projectId, vision, opts) {
       const path = project(projectId)?.visionPath ?? ".codeden/VISION.md";
-      return { path, exists: true, contents, parsed: parseVision(contents) };
+      const current = visions.get(projectId) ?? { vision: visionDoc, seq: 0 };
+      const currentRev = mockVisionRev(projectId, path, current.vision, current.seq);
+      if (opts?.expectedRev !== undefined && opts.expectedRev !== currentRev) {
+        throw new ApiRequestError(
+          409,
+          "vision_conflict",
+          "Vision changed since it was loaded; review the latest version before saving.",
+          {
+            conflictBody: {
+              projectId,
+              path,
+              exists: true,
+              vision: current.vision,
+              rev: currentRev,
+            },
+          },
+        );
+      }
+      const nextSeq = current.seq + 1;
+      visions.set(projectId, { vision, seq: nextSeq });
+      const nextRev = mockVisionRev(projectId, path, vision, nextSeq);
+      return { projectId, path, exists: true, vision, rev: nextRev, ok: true };
     },
     async getGlobalKillSwitch() {
       const { killSwitch, killSwitchRevision } = world.snapshot.settings.factory;
@@ -437,13 +460,20 @@ export function mockFactoryApi(world: MockWorld): FactoryApi {
     async setGlobalKillSwitch(command) {
       const factory = world.snapshot.settings.factory;
       const revision = factory.killSwitchRevision;
-      if (revision !== undefined && !("active" in command && (command.active || command.expectedRevision === revision))) {
+      if (
+        revision !== undefined &&
+        !("active" in command && (command.active || command.expectedRevision === revision))
+      ) {
         throw new Error("The global stop setting changed");
       }
       const on = "active" in command && command.active;
       const settings = {
         ...world.snapshot.settings,
-        factory: { ...factory, killSwitch: on, killSwitchRevision: revision === undefined ? undefined : revision + 1 },
+        factory: {
+          ...factory,
+          killSwitch: on,
+          killSwitchRevision: revision === undefined ? undefined : revision + 1,
+        },
       };
       world.emitDomain({ type: "settings.updated", sessionId: null, payload: { settings } });
       world.factory.clear();

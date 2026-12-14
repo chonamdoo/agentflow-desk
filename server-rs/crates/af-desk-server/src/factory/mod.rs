@@ -4,10 +4,12 @@ pub mod github_gh;
 pub mod loop_task;
 pub mod ports;
 pub mod vision;
+#[cfg(test)]
+mod vision_http_tests;
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -24,7 +26,8 @@ use af_factory_core::{
 };
 use bytes::Bytes;
 use chrono::DateTime;
-use http::{Method, StatusCode};
+use http::header::{CACHE_CONTROL, ETAG, HeaderValue, IF_MATCH};
+use http::{HeaderMap, Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
@@ -33,7 +36,8 @@ use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_autonomy_mode};
 use crate::config::HostMode;
 use crate::factory::ports::RepoRef;
 use crate::factory::vision::{
-    VisionPolicyError, read_project_vision, resolve_project_effective_limits, write_project_vision,
+    VisionPolicyError, VisionWriteError, parse_expected_rev_token, parse_if_match_rev,
+    read_project_vision, resolve_project_effective_limits, write_project_vision_conditional,
 };
 use crate::features::read_api::registry::Registry;
 use crate::publish_credential::strip_publish_credential_env;
@@ -162,6 +166,15 @@ pub async fn handle(
     path: &str,
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
+    handle_with_headers(method, path, None, ctx).await
+}
+
+pub async fn handle_with_headers(
+    method: &Method,
+    path: &str,
+    headers: Option<&HeaderMap>,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
     let q = parse_query_map(ctx.raw_query);
 
@@ -247,7 +260,9 @@ pub async fn handle(
             Some(handle_project_tick_or_scout(project_id, "scout", aliases, ctx).await)
         }
         (&Method::GET, "vision") => Some(handle_vision_get(project_id, aliases, ctx).await),
-        (&Method::PUT, "vision") => Some(handle_vision_put(project_id, aliases, ctx).await),
+        (&Method::PUT, "vision") => {
+            Some(handle_vision_put(project_id, aliases, headers, ctx).await)
+        }
         (&Method::POST, "factory/admit") => {
             Some(handle_project_admit(project_id, aliases, ctx).await)
         }
@@ -1005,6 +1020,54 @@ async fn handle_project_admit(
     }
 }
 
+fn attach_vision_headers(resp: &mut Response<Full<Bytes>>, rev: &str) {
+    if let Ok(etag) = HeaderValue::from_str(&format!("\"{rev}\"")) {
+        resp.headers_mut().insert(ETAG, etag);
+    }
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+}
+
+fn extract_expected_vision_rev(
+    headers: Option<&HeaderMap>,
+    body: &Value,
+) -> Result<Option<String>, String> {
+    let header_rev = if let Some(map) = headers {
+        let mut iter = map.get_all(IF_MATCH).iter();
+        match (iter.next(), iter.next()) {
+            (None, _) => None,
+            (Some(_), Some(_)) => {
+                return Err("Multiple If-Match headers are not supported".to_string());
+            }
+            (Some(val), None) => {
+                let raw = val
+                    .to_str()
+                    .map_err(|_| "If-Match header must be valid ASCII".to_string())?;
+                Some(parse_if_match_rev(raw)?)
+            }
+        }
+    } else {
+        None
+    };
+
+    let body_rev = match body.get("expectedRev") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(parse_expected_rev_token(s)?),
+        Some(_) => {
+            return Err("Field 'expectedRev' must be a revision string".to_string());
+        }
+    };
+
+    match (header_rev, body_rev) {
+        (Some(from_header), Some(from_body)) if from_header != from_body => {
+            Err("If-Match header does not match expectedRev field".to_string())
+        }
+        (Some(from_header), _) => Ok(Some(from_header)),
+        (None, Some(from_body)) => Ok(Some(from_body)),
+        (None, None) => Ok(None),
+    }
+}
+
 async fn handle_vision_get(
     mut project_id: String,
     aliases: &Registry,
@@ -1017,25 +1080,42 @@ async fn handle_vision_get(
         Ok(proj) => proj,
         Err(err) => return db_error_response(err, &b1),
     };
-    match read_project_vision(Path::new(&project.path), &project.vision_path) {
-        Ok(doc) => json_response_opts(
-            StatusCode::OK,
-            &json!({
-                "projectId": project_id,
-                "path": doc.path,
-                "exists": doc.exists,
-                "vision": doc.vision
-            }),
-            ctx.csp_host,
-            ctx.skip_csp,
+    let project_path = PathBuf::from(&project.path);
+    let configured_vision_path = project.vision_path.clone();
+    let read_result = tokio::task::spawn_blocking(move || {
+        read_project_vision(&project_path, &configured_vision_path)
+    })
+    .await;
+    match read_result {
+        Ok(Ok(doc)) => {
+            let mut resp = json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "projectId": project_id,
+                    "path": doc.path,
+                    "exists": doc.exists,
+                    "vision": doc.vision,
+                    "rev": doc.rev
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+            attach_vision_headers(&mut resp, &doc.rev);
+            resp
+        }
+        Ok(Err(err)) => vision_error_response(err, ctx),
+        Err(err) => ctx.err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "io_error",
+            &format!("Failed to read vision document: {err}"),
         ),
-        Err(err) => vision_error_response(err, ctx),
     }
 }
 
 async fn handle_vision_put(
     mut project_id: String,
     aliases: &Registry,
+    headers: Option<&HeaderMap>,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
@@ -1050,9 +1130,15 @@ async fn handle_vision_put(
             "Expected vision string in request body",
         );
     };
+    let expected_rev = match extract_expected_vision_rev(headers, &body) {
+        Ok(rev) => rev,
+        Err(msg) => {
+            return ctx.err(StatusCode::BAD_REQUEST, "invalid_expected_rev", &msg);
+        }
+    };
     let override_path = match body.get("path") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.as_str()),
+        Some(Value::String(s)) => Some(s.to_string()),
         Some(_) => {
             return ctx.err(
                 StatusCode::BAD_REQUEST,
@@ -1074,14 +1160,54 @@ async fn handle_vision_put(
     {
         return vision_policy_error_response(VisionPolicyError::VisionRequired, ctx);
     }
-    let doc = match write_project_vision(
-        Path::new(&project.path),
-        &project.vision_path,
-        override_path,
-        content,
-    ) {
-        Ok(doc) => doc,
-        Err(err) => return vision_error_response(err, ctx),
+    let project_path = PathBuf::from(&project.path);
+    let configured_vision_path = project.vision_path.clone();
+    let override_path_for_write = override_path.clone();
+    let content_owned = content.to_string();
+    let write_result = tokio::task::spawn_blocking(move || {
+        write_project_vision_conditional(
+            &project_path,
+            &configured_vision_path,
+            override_path_for_write.as_deref(),
+            &content_owned,
+            expected_rev.as_deref(),
+        )
+    })
+    .await;
+    let doc = match write_result {
+        Ok(Ok(doc)) => doc,
+        Ok(Err(VisionWriteError::Conflict(current))) => {
+            aliases.public_id(&mut project_id);
+            let mut resp = json_response_opts(
+                StatusCode::CONFLICT,
+                &json!({
+                    "error": {
+                        "code": "vision_conflict",
+                        "message": "Vision changed since it was loaded; review the latest version before saving."
+                    },
+                    "projectId": project_id,
+                    "path": current.path,
+                    "exists": current.exists,
+                    "vision": current.vision,
+                    "rev": current.rev
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+            attach_vision_headers(&mut resp, &current.rev);
+            return resp;
+        }
+        Ok(Err(VisionWriteError::InvalidExpectedRev(msg))) => {
+            return ctx.err(StatusCode::BAD_REQUEST, "invalid_expected_rev", &msg);
+        }
+        Ok(Err(VisionWriteError::Error(err))) => return vision_error_response(err, ctx),
+        Err(err) => {
+            return ctx.err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "io_error",
+                &format!("Failed to write vision document: {err}"),
+            );
+        }
     };
     if override_path.is_some() && project.vision_path != doc.path {
         let pid_update = project_id.clone();
@@ -1095,18 +1221,21 @@ async fn handle_vision_put(
         }
     }
     aliases.public_id(&mut project_id);
-    json_response_opts(
+    let mut resp = json_response_opts(
         StatusCode::OK,
         &json!({
             "ok": true,
             "projectId": project_id,
             "path": doc.path,
             "exists": doc.exists,
-            "vision": doc.vision
+            "vision": doc.vision,
+            "rev": doc.rev
         }),
         ctx.csp_host,
         ctx.skip_csp,
-    )
+    );
+    attach_vision_headers(&mut resp, &doc.rev);
+    resp
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
