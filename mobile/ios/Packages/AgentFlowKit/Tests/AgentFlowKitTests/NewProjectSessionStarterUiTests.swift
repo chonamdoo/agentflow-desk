@@ -77,6 +77,15 @@ private actor FakeNewProjectSessionClient: NewProjectSessionClient {
     var createError: Error?
     private(set) var createCalls: [(projectId: String, prompt: String, attachmentCount: Int, requestId: String)] = []
     private(set) var revalidateCalls: [StarterIssueRef] = []
+    private var startedCreateCount = 0
+    private var createStartWaiter: CheckedContinuation<Void, Never>?
+
+    func waitForCreateStart() async {
+        if startedCreateCount > 0 { return }
+        await withCheckedContinuation { continuation in
+            createStartWaiter = continuation
+        }
+    }
 
     func setSupported(_ value: Bool) { supported = value }
     func setList(_ result: StarterIssuesListResult, for projectId: String) { listByProject[projectId] = result }
@@ -132,6 +141,11 @@ private actor FakeNewProjectSessionClient: NewProjectSessionClient {
         attachments: [ChatAttachmentDraft],
         requestId: String
     ) async throws -> ProjectSessionSummary {
+        startedCreateCount += 1
+        if let waiter = createStartWaiter {
+            createStartWaiter = nil
+            waiter.resume()
+        }
         if createDelayNanos > 0 {
             try await Task.sleep(nanoseconds: createDelayNanos)
         }
@@ -391,6 +405,128 @@ final class NewProjectSessionStarterUiTests: XCTestCase {
         XCTAssertEqual(encodedAttachments.count, 1)
         XCTAssertEqual(encodedAttachments.first?["name"] as? String, "spec.txt")
         XCTAssertEqual(encodedAttachments.first?["mimeType"] as? String, "text/plain")
+    }
+
+    @MainActor
+    func testSameProjectIdAcrossHostSwitchIsolatesDraftAndAttachments() async {
+        let clientA = FakeNewProjectSessionClient()
+        let clientB = FakeNewProjectSessionClient()
+        let vm = NewProjectSessionViewModel()
+        let attachmentA = ChatAttachmentDraft(
+            name: "host-a-secret.txt",
+            mimeType: "text/plain",
+            dataBase64: Data("호스트 A 전용 첨부".utf8).base64EncodedString(),
+            sizeBytes: 24
+        )
+
+        vm.activateProject(
+            projectId: "proj-shared",
+            hostId: "host-a",
+            hostBoundaryKey: "host-a:env-a:1",
+            isLocked: false,
+            client: clientA
+        )
+        vm.draftText = "호스트 A 비밀 초안"
+        vm.attachments = [attachmentA]
+
+        vm.activateProject(
+            projectId: "proj-shared",
+            hostId: "host-b",
+            hostBoundaryKey: "host-b:env-b:2",
+            isLocked: false,
+            client: clientB
+        )
+        XCTAssertEqual(vm.draftText, "")
+        XCTAssertTrue(vm.attachments.isEmpty)
+
+        let leakSend = await vm.submitExplicitSend(
+            projectId: "proj-shared",
+            hostId: "host-b",
+            hostBoundaryKey: "host-b:env-b:2",
+            canCompose: true,
+            client: clientB
+        )
+        XCTAssertNil(leakSend)
+        let hostBCallsAfterEmpty = await clientB.createCalls.count
+        XCTAssertEqual(hostBCallsAfterEmpty, 0)
+
+        vm.draftText = "호스트 B 정상 초안"
+        let hostBSent = await vm.submitExplicitSend(
+            projectId: "proj-shared",
+            hostId: "host-b",
+            hostBoundaryKey: "host-b:env-b:2",
+            canCompose: true,
+            client: clientB
+        )
+        XCTAssertNotNil(hostBSent)
+        let hostBCalls = await clientB.createCalls
+        XCTAssertEqual(hostBCalls.count, 1)
+        XCTAssertEqual(hostBCalls.first?.prompt, "호스트 B 정상 초안")
+        XCTAssertEqual(hostBCalls.first?.attachmentCount, 0)
+
+        vm.activateProject(
+            projectId: "proj-shared",
+            hostId: "host-a",
+            hostBoundaryKey: "host-a:env-a:1",
+            isLocked: false,
+            client: clientA
+        )
+        XCTAssertEqual(vm.draftText, "호스트 A 비밀 초안")
+        XCTAssertEqual(vm.attachments.map(\.name), ["host-a-secret.txt"])
+    }
+
+    @MainActor
+    func testInFlightSendPreservesSubsequentEditsAndAttachmentsAndBlocksMidFlightStarterFill() async {
+        let client = FakeNewProjectSessionClient()
+        await client.setCreateDelay(120_000_000)
+        let vm = NewProjectSessionViewModel()
+        vm.activateProject(
+            projectId: "proj-a",
+            hostId: "host-1",
+            hostBoundaryKey: "host-1:env-1:1",
+            isLocked: false,
+            client: client
+        )
+        let initialAttachment = ChatAttachmentDraft(
+            name: "first.txt",
+            mimeType: "text/plain",
+            dataBase64: Data("first".utf8).base64EncodedString(),
+            sizeBytes: 5
+        )
+        let followupAttachment = ChatAttachmentDraft(
+            name: "followup.txt",
+            mimeType: "text/plain",
+            dataBase64: Data("followup".utf8).base64EncodedString(),
+            sizeBytes: 8
+        )
+        vm.draftText = "첫 번째 요청"
+        vm.attachments = [initialAttachment]
+
+        let sendTask = Task {
+            await vm.submitExplicitSend(
+                projectId: "proj-a",
+                hostId: "host-1",
+                hostBoundaryKey: "host-1:env-1:1",
+                canCompose: true,
+                client: client
+            )
+        }
+        await client.waitForCreateStart()
+        XCTAssertTrue(vm.isSending)
+        XCTAssertFalse(vm.selectUsagePreset(NewProjectSessionCopy.defaultUsagePresets[0]))
+
+        vm.draftText = "첫 번째 요청 후속 추가 메모"
+        vm.attachments.append(followupAttachment)
+
+        let created = await sendTask.value
+        XCTAssertNotNil(created)
+        XCTAssertFalse(vm.isSending)
+        XCTAssertEqual(vm.draftText, "후속 추가 메모")
+        XCTAssertEqual(vm.attachments.map(\.name), ["followup.txt"])
+        let calls = await client.createCalls
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls.first?.prompt, "첫 번째 요청")
+        XCTAssertEqual(calls.first?.attachmentCount, 1)
     }
 
     func testHomeRecentSessionResolverFiltersArchivedScopeAndPreservesFailureParity() {

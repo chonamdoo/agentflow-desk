@@ -177,18 +177,29 @@ public enum NewProjectSessionCopy {
 @MainActor
 @Observable
 public final class NewProjectSessionViewModel {
+    private struct ComposerDraftScopeKey: Hashable {
+        let hostBoundaryKey: String
+        let projectId: String
+    }
+
     public private(set) var cardState = StarterIssuesCardState()
     public var draftText: String = "" {
         didSet {
-            if let projectId = activeProjectId {
-                draftsByProjectId[projectId] = draftText
+            if !isRestoringScope, let scope = activeScopeKey {
+                draftsByScope[scope] = draftText
             }
             if draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 cardState.selectedIssueRef = nil
             }
         }
     }
-    public var attachments: [ChatAttachmentDraft] = []
+    public var attachments: [ChatAttachmentDraft] = [] {
+        didSet {
+            if !isRestoringScope, let scope = activeScopeKey {
+                attachmentsByScope[scope] = attachments
+            }
+        }
+    }
     public var isComposingIME: Bool = false
     public private(set) var isSending: Bool = false
     public var sendError: String?
@@ -196,8 +207,13 @@ public final class NewProjectSessionViewModel {
     public var detailIssue: StarterIssueItem?
     public private(set) var cursorEndToken: Int = 0
     public private(set) var activeProjectId: String?
+    public private(set) var activeHostBoundaryKey: String?
 
-    private var draftsByProjectId: [String: String] = [:]
+    private var activeScopeKey: ComposerDraftScopeKey?
+    private var draftsByScope: [ComposerDraftScopeKey: String] = [:]
+    private var attachmentsByScope: [ComposerDraftScopeKey: [ChatAttachmentDraft]] = [:]
+    private var isRestoringScope = false
+    private var contextGeneration: UInt64 = 0
     private var loadTask: Task<Void, Never>?
 
     public init() {}
@@ -213,18 +229,44 @@ public final class NewProjectSessionViewModel {
         )
     }
 
+    private func resolvedBoundaryKey(hostId: String?, hostBoundaryKey: String?) -> String {
+        if let hostBoundaryKey, !hostBoundaryKey.isEmpty {
+            return hostBoundaryKey
+        }
+        if let hostId, !hostId.isEmpty {
+            return hostId
+        }
+        return "offline"
+    }
+
     public func activateProject(
         projectId: String,
         hostId: String?,
+        hostBoundaryKey: String? = nil,
         isLocked: Bool,
         client: (any NewProjectSessionClient)?
     ) {
         loadTask?.cancel()
-        if let previousId = activeProjectId, previousId != projectId {
-            draftsByProjectId[previousId] = draftText
+        let boundary = resolvedBoundaryKey(hostId: hostId, hostBoundaryKey: hostBoundaryKey)
+        let nextScope = ComposerDraftScopeKey(hostBoundaryKey: boundary, projectId: projectId)
+        let scopeChanged = activeScopeKey != nextScope
+        if let previousScope = activeScopeKey, scopeChanged {
+            draftsByScope[previousScope] = draftText
+            attachmentsByScope[previousScope] = attachments
         }
+        if scopeChanged {
+            contextGeneration &+= 1
+        }
+        activeScopeKey = nextScope
         activeProjectId = projectId
-        draftText = draftsByProjectId[projectId] ?? ""
+        activeHostBoundaryKey = boundary
+        isRestoringScope = true
+        draftText = draftsByScope[nextScope] ?? ""
+        attachments = attachmentsByScope[nextScope] ?? []
+        isRestoringScope = false
+        if scopeChanged {
+            cardState.selectedIssueRef = nil
+        }
         sendError = nil
         draftNotice = nil
         detailIssue = nil
@@ -301,6 +343,7 @@ public final class NewProjectSessionViewModel {
 
     @discardableResult
     public func selectUsagePreset(_ preset: StarterUsagePreset) -> Bool {
+        guard !isSending else { return false }
         sendError = nil
         let fill = StarterIssuesDraftPolicy.applyUsageStarter(
             preset,
@@ -324,6 +367,7 @@ public final class NewProjectSessionViewModel {
         projectId: String,
         hostId: String?
     ) -> Bool {
+        guard !isSending else { return false }
         sendError = nil
         guard let hostId, !hostId.isEmpty else {
             sendError = StarterIssueSendBlockReason.hostContextChanged.userFacingMessageKo
@@ -354,12 +398,15 @@ public final class NewProjectSessionViewModel {
     public func submitExplicitSend(
         projectId: String,
         hostId: String?,
+        hostBoundaryKey: String? = nil,
         canCompose: Bool,
         client: (any NewProjectSessionClient)?
     ) async -> ProjectSessionSummary? {
         guard !isSending else { return nil }
-        let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !attachments.isEmpty else { return nil }
+        let submittedRawDraft = draftText
+        let trimmed = submittedRawDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let submittedAttachments = attachments
+        guard !trimmed.isEmpty || !submittedAttachments.isEmpty else { return nil }
         guard canCompose else {
             sendError = StarterIssueSendBlockReason.readonlyScope.userFacingMessageKo
             return nil
@@ -368,6 +415,11 @@ public final class NewProjectSessionViewModel {
             sendError = StarterIssueSendBlockReason.hostContextChanged.userFacingMessageKo
             return nil
         }
+
+        let boundary = resolvedBoundaryKey(hostId: hostId, hostBoundaryKey: hostBoundaryKey)
+        let submittedScope = ComposerDraftScopeKey(hostBoundaryKey: boundary, projectId: projectId)
+        let submittedAttachmentIds = Set(submittedAttachments.map(\.id))
+        let startContextGeneration = contextGeneration
 
         isSending = true
         sendError = nil
@@ -382,14 +434,17 @@ public final class NewProjectSessionViewModel {
             }
             let decision = await client.revalidateForSend(
                 ref: ref,
-                draftText: draftText,
-                attachmentCount: attachments.count
+                draftText: submittedRawDraft,
+                attachmentCount: submittedAttachments.count
             )
+            guard contextGeneration == startContextGeneration else { return nil }
             switch decision {
             case .allowed:
                 break
             case .blocked(let reason, let preservedDraft, _, let clearedIssueRef):
-                draftText = preservedDraft
+                if draftText == submittedRawDraft {
+                    draftText = preservedDraft
+                }
                 if clearedIssueRef {
                     cardState.selectedIssueRef = nil
                 }
@@ -403,20 +458,38 @@ public final class NewProjectSessionViewModel {
             let created = try await client.createGeneralSession(
                 projectId: projectId,
                 prompt: trimmed,
-                attachments: attachments,
+                attachments: submittedAttachments,
                 requestId: UUID().uuidString
             )
-            draftsByProjectId[projectId] = ""
-            draftText = ""
-            attachments = []
+            if contextGeneration != startContextGeneration {
+                if draftsByScope[submittedScope] == submittedRawDraft {
+                    draftsByScope[submittedScope] = ""
+                }
+                if var scopedAttachments = attachmentsByScope[submittedScope] {
+                    scopedAttachments.removeAll { submittedAttachmentIds.contains($0.id) }
+                    attachmentsByScope[submittedScope] = scopedAttachments
+                }
+                return nil
+            }
+            if draftText == submittedRawDraft {
+                draftText = ""
+            } else if !submittedRawDraft.isEmpty, draftText.hasPrefix(submittedRawDraft) {
+                let remainder = String(draftText.dropFirst(submittedRawDraft.count))
+                draftText = remainder.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            attachments.removeAll { submittedAttachmentIds.contains($0.id) }
+            draftsByScope[submittedScope] = draftText
+            attachmentsByScope[submittedScope] = attachments
             cardState.selectedIssueRef = nil
             return created
         } catch let domainError as DomainError {
+            guard contextGeneration == startContextGeneration else { return nil }
             let reason = StarterIssuesDraftPolicy.classifyError(domainError, forSend: true)
             cardState.lastBlockReason = reason
             sendError = reason.userFacingMessageKo
             return nil
         } catch {
+            guard contextGeneration == startContextGeneration else { return nil }
             sendError = error.localizedDescription
             return nil
         }
@@ -465,6 +538,13 @@ public struct NewProjectSessionView: View {
 
     private var isConnected: Bool {
         connection.state.activeProfile != nil && !connection.state.requiresRepair
+    }
+
+    private var connectionBoundaryKey: String {
+        let profile = connection.state.activeProfile
+        let host = profile?.id ?? "offline"
+        let env = profile?.environmentId ?? "none"
+        return "\(host):\(env):\(connection.state.pairedGeneration)"
     }
 
     private var canCompose: Bool {
@@ -579,7 +659,7 @@ public struct NewProjectSessionView: View {
                     placeholder: "프로젝트에서 진행할 일을 입력하세요",
                     isSending: viewModel.isSending,
                     canSend: canCompose && !viewModel.isSending && (!trimmed.isEmpty || !viewModel.attachments.isEmpty),
-                    isInputDisabled: false,
+                    isInputDisabled: viewModel.isSending,
                     isFocused: $composerFocused,
                     attachments: Binding(
                         get: { viewModel.attachments },
@@ -618,10 +698,11 @@ public struct NewProjectSessionView: View {
                 }
             )
         }
-        .task(id: "\(projectId)-\(connection.state.activeProfile?.id ?? "offline")-\(connection.state.requiresRepair)") {
+        .task(id: "\(projectId)-\(connectionBoundaryKey)-\(connection.state.requiresRepair)") {
             viewModel.activateProject(
                 projectId: projectId,
                 hostId: connection.state.activeProfile?.id,
+                hostBoundaryKey: connectionBoundaryKey,
                 isLocked: !isConnected,
                 client: activeClient
             )
@@ -810,6 +891,7 @@ public struct NewProjectSessionView: View {
             if let created = await viewModel.submitExplicitSend(
                 projectId: projectId,
                 hostId: connection.state.activeProfile?.id,
+                hostBoundaryKey: connectionBoundaryKey,
                 canCompose: canCompose,
                 client: activeClient
             ) {
