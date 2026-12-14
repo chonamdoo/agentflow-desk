@@ -906,7 +906,7 @@ async fn run_git_status_porcelain_z(workdir: &Path) -> Result<(Vec<u8>, bool), S
         .stdout
         .take()
         .ok_or_else(|| "Failed to capture git status stdout".to_string())?;
-    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+    let stderr_handle = child.stderr.take().map(|err_pipe| {
         tokio::spawn(async move {
             let mut err_buf = Vec::new();
             let _ = err_pipe.take(8192).read_to_end(&mut err_buf).await;

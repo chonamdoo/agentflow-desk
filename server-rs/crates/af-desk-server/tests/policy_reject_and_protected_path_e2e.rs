@@ -1574,9 +1574,10 @@ async fn git_status_real_server_expands_untracked_dirs_hides_sensitive_paths_and
     fs::create_dir_all(&repo).expect("mkdir repo");
 
     let run_git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = af_desk_server::git_env::git_std_command()
             .args(args)
             .current_dir(&repo)
+            .stdin(std::process::Stdio::null())
             .output()
             .expect("spawn git");
         assert!(
@@ -1641,6 +1642,23 @@ async fn git_status_real_server_expands_untracked_dirs_hides_sensitive_paths_and
     assert!(!paths.contains(&"dir-a/.env"), "{paths:?}");
     assert!(!paths.contains(&".ssh/id_rsa"), "{paths:?}");
     assert!(!paths.contains(&"ignored.log"), "{paths:?}");
+
+    let bulk_dir = repo.join("bulk-untracked");
+    fs::create_dir_all(&bulk_dir).expect("mkdir bulk");
+    for i in 0..1_050usize {
+        fs::write(bulk_dir.join(format!("f-{i:04}.txt")), "x").expect("write bulk file");
+    }
+    let (st_bulk, bulk_body) = http_req(
+        srv.port(),
+        Method::GET,
+        &format!("/api/sessions/{sid}/git/status"),
+        None,
+    )
+    .await;
+    assert_eq!(st_bulk, StatusCode::OK, "{bulk_body}");
+    assert_eq!(bulk_body["clean"], false);
+    assert_eq!(bulk_body["truncated"], true);
+    assert_eq!(bulk_body["files"].as_array().map(Vec::len), Some(1_000));
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
