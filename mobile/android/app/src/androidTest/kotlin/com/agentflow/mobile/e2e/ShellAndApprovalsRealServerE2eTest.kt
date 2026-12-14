@@ -332,15 +332,6 @@ class ShellAndApprovalsRealServerE2eTest {
                     hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
                 },
             )
-            assertTrue(
-                "Transient approval snackbar must fully disappear before Light captures",
-                waitForCondition(15_000L) {
-                    !hasSubstringNode("접수했습니다") && !hasSubstringNode("승인했습니다")
-                },
-            )
-            composeRule.onAllNodesWithText("정지").assertCountEquals(0)
-            Thread.sleep(500L)
-            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-confirm-empty")
 
             clickTab("홈")
             assertTrue(
@@ -350,6 +341,7 @@ class ShellAndApprovalsRealServerE2eTest {
                         !hasAnyNodeWithText("재연결 필요") &&
                         !hasAnyNodeWithText("기기 다시 연결") &&
                         !hasSubstringNode("접수했습니다") &&
+                        !hasSubstringNode("승인했습니다") &&
                         hasAnyNodeWithText("무엇을 맡길까요?") &&
                         hasAnyNodeWithText("이어서 확인할 일") &&
                         hasAnyNodeWithText("주요 폴더와 처음 읽을 파일을 알려 줘") &&
@@ -358,6 +350,19 @@ class ShellAndApprovalsRealServerE2eTest {
             )
             Thread.sleep(600L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-home")
+
+            clickTab("확인")
+            assertTrue(
+                "Light theme 확인 tab must preserve empty state without fixed top global stop or stale snackbar",
+                waitForCondition(15_000L) {
+                    hasAnyNodeWithText("확인 0") &&
+                        hasAnyNodeWithText("확인할 항목이 없습니다") &&
+                        !hasSubstringNode("접수했습니다")
+                },
+            )
+            composeRule.onAllNodesWithText("정지").assertCountEquals(0)
+            Thread.sleep(500L)
+            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-confirm-empty")
 
             clickTab("프로젝트")
             Thread.sleep(500L)

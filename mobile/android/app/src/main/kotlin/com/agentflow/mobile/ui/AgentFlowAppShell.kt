@@ -242,6 +242,7 @@ fun AgentFlowAppShell(
     }
 
     fun selectTab(tab: TopLevelTab) {
+        snackbarHostState.currentSnackbarData?.dismiss()
         backStack.clear()
         backStack.add(tab.destination)
     }
