@@ -254,6 +254,12 @@ fn open_child_at_no_follow(
     match openat(parent, name, flags, Mode::empty()) {
         Ok(fd) => Ok(fd),
         Err(errno) => {
+            if errno == rustix::io::Errno::LOOP {
+                return Err(SkillBundleError::rejected(
+                    "symlink_rejected",
+                    format!("Symlink rejected in desk skill release: {display_label}"),
+                ));
+            }
             if let Ok(st) = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
                 let ftype = FileType::from_raw_mode(st.st_mode);
                 if ftype == FileType::Symlink {
@@ -917,11 +923,369 @@ pub fn read_utf8_no_follow_ancestors(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DirIdentity {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirEntryKind {
+    Directory,
+    RegularFile,
+    Symlink,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+pub struct DirChildStat {
+    pub name: String,
+    pub kind: DirEntryKind,
+    pub size_bytes: u64,
+    pub mtime_nanos: u128,
+}
+
+pub struct PinnedDirHandle {
+    #[cfg(unix)]
+    fd: rustix::fd::OwnedFd,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+fn validate_single_child_segment(name: &str) -> Result<(), SkillBundleError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(SkillBundleError::rejected(
+            "path_escape",
+            format!("Unsafe single path segment: {name}"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unix_stat_mtime_nanos(st: &rustix::fs::Stat) -> u128 {
+    let Ok(secs) = u128::try_from(st.st_mtime) else {
+        return 0;
+    };
+    let nsecs = u128::try_from(st.st_mtime_nsec).unwrap_or(0);
+    secs.saturating_mul(1_000_000_000).saturating_add(nsecs)
+}
+
+#[cfg(unix)]
+fn unix_dir_identity_from_stat(st: &rustix::fs::Stat) -> DirIdentity {
+    DirIdentity {
+        dev: u64::try_from(st.st_dev).unwrap_or(0),
+        ino: st.st_ino,
+    }
+}
+
+impl PinnedDirHandle {
+    pub fn open_trusted_root(path: &Path) -> Result<(Self, PathBuf), SkillBundleError> {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(SkillBundleError::rejected(
+                "symlink_rejected",
+                format!("Root directory cannot be a symlink: {}", path.display()),
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(SkillBundleError::rejected(
+                "not_a_directory",
+                format!("Root path is not a directory: {}", path.display()),
+            ));
+        }
+        let canon = fs::canonicalize(path)?;
+        let handle = Self::open_exact_no_follow(&canon)?;
+        Ok((handle, canon))
+    }
+
+    pub fn open_exact_no_follow(path: &Path) -> Result<Self, SkillBundleError> {
+        #[cfg(unix)]
+        {
+            let fd = open_dir_fd_no_follow(path)?;
+            Ok(Self { fd })
+        }
+        #[cfg(not(unix))]
+        {
+            let (_, meta) = open_dir_no_follow(path)?;
+            if !meta.file_type().is_dir() {
+                return Err(SkillBundleError::rejected(
+                    "not_a_directory",
+                    format!("Path is not a directory: {}", path.display()),
+                ));
+            }
+            Ok(Self {
+                path: path.to_path_buf(),
+            })
+        }
+    }
+
+    pub fn try_clone_cloexec(&self) -> Result<Self, SkillBundleError> {
+        #[cfg(unix)]
+        {
+            let fd = dup_dir_fd_cloexec(&self.fd)?;
+            Ok(Self { fd })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                path: self.path.clone(),
+            })
+        }
+    }
+
+    pub fn identity(&self) -> Result<DirIdentity, SkillBundleError> {
+        #[cfg(unix)]
+        {
+            let st = rustix::fs::fstat(&self.fd)
+                .map_err(|err| SkillBundleError::Io(std::io::Error::from(err)))?;
+            Ok(unix_dir_identity_from_stat(&st))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(DirIdentity { dev: 0, ino: 0 })
+        }
+    }
+
+    pub fn open_child_dir_no_follow(&self, name: &str) -> Result<Self, SkillBundleError> {
+        validate_single_child_segment(name)?;
+        #[cfg(unix)]
+        {
+            let cname = std::ffi::CString::new(name).map_err(|_| {
+                SkillBundleError::rejected("path_escape", format!("NUL byte in segment: {name}"))
+            })?;
+            let fd = open_child_at_no_follow(&self.fd, &cname, true, name)?;
+            Ok(Self { fd })
+        }
+        #[cfg(not(unix))]
+        {
+            let child = self.path.join(name);
+            let (_, meta) = open_dir_no_follow(&child)?;
+            if !meta.file_type().is_dir() {
+                return Err(SkillBundleError::rejected(
+                    "not_a_directory",
+                    format!("Path segment is not a directory: {name}"),
+                ));
+            }
+            Ok(Self { path: child })
+        }
+    }
+
+    pub fn open_child_regular_file_no_follow(
+        &self,
+        name: &str,
+    ) -> Result<(File, fs::Metadata), SkillBundleError> {
+        validate_single_child_segment(name)?;
+        #[cfg(unix)]
+        {
+            let cname = std::ffi::CString::new(name).map_err(|_| {
+                SkillBundleError::rejected("path_escape", format!("NUL byte in segment: {name}"))
+            })?;
+            let fd = open_child_at_no_follow(&self.fd, &cname, false, name)?;
+            let file = File::from(fd);
+            let meta = file.metadata()?;
+            if meta.file_type().is_symlink() {
+                return Err(SkillBundleError::rejected(
+                    "symlink_rejected",
+                    format!("Symlink rejected: {name}"),
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(SkillBundleError::rejected(
+                    "non_regular_file",
+                    format!("Not a regular file: {name}"),
+                ));
+            }
+            Ok((file, meta))
+        }
+        #[cfg(not(unix))]
+        {
+            let child = self.path.join(name);
+            open_regular_no_follow(&child)
+        }
+    }
+
+    pub fn read_dir_entries_no_follow(
+        &self,
+        max_entries: usize,
+    ) -> Result<(Vec<DirChildStat>, bool), SkillBundleError> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, Dir, FileType, statat};
+
+            let dup_fd = dup_dir_fd_cloexec(&self.fd)?;
+            let mut dir =
+                Dir::new(dup_fd).map_err(|err| SkillBundleError::Io(std::io::Error::from(err)))?;
+            let mut out = Vec::new();
+            let mut truncated = false;
+            while let Some(entry_res) = dir.read() {
+                let entry =
+                    entry_res.map_err(|err| SkillBundleError::Io(std::io::Error::from(err)))?;
+                let raw = entry.file_name().to_bytes();
+                if raw == b"." || raw == b".." {
+                    continue;
+                }
+                if out.len() >= max_entries {
+                    truncated = true;
+                    break;
+                }
+                let Ok(name) = entry.file_name().to_str() else {
+                    continue;
+                };
+                if validate_single_child_segment(name).is_err() {
+                    continue;
+                }
+                let Ok(st) = statat(&self.fd, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) else {
+                    continue;
+                };
+                let kind = match FileType::from_raw_mode(st.st_mode) {
+                    FileType::Directory => DirEntryKind::Directory,
+                    FileType::RegularFile => DirEntryKind::RegularFile,
+                    FileType::Symlink => DirEntryKind::Symlink,
+                    _ => DirEntryKind::Other,
+                };
+                let size_bytes = u64::try_from(st.st_size).unwrap_or(0);
+                let mtime_nanos = unix_stat_mtime_nanos(&st);
+                out.push(DirChildStat {
+                    name: name.to_string(),
+                    kind,
+                    size_bytes,
+                    mtime_nanos,
+                });
+            }
+            out.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok((out, truncated))
+        }
+        #[cfg(not(unix))]
+        {
+            use std::time::UNIX_EPOCH;
+
+            let mut out = Vec::new();
+            let mut truncated = false;
+            for entry_res in fs::read_dir(&self.path)? {
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                if out.len() >= max_entries {
+                    truncated = true;
+                    break;
+                }
+                let os_name = entry.file_name();
+                let Some(name) = os_name.to_str() else {
+                    continue;
+                };
+                if validate_single_child_segment(name).is_err() {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                    continue;
+                };
+                let kind = if meta.file_type().is_symlink() {
+                    DirEntryKind::Symlink
+                } else if meta.file_type().is_dir() {
+                    DirEntryKind::Directory
+                } else if meta.file_type().is_file() {
+                    DirEntryKind::RegularFile
+                } else {
+                    DirEntryKind::Other
+                };
+                let mtime_nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                out.push(DirChildStat {
+                    name: name.to_string(),
+                    kind,
+                    size_bytes: meta.len(),
+                    mtime_nanos,
+                });
+            }
+            out.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok((out, truncated))
+        }
+    }
+
+    pub fn traverse_and_open_regular_file_no_follow<F>(
+        &self,
+        segments: &[&str],
+        mut on_intermediate_dir: F,
+    ) -> Result<(File, fs::Metadata), SkillBundleError>
+    where
+        F: FnMut(&str, &PinnedDirHandle) -> Result<(), SkillBundleError>,
+    {
+        if segments.is_empty() {
+            return Err(SkillBundleError::rejected(
+                "path_escape",
+                "Empty relative path segments",
+            ));
+        }
+        let mut current = self.try_clone_cloexec()?;
+        for &seg in &segments[..segments.len() - 1] {
+            let next = current.open_child_dir_no_follow(seg)?;
+            on_intermediate_dir(seg, &next)?;
+            current = next;
+        }
+        let leaf = segments[segments.len() - 1];
+        current.open_child_regular_file_no_follow(leaf)
+    }
+}
+
+pub fn dir_identity_for_existing_path(path: &Path) -> Option<DirIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let meta = fs::metadata(path).ok()?;
+        if !meta.file_type().is_dir() {
+            return None;
+        }
+        Some(DirIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
+    use std::fs;
+    use std::io::Read;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use rustix::io::{FdFlags, fcntl_getfd};
 
-    use super::{dup_dir_fd_cloexec, open_dir_fd_no_follow};
+    use super::{
+        DirEntryKind, PinnedDirHandle, dir_identity_for_existing_path, dup_dir_fd_cloexec,
+        open_dir_fd_no_follow,
+    };
+
+    fn fresh_temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "af-pinned-dir-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
 
     #[test]
     fn dup_dir_fd_cloexec_preserves_fd_cloexec_flag() {
@@ -938,5 +1302,102 @@ mod tests {
                 .expect("getfd duped")
                 .contains(FdFlags::CLOEXEC)
         );
+    }
+
+    #[test]
+    fn pinned_dir_handle_rejects_symlinks_fifo_and_intermediate_dir_swap() {
+        let base = fresh_temp_dir("toctou");
+        let root_dir = base.join("root");
+        let outside_dir = base.join("outside");
+        fs::create_dir_all(root_dir.join("sub/nested")).expect("nested");
+        fs::create_dir_all(outside_dir.join("nested")).expect("outside nested");
+        fs::write(root_dir.join("sub/nested/ok.txt"), b"IN_TREE_OK").expect("write ok");
+        fs::write(outside_dir.join("nested/ok.txt"), b"OUTSIDE_SECRET").expect("write secret");
+        symlink(
+            outside_dir.join("nested/ok.txt"),
+            root_dir.join("sub/link.txt"),
+        )
+        .expect("file symlink");
+        symlink(&outside_dir, root_dir.join("linked_dir")).expect("dir symlink");
+
+        let fifo_path = root_dir.join("pipe.fifo");
+        assert!(create_test_fifo(&fifo_path), "expected fifo test fixture");
+
+        let (root_handle, _canon) =
+            PinnedDirHandle::open_trusted_root(&root_dir).expect("open root");
+        assert_eq!(
+            Some(root_handle.identity().expect("root id")),
+            dir_identity_for_existing_path(&root_dir)
+        );
+
+        let (entries, truncated) = root_handle
+            .read_dir_entries_no_follow(100)
+            .expect("list root");
+        assert!(!truncated);
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.name == "linked_dir" && e.kind == DirEntryKind::Symlink)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.name == "pipe.fifo" && e.kind == DirEntryKind::Other)
+        );
+
+        let (mut ok_file, _) = root_handle
+            .traverse_and_open_regular_file_no_follow(&["sub", "nested", "ok.txt"], |_, _| Ok(()))
+            .expect("normal nested file must open");
+        let mut ok_buf = String::new();
+        ok_file.read_to_string(&mut ok_buf).expect("read ok");
+        assert_eq!(ok_buf, "IN_TREE_OK");
+
+        let file_sym_err = root_handle
+            .traverse_and_open_regular_file_no_follow(&["sub", "link.txt"], |_, _| Ok(()))
+            .expect_err("final symlink must fail");
+        assert_eq!(file_sym_err.code(), "symlink_rejected");
+
+        let dir_sym_err = root_handle
+            .traverse_and_open_regular_file_no_follow(
+                &["linked_dir", "nested", "ok.txt"],
+                |_, _| Ok(()),
+            )
+            .expect_err("intermediate dir symlink must fail");
+        assert_eq!(dir_sym_err.code(), "symlink_rejected");
+
+        let fifo_err = root_handle
+            .traverse_and_open_regular_file_no_follow(&["pipe.fifo"], |_, _| Ok(()))
+            .expect_err("fifo must fail without blocking");
+        assert_eq!(fifo_err.code(), "non_regular_file");
+
+        let swapped_backup = base.join("sub-original");
+        let (mut pinned_after_swap, _) = root_handle
+            .traverse_and_open_regular_file_no_follow(&["sub", "nested", "ok.txt"], |seg, _| {
+                if seg == "sub" {
+                    fs::rename(root_dir.join("sub"), &swapped_backup).expect("rename sub");
+                    symlink(&outside_dir, root_dir.join("sub")).expect("swap sub to symlink");
+                }
+                Ok(())
+            })
+            .expect("already-pinned fd must remain on original in-tree dir");
+        let mut pinned_buf = String::new();
+        pinned_after_swap
+            .read_to_string(&mut pinned_buf)
+            .expect("read pinned");
+        assert_eq!(pinned_buf, "IN_TREE_OK");
+
+        let post_swap_err = root_handle
+            .traverse_and_open_regular_file_no_follow(&["sub", "nested", "ok.txt"], |_, _| Ok(()))
+            .expect_err("subsequent open after swap must reject symlink");
+        assert_eq!(post_swap_err.code(), "symlink_rejected");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn create_test_fifo(path: &Path) -> bool {
+        std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .is_ok_and(|s| s.success())
     }
 }

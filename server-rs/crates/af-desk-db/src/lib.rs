@@ -8,6 +8,7 @@ pub mod bot_dashboard;
 pub mod bot_genui;
 pub mod bot_home_skills;
 pub mod bot_policy;
+pub mod bot_result_checklists;
 pub mod bot_skill_health;
 pub mod bot_skills_tone;
 pub mod bot_templates;
@@ -68,6 +69,12 @@ pub use af_delegations::{
 };
 pub use bot_approvals::{
     AttachPendingApprovalMetaInput, BotApprovalCardsResult, DenyBotApprovalInput,
+};
+pub use bot_result_checklists::{
+    BotResultChecklistItemRecord, BotResultChecklistResponse,
+    ERR_CHECKLIST_APPROVAL_BLOCK_CONFLICT, ERR_CHECKLIST_CONVERSATION_MISMATCH,
+    ERR_INVALID_CHECKLIST_INPUT, MAX_CHECKLIST_ID_LEN, MAX_CHECKLIST_ITEMS_PER_BLOCK,
+    UpsertBotResultChecklistItemInput, is_valid_checklist_id,
 };
 pub use bot_skill_health::{
     BOT_SKILL_HEALTH_SCHEMA_VERSION, BotHealthEntry, BotHealthStatus, BotSkillHealthSummary,

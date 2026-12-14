@@ -85,6 +85,9 @@ define_capability_ids!(
     AfUnverifiedStartModels => "af.unverified_start_models",
     ProvidersCliUpdate => "providers.cli_update",
     SessionsStarterIssues => "sessions.starter_issues",
+    ProjectsMaterials => "projects.materials",
+    SessionsMaterialRefGuard => "sessions.material_ref_guard",
+    BotsResultChecklists => "bots.result_checklists",
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

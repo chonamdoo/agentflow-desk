@@ -1429,6 +1429,13 @@ impl RunningServer {
         self.state.provider_update.set_timeout_override(timeout);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_test_material_ref_guard_disabled(&self, disabled: bool) {
+        self.state
+            .batch2_state
+            .set_test_material_ref_guard_disabled(disabled);
+    }
+
     /// Returns the number of currently active turns tracked by the server.
     pub fn active_turn_count(&self) -> usize {
         self.state

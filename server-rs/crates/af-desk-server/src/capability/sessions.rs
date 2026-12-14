@@ -42,4 +42,17 @@ pub(super) const ROWS: &[Row] = &[
         ],
         state: available,
     },
+    Row {
+        capability: Capability::ProjectsMaterials,
+        routes: &[
+            route(Verb::Get, "/api/projects/*/materials"),
+            route(Verb::Get, "/api/projects/*/materials/**"),
+        ],
+        state: available,
+    },
+    Row {
+        capability: Capability::SessionsMaterialRefGuard,
+        routes: &[],
+        state: available,
+    },
 ];

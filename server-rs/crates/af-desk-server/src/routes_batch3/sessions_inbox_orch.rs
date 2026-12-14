@@ -1018,6 +1018,19 @@ async fn handle_home_project_request(
             "targetProjectId or projectName is required",
         );
     }
+    let guard_ctx = ctx.as_material_guard();
+    if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
+        &guard_ctx,
+        &body,
+        crate::project_materials::MaterialSendTarget::HomeProjectRequest {
+            target_project_id: target_project_id.as_deref(),
+            project_name: project_name.as_deref(),
+        },
+    )
+    .await
+    {
+        return *resp;
+    }
     let target_epoch = body_str(&body, "targetEpoch").map(str::to_string);
     let home_message_id = body_str(&body, "homeMessageId").map_or_else(new_uuid, str::to_string);
     let request_id = body_str(&body, "requestId").map_or_else(new_uuid, str::to_string);
@@ -1410,6 +1423,21 @@ pub async fn handle(
         };
         if let Err(att_err) = validate_chat_attachments(&body) {
             return Some(ctx.err(att_err.status, att_err.code, &att_err.message));
+        }
+        let guard_ctx = ctx.as_material_guard();
+        let target_project_id = body
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
+            &guard_ctx,
+            &body,
+            crate::project_materials::MaterialSendTarget::SessionCreate { target_project_id },
+        )
+        .await
+        {
+            return Some(*resp);
         }
         if body
             .get("id")
@@ -2186,6 +2214,26 @@ pub async fn handle(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
+                if action == "messages" {
+                    let guard_ctx = ctx.as_material_guard();
+                    let body_project_id = body
+                        .get("projectId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
+                        &guard_ctx,
+                        &body,
+                        crate::project_materials::MaterialSendTarget::SessionMessage {
+                            session_id: &sid,
+                            body_project_id,
+                        },
+                    )
+                    .await
+                    {
+                        return Some(*resp);
+                    }
+                }
                 return Some(
                     match dispatch_session_turn_action(
                         ctx,
