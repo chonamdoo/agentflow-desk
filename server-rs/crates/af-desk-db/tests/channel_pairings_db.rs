@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use af_desk_db::channel_tickets::RecordSignedWebhookDeliveryInput;
 use af_desk_db::rusqlite::Connection;
 use af_desk_db::write::sha256_lower_hex;
 use af_desk_db::{
@@ -317,51 +318,51 @@ fn revoking_pairing_revokes_pending_tickets_and_webhook_dedup_persists_across_re
         let env_1_ts2 = sha256_lower_hex(b"1700000002.{\"id\":\"evt-1\"}");
         let env_2 = sha256_lower_hex(b"1700000003.{\"id\":\"evt-2\"}");
         assert!(
-            db.record_signed_webhook_delivery(
-                "slack",
-                "slack-conn-1",
-                &env_1,
-                &body_1_digest,
-                Some("deliv-persist-1"),
-                Some("id:str:evt-1"),
-                660_000,
-            )
+            db.record_signed_webhook_delivery(RecordSignedWebhookDeliveryInput {
+                provider: "slack",
+                connector_id: "slack-conn-1",
+                envelope_digest: &env_1,
+                body_digest: &body_1_digest,
+                explicit_delivery_id: Some("deliv-persist-1"),
+                body_event_id: Some("id:str:evt-1"),
+                ttl_ms: 660_000,
+            })
             .expect("first delivery")
         );
         assert!(
-            !db.record_signed_webhook_delivery(
-                "slack",
-                "slack-conn-1",
-                &env_1,
-                &body_1_digest,
-                None,
-                Some("id:str:evt-1"),
-                660_000,
-            )
+            !db.record_signed_webhook_delivery(RecordSignedWebhookDeliveryInput {
+                provider: "slack",
+                connector_id: "slack-conn-1",
+                envelope_digest: &env_1,
+                body_digest: &body_1_digest,
+                explicit_delivery_id: None,
+                body_event_id: Some("id:str:evt-1"),
+                ttl_ms: 660_000,
+            })
             .expect("same envelope without delivery-id header must dedup")
         );
         assert!(
-            !db.record_signed_webhook_delivery(
-                "slack",
-                "slack-conn-1",
-                &env_1_ts2,
-                &body_1_digest,
-                Some("deliv-persist-1"),
-                Some("id:str:evt-1"),
-                660_000,
-            )
+            !db.record_signed_webhook_delivery(RecordSignedWebhookDeliveryInput {
+                provider: "slack",
+                connector_id: "slack-conn-1",
+                envelope_digest: &env_1_ts2,
+                body_digest: &body_1_digest,
+                explicit_delivery_id: Some("deliv-persist-1"),
+                body_event_id: Some("id:str:evt-1"),
+                ttl_ms: 660_000,
+            })
             .expect("same delivery-id with new timestamp must dedup")
         );
         assert!(
-            db.record_signed_webhook_delivery(
-                "slack",
-                "slack-conn-1",
-                &env_2,
-                &body_2_digest,
-                None,
-                Some("id:str:evt-2"),
-                660_000,
-            )
+            db.record_signed_webhook_delivery(RecordSignedWebhookDeliveryInput {
+                provider: "slack",
+                connector_id: "slack-conn-1",
+                envelope_digest: &env_2,
+                body_digest: &body_2_digest,
+                explicit_delivery_id: None,
+                body_event_id: Some("id:str:evt-2"),
+                ttl_ms: 660_000,
+            })
             .expect("distinct event must be accepted")
         );
 
@@ -372,27 +373,27 @@ fn revoking_pairing_revokes_pending_tickets_and_webhook_dedup_persists_across_re
         let open_env = sha256_lower_hex(b"1700000010.{\"id\":\"ent-42\",\"action\":\"opened\"}");
         let close_env = sha256_lower_hex(b"1700000011.{\"id\":\"ent-42\",\"action\":\"closed\"}");
         assert!(
-            db.record_signed_webhook_delivery(
-                "slack",
-                "slack-conn-1",
-                &open_env,
-                &open_digest,
-                Some("deliv-shared-open"),
-                Some("id:str:ent-42"),
-                660_000,
-            )
+            db.record_signed_webhook_delivery(RecordSignedWebhookDeliveryInput {
+                provider: "slack",
+                connector_id: "slack-conn-1",
+                envelope_digest: &open_env,
+                body_digest: &open_digest,
+                explicit_delivery_id: Some("deliv-shared-open"),
+                body_event_id: Some("id:str:ent-42"),
+                ttl_ms: 660_000,
+            })
             .expect("first shared-id event with explicit delivery header")
         );
         assert!(
-            db.record_signed_webhook_delivery(
-                "slack",
-                "slack-conn-1",
-                &close_env,
-                &close_digest,
-                Some("deliv-shared-close"),
-                Some("id:str:ent-42"),
-                660_000,
-            )
+            db.record_signed_webhook_delivery(RecordSignedWebhookDeliveryInput {
+                provider: "slack",
+                connector_id: "slack-conn-1",
+                envelope_digest: &close_env,
+                body_digest: &close_digest,
+                explicit_delivery_id: Some("deliv-shared-close"),
+                body_event_id: Some("id:str:ent-42"),
+                ttl_ms: 660_000,
+            })
             .expect("second distinct shared-id event with different explicit delivery header must not be dropped")
         );
 
@@ -415,15 +416,15 @@ fn revoking_pairing_revokes_pending_tickets_and_webhook_dedup_persists_across_re
                 sha256_lower_hex(format!("{ts}.{}", String::from_utf8_lossy(payload)).as_bytes());
             let bdig = sha256_lower_hex(payload);
             assert!(
-                db.record_signed_webhook_delivery(
-                    "slack",
-                    "slack-conn-1",
-                    &env,
-                    &bdig,
-                    None,
-                    Some(body_id),
-                    660_000,
-                )
+                db.record_signed_webhook_delivery(RecordSignedWebhookDeliveryInput {
+                    provider: "slack",
+                    connector_id: "slack-conn-1",
+                    envelope_digest: &env,
+                    body_digest: &bdig,
+                    explicit_delivery_id: None,
+                    body_event_id: Some(body_id),
+                    ttl_ms: 660_000,
+                })
                 .expect("typed/namespaced body id must not collide"),
                 "collision for {body_id}"
             );
@@ -438,27 +439,27 @@ fn revoking_pairing_revokes_pending_tickets_and_webhook_dedup_persists_across_re
     let body_1_reopen = sha256_lower_hex(br#"{"id":"evt-1"}"#);
     let env_1_reopen = sha256_lower_hex(b"1700000001.{\"id\":\"evt-1\"}");
     assert!(
-        !db.record_signed_webhook_delivery(
-            "slack",
-            "slack-conn-1",
-            &env_1_reopen,
-            &body_1_reopen,
-            Some("deliv-persist-1"),
-            Some("id:str:evt-1"),
-            660_000,
-        )
+        !db.record_signed_webhook_delivery(RecordSignedWebhookDeliveryInput {
+            provider: "slack",
+            connector_id: "slack-conn-1",
+            envelope_digest: &env_1_reopen,
+            body_digest: &body_1_reopen,
+            explicit_delivery_id: Some("deliv-persist-1"),
+            body_event_id: Some("id:str:evt-1"),
+            ttl_ms: 660_000,
+        })
         .expect("duplicate persists across reopen")
     );
     assert!(
-        !db.record_signed_webhook_delivery(
-            "slack",
-            "slack-conn-1",
-            &env_1_reopen,
-            &body_1_reopen,
-            None,
-            Some("id:str:evt-1"),
-            660_000,
-        )
+        !db.record_signed_webhook_delivery(RecordSignedWebhookDeliveryInput {
+            provider: "slack",
+            connector_id: "slack-conn-1",
+            envelope_digest: &env_1_reopen,
+            body_digest: &body_1_reopen,
+            explicit_delivery_id: None,
+            body_event_id: Some("id:str:evt-1"),
+            ttl_ms: 660_000,
+        })
         .expect("headerless duplicate persists across reopen")
     );
     for tid in [&ticket_by_rec, &ticket_by_pid] {

@@ -46,7 +46,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         case .connectors: "설치 목록 · 커넥터 상태"
         case .flow: "예약 · QA · 실행 상태 · 사고 내역"
         case .usage: "구독 한도 · 비용 · 예산 알림"
-        case .device: "기기 연결 · 페어링 · 연결 해제"
+        case .device: "기기 연결 · 페어링 · 앱 업데이트"
         case .diagnostics: "전송 경로 · 결과 코드 · 화면 구성 요소"
         case .about: "앱 버전"
         }
@@ -215,7 +215,19 @@ struct PreferenceControls: View {
         case .flow:
             Button("예약 작업") { router.push(.schedules) }
         case .device:
-            Text("앱 업데이트는 이 기기에 설치한 배포 경로에서 확인하세요.").font(.footnote)
+            let installed = InstalledAppIdentity.current()
+            Button {
+                router.push(.appUpdates)
+            } label: {
+                NavRowLabel(
+                    title: "앱 업데이트",
+                    subtitle: "현재 v\(installed.version) · \(installed.channel.displayName) 안내"
+                )
+                .agentFlowCard()
+            }
+            .buttonStyle(TactileCardButtonStyle())
+            .accessibilityIdentifier("settings-device-app-updates")
+            Text("앱 업데이트는 이 기기에 설치한 배포 경로(\(installed.channel.displayName))에서 확인하세요.").font(.footnote)
         case .diagnostics, .usage, .connectors, .about:
             EmptyView()
         }

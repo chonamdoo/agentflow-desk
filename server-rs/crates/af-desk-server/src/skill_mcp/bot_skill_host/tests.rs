@@ -1,0 +1,315 @@
+use super::*;
+
+fn pin() -> Pin {
+    Pin {
+        name: "write-for-work".into(),
+        size: 4,
+        digest: sha256_lower_hex(b"test"),
+    }
+}
+
+fn replay(replies: Vec<Value>) -> Client<Vec<u8>, std::io::Cursor<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    for (i, mut reply) in replies.into_iter().enumerate() {
+        reply["id"] = json!(i + 1);
+        reply["jsonrpc"] = json!("2.0");
+        bytes.extend(serde_json::to_vec(&reply).unwrap());
+        bytes.push(b'\n');
+    }
+    Client {
+        input: Vec::new(),
+        output: BufReader::new(std::io::Cursor::new(bytes)),
+        id: 0,
+        modern: true,
+    }
+}
+
+#[tokio::test]
+async fn reads_verified_body_only_after_discovery_and_selection() {
+    let uri = "skill://run/write-for-work/SKILL.md";
+    let entry = json!({"uri":uri,"frontmatter":{"name":pin().name},"resources":[{"uri":uri,"size":4,"digest":format!("sha256:{}",pin().digest)}]});
+    for (body, expected) in [("test", Some("test")), ("fake", None), ("test!", None)] {
+        let mut client = replay(vec![
+            json!({"result":{"resultType":"complete","supportedVersions":[BETA_PROTOCOL_VERSION],"capabilities":{"resources":{},"extensions":{SKILLS_EXTENSION_KEY:{}}}}}),
+            json!({"result":{"resultType":"complete","skills":[],"nextCursor":"next"}}),
+            json!({"result":{"resultType":"complete","skills":[entry]}}),
+            json!({"result":{"resultType":"complete","skill":entry}}),
+            json!({"result":{"resultType":"complete","contents":[{"uri":uri,"text":body}]}}),
+        ]);
+        let native = client.discover().await.unwrap();
+        assert!(native);
+        assert_eq!(client.id, 1);
+        assert_eq!(client.read_skill(&pin(), native).await.as_deref(), expected);
+        let calls = String::from_utf8(client.input)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(calls[2]["params"]["cursor"], "next");
+        assert_eq!(calls[3]["method"], "skills/get");
+        assert_eq!(calls[4]["method"], "resources/read");
+        assert_eq!(calls[4]["params"]["uri"], uri);
+    }
+}
+
+#[tokio::test]
+async fn tool_fallback_requires_discovery_and_verified_body() {
+    for (body, expected) in [("test", Some("test")), ("fake", None)] {
+        let mut client = replay(vec![
+            json!({"error":{"code":-32601}}),
+            json!({"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}}),
+            json!({"result":{"tools":[{"name":"skills_get"}]}}),
+            json!({"result":{"content":[{"type":"text","text":body}]}}),
+        ]);
+        let native = client.discover().await.unwrap();
+        assert!(!native);
+        assert_eq!(client.read_skill(&pin(), native).await.as_deref(), expected);
+        let calls = String::from_utf8(client.input).unwrap();
+        assert!(calls.contains("notifications/initialized"));
+        assert!(calls.contains("tools/call"));
+    }
+    let mut client = replay(vec![json!({"error":{"code":-32603}})]);
+    assert!(client.discover().await.is_none());
+    assert_eq!(client.id, 1);
+}
+
+fn requested(text: &str, name: &str) -> bool {
+    let pins = [Pin {
+        name: name.into(),
+        ..pin()
+    }];
+    !selected_pins(text, &pins, &[name.into()]).is_empty()
+}
+
+#[test]
+fn explicit_pins_take_priority_over_topic_matches() {
+    let pins = [
+        pin(),
+        Pin {
+            name: "tdd".into(),
+            ..pin()
+        },
+    ];
+    let names = ["write-for-work".into(), "tdd".into()];
+    let query = "tdd 스킬 적용해 줘. 보고서 초안 검토";
+    let found = selected_pins(query, &pins, &names);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name, "tdd");
+    assert!(selected_pins(query, &pins, &names[..1]).is_empty());
+    assert!(selected_pins("/skill unknown 보고서 초안 검토", &pins, &names).is_empty());
+}
+
+#[test]
+fn writing_requests_load_only_matching_skills() {
+    for (query, expected) in [
+        ("안녕", [false, false]),
+        ("업무 메일을 다듬어 줘", [true, false]),
+        ("테이블 칼럼을 바꿔 줘", [false, false]),
+        ("메일 서버 설정 검토", [false, false]),
+        ("에세이 원고 퇴고", [false, true]),
+        ("보고서와 소설을 다듬어 줘", [true, true]),
+        ("write-for-work 버전이 뭐야?", [false, false]),
+        ("edit-manuscript 적용해 줘", [false, true]),
+    ] {
+        assert_eq!(
+            ["write-for-work", "edit-manuscript"].map(|name| requested(query, name)),
+            expected,
+            "{query}"
+        );
+    }
+    assert!(opted_out("스킬 없이 메일 초안 써 줘", &[]));
+    assert!(opted_out("Draft an email without skills", &[]));
+    assert!(requested("/skill example", "example"));
+    assert!(!requested("/skill example other", "other"));
+    assert!(!requested(
+        &selection_query("설명해 줘\n> 에세이 원고 퇴고\n[Room Turn Budget]\n메일 작성"),
+        "edit-manuscript"
+    ));
+    assert!(!opted_out(&selection_query("메일 작성\n> 스킬 없이"), &[]));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sandbox_reads_only_its_own_catalog() {
+    use super::super::{MaterializedSkillInput, materialize_manifest_session};
+    use crate::providers::{SkillTransport, agy_sandbox_profile::*};
+    use std::fs;
+    let leader = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&leader).unwrap();
+    let session = || {
+        materialize_manifest_session(
+            &leader,
+            std::path::Path::new("/bin/cat"),
+            SkillTransport::SandboxedStdio,
+            &[MaterializedSkillInput {
+                reviewed: true,
+                name: "write-for-work".into(),
+                description: "sample".into(),
+                mandatory: false,
+                skill_md_bytes: b"test".to_vec(),
+                companion_files: vec![],
+            }],
+            String::new(),
+        )
+        .unwrap()
+    };
+    let own = session();
+    let other = session();
+    let inputs = AgyPmSandboxTurnInputs {
+        skill_mcp_args: own.attachment.args.clone(),
+        ..Default::default()
+    };
+    let policy = collect_default_read_policy_for(
+        &leader,
+        Some(&inputs),
+        None,
+        &[("HOME".into(), leader.display().to_string())],
+        None,
+        false,
+    )
+    .unwrap();
+    let profile = build_seatbelt_profile(&AgyPmSandboxConfig {
+        leader_tmp_dir: leader.clone(),
+        workspace_root: None,
+        denied_read_paths: policy.denied_read_paths,
+        allowed_read_subpaths: policy.allowed_read_subpaths,
+        denied_loopback_ports: vec![],
+        network_policy: AgyPmNetworkPolicy::StrictLoopbackOnly {
+            allowed_loopback_ports: vec![],
+        },
+    })
+    .unwrap();
+    let probe = |binary: &str, path: &std::path::Path| {
+        std::process::Command::new(MACOS_SANDBOX_EXEC_BIN)
+            .args(["-p", &profile, binary])
+            .arg(path)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(probe("/bin/cat", &own.manifest_path));
+    assert!(probe("/bin/ls", own.temp_dir.parent().unwrap()));
+    assert!(!probe("/bin/cat", &other.manifest_path));
+    let link = own.temp_dir.join("escape");
+    std::os::unix::fs::symlink(&other.manifest_path, &link).unwrap();
+    assert!(!probe("/bin/cat", &link));
+    fs::remove_dir_all(leader).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_host_load_does_not_drop_native_catalog_or_record_a_success() {
+    use super::super::{MaterializedSkillInput, materialize_manifest_session};
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let prompt = "메일 초안";
+    for (transport, native) in [(SkillTransport::Stdio, true), (SkillTransport::Host, false)] {
+        let active = materialize_manifest_session(
+            &root,
+            std::path::Path::new("/usr/bin/false"),
+            transport,
+            &[MaterializedSkillInput {
+                reviewed: true,
+                name: "write-for-work".into(),
+                description: "sample".into(),
+                mandatory: false,
+                skill_md_bytes: b"NEVER_INJECT".to_vec(),
+                companion_files: vec![],
+            }],
+            "catalog".into(),
+        )
+        .unwrap();
+        let mut ctx = BotSkillContext {
+            prompt: prompt.into(),
+            ..Default::default()
+        };
+        ctx.attach(active, BotTurnContext::Direct, prompt).await;
+        assert_eq!(ctx.attachment().is_some(), native);
+        assert!(ctx.events.is_empty());
+        assert!(ctx.prompt.contains("could not verify"));
+        assert!(!ctx.prompt.contains("NEVER_INJECT"));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn every_active_release_is_addressable_without_matching_a_neighbor() {
+    let active = af_skill_bundle::registry::reviewed_releases()
+        .unwrap()
+        .iter()
+        .filter(|item| !item.release.revoked && !item.release.purged)
+        .map(|item| item.id.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(!active.is_empty());
+    let pins = active
+        .iter()
+        .map(|name| Pin {
+            name: (*name).into(),
+            ..pin()
+        })
+        .collect::<Vec<_>>();
+    let reviewed = pins.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    for &name in &active {
+        for input in [
+            format!("/skill {name}"),
+            format!("{name} 스킬을 적용해 줘"),
+            format!("Use the {name} skill"),
+        ] {
+            let query = selection_query(&input);
+            let found = selected_pins(&query, &pins, &reviewed)
+                .into_iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(found, [name], "{input}");
+        }
+        assert!(selected_pins(&format!("{name} 버전이 뭐야?"), &pins, &reviewed).is_empty());
+    }
+}
+
+#[test]
+fn explicit_decline_is_not_overridden_by_topic_words() {
+    for query in [
+        "Do not use write-for-work. Draft an email.",
+        "Never load the write-for-work skill",
+        "write-for-work는 사용하지 말고 메일 초안을 써 줘",
+        "without using `write-for-work`",
+    ] {
+        assert!(declines_named_skill(
+            &selection_query(query),
+            "write-for-work"
+        ));
+    }
+    assert!(!declines_named_skill("do not use qa-summary", "qa"));
+    assert!(!declines_named_skill(
+        "use write-for-work",
+        "write-for-work"
+    ));
+}
+
+#[test]
+fn explicit_request_requires_intent_and_a_complete_name() {
+    for query in [
+        "tdd 스킬 적용해 줘",
+        "tdd 스킬 사용해 줘",
+        "tdd를 적용해 줘",
+        "apply tdd",
+    ] {
+        assert!(requested(query, "tdd"), "{query}");
+    }
+    for query in [
+        "tdd 스킬 적용 방법 알려줘",
+        "tdd-helper 사용해 줘",
+        "tdd 스킬 사용하지 마",
+        "never use tdd",
+        "how to use tdd",
+        "how do i use tdd",
+        "tdd 스킬 사용해도 돼?",
+        "tdd 스킬 불러오지 마",
+        "do not use tdd",
+        "tdd와 관련된 사용법을 알려줘",
+        "tdd 버전 확인 후 qa 스킬 적용해 줘",
+    ] {
+        assert!(!requested(query, "tdd"), "{query}");
+    }
+    assert!(!requested("qa-summary 스킬 적용해 줘", "qa"));
+}

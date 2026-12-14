@@ -1,6 +1,6 @@
 import type { AfPr, AfRun } from "@codeden/contracts";
-import { ShieldCheck, X } from "lucide-react";
-import { useState } from "react";
+import { AlertTriangle, RotateCcw, ShieldCheck, WifiOff, X } from "lucide-react";
+import { type RefObject, useState } from "react";
 import type { QaSessionScope } from "@/components/qa/qa-helpers";
 import { TaskQaTab } from "@/components/qa/task-qa-tab";
 import { Button } from "@/components/ui/button";
@@ -13,16 +13,30 @@ type AfRunPanelTab = "overview" | "qa";
 export function AfRunPanel({
   run,
   projectId,
+  title,
   prs,
   sessionScope,
   initialTab = "overview",
+  disconnected = false,
+  readOnly = false,
+  retrying = false,
+  retryError = null,
+  onRetry,
+  closeButtonRef,
   onClose,
 }: {
   run: AfRun | null | undefined;
   projectId?: string;
+  title?: string | null;
   prs?: readonly AfPr[];
   sessionScope?: QaSessionScope | null;
   initialTab?: AfRunPanelTab;
+  disconnected?: boolean;
+  readOnly?: boolean;
+  retrying?: boolean;
+  retryError?: string | null;
+  onRetry?: () => void;
+  closeButtonRef?: RefObject<HTMLButtonElement | null>;
   onClose: () => void;
 }) {
   const [activeTab, setActiveTab] = useState<AfRunPanelTab>(initialTab);
@@ -40,8 +54,8 @@ export function AfRunPanel({
 
   return (
     <div data-testid="af-run-panel" className="authority space-y-4 p-4">
-      <div className="flex items-center justify-between border-b border-[var(--line)] pb-3">
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="flex items-start justify-between gap-2 border-b border-[var(--line)] pb-3">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
           <span className="ah mb-0">
             <ShieldCheck className="size-3.5 text-[var(--fg3)]" />
             권위 실행 사실
@@ -60,10 +74,88 @@ export function AfRunPanel({
             <span className="chip t-3xs py-0.5 font-mono">desired: {run.desired}</span>
           )}
         </div>
-        <Button size="icon" variant="ghost" className="size-7" onClick={onClose}>
-          <X className="size-4" />
-        </Button>
+        <div className="flex shrink-0 items-center gap-1">
+          {onRetry && (
+            <Button
+              size="icon"
+              variant="ghost"
+              disabled={retrying}
+              aria-label="상세 다시 조회"
+              data-testid="af-run-detail-refresh"
+              className="min-h-11 min-w-11 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ember)] md:size-8 md:min-h-8 md:min-w-8"
+              onClick={onRetry}
+            >
+              <RotateCcw className={cn("size-3.5", retrying && "animate-spin")} />
+            </Button>
+          )}
+          <Button
+            ref={closeButtonRef}
+            size="icon"
+            variant="ghost"
+            aria-label="상세 닫기"
+            data-testid="af-run-panel-close"
+            className="min-h-11 min-w-11 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ember)] md:size-8 md:min-h-8"
+            onClick={onClose}
+          >
+            <X className="size-4" />
+          </Button>
+        </div>
       </div>
+
+      {title && (
+        <h2
+          data-testid="af-run-panel-title"
+          className="text-sm font-semibold leading-snug text-[var(--fg)] [overflow-wrap:anywhere]"
+        >
+          {title}
+        </h2>
+      )}
+
+      {disconnected ? (
+        <div
+          role="status"
+          data-testid="af-run-detail-offline"
+          className="flex items-start gap-2 rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--needs)_36%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,var(--s1))] px-[var(--s3u)] py-2 text-xs text-[var(--needs)]"
+        >
+          <WifiOff className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+          <span>오프라인 상태입니다. 연결이 복구되면 상세 정보만 다시 조회할 수 있습니다.</span>
+        </div>
+      ) : readOnly ? (
+        <div
+          role="status"
+          data-testid="af-run-detail-readonly"
+          className="rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--sunk)] px-[var(--s3u)] py-2 text-xs text-[var(--fg2)]"
+        >
+          읽기 전용 모드입니다. 상세 조회만 가능하며 상태 변경은 잠겨 있습니다.
+        </div>
+      ) : null}
+
+      {retryError && (
+        <div
+          role="alert"
+          data-testid="af-run-detail-error"
+          className="space-y-2 rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--failed)_36%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,var(--s1))] px-[var(--s3u)] py-2.5 text-xs text-[var(--failed)]"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+            <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+              상세 다시 조회에 실패했습니다. {retryError}
+            </span>
+          </div>
+          {onRetry && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={retrying}
+              data-testid="af-run-detail-retry"
+              onClick={onRetry}
+            >
+              <RotateCcw className={cn("mr-1 size-3", retrying && "animate-spin")} />
+              다시 조회
+            </Button>
+          )}
+        </div>
+      )}
 
       <div className="seg" role="tablist" aria-label="작업 상세 탭" data-testid="af-run-panel-tabs">
         {(
