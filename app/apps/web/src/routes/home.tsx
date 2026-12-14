@@ -74,6 +74,7 @@ function ProjectsStrip() {
           key={p.id}
           to="/projects/$projectId"
           params={{ projectId: p.id }}
+          data-touch-target="true"
           className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--s2,var(--secondary))] px-3 text-2xs font-medium text-foreground/85 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))] transition-colors hover:bg-[var(--s3,var(--accent))] hover:text-foreground"
         >
           <ProjectTile project={p} /> {p.name}
