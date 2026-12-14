@@ -56,6 +56,7 @@ const DEFAULT_STATE: ProjectTabNavigationState = {
 
 const navigationMemory = new Map<string, ProjectTabNavigationState>();
 const githubSubTabMemory = new Map<string, GithubSubTab>();
+const workSectionMemory = new Map<string, ProjectNavigationTab>();
 
 function tabKey(projectId: string, tab: ProjectNavigationTab): string {
   return `${projectId}::${tab}`;
@@ -121,9 +122,21 @@ export function setGithubActiveSubTab(projectId: string, subTab: GithubSubTab): 
   githubSubTabMemory.set(projectId, subTab);
 }
 
+export function getProjectWorkSection(projectId: string): ProjectNavigationTab {
+  return workSectionMemory.get(projectId) ?? "tasks";
+}
+
+export function setProjectWorkSection(projectId: string, section: ProjectNavigationTab): void {
+  workSectionMemory.set(projectId, section);
+  if (section === "issues" || section === "prs") {
+    githubSubTabMemory.set(projectId, section);
+  }
+}
+
 export function resetProjectNavigationState(): void {
   navigationMemory.clear();
   githubSubTabMemory.clear();
+  workSectionMemory.clear();
 }
 
 export function createStaleRequestGuard(): StaleRequestGuard {
@@ -302,15 +315,34 @@ export function describeSyncedScope(params: {
   totalSynced: number;
   filteredCount: number;
   hasActiveFilter: boolean;
+  locale?: "ko" | "en";
 }): {
   summary: string;
   mayBeTruncated: boolean;
 } {
-  const noun = params.kind === "issues" ? "issues" : "PRs";
   const syncedText = params.totalSynced.toLocaleString("en-US");
   const filteredText = params.filteredCount.toLocaleString("en-US");
   const mayBeTruncated = params.totalSynced >= GITHUB_SYNC_BATCH_LIMIT;
 
+  if (params.locale === "ko") {
+    const nounKo = params.kind === "issues" ? "이슈" : "PR";
+    if (params.hasActiveFilter) {
+      return {
+        summary: mayBeTruncated
+          ? `동기화된 ${nounKo} ${syncedText}건 중 ${filteredText}건 일치 (동기화당 최대 ${GITHUB_SYNC_BATCH_LIMIT}건 · 저장소 전체 건수 미확인)`
+          : `동기화된 ${nounKo} ${syncedText}건 중 ${filteredText}건 일치 (동기화 캐시 범위)`,
+        mayBeTruncated,
+      };
+    }
+    return {
+      summary: mayBeTruncated
+        ? `동기화된 ${nounKo} ${syncedText}건 (동기화당 최대 ${GITHUB_SYNC_BATCH_LIMIT}건 · 저장소 전체 건수 미확인)`
+        : `동기화된 ${nounKo} ${syncedText}건 (동기화 캐시 범위)`,
+      mayBeTruncated,
+    };
+  }
+
+  const noun = params.kind === "issues" ? "issues" : "PRs";
   if (params.hasActiveFilter) {
     return {
       summary: mayBeTruncated

@@ -614,12 +614,19 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     seedAfBoard();
     await openWorkPage(page, projectA.id);
 
+    await expect(page.getByTestId("project-work-section-tabs")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("work-section-tab-tasks")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(page.getByTestId("github-tab-issues-count")).toHaveText("100");
+    await expect(page.getByTestId("github-tab-prs-count")).toHaveText("100");
+
+    await page.getByTestId("github-tab-issues").click();
     const githubRoot = page.getByTestId("project-github");
     await expect(githubRoot).toBeVisible({ timeout: 15_000 });
     await expect(page.getByTestId("github-tab-issues")).toHaveAttribute("aria-selected", "true");
-    await expect(page.getByTestId("github-tab-issues-count")).toHaveText("100");
     await expect(page.getByTestId("github-tab-prs")).toHaveAttribute("aria-selected", "false");
-    await expect(page.getByTestId("github-tab-prs-count")).toHaveText("100");
 
     await expect(page.getByTestId("github-issue-row")).toHaveCount(50);
     await expect(page.getByTestId("github-pr-row")).toHaveCount(0);
@@ -700,6 +707,12 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await taskSearch.fill("작업 항목");
     await taskState.selectOption("WORKING");
 
+    await workScroll.evaluate((el) => {
+      el.scrollTop = 320;
+      el.dispatchEvent(new Event("scroll"));
+    });
+
+    await page.getByTestId("github-tab-issues").click();
     const ghSearch = page.getByTestId("github-search-input");
     await ghSearch.fill("Issue work item");
     await page.getByTestId("github-page-2").click();
@@ -713,11 +726,6 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await expect(ghSearch).toHaveValue("Issue work item");
     await expect(page.getByTestId("github-page-range")).toHaveText("51–98 / 98");
 
-    await workScroll.evaluate((el) => {
-      el.scrollTop = 320;
-      el.dispatchEvent(new Event("scroll"));
-    });
-
     await page
       .getByTestId("sidebar-projects")
       .getByRole("link", { name: projectB.name })
@@ -726,11 +734,12 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await page.getByTestId("project-tab-work").click();
     await expect(page.getByTestId("af-task-search-input")).toHaveValue("");
     await expect(page.getByTestId("github-tab-issues-count")).toHaveText("12");
+    await page.getByTestId("af-task-search-input").fill("203");
+    await page.getByTestId("github-tab-issues").click();
     await expect(page.getByTestId("github-scope-notice")).toHaveAttribute(
       "data-truncated",
       "false",
     );
-    await page.getByTestId("af-task-search-input").fill("203");
     await page.getByTestId("github-search-input").fill("#3005");
 
     await page
@@ -740,10 +749,12 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
       .click();
     await page.getByTestId("project-tab-work").click();
 
-    await expect(page.getByTestId("af-task-search-input")).toHaveValue("작업 항목");
-    await expect(page.getByTestId("af-task-state-filter")).toHaveValue("WORKING");
     await expect(page.getByTestId("github-search-input")).toHaveValue("Issue work item");
     await expect(page.getByTestId("github-page-range")).toHaveText("51–98 / 98");
+
+    await page.getByTestId("work-section-tab-tasks").click();
+    await expect(page.getByTestId("af-task-search-input")).toHaveValue("작업 항목");
+    await expect(page.getByTestId("af-task-state-filter")).toHaveValue("WORKING");
 
     const restoredScrollTop = await page
       .getByTestId("project-work-scroll")
@@ -839,6 +850,7 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
       }, theme);
       await expectNoHorizontalOverflow(page, `desktop 1280x800 ${theme}`);
 
+      await page.getByTestId("work-section-tab-tasks").click();
       const runBtnPadRight = await page
         .getByTestId("af-card-select-run-047")
         .evaluate((el) => Number.parseFloat(getComputedStyle(el).paddingRight));
@@ -853,6 +865,7 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
         });
       expect(Math.abs(stateSelectArrowRight - 12)).toBeLessThanOrEqual(1);
 
+      await page.getByTestId("github-tab-issues").click();
       const issueArrowPadRight = await page
         .locator('[data-testid^="issue-detail-open-"]')
         .first()
@@ -865,7 +878,7 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
         .first()
         .evaluate((el) => Number.parseFloat(getComputedStyle(el).paddingRight));
       expect(Math.abs(prRowPadRight - 12)).toBeLessThanOrEqual(1);
-      await page.getByTestId("github-tab-issues").click();
+      await page.getByTestId("work-section-tab-tasks").click();
     }
 
     await page.setViewportSize({ width: 390, height: 844 });
@@ -879,14 +892,16 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
       await page.getByTestId("af-card-title-card:047").click();
       const drawer = page.getByTestId("project-work-drawer");
       await expect(drawer).toBeVisible();
-      await expect(page.getByTestId("project-work-drawer-toggle")).toBeVisible();
+      await expect(drawer).toHaveAttribute("role", "dialog");
+      await expect(drawer).toHaveAttribute("aria-modal", "true");
+      await expect(page.getByTestId("project-work-scroll")).toHaveAttribute("inert", "");
+      const drawerBox = await drawer.boundingBox();
+      expect(drawerBox?.y ?? 999).toBeLessThanOrEqual(1);
+      expect(drawerBox?.height ?? 0).toBeGreaterThanOrEqual(843);
+      const drawerOpacity = await drawer.evaluate((el) => getComputedStyle(el).opacity);
+      expect(drawerOpacity).toBe("1");
       await expectNoHorizontalOverflow(page, `mobile 390x844 drawer ${theme}`);
 
-      await page.getByTestId("project-work-drawer-toggle").click();
-      await expect(drawer).toHaveCount(0);
-
-      await page.getByTestId("af-card-title-card:047").click();
-      await expect(drawer).toBeVisible();
       const closeBox = await page.getByTestId("af-run-panel-close").boundingBox();
       expect(closeBox?.width ?? 0).toBeGreaterThanOrEqual(43.5);
       expect(closeBox?.height ?? 0).toBeGreaterThanOrEqual(43.5);

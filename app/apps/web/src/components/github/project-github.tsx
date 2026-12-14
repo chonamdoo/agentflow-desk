@@ -82,6 +82,7 @@ import {
 } from "@/lib/project-navigation-state";
 import { useEnabledProviders, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { useLocaleStore } from "@/stores/locale";
 import { ChecksBadge, GithubUnavailable, LabelChip, ReviewDecisionBadge } from "./github-bits";
 import { IssueDetailsView } from "./issue-details";
 import { PrDetailsView } from "./pr-details";
@@ -89,13 +90,27 @@ import { CheckRemoteButton, RemoteWarningBanner } from "./remote-check";
 
 const STATES: GithubState[] = ["open", "closed", "all"];
 
-const REVIEW_FILTER_OPTIONS: Array<{ value: PrReviewFilter; label: string }> = [
+const REVIEW_FILTER_OPTIONS_EN: Array<{ value: PrReviewFilter; label: string }> = [
   { value: "all", label: "All reviews" },
   { value: "approved", label: "Approved" },
   { value: "changes_requested", label: "Changes requested" },
   { value: "review_required", label: "Review required" },
   { value: "none", label: "No review decision" },
 ];
+
+const REVIEW_FILTER_OPTIONS_KO: Array<{ value: PrReviewFilter; label: string }> = [
+  { value: "all", label: "모든 리뷰 상태" },
+  { value: "approved", label: "승인됨" },
+  { value: "changes_requested", label: "변경 요청" },
+  { value: "review_required", label: "검토 필요" },
+  { value: "none", label: "리뷰 대기" },
+];
+
+const STATE_LABELS_KO: Record<GithubState, string> = {
+  open: "열림",
+  closed: "닫힘",
+  all: "전체",
+};
 
 function findScrollContainer(node: HTMLElement | null): HTMLElement | null {
   if (!node) return null;
@@ -143,6 +158,7 @@ function PrRow({
   return (
     <li
       data-item-id={pr.id}
+      data-pr-number={pr.number}
       className={cn(
         "[box-shadow:inset_0_-1px_0_var(--line)] last:[box-shadow:none]",
         selected && "bg-[var(--s2)]/80",
@@ -155,11 +171,15 @@ function PrRow({
         data-testid="github-pr-row"
         data-github-row-trigger="true"
         data-item-id={pr.id}
+        data-pr-number={pr.number}
         className="flex min-h-11 w-full items-center gap-3 py-3 pl-4 pr-[var(--s3u)] text-left transition-colors hover:bg-[var(--s2)]/70 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--ring)]"
       >
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <PrBadge pr={pr} />
+            <span className="shrink-0 font-mono text-2xs tabular-nums text-[var(--fg3)]">
+              #{pr.number}
+            </span>
             <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-[13px] font-medium text-[var(--fg)]">
               {pr.title}
             </span>
@@ -680,12 +700,25 @@ function IssueStartDialog({
   );
 }
 
-function ProjectGithubWorkspace({ project }: { project: Project }) {
+function ProjectGithubWorkspace({
+  project,
+  controlledSubTab,
+  onSubTabChange,
+  hideSubTabs = false,
+}: {
+  project: Project;
+  controlledSubTab?: GithubSubTab;
+  onSubTabChange?: (next: GithubSubTab) => void;
+  hideSubTabs?: boolean;
+}) {
   const client = useClient();
   const queryClient = useQueryClient();
-  const [subTab, setSubTab] = useState<GithubSubTab>(() => getGithubActiveSubTab(project.id));
+  const isKo = useLocaleStore((s) => s.language) === "ko";
+  const reviewFilterOptions = isKo ? REVIEW_FILTER_OPTIONS_KO : REVIEW_FILTER_OPTIONS_EN;
+  const initialSubTab = controlledSubTab ?? getGithubActiveSubTab(project.id);
+  const [subTab, setSubTab] = useState<GithubSubTab>(initialSubTab);
   const [tabState, setTabState] = useState<GithubTabNavigationState>(() =>
-    getGithubTabState(project.id, getGithubActiveSubTab(project.id)),
+    getGithubTabState(project.id, initialSubTab),
   );
   const [openAssigneeIssue, setOpenAssigneeIssue] = useState<number | null>(null);
   const [openPrId, setOpenPrId] = useState<string | null>(null);
@@ -883,9 +916,26 @@ function ProjectGithubWorkspace({ project }: { project: Project }) {
       };
       setSubTab(nextSubTab);
       setTabState(restored);
+      onSubTabChange?.(nextSubTab);
     },
-    [persistCurrentScroll, project.id],
+    [onSubTabChange, persistCurrentScroll, project.id],
   );
+
+  if (controlledSubTab && controlledSubTab !== subTab) {
+    activeSubTabRef.current = controlledSubTab;
+    setGithubActiveSubTab(project.id, controlledSubTab);
+    const restored = getGithubTabState(project.id, controlledSubTab);
+    pendingRestoreRef.current = {
+      tab: controlledSubTab,
+      page: restored.page,
+      scrollTop: restored.scrollTop,
+      focusId: null,
+    };
+    setOpenAssigneeIssue(null);
+    setKeyboardHint("");
+    setSubTab(controlledSubTab);
+    setTabState(restored);
+  }
 
   const openIssueDetail = useCallback(
     (issue: GithubIssue) => {
@@ -965,6 +1015,7 @@ function ProjectGithubWorkspace({ project }: { project: Project }) {
     totalSynced: activeTotalSynced,
     filteredCount: activeFilteredCount,
     hasActiveFilter,
+    locale: isKo ? "ko" : "en",
   });
 
   const handleResetFilters = () => {
@@ -1021,7 +1072,11 @@ function ProjectGithubWorkspace({ project }: { project: Project }) {
       }
       const firstTrigger = getRowTriggers(listViewportRef.current)[0];
       firstTrigger?.focus();
-      setKeyboardHint("Multiple matches — use ArrowDown or ArrowUp to choose, then Enter to open.");
+      setKeyboardHint(
+        isKo
+          ? "여러 결과가 있습니다. 방향키(↓/↑)로 선택한 뒤 Enter로 여세요."
+          : "Multiple matches — use ArrowDown or ArrowUp to choose, then Enter to open.",
+      );
     }
   };
 
@@ -1050,59 +1105,72 @@ function ProjectGithubWorkspace({ project }: { project: Project }) {
       <RemoteWarningBanner project={project} />
 
       <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="seg" role="tablist" aria-label="GitHub lists" data-testid="github-subtabs">
-          <button
-            type="button"
-            role="tab"
-            data-testid="github-tab-issues"
-            aria-selected={subTab === "issues"}
-            onClick={() => handleSubTabChange("issues")}
-            className={cn(
-              "inline-flex items-center gap-1.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] max-sm:min-h-11",
-              subTab === "issues" &&
-                "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)]",
-            )}
+        {!hideSubTabs && (
+          <div
+            className="seg"
+            role="tablist"
+            aria-label={isKo ? "이슈 · PR 목록" : "GitHub lists"}
+            data-testid="github-subtabs"
           >
-            <CircleDot className="size-3.5 shrink-0" />
-            <span>Issues</span>
-            <span
-              data-testid="github-tab-issues-count"
-              className="rounded-[var(--r-xs)] bg-[var(--s1)] px-1.5 py-0.5 font-mono text-3xs tabular-nums"
+            <button
+              type="button"
+              role="tab"
+              data-testid="github-tab-issues"
+              aria-selected={subTab === "issues"}
+              onClick={() => handleSubTabChange("issues")}
+              className={cn(
+                "inline-flex items-center gap-1.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] max-sm:min-h-11",
+                subTab === "issues" &&
+                  "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)]",
+              )}
             >
-              {allIssues.length.toLocaleString("en-US")}
-            </span>
-          </button>
+              <CircleDot className="size-3.5 shrink-0" />
+              <span>{isKo ? "이슈" : "Issues"}</span>
+              <span
+                data-testid="github-tab-issues-count"
+                className="rounded-[var(--r-xs)] bg-[var(--s1)] px-1.5 py-0.5 font-mono text-3xs tabular-nums"
+              >
+                {allIssues.length.toLocaleString("en-US")}
+              </span>
+            </button>
 
-          <button
-            type="button"
-            role="tab"
-            data-testid="github-tab-prs"
-            aria-selected={subTab === "prs"}
-            onClick={() => handleSubTabChange("prs")}
-            className={cn(
-              "inline-flex items-center gap-1.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] max-sm:min-h-11",
-              subTab === "prs" &&
-                "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)]",
-            )}
-          >
-            <GitPullRequest className="size-3.5 shrink-0" />
-            <span>Pull requests</span>
-            <span
-              data-testid="github-tab-prs-count"
-              className="rounded-[var(--r-xs)] bg-[var(--s1)] px-1.5 py-0.5 font-mono text-3xs tabular-nums"
+            <button
+              type="button"
+              role="tab"
+              data-testid="github-tab-prs"
+              aria-selected={subTab === "prs"}
+              onClick={() => handleSubTabChange("prs")}
+              className={cn(
+                "inline-flex items-center gap-1.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] max-sm:min-h-11",
+                subTab === "prs" &&
+                  "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)]",
+              )}
             >
-              {allPrs.length.toLocaleString("en-US")}
-            </span>
-          </button>
-        </div>
+              <GitPullRequest className="size-3.5 shrink-0" />
+              <span>{isKo ? "PR" : "Pull requests"}</span>
+              <span
+                data-testid="github-tab-prs-count"
+                className="rounded-[var(--r-xs)] bg-[var(--s1)] px-1.5 py-0.5 font-mono text-3xs tabular-nums"
+              >
+                {allPrs.length.toLocaleString("en-US")}
+              </span>
+            </button>
+          </div>
+        )}
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className={cn("flex flex-wrap items-center gap-2", hideSubTabs && "ml-auto")}>
           <span className="font-mono text-3xs text-[var(--fg4)]">
             {syncStatus?.lastError
-              ? "Sync failed"
+              ? isKo
+                ? "동기화 실패"
+                : "Sync failed"
               : syncStatus?.lastSyncAt
-                ? `Synced ${ago(syncStatus.lastSyncAt)}`
-                : "Not synced yet"}
+                ? isKo
+                  ? `동기화 ${ago(syncStatus.lastSyncAt)}`
+                  : `Synced ${ago(syncStatus.lastSyncAt)}`
+                : isKo
+                  ? "아직 동기화되지 않음"
+                  : "Not synced yet"}
           </span>
           <Button
             size="xs"
@@ -1112,13 +1180,17 @@ function ProjectGithubWorkspace({ project }: { project: Project }) {
             onClick={() => sync.mutate()}
             disabled={sync.isPending}
           >
-            <RefreshCw className={cn(sync.isPending && "animate-spin")} /> Sync
+            <RefreshCw className={cn(sync.isPending && "animate-spin")} />{" "}
+            {isKo ? "동기화" : "Sync"}
           </Button>
         </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
-        <fieldset className="seg border-0" aria-label="GitHub item state">
+        <fieldset
+          className="seg border-0"
+          aria-label={isKo ? "GitHub 항목 상태" : "GitHub item state"}
+        >
           {STATES.map((stateOption) => (
             <button
               key={stateOption}
@@ -1129,14 +1201,17 @@ function ProjectGithubWorkspace({ project }: { project: Project }) {
                 setKeyboardHint("");
                 updateTabState({ stateFilter: stateOption, page: 1, scrollTop: 0 });
               }}
-              className="capitalize focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] max-sm:min-h-11"
+              className={cn(
+                "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] max-sm:min-h-11",
+                !isKo && "capitalize",
+              )}
             >
-              {stateOption}
+              {isKo ? STATE_LABELS_KO[stateOption] : stateOption}
             </button>
           ))}
         </fieldset>
 
-        <div className="flex min-w-[200px] flex-1 items-center gap-2 rounded-[var(--r-md)] bg-[var(--sunk)] px-3 [box-shadow:inset_0_0_0_1px_var(--line-2)] focus-within:ring-2 focus-within:ring-[var(--ring)] max-sm:min-w-full">
+        <div className="flex min-w-[200px] flex-1 items-center gap-2 rounded-[var(--r-md)] bg-[var(--sunk)] px-3 [box-shadow:inset_0_0_0_1px_var(--line-2)] focus-within:ring-2 focus-within:ring-inset focus-within:ring-[var(--ring)] max-sm:min-w-full">
           <Search className="size-3.5 shrink-0 text-[var(--fg4)]" aria-hidden />
           <input
             ref={searchInputRef}
@@ -1155,12 +1230,24 @@ function ProjectGithubWorkspace({ project }: { project: Project }) {
             }}
             onKeyDown={handleSearchKeyDown}
             placeholder={
-              subTab === "issues"
-                ? "Search issues by title, #number, author, label…"
-                : "Search PRs by title, #number, branch, author, review…"
+              isKo
+                ? subTab === "issues"
+                  ? "제목, #번호, 작성자, 라벨로 이슈 검색"
+                  : "제목, #번호, 브랜치, 작성자, 리뷰로 PR 검색"
+                : subTab === "issues"
+                  ? "Search issues by title, #number, author, label…"
+                  : "Search PRs by title, #number, branch, author, review…"
             }
-            aria-label={subTab === "issues" ? "Search issues" : "Search pull requests"}
-            className="min-h-9 w-full min-w-0 bg-transparent py-1.5 font-mono text-2xs text-[var(--fg)] outline-none placeholder:text-[var(--fg4)] max-sm:min-h-11"
+            aria-label={
+              isKo
+                ? subTab === "issues"
+                  ? "이슈 검색"
+                  : "PR 검색"
+                : subTab === "issues"
+                  ? "Search issues"
+                  : "Search pull requests"
+            }
+            className="min-h-9 w-full min-w-0 appearance-none bg-transparent py-1.5 font-mono text-2xs text-[var(--fg)] outline-none placeholder:text-[var(--fg4)] max-sm:min-h-11 [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:appearance-none"
           />
           {tabState.query && (
             <button
@@ -1171,7 +1258,15 @@ function ProjectGithubWorkspace({ project }: { project: Project }) {
                 updateTabState({ query: "", page: 1, scrollTop: 0 });
                 searchInputRef.current?.focus();
               }}
-              aria-label={subTab === "issues" ? "Clear issue filter" : "Clear pull request filter"}
+              aria-label={
+                isKo
+                  ? subTab === "issues"
+                    ? "이슈 검색어 지우기"
+                    : "PR 검색어 지우기"
+                  : subTab === "issues"
+                    ? "Clear issue filter"
+                    : "Clear pull request filter"
+              }
               className="inline-flex min-h-7 min-w-7 shrink-0 items-center justify-center rounded-[var(--r-xs)] text-[var(--fg4)] hover:text-[var(--fg)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] max-sm:min-h-11 max-sm:min-w-11"
             >
               <X className="size-3.5" />
@@ -1181,7 +1276,7 @@ function ProjectGithubWorkspace({ project }: { project: Project }) {
 
         {subTab === "issues" && availableLabels.length > 0 && (
           <select
-            aria-label="Filter issues by label"
+            aria-label={isKo ? "라벨로 이슈 필터" : "Filter issues by label"}
             data-testid="github-issue-label-filter"
             value={tabState.labelFilter ?? ""}
             onChange={(e) => {
@@ -1194,7 +1289,7 @@ function ProjectGithubWorkspace({ project }: { project: Project }) {
             }}
             className="in min-h-9 w-auto max-w-[180px] py-1 text-2xs max-sm:min-h-11"
           >
-            <option value="">All labels</option>
+            <option value="">{isKo ? "모든 라벨" : "All labels"}</option>
             {availableLabels.map((label) => (
               <option key={label} value={label}>
                 {label}
@@ -1205,7 +1300,7 @@ function ProjectGithubWorkspace({ project }: { project: Project }) {
 
         {subTab === "prs" && (
           <select
-            aria-label="Filter pull requests by review decision"
+            aria-label={isKo ? "리뷰 상태로 PR 필터" : "Filter pull requests by review decision"}
             data-testid="github-pr-review-filter"
             value={tabState.reviewFilter}
             onChange={(e) => {
@@ -1218,7 +1313,7 @@ function ProjectGithubWorkspace({ project }: { project: Project }) {
             }}
             className="in min-h-9 w-auto max-w-[190px] py-1 text-2xs max-sm:min-h-11"
           >
-            {REVIEW_FILTER_OPTIONS.map((opt) => (
+            {reviewFilterOptions.map((opt) => (
               <option key={opt.value} value={opt.value}>
                 {opt.label}
               </option>
@@ -1256,7 +1351,13 @@ function ProjectGithubWorkspace({ project }: { project: Project }) {
             {keyboardHint}
           </span>
         ) : (
-          subTab === "issues" && <span>Read-only list · Start opens pre-flight confirmation</span>
+          subTab === "issues" && (
+            <span>
+              {isKo
+                ? "읽기 전용 목록 · 시작 버튼은 사전 확인 창만 엽니다"
+                : "Read-only list · Start opens pre-flight confirmation"}
+            </span>
+          )
         )}
       </div>
 
@@ -1334,11 +1435,19 @@ function ProjectGithubWorkspace({ project }: { project: Project }) {
             <p className="text-xs font-medium text-[var(--fg)]">
               {hasActiveFilter
                 ? subTab === "issues"
-                  ? "No matching issues."
-                  : "No matching pull requests."
+                  ? isKo
+                    ? "조건에 맞는 이슈가 없습니다."
+                    : "No matching issues."
+                  : isKo
+                    ? "조건에 맞는 PR이 없습니다."
+                    : "No matching pull requests."
                 : subTab === "issues"
-                  ? "No issues."
-                  : "No pull requests."}
+                  ? isKo
+                    ? "이슈가 없습니다."
+                    : "No issues."
+                  : isKo
+                    ? "PR이 없습니다."
+                    : "No pull requests."}
             </p>
             {(hasActiveFilter || tabState.stateFilter !== "open") && (
               <Button
@@ -1348,7 +1457,7 @@ function ProjectGithubWorkspace({ project }: { project: Project }) {
                 className="max-sm:min-h-11"
                 onClick={handleResetFilters}
               >
-                <RotateCcw className="size-3.5" /> Reset filters
+                <RotateCcw className="size-3.5" /> {isKo ? "필터 초기화" : "Reset filters"}
               </Button>
             )}
           </div>
@@ -1473,6 +1582,24 @@ function ProjectGithubWorkspace({ project }: { project: Project }) {
   );
 }
 
-export function ProjectGithub({ project }: { project: Project }) {
-  return <ProjectGithubWorkspace key={project.id} project={project} />;
+export function ProjectGithub({
+  project,
+  controlledSubTab,
+  onSubTabChange,
+  hideSubTabs = false,
+}: {
+  project: Project;
+  controlledSubTab?: GithubSubTab;
+  onSubTabChange?: (next: GithubSubTab) => void;
+  hideSubTabs?: boolean;
+}) {
+  return (
+    <ProjectGithubWorkspace
+      key={project.id}
+      project={project}
+      controlledSubTab={controlledSubTab}
+      onSubTabChange={onSubTabChange}
+      hideSubTabs={hideSubTabs}
+    />
+  );
 }

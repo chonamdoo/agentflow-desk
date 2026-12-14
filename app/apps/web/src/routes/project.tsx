@@ -1,13 +1,16 @@
 import { isFactoryMode } from "@codeden/contracts";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
   AlertTriangle,
   CalendarClock,
+  CircleDot,
   FileText,
   FolderGit2,
   FolderX,
   GitBranch,
+  GitPullRequest,
+  ListChecks,
   MessageSquarePlus,
   PanelRightClose,
   PanelRightOpen,
@@ -16,7 +19,14 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { AfCardList } from "@/components/af/af-card-list";
 import { AfHoldBanner, AfHoldButton } from "@/components/af/af-hold-banner";
 import { AfKitInstallButton } from "@/components/af/af-kit-install-button";
@@ -44,8 +54,16 @@ import { useHostControlLocks } from "@/components/shell/host-mode-banner";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { Button } from "@/components/ui/button";
 import { ProjectSpendCard } from "@/components/usage/project-spend-card";
+import { useClient } from "@/lib/api";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useProjectStatus } from "@/lib/orchestration";
+import {
+  getGithubActiveSubTab,
+  getGithubTabState,
+  getProjectWorkSection,
+  type ProjectNavigationTab,
+  setProjectWorkSection,
+} from "@/lib/project-navigation-state";
 import { snapshotKey, useSnapshot } from "@/lib/queries";
 import { activeSessions, type SessionView, sessionCounts } from "@/lib/session-filter";
 import { cn } from "@/lib/utils";
@@ -68,6 +86,24 @@ function normalizePrimaryTab(tab: ProjectTab): PrimaryProjectTab {
   return "work";
 }
 
+const NARROW_VIEWPORT_QUERY = "(max-width: 767px)";
+
+function subscribeNarrowViewport(onStoreChange: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return () => {};
+  }
+  const mql = window.matchMedia(NARROW_VIEWPORT_QUERY);
+  mql.addEventListener("change", onStoreChange);
+  return () => mql.removeEventListener("change", onStoreChange);
+}
+
+function getNarrowViewportSnapshot(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia(NARROW_VIEWPORT_QUERY).matches;
+}
+
 export function ProjectPage({
   projectId,
   tab,
@@ -78,9 +114,11 @@ export function ProjectPage({
   sessionView?: SessionView;
 }) {
   const { data } = useSnapshot();
+  const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const isKo = lang === "ko";
   const { work } = useProjectStatus(projectId);
   const { disconnected, mutationsLocked } = useHostControlLocks();
   const readOnly = mutationsLocked && !disconnected;
@@ -117,6 +155,10 @@ export function ProjectPage({
   const [detailRetrying, setDetailRetrying] = useState(false);
   const [detailRetryError, setDetailRetryError] = useState<string | null>(null);
   const [trackedScope, setTrackedScope] = useState({ projectId, tab });
+  const [workSection, setWorkSection] = useState<ProjectNavigationTab>(() => {
+    if (tab === "github") return getGithubActiveSubTab(projectId);
+    return getProjectWorkSection(projectId);
+  });
   const showArchived = sessionView === "archived";
   const isSettingsView = tab === "settings";
   const primaryTab = normalizePrimaryTab(tab);
@@ -143,7 +185,35 @@ export function ProjectPage({
     originTriggerRef.current = null;
     pendingRestoreRef.current = null;
     retrySeqRef.current += 1;
+    const nextSection =
+      tab === "github" ? getGithubActiveSubTab(projectId) : getProjectWorkSection(projectId);
+    setWorkSection(nextSection);
   }
+
+  const isGithubProject = project?.kind === "github";
+  const effectiveWorkSection: ProjectNavigationTab =
+    showArchived || !isGithubProject ? "tasks" : workSection;
+  const issuesState = getGithubTabState(projectId, "issues").stateFilter;
+  const prsState = getGithubTabState(projectId, "prs").stateFilter;
+  const githubCountsEnabled = Boolean(
+    isGithubProject && primaryTab === "work" && !isSettingsView && project,
+  );
+  const issuesCountQuery = useQuery({
+    queryKey: ["github", "issues", projectId, issuesState],
+    queryFn: () => client.github.issues(projectId, issuesState),
+    enabled: githubCountsEnabled,
+  });
+  const prsCountQuery = useQuery({
+    queryKey: ["github", "prs", projectId, prsState],
+    queryFn: () => client.github.prs(projectId, prsState),
+    enabled: githubCountsEnabled,
+  });
+  const syncedIssuesCount = (issuesCountQuery.data?.issues ?? []).filter(
+    (item) => item.projectId === projectId,
+  ).length;
+  const syncedPrsCount = (prsCountQuery.data?.prs ?? []).filter(
+    (item) => item.projectId === projectId,
+  ).length;
 
   activeScopeRef.current = { projectId: effectiveAfProjId, runId: selectedRunId };
 
@@ -199,7 +269,7 @@ export function ProjectPage({
   const workScrollRefCallback = useCallback(
     (node: HTMLDivElement | null) => {
       workScrollRef.current = node;
-      if (!node || showArchived) return;
+      if (!node || showArchived || effectiveWorkSection !== "tasks") return;
       const targetTop = getProjectWorkNavState(effectiveAfProjId).scrollTop;
       node.scrollTop = targetTop;
       savedScrollTopRef.current = targetTop;
@@ -215,17 +285,87 @@ export function ProjectPage({
         }
       };
     },
-    [effectiveAfProjId, showArchived],
+    [effectiveAfProjId, effectiveWorkSection, showArchived],
+  );
+
+  const handleWorkSectionChange = useCallback(
+    (nextSection: ProjectNavigationTab) => {
+      if (effectiveWorkSection === "tasks" && workScrollRef.current) {
+        const currentTop = workScrollRef.current.scrollTop;
+        savedScrollTopRef.current = currentTop;
+        setWorkScrollTop(effectiveAfProjId, currentTop);
+      }
+      if (nextSection !== "tasks" && drawerOpen) {
+        closeDrawer("switch", false);
+      }
+      setProjectWorkSection(projectId, nextSection);
+      setWorkSection(nextSection);
+      if (nextSection === "tasks") {
+        const savedTaskTop = getProjectWorkNavState(effectiveAfProjId).scrollTop;
+        savedScrollTopRef.current = savedTaskTop;
+        requestAnimationFrame(() => {
+          if (workScrollRef.current) {
+            workScrollRef.current.scrollTop = savedTaskTop;
+          }
+        });
+      } else if (workScrollRef.current) {
+        const savedGhTop = getGithubTabState(projectId, nextSection).scrollTop;
+        workScrollRef.current.scrollTop = savedGhTop;
+      }
+    },
+    [closeDrawer, drawerOpen, effectiveAfProjId, effectiveWorkSection, projectId, setWorkScrollTop],
+  );
+
+  const isNarrowViewport = useSyncExternalStore(
+    subscribeNarrowViewport,
+    getNarrowViewportSnapshot,
+    () => false,
   );
 
   const drawerRefCallback = useCallback(
     (node: HTMLElement | null) => {
       drawerRef.current = node;
       if (!node) return;
+      const scrollElOnMount = workScrollRef.current;
+      if (isNarrowViewport && scrollElOnMount) {
+        scrollElOnMount.setAttribute("inert", "");
+        scrollElOnMount.setAttribute("aria-hidden", "true");
+      }
       const initialFocus = drawerCloseBtnRef.current ?? node;
       initialFocus.focus({ preventScroll: true });
 
-      const handleEscape = (event: KeyboardEvent) => {
+      const handleKeyDown = (event: KeyboardEvent) => {
+        if (event.key === "Tab" && isNarrowViewport) {
+          const focusables = Array.from(
+            node.querySelectorAll<HTMLElement>(
+              'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])',
+            ),
+          ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+          if (focusables.length === 0) {
+            event.preventDefault();
+            node.focus({ preventScroll: true });
+            return;
+          }
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          const active = document.activeElement as HTMLElement | null;
+          if (!active || !node.contains(active)) {
+            event.preventDefault();
+            (event.shiftKey ? last : first)?.focus({ preventScroll: true });
+            return;
+          }
+          if (event.shiftKey && active === first) {
+            event.preventDefault();
+            last?.focus({ preventScroll: true });
+            return;
+          }
+          if (!event.shiftKey && active === last) {
+            event.preventDefault();
+            first?.focus({ preventScroll: true });
+            return;
+          }
+          return;
+        }
         if (
           event.key !== "Escape" ||
           isImeComposingEvent(event) ||
@@ -244,9 +384,13 @@ export function ProjectPage({
         event.preventDefault();
         closeDrawer("esc", true);
       };
-      document.addEventListener("keydown", handleEscape);
+      document.addEventListener("keydown", handleKeyDown);
       return () => {
-        document.removeEventListener("keydown", handleEscape);
+        document.removeEventListener("keydown", handleKeyDown);
+        if (scrollElOnMount) {
+          scrollElOnMount.removeAttribute("inert");
+          scrollElOnMount.removeAttribute("aria-hidden");
+        }
         if (drawerRef.current === node) {
           drawerRef.current = null;
         }
@@ -277,7 +421,7 @@ export function ProjectPage({
         });
       };
     },
-    [closeDrawer],
+    [closeDrawer, isNarrowViewport],
   );
 
   useEffect(() => {
@@ -445,7 +589,7 @@ export function ProjectPage({
           })}
         </div>
 
-        {!isSettingsView && primaryTab === "work" && (
+        {!isSettingsView && primaryTab === "work" && effectiveWorkSection === "tasks" && (
           <Button
             size="xs"
             variant="outline"
@@ -555,100 +699,191 @@ export function ProjectPage({
             ref={workScrollRefCallback}
             data-testid="project-work-scroll"
             onScroll={(event) => {
+              if (effectiveWorkSection !== "tasks") return;
               const top = event.currentTarget.scrollTop;
               savedScrollTopRef.current = top;
               setWorkScrollTop(effectiveAfProjId, top);
             }}
             className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto scroll-pb-14 scroll-thin"
           >
-            <div className="mx-auto w-full max-w-[1120px] space-y-8 px-4 pt-6 pb-14 md:px-6">
-              <AfHoldBanner projectId={effectiveAfProjId} />
-              <NowNext work={work} projectId={projectId} titleOf={titleOf} />
-              <section className="space-y-3" aria-label={t("project.tab.work")}>
-                <div className="flex items-center justify-between">
-                  <SectionLabel>{t("project.tab.work")}</SectionLabel>
-                </div>
-                <AfCardList
-                  key={effectiveAfProjId}
-                  projectId={effectiveAfProjId}
-                  selectedRunId={selectedRunId}
-                  onSelectRun={handleSelectRun}
-                  onFilterChange={() => {
-                    if (drawerOpen) {
-                      closeDrawer("filter", false);
-                    }
-                  }}
-                />
-              </section>
-              {factory && <FactoryPanel project={project} />}
-              <section ref={sessionsRef} className="scroll-mt-6" aria-label={t("project.sessions")}>
-                <div className="mb-3 flex flex-wrap items-center gap-3">
-                  <SectionLabel>{t("project.sessions")}</SectionLabel>
-                  <div className="seg" role="tablist" aria-label={t("project.showAria")}>
-                    {(["active", "archived"] as const).map((view) => (
+            <div className="mx-auto w-full max-w-[1120px] space-y-6 px-4 pt-4 pb-14 md:px-6 md:pt-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div
+                  className="seg"
+                  role="tablist"
+                  aria-label={isKo ? "작업 · 이슈 · PR 목록" : "Tasks, issues, and PR lists"}
+                  data-testid="project-work-section-tabs"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    data-testid="work-section-tab-tasks"
+                    aria-selected={effectiveWorkSection === "tasks"}
+                    onClick={() => handleWorkSectionChange("tasks")}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] max-sm:min-h-11",
+                      effectiveWorkSection === "tasks" &&
+                        "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)]",
+                    )}
+                  >
+                    <ListChecks className="size-3.5 shrink-0" />
+                    <span>{isKo ? "작업" : "Tasks"}</span>
+                    <span
+                      data-testid="work-section-count-tasks"
+                      className="rounded-[var(--r-xs)] bg-[var(--s1)] px-1.5 py-0.5 font-mono text-3xs tabular-nums"
+                    >
+                      {cards.length.toLocaleString("en-US")}
+                    </span>
+                  </button>
+                  {project.kind === "github" && (
+                    <>
                       <button
-                        key={view}
                         type="button"
                         role="tab"
-                        aria-selected={sessionView === view}
-                        className={
-                          sessionView === view
-                            ? "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]"
-                            : undefined
-                        }
-                        onClick={() => {
-                          const { archived: _archived, ...rest } = tabSearch;
-                          go(
-                            view === "archived"
-                              ? { ...rest, tab: "work", archived: true }
-                              : { ...rest, tab: "work" },
-                          );
-                        }}
+                        data-testid="github-tab-issues"
+                        data-work-section="issues"
+                        aria-selected={effectiveWorkSection === "issues"}
+                        onClick={() => handleWorkSectionChange("issues")}
+                        className={cn(
+                          "inline-flex items-center gap-1.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] max-sm:min-h-11",
+                          effectiveWorkSection === "issues" &&
+                            "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)]",
+                        )}
                       >
-                        {view === "active"
-                          ? t("project.activeCount", { count: counts[view] })
-                          : t("project.archivedCount", { count: counts[view] })}
+                        <CircleDot className="size-3.5 shrink-0" />
+                        <span>{isKo ? "이슈" : "Issues"}</span>
+                        <span
+                          data-testid="github-tab-issues-count"
+                          className="rounded-[var(--r-xs)] bg-[var(--s1)] px-1.5 py-0.5 font-mono text-3xs tabular-nums"
+                        >
+                          {syncedIssuesCount.toLocaleString("en-US")}
+                        </span>
                       </button>
-                    ))}
-                  </div>
+                      <button
+                        type="button"
+                        role="tab"
+                        data-testid="github-tab-prs"
+                        data-work-section="prs"
+                        aria-selected={effectiveWorkSection === "prs"}
+                        onClick={() => handleWorkSectionChange("prs")}
+                        className={cn(
+                          "inline-flex items-center gap-1.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] max-sm:min-h-11",
+                          effectiveWorkSection === "prs" &&
+                            "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)]",
+                        )}
+                      >
+                        <GitPullRequest className="size-3.5 shrink-0" />
+                        <span>PR</span>
+                        <span
+                          data-testid="github-tab-prs-count"
+                          className="rounded-[var(--r-xs)] bg-[var(--s1)] px-1.5 py-0.5 font-mono text-3xs tabular-nums"
+                        >
+                          {syncedPrsCount.toLocaleString("en-US")}
+                        </span>
+                      </button>
+                    </>
+                  )}
                 </div>
-                {showArchived ? (
-                  <ArchivedSessionsList projectId={projectId} />
-                ) : active.length > 0 ? (
-                  <SessionsList sessions={active} />
-                ) : (
-                  <div
-                    className="flex flex-col items-center gap-3 rounded-[var(--r-lg)] border border-dashed border-[var(--line-2)] bg-[var(--sunk)] px-4 py-6 text-center text-xs text-[var(--fg3)]"
-                    data-testid="sessions-empty"
+              </div>
+
+              <AfHoldBanner projectId={effectiveAfProjId} />
+
+              {effectiveWorkSection === "tasks" ? (
+                <>
+                  <NowNext work={work} projectId={projectId} titleOf={titleOf} />
+                  <section className="space-y-3" aria-label={t("project.tab.work")}>
+                    <div className="flex items-center justify-between">
+                      <SectionLabel>{t("project.tab.work")}</SectionLabel>
+                    </div>
+                    <AfCardList
+                      key={effectiveAfProjId}
+                      projectId={effectiveAfProjId}
+                      selectedRunId={selectedRunId}
+                      onSelectRun={handleSelectRun}
+                      onFilterChange={() => {
+                        if (drawerOpen) {
+                          closeDrawer("filter", false);
+                        }
+                      }}
+                    />
+                  </section>
+                  {factory && <FactoryPanel project={project} />}
+                  <section
+                    ref={sessionsRef}
+                    className="scroll-mt-6"
+                    aria-label={t("project.sessions")}
                   >
-                    <p>{t("project.noActiveSessions")}</p>
-                    <Button
-                      size="sm"
-                      className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
-                      asChild
-                    >
-                      <Link to="/projects/$projectId/new" params={{ projectId }}>
-                        <MessageSquarePlus /> {t("project.startSession")}
-                      </Link>
-                    </Button>
-                  </div>
-                )}
-              </section>
-              {project.kind === "github" && <ProjectGithub project={project} />}
+                    <div className="mb-3 flex flex-wrap items-center gap-3">
+                      <SectionLabel>{t("project.sessions")}</SectionLabel>
+                      <div className="seg" role="tablist" aria-label={t("project.showAria")}>
+                        {(["active", "archived"] as const).map((view) => (
+                          <button
+                            key={view}
+                            type="button"
+                            role="tab"
+                            aria-selected={sessionView === view}
+                            className={
+                              sessionView === view
+                                ? "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]"
+                                : undefined
+                            }
+                            onClick={() => {
+                              const { archived: _archived, ...rest } = tabSearch;
+                              go(
+                                view === "archived"
+                                  ? { ...rest, tab: "work", archived: true }
+                                  : { ...rest, tab: "work" },
+                              );
+                            }}
+                          >
+                            {view === "active"
+                              ? t("project.activeCount", { count: counts[view] })
+                              : t("project.archivedCount", { count: counts[view] })}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    {showArchived ? (
+                      <ArchivedSessionsList projectId={projectId} />
+                    ) : active.length > 0 ? (
+                      <SessionsList sessions={active} />
+                    ) : (
+                      <div
+                        className="flex flex-col items-center gap-3 rounded-[var(--r-lg)] border border-dashed border-[var(--line-2)] bg-[var(--sunk)] px-4 py-6 text-center text-xs text-[var(--fg3)]"
+                        data-testid="sessions-empty"
+                      >
+                        <p>{t("project.noActiveSessions")}</p>
+                        <Button
+                          size="sm"
+                          className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
+                          asChild
+                        >
+                          <Link to="/projects/$projectId/new" params={{ projectId }}>
+                            <MessageSquarePlus /> {t("project.startSession")}
+                          </Link>
+                        </Button>
+                      </div>
+                    )}
+                  </section>
+                </>
+              ) : (
+                project.kind === "github" && (
+                  <ProjectGithub
+                    project={project}
+                    controlledSubTab={effectiveWorkSection}
+                    onSubTabChange={(next) => handleWorkSectionChange(next)}
+                    hideSubTabs
+                  />
+                )
+              )}
             </div>
           </div>
 
-          {drawerOpen && (
-            <section
-              ref={drawerRefCallback}
-              id="project-work-drawer"
-              tabIndex={-1}
-              aria-label="작업 상세 서랍"
-              data-testid="project-work-drawer"
-              data-selected-run={selectedRunId ?? ""}
-              className="ds-drawer-enter flex min-h-0 w-[360px] shrink-0 flex-col gap-3 overflow-y-auto border-l border-[var(--line)] bg-[var(--s1)] p-4 pb-12 shadow-[var(--lift-2)] scroll-pb-12 scroll-thin focus:outline-none max-md:absolute max-md:inset-0 max-md:z-20 max-md:w-full max-md:max-w-none max-md:border-l-0 max-md:shadow-none"
-            >
-              {selectedRun ? (
+          {drawerOpen &&
+            (() => {
+              const drawerClassName =
+                "flex min-h-0 w-[360px] shrink-0 flex-col gap-3 overflow-y-auto border-l border-[var(--line)] bg-[var(--s1)] p-4 pb-12 shadow-[var(--lift-2)] scroll-pb-12 scroll-thin focus:outline-none md:ds-drawer-enter max-md:fixed max-md:inset-0 max-md:z-50 max-md:h-[100dvh] max-md:w-full max-md:max-w-none max-md:border-l-0 max-md:bg-[var(--bg)] max-md:shadow-none max-md:[animation:none]";
+              const drawerContent = selectedRun ? (
                 <AfRunPanel
                   run={selectedRun}
                   projectId={effectiveAfProjId}
@@ -758,9 +993,36 @@ export function ProjectPage({
                     </p>
                   </div>
                 </div>
-              )}
-            </section>
-          )}
+              );
+
+              return isNarrowViewport ? (
+                <div
+                  ref={drawerRefCallback}
+                  id="project-work-drawer"
+                  tabIndex={-1}
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label="작업 상세 서랍"
+                  data-testid="project-work-drawer"
+                  data-selected-run={selectedRunId ?? ""}
+                  className={drawerClassName}
+                >
+                  {drawerContent}
+                </div>
+              ) : (
+                <section
+                  ref={drawerRefCallback}
+                  id="project-work-drawer"
+                  tabIndex={-1}
+                  aria-label="작업 상세 서랍"
+                  data-testid="project-work-drawer"
+                  data-selected-run={selectedRunId ?? ""}
+                  className={drawerClassName}
+                >
+                  {drawerContent}
+                </section>
+              );
+            })()}
         </div>
       )}
     </>

@@ -312,8 +312,9 @@ describe("Task detail open, unified close, reopen, and focus restoration (W1 · 
 
     fireEvent.click(title047);
     const drawer = await screen.findByTestId("project-work-drawer");
-    expect(drawer.className).toContain("max-md:absolute");
+    expect(drawer.className).toContain("max-md:fixed");
     expect(drawer.className).toContain("max-md:inset-0");
+    expect(drawer.className).toContain("max-md:bg-[var(--bg)]");
     expect(within(drawer).getByText("Run 047")).toBeTruthy();
 
     const topToggle = screen.getByTestId("project-work-drawer-toggle");
