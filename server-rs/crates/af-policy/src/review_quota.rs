@@ -2931,7 +2931,7 @@ mod tests {
                 total_policy_slots: 1,
                 catalog: &catalog,
                 probes: &probes_base,
-                windows: &[win.clone()],
+                windows: core::slice::from_ref(win),
                 attempted_candidates: &[],
                 other_slot_assignments: &[],
                 trigger: ReviewFallbackTrigger::Initial,
@@ -2961,8 +2961,8 @@ mod tests {
         let eval_preset = evaluate_candidate_with_catalog(
             &cand_by_resolved,
             &catalog,
-            &[probe_with_preset_resolved.clone()],
-            &[exhausted_scoped_id.clone()],
+            core::slice::from_ref(&probe_with_preset_resolved),
+            core::slice::from_ref(&exhausted_scoped_id),
             T0,
             DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
         );
@@ -2981,7 +2981,7 @@ mod tests {
             &cand_without_model,
             &catalog,
             &[probe_with_preset_resolved],
-            &[exhausted_scoped_id.clone()],
+            core::slice::from_ref(&exhausted_scoped_id),
             T0,
             DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
         );
