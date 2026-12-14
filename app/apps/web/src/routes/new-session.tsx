@@ -12,7 +12,7 @@ import { useDraftPolicy } from "@/components/project/use-draft-policy";
 import { useStartDraft } from "@/components/project/use-start-draft";
 import { useI18n } from "@/lib/i18n";
 import { resolveDraftChoice } from "@/lib/new-session";
-import { resolveStarterBlockKind } from "@/lib/new-session-starters";
+import { getStarterCopy, resolveStarterBlockKind } from "@/lib/new-session-starters";
 import {
   useEnabledProviders,
   useProject,
@@ -34,6 +34,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const project = useProject(projectId);
   const providers = useEnabledProviders();
   const { lang, t } = useI18n();
+  const starterCopy = useMemo(() => getStarterCopy(lang), [lang]);
   const draftKey = newSessionDraftKey(projectId);
   const auth = useConnectionStore((s) => s.auth);
   const hostMode = useConnectionStore((s) => s.hostMode);
@@ -228,6 +229,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             sending={start.sending}
             blockKind={blockKind}
             permissionGeneration={capturedGeneration}
+            onDraftIssueChanged={start.clearIssueBlocked}
           />
         </div>
       </div>
@@ -258,40 +260,93 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
           />
         }
         pinnedBanner={
-          policy.message ? (
-            <div
-              role="status"
-              data-testid="draft-policy"
-              className="flex max-h-32 flex-wrap items-center gap-2 overflow-y-auto px-3 py-2 text-sm"
-            >
-              <span>{policy.message}</span>
-              {policy.candidates.map(({ provider, model, account }) => (
-                <button
-                  key={JSON.stringify([provider, account, model])}
-                  type="button"
-                  className="chip"
-                  disabled={start.sending}
-                  onClick={() =>
-                    setChoice(projectId, {
-                      ...draft.choice,
-                      provider,
-                      accountId: account === "default" ? null : account,
-                      model,
-                      effort: null,
-                    })
-                  }
+          policy.message || start.issueBlocked || draft.starterIssue ? (
+            <div className="flex flex-col divide-y divide-[var(--line)]">
+              {policy.message && (
+                <div
+                  role="status"
+                  data-testid="draft-policy"
+                  className="flex max-h-32 flex-wrap items-center gap-2 overflow-y-auto px-3 py-2 text-sm"
                 >
-                  {provider} · {model} · {account}
-                </button>
-              ))}
-              <button
-                type="button"
-                className="chip"
-                disabled={policy.pending}
-                onClick={policy.refresh}
-              >
-                다시 확인
-              </button>
+                  <span>{policy.message}</span>
+                  {policy.candidates.map(({ provider, model, account }) => (
+                    <button
+                      key={JSON.stringify([provider, account, model])}
+                      type="button"
+                      className="chip"
+                      disabled={start.sending}
+                      onClick={() =>
+                        setChoice(projectId, {
+                          ...draft.choice,
+                          provider,
+                          accountId: account === "default" ? null : account,
+                          model,
+                          effort: null,
+                        })
+                      }
+                    >
+                      {provider} · {model} · {account}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="chip"
+                    disabled={policy.pending}
+                    onClick={policy.refresh}
+                  >
+                    다시 확인
+                  </button>
+                </div>
+              )}
+              {start.issueBlocked && (
+                <div
+                  role="status"
+                  data-testid="starter-issue-send-blocked"
+                  data-revalidation-status={start.issueBlocked.reason}
+                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs text-[var(--fg)]"
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="font-medium text-[var(--needs)]">
+                      {starterCopy.issueSendBlockedTitle} (#{start.issueBlocked.issue.number})
+                    </p>
+                    <p className="mt-0.5 text-[var(--fg2)]">
+                      {starterCopy.issueSendBlockedNotices[start.issueBlocked.reason]}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="starter-issue-blocked-unlink"
+                      className="chip min-h-11 px-3 text-xs"
+                      disabled={start.sending}
+                      onClick={start.unlinkStarterIssue}
+                    >
+                      {starterCopy.issueDraftUnlink}
+                    </button>
+                  </div>
+                </div>
+              )}
+              {!start.issueBlocked && draft.starterIssue && (
+                <div
+                  role="status"
+                  data-testid="starter-issue-draft-pill"
+                  data-issue-number={draft.starterIssue.number}
+                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs text-[var(--fg2)]"
+                >
+                  <span className="min-w-0 flex-1">
+                    {starterCopy.issueDraftBanner(draft.starterIssue.number)}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="starter-issue-unlink"
+                    className="chip min-h-11 px-3 text-xs"
+                    disabled={start.sending}
+                    onClick={start.unlinkStarterIssue}
+                  >
+                    {starterCopy.issueDraftUnlink}
+                  </button>
+                </div>
+              )}
             </div>
           ) : null
         }

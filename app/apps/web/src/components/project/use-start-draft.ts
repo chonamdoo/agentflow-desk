@@ -1,6 +1,7 @@
 import type {
   ConflictDecision,
   ConflictRecord,
+  GitHubIssueRef,
   Snapshot,
   StartSessionRequestInit,
   StartSessionResponse,
@@ -15,10 +16,11 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { useLayoutEffect, useRef } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { canSendDraft, draftInput } from "@/components/composer/composer-box";
-import { type CodeDenClient, useClient } from "@/lib/api";
+import { ApiRequestError, type CodeDenClient, useClient } from "@/lib/api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 import {
   buildStartRequest,
   draftPurpose,
@@ -26,15 +28,26 @@ import {
   localConflict,
   type ResolvedDraft,
 } from "@/lib/new-session";
+import { type StarterIssueSendBlockReason, toGitHubIssueRef } from "@/lib/new-session-starters";
 import {
   createOfflineApiError,
   isClientDisconnected,
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
-import { snapshotKey } from "@/lib/queries";
+import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/composer";
-import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
+import {
+  getNewSessionDraft,
+  type StarterIssueDraftRef,
+  useNewSessionStore,
+} from "@/stores/new-session";
 import type { ConflictOutcome } from "./conflict-card";
+
+export interface BlockedStarterIssueSend {
+  readonly projectId: string;
+  readonly reason: StarterIssueSendBlockReason;
+  readonly issue: StarterIssueDraftRef;
+}
 
 /**
  * Put a session that was just started into the snapshot if the realtime event hasn't brought it
@@ -75,8 +88,19 @@ export function useStartDraft(
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const capabilities = useSnapshotData((s) => s.capabilities, undefined);
+  const starterIssuesSupported =
+    Boolean(client.starterIssues) && isCapabilityAvailable(capabilities, "sessions.starter_issues");
   const draftKey = newSessionDraftKey(projectId);
   const draft = useComposerStore((s) => getDraft(s, draftKey));
+  const [rawIssueBlocked, setRawIssueBlocked] = useState<BlockedStarterIssueSend | null>(null);
+  const issueBlocked =
+    rawIssueBlocked && rawIssueBlocked.projectId === projectId ? rawIssueBlocked : null;
+  const clearIssueBlocked = useCallback(() => setRawIssueBlocked(null), []);
+  const unlinkStarterIssue = useCallback(() => {
+    useNewSessionStore.getState().setStarterIssue(projectId, null);
+    setRawIssueBlocked(null);
+  }, [projectId]);
   type PendingConflict = { record: ConflictRecord; request: StartSessionRequestInit };
   const conflictKey = ["draft-conflict", projectId];
   const { data: conflict } = useQuery<PendingConflict | null>({
@@ -119,11 +143,61 @@ export function useStartDraft(
   };
   const toProject = () => void navigate({ to: "/projects/$projectId", params: { projectId } });
 
-  /** The start request for the draft as it is now. An empty draft starts nothing. */
   const currentRequest = (): StartSessionRequestInit => {
     const now = getDraft(useComposerStore.getState(), draftKey);
     if (!canSendDraft(now)) throw new Error("Write the task in the composer first");
-    return buildStartRequest(projectId, draftInput(now), resolved, workKey);
+    const linked =
+      getNewSessionDraft(useNewSessionStore.getState(), projectId).starterIssue ?? null;
+    return buildStartRequest(
+      projectId,
+      draftInput(now),
+      resolved,
+      workKey,
+      linked ? toGitHubIssueRef(linked) : null,
+    );
+  };
+
+  const revalidateStarterIssueForSend = async (
+    linkedIssue: StarterIssueDraftRef,
+  ): Promise<
+    | { readonly ok: true; readonly issue: GitHubIssueRef }
+    | { readonly ok: false; readonly reason: StarterIssueSendBlockReason }
+  > => {
+    if (
+      isClientDisconnected() ||
+      (typeof navigator !== "undefined" && navigator.onLine === false)
+    ) {
+      return { ok: false, reason: "offline" };
+    }
+    if (!starterIssuesSupported || !client.starterIssues) {
+      return { ok: false, reason: "unsupported" };
+    }
+    try {
+      const reval = await client.starterIssues.revalidate(projectId, linkedIssue.number, {
+        repo: linkedIssue.repo,
+        forSend: true,
+      });
+      if (!reval.valid || reval.status !== "ok") {
+        return { ok: false, reason: reval.status };
+      }
+      const verifiedRepo = reval.item?.repo ?? reval.repo ?? linkedIssue.repo;
+      const verifiedTitle = reval.item?.title ?? linkedIssue.title;
+      return {
+        ok: true,
+        issue: toGitHubIssueRef({
+          repo: verifiedRepo,
+          number: reval.number,
+          title: verifiedTitle,
+          syncedAt: reval.syncedAt ?? linkedIssue.syncedAt,
+        }),
+      };
+    } catch (error) {
+      if (error instanceof ApiRequestError) {
+        if (error.status === 403) return { ok: false, reason: "permission_denied" };
+        if (error.status === 0) return { ok: false, reason: "offline" };
+      }
+      return { ok: false, reason: "request_failed" };
+    }
   };
 
   const start = useMutation({
@@ -132,15 +206,33 @@ export function useStartDraft(
     retry: false,
     mutationFn: async ({
       input,
+      submitted,
     }: {
       input: UserInputInit;
       submitted: ReturnType<typeof capture>;
     }) => {
+      const linkedIssue = submitted.options.starterIssue ?? null;
+      let verifiedIssue: GitHubIssueRef | null = null;
+      if (linkedIssue) {
+        const checked = await revalidateStarterIssueForSend(linkedIssue);
+        if (!checked.ok) {
+          return {
+            kind: "issue_blocked" as const,
+            blocked: { projectId, reason: checked.reason, issue: linkedIssue },
+          };
+        }
+        if (active.current !== projectId) {
+          return {
+            kind: "aborted" as const,
+          };
+        }
+        verifiedIssue = checked.issue;
+      }
       if (isClientDisconnected()) {
         throw createOfflineApiError();
       }
       const replaced = conflict && isPersisted(conflict.record) ? conflict.record.id : undefined;
-      const request = buildStartRequest(projectId, input, resolved, workKey);
+      const request = buildStartRequest(projectId, input, resolved, workKey, verifiedIssue);
       const result = await client.startSession(
         replaced ? { ...request, replacesConflict: replaced } : request,
       );
@@ -148,14 +240,27 @@ export function useStartDraft(
         const persisted = result.conflictId
           ? (await client.listConflicts({ projectId })).find((c) => c.id === result.conflictId)
           : undefined;
-        return { request, result, record: persisted ?? localConflict(request, result) };
+        return {
+          kind: "started" as const,
+          request,
+          result,
+          record: persisted ?? localConflict(request, result),
+        };
       }
       if (result.status === "started" || result.status === "queued") {
         await ensureInSnapshot(client, queryClient, result.sessionId);
       }
-      return { request, result, record: null };
+      return { kind: "started" as const, request, result, record: null };
     },
-    onSuccess: ({ request, result, record }, { submitted }) => {
+    onSuccess: (outcome, { submitted }) => {
+      if (outcome.kind === "aborted") return;
+      if (outcome.kind === "issue_blocked") {
+        setRawIssueBlocked(outcome.blocked);
+        void queryClient.invalidateQueries({ queryKey: ["starter-issues", projectId] });
+        return;
+      }
+      setRawIssueBlocked(null);
+      const { request, result, record } = outcome;
       void queryClient.invalidateQueries({ queryKey: ["conflicts"] });
       switch (result.status) {
         case "conflict":
@@ -200,10 +305,26 @@ export function useStartDraft(
     const skip = decision.resolution === "skip";
     if (!skip && keyChanged) throw new Error("The work key changed: send the draft again");
     if (!skip && policy.message) throw new Error(policy.message);
-    // Skip starts nothing, so the saved request is all it needs.
+    let verifiedIssue: GitHubIssueRef | null = null;
+    if (!skip) {
+      const linkedIssue =
+        getNewSessionDraft(useNewSessionStore.getState(), projectId).starterIssue ?? null;
+      if (linkedIssue) {
+        const checked = await revalidateStarterIssueForSend(linkedIssue);
+        if (!checked.ok) {
+          setRawIssueBlocked({ projectId, reason: checked.reason, issue: linkedIssue });
+          throw new Error(checked.reason);
+        }
+        verifiedIssue = checked.issue;
+      }
+    }
     const request = skip
       ? conflict.request
-      : { ...currentRequest(), workKey: record.request.workKey };
+      : {
+          ...currentRequest(),
+          ...(verifiedIssue ? { issue: verifiedIssue } : {}),
+          workKey: record.request.workKey,
+        };
     decided.current = capture();
     decidedInput.current = request.input;
     try {
@@ -249,15 +370,28 @@ export function useStartDraft(
       if (policy.message || sendInFlightRef.current || queryClient.isMutating({ mutationKey })) {
         return;
       }
-      if (isClientDisconnected()) {
+      const submitted = capture();
+      const linkedIssue = submitted.options.starterIssue ?? null;
+      if (
+        isClientDisconnected() ||
+        (typeof navigator !== "undefined" && navigator.onLine === false)
+      ) {
+        if (linkedIssue) {
+          setRawIssueBlocked({ projectId, reason: "offline", issue: linkedIssue });
+          return;
+        }
         toast.error("Couldn't start the session", { description: offlineActionErrorMessage() });
         return;
       }
+      setRawIssueBlocked(null);
       sendInFlightRef.current = true;
-      start.mutate({ input, submitted: capture() });
+      start.mutate({ input, submitted });
     },
     sending,
     conflict: shown,
+    issueBlocked,
+    clearIssueBlocked,
+    unlinkStarterIssue,
     startBlocked:
       policy.message ??
       (!canStart

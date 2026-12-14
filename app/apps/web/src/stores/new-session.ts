@@ -3,14 +3,24 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { type DraftChoice, emptyChoice } from "@/lib/new-session";
 
-/** A project's New session draft besides its text: the options picked and the work key. */
-export interface NewSessionDraft {
-  choice: DraftChoice;
-  /** Optional §8.4 work key; sessions with the same key are flagged as duplicates. */
-  workKey: string;
+export interface StarterIssueDraftRef {
+  readonly repo: string;
+  readonly number: number;
+  readonly title: string;
+  readonly syncedAt: string | null;
 }
 
-export const emptyNewSessionDraft: NewSessionDraft = { choice: emptyChoice, workKey: "" };
+export interface NewSessionDraft {
+  choice: DraftChoice;
+  workKey: string;
+  starterIssue?: StarterIssueDraftRef | null;
+}
+
+export const emptyNewSessionDraft: NewSessionDraft = {
+  choice: emptyChoice,
+  workKey: "",
+  starterIssue: null,
+};
 
 interface NewSessionState {
   /** By project id. Kept in the browser (localStorage), never on the server. */
@@ -23,7 +33,7 @@ interface NewSessionState {
   firstMessages: Record<string, UserInputInit>;
   setChoice: (projectId: string, choice: Partial<DraftChoice>) => void;
   setWorkKey: (projectId: string, workKey: string) => void;
-  /** Forget a project's draft options and work key (after its session started). */
+  setStarterIssue: (projectId: string, starterIssue: StarterIssueDraftRef | null) => void;
   reset: (projectId: string) => void;
   setFirstMessage: (sessionId: string, input: UserInputInit) => void;
 }
@@ -51,6 +61,13 @@ export const useNewSessionStore = create<NewSessionState>()(
       setWorkKey: (projectId, workKey) =>
         set((s) => ({
           drafts: { ...s.drafts, [projectId]: { ...getNewSessionDraft(s, projectId), workKey } },
+        })),
+      setStarterIssue: (projectId, starterIssue) =>
+        set((s) => ({
+          drafts: {
+            ...s.drafts,
+            [projectId]: { ...getNewSessionDraft(s, projectId), starterIssue },
+          },
         })),
       reset: (projectId) =>
         set((s) => {

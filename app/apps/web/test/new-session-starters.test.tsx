@@ -1,4 +1,4 @@
-import type { UserInputInit } from "@codeden/contracts";
+import type { StarterIssuesListResponse, UserInputInit } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
@@ -12,10 +12,11 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { ClientProvider } from "@/lib/api";
+import { ApiRequestError, ClientProvider } from "@/lib/api";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import {
+  buildStarterIssueDraftPrompt,
   canApplyUndoDraft,
   getStarterCopy,
   resolveStarterBlockKind,
@@ -88,13 +89,21 @@ async function openInRouter(client: CodeDenClient, initialProjectId = GITHUB_PRO
       return <NewSessionPage projectId={projectId} />;
     },
   });
+  const sessionRoute = createRoute({
+    getParentRoute: () => root,
+    path: "/sessions/$sessionId",
+    component: function SessionView() {
+      const { sessionId } = sessionRoute.useParams();
+      return <p data-testid="session-route">{sessionId}</p>;
+    },
+  });
   const homeRoute = createRoute({
     getParentRoute: () => root,
     path: "/",
     component: () => <p data-testid="home-route">Home</p>,
   });
   const router = createRouter({
-    routeTree: root.addChildren([projectRoute, homeRoute]),
+    routeTree: root.addChildren([projectRoute, sessionRoute, homeRoute]),
     history: createMemoryHistory({
       initialEntries: [`/projects/${initialProjectId}/new`],
     }),
@@ -242,7 +251,7 @@ describe("new-session-starters pure helpers", () => {
     ).toBe(false);
   });
 
-  it("separates SC1 pending notice from offline and permission block notices", async () => {
+  it("separates starter issue notice states across capability, offline, sync, and block states", async () => {
     const snap = await createMockClient().getSnapshot();
     const ghProject = snap.projects.find((p) => p.id === GITHUB_PROJECT);
     const localProject = snap.projects.find((p) => p.id === LOCAL_PROJECT);
@@ -250,22 +259,113 @@ describe("new-session-starters pure helpers", () => {
     expect(localProject).toBeTruthy();
     if (!ghProject || !localProject) return;
 
-    expect(resolveStarterIssueNoticeKind(ghProject, false, null)).toBe("sc1_pending");
-    expect(resolveStarterIssueNoticeKind(ghProject, true, null)).toBe("offline");
-    expect(resolveStarterIssueNoticeKind(ghProject, false, "policy_blocked")).toBe("none");
-    expect(resolveStarterIssueNoticeKind(localProject, false, null)).toBe("none");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: ghProject,
+        offline: false,
+        blockKind: null,
+        capabilityAvailable: false,
+        loading: false,
+        queryError: false,
+        responseStatus: null,
+        itemCount: 0,
+      }),
+    ).toBe("unsupported");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: ghProject,
+        offline: false,
+        blockKind: null,
+        capabilityAvailable: true,
+        loading: false,
+        queryError: false,
+        responseStatus: "never_synced",
+        itemCount: 0,
+      }),
+    ).toBe("never_synced");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: ghProject,
+        offline: false,
+        blockKind: null,
+        capabilityAvailable: true,
+        loading: false,
+        queryError: false,
+        responseStatus: "stale",
+        itemCount: 0,
+      }),
+    ).toBe("stale");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: ghProject,
+        offline: false,
+        blockKind: null,
+        capabilityAvailable: true,
+        loading: false,
+        queryError: false,
+        responseStatus: "ok",
+        itemCount: 0,
+      }),
+    ).toBe("empty");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: ghProject,
+        offline: false,
+        blockKind: null,
+        capabilityAvailable: true,
+        loading: false,
+        queryError: false,
+        responseStatus: "ok",
+        itemCount: 1,
+      }),
+    ).toBe("none");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: ghProject,
+        offline: true,
+        blockKind: null,
+        capabilityAvailable: true,
+        loading: false,
+        queryError: false,
+        responseStatus: null,
+        itemCount: 0,
+      }),
+    ).toBe("offline");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: ghProject,
+        offline: false,
+        blockKind: "policy_blocked",
+        capabilityAvailable: true,
+        loading: false,
+        queryError: false,
+        responseStatus: "never_synced",
+        itemCount: 0,
+      }),
+    ).toBe("none");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: localProject,
+        offline: false,
+        blockKind: null,
+        capabilityAvailable: true,
+        loading: false,
+        queryError: false,
+        responseStatus: "unlinked",
+        itemCount: 0,
+      }),
+    ).toBe("none");
   });
 });
 
 describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle guards", () => {
-  it("never calls GitHub issues/issue/sync APIs before SC1 (#1008) is wired and shows pending notice", async () => {
+  it("uses minimal SC1 starter-issues API without calling legacy GitHub issues/sync endpoints", async () => {
     const { client, startSession, githubIssues, githubIssue, githubSync } = createSpiedClient();
     renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
     const status = await screen.findByTestId("starter-issue-status");
-    expect(status.getAttribute("data-issue-status")).toBe("sc1_pending");
-    expect(status.textContent).toContain("서버 최소 조회 기능");
+    expect(status.getAttribute("data-issue-status")).toBe("never_synced");
     expect(githubIssues).not.toHaveBeenCalled();
     expect(githubIssue).not.toHaveBeenCalled();
     expect(githubSync).not.toHaveBeenCalled();
@@ -608,5 +708,359 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
       getDraft(useComposerStore.getState(), newSessionDraftKey(LOCAL_PROJECT)).attachments,
     ).toHaveLength(1);
     expect(startSession).not.toHaveBeenCalled();
+  });
+
+  it("shows linked open issues before examples, separates read-only detail/session navigation from draft fill, and revalidates before explicit send", async () => {
+    const sampleIssue = {
+      repo: "example/storefront",
+      number: 42,
+      title: "Login blank screen $(rm -rf /)",
+      state: "open",
+      reasonKind: "needs_confirmation" as const,
+      lastActivityAt: "2026-12-14T00:00:00Z",
+      latestSessionId: "s-prev-42",
+      latestSessionTitle: "Earlier login debug",
+      linkedSessionCount: 2,
+      linkSource: "session" as const,
+    };
+    const listSpy = vi.fn(async () => ({
+      status: "ok" as const,
+      repo: "example/storefront",
+      syncedAt: "2026-12-14T00:05:00Z",
+      staleAfterSec: 900,
+      items: [sampleIssue],
+    }));
+    const revalidateSpy = vi.fn(async () => ({
+      valid: true,
+      status: "ok" as const,
+      repo: "example/storefront",
+      number: 42,
+      syncedAt: "2026-12-14T00:06:00Z",
+      staleAfterSec: 900,
+      item: sampleIssue,
+    }));
+
+    const { client, startSession } = createSpiedClient({
+      starterIssues: { list: listSpy, revalidate: revalidateSpy },
+    });
+    const { router } = await openInRouter(client, GITHUB_PROJECT);
+
+    const issuesSection = await screen.findByTestId("starter-issues-section");
+    const examplesSection = screen.getByTestId("starter-examples-section");
+    expect(
+      Boolean(
+        issuesSection.compareDocumentPosition(examplesSection) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ),
+    ).toBe(true);
+
+    fireEvent.click(screen.getByTestId("starter-issue-view-42"));
+    const detail = await screen.findByTestId("starter-issue-detail");
+    expect(detail.textContent).toContain("#42");
+    expect(detail.textContent).toContain("Login blank screen $(rm -rf /)");
+    expect(startSession).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("starter-issue-open-session"));
+    expect(await screen.findByTestId("session-route")).toBeTruthy();
+    expect(screen.getByTestId("session-route").textContent).toBe("s-prev-42");
+    expect(startSession).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await router.navigate({
+        to: "/projects/$projectId/new",
+        params: { projectId: GITHUB_PROJECT },
+      });
+    });
+    await screen.findByTestId("starter-issue-card-42");
+
+    fireEvent.click(screen.getByTestId("starter-issue-draft-42"));
+    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+    expect(box.value).toBe(buildStarterIssueDraftPrompt("ko", 42));
+    expect(box.value).not.toContain("rm -rf");
+    expect(startSession).not.toHaveBeenCalled();
+    expect(screen.getByTestId("starter-issue-draft-pill")).toBeTruthy();
+
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(revalidateSpy).toHaveBeenCalledTimes(1));
+    expect(revalidateSpy).toHaveBeenCalledWith(GITHUB_PROJECT, 42, {
+      repo: "example/storefront",
+      forSend: true,
+    });
+    await waitFor(() => expect(startSession).toHaveBeenCalledTimes(1));
+    expect(startSession.mock.calls[0]?.[0]?.issue).toEqual({
+      number: 42,
+      url: "https://github.com/example/storefront/issues/42",
+      title: "Login blank screen $(rm -rf /)",
+    });
+  });
+
+  it("blocks automatic send without losing draft or attachments when pre-send revalidation fails (closed, repo_mismatch, stale, 403, offline, unsupported)", async () => {
+    const sampleIssue = {
+      repo: "example/storefront",
+      number: 42,
+      title: "Checkout regression",
+      state: "open",
+      reasonKind: "failed_work" as const,
+      lastActivityAt: "2026-12-14T00:00:00Z",
+      latestSessionId: "s-prev-42",
+      latestSessionTitle: "Failed checkout run",
+      linkedSessionCount: 1,
+      linkSource: "session" as const,
+    };
+
+    const cases: Array<{
+      name: string;
+      expectedStatus: string;
+      revalidate: NonNullable<CodeDenClient["starterIssues"]>["revalidate"];
+      offline?: boolean;
+      dropCapability?: boolean;
+    }> = [
+      {
+        name: "closed",
+        expectedStatus: "closed",
+        revalidate: async () => ({
+          valid: false,
+          status: "closed",
+          repo: "example/storefront",
+          number: 42,
+          syncedAt: "2026-12-14T00:06:00Z",
+          staleAfterSec: 900,
+          item: null,
+        }),
+      },
+      {
+        name: "repo_mismatch",
+        expectedStatus: "repo_mismatch",
+        revalidate: async () => ({
+          valid: false,
+          status: "repo_mismatch",
+          repo: "other/repo",
+          number: 42,
+          syncedAt: "2026-12-14T00:06:00Z",
+          staleAfterSec: 900,
+          item: null,
+        }),
+      },
+      {
+        name: "stale",
+        expectedStatus: "stale",
+        revalidate: async () => ({
+          valid: false,
+          status: "stale",
+          repo: "example/storefront",
+          number: 42,
+          syncedAt: "2026-12-13T00:00:00Z",
+          staleAfterSec: 900,
+          item: null,
+        }),
+      },
+      {
+        name: "permission_denied",
+        expectedStatus: "permission_denied",
+        revalidate: async () => {
+          throw new ApiRequestError(403, "readonly_scope", "Forbidden");
+        },
+      },
+      {
+        name: "offline",
+        expectedStatus: "offline",
+        offline: true,
+        revalidate: async () => {
+          throw new Error("should not call when offline");
+        },
+      },
+      {
+        name: "unsupported",
+        expectedStatus: "unsupported",
+        dropCapability: true,
+        revalidate: async () => {
+          throw new Error("should not call when capability missing");
+        },
+      },
+    ];
+
+    for (const tc of cases) {
+      localStorage.clear();
+      useComposerStore.setState({ drafts: {}, focusToken: 0 });
+      useNewSessionStore.setState({ drafts: {}, firstMessages: {} });
+      useConnectionStore.setState({ disconnected: false, auth: "ok", hostMode: "normal" });
+
+      const base = createMockClient();
+      const baseSnap = await base.getSnapshot();
+      const { client, startSession } = createSpiedClient({
+        getSnapshot: async () =>
+          tc.dropCapability
+            ? {
+                ...baseSnap,
+                capabilities: {
+                  schema: baseSnap.capabilities?.schema ?? 1,
+                  items: {
+                    ...baseSnap.capabilities?.items,
+                    "sessions.starter_issues": {
+                      state: "unavailable" as const,
+                      reason: "disabled" as const,
+                    },
+                  },
+                },
+              }
+            : baseSnap,
+        starterIssues: {
+          list: async () => ({
+            status: "ok",
+            repo: "example/storefront",
+            syncedAt: "2026-12-14T00:05:00Z",
+            staleAfterSec: 900,
+            items: [sampleIssue],
+          }),
+          revalidate: tc.revalidate,
+        },
+      });
+
+      const rendered = renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, {
+        withRouter: true,
+      });
+      await screen.findByTestId("new-session");
+      const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+
+      if (tc.dropCapability) {
+        const st = await screen.findByTestId("starter-issue-status");
+        expect(st.getAttribute("data-issue-status")).toBe("unsupported");
+        act(() => {
+          useComposerStore
+            .getState()
+            .setText(newSessionDraftKey(GITHUB_PROJECT), buildStarterIssueDraftPrompt("ko", 42));
+          useNewSessionStore.getState().setStarterIssue(GITHUB_PROJECT, {
+            repo: "example/storefront",
+            number: 42,
+            title: sampleIssue.title,
+            syncedAt: null,
+          });
+        });
+      } else {
+        await screen.findByTestId("starter-issue-card-42");
+        fireEvent.click(screen.getByTestId("starter-issue-draft-42"));
+      }
+
+      pasteImage(box);
+      await screen.findByRole("button", { name: "Remove image.png" });
+      const expectedText = box.value;
+
+      if (tc.offline) {
+        act(() => {
+          useConnectionStore.setState({ disconnected: true });
+        });
+      }
+
+      fireEvent.keyDown(box, { key: "Enter" });
+      const banner = await screen.findByTestId("starter-issue-send-blocked");
+      expect(banner.getAttribute("data-revalidation-status"), tc.name).toBe(tc.expectedStatus);
+      expect(startSession, tc.name).not.toHaveBeenCalled();
+      expect(box.value, tc.name).toBe(expectedText);
+      expect(
+        getDraft(useComposerStore.getState(), newSessionDraftKey(GITHUB_PROJECT)).attachments,
+        tc.name,
+      ).toHaveLength(1);
+
+      fireEvent.click(screen.getByTestId("starter-issue-blocked-unlink"));
+      expect(screen.queryByTestId("starter-issue-send-blocked")).toBeNull();
+      expect(box.value, tc.name).toBe(expectedText);
+      rendered.unmount();
+    }
+  });
+
+  it("never overwrites active typing or leaks across projects when delayed starter-issues response resolves, and deduplicates double Enter during revalidation", async () => {
+    const delayedList = Promise.withResolvers<StarterIssuesListResponse>();
+    const delayedReval = Promise.withResolvers<{
+      valid: boolean;
+      status: "ok";
+      repo: string;
+      number: number;
+      syncedAt: string;
+      staleAfterSec: number;
+      item: null;
+    }>();
+    const listSpy = vi.fn((projectId: string) => {
+      if (projectId === GITHUB_PROJECT) return delayedList.promise;
+      return Promise.resolve<StarterIssuesListResponse>({
+        status: "never_synced",
+        repo: "example/billing",
+        syncedAt: null,
+        staleAfterSec: 900,
+        items: [],
+      });
+    });
+    const revalidateSpy = vi.fn(() => delayedReval.promise);
+    const { client, startSession } = createSpiedClient({
+      starterIssues: { list: listSpy, revalidate: revalidateSpy },
+    });
+    const { router } = await openInRouter(client, GITHUB_PROJECT);
+
+    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "사용자가 입력 중인 소중한 초안" } });
+
+    await act(async () => {
+      delayedList.resolve({
+        status: "ok",
+        repo: "example/storefront",
+        syncedAt: "2026-12-14T00:05:00Z",
+        staleAfterSec: 900,
+        items: [
+          {
+            repo: "example/storefront",
+            number: 99,
+            title: "Delayed issue",
+            state: "open",
+            reasonKind: "linked_open",
+            lastActivityAt: "2026-12-14T00:04:00Z",
+            latestSessionId: null,
+            latestSessionTitle: null,
+            linkedSessionCount: 1,
+            linkSource: "session",
+          },
+        ],
+      });
+      await Promise.resolve();
+    });
+    expect(box.value).toBe("사용자가 입력 중인 소중한 초안");
+
+    await act(async () => {
+      await router.navigate({
+        to: "/projects/$projectId/new",
+        params: { projectId: OTHER_PROJECT },
+      });
+    });
+    expect(screen.queryByTestId("starter-issue-card-99")).toBeNull();
+
+    await act(async () => {
+      await router.navigate({
+        to: "/projects/$projectId/new",
+        params: { projectId: GITHUB_PROJECT },
+      });
+    });
+    act(() => {
+      useNewSessionStore.getState().setStarterIssue(GITHUB_PROJECT, {
+        repo: "example/storefront",
+        number: 99,
+        title: "Delayed issue",
+        syncedAt: "2026-12-14T00:05:00Z",
+      });
+    });
+    const boxBack = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+    fireEvent.keyDown(boxBack, { key: "Enter" });
+    fireEvent.keyDown(boxBack, { key: "Enter" });
+    await waitFor(() => expect(revalidateSpy).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      delayedReval.resolve({
+        valid: true,
+        status: "ok",
+        repo: "example/storefront",
+        number: 99,
+        syncedAt: "2026-12-14T00:06:00Z",
+        staleAfterSec: 900,
+        item: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(startSession).toHaveBeenCalledTimes(1));
   });
 });

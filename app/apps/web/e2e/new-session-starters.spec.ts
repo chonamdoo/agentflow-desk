@@ -288,7 +288,7 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
   }
 });
 
-test("github-kind project with an explicitly issue-linked session: zero unapproved GitHub issue API calls before SC1 (#1008) and clean project teardown", async ({
+test("github-kind project with an explicitly issue-linked session: SC1 minimal read before sync (never_synced), zero legacy GitHub calls, and clean project teardown", async ({
   browser,
 }, testInfo) => {
   const repoDir = makeTempGithubRemoteRepo(testInfo.outputPath("sc2-gh-repo"));
@@ -341,10 +341,14 @@ test("github-kind project with an explicitly issue-linked session: zero unapprov
       ),
     ).toBe(true);
 
+    const starterIssueCalls: string[] = [];
     page.on("request", (req) => {
       const url = req.url();
       if (/\/api\/projects\/[^/]+\/github\/(issues|issue|sync)/.test(url)) {
         githubIssueCalls.push(`${req.method()} ${url}`);
+      }
+      if (/\/api\/projects\/[^/]+\/starter-issues/.test(url)) {
+        starterIssueCalls.push(`${req.method()} ${url}`);
       }
       if (req.method() === "POST" && /\/api\/sessions(\b|\/)/.test(url)) {
         sessionPosts.push(url);
@@ -355,7 +359,7 @@ test("github-kind project with an explicitly issue-linked session: zero unapprov
     await expect(page.getByTestId("new-session")).toBeVisible();
     const status = page.getByTestId("starter-issue-status");
     await expect(status).toBeVisible();
-    await expect(status).toHaveAttribute("data-issue-status", "sc1_pending");
+    await expect(status).toHaveAttribute("data-issue-status", "never_synced");
 
     await page.getByTestId("starter-card-guide").click();
     await expect(page.getByTestId("new-session-guide")).toBeVisible();
@@ -363,6 +367,7 @@ test("github-kind project with an explicitly issue-linked session: zero unapprov
     await page.getByTestId("starter-card-run_project").click();
     await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
 
+    expect(starterIssueCalls.length).toBeGreaterThanOrEqual(1);
     expect(githubIssueCalls).toEqual([]);
     expect(sessionPosts).toEqual([]);
   } finally {
