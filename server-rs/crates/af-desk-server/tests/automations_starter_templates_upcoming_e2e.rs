@@ -1452,7 +1452,29 @@ async fn t5_project_overrides_cron_event_pause_skip_restart_and_compat() {
             .await;
     assert!(
         tick2_dup.is_empty(),
-        "restarted scheduler must not re-fire skipped or executed per-project slots: {tick2_dup:?}"
+        "recreated scheduler state must not re-fire skipped or executed per-project slots: {tick2_dup:?}"
+    );
+
+    let reopened_db = Arc::new(
+        af_desk_db::DeskDb::open(db.db_path().expect("db path"), None).expect("reopen db"),
+    );
+    let reopened_runtime = AutomationRuntime {
+        db: Arc::clone(&reopened_db),
+        state: Arc::clone(&srv_state.batch3_state),
+        realtime: Arc::clone(&srv_state.batch4_state),
+        data_dir: h.data_dir.clone(),
+    };
+    let mut reopened_sched = AutomationSchedulerState::new(base_ms + 60_000);
+    let tick2_reopened = run_automation_scheduler_tick(
+        &reopened_runtime,
+        &power_gate,
+        &mut reopened_sched,
+        base_ms + 120_000,
+    )
+    .await;
+    assert!(
+        tick2_reopened.is_empty(),
+        "reopened DeskDb process restart must not re-fire skipped or executed per-project slots: {tick2_reopened:?}"
     );
 
     let legacy_slot_ms = base_ms + 180_000;
