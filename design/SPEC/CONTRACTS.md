@@ -1013,7 +1013,7 @@ af hold [--global | --project <id|경로>] --pause | --cancel | --clear
 ```
 af project add [<경로>] | remove <id|경로> | list | set <id|경로> [--max-live-runs <n>] [--review-floor single|cross_provider]
 af state-root                                        # {"resolved","source"} 를 낸다 (§25.1)
-af install [--project <id|경로> | --all]             # kit 를 넣거나 올린다 (§25.4)
+af install [--project <id|경로> | --root <경로> | --all]   # kit 를 넣거나 올린다 (§25.4)
 af host claim --origin <origin> [--host <id>]        # --host 를 생략하면 <state>/host-id
 af host id
 af gc --run <run>                                    # 끝난 run 의 워크트리를 지운다
@@ -1182,7 +1182,7 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
 ```
 
 - **`cards[]`.** origin마다 가장 최근 요청으로 §8을 계산한 것에, **origin 없이 시작한 run**(터미널에서 `af start`만 친 것)을 `key: "run:<run>"`, `origin: null`로 더한다. 터미널에서 시작한 일도 앱에 카드로 보인다(§7.5의 P2).
-- **`actions[]`.** 기준 코드가 이미 계산하는 다음 명령(`af:af-cli/src/project.rs`의 `next_command`와 승인 명령)과 열린 결정·spec 항목에서 만든다. `argv`는 **그대로 `af`에 넘기면 되는** 인자다(`--worktree` 포함). 앱의 승인·결정·spec 버튼은 이 `argv`를 그대로 부르고, 사람은 터미널에서 그대로 친다(§7.5의 P6). 범위 안에서 부른 `af status --board`에는 빈 배열이다(워커는 승인 토큰을 받지 못한다, §5.3).
+- **`actions[]`.** 기준 코드가 이미 계산하는 다음 명령(`af:af-cli/src/project.rs`의 `next_command`와 승인 명령)과 열린 결정·spec 항목에서 만든다. `argv`는 **그대로 `af`에 넘기면 되는** 인자다(`--worktree` 포함). 앱의 승인·결정·spec 버튼은 이 `argv`를 그대로 부르고, 사람은 터미널에서 그대로 친다(§7.5의 P6). 범위 안에서 부른 `af status --board`에는 빈 배열이다(워커는 승인 토큰을 받지 못한다, §5.3). 서버(`POST /api/af/act`)는 실행 직전 신뢰된 최신 보드의 `actions[]`에서 프로젝트·run·동작(`op`·`index`·`action_key`)·선택지(`choice`/`choice_key` 또는 `input: "text"`의 `text`)·소유자 권한을 재검증하고, 유일하게 일치한 원본 `argv`만 허용된 고정 `af`로 `AF_HUMAN_SURFACE=1`(`human: true`)을 붙여 실행한다. 임의 사용자 입력 명령·`body.argv` 전달·셸 호출·미지원 `af act` 합성은 금지한다. 불일치·철회·모호·비허용 선택지 형식(예: `--if-unanswered` 없는 선택지)·stale 상태에서는 `403`/`409`로 거절하며 CLI 호출은 `0`건이어야 한다.
 - **`review`(`afdesk/6`).** 전부 그 run의 원장과, 원장의 `bundle.pinned`가 `digest`로 고정한 프로필 사본(§4.5)에서 계산한다. 체크아웃의 설정 파일이나 호스트의 구독 판정에서 읽지 않는다. 화면의 "이 run에 쓰인 리뷰어"는 이 필드만 읽는다.
   - `floor`: genesis에 고정된 `review_floor`(없으면 `"cross_provider"`, §15.2). `required`: 필요한 승인 수(§15.2). `max_parallel`: 고정된 프로필 사본의 `review.max_parallel`(없으면 1).
   - `slots`: 가장 최근에 채택된 리뷰의 슬롯을 슬롯 번호 순으로. `reviewer`·`verdict`·`seq`는 `evidence.review`에서, `model_requested`·`model_observed`·`effort`는 같은 슬롯의 `cost.call{kind: reviewer}`에서 온다. 채택된 리뷰가 없으면 빈 배열이다.
@@ -1230,10 +1230,13 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 
 ### 20.3 서버 메모리의 계산 INBOX (A/B)
 
-- af 출처의 INBOX 항목은 서버 DB에 행을 만들지 않고 읽을 때 계산해 합친다(`M1.md` C12). id는 `af:`로 시작하고, 서버는 `af:`로 시작하는 id의 DB 행을 만들지 않는다. Rust 서버가 계산하는 항목은 붙이기 루프의 Class B 두 종류(`attach_failed`, `attach_stalled` — `AFDESK_B_OFF=1`이면 0건)와 실행 중 sterile-git 경로 겹침의 Class A 한 종류(`conflict` — `AFDESK_B_OFF=1`에서도 유지)다.
+- af 출처의 INBOX 항목은 서버 DB에 행을 만들지 않고 읽을 때 계산해 합친다(`M1.md` C12). id는 `af:`로 시작하고, 서버는 `af:`로 시작하는 id의 DB 행을 만들지 않는다. Rust 서버가 계산하는 항목은 최신 보드 안정 필드 `actions[]`(및 `actions[]`가 비고 `waiting.kind == "human"`일 때의 대체 안내, 비안정 `waiting_on` 미사용)에서 유도하는 Class A 세 종류(`approval`, `question`, `spec_approval` — `AFDESK_B_OFF=1`에서도 유지, DB 미저장), 붙이기 루프의 Class B 두 종류(`attach_failed`, `attach_stalled` — `AFDESK_B_OFF=1`이면 0건), 실행 중 sterile-git 경로 겹침의 Class A 한 종류(`conflict` — `AFDESK_B_OFF=1`에서도 유지)다.
 
   | `kind` | `id` | 보이는 동안 | `notify` | `resolution.af` |
   |---|---|---|---|---|
+  | `approval` | `af:<project>:<card key>:approval:<i>` (또는 `actions[]` 빈 `waiting.kind == "human"` 대체 `af:<project>:<card key>:approval`) | 최신 보드에서 `card_state == "NEEDS_YOU"`이고 해당 run의 `actions[i].op == "approve"`인 동안 (Class A) | `needs_you` | `{op: "act", endpoint: "/api/af/act", body: {project, run, op, index, action_key}, project, cardKey, run, action, argv}` (대체 항목은 `body: null`) |
+  | `question` | `af:<project>:<card key>:question:<i>` | 최신 보드에서 `card_state == "NEEDS_YOU"`이고 해당 run의 `actions[i].op == "decide"`인 동안 (Class A) | `needs_you` | `{op: "act", endpoint: "/api/af/act", body: {project, run, op, index, action_key}, project, cardKey, run, action, argv}` |
+  | `spec_approval` | `af:<project>:<card key>:spec_approval:<i>` | 최신 보드에서 `card_state == "NEEDS_YOU"`이고 해당 run의 `actions[i].op`이 `spec_approve` 또는 `spec_confirm`인 동안 (Class A) | `needs_you` | `{op: "act", endpoint: "/api/af/act", body: {project, run, op, index, action_key}, project, cardKey, run, action, argv}` |
   | `attach_failed` | `af:<project>:<card key>:attach_failed` | 그 카드가 되풀이 제한으로 쉬는 동안 (Class B) | `failure` | `{project, cardKey, run, exitCode, stderrTail, backoffUntil}` |
   | `attach_stalled` | `af:<project>:<card key>:attach_stalled` | 그 카드가 정체 상한으로 멈춘 동안 (Class B) | `needs_you` | `{project, cardKey, run, attempt, waitingKind, cardState, turns}` |
   | `conflict` | `af:<project>:<card key>:conflict` | 실행 중 sterile-git(`base_oid..HEAD` ∪ `status --porcelain=v1 -z -uall`) 경로 겹침이 미해소인 동안 (Class A) | `needs_you` | `{project, cardKey, run, overlappingRuns[], overlappingPaths[]}` |
@@ -1359,7 +1362,7 @@ gates:
 
 *(내장 7종 그래프는 `afdesk/1..4`로 계속 실행할 수 있으며, 커스텀 v2 YAML 조합을 시작하거나 `bundle.pinned.graph.definition`이 있는 커스텀 run에 relay 동사를 보낼 때만 `afdesk/5`가 필요하다 — §14, §23. `< afdesk/5` kit에서 커스텀 v2 YAML을 시작할 때는 위 표대로 미완료 run이 없고 기계 층 `af`가 `afdesk/5`를 지원하면 자동 갱신하며, 미완료 run이 있으면 `78`(`kit_upgrade_blocked`), 기계 층/relay 대상이 `afdesk/5`를 지원하지 않으면 `78`(`kit_too_old`)로 fail-closed 된다.)*
 
-- `af install [--project <id|경로> | --all]`: 사람이 판 차이를 없앨 때 부른다(§23). 같은 표를 따르되 "필요한 단계가 있어도 판이 다르면 올린다". 끝나지 않은 run이 있으면 78.
+- `af install [--project <id|경로> | --root <경로> | --all]`: 사람이 판 차이를 없앨 때 부른다(§23). 같은 표를 따르되 "필요한 단계가 있어도 판이 다르면 올린다". 끝나지 않은 run이 있으면 `78`(`kit_upgrade_blocked`), 상태 뿌리가 어긋나면 `78`(`state_root_mismatch`), 미등록 ID면 `2`(`project_not_found`)다. Desk HTTP `POST /api/af/install`은 `human: true`(`AF_HUMAN_SURFACE=1`)로 호출하며, 본문에 `path`가 있으면 `install --root <path> --remove-v1-registrations`, `project`만 있으면 `install --project <id>`(요청 시 `--remove-v1-registrations` 포함)를 전달한다.
 - `af-board/1`의 `kit`와 `af project list`, `af doctor --all`이 저장소마다 `{version, digest, capabilities, differs_from_machine}`을 낸다. 앱은 이것을 프로젝트 목록에 보인다.
 - kit를 넣는 일은 기준 코드의 `af_install::install`(`af:af-install/src/install.rs`) 그대로다(자체 lock과 journal이 있다). 이 계약이 더하는 것은 "언제 부르는가"와 "끝나지 않은 run이 있으면 올리지 않는다"뿐이다.
 
@@ -2307,6 +2310,12 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-15, 설계 변경 (`#1216` 소유자 명시 승인 — `§16.3`·`§19`·`§20.3`·`§25.4`·`M1.md` C12/§4 정합)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§20.3`·`M1.md` C12 정합 및 `§19`·`§16.3`·`§25.4`·`M1.md` §4 명확화(`#1216#issuecomment-7699774182`, `#1216#issuecomment-7701980160`): (a) `approval`·`question`·`spec_approval` INBOX 항목은 최신 보드의 안정 필드 `actions[]`(및 `actions[]`가 빈 `waiting.kind == "human"` 대체)에서만 계산(Class A)하며 서버 DB에 저장하지 않음(비안정 `waiting_on` 미사용), (b) `POST /api/af/act`는 실행 직전 신뢰된 최신 보드 `actions[]`에서 프로젝트·run·동작·선택지·소유자 권한을 재검증해 유일하게 일치한 원본 `argv`만 고정 `af`로 `human: true` 실행하며 임의 명령·셸·미지원 `af act` 합성 금지(불일치·철회·모호·비허용 선택지·stale 시 CLI 호출 `0`건), (c) `POST /api/af/install`은 `{project}` 시 `install --project <id>`, `{path}` 시 `install --root <path> --remove-v1-registrations`를 `human: true`로 전달하고 화면 쓰기 조작의 `AF_HUMAN_SURFACE=1` 경계와 활성 run `78` 보호를 유지 | 고정 `af 2.0.0-alpha.2`에 없는 합성 `af act` 호출과 `waiting_on` 비안정 필드 의존·계산 INBOX 누락·화면 쓰기 `human: false`·`install --project` 대상 어긋남을 계약과 서버 단일 경계에서 함께 바로잡기 위함(원장·정형 모델 무변경) | `design/SPEC/{CONTRACTS,M1}.md`, `af-desk-db`(`projection.rs`), `af-desk-server`(`features/af_cli/{cli,attach_inbox}.rs`, `server.rs`, `tests/pinned_af_capability_contract.rs`), Web C13 E2E(`app/apps/web/e2e/af-c13.spec.ts`) |
 
 ### 2026-12-14, 설계 변경 (`#1194` 대안 A 소유자 승인, `#1193` Phase B 선행 계약 — B1/B3/B2)
 

@@ -1326,3 +1326,131 @@ async fn post_af_cost_does_not_trigger_projector_refresh() {
     );
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn af_act_board_revalidation_and_computed_inbox_e2e() {
+    let guard = TempGuard::new("af-act-e2e");
+    let root = guard.path().to_path_buf();
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let state_root = root.join("state");
+    let repo_dir = root.join("act-repo");
+    for d in [&data_dir, &lock_dir, &state_root, &repo_dir] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+
+    let approve_argv = json!(["continue", "--run", "run-act-e2e", "--approve", "tok-e2e"]);
+    let approve_action = json!({
+        "op": "approve",
+        "label": "Approve E2E",
+        "approval_id": "tok-e2e",
+        "question": "Approve this run",
+        "argv": approve_argv
+    });
+    let approve_key =
+        af_desk_server::features::af_cli::attach_inbox::af_action_key(&approve_action)
+            .expect("action key");
+
+    let board_file = root.join("board.json");
+    let board_json = json!({
+        "schema": "af-board/1",
+        "state_root": state_root.display().to_string(),
+        "global": { "hold": null, "roles": [] },
+        "self": { "version": "0.1.0" },
+        "projects": [{
+            "id": "proj-act-e2e",
+            "path": repo_dir.display().to_string(),
+            "kit": { "version": "2.0.0-alpha.2" },
+            "board": {
+                "schema": "af-board/1",
+                "runs": [{
+                    "run": "run-act-e2e",
+                    "origin": "card:act-1",
+                    "desired": "live",
+                    "card_state": "NEEDS_YOU",
+                    "actions": [approve_action]
+                }],
+                "requests": [],
+                "cards": [{
+                    "key": "act-1",
+                    "origin": "card:act-1",
+                    "title": "Act Card",
+                    "provider": "claude",
+                    "host": "host-1",
+                    "request_id": "req-act-1",
+                    "run": "run-act-e2e",
+                    "card_state": "NEEDS_YOU"
+                }],
+                "prs": [],
+                "roles": [],
+                "scope": null,
+                "control": { "hold": null },
+                "project": { "id": "proj-act-e2e" },
+                "capacity": { "max_live_runs": 2, "counted": 1 }
+            }
+        }]
+    });
+    fs::write(&board_file, board_json.to_string()).expect("write board");
+    install_fake_af(&root.join("bin"), &data_dir, &state_root, &board_file, None);
+
+    let srv = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    wait_until_async(
+        "computed af approval inbox item appears from live projection",
+        Duration::from_secs(5),
+        || async {
+            let (st, inbox) = http_req(port, Method::GET, "/api/inbox", None).await;
+            st == StatusCode::OK
+                && inbox.as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|i| i["id"] == "af:proj-act-e2e:act-1:approval:0")
+                })
+        },
+    )
+    .await;
+
+    let (st, stale) = http_req(
+        port,
+        Method::POST,
+        "/api/af/act",
+        Some(json!({
+            "project": "proj-act-e2e",
+            "run": "run-act-e2e",
+            "op": "approve",
+            "index": 0,
+            "action_key": "stale-key"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(stale["error"]["code"], "action_unavailable");
+
+    let (st, ok_act) = http_req(
+        port,
+        Method::POST,
+        "/api/af/act",
+        Some(json!({
+            "project": "proj-act-e2e",
+            "run": "run-act-e2e",
+            "op": "approve",
+            "index": 0,
+            "action_key": approve_key
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_act}");
+    let calls = fs::read_to_string(data_dir.join("af-calls.jsonl")).expect("af-calls.jsonl");
+    let matched = calls
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|v| v["kind"] == "write" && v["human"] == true && v["argv"] == approve_argv);
+    assert!(
+        matched,
+        "af-calls.jsonl must log original approve argv with human:true"
+    );
+    srv.shutdown().await;
+}

@@ -71,6 +71,16 @@ impl ProjectedRunCompletionMap {
 }
 
 #[derive(Debug, Clone)]
+pub struct ProjectedNeedsYouRun {
+    pub project: String,
+    pub card_key: String,
+    pub title: Option<String>,
+    pub request_id: Option<String>,
+    pub run: Option<String>,
+    pub row_json: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ProjectionReader {
     db_path: std::path::PathBuf,
 }
@@ -264,6 +274,58 @@ impl ProjectionReader {
         Ok(ProjectionPrShaLookup::NoPrForRun)
     }
 
+    pub fn list_needs_you_board_entries(&self) -> Vec<ProjectedNeedsYouRun> {
+        let Some(conn) = self.open_readonly() else {
+            return Vec::new();
+        };
+        if require_projection_tables(&conn, true).is_err() {
+            return Vec::new();
+        }
+        let cards_raw = read_projection_cards(&conn);
+        let runs_raw = read_projection_runs(&conn);
+        let mut runs_by_key: HashMap<(String, String), Value> = HashMap::new();
+        for (_, project, run, _, _, row_json) in runs_raw {
+            if let Ok(val) = serde_json::from_str::<Value>(&row_json) {
+                runs_by_key.insert((project, run), val);
+            }
+        }
+        let mut out = Vec::new();
+        for card in cards_raw {
+            if card.card_state.as_deref() != Some("NEEDS_YOU") {
+                continue;
+            }
+            let row_json = card.run.as_ref().and_then(|run_id| {
+                runs_by_key
+                    .get(&(card.project.clone(), run_id.clone()))
+                    .cloned()
+            });
+            out.push(ProjectedNeedsYouRun {
+                project: card.project,
+                card_key: card.key,
+                title: card.title,
+                request_id: card.request_id,
+                run: card.run,
+                row_json,
+            });
+        }
+        out
+    }
+
+    pub fn lookup_run_board_json(&self, project_id: &str, run_id: &str) -> Option<Value> {
+        let conn = self.open_readonly()?;
+        if require_projection_tables(&conn, true).is_err() {
+            return None;
+        }
+        let raw: String = conn
+            .query_row(
+                "SELECT row_json FROM runs WHERE project = ?1 AND run = ?2 LIMIT 1",
+                [project_id, run_id],
+                |r| r.get(0),
+            )
+            .ok()?;
+        serde_json::from_str::<Value>(&raw).ok()
+    }
+
     pub fn build_af_state_json(&self, machine_state_root: Option<&str>) -> Value {
         let Some(conn) = self.open_readonly() else {
             return empty_af_state(machine_state_root);
@@ -349,6 +411,13 @@ impl ProjectionReader {
                 .filter_map(|(_, _, _, _, _, rj)| serde_json::from_str(rj).ok())
                 .collect();
 
+            let proj_state_root = board_meta
+                .as_ref()
+                .and_then(|m| m.get("project"))
+                .and_then(|p| p.get("state_root"))
+                .and_then(Value::as_str);
+            let proj_mismatch = state_roots_differ(proj_state_root, machine_state_root);
+
             board_meta_cache.insert(id.clone(), board_meta);
 
             let kit_val: Value = kit_json
@@ -372,7 +441,10 @@ impl ProjectionReader {
             }
             obj.insert("hold".to_string(), proj_hold);
             obj.insert("scope".to_string(), scope);
-            obj.insert("state_root_mismatch".to_string(), Value::Bool(false));
+            obj.insert(
+                "state_root_mismatch".to_string(),
+                Value::Bool(proj_mismatch),
+            );
             projects_json.push(Value::Object(obj));
         }
 
@@ -380,6 +452,18 @@ impl ProjectionReader {
             let meta = board_meta_cache.get(&c.project).and_then(|m| m.as_ref());
             all_cards.push(c.to_json(meta));
         }
+
+        let root_mismatch = state_roots_differ(state_root.as_deref(), machine_state_root);
+        let root_warning = if root_mismatch {
+            match (machine_state_root, state_root.as_deref()) {
+                (Some(host), Some(af_root)) => Some(format!(
+                    "Host state root ({host}) differs from af state root ({af_root})"
+                )),
+                _ => None,
+            }
+        } else {
+            None
+        };
 
         let mut root = serde_json::Map::new();
         root.insert(
@@ -392,8 +476,14 @@ impl ProjectionReader {
                 .map(|s| Value::String(s.to_string()))
                 .unwrap_or(Value::Null),
         );
-        root.insert("state_root_mismatch".to_string(), Value::Bool(false));
-        root.insert("state_root_warning".to_string(), Value::Null);
+        root.insert(
+            "state_root_mismatch".to_string(),
+            Value::Bool(root_mismatch),
+        );
+        root.insert(
+            "state_root_warning".to_string(),
+            root_warning.map(Value::String).unwrap_or(Value::Null),
+        );
         root.insert("hold".to_string(), hold);
         if let Some(unreg) = unregistered {
             root.insert("unregistered_scopes".to_string(), unreg);
@@ -402,6 +492,29 @@ impl ProjectionReader {
         root.insert("cards".to_string(), Value::Array(all_cards));
         root.insert("runs".to_string(), Value::Array(all_runs));
         Value::Object(root)
+    }
+}
+
+fn normalize_state_root_for_compare(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.trim_end_matches('/');
+    if stripped.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+fn state_roots_differ(af_root: Option<&str>, host_root: Option<&str>) -> bool {
+    match (
+        af_root.and_then(normalize_state_root_for_compare),
+        host_root.and_then(normalize_state_root_for_compare),
+    ) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
     }
 }
 
@@ -686,6 +799,70 @@ mod tests {
             ProjectionPrShaLookup::ProjectionUnavailable
         );
         drop(conn);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn state_root_mismatch_and_needs_you_lookup_reflect_projection_board() {
+        let dir = temp_dir();
+        let snapshot = serde_json::json!({
+            "schema": "af-board/1",
+            "state_root": "/custom/af/state",
+            "projects": [{
+                "id": "proj-1",
+                "path": dir.display().to_string(),
+                "board": {
+                    "cards": [{
+                        "key": "card-1",
+                        "origin": "card:card-1",
+                        "title": "Need approval",
+                        "provider": "claude",
+                        "host": "host-1",
+                        "request_id": "req-1",
+                        "run": "run-1",
+                        "card_state": "NEEDS_YOU"
+                    }],
+                    "runs": [{
+                        "run": "run-1",
+                        "desired": "live",
+                        "card_state": "NEEDS_YOU",
+                        "actions": [{
+                            "op": "approve",
+                            "label": "Approve",
+                            "argv": ["continue", "--run", "run-1", "--approve", "tok-1"]
+                        }]
+                    }]
+                }
+            }]
+        });
+        assert!(
+            crate::ProjectionWriter::for_data_dir(&dir)
+                .apply_snapshot_json(&snapshot.to_string())
+                .expect("apply snapshot")
+                .is_complete()
+        );
+        let reader = ProjectionReader::for_data_dir(&dir);
+        let mismatch = reader.build_af_state_json(Some("/host/af/state"));
+        assert_eq!(mismatch["state_root_mismatch"], true);
+        assert!(
+            mismatch["state_root_warning"]
+                .as_str()
+                .unwrap_or("")
+                .contains("differs from af state root")
+        );
+        let aligned = reader.build_af_state_json(Some("/custom/af/state/"));
+        assert_eq!(aligned["state_root_mismatch"], false);
+        assert!(aligned["state_root_warning"].is_null());
+
+        let entries = reader.list_needs_you_board_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].project, "proj-1");
+        assert_eq!(entries[0].card_key, "card-1");
+        assert_eq!(entries[0].run.as_deref(), Some("run-1"));
+        let run_json = reader
+            .lookup_run_board_json("proj-1", "run-1")
+            .expect("run json");
+        assert_eq!(run_json["actions"][0]["op"], "approve");
         fs::remove_dir_all(dir).expect("cleanup");
     }
 }

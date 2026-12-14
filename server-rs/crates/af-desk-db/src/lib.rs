@@ -116,7 +116,7 @@ pub use project_brief_read::{
     ProjectQaReadAccess, ScopedOpenInboxItem, ScopedProjectQaBrief, ScopedProjectQaOutcome,
     SealedAfRunReceiptInfo, resolve_bot_project_readable_ids,
 };
-pub use projection::{ProjectionPrShaLookup, ProjectionReader};
+pub use projection::{ProjectedNeedsYouRun, ProjectionPrShaLookup, ProjectionReader};
 pub use projection_writer::{ProjectionApplyReport, ProjectionWriter};
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
 pub use rusqlite;

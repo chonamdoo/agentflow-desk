@@ -303,6 +303,9 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        if op == "act" {
+            return Some(handle_af_act(ctx, &body).await);
+        }
         let discovery = ctx.model_discovery.cloned();
         let data_dir = ctx.data_dir.to_path_buf();
         let resolve = move |provider: SupportedProvider, id: &str| {
@@ -341,7 +344,7 @@ pub async fn handle(
             } else {
                 match resolve_af_project_cwd(ctx.data_dir, pid) {
                     Some(p) => p,
-                    None if !pid.is_empty() => PathBuf::from(pid),
+                    None if !pid.is_empty() && Path::new(pid).is_dir() => PathBuf::from(pid),
                     None => ctx.data_dir.to_path_buf(),
                 }
             }
@@ -398,7 +401,7 @@ pub async fn handle(
             };
             started_host_id = Some(host_id);
         }
-        if op == "install" && !argv.iter().any(|a| a == "--root") {
+        if op == "install" && !argv.iter().any(|a| a == "--root" || a == "--project") {
             argv.push("--root".to_string());
             argv.push(cwd.display().to_string());
             if body
@@ -415,9 +418,7 @@ pub async fn handle(
         } else {
             AfCallKind::Write
         };
-        let human = op != "cost"
-            && (matches!(op, "start" | "abort" | "abort-run" | "claim" | "close")
-                || body.get("human").and_then(Value::as_bool).unwrap_or(false));
+        let human = kind == AfCallKind::Write;
         let force_cleanup = body.get("forceCleanup").and_then(Value::as_bool);
         if op == "start" || op == "pm-start" {
             let start_host_mode = ctx.host_state.current_mode();
@@ -530,11 +531,13 @@ pub async fn handle(
             && let Ok(out) = &res
             && !out.timed_out
             && out.code == Some(0)
-            && let Some(root) = crate::policy_shadow::extract_explicit_flag_value(&argv, "--root")
         {
+            let root = crate::policy_shadow::extract_explicit_flag_value(&argv, "--root")
+                .map(ToString::to_string)
+                .unwrap_or_else(|| cwd.display().to_string());
             ctx.state
                 .provider_update
-                .record_af_install_success(ctx.data_dir, root);
+                .record_af_install_success(ctx.data_dir, &root);
         }
         if op == "start"
             && let Ok(ref out) = res
@@ -604,6 +607,351 @@ pub async fn handle(
     }
 
     None
+}
+
+fn parse_safe_action_argv(val: Option<&Value>) -> Option<Vec<String>> {
+    let items = val?.as_array()?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let s = item.as_str()?;
+        if s.is_empty() || s.contains('\0') {
+            return None;
+        }
+        out.push(s.to_string());
+    }
+    Some(out)
+}
+
+fn has_flag_value(argv: &[String], flag: &str, expected: Option<&str>) -> bool {
+    argv.windows(2).any(|pair| {
+        pair[0] == flag && !pair[1].is_empty() && expected.is_none_or(|want| pair[1] == want)
+    })
+}
+
+fn resolve_validated_act_command(
+    run_id: &str,
+    op: &str,
+    index: usize,
+    action_key: &str,
+    body: &Value,
+    run_json: &Value,
+) -> Result<(Vec<String>, Option<String>), (StatusCode, &'static str, &'static str)> {
+    if let Some(card_state) = run_json.get("card_state").and_then(Value::as_str)
+        && card_state != "NEEDS_YOU"
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Run is no longer waiting for human action.",
+        ));
+    }
+    let Some(actions) = run_json.get("actions").and_then(Value::as_array) else {
+        return Err((
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Latest board has no executable actions for this run.",
+        ));
+    };
+    let matches: Vec<(usize, &Value)> = actions
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            item.get("op").and_then(Value::as_str) == Some(op)
+                && super::attach_inbox::af_action_key(item).as_deref() == Some(action_key)
+        })
+        .collect();
+    if matches.len() != 1 || matches[0].0 != index {
+        return Err((
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Requested action is missing, stale, or ambiguous on the latest board.",
+        ));
+    }
+    let action = matches[0].1;
+    match op {
+        "approve" => {
+            let Some(argv) = parse_safe_action_argv(action.get("argv")) else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Approval action has invalid argv on the latest board.",
+                ));
+            };
+            if argv.first().map(String::as_str) != Some("continue")
+                || !has_flag_value(&argv, "--run", Some(run_id))
+                || !has_flag_value(&argv, "--approve", None)
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Approval action argv does not match the allowed continue --approve contract.",
+                ));
+            }
+            Ok((argv, None))
+        }
+        "spec_approve" | "spec_confirm" => {
+            let Some(argv) = parse_safe_action_argv(action.get("argv")) else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Spec action has invalid argv on the latest board.",
+                ));
+            };
+            if argv.first().map(String::as_str) != Some("spec")
+                || !matches!(argv.get(1).map(String::as_str), Some("approve" | "confirm"))
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Spec action argv does not match the allowed spec approval contract.",
+                ));
+            }
+            Ok((argv, None))
+        }
+        "decide" => {
+            let Some(decision_id) = action
+                .get("decision")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Decision action is missing decision identifier.",
+                ));
+            };
+            if action.get("input").and_then(Value::as_str) == Some("text") {
+                let Some(text) = body
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "Non-empty text answer is required for text decision actions.",
+                    ));
+                };
+                let Some(argv) = parse_safe_action_argv(action.get("argv")) else {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "action_unavailable",
+                        "Text decision action has invalid argv on the latest board.",
+                    ));
+                };
+                if !super::attach_inbox::is_valid_text_decision_argv(&argv)
+                    || argv[5] != run_id
+                    || argv[7] != decision_id
+                {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "action_unavailable",
+                        "Text decision argv failed contract validation.",
+                    ));
+                }
+                return Ok((argv, Some(text.to_string())));
+            }
+            let Some(choices) = action.get("choices").and_then(Value::as_array) else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Decision action has no choices on the latest board.",
+                ));
+            };
+            let req_choice = body
+                .get("choice")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let req_choice_key = body
+                .get("choice_key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            if req_choice.is_none() && req_choice_key.is_none() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Decision choice or choice_key is required.",
+                ));
+            }
+            let matched_choices: Vec<&Value> = choices
+                .iter()
+                .filter(|choice| {
+                    let key_ok = req_choice_key.is_none_or(|want| {
+                        super::attach_inbox::af_action_choice_key(choice).as_deref() == Some(want)
+                    });
+                    let label_ok = req_choice.is_none_or(|want| {
+                        choice.get("label").and_then(Value::as_str) == Some(want)
+                    });
+                    key_ok && label_ok
+                })
+                .collect();
+            if matched_choices.len() != 1 {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Decision choice is missing, stale, or ambiguous on the latest board.",
+                ));
+            }
+            let Some(argv) = parse_safe_action_argv(matched_choices[0].get("argv")) else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Decision choice has invalid argv on the latest board.",
+                ));
+            };
+            if !super::attach_inbox::is_valid_conditional_choice_argv(&argv)
+                || argv[5] != run_id
+                || argv[10] != decision_id
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Decision choice argv is unavailable or missing --if-unanswered guard.",
+                ));
+            }
+            Ok((argv, None))
+        }
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Unsupported board action op.",
+        )),
+    }
+}
+
+async fn handle_af_act(ctx: &Batch2Context<'_>, body: &Value) -> Response<Full<Bytes>> {
+    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+        return json_error_opts(
+            StatusCode::FORBIDDEN,
+            "owner_approval_required",
+            "Only an owner session may execute board approval, decision, or spec actions.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    if body.get("argv").is_some() {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Client-supplied argv is forbidden for /api/af/act.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let Some(project) = non_empty_body_str(body, &["project"]) else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Project is required.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let Some(run_id) = non_empty_body_str(body, &["run"]) else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Run is required.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let Some(op) = non_empty_body_str(body, &["op"]) else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Action op is required.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    if !matches!(op, "approve" | "spec_approve" | "spec_confirm" | "decide") {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Action op must be approve, spec_approve, spec_confirm, or decide.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let Some(index) = body
+        .get("index")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+    else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Action index is required.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let Some(action_key) = non_empty_body_str(body, &["action_key"]) else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "action_key is required.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let Some(cwd) = resolve_af_project_cwd(ctx.data_dir, project) else {
+        return json_error_opts(
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Project is not registered in the latest board projection.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let reader = ProjectionReader::for_data_dir(ctx.data_dir);
+    let Some(run_json) = reader.lookup_run_board_json(project, run_id) else {
+        return json_error_opts(
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Run is not present on the latest board projection.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let (argv, stdin_text) =
+        match resolve_validated_act_command(run_id, op, index, action_key, body, &run_json) {
+            Ok(v) => v,
+            Err((status, code, msg)) => {
+                return json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp);
+            }
+        };
+    let publish_cred = ctx_publish_credential(ctx);
+    let res = invoke_af_with_options_and_stdin(
+        AfInvokeOptions {
+            home_dir: ctx.data_dir,
+            cwd: &cwd,
+            argv: &argv,
+            kind: AfCallKind::Write,
+            human: true,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+            publish_credential: publish_cred,
+        },
+        stdin_text.as_deref().map(str::as_bytes),
+    )
+    .await;
+    let mutated = res
+        .as_ref()
+        .is_ok_and(|out| !out.timed_out && out.code == Some(0));
+    let response = af_result_response(res, ctx);
+    if mutated
+        && let Some(state) = &ctx.server_state
+        && let Some(projector) = &state.af_projector
+    {
+        projector.notify_refresh();
+    }
+    response
 }
 
 fn should_reconcile_project_remove(out: &AfInvokeResult, force_cleanup: Option<bool>) -> bool {
@@ -974,6 +1322,21 @@ fn build_af_op_argv_with_mode(
                     path.to_string(),
                     "--remove-v1-registrations".to_string(),
                 ]
+            } else if let Some(project) = non_empty_body_str(body, &["project"]) {
+                let mut out = vec![
+                    "install".to_string(),
+                    "--project".to_string(),
+                    project.to_string(),
+                ];
+                if body
+                    .get("removeV1Registrations")
+                    .or_else(|| body.get("remove_v1_registrations"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    out.push("--remove-v1-registrations".to_string());
+                }
+                out
             } else {
                 vec!["install".to_string()]
             }
@@ -1152,8 +1515,9 @@ fn build_af_op_argv_with_mode(
                 true,
             )));
         }
-        "publish" | "pause" | "resume" | "unhold" | "approve" | "decide" | "act" | "merge"
-        | "retro" => vec![op.to_string()],
+        "publish" | "pause" | "resume" | "unhold" | "approve" | "decide" | "merge" | "retro" => {
+            vec![op.to_string()]
+        }
         _ => return Ok(None),
     };
     if let Some(run) = body.get("run").and_then(Value::as_str) {

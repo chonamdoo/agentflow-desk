@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use af_desk_server::features::af_cli::attach_inbox::{af_action_choice_key, af_action_key};
 use af_desk_server::features::af_cli::cli::{
     build_screen_af_op_argv, default_xdg_af_state_root_if_locked_from,
     resolve_af_executable_with_env,
@@ -20,10 +21,14 @@ use af_desk_server::features::af_cli::review::{
     AFDESK_AGY_REVIEW_CAPABILITY, AFDESK_REVIEW_CAPABILITY,
 };
 use af_desk_server::git_env::command_std_without_git_env;
-use http::{Method, StatusCode};
+use bytes::Bytes;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
 use sandbox_env::SandboxHarness;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::net::TcpStream;
 
 const BASELINE: [&str; 4] = ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4"];
 const PINNED_CAPABILITIES: [&str; 5] = ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4", "afdesk/5"];
@@ -333,7 +338,7 @@ async fn pinned_cli_advertises_desk_commands_and_flags() {
         let result = run(&h, &af, &args, code);
         assert!(result.contains(expected), "{op} {args:?}: {result}");
     }
-    for op in ["pm-start", "unhold", "approve", "decide", "act"] {
+    for op in ["pm-start", "unhold", "approve", "decide"] {
         let (argv, _) = build_screen_af_op_argv(op, &target, &|_, _| None)
             .unwrap()
             .unwrap();
@@ -345,6 +350,25 @@ async fn pinned_cli_advertises_desk_commands_and_flags() {
             Some(format!("af: unknown or unsupported command: \"{}\"", args.join(" ")).as_str())
         );
     }
+    assert!(
+        build_screen_af_op_argv("act", &target, &|_, _| None)
+            .unwrap()
+            .is_none(),
+        "synthetic af act must never be constructed"
+    );
+    assert_eq!(
+        build_screen_af_op_argv("install", &json!({"project": "proj-c13"}), &|_, _| None)
+            .unwrap()
+            .unwrap(),
+        (
+            vec![
+                "install".to_string(),
+                "--project".to_string(),
+                "proj-c13".to_string()
+            ],
+            true
+        )
+    );
     for (op, body, usage, expected) in [
         (
             "install",
@@ -467,5 +491,554 @@ async fn desk_diagnostics_argv_reads_pinned_board() {
         let call: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
         assert_eq!(call["argv"], json!(["status", "--board"]));
     }
+    h.shutdown().await;
+}
+
+async fn send_with_bearer(
+    port: u16,
+    method: Method,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let payload = body
+        .map(|v| serde_json::to_vec(&v).expect("json"))
+        .unwrap_or_default();
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"));
+    if let Some(tok) = bearer {
+        builder = builder.header("authorization", format!("Bearer {tok}"));
+    }
+    if !payload.is_empty() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let req = builder
+        .body(Full::new(Bytes::from(payload)))
+        .expect("request");
+    let resp = sender.send_request(req).await.expect("send");
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+fn count_af_calls(data_dir: &Path) -> usize {
+    fs::read_to_string(data_dir.join("af-calls.jsonl"))
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_computed_inbox() {
+    let h = SandboxHarness::start("pinned-act-inbox").await;
+    let (af, _, _) = verified_af(&h.root);
+    run(&h, "git", &["init", "-q"], 0);
+    let repo_path = h.repo_dir.canonicalize().unwrap();
+    let state_root_dir = h.home_dir.join(".local/state/agent-flow");
+    fs::write(
+        h.data_dir.join("tools.lock.json"),
+        json!({
+            "schema": 1,
+            "af": { "path": af, "stateRoot": state_root_dir }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (st, added) = h
+        .request(
+            Method::POST,
+            "/api/af/project-add",
+            Some(json!({ "path": repo_path })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{added}");
+    assert_eq!(added["code"], 0, "{added}");
+    let registration: Value =
+        serde_json::from_str(added["stdout"].as_str().unwrap_or("")).expect("project-add json");
+    let project_id = registration["project"]["id"].as_str().unwrap().to_string();
+
+    let approve_argv = json!([
+        "continue",
+        "--run",
+        "019a1b2c-3d4e-7f80-9123-456789abcd01",
+        "--approve",
+        "appr-tok-1"
+    ]);
+    let approve_action = json!({
+        "op": "approve",
+        "label": "작업 승인하기",
+        "approval_id": "appr-tok-1",
+        "question": "승인 필요 작업",
+        "argv": approve_argv
+    });
+    let approve_key = af_action_key(&approve_action).expect("approve action key");
+
+    let wt_path = repo_path.join("wt/decision").display().to_string();
+    let legacy_choice_argv = json!([
+        "decision",
+        "answer",
+        "--worktree",
+        wt_path,
+        "--run",
+        "019a1b2c-3d4e-7f80-9123-456789abcd02",
+        "--option",
+        "1",
+        "--",
+        "dec-e2e"
+    ]);
+    let valid_choice_argv = json!([
+        "decision",
+        "answer",
+        "--worktree",
+        wt_path,
+        "--run",
+        "019a1b2c-3d4e-7f80-9123-456789abcd02",
+        "--option",
+        "2",
+        "--if-unanswered",
+        "--",
+        "dec-e2e"
+    ]);
+    let legacy_choice = json!({
+        "label": "빠르게 실행",
+        "value": "fast",
+        "argv": legacy_choice_argv
+    });
+    let valid_choice = json!({
+        "label": "안전하게 실행",
+        "value": "safe",
+        "argv": valid_choice_argv
+    });
+    let decide_action = json!({
+        "op": "decide",
+        "decision": "dec-e2e",
+        "question": "실행 방식을 선택하세요",
+        "choices": [legacy_choice, valid_choice]
+    });
+    let decide_key = af_action_key(&decide_action).expect("decide action key");
+    let legacy_choice_key = af_action_choice_key(&legacy_choice).expect("legacy choice key");
+    let valid_choice_key = af_action_choice_key(&valid_choice).expect("valid choice key");
+
+    let spec_action = json!({
+        "op": "spec_approve",
+        "label": "규격 승인",
+        "rev": 2,
+        "delta": "update contract",
+        "argv": ["spec", "approve", "--worktree", wt_path, "rev-2"]
+    });
+    let dup_action = json!({
+        "op": "approve",
+        "label": "중복 승인",
+        "approval_id": "dup-tok",
+        "argv": [
+            "continue",
+            "--run",
+            "019a1b2c-3d4e-7f80-9123-456789abcd03",
+            "--approve",
+            "dup-tok"
+        ]
+    });
+    let dup_key = af_action_key(&dup_action).expect("dup key");
+
+    let seeded_board = json!({
+        "schema": "af-board/1",
+        "state_root": "/custom/mismatch/state",
+        "projects": [{
+            "id": project_id,
+            "path": repo_path,
+            "board": {
+                "cards": [
+                    {
+                        "key": "card-approve",
+                        "origin": "card:card-approve",
+                        "title": "승인 카드",
+                        "provider": "claude",
+                        "host": "host-1",
+                        "request_id": "req-app",
+                        "run": "019a1b2c-3d4e-7f80-9123-456789abcd01",
+                        "card_state": "NEEDS_YOU"
+                    },
+                    {
+                        "key": "card-decide",
+                        "origin": "card:card-decide",
+                        "title": "결정 카드",
+                        "provider": "claude",
+                        "host": "host-1",
+                        "request_id": "req-dec",
+                        "run": "019a1b2c-3d4e-7f80-9123-456789abcd02",
+                        "card_state": "NEEDS_YOU"
+                    },
+                    {
+                        "key": "card-dup",
+                        "origin": "card:card-dup",
+                        "title": "중복 카드",
+                        "provider": "claude",
+                        "host": "host-1",
+                        "request_id": "req-dup",
+                        "run": "019a1b2c-3d4e-7f80-9123-456789abcd03",
+                        "card_state": "NEEDS_YOU"
+                    },
+                    {
+                        "key": "card-stale",
+                        "origin": "card:card-stale",
+                        "title": "진행중 카드",
+                        "provider": "claude",
+                        "host": "host-1",
+                        "request_id": "req-stale",
+                        "run": "019a1b2c-3d4e-7f80-9123-456789abcd04",
+                        "card_state": "WORKING"
+                    }
+                ],
+                "runs": [
+                    {
+                        "run": "019a1b2c-3d4e-7f80-9123-456789abcd01",
+                        "desired": "live",
+                        "card_state": "NEEDS_YOU",
+                        "actions": [approve_action, spec_action]
+                    },
+                    {
+                        "run": "019a1b2c-3d4e-7f80-9123-456789abcd02",
+                        "desired": "live",
+                        "card_state": "NEEDS_YOU",
+                        "actions": [decide_action]
+                    },
+                    {
+                        "run": "019a1b2c-3d4e-7f80-9123-456789abcd03",
+                        "desired": "live",
+                        "card_state": "NEEDS_YOU",
+                        "actions": [dup_action, dup_action]
+                    },
+                    {
+                        "run": "019a1b2c-3d4e-7f80-9123-456789abcd04",
+                        "desired": "live",
+                        "card_state": "WORKING",
+                        "worktree": wt_path,
+                        "actions": [approve_action]
+                    }
+                ]
+            }
+        }]
+    });
+    let report = af_desk_db::ProjectionWriter::for_data_dir(&h.data_dir)
+        .apply_snapshot_json(&seeded_board.to_string())
+        .unwrap();
+    assert!(report.is_complete(), "{report:?}");
+
+    let (st, inbox_resp) = h.request(Method::GET, "/api/inbox", None).await;
+    assert_eq!(st, StatusCode::OK, "{inbox_resp}");
+    let inbox_items = inbox_resp
+        .as_array()
+        .unwrap_or_else(|| panic!("expected inbox array, got: {inbox_resp}"));
+    let ids: Vec<&str> = inbox_items
+        .iter()
+        .filter_map(|i| i["id"].as_str())
+        .collect();
+    assert!(
+        ids.contains(&format!("af:{project_id}:card-approve:approval:0").as_str()),
+        "missing approval inbox item: {ids:?}"
+    );
+    assert!(
+        ids.contains(&format!("af:{project_id}:card-approve:spec_approval:1").as_str()),
+        "missing spec_approval inbox item: {ids:?}"
+    );
+    assert!(
+        ids.contains(&format!("af:{project_id}:card-decide:question:0").as_str()),
+        "missing question inbox item: {ids:?}"
+    );
+    let db = af_desk_db::DeskDb::open(
+        &h.data_dir.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
+    assert!(
+        db.list_inbox(None, None, 100).expect("db inbox").is_empty(),
+        "computed af inbox items must never be persisted in DB"
+    );
+
+    let (st, install_ok) = h
+        .request(
+            Method::POST,
+            "/api/af/install",
+            Some(json!({ "project": project_id })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{install_ok}");
+    assert_eq!(install_ok["code"], 0, "{install_ok}");
+    let audit = fs::read_to_string(h.data_dir.join("af-calls.jsonl")).unwrap();
+    let install_call: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        install_call["argv"],
+        json!(["install", "--project", project_id])
+    );
+    assert_eq!(install_call["human"], true);
+    assert_eq!(install_call["kind"], "write");
+
+    let (st, install_missing) = h
+        .request(
+            Method::POST,
+            "/api/af/install",
+            Some(json!({ "project": "unregistered-id-9999" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{install_missing}");
+    assert_eq!(install_missing["code"], 2, "{install_missing}");
+    assert!(
+        install_missing["stderr"]
+            .as_str()
+            .unwrap_or("")
+            .contains("project_not_found"),
+        "{install_missing}"
+    );
+
+    let (st, hold_clear) = h
+        .request(
+            Method::POST,
+            "/api/af/hold",
+            Some(json!({ "project": project_id, "mode": "clear" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{hold_clear}");
+    assert_eq!(hold_clear["code"], 0, "{hold_clear}");
+    let audit = fs::read_to_string(h.data_dir.join("af-calls.jsonl")).unwrap();
+    let hold_call: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+    assert_eq!(hold_call["argv"], json!(["hold", "--clear"]));
+    assert_eq!(hold_call["human"], true);
+
+    for (endpoint, body, expected_argv) in [
+        (
+            "/api/af/abort",
+            json!({ "project": project_id, "card": "card-approve" }),
+            json!(["abort", "--origin", "card:card-approve"]),
+        ),
+        (
+            "/api/af/abort",
+            json!({ "project": project_id, "requestId": "019a1b2c-3d4e-7f80-9123-456789abcd01" }),
+            json!(["abort", "--request", "019a1b2c-3d4e-7f80-9123-456789abcd01"]),
+        ),
+        (
+            "/api/af/abort-run",
+            json!({ "project": project_id, "run": "019a1b2c-3d4e-7f80-9123-456789abcd01" }),
+            json!(["abort", "--run", "019a1b2c-3d4e-7f80-9123-456789abcd01"]),
+        ),
+        (
+            "/api/af/pause",
+            json!({ "project": project_id, "run": "019a1b2c-3d4e-7f80-9123-456789abcd01" }),
+            json!(["pause", "--run", "019a1b2c-3d4e-7f80-9123-456789abcd01"]),
+        ),
+        (
+            "/api/af/resume",
+            json!({ "project": project_id, "run": "019a1b2c-3d4e-7f80-9123-456789abcd01" }),
+            json!(["resume", "--run", "019a1b2c-3d4e-7f80-9123-456789abcd01"]),
+        ),
+    ] {
+        let (st, op_resp) = h.request(Method::POST, endpoint, Some(body)).await;
+        assert_eq!(st, StatusCode::OK, "{endpoint}: {op_resp}");
+        assert!(
+            !op_resp["stderr"]
+                .as_str()
+                .unwrap_or("")
+                .contains("needs_human"),
+            "{endpoint} must carry AF_HUMAN_SURFACE=1: {op_resp}"
+        );
+        let audit = fs::read_to_string(h.data_dir.join("af-calls.jsonl")).unwrap();
+        let last_call: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+        assert_eq!(last_call["argv"], expected_argv, "{endpoint}");
+        assert_eq!(last_call["human"], true, "{endpoint}");
+        assert_eq!(last_call["kind"], "write", "{endpoint}");
+    }
+
+    let (st, issued) = h
+        .request(
+            Method::POST,
+            "/api/network/mobile-pair",
+            Some(json!({ "scope": "mobile:standard", "allowLoopback": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{issued}");
+    let pair_code = issued["code"].as_str().unwrap().to_string();
+    let (st, exchanged) = send_with_bearer(
+        h.server().port(),
+        Method::POST,
+        "/api/auth/pair/exchange",
+        None,
+        Some(json!({
+            "code": pair_code,
+            "deviceName": "StdActPhone",
+            "scope": "mobile:standard"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{exchanged}");
+    let std_token = exchanged["sessionToken"].as_str().unwrap().to_string();
+
+    let calls_before_rejections = count_af_calls(&h.data_dir);
+
+    let (st, non_owner) = send_with_bearer(
+        h.server().port(),
+        Method::POST,
+        "/api/af/act",
+        Some(&std_token),
+        Some(json!({
+            "project": project_id,
+            "run": "019a1b2c-3d4e-7f80-9123-456789abcd01",
+            "op": "approve",
+            "index": 0,
+            "action_key": approve_key
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{non_owner}");
+    assert_eq!(non_owner["error"]["code"], "owner_approval_required");
+
+    for (expected_status, expected_code, payload) in [
+        (
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            json!({
+                "project": project_id,
+                "run": "019a1b2c-3d4e-7f80-9123-456789abcd01",
+                "op": "approve",
+                "index": 0,
+                "action_key": approve_key,
+                "argv": ["status"]
+            }),
+        ),
+        (
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            json!({
+                "project": project_id,
+                "run": "019a1b2c-3d4e-7f80-9123-456789abcd01",
+                "op": "approve",
+                "index": 0,
+                "action_key": "mismatched-key"
+            }),
+        ),
+        (
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            json!({
+                "project": project_id,
+                "run": "019a1b2c-3d4e-7f80-9123-456789abcd01",
+                "op": "approve",
+                "index": 1,
+                "action_key": approve_key
+            }),
+        ),
+        (
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            json!({
+                "project": project_id,
+                "run": "019a1b2c-3d4e-7f80-9123-456789abcd02",
+                "op": "decide",
+                "index": 0,
+                "action_key": decide_key,
+                "choice": "빠르게 실행",
+                "choice_key": legacy_choice_key
+            }),
+        ),
+        (
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            json!({
+                "project": project_id,
+                "run": "019a1b2c-3d4e-7f80-9123-456789abcd03",
+                "op": "approve",
+                "index": 0,
+                "action_key": dup_key
+            }),
+        ),
+        (
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            json!({
+                "project": project_id,
+                "run": "019a1b2c-3d4e-7f80-9123-456789abcd04",
+                "op": "approve",
+                "index": 0,
+                "action_key": approve_key
+            }),
+        ),
+    ] {
+        let (st, resp) = h.request(Method::POST, "/api/af/act", Some(payload)).await;
+        assert_eq!(st, expected_status, "{resp}");
+        assert_eq!(resp["error"]["code"], expected_code, "{resp}");
+    }
+
+    assert_eq!(
+        count_af_calls(&h.data_dir),
+        calls_before_rejections,
+        "rejected /api/af/act calls must produce 0 CLI invocations"
+    );
+
+    let (st, act_approve) = h
+        .request(
+            Method::POST,
+            "/api/af/act",
+            Some(json!({
+                "project": project_id,
+                "run": "019a1b2c-3d4e-7f80-9123-456789abcd01",
+                "op": "approve",
+                "index": 0,
+                "action_key": approve_key
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{act_approve}");
+    let audit = fs::read_to_string(h.data_dir.join("af-calls.jsonl")).unwrap();
+    let approve_call: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+    assert_eq!(approve_call["argv"], approve_argv);
+    assert_eq!(approve_call["human"], true);
+    assert_eq!(approve_call["kind"], "write");
+    assert_ne!(approve_call["argv"][0], "act");
+    assert!(
+        !act_approve["stderr"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unknown or unsupported command"),
+        "{act_approve}"
+    );
+
+    let (st, act_decide) = h
+        .request(
+            Method::POST,
+            "/api/af/act",
+            Some(json!({
+                "project": project_id,
+                "run": "019a1b2c-3d4e-7f80-9123-456789abcd02",
+                "op": "decide",
+                "index": 0,
+                "action_key": decide_key,
+                "choice": "안전하게 실행",
+                "choice_key": valid_choice_key
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{act_decide}");
+    let audit = fs::read_to_string(h.data_dir.join("af-calls.jsonl")).unwrap();
+    let decide_call: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+    assert_eq!(decide_call["argv"], valid_choice_argv);
+    assert_eq!(decide_call["human"], true);
+    assert_eq!(decide_call["kind"], "write");
+    assert!(
+        !act_decide["stderr"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unknown or unsupported command"),
+        "{act_decide}"
+    );
+
     h.shutdown().await;
 }
