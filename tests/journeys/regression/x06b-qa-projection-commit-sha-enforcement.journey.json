@@ -1,0 +1,304 @@
+{
+  "schemaVersion": 1,
+  "id": "X06b-qa-projection-commit-sha-enforcement",
+  "title": "추적 프로젝트의 QA 요청은 투영 prs[].sha 자동 채움(201), 본문 commitSha 위조 거부(409 commit_sha_mismatch), PR 없음·미존재 afRun 거부(409 pr_required), afRun 누락 거부(400 invalid_request)를 집행한다",
+  "category": "regression",
+  "ciBucket": "ci2",
+  "tiers": [
+    "T0_fake"
+  ],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [
+      {
+        "name": "main",
+        "initGit": true,
+        "initialFiles": {
+          "README.md": "# X06b Tracked Projection QA Commit SHA Repo\n"
+        }
+      }
+    ],
+    "fakeProviders": {
+      "claude": {
+        "mode": "ok"
+      },
+      "codex": {
+        "mode": "ok"
+      },
+      "agy": {
+        "mode": "ok"
+      }
+    },
+    "fakeAf": true,
+    "fakeAfAllBoard": {
+      "schema": "af-board/1",
+      "state_root": "$SANDBOX_ROOT/af-state",
+      "global": {
+        "hold": null,
+        "roles": []
+      },
+      "self": {
+        "version": "0.1.0"
+      },
+      "projects": [
+        {
+          "id": "af-qa-proj",
+          "path": "$REPO_MAIN",
+          "kit": {
+            "version": "1.0.0"
+          },
+          "board": {
+            "schema": "af-board/1",
+            "runs": [
+              {
+                "run": "run-with-pr",
+                "origin": "card:qa1",
+                "desired": "done",
+                "card_state": "PR_OPEN",
+                "worktree": "$SANDBOX_ROOT/af-wt"
+              },
+              {
+                "run": "run-no-pr",
+                "origin": "card:qa2",
+                "desired": "live",
+                "card_state": "WORKING",
+                "worktree": "$SANDBOX_ROOT/af-wt"
+              }
+            ],
+            "requests": [],
+            "cards": [],
+            "prs": [
+              {
+                "run": "run-with-pr",
+                "sha": "1234567890abcdef1234567890abcdef12345678",
+                "url": "https://example.invalid/pr/42",
+                "number": 42,
+                "merged": false
+              }
+            ],
+            "roles": [],
+            "scope": null,
+            "control": {
+              "hold": null
+            },
+            "project": {
+              "id": "af-qa-proj"
+            },
+            "capacity": {
+              "max_live_runs": 2,
+              "counted": 1
+            }
+          }
+        }
+      ]
+    }
+  },
+  "clients": [
+    "clientA"
+  ],
+  "steps": [
+    {
+      "id": "x06b-create-tracked-project",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "af 투영이 추적하는 깃 저장소를 프로젝트로 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects",
+        "expectStatus": 201,
+        "body": {
+          "name": "X06b Tracked Repo",
+          "path": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "proj_id": "/project/id"
+      }
+    },
+    {
+      "id": "x06b-wait-live-projection",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "AfProjector가 af status --all --board로 projection.db를 채울 때까지 대기한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/af/state",
+        "expectStatus": 200,
+        "waitPollMs": 5000,
+        "expectArrayAny": {
+          "/projects": {
+            "id": "af-qa-proj"
+          }
+        }
+      }
+    },
+    {
+      "id": "x06b-web-body-without-sha-fills-from-projection",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "추적 프로젝트에서 commitSha를 생략한 웹 형식 QA 요청이 투영 prs[].sha로 자동 채움되어 201 생성·저장됨을 단언한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa/requests",
+        "expectStatus": 201,
+        "expectJson": {
+          "/requestId": "req-x06b-web-1",
+          "/commitSha": "1234567890abcdef1234567890abcdef12345678",
+          "/state": "draft"
+        },
+        "body": {
+          "requestId": "req-x06b-web-1",
+          "projectId": "$VAR_PROJ_ID",
+          "afRun": "run-with-pr",
+          "suiteId": "p0-smoke",
+          "requiredPlatforms": [
+            "android"
+          ]
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "qa_requests",
+          "where": {
+            "request_id": "req-x06b-web-1",
+            "af_run": "run-with-pr",
+            "commit_sha": "1234567890abcdef1234567890abcdef12345678"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ]
+    },
+    {
+      "id": "x06b-spoofed-commit-sha-rejected-409",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "투영 prs[].sha와 다른 본문 commitSha는 409 commit_sha_mismatch로 거부되고 DB에 기록되지 않는다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa/requests",
+        "expectStatus": 409,
+        "expectJson": {
+          "/error/code": "commit_sha_mismatch"
+        },
+        "body": {
+          "requestId": "req-x06b-spoof-1",
+          "projectId": "$VAR_PROJ_ID",
+          "afRun": "run-with-pr",
+          "commitSha": "ffffffffffffffffffffffffffffffffffffffff",
+          "suiteId": "p0-smoke",
+          "requiredPlatforms": [
+            "android"
+          ]
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "qa_requests",
+          "where": {
+            "request_id": "req-x06b-spoof-1"
+          },
+          "maxRows": 0
+        }
+      ]
+    },
+    {
+      "id": "x06b-run-without-pr-rejected-409",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "PR이 없는 afRun은 본문 commitSha가 있어도 409 pr_required로 거부되고 DB에 기록되지 않는다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa/requests",
+        "expectStatus": 409,
+        "expectJson": {
+          "/error/code": "pr_required"
+        },
+        "body": {
+          "requestId": "req-x06b-nopr-1",
+          "projectId": "$VAR_PROJ_ID",
+          "afRun": "run-no-pr",
+          "commitSha": "ffffffffffffffffffffffffffffffffffffffff",
+          "suiteId": "p0-smoke",
+          "requiredPlatforms": [
+            "android"
+          ]
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "qa_requests",
+          "where": {
+            "request_id": "req-x06b-nopr-1"
+          },
+          "maxRows": 0
+        }
+      ]
+    },
+    {
+      "id": "x06b-unknown-run-rejected-409",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "투영에 없는 미존재 afRun은 409 pr_required로 거부되고 DB에 기록되지 않는다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa/requests",
+        "expectStatus": 409,
+        "expectJson": {
+          "/error/code": "pr_required"
+        },
+        "body": {
+          "requestId": "req-x06b-unknown-1",
+          "projectId": "$VAR_PROJ_ID",
+          "afRun": "run-unknown-999",
+          "commitSha": "ffffffffffffffffffffffffffffffffffffffff",
+          "suiteId": "p0-smoke",
+          "requiredPlatforms": [
+            "android"
+          ]
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "qa_requests",
+          "where": {
+            "request_id": "req-x06b-unknown-1"
+          },
+          "maxRows": 0
+        }
+      ]
+    },
+    {
+      "id": "x06b-omitted-af-run-rejected-400",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "afRun을 생략한 QA 요청은 400 invalid_request로 거부되고 DB에 기록되지 않는다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa/requests",
+        "expectStatus": 400,
+        "expectJson": {
+          "/error/code": "invalid_request"
+        },
+        "body": {
+          "requestId": "req-x06b-no-run-1",
+          "projectId": "$VAR_PROJ_ID",
+          "commitSha": "1234567890abcdef1234567890abcdef12345678",
+          "suiteId": "p0-smoke",
+          "requiredPlatforms": [
+            "android"
+          ]
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "qa_requests",
+          "where": {
+            "request_id": "req-x06b-no-run-1"
+          },
+          "maxRows": 0
+        }
+      ]
+    }
+  ]
+}
