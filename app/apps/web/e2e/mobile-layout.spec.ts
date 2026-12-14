@@ -289,6 +289,16 @@ function overlapArea(a: Box, b: Box): number {
   return w > 0 && h > 0 ? w * h : 0;
 }
 
+async function permissionToggle(page: Page) {
+  const trigger = page.getByRole("button", { name: /^(Permissions|권한)$/ });
+  const supervised = /^(Supervised|승인 후 실행)(?:\s|$)/;
+  const target = supervised.test((await trigger.innerText()).trim())
+    ? /^(Auto|자동)(?:\s|$)/
+    : supervised;
+  const item = page.getByTestId("permissions-menu").getByRole("menuitem", { name: target });
+  return { trigger, item };
+}
+
 for (const size of SIZES) {
   test(`toasts leave the composer clear on a ${size.name}`, async ({ browser }) => {
     const { context, page } = await openContext(browser, size);
@@ -296,11 +306,9 @@ for (const size of SIZES) {
       await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${sessionId}`);
       const message = page.getByLabel(/^(Message|메시지)$/);
       await message.fill("First line\nSecond line\nThird line\nFourth line");
-      const permBtn = page.getByRole("button", { name: "Permissions" });
-      const currentPerm = ((await permBtn.textContent()) ?? "").trim();
-      const targetPerm = /Supervised|Ask/i.test(currentPerm) ? /Auto/ : /Supervised|Ask/;
-      await permBtn.tap();
-      await page.getByRole("menuitem", { name: targetPerm }).tap();
+      const { trigger, item } = await permissionToggle(page);
+      await trigger.tap();
+      await item.tap();
       const toast = page.locator("[data-sonner-toast]").first();
       await expect(toast).toBeVisible();
       await page.waitForTimeout(600);
@@ -331,11 +339,9 @@ test("toasts follow the composer as the panel and terminal move it on a desktop"
     await composer.waitFor();
     const toast = page.locator('[data-sonner-toast][data-removed="false"]');
     const expectToast = async (where: "in the corner" | "above the composer") => {
-      const permBtn = page.getByRole("button", { name: "Permissions" });
-      const currentPerm = ((await permBtn.textContent()) ?? "").trim();
-      const targetPerm = /Supervised|Ask/i.test(currentPerm) ? /Auto/ : /Supervised|Ask/;
-      await permBtn.click();
-      await page.getByRole("menuitem", { name: targetPerm }).click();
+      const { trigger, item } = await permissionToggle(page);
+      await trigger.click();
+      await item.click();
       await expect(toast).toHaveCount(1);
       await expect
         .poll(async () => {

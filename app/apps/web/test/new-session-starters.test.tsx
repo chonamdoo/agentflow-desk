@@ -1,4 +1,9 @@
-import type { UserInputInit } from "@codeden/contracts";
+import type {
+  StarterIssueItem,
+  StarterIssueRevalidationResponse,
+  StarterIssuesListResponse,
+  UserInputInit,
+} from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
@@ -22,7 +27,12 @@ import {
   resolveStarterIssueNoticeKind,
 } from "@/lib/new-session-starters";
 import { NewSessionPage } from "@/routes/new-session";
-import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/composer";
+import {
+  getDraft,
+  newSessionDraftKey,
+  purgePersistedComposerDrafts,
+  useComposerStore,
+} from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useNewSessionStore } from "@/stores/new-session";
@@ -78,6 +88,46 @@ function createSpiedClient(overrides?: Partial<CodeDenClient>) {
   return { client, startSession, githubIssues, githubIssue, githubSync };
 }
 
+function createIssueClient() {
+  const item: StarterIssueItem = {
+    repo: "acme/storefront",
+    number: 918,
+    title: "알림 중복 발송 확인",
+    state: "open",
+    reasonKind: "failed_work",
+    lastActivityAt: "2026-12-14T00:00:00.000Z",
+    latestSessionId: "s-918",
+    latestSessionTitle: "알림 점검",
+    linkedSessionCount: 1,
+    linkSource: "session",
+  };
+  const listResult: StarterIssuesListResponse = {
+    status: "ok",
+    repo: item.repo,
+    syncedAt: item.lastActivityAt,
+    staleAfterSec: 900,
+    items: [item],
+  };
+  const detailResult: StarterIssueRevalidationResponse = {
+    valid: true,
+    status: "ok",
+    repo: item.repo,
+    number: item.number,
+    syncedAt: item.lastActivityAt,
+    staleAfterSec: 900,
+    item,
+  };
+  const list = vi.fn(async () => listResult);
+  const revalidate = vi.fn(async () => detailResult);
+  return {
+    ...createSpiedClient({ starterIssues: { list, revalidate } }),
+    list,
+    revalidate,
+    listResult,
+    detailResult,
+  };
+}
+
 async function openInRouter(client: CodeDenClient, initialProjectId = GITHUB_PROJECT) {
   const root = createRootRoute({ component: Outlet });
   const projectRoute = createRoute({
@@ -123,6 +173,7 @@ beforeEach(() => {
   useConnectionStore.setState({
     disconnected: false,
     auth: "ok",
+    checkingDrafts: false,
     hostMode: "normal",
   });
   Object.defineProperty(window.navigator, "onLine", {
@@ -191,6 +242,7 @@ describe("new-session-starters pure helpers", () => {
       previousText: "old",
       appliedText: "old\n\nnew",
       appliedAttachmentIds: ["a1"],
+      appliedStarterIssue: null,
       generation: 3,
     };
     const matchingDraft = {
@@ -204,45 +256,30 @@ describe("new-session-starters pure helpers", () => {
         },
       ],
     };
+    const matching = {
+      undo,
+      liveDraft: matchingDraft,
+      liveStarterIssue: null,
+      isComposing: false,
+      projectId: LOCAL_PROJECT,
+      currentGeneration: 3,
+    };
+    expect(canApplyUndoDraft(matching)).toBe(true);
     expect(
       canApplyUndoDraft({
-        undo,
-        liveDraft: matchingDraft,
-        isComposing: false,
-        projectId: LOCAL_PROJECT,
-        currentGeneration: 3,
-      }),
-    ).toBe(true);
-    expect(
-      canApplyUndoDraft({
-        undo,
+        ...matching,
         liveDraft: { ...matchingDraft, text: "old\n\nnew edited" },
-        isComposing: false,
-        projectId: LOCAL_PROJECT,
-        currentGeneration: 3,
       }),
     ).toBe(false);
-    expect(
-      canApplyUndoDraft({
-        undo,
-        liveDraft: matchingDraft,
-        isComposing: true,
-        projectId: LOCAL_PROJECT,
-        currentGeneration: 3,
-      }),
-    ).toBe(false);
-    expect(
-      canApplyUndoDraft({
-        undo,
-        liveDraft: matchingDraft,
-        isComposing: false,
-        projectId: LOCAL_PROJECT,
-        currentGeneration: 4,
-      }),
-    ).toBe(false);
+    expect(canApplyUndoDraft({ ...matching, isComposing: true })).toBe(false);
+    expect(canApplyUndoDraft({ ...matching, currentGeneration: 4 })).toBe(false);
+    const issue = { repo: "acme/storefront", number: 918, title: "알림", syncedAt: null };
+    expect(canApplyUndoDraft({ ...matching, undo: { ...undo, appliedStarterIssue: issue } })).toBe(
+      false,
+    );
   });
 
-  it("separates SC1 pending notice from offline and permission block notices", async () => {
+  it("separates starter-issue capability, offline, and permission block notices", async () => {
     const snap = await createMockClient().getSnapshot();
     const ghProject = snap.projects.find((p) => p.id === GITHUB_PROJECT);
     const localProject = snap.projects.find((p) => p.id === LOCAL_PROJECT);
@@ -250,22 +287,65 @@ describe("new-session-starters pure helpers", () => {
     expect(localProject).toBeTruthy();
     if (!ghProject || !localProject) return;
 
-    expect(resolveStarterIssueNoticeKind(ghProject, false, null)).toBe("sc1_pending");
-    expect(resolveStarterIssueNoticeKind(ghProject, true, null)).toBe("offline");
-    expect(resolveStarterIssueNoticeKind(ghProject, false, "policy_blocked")).toBe("none");
-    expect(resolveStarterIssueNoticeKind(localProject, false, null)).toBe("none");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: ghProject,
+        offline: false,
+        blockKind: null,
+        capabilityAvailable: false,
+        loading: false,
+        queryError: false,
+        responseStatus: null,
+        itemCount: 0,
+      }),
+    ).toBe("unsupported");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: ghProject,
+        offline: true,
+        blockKind: null,
+        capabilityAvailable: true,
+        loading: false,
+        queryError: false,
+        responseStatus: null,
+        itemCount: 0,
+      }),
+    ).toBe("offline");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: ghProject,
+        offline: false,
+        blockKind: "policy_blocked",
+        capabilityAvailable: true,
+        loading: false,
+        queryError: false,
+        responseStatus: null,
+        itemCount: 0,
+      }),
+    ).toBe("none");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: localProject,
+        offline: false,
+        blockKind: null,
+        capabilityAvailable: true,
+        loading: false,
+        queryError: false,
+        responseStatus: null,
+        itemCount: 0,
+      }),
+    ).toBe("none");
   });
 });
 
 describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle guards", () => {
-  it("never calls GitHub issues/issue/sync APIs before SC1 (#1008) is wired and shows pending notice", async () => {
+  it("never calls legacy GitHub issues/issue/sync APIs and gates starter-issues by capability", async () => {
     const { client, startSession, githubIssues, githubIssue, githubSync } = createSpiedClient();
     renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
     const status = await screen.findByTestId("starter-issue-status");
-    expect(status.getAttribute("data-issue-status")).toBe("sc1_pending");
-    expect(status.textContent).toContain("서버 최소 조회 기능");
+    expect(status.getAttribute("data-issue-status")).toBe("never_synced");
     expect(githubIssues).not.toHaveBeenCalled();
     expect(githubIssue).not.toHaveBeenCalled();
     expect(githubSync).not.toHaveBeenCalled();
@@ -329,7 +409,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     fireEvent.click(within(dialog2).getByTestId("starter-overwrite-append"));
 
     const planPrompt = getStarterCopy("ko").examples[1]?.prompt ?? "";
-    expect(box.value).toBe(`기존 사용자 메모\n\n${planPrompt}`);
+    expect(box.value).toBe(`기존 사용자 메모\n${planPrompt}`);
     expect(
       getDraft(useComposerStore.getState(), newSessionDraftKey(LOCAL_PROJECT)).attachments,
     ).toHaveLength(1);
@@ -415,6 +495,130 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
       true,
     );
     expect((screen.getByTestId("starter-card-guide") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it.each(["quarantine", "adopting"] as const)(
+    "disables starters and send in %s until normal host operation resumes",
+    async (hostMode) => {
+      const { client, startSession, list } = createIssueClient();
+      useConnectionStore.setState({ hostMode });
+      useComposerStore.getState().setText(newSessionDraftKey(GITHUB_PROJECT), "보존할 초안");
+      renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
+      fireEvent.click(await screen.findByTestId("starter-reopen"));
+      const note = screen.getByTestId("starter-blocked-note");
+      expect(note.getAttribute("data-block-kind")).toBe("stopped_or_paused");
+      const card = screen.getByTestId("starter-card-run_project") as HTMLButtonElement;
+      const send = screen.getByRole("button", { name: "전송" }) as HTMLButtonElement;
+      expect(card.disabled).toBe(true);
+      expect(send.disabled).toBe(true);
+      expect(list).not.toHaveBeenCalled();
+      fireEvent.keyDown(screen.getByRole("combobox", { name: "메시지" }), { key: "Enter" });
+      expect(startSession).not.toHaveBeenCalled();
+
+      act(() => useConnectionStore.setState({ hostMode: "normal" }));
+      expect(screen.queryByTestId("starter-blocked-note")).toBeNull();
+      expect(card.disabled).toBe(false);
+      expect(send.disabled).toBe(false);
+      expect(await screen.findByTestId("starter-issue-card-918")).toBeTruthy();
+    },
+  );
+
+  it("defers issue reads while checking drafts and releases stale detail requests on recovery", async () => {
+    const { client, list, revalidate, detailResult } = createIssueClient();
+    const pending = Promise.withResolvers<StarterIssueRevalidationResponse>();
+    revalidate.mockReturnValueOnce(pending.promise);
+    useConnectionStore.setState({ checkingDrafts: true });
+    renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
+    const note = await screen.findByTestId("starter-blocked-note");
+    expect(note.getAttribute("data-block-kind")).toBe("auth_locked");
+    expect(list).not.toHaveBeenCalled();
+
+    act(() => useConnectionStore.setState({ checkingDrafts: false }));
+    fireEvent.click(await screen.findByTestId("starter-issue-view-918"));
+    expect(revalidate).toHaveBeenCalledTimes(1);
+    act(() => useConnectionStore.setState({ checkingDrafts: true }));
+    expect(screen.queryByTestId("starter-issues-section")).toBeNull();
+    act(() => useConnectionStore.setState({ checkingDrafts: false }));
+    const view = (await screen.findByTestId("starter-issue-view-918")) as HTMLButtonElement;
+    expect(view.disabled).toBe(false);
+    await act(async () => pending.resolve(detailResult));
+    expect(screen.queryByTestId("starter-issue-detail")).toBeNull();
+    fireEvent.click(view);
+    expect(await screen.findByTestId("starter-issue-detail")).toBeTruthy();
+  });
+
+  it("drops issue details and overwrite previews when the draft identity changes without a logout", async () => {
+    const { client, revalidate } = createIssueClient();
+    renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
+    const box = (await screen.findByRole("combobox", { name: "메시지" })) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "비공개 초안" } });
+    fireEvent.click(screen.getByTestId("starter-reopen"));
+    fireEvent.click(await screen.findByTestId("starter-issue-view-918"));
+    fireEvent.click(await screen.findByTestId("starter-issue-draft-from-detail"));
+    expect((await screen.findByTestId("starter-overwrite-dialog")).textContent).toContain(
+      "비공개 초안",
+    );
+
+    act(() => purgePersistedComposerDrafts());
+    const view = await screen.findByTestId("starter-issue-view-918");
+    expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
+    expect(screen.queryByTestId("starter-issue-detail")).toBeNull();
+    expect(box.value).toBe("");
+
+    const pending = Promise.withResolvers<StarterIssueRevalidationResponse>();
+    revalidate.mockReturnValueOnce(pending.promise);
+    fireEvent.click(view);
+    act(() => purgePersistedComposerDrafts());
+    await screen.findByTestId("starter-issue-view-918");
+    await act(async () => pending.reject(new Error("Previous identity")));
+    expect(screen.queryByTestId("starter-issue-detail-blocked")).toBeNull();
+  });
+
+  it("isolates in-flight issue lists across a route remount in a new draft identity", async () => {
+    const { client, list, listResult } = createIssueClient();
+    const pending = Promise.withResolvers<StarterIssuesListResponse>();
+    list.mockReturnValueOnce(pending.promise);
+    const { router } = await openInRouter(client, LOCAL_PROJECT);
+    const githubRoute = {
+      to: "/projects/$projectId/new",
+      params: { projectId: GITHUB_PROJECT },
+    } as const;
+    await act(async () => {
+      await router.navigate({ to: "/" });
+    });
+    await screen.findByTestId("home-route");
+    await act(async () => {
+      await router.navigate(githubRoute);
+    });
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await router.navigate({ to: "/" });
+    });
+    await screen.findByTestId("home-route");
+    purgePersistedComposerDrafts();
+    await act(async () => {
+      await router.navigate(githubRoute);
+    });
+    await screen.findByTestId("starter-issue-card-918");
+    await act(async () => pending.resolve({ ...listResult, items: [] }));
+    expect(screen.getByTestId("starter-issue-card-918")).toBeTruthy();
+  });
+
+  it("does not restore an explicitly unlinked issue when undoing an appended example", async () => {
+    const { client } = createIssueClient();
+    renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
+    fireEvent.click(await screen.findByTestId("starter-issue-draft-918"));
+    fireEvent.click(screen.getByTestId("starter-reopen"));
+    fireEvent.click(screen.getByTestId("starter-card-run_project"));
+    fireEvent.click(await screen.findByTestId("starter-overwrite-append"));
+    const undo = screen.getByTestId("starter-undo-replace");
+    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+    const appended = box.value;
+    fireEvent.click(screen.getByTestId("starter-issue-unlink"));
+    expect(screen.queryByTestId("starter-undo-replace")).toBeNull();
+    fireEvent.click(undo);
+    expect(screen.queryByTestId("starter-issue-draft-pill")).toBeNull();
+    expect(box.value).toBe(appended);
   });
 
   it("cancels pending guide focus restoration after unmount or project switch", async () => {

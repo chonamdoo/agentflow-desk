@@ -274,11 +274,12 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           "PATCH",
         );
         const members = ["alpha-bot", "beta-bot"];
+        const longName = "공동작업프로젝트출시검증담당품질관리아키텍처책임자";
         for (const id of members) {
           await api("bots", {
             botId: id,
             slug: id,
-            displayName: id,
+            displayName: mode === "steer" && id === "beta-bot" ? longName : id,
             role: "writer",
             agentHarness: "claude",
             model: discoveredModel,
@@ -413,13 +414,15 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
             await input.press("Enter");
             const retry = page.getByRole("button", { name: "같은 요청 다시 보내기" });
             await expect(retry).toBeEnabled();
+            expect(requests).toEqual([]);
             expect(existsSync(marker)).toBe(false);
             await page.context().setOffline(false);
             await page.reload();
             await expect(retry).toBeEnabled();
             await retry.click();
             await expect.poll(() => existsSync(marker)).toBe(true);
-            expect(requests[1]).toBe(requests[0]);
+            expect(requests).toHaveLength(1);
+            expect(JSON.parse(requests[0] ?? "").content).toBe("별도 전송");
             writeFileSync(`${marker}.release`, "ok");
             await expect.poll(async () => (await api(room)).state).toBe("COMPLETED");
             await expect(input).toHaveValue("");
@@ -427,7 +430,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
             await input.fill("별도 전송");
             await input.press("Enter");
             await expect.poll(() => readFileSync(marker, "utf8")).toBe("AB");
-            expect(JSON.parse(requests[2] ?? "").clientMessageId).not.toEqual(
+            expect(JSON.parse(requests[1] ?? "").clientMessageId).not.toEqual(
               JSON.parse(requests[0] ?? "").clientMessageId,
             );
             expect(
@@ -587,8 +590,37 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
             return;
           }
           const input = page.getByTestId("room-composer-input");
+          const narrow = mode === "steer" && width === 390;
+          if (narrow) await page.setViewportSize({ width: 360, height: 740 });
           await page.getByTestId("room-reply-target-pill").click();
-          await page.getByTestId("room-reply-option-bot-beta-bot").click();
+          const member = page.getByTestId("room-reply-option-bot-beta-bot");
+          await expect(page.getByTestId("room-reply-target-menu")).toBeInViewport({ ratio: 1 });
+          await expect(member).toBeInViewport({ ratio: 1 });
+          if (mode === "steer") {
+            await expect(member).toHaveAccessibleName(longName);
+            expect(
+              await member.locator("span").evaluate((el) => el.scrollWidth - el.clientWidth),
+            ).toBe(0);
+            await page.screenshot({ path: info.outputPath("long-reply-menu.png") });
+          }
+          await member.click();
+          if (mode === "steer") {
+            const selected = page.getByTestId("room-reply-target-pill");
+            await expect(selected).toHaveText(`답장: ${longName}`);
+            const audience = page.getByTestId("room-audience-pill");
+            await expect(audience).toContainText(longName);
+            for (const label of [audience, selected]) {
+              expect(
+                await label.locator("span").evaluate((el) => ({
+                  horizontal: el.scrollWidth - el.clientWidth,
+                  vertical: el.scrollHeight - el.clientHeight,
+                })),
+              ).toEqual({ horizontal: 0, vertical: 0 });
+            }
+            await expect(page.getByTestId("room-composer-stop-btn")).toBeInViewport({ ratio: 1 });
+            await page.screenshot({ path: info.outputPath("long-reply-selected.png") });
+          }
+          if (narrow) await page.setViewportSize({ width, height: 900 });
           await input.fill("두 번째 요청");
           await page.getByTestId("room-file-input").setInputFiles({
             name: "second.txt",
