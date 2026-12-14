@@ -244,22 +244,207 @@ describe("ProjectGithub navigation (G1, G2, G3, G4, R1, U1)", () => {
     fireEvent.change(screen.getByTestId("github-search-input"), { target: { value: "#4001" } });
     const prByNumber = screen.getAllByTestId("github-pr-row");
     expect(prByNumber).toHaveLength(1);
+    expect(prByNumber[0]?.getAttribute("data-item-id")).toBe(`${projectA.id}:4001`);
     expect(prByNumber[0]?.textContent).toContain("#4001");
+
+    const titleTargetPr = data.prs.find((p) => p.number === 4003);
+    if (!titleTargetPr) throw new Error("Expected fixture PR #4003");
+    fireEvent.change(screen.getByTestId("github-search-input"), {
+      target: { value: titleTargetPr.title },
+    });
+    const prByTitle = screen.getAllByTestId("github-pr-row");
+    expect(prByTitle.map((row) => row.getAttribute("data-item-id"))).toEqual([titleTargetPr.id]);
+
+    const duplicatePrTitle = "로그인 화면 검토";
+    const expectedDuplicatePrIds = data.prs
+      .filter((p) => p.title === duplicatePrTitle)
+      .map((p) => p.id);
+    fireEvent.change(screen.getByTestId("github-search-input"), {
+      target: { value: duplicatePrTitle },
+    });
+    expect(
+      screen.getAllByTestId("github-pr-row").map((row) => row.getAttribute("data-item-id")),
+    ).toEqual(expectedDuplicatePrIds);
+
+    const targetAuthor = titleTargetPr.author;
+    if (!targetAuthor) throw new Error("Expected fixture PR #4003 author");
+    const expectedAuthorPrIds = data.prs.filter((p) => p.author === targetAuthor).map((p) => p.id);
+    fireEvent.change(screen.getByTestId("github-search-input"), {
+      target: { value: targetAuthor },
+    });
+    expect(
+      screen.getAllByTestId("github-pr-row").map((row) => row.getAttribute("data-item-id")),
+    ).toEqual(expectedAuthorPrIds);
+
+    const otherAuthor = data.prs.find((p) => p.author && p.author !== targetAuthor)?.author;
+    if (!otherAuthor) throw new Error("Expected second distinct fixture PR author");
+    const expectedOtherAuthorPrIds = data.prs
+      .filter((p) => p.author === otherAuthor)
+      .map((p) => p.id);
+    fireEvent.change(screen.getByTestId("github-search-input"), {
+      target: { value: otherAuthor },
+    });
+    expect(
+      screen.getAllByTestId("github-pr-row").map((row) => row.getAttribute("data-item-id")),
+    ).toEqual(expectedOtherAuthorPrIds);
 
     fireEvent.change(screen.getByTestId("github-search-input"), {
       target: { value: "feat/pr-4001" },
     });
-    expect(screen.getAllByTestId("github-pr-row")).toHaveLength(1);
+    expect(
+      screen.getAllByTestId("github-pr-row").map((row) => row.getAttribute("data-item-id")),
+    ).toEqual([`${projectA.id}:4001`]);
 
     fireEvent.change(screen.getByTestId("github-search-input"), { target: { value: "" } });
     fireEvent.change(screen.getByTestId("github-pr-review-filter"), {
       target: { value: "approved" },
     });
+    const expectedApprovedPrIds = data.prs
+      .filter((p) => p.reviewDecision === "approved")
+      .map((p) => p.id);
     const approvedRows = screen.getAllByTestId("github-pr-row");
-    expect(approvedRows.length).toBeGreaterThan(0);
+    expect(approvedRows.map((row) => row.getAttribute("data-item-id"))).toEqual(
+      expectedApprovedPrIds,
+    );
     for (const row of approvedRows) {
       expect(row.textContent).toContain("Approved");
     }
+
+    fireEvent.change(screen.getByTestId("github-search-input"), {
+      target: { value: otherAuthor },
+    });
+    const expectedApprovedOtherAuthorIds = data.prs
+      .filter((p) => p.reviewDecision === "approved" && p.author === otherAuthor)
+      .map((p) => p.id);
+    expect(
+      screen.getAllByTestId("github-pr-row").map((row) => row.getAttribute("data-item-id")),
+    ).toEqual(expectedApprovedOtherAuthorIds);
+
+    expect(spies.sync).not.toHaveBeenCalled();
+    expect(spies.merge).not.toHaveBeenCalled();
+    expect(spies.startSession).not.toHaveBeenCalled();
+  });
+
+  it("G1: combines issue label filter, assignee filter chip, and search query with exact intersection and clean clear/reset", async () => {
+    const issues: GithubIssue[] = [
+      makeIssue(projectA.id, 3112, {
+        title: "Checkout timeout retry audit",
+        labels: ["bug", "ui"],
+        author: "haneul",
+      }),
+      makeIssue(projectA.id, 3111, {
+        title: "Checkout payment badge alignment",
+        labels: ["bug"],
+        author: "haneul",
+      }),
+      makeIssue(projectA.id, 3110, {
+        title: "Checkout receipt spacing",
+        labels: ["bug", "ui"],
+        author: "min",
+      }),
+      makeIssue(projectA.id, 3109, {
+        title: "Checkout keyboard focus ring",
+        labels: ["enhancement", "ui"],
+        author: "haneul",
+      }),
+      makeIssue(projectA.id, 3108, {
+        title: "Unassigned triage cleanup",
+        labels: ["bug"],
+        author: null,
+      }),
+      makeIssue(projectA.id, 3107, {
+        title: "Unassigned dark contrast",
+        labels: ["enhancement"],
+        author: null,
+      }),
+    ];
+    const allIssueIds = issues.map((item) => String(item.number));
+    const { client, spies } = buildGithubTestClient({
+      issuesByProject: { [projectA.id]: issues },
+      prsByProject: { [projectA.id]: [] },
+    });
+
+    renderWithClient(<ProjectGithub project={projectA} />, client, { withRouter: true });
+    await screen.findAllByTestId("github-issue-row");
+
+    const readVisibleIssueIds = () =>
+      screen.getAllByTestId("github-issue-row").map((row) => row.getAttribute("data-item-id"));
+
+    expect(readVisibleIssueIds()).toEqual(allIssueIds);
+
+    const labelSelect = screen.getByTestId<HTMLSelectElement>("github-issue-label-filter");
+    const targetLabel = "bug";
+    const expectedLabelIds = issues
+      .filter((item) => item.labels.includes(targetLabel))
+      .map((item) => String(item.number));
+    fireEvent.change(labelSelect, { target: { value: targetLabel } });
+    expect(readVisibleIssueIds()).toEqual(expectedLabelIds);
+
+    const assigneeSeedIssue = issues.find(
+      (item) => item.labels.includes(targetLabel) && item.author !== null,
+    );
+    if (!assigneeSeedIssue?.author) {
+      throw new Error("Expected fixture issue with target label and author");
+    }
+    const targetAssignee = assigneeSeedIssue.author;
+    fireEvent.click(screen.getByTestId(`issue-assignee-btn-${assigneeSeedIssue.number}`));
+    const assigneeMenu = screen.getByTestId(`issue-assignee-menu-${assigneeSeedIssue.number}`);
+    fireEvent.click(within(assigneeMenu).getByRole("button", { name: targetAssignee }));
+
+    const assigneeChip = screen.getByTestId("github-assignee-chip");
+    expect(assigneeChip.textContent).toContain(targetAssignee);
+    const expectedLabelAndAssigneeIds = issues
+      .filter((item) => item.labels.includes(targetLabel) && item.author === targetAssignee)
+      .map((item) => String(item.number));
+    expect(readVisibleIssueIds()).toEqual(expectedLabelAndAssigneeIds);
+
+    const searchInput = screen.getByTestId<HTMLInputElement>("github-search-input");
+    const queryToken = "timeout";
+    const expectedTripleIds = issues
+      .filter(
+        (item) =>
+          item.labels.includes(targetLabel) &&
+          item.author === targetAssignee &&
+          item.title.toLowerCase().includes(queryToken),
+      )
+      .map((item) => String(item.number));
+    fireEvent.change(searchInput, { target: { value: queryToken } });
+    expect(readVisibleIssueIds()).toEqual(expectedTripleIds);
+
+    fireEvent.click(screen.getByTestId("github-search-clear"));
+    expect(searchInput.value).toBe("");
+    expect(readVisibleIssueIds()).toEqual(expectedLabelAndAssigneeIds);
+
+    fireEvent.click(screen.getByTestId("github-assignee-chip"));
+    expect(screen.queryByTestId("github-assignee-chip")).toBeNull();
+    expect(readVisibleIssueIds()).toEqual(expectedLabelIds);
+
+    fireEvent.change(labelSelect, { target: { value: "" } });
+    expect(readVisibleIssueIds()).toEqual(allIssueIds);
+
+    fireEvent.change(labelSelect, { target: { value: "enhancement" } });
+    const firstEnhancement = issues.find((item) => item.labels.includes("enhancement"));
+    if (!firstEnhancement) throw new Error("Expected enhancement fixture issue");
+    fireEvent.click(screen.getByTestId(`issue-assignee-btn-${firstEnhancement.number}`));
+    fireEvent.click(
+      within(screen.getByTestId(`issue-assignee-menu-${firstEnhancement.number}`)).getByRole(
+        "button",
+        { name: "Unassigned" },
+      ),
+    );
+    expect(screen.getByTestId("github-assignee-chip").textContent).toContain("Unassigned");
+    const expectedUnassignedEnhancementIds = issues
+      .filter((item) => item.labels.includes("enhancement") && item.author === null)
+      .map((item) => String(item.number));
+    expect(readVisibleIssueIds()).toEqual(expectedUnassignedEnhancementIds);
+
+    fireEvent.change(searchInput, { target: { value: "no-match-intersection-xyz" } });
+    expect(screen.getByTestId("github-empty-state")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("github-reset-filters"));
+    expect(searchInput.value).toBe("");
+    expect(labelSelect.value).toBe("");
+    expect(screen.queryByTestId("github-assignee-chip")).toBeNull();
+    expect(readVisibleIssueIds()).toEqual(allIssueIds);
 
     expect(spies.sync).not.toHaveBeenCalled();
     expect(spies.merge).not.toHaveBeenCalled();

@@ -3,6 +3,8 @@ import {
   type AfPr,
   type AfProjectState,
   type AfRun,
+  type GithubIssue,
+  type GithubPr,
   Snapshot,
 } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -25,7 +27,9 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
+import { resetProjectNavigationState } from "@/lib/project-navigation-state";
 import { snapshotKey } from "@/lib/queries";
+import { createAppRouter } from "@/router";
 import { ProjectPage, type ProjectTab } from "@/routes/project";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
@@ -177,6 +181,7 @@ function renderProjectHarness(
 
 beforeEach(() => {
   useAfTaskNavStore.getState().resetAll();
+  resetProjectNavigationState();
   useConnectionStore.getState().resetHostConnection();
   act(() => {
     useLocaleStore.getState().setLanguage("ko");
@@ -606,5 +611,305 @@ describe("Per-project/tab state persistence & safe read-only detail recovery (G3
 
     const postRequests = requests.filter((r) => r.method.toUpperCase() !== "GET");
     expect(postRequests).toEqual([]);
+  });
+});
+
+describe("Direct ?tab=github route entry and read-only issue/PR navigation (G1)", () => {
+  it("parses ?tab=github via real router, lands on GitHub list without scrolling tasks, opens exact issue/PR details by ID, and sends zero writes", async () => {
+    const fixture = makeTaskFixture(PROJ_A, 120);
+    const baseSnapshot = await buildSnapshot([fixture]);
+    const githubProjectBase = baseSnapshot.projects.find((p) => p.id === PROJ_A);
+    if (!githubProjectBase) throw new Error("Expected project A in snapshot");
+    const githubSnapshot = Snapshot.parse({
+      ...baseSnapshot,
+      roleSessions: {
+        orchestrator: baseSnapshot.roleSessions?.orchestrator ?? "s-orchestrator",
+        pms: {
+          ...baseSnapshot.roleSessions?.pms,
+          [PROJ_A]: "s-pm-atlas-a",
+        },
+      },
+      projects: baseSnapshot.projects.map((p) =>
+        p.id === PROJ_A
+          ? {
+              ...p,
+              kind: "github" as const,
+              github: {
+                owner: "acme",
+                repo: "atlas-api",
+                remoteUrl: "https://github.com/acme/atlas-api.git",
+                defaultBranch: "main",
+              },
+            }
+          : p,
+      ),
+    });
+
+    const fixtureIssues: GithubIssue[] = [
+      {
+        projectId: PROJ_A,
+        number: 2003,
+        title: "Direct route issue telemetry check",
+        state: "open",
+        url: "https://github.com/acme/atlas-api/issues/2003",
+        labels: ["bug", "ui"],
+        author: "haneul",
+        body: "Body for issue #2003",
+        comments: 0,
+        createdAt: "2026-12-10T00:00:00.000Z",
+        updatedAt: "2026-12-12T00:00:00.000Z",
+        closedAt: null,
+        sessionIds: [],
+      },
+      {
+        projectId: PROJ_A,
+        number: 2002,
+        title: "Direct route filter restoration",
+        state: "open",
+        url: "https://github.com/acme/atlas-api/issues/2002",
+        labels: ["enhancement"],
+        author: "min",
+        body: "Body for issue #2002",
+        comments: 0,
+        createdAt: "2026-12-10T00:00:00.000Z",
+        updatedAt: "2026-12-12T00:00:00.000Z",
+        closedAt: null,
+        sessionIds: [],
+      },
+      {
+        projectId: PROJ_A,
+        number: 2001,
+        title: "Direct route target issue alpha",
+        state: "open",
+        url: "https://github.com/acme/atlas-api/issues/2001",
+        labels: ["bug"],
+        author: "haneul",
+        body: "Body for issue #2001",
+        comments: 1,
+        createdAt: "2026-12-10T00:00:00.000Z",
+        updatedAt: "2026-12-12T00:00:00.000Z",
+        closedAt: null,
+        sessionIds: [],
+      },
+    ];
+
+    const fixturePrs: GithubPr[] = [
+      {
+        id: `${PROJ_A}:4002`,
+        projectId: PROJ_A,
+        number: 4002,
+        title: "Refactor search debounce handling",
+        state: "open",
+        url: "https://github.com/acme/atlas-api/pull/4002",
+        author: "jun",
+        headBranch: "feat/pr-4002",
+        baseBranch: "main",
+        headSha: "sha-4002",
+        checks: { state: "success", total: 1, passed: 1, failed: 0, pending: 0, checks: [] },
+        reviewDecision: "approved",
+        reviews: [],
+        mergeable: "mergeable",
+        linkedIssues: [],
+        commits: [],
+        sessionId: null,
+        createdAt: "2026-12-10T00:00:00.000Z",
+        updatedAt: "2026-12-12T00:00:00.000Z",
+        mergedAt: null,
+        closedAt: null,
+      },
+      {
+        id: `${PROJ_A}:4001`,
+        projectId: PROJ_A,
+        number: 4001,
+        title: "Direct route target PR beta",
+        state: "open",
+        url: "https://github.com/acme/atlas-api/pull/4001",
+        author: "yoon",
+        headBranch: "feat/pr-4001",
+        baseBranch: "main",
+        headSha: "sha-4001",
+        checks: { state: "success", total: 1, passed: 1, failed: 0, pending: 0, checks: [] },
+        reviewDecision: "review_required",
+        reviews: [],
+        mergeable: "mergeable",
+        linkedIssues: [],
+        commits: [],
+        sessionId: null,
+        createdAt: "2026-12-10T00:00:00.000Z",
+        updatedAt: "2026-12-12T00:00:00.000Z",
+        mergedAt: null,
+        closedAt: null,
+      },
+    ];
+
+    const ghConnection = { connected: true, source: "gh" as const, login: "tester", message: null };
+    const ghSync = {
+      projectId: PROJ_A,
+      lastSyncAt: "2026-12-14T00:00:00.000Z",
+      lastError: null,
+      intervalMs: 60_000,
+      nextSyncAt: "2026-12-14T00:01:00.000Z",
+    };
+
+    const requests: Array<{ method: string; url: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        const method = (
+          init?.method ?? (input instanceof Request ? input.method : "GET")
+        ).toUpperCase();
+        requests.push({ method, url });
+        const parsedUrl = new URL(url, "http://desk");
+        const path = parsedUrl.pathname;
+
+        if (path === "/api/snapshot") return Response.json(githubSnapshot);
+        if (path === `/api/projects/${PROJ_A}/github/issues`) {
+          return Response.json({ connection: ghConnection, sync: ghSync, issues: fixtureIssues });
+        }
+        if (path === `/api/projects/${PROJ_A}/github/prs`) {
+          return Response.json({ connection: ghConnection, sync: ghSync, prs: fixturePrs });
+        }
+        const issueMatch = path.match(new RegExp(`^/api/projects/${PROJ_A}/github/issues/(\\d+)$`));
+        if (issueMatch) {
+          const num = Number(issueMatch[1]);
+          const found = fixtureIssues.find((i) => i.number === num);
+          if (!found) return new Response("not found", { status: 404 });
+          return Response.json({ ...found, recentComments: [] });
+        }
+        if (path.startsWith("/api/prs/")) {
+          const prId = decodeURIComponent(path.slice("/api/prs/".length));
+          const found = fixturePrs.find((p) => p.id === prId);
+          if (!found) return new Response("not found", { status: 404 });
+          return Response.json({
+            ...found,
+            body: `Details for #${found.number}`,
+            additions: 12,
+            deletions: 4,
+            changedFiles: 1,
+            files: [],
+          });
+        }
+        if (path === `/api/orchestration/projects/${PROJ_A}/status`) {
+          return Response.json({
+            project: {
+              id: PROJ_A,
+              name: githubProjectBase.name,
+              kind: "github",
+              mode: "assisted",
+            },
+            running: [],
+            queued: [],
+            scheduled: [],
+            inbox: { open: 0, items: [] },
+            recent: [],
+            factory: null,
+          });
+        }
+        if (path === "/api/orchestration/notices") return Response.json([]);
+        if (path === "/api/host/status") {
+          return Response.json({
+            hostId: "local-host",
+            mode: "normal",
+            healthy: true,
+            updatedAt: "2026-12-14T00:00:00.000Z",
+          });
+        }
+        if (path === "/api/updates") {
+          return Response.json({
+            currentVersion: "0.2.0",
+            latestVersion: null,
+            updateAvailable: false,
+            checkedAt: "2026-12-14T00:00:00.000Z",
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const httpClient = createHttpClient("http://desk");
+    const client: CodeDenClient = {
+      ...httpClient,
+      subscribe: () => () => {},
+      onConnectionChange: () => () => {},
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const router = createAppRouter(
+      createMemoryHistory({ initialEntries: [`/projects/${PROJ_A}?tab=github`] }),
+    );
+
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    expect(await screen.findByTestId("project-github")).toBeTruthy();
+    expect(router.state.location.pathname).toBe(`/projects/${PROJ_A}`);
+    expect(router.state.location.search).toEqual({ tab: "github" });
+
+    expect(screen.getByTestId("github-tab-issues").getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByTestId("work-section-tab-tasks").getAttribute("aria-selected")).toBe(
+      "false",
+    );
+    expect(screen.queryByTestId("af-card-list")).toBeNull();
+    expect(screen.getByTestId("project-work-scroll").scrollTop).toBe(0);
+
+    const initialIssueRows = await screen.findAllByTestId("github-issue-row");
+    expect(initialIssueRows.map((row) => row.getAttribute("data-item-id"))).toEqual(
+      fixtureIssues.map((item) => String(item.number)),
+    );
+
+    const targetIssue = fixtureIssues.find((item) => item.number === 2001);
+    if (!targetIssue) throw new Error("Expected fixture issue #2001");
+    fireEvent.click(screen.getByTestId(`issue-detail-open-${targetIssue.number}`));
+    const issueDialog = await screen.findByTestId("issue-detail-dialog");
+    const issueDetails = await within(issueDialog).findByTestId("issue-details");
+    expect(issueDetails.getAttribute("data-issue-number")).toBe(String(targetIssue.number));
+    expect(issueDetails.textContent).toContain(targetIssue.title);
+
+    fireEvent.keyDown(issueDialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("issue-detail-dialog")).toBeNull());
+
+    fireEvent.click(screen.getByTestId("github-tab-prs"));
+    const prRows = await screen.findAllByTestId("github-pr-row");
+    expect(prRows.map((row) => row.getAttribute("data-item-id"))).toEqual(
+      fixturePrs.map((item) => item.id),
+    );
+
+    const targetPr = fixturePrs.find((item) => item.number === 4001);
+    if (!targetPr) throw new Error("Expected fixture PR #4001");
+    const targetPrRow = prRows.find((row) => row.getAttribute("data-item-id") === targetPr.id);
+    if (!targetPrRow) throw new Error("Expected rendered row for fixture PR #4001");
+    fireEvent.click(targetPrRow);
+
+    const prDialog = await screen.findByTestId("pr-detail-dialog");
+    const prDetails = await within(prDialog).findByTestId("pr-details");
+    expect(prDetails.textContent).toContain(`#${targetPr.number}`);
+    expect(prDetails.textContent).toContain(targetPr.title);
+
+    fireEvent.keyDown(prDialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("pr-detail-dialog")).toBeNull());
+
+    expect(
+      requests.some(
+        (r) => r.method === "GET" && r.url.includes(`/api/projects/${PROJ_A}/github/issues/2001`),
+      ),
+    ).toBe(true);
+    expect(
+      requests.some(
+        (r) => r.method === "GET" && r.url.includes(`/api/prs/${encodeURIComponent(targetPr.id)}`),
+      ),
+    ).toBe(true);
+
+    const mutatingRequests = requests.filter((r) =>
+      ["POST", "PUT", "PATCH", "DELETE"].includes(r.method),
+    );
+    expect(mutatingRequests).toEqual([]);
   });
 });
