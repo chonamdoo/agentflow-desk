@@ -610,6 +610,7 @@ fn format_bot_pinned_skills_index(skills: &[MaterializedSkillInput]) -> String {
     out
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn maybe_prepare_bot_skill_mcp_with_af_bin(
     db: Arc<DeskDb>,
     data_dir: PathBuf,
@@ -731,15 +732,6 @@ async fn prepare_bot_catalog(
     }
     let af_bin = resolve_af_executable(&data_dir, None).ok()?;
     prepare_pins(db, data_dir, bot_id, af_bin, transport, query).await
-}
-
-pub async fn maybe_prepare_bot_skill_mcp(
-    db: Arc<DeskDb>,
-    data_dir: PathBuf,
-    bot_id: &str,
-    provider: SupportedProvider,
-) -> Option<ActiveSkillMcpSession> {
-    prepare_bot_catalog(db, data_dir, bot_id, provider.skill_transport(), "").await
 }
 
 pub fn auto_skill_task_kind_mandatory_flag(id: &str, task_kind: AutoSkillTaskKind) -> bool {
