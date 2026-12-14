@@ -1139,32 +1139,8 @@ async fn t4_automations_project_scoping_raw_compat_and_skip_next_contract() {
 #[tokio::test]
 async fn t5_project_overrides_cron_event_pause_skip_restart_and_compat() {
     let h = Harness::start("t5-override-dispatch").await;
-    let dir_a = h.root.join("repo-a");
-    let dir_b = h.root.join("repo-b");
-    fs::create_dir_all(&dir_a).expect("mkdir repo a");
-    fs::create_dir_all(&dir_b).expect("mkdir repo b");
-
-    let (st, pa_json) = req_json(
-        h.port(),
-        TOKEN,
-        "POST",
-        "/api/projects",
-        Some(&json!({ "name": "ProjA", "path": dir_a.to_string_lossy() })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "{pa_json}");
-    let pa = pa_json["id"].as_str().expect("pa id").to_string();
-
-    let (st, pb_json) = req_json(
-        h.port(),
-        TOKEN,
-        "POST",
-        "/api/projects",
-        Some(&json!({ "name": "ProjB", "path": dir_b.to_string_lossy() })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "{pb_json}");
-    let pb = pb_json["id"].as_str().expect("pb id").to_string();
+    let pa = create_project(&h, "ProjA", "local").await;
+    let pb = create_project(&h, "ProjB", "local").await;
 
     let (st, cron_on) = req_json(
         h.port(),
@@ -1174,7 +1150,7 @@ async fn t5_project_overrides_cron_event_pause_skip_restart_and_compat() {
         Some(&json!({
             "name": "AllProj Cron Default On",
             "enabled": true,
-            "trigger": { "type": "cron", "cron": "* * * * *" },
+            "trigger": { "type": "cron", "expression": "* * * * *" },
             "action": { "type": "start_session", "prompt": "Cron default on" },
             "target": { "type": "all_projects" }
         })),
@@ -1191,7 +1167,7 @@ async fn t5_project_overrides_cron_event_pause_skip_restart_and_compat() {
         Some(&json!({
             "name": "AllProj Cron Default Off",
             "enabled": false,
-            "trigger": { "type": "cron", "cron": "* * * * *" },
+            "trigger": { "type": "cron", "expression": "* * * * *" },
             "action": { "type": "start_session", "prompt": "Cron default off" },
             "target": { "type": "all_projects" }
         })),
@@ -1540,7 +1516,7 @@ async fn t5_project_overrides_cron_event_pause_skip_restart_and_compat() {
         TOKEN,
         "PATCH",
         "/api/settings",
-        Some(&json!({ "automations": { "paused": true } })),
+        Some(&json!({ "automations": { "enabled": false } })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -1576,7 +1552,7 @@ async fn t5_project_overrides_cron_event_pause_skip_restart_and_compat() {
         TOKEN,
         "PATCH",
         "/api/settings",
-        Some(&json!({ "automations": { "paused": false } })),
+        Some(&json!({ "automations": { "enabled": true } })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
