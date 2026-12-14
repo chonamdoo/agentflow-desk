@@ -9,11 +9,14 @@ use std::time::Duration;
 
 use af_desk_db::DeskDb;
 use bytes::Bytes;
+use futures_util::StreamExt;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const TEST_TOKEN: &str = "c53-swarm-e2e-token-0123456789abcdef";
 const TIMEOUT: Duration = Duration::from_secs(25);
@@ -487,11 +490,12 @@ impl Fx {
     }
 
     async fn run_plan_slices(&self, seeded: &Seeded, slices: Value) -> Value {
-        fs::write(
-            self.sub("logs").join("plan_slices.json"),
-            json!({ "baseOid": seeded.head, "slices": slices }).to_string(),
-        )
-        .expect("write plan");
+        self.run_plan_slices_args(seeded, json!({ "baseOid": seeded.head, "slices": slices }))
+            .await
+    }
+
+    async fn run_plan_slices_args(&self, seeded: &Seeded, args: Value) -> Value {
+        fs::write(self.sub("logs").join("plan_slices.json"), args.to_string()).expect("write plan");
         fs::write(self.sub("logs").join("scenario"), "custom_plan").expect("scenario");
         self.clear_records();
         let prev = self
@@ -1914,4 +1918,425 @@ async fn c53_degraded_scope_and_non_pairwise_drift_withhold_integration_and_fail
         "{drift_view}"
     );
     assert_eq!(drift_view["state"], "conflict", "{drift_view}");
+}
+
+async fn next_swarm_batch_frame(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    want_action: &str,
+    want_batch_id: &str,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(Some(Ok(msg))) = tokio::time::timeout(remaining, ws.next()).await else {
+            break;
+        };
+        if let Message::Text(text) = msg
+            && let Ok(frame) = serde_json::from_str::<Value>(&text)
+            && frame["type"] == "swarm_batch"
+            && frame["action"] == want_action
+            && frame["batchId"] == want_batch_id
+        {
+            return frame;
+        }
+    }
+    panic!("timed out waiting for swarm_batch frame action={want_action} batchId={want_batch_id}");
+}
+
+#[tokio::test]
+async fn c21_c53_batch_list_state_all_revise_stale_sha_and_realtime_frames_e2e() {
+    let fx = Fx::start("a1-a2-a3-gaps").await;
+    let seeded = fx.seed().await;
+
+    let mut ws_req = format!("ws://127.0.0.1:{}/ws", fx.port)
+        .into_client_request()
+        .expect("ws req");
+    ws_req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TEST_TOKEN}").parse().expect("auth header"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("ws connect");
+
+    let (st, bad_filter) = fx
+        .api(
+            Method::GET,
+            &format!(
+                "/api/projects/{}/swarm/batches?state=invalid_state",
+                seeded.project_id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_filter}");
+    assert_eq!(bad_filter["error"]["code"], "invalid_request");
+
+    let proposed = ok_plan_data(
+        &fx.run_plan_slices(
+            &seeded,
+            json!([
+                slice_spec(
+                    "a",
+                    "src/a.rs",
+                    "claude",
+                    "claude-sonnet-4-5",
+                    "Original task a"
+                ),
+                slice_spec("b", "src/b.rs", "codex", "gpt-5-codex", "Original task b"),
+            ]),
+        )
+        .await,
+    );
+    let plan_id = proposed["plan_id"].as_str().unwrap().to_string();
+    let sha_v1 = proposed["plan_sha"].as_str().unwrap().to_string();
+    let proposed_frame = next_swarm_batch_frame(&mut ws, "proposed", &plan_id).await;
+    assert_eq!(proposed_frame["projectId"], seeded.project_id);
+    assert_eq!(proposed_frame["planSha"], sha_v1);
+    assert_eq!(proposed_frame["state"], "proposed");
+
+    let (st, pair_resp) = fx
+        .api(
+            Method::POST,
+            "/api/network/mobile-pair",
+            Some(json!({ "scope": "mobile:standard", "allowLoopback": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{pair_resp}");
+    let pair_code = pair_resp["code"].as_str().unwrap();
+    let (st, device) = fx
+        .api_with_token(
+            Method::POST,
+            "/api/auth/pair/exchange",
+            Some(json!({
+                "code": pair_code,
+                "deviceName": "MobileReviseTest",
+                "scope": "mobile:standard"
+            })),
+            "",
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, StatusCode::OK, "{device}");
+    let mobile_token = device["sessionToken"].as_str().unwrap().to_string();
+
+    let revise_path = format!(
+        "/api/projects/{}/swarm/batches/{plan_id}",
+        seeded.project_id
+    );
+    let (st, mobile_revise_denied) = fx
+        .api_with_token(
+            Method::PATCH,
+            &revise_path,
+            Some(json!({
+                "planSha": sha_v1,
+                "slices": [
+                    slice_spec("a", "src/a.rs", "claude", "claude-sonnet-4-5", "Mobile edit a"),
+                    slice_spec("c", "src/c.rs", "codex", "gpt-5-codex", "Mobile edit c"),
+                ]
+            })),
+            &mobile_token,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, StatusCode::FORBIDDEN, "{mobile_revise_denied}");
+    assert_eq!(mobile_revise_denied["error"]["code"], "owner_required");
+
+    let (st, one_slice_revise) = fx
+        .api(
+            Method::PATCH,
+            &revise_path,
+            Some(json!({
+                "planSha": sha_v1,
+                "slices": [
+                    slice_spec("a", "src/a.rs", "claude", "claude-sonnet-4-5", "Only one"),
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{one_slice_revise}");
+    assert_eq!(one_slice_revise["error"]["code"], "invalid_request");
+
+    let (st, agy_revise) = fx
+        .api(
+            Method::PATCH,
+            &revise_path,
+            Some(json!({
+                "planSha": sha_v1,
+                "slices": [
+                    slice_spec("a", "src/a.rs", "agy", "gemini-2.5-pro", "Forbidden agy"),
+                    slice_spec("c", "src/c.rs", "codex", "gpt-5-codex", "Valid c"),
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{agy_revise}");
+    assert_eq!(
+        agy_revise["error"]["code"],
+        "unsupported_af_coding_provider"
+    );
+
+    let (st, frozen_revise) = fx
+        .api(
+            Method::PATCH,
+            &revise_path,
+            Some(json!({
+                "planSha": sha_v1,
+                "slices": [
+                    slice_spec("a", "Cargo.lock", "claude", "claude-sonnet-4-5", "Frozen path"),
+                    slice_spec("c", "src/c.rs", "codex", "gpt-5-codex", "Valid c"),
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{frozen_revise}");
+    assert_eq!(frozen_revise["error"]["code"], "scope_rejected");
+
+    let (st, revised_http) = fx
+        .api(
+            Method::PATCH,
+            &revise_path,
+            Some(json!({
+                "planSha": sha_v1,
+                "slices": [
+                    slice_spec("a", "src/a.rs", "claude", "claude-sonnet-4-5", "Revised HTTP task a"),
+                    slice_spec("c", "src/c.rs", "codex", "gpt-5-codex", "Revised HTTP task c"),
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{revised_http}");
+    assert_eq!(revised_http["batchId"], plan_id);
+    assert_eq!(revised_http["previousPlanSha"], sha_v1);
+    let sha_v2 = revised_http["planSha"].as_str().unwrap().to_string();
+    assert_ne!(sha_v2, sha_v1);
+    let revised_frame = next_swarm_batch_frame(&mut ws, "revised", &plan_id).await;
+    assert_eq!(revised_frame["planSha"], sha_v2);
+    assert_eq!(revised_frame["state"], "proposed");
+
+    let mcp_revised = ok_plan_data(
+        &fx.run_plan_slices_args(
+            &seeded,
+            json!({
+                "baseOid": seeded.head,
+                "planId": plan_id,
+                "expectedPlanSha": sha_v2,
+                "slices": [
+                    slice_spec("a", "src/a.rs", "claude", "claude-sonnet-4-5", "Revised MCP task a"),
+                    slice_spec("c", "src/c.rs", "codex", "gpt-5-codex", "Revised MCP task c"),
+                ]
+            }),
+        )
+        .await,
+    );
+    assert_eq!(mcp_revised["plan_id"], plan_id);
+    let sha_v3 = mcp_revised["plan_sha"].as_str().unwrap().to_string();
+    assert_ne!(sha_v3, sha_v2);
+    let mcp_revised_frame = next_swarm_batch_frame(&mut ws, "revised", &plan_id).await;
+    assert_eq!(mcp_revised_frame["planSha"], sha_v3);
+
+    let approve_path = format!(
+        "/api/projects/{}/swarm/batches/{plan_id}/approve",
+        seeded.project_id
+    );
+    let (st, stale_approve_v1) = fx
+        .api(
+            Method::POST,
+            &approve_path,
+            Some(json!({ "planSha": sha_v1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_approve_v1}");
+    assert_eq!(stale_approve_v1["error"]["code"], "plan_sha_mismatch");
+    assert!(fx.af_start_lines().is_empty());
+
+    let (st, unsupported_provider_patch) = fx
+        .api(
+            Method::PATCH,
+            &revise_path,
+            Some(json!({
+                "planSha": sha_v3,
+                "slices": [
+                    slice_spec("a", "src/a.rs", "agy", "gemini-2.5-pro", "Unsupported agy a"),
+                    slice_spec("c", "src/c.rs", "codex", "gpt-5-codex", "Valid c"),
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{unsupported_provider_patch}");
+    assert_eq!(
+        unsupported_provider_patch["error"]["code"],
+        "unsupported_af_coding_provider"
+    );
+    assert!(fx.af_start_lines().is_empty());
+
+    let (st, stale_revise_v1) = fx
+        .api(
+            Method::PATCH,
+            &revise_path,
+            Some(json!({
+                "planSha": sha_v1,
+                "slices": [
+                    slice_spec("a", "src/a.rs", "claude", "claude-sonnet-4-5", "Stale patch a"),
+                    slice_spec("c", "src/c.rs", "codex", "gpt-5-codex", "Stale patch c"),
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_revise_v1}");
+    assert_eq!(stale_revise_v1["error"]["code"], "plan_sha_mismatch");
+
+    fs::write(fx.sub("fail-start-2"), "1").unwrap();
+    let (r1, r2) = tokio::join!(
+        fx.api(
+            Method::POST,
+            &approve_path,
+            Some(json!({ "planSha": sha_v3 }))
+        ),
+        fx.api(
+            Method::POST,
+            &approve_path,
+            Some(json!({ "planSha": sha_v3 }))
+        ),
+    );
+    fs::remove_file(fx.sub("fail-start-2")).unwrap();
+    let mut statuses = [r1.0, r2.0];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::CONFLICT],
+        "{r1:?} {r2:?}"
+    );
+    let approved_frame = next_swarm_batch_frame(&mut ws, "approved", &plan_id).await;
+    assert_eq!(approved_frame["planSha"], sha_v3);
+    assert_eq!(approved_frame["state"], "partial_failure");
+
+    let (st, revise_consumed) = fx
+        .api(
+            Method::PATCH,
+            &revise_path,
+            Some(json!({
+                "planSha": sha_v3,
+                "slices": [
+                    slice_spec("a", "src/a.rs", "claude", "claude-sonnet-4-5", "Post-approve"),
+                    slice_spec("c", "src/c.rs", "codex", "gpt-5-codex", "Post-approve c"),
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{revise_consumed}");
+    assert_eq!(revise_consumed["error"]["code"], "plan_already_consumed");
+
+    let stored = fx
+        .db()
+        .list_pm_plan_slices(&seeded.project_id, &plan_id)
+        .unwrap();
+    assert_eq!(stored.len(), 2);
+    let wt_a = fx.add_worktree(&seeded.repo_dir, "wt-a-rev", &seeded.head);
+    fx.write_board(json!({
+        "schema": "af-board/1",
+        "projects": [{
+            "id": seeded.project_id,
+            "path": seeded.repo_dir.display().to_string(),
+            "cards": [
+                {"key": format!("card:{}", stored[0].slice_id), "origin": format!("card:{}", stored[0].slice_id), "card_state": "DONE", "run": stored[0].af_run_id, "provider": "claude"},
+            ],
+            "runs": [
+                {"run": stored[0].af_run_id, "origin": format!("card:{}", stored[0].slice_id), "desired": "done", "card_state": "DONE", "provider": "claude", "worktree": wt_a.display().to_string()},
+            ],
+            "requests": []
+        }],
+        "global": {}
+    }));
+
+    let (st, default_proposed) = fx
+        .api(
+            Method::GET,
+            &format!("/api/projects/{}/swarm/batches", seeded.project_id),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{default_proposed}");
+    assert!(
+        default_proposed["batches"].as_array().unwrap().is_empty(),
+        "default proposed list must remain backward compatible: {default_proposed}"
+    );
+
+    let (st, all_batches) = fx
+        .api(
+            Method::GET,
+            &format!(
+                "/api/projects/{}/swarm/batches?state=all",
+                seeded.project_id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{all_batches}");
+    let listed = all_batches["batches"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{all_batches}");
+    assert_eq!(listed[0]["batchId"], plan_id);
+    assert_eq!(listed[0]["planSha"], sha_v3);
+    assert_eq!(listed[0]["state"], "partial_failure");
+    assert_eq!(listed[0]["slices"][0]["task"], "Revised MCP task a");
+    assert_eq!(listed[0]["slices"][1]["task"], "Revised MCP task c");
+
+    let (st, retry_resp) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}/retry",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": sha_v3 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{retry_resp}");
+    let retried_frame = next_swarm_batch_frame(&mut ws, "retried", &plan_id).await;
+    assert_eq!(retried_frame["planSha"], sha_v3);
+    assert_eq!(retried_frame["state"], "active");
+
+    let rej_plan = ok_plan_data(
+        &fx.run_plan_slices(
+            &seeded,
+            json!([
+                slice_spec("b", "src/b.rs", "claude", "claude-sonnet-4-5", "Reject b"),
+                slice_spec("d", "src/d.rs", "codex", "gpt-5-codex", "Reject d"),
+            ]),
+        )
+        .await,
+    );
+    let rej_id = rej_plan["plan_id"].as_str().unwrap().to_string();
+    let rej_sha = rej_plan["plan_sha"].as_str().unwrap().to_string();
+    let _ = next_swarm_batch_frame(&mut ws, "proposed", &rej_id).await;
+    let (st, rejected) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{rej_id}/reject",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": rej_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{rejected}");
+    let rejected_frame = next_swarm_batch_frame(&mut ws, "rejected", &rej_id).await;
+    assert_eq!(rejected_frame["planSha"], rej_sha);
+    assert_eq!(rejected_frame["state"], "rejected");
+
+    let (st, only_rejected) = fx
+        .api(
+            Method::GET,
+            &format!(
+                "/api/projects/{}/swarm/batches?state=rejected",
+                seeded.project_id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{only_rejected}");
+    let rej_list = only_rejected["batches"].as_array().unwrap();
+    assert_eq!(rej_list.len(), 1, "{only_rejected}");
+    assert_eq!(rej_list[0]["batchId"], rej_id);
+    assert_eq!(rej_list[0]["state"], "rejected");
 }

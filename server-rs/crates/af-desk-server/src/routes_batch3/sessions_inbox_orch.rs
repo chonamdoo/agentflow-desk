@@ -1254,22 +1254,169 @@ pub async fn handle(
         && let ["", "projects", project, "swarm", "batches"] =
             path.split('/').collect::<Vec<_>>().as_slice()
     {
+        let q = parse_query_map(ctx.raw_query);
+        let state_param = q
+            .get("state")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let limit = q
+            .get("limit")
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(50);
+        match state_param {
+            None | Some("proposed") => {
+                let mut id = project.to_string();
+                let result = run_db(ctx.db, move |db| {
+                    Registry::aliases(db)?.storage_id(&mut id);
+                    db.proposed_pm_batches(&id)?
+                        .into_iter()
+                        .map(|plan| {
+                            let body: Value = serde_json::from_str(&plan.body_json)?;
+                            Ok(json!({
+                                "batchId": plan.plan_id,
+                                "planSha": plan.plan_sha,
+                                "state": "proposed",
+                                "baseOid": body["baseOid"],
+                                "slices": body["slices"]
+                            }))
+                        })
+                        .collect::<Result<Vec<_>, DbError>>()
+                })
+                .await;
+                return Some(match result {
+                    Ok(batches) => json_response_opts(
+                        StatusCode::OK,
+                        &json!({"batches": batches}),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
+            Some(
+                filter @ ("all" | "active" | "partial_failure" | "conflict" | "completed"
+                | "rejected"),
+            ) => {
+                let mut id = project.to_string();
+                match run_db(ctx.db, Registry::aliases).await {
+                    Ok(registry) => registry.storage_id(&mut id),
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                }
+                let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
+                    Arc::clone(ctx.db),
+                    Arc::clone(ctx.state),
+                    Arc::clone(ctx.realtime),
+                    ctx.data_dir.to_owned(),
+                    id,
+                    None,
+                );
+                let state_filter = (filter != "all").then(|| filter.to_string());
+                let listed = tokio::spawn(async move {
+                    backend.list_batches(state_filter.as_deref(), limit).await
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    Err(crate::orchestration::pm_mcp::PmToolError::new(
+                        "db_error",
+                        "Batch list task failed",
+                    ))
+                });
+                return Some(match listed {
+                    Ok(result) => {
+                        json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp)
+                    }
+                    Err(err) => ctx.err(
+                        match err.code.as_str() {
+                            "project_not_found" => StatusCode::NOT_FOUND,
+                            "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
+                            _ => StatusCode::CONFLICT,
+                        },
+                        &err.code,
+                        &err.message,
+                    ),
+                });
+            }
+            Some(_) => {
+                return Some(ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "state must be proposed, all, active, partial_failure, conflict, completed, or rejected",
+                ));
+            }
+        }
+    }
+    if *method == Method::PATCH
+        && let ["", "projects", project, "swarm", "batches", batch] =
+            path.split('/').collect::<Vec<_>>().as_slice()
+    {
+        if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+            return Some(ctx.err(
+                StatusCode::FORBIDDEN,
+                "owner_required",
+                "Only a human owner can revise a batch",
+            ));
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct BatchReviseRequest {
+            plan_sha: String,
+            base_oid: Option<String>,
+            slices: Vec<crate::orchestration::pm_mcp::PmPlanSlice>,
+        }
+        let Ok(body) = serde_json::from_slice::<BatchReviseRequest>(ctx.body) else {
+            return Some(ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Expected planSha, optional baseOid, and slices",
+            ));
+        };
         let mut id = project.to_string();
-        let result = run_db(ctx.db, move |db| {
-            Registry::aliases(db)?.storage_id(&mut id);
-            db.proposed_pm_batches(&id)?.into_iter().map(|plan| {
-                let body:Value = serde_json::from_str(&plan.body_json)?;
-                Ok(json!({"batchId":plan.plan_id,"planSha":plan.plan_sha,"state":"proposed","baseOid":body["baseOid"],"slices":body["slices"]}))
-            }).collect::<Result<Vec<_>,DbError>>()
-        }).await;
-        return Some(match result {
-            Ok(batches) => json_response_opts(
-                StatusCode::OK,
-                &json!({"batches":batches}),
-                ctx.csp_host,
-                ctx.skip_csp,
+        match run_db(ctx.db, Registry::aliases).await {
+            Ok(registry) => registry.storage_id(&mut id),
+            Err(err) => return Some(db_error_response(err, &b1)),
+        }
+        let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
+            Arc::clone(ctx.db),
+            Arc::clone(ctx.state),
+            Arc::clone(ctx.realtime),
+            ctx.data_dir.to_owned(),
+            id,
+            None,
+        );
+        let batch_id = batch.to_string();
+        let outcome = tokio::spawn(async move {
+            backend
+                .revise_batch(batch_id, body.plan_sha, body.base_oid, body.slices)
+                .await
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(crate::orchestration::pm_mcp::PmToolError::new(
+                "db_error",
+                "Batch revise task failed",
+            ))
+        });
+        return Some(match outcome {
+            Ok(result) => json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp),
+            Err(err) => ctx.err(
+                match err.code.as_str() {
+                    "plan_not_found" => StatusCode::NOT_FOUND,
+                    "invalid_request" | "invalid_params" | "unsupported_af_coding_provider" => {
+                        StatusCode::BAD_REQUEST
+                    }
+                    "estop_active" | "protected_path" => StatusCode::FORBIDDEN,
+                    "af_board_unavailable"
+                    | "boot_hold_active"
+                    | "safe_read_only"
+                    | "capability_unavailable"
+                    | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
+                    "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
+                    _ => StatusCode::CONFLICT,
+                },
+                &err.code,
+                &err.message,
             ),
-            Err(err) => db_error_response(err, &b1),
         });
     }
     if *method == Method::GET
