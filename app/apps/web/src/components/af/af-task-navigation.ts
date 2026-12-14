@@ -16,7 +16,7 @@ export interface ProjectWorkNavState {
   readonly scrollTop: number;
 }
 
-export const EMPTY_WORK_NAV_STATE: ProjectWorkNavState = {
+const EMPTY_WORK_NAV_STATE: ProjectWorkNavState = {
   query: "",
   stateFilter: "",
   scrollTop: 0,
