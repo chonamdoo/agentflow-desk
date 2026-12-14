@@ -10,9 +10,9 @@ use crate::spacing_values::{
     collect_web_style_object_spans, extract_inline_prop_rhs_span,
     extract_quoted_strings_with_offsets, find_call_open_parens, find_expr_nonzero_numbers,
     find_kotlin_arg_end, find_matching_paren, find_nonzero_dp_literals, find_swift_labeled_args,
-    find_ternary_condition_ranges, is_in_android_window_insets_context, is_inside_parens,
-    is_kotlin_decl_prefix, mask_kotlin_if_conditions, mask_ranges_preserve_newlines,
-    split_swift_arg_label, split_top_level_args, strip_swift_arg_label,
+    find_ternary_condition_ranges, is_inside_parens, is_kotlin_decl_prefix,
+    mask_kotlin_if_conditions, mask_ranges_preserve_newlines, split_swift_arg_label,
+    split_top_level_args, strip_swift_arg_label,
 };
 use crate::text::{is_word_end, is_word_start};
 use crate::web_class_extract::{extract_consumed_web_class_fragments, find_ts_stmt_end};
@@ -500,9 +500,6 @@ pub fn check_android_common_tokens_with_config(
                 let masked_seg = mask_kotlin_if_conditions(seg);
                 for (rel_off, lit) in find_nonzero_dp_literals(&masked_seg) {
                     let abs_off = open_paren + 1 + seg_start + rel_off;
-                    if is_in_android_window_insets_context(args_slice, seg_start + rel_off) {
-                        continue;
-                    }
                     let lit_line = lexed.line_of_offset(abs_off);
                     if !added_lines.contains(&lit_line)
                         || lexed.is_line_in_test(lit_line)
@@ -539,9 +536,6 @@ pub fn check_android_common_tokens_with_config(
                 let masked_seg = mask_kotlin_if_conditions(seg);
                 for (rel_off, lit) in find_nonzero_dp_literals(&masked_seg) {
                     let abs_off = open_paren + 1 + seg_start + rel_off;
-                    if is_in_android_window_insets_context(args_slice, seg_start + rel_off) {
-                        continue;
-                    }
                     let lit_line = lexed.line_of_offset(abs_off);
                     if !added_lines.contains(&lit_line)
                         || lexed.is_line_in_test(lit_line)
@@ -573,9 +567,6 @@ pub fn check_android_common_tokens_with_config(
         let masked_rhs = mask_kotlin_if_conditions(rhs);
         for (rel_off, lit) in find_nonzero_unit_literals_with_offsets(&masked_rhs, ".sp") {
             let abs_off = rhs_start + rel_off;
-            if is_in_android_window_insets_context(code, abs_off) {
-                continue;
-            }
             let val_line = lexed.line_of_offset(abs_off);
             let report_line = if added_lines.contains(&val_line) {
                 val_line

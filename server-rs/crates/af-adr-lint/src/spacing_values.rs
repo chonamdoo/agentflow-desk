@@ -2043,7 +2043,7 @@ pub(crate) fn find_nonzero_dp_literals(text: &str) -> Vec<(usize, String)> {
     out
 }
 
-pub(crate) fn is_in_android_window_insets_context(slice: &str, offset: usize) -> bool {
+fn is_in_android_window_insets_context(slice: &str, offset: usize) -> bool {
     let prefix = &slice[..offset];
     if let Some(wi_pos) = prefix.rfind("WindowInsets") {
         let between = &prefix[wi_pos..];

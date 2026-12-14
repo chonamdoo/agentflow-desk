@@ -554,3 +554,40 @@ fn non_style_tsx_object_exempt_and_expression_scoped_mobile_exemptions_enforced(
     );
     assert_eq!(swift_hits[0].line, 2);
 }
+
+#[test]
+fn android_window_insets_import_and_scaffold_do_not_bypass_typography_lint() {
+    let path = "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/SurfacesSample.kt";
+    let kt_lines = [
+        "import androidx.compose.foundation.layout.WindowInsets",
+        "@Composable",
+        "fun SampleScreen(density: Density) {",
+        "    Scaffold(contentWindowInsets = WindowInsets.safeDrawing) { padding ->",
+        "        Text(",
+        "            text = \"Hello\",",
+        "            style = TextStyle(fontSize = 15.sp, lineHeight = 22.sp),",
+        "        )",
+        "        val imeVisible = WindowInsets.ime.getBottom(density) > 0",
+        "        if (imeVisible) {",
+        "            Text(text = \"IME\", fontSize = 14.sp, lineHeight = 20.sp)",
+        "        }",
+        "        Box(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars))",
+        "        val safePad = WindowInsets(top = 12.dp)",
+        "    }",
+        "}",
+    ];
+    let (diff_text, content, _) = make_added_diff(path, &kt_lines);
+    let mut files = BTreeMap::new();
+    files.insert(path.to_string(), content);
+
+    let hits: Vec<_> = lint_diff_text_with_files(&diff_text, &files, false)
+        .into_iter()
+        .filter(|v| v.rule == ANDROID_COMMON_TOKEN_RULE_ID)
+        .collect();
+    let hit_lines: Vec<usize> = hits.iter().map(|v| v.line).collect();
+    assert_eq!(
+        hit_lines,
+        vec![7, 11],
+        "WindowInsets import, Scaffold, and conditional WindowInsets branch must NOT bypass fontSize/lineHeight lint (lines 7 & 11) while keeping WindowInsets padding/insets lines clean: {hits:?}"
+    );
+}
