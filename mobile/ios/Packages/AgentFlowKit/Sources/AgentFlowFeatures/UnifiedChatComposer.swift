@@ -5,6 +5,8 @@ import UniformTypeIdentifiers
 #if os(iOS)
 import PhotosUI
 import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
 
 struct ComposerActionFramePreferenceKey: PreferenceKey {
@@ -59,11 +61,47 @@ struct UnifiedComposerReplyTargetConfig {
 enum ComposerLayoutMetrics {
     static let inputFontSize: CGFloat = 16
     static let inputMinHeight: CGFloat = 24
-    static let inputMaxHeight: CGFloat = 96
+    static let visibleLines = 4
+    static let inputMaxHeight = inputMinHeight * CGFloat(visibleLines)
     static let buttonTouchTarget: CGFloat = 44
     static let buttonTextGap: CGFloat = 10
     static let modelChevronRightInset: CGFloat = 10
     static let permissionChevronRightInset: CGFloat = AgentFlowSpace.u3
+}
+
+private struct ComposerTypography: ViewModifier {
+    func body(content: Content) -> some View {
+        let field = content
+            .font(.system(size: ComposerLayoutMetrics.inputFontSize, weight: .regular))
+            .padding(.horizontal, AgentFlowSpace.u1)
+        if #available(iOS 26, macOS 26, *) {
+            field.lineHeight(.exact(points: ComposerLayoutMetrics.inputMinHeight))
+        } else {
+            field.modifier(ComposerFallbackTypography())
+        }
+    }
+}
+
+struct ComposerFallbackTypography: ViewModifier {
+    #if os(macOS)
+    private static let naturalHeight = NSHostingView(
+        rootView: Text("Ag").font(.system(size: ComposerLayoutMetrics.inputFontSize, weight: .regular)).fixedSize()
+    ).fittingSize.height
+    #endif
+
+    private static func centeredVerticalInset(for leading: CGFloat) -> CGFloat {
+        leading / 2
+    }
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        let natural = UIFont.systemFont(ofSize: ComposerLayoutMetrics.inputFontSize).lineHeight
+        #else
+        let natural = Self.naturalHeight
+        #endif
+        let leading = max(0, ComposerLayoutMetrics.inputMinHeight - natural)
+        content.lineSpacing(leading).padding(.vertical, Self.centeredVerticalInset(for: leading))
+    }
 }
 
 struct UnifiedChatComposer: View {
@@ -219,15 +257,15 @@ struct UnifiedChatComposer: View {
                 }
 
                 Text(text.isEmpty ? " " : text)
-                    .font(.system(size: ComposerLayoutMetrics.inputFontSize, weight: .regular))
-                    .lineLimit(4)
-                    .padding(.horizontal, AgentFlowSpace.u1)
-                    .padding(.vertical, AgentFlowSpace.u1)
+                    .lineLimit(ComposerLayoutMetrics.visibleLines)
+                    .modifier(ComposerTypography())
                     .frame(
                         maxWidth: .infinity,
                         minHeight: ComposerLayoutMetrics.inputMinHeight,
+                        maxHeight: ComposerLayoutMetrics.inputMaxHeight,
                         alignment: .topLeading
                     )
+                    .fixedSize(horizontal: false, vertical: true)
                     .opacity(0)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
@@ -236,11 +274,7 @@ struct UnifiedChatComposer: View {
                             .textFieldStyle(.plain)
                             .focusEffectDisabled(true)
                             .focused(isFocused)
-                            #if os(iOS)
-                            .lineLimit(1...4)
-                            #else
-                            .lineLimit(1...5)
-                            #endif
+                            .lineLimit(nil)
                             .submitLabel(.send)
                             .onSubmit {
                                 submitWithVoiceStop()
@@ -249,10 +283,8 @@ struct UnifiedChatComposer: View {
                                 voiceController.handleManualEdit(updatedText: updated)
                             }
                             .composerDisabled(isInputDisabled)
-                            .font(.system(size: ComposerLayoutMetrics.inputFontSize, weight: .regular))
+                            .modifier(ComposerTypography())
                             .foregroundStyle(palette.fg)
-                            .padding(.horizontal, AgentFlowSpace.u1)
-                            .padding(.vertical, AgentFlowSpace.u1)
                             .frame(
                                 maxWidth: .infinity,
                                 maxHeight: .infinity,
