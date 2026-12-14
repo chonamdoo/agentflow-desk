@@ -131,6 +131,7 @@ public struct BriefingView: View {
                 },
                 onTapPill: { handlePillAction(topPill.action) }
             )
+            .background(palette.bg)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: AgentFlowSpace.u1) {
@@ -244,6 +245,7 @@ public struct BriefingView: View {
                     onSubmit: submitPrompt
                 )
             }
+            .background(palette.bg)
             .sheet(
                 isPresented: Binding(
                     get: { orchestrator.state.pendingStarterConfirmation != nil },
