@@ -667,11 +667,11 @@ public struct NewProjectSessionView: View {
                         .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.fg3)
                         .accessibilityAddTraits(.isHeader)
+                        .accessibilityIdentifier("new-session-issues-list")
                     ForEach(result.items) { item in
                         issueCard(item, palette: palette)
                     }
                 }
-                .accessibilityIdentifier("new-session-issues-list")
             } else if result.status != .ok {
                 let detail = StarterIssueSendBlockReason.invalidIssue(
                     StarterIssueRevalidationStatus(rawValue: result.status.rawValue) ?? .stale
@@ -766,6 +766,7 @@ public struct NewProjectSessionView: View {
                 .font(AgentFlowFont.xxs.weight(.semibold))
                 .foregroundStyle(palette.fg3)
                 .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("new-session-usage-list")
             ForEach(NewProjectSessionCopy.defaultUsagePresets) { preset in
                 Button {
                     if viewModel.selectUsagePreset(preset) {
@@ -801,7 +802,6 @@ public struct NewProjectSessionView: View {
                 .accessibilityIdentifier("starter-usage-\(preset.id)")
             }
         }
-        .accessibilityIdentifier("new-session-usage-list")
     }
 
     private func triggerExplicitSend() {
