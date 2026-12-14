@@ -204,6 +204,7 @@ class GenUiFormSubmissionFlowTest {
             override suspend fun loadTemplates() =
                 Result.success(emptyList<BotTemplateCategory>() to emptyList<BotTemplateSummary>())
             override suspend fun loadConnectors() = Result.success(emptyList<ConnectorHealthSummary>())
+            override suspend fun deleteBot(botId: String) = Result.success(Unit)
         }
         return BotLiveViewModel(
             observeBotLiveRun = ObserveBotLiveRunUseCase(streamRepo),
@@ -400,6 +401,36 @@ class GenUiFormSubmissionFlowTest {
         runCurrent()
         assertEquals(FormSubmitState.Accepted("apr-fresh-a"), vm.formStates.value[blockSameId.id])
         assertEquals(listOf("apr-host-a", "apr-host-b", "apr-other", "apr-fresh-a"), receivedApprovals)
+        collectJob.cancel()
+    }
+
+    @Test
+    fun deleteBotCancelsAndDropsLateInFlightSubmitForDeletedBot() = runTest(mainDispatcher) {
+        val gate = CompletableDeferred<Result<GenUiSubmission>>()
+        val genUi = object : GenUiRepository {
+            override suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission> =
+                withContext(NonCancellable) { gate.await() }
+        }
+        val vm = makeBotLiveViewModel(genUi)
+        val receivedApprovals = mutableListOf<String>()
+        val collectJob = launch { vm.submittedApprovals.collect { receivedApprovals += it } }
+        val bot = sampleBot(botId = "bot-del", displayName = "Deleted Bot")
+        val block = formBlock("blk-del")
+
+        vm.attach(bot)
+        runCurrent()
+        vm.submitForm(bot.botId, block, mapOf("target" to "staging"))
+        runCurrent()
+        assertEquals(FormSubmitState.Submitting, vm.formStates.value[block.id])
+
+        vm.deleteBot(bot.botId)
+        runCurrent()
+        assertTrue(vm.formStates.value.isEmpty())
+
+        gate.complete(Result.success(GenUiSubmission(block.blockId, "apr-after-delete", "apr:apr-after-delete", "write_external")))
+        runCurrent()
+        assertTrue(vm.formStates.value.isEmpty())
+        assertTrue(receivedApprovals.isEmpty())
         collectJob.cancel()
     }
 
