@@ -2439,6 +2439,14 @@ mod bot_selection {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResolvedBotsComposerTarget<'a> {
+    Room(&'a RoomSummary),
+    RoomUnresolved { room_id: &'a str },
+    Bot(&'a BotListItemView),
+    None,
+}
+
 pub struct BotsPane {
     pub focus_handle: FocusHandle,
     theme_mode: ThemeMode,
@@ -2476,6 +2484,7 @@ pub struct BotsPane {
     qa_requests: Vec<QaRequest>,
     rooms: Vec<RoomSummary>,
     room_details: HashMap<String, RoomDetail>,
+    archived_room_ids: HashSet<String>,
     room_progress_by_room: HashMap<String, HashMap<String, RoomLiveSpeakerState>>,
     room_members_editor_open: bool,
     room_members_editor_room_id: Option<String>,
@@ -2661,6 +2670,7 @@ impl BotsPane {
             qa_requests: Vec::new(),
             rooms: Vec::new(),
             room_details: HashMap::new(),
+            archived_room_ids: HashSet::new(),
             room_progress_by_room: HashMap::new(),
             room_members_editor_open: false,
             room_members_editor_room_id: None,
@@ -4183,19 +4193,59 @@ impl BotsPane {
         cx.notify();
     }
 
-    pub fn set_rooms(&mut self, rooms: Vec<RoomSummary>, cx: &mut Context<Self>) {
-        self.rooms = rooms;
-        prune_room_send_modes(&mut self.room_send_mode_by_room, &self.rooms);
-        prune_room_reply_targets(&mut self.room_reply_target_by_room, &self.rooms);
-        self.composer_drafts.confirm_connection_scope();
-        if let Some(active) = self.selection.active_room_id().map(str::to_string)
-            && !self.rooms.iter().any(|r| r.room_id == active)
-        {
-            self.update_selection(false, |sel, _| sel.set_active_room_id(None));
+    pub fn is_room_archived(&self, room_id: &str) -> bool {
+        self.archived_room_ids.contains(room_id)
+    }
+
+    pub fn mark_room_archived(&mut self, room_id: &str, cx: &mut Context<Self>) {
+        self.archived_room_ids.insert(room_id.to_string());
+        self.rooms.retain(|r| r.room_id != room_id);
+        self.room_details.remove(room_id);
+        self.room_paging_by_room.remove(room_id);
+        self.transcript_lru
+            .remove(&TranscriptCacheKey::Room(room_id.to_string()));
+        self.room_progress_by_room.remove(room_id);
+        self.room_send_mode_by_room.remove(room_id);
+        if self.selection.active_room_id() == Some(room_id) {
             self.room_reply_picker_open = false;
             self.composer_drag.end_drag();
             self.reset_room_list_state();
-            self.reset_bot_list_state();
+            self.error_message = Some(
+                "이 방은 보관되어 보낼 수 없어요. 다른 대상을 선택해 주세요.".to_string(),
+            );
+        } else {
+            self.composer_drafts.purge_target_in_current_scope(
+                &crate::project_home_starters::DraftTargetKey::Room(room_id.to_string()),
+            );
+        }
+        self.sync_liveness_poll_timer(cx);
+        cx.notify();
+    }
+
+    pub fn set_rooms(&mut self, rooms: Vec<RoomSummary>, cx: &mut Context<Self>) {
+        for room in &rooms {
+            if room.state.trim().eq_ignore_ascii_case("ARCHIVED") {
+                self.archived_room_ids.insert(room.room_id.clone());
+            }
+        }
+        self.rooms = rooms
+            .into_iter()
+            .filter(|r| {
+                !self.archived_room_ids.contains(&r.room_id)
+                    && !r.state.trim().eq_ignore_ascii_case("ARCHIVED")
+            })
+            .collect();
+        self.room_details
+            .retain(|rid, _| self.rooms.iter().any(|r| r.room_id == *rid));
+        prune_room_send_modes(&mut self.room_send_mode_by_room, &self.rooms);
+        prune_room_reply_targets(&mut self.room_reply_target_by_room, &self.rooms);
+        self.composer_drafts.confirm_connection_scope();
+        if let Some(active) = self.selection.active_room_id()
+            && !self.rooms.iter().any(|r| r.room_id == active)
+        {
+            self.room_reply_picker_open = false;
+            self.composer_drag.end_drag();
+            self.reset_room_list_state();
         }
         cx.notify();
     }
@@ -4584,6 +4634,12 @@ impl BotsPane {
 
     pub fn set_room_detail(&mut self, mut detail: RoomDetail, cx: &mut Context<Self>) {
         let rid = detail.room.room_id.clone();
+        if self.archived_room_ids.contains(&rid)
+            || detail.room.state.trim().eq_ignore_ascii_case("ARCHIVED")
+        {
+            self.mark_room_archived(&rid, cx);
+            return;
+        }
         if let Some(slot) = self.rooms.iter_mut().find(|r| r.room_id == rid) {
             *slot = detail.room.clone();
         } else {
@@ -4882,6 +4938,22 @@ impl BotsPane {
         self.active_room_and_messages_ref().map(|(room, _)| room)
     }
 
+    pub(crate) fn resolved_composer_target(&self) -> ResolvedBotsComposerTarget<'_> {
+        if let Some(room_id) = self.selection.active_room_id() {
+            if let Some((room, _)) = self.active_room_and_messages_ref()
+                && !room.state.trim().eq_ignore_ascii_case("ARCHIVED")
+            {
+                ResolvedBotsComposerTarget::Room(room)
+            } else {
+                ResolvedBotsComposerTarget::RoomUnresolved { room_id }
+            }
+        } else if let Some(bot) = self.active_bot() {
+            ResolvedBotsComposerTarget::Bot(bot)
+        } else {
+            ResolvedBotsComposerTarget::None
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.update_selection(false, |sel, _| {
@@ -4953,6 +5025,7 @@ impl BotsPane {
         self.composer.clear();
         self.pending_attachments.clear();
         self.composer_drafts = crate::project_home_starters::IsolatedDraftStore::empty();
+        self.archived_room_ids.clear();
     }
 
     pub fn selected_bot_id(&self) -> Option<&str> {
@@ -5244,23 +5317,7 @@ impl BotsPane {
                 .as_deref()
                 .is_some_and(|s| s.trim().eq_ignore_ascii_case("ARCHIVED"));
         if is_archived {
-            self.rooms.retain(|r| r.room_id != room_id);
-            self.room_details.remove(&room_id);
-            self.room_paging_by_room.remove(&room_id);
-            self.transcript_lru
-                .remove(&TranscriptCacheKey::Room(room_id.clone()));
-            self.room_progress_by_room.remove(&room_id);
-            self.room_send_mode_by_room.remove(&room_id);
-            self.composer_drafts.purge_target_in_current_scope(
-                &crate::project_home_starters::DraftTargetKey::Room(room_id.clone()),
-            );
-            if self.selection.active_room_id() == Some(room_id.as_str()) {
-                self.update_selection(true, |sel, _| sel.set_active_room_id(None));
-                self.reset_room_list_state();
-                self.reset_bot_list_state();
-            }
-            self.sync_liveness_poll_timer(cx);
-            cx.notify();
+            self.mark_room_archived(&room_id, cx);
             return;
         }
 
@@ -5360,11 +5417,12 @@ impl BotsPane {
     }
 
     pub fn active_bot_title(&self) -> Option<String> {
-        if let Some((room, _)) = self.active_room_and_messages() {
-            return Some(format!("그룹 대화 · {}", room.name));
+        match self.resolved_composer_target() {
+            ResolvedBotsComposerTarget::Room(room) => Some(format!("그룹 대화 · {}", room.name)),
+            ResolvedBotsComposerTarget::Bot(bot) => Some(display_bot_title(bot).to_string()),
+            ResolvedBotsComposerTarget::RoomUnresolved { .. }
+            | ResolvedBotsComposerTarget::None => None,
         }
-        self.active_bot()
-            .map(|bot| display_bot_title(bot).to_string())
     }
 
     pub fn picker_snapshot(&self) -> Vec<crate::add_bot_modal::PickerBotEntry> {
@@ -7047,21 +7105,24 @@ impl BotsPane {
     }
 
     fn is_input_disabled(&self) -> bool {
-        if let Some((room, _)) = self.active_room_and_messages() {
-            return !self.connected
-                || self.host_mode != HostMode::Normal
-                || self.estop_active
-                || self.busy
-                || room_is_terminal(&room);
+        match self.resolved_composer_target() {
+            ResolvedBotsComposerTarget::Room(room) => {
+                !self.connected
+                    || self.host_mode != HostMode::Normal
+                    || self.estop_active
+                    || self.busy
+                    || room_is_terminal(room)
+            }
+            ResolvedBotsComposerTarget::RoomUnresolved { .. }
+            | ResolvedBotsComposerTarget::None => true,
+            ResolvedBotsComposerTarget::Bot(bot) => {
+                !self.connected
+                    || self.host_mode != HostMode::Normal
+                    || self.estop_active
+                    || self.busy
+                    || is_bot_paused(bot)
+            }
         }
-        let Some(bot) = self.active_bot() else {
-            return true;
-        };
-        !self.connected
-            || self.host_mode != HostMode::Normal
-            || self.estop_active
-            || self.busy
-            || is_bot_paused(bot)
     }
 
     fn sync_auto_fill(&mut self) {
@@ -7163,57 +7224,82 @@ impl BotsPane {
     }
 
     pub(crate) fn trigger_submit(&mut self, cx: &mut Context<Self>) {
-        if self.is_input_disabled() || self.composer.is_composing() {
+        if self.composer.is_composing() {
             return;
         }
-        if let Some((room, _)) = self.active_room_and_messages() {
-            let is_running = room_state_is_running(&room.state)
-                || self
-                    .room_progress_by_room
-                    .get(&room.room_id)
-                    .is_some_and(|m| m.values().any(|s| !s.finished));
-            let room_id = room.room_id.clone();
-            let raw = self.composer.take_for_send().unwrap_or_default();
-            let attachments = std::mem::take(&mut self.pending_attachments);
-            if raw.trim().is_empty() && attachments.is_empty() {
-                return;
-            }
-            let outgoing = raw.trim().to_string();
-            let send_attachments = attachments.clone();
-            let (send_mode, turn_seq) =
-                take_room_send_request_params(&mut self.room_send_mode_by_room, &room, is_running);
-            if let Some((_, prev_attachments)) =
-                self.last_submitted_draft.replace((raw, attachments))
-            {
-                cleanup_unreferenced_clipboard_attachments(
-                    &prev_attachments,
-                    &self.pending_attachments,
-                    &self.last_working_attachments_by_bot,
-                );
-            }
-            self.composer_scroll_y = px(0.0);
-            self.error_message = None;
-            self.pending_scroll_to_bottom = true;
-            self.scroll_chat_to_bottom();
-            let room_deep_drill = self.room_deep_drill_enabled(&room_id);
-            let reply_target = self.effective_room_reply_target(&room);
-            self.room_reply_picker_open = false;
-            self.dispatch_room_message_with_attachments(
-                room_id,
-                SendRoomMessageRequest {
-                    content: outgoing,
-                    sender_bot_id: None,
-                    turn_seq,
-                    send_mode,
-                    resume: None,
-                    deep_drill: room_deep_drill.then_some(true),
-                    reply_target,
-                    attachments: Vec::new(),
-                },
-                send_attachments,
+        if matches!(
+            self.resolved_composer_target(),
+            ResolvedBotsComposerTarget::RoomUnresolved { .. }
+        ) {
+            self.error_message = Some(
+                "선택한 방 정보를 확인하는 중이거나 사용할 수 없어요. 다시 확인한 뒤 보내 주세요."
+                    .to_string(),
             );
             cx.notify();
             return;
+        }
+        if self.is_input_disabled() {
+            return;
+        }
+        match self.resolved_composer_target() {
+            ResolvedBotsComposerTarget::Room(room_ref) => {
+                let room = room_ref.clone();
+                let is_running = room_state_is_running(&room.state)
+                    || self
+                        .room_progress_by_room
+                        .get(&room.room_id)
+                        .is_some_and(|m| m.values().any(|s| !s.finished));
+                let room_id = room.room_id.clone();
+                let raw = self.composer.take_for_send().unwrap_or_default();
+                let attachments = std::mem::take(&mut self.pending_attachments);
+                if raw.trim().is_empty() && attachments.is_empty() {
+                    return;
+                }
+                let outgoing = raw.trim().to_string();
+                let send_attachments = attachments.clone();
+                let (send_mode, turn_seq) = take_room_send_request_params(
+                    &mut self.room_send_mode_by_room,
+                    &room,
+                    is_running,
+                );
+                if let Some((_, prev_attachments)) =
+                    self.last_submitted_draft.replace((raw, attachments))
+                {
+                    cleanup_unreferenced_clipboard_attachments(
+                        &prev_attachments,
+                        &self.pending_attachments,
+                        &self.last_working_attachments_by_bot,
+                    );
+                }
+                self.composer_scroll_y = px(0.0);
+                self.error_message = None;
+                self.pending_scroll_to_bottom = true;
+                self.scroll_chat_to_bottom();
+                let room_deep_drill = self.room_deep_drill_enabled(&room_id);
+                let reply_target = self.effective_room_reply_target(&room);
+                self.room_reply_picker_open = false;
+                self.dispatch_room_message_with_attachments(
+                    room_id,
+                    SendRoomMessageRequest {
+                        content: outgoing,
+                        sender_bot_id: None,
+                        turn_seq,
+                        send_mode,
+                        resume: None,
+                        deep_drill: room_deep_drill.then_some(true),
+                        reply_target,
+                        attachments: Vec::new(),
+                    },
+                    send_attachments,
+                );
+                cx.notify();
+                return;
+            }
+            ResolvedBotsComposerTarget::RoomUnresolved { .. }
+            | ResolvedBotsComposerTarget::None => {
+                return;
+            }
+            ResolvedBotsComposerTarget::Bot(_) => {}
         }
         let Some(bot_id) = self.selection.selected_bot_id_owned() else {
             return;
@@ -8594,7 +8680,10 @@ impl Render for BotsPane {
                 })
             });
 
-        if let Some((room, room_msgs)) = self.active_room_and_messages_ref() {
+        if let Some((room, room_msgs)) = self
+            .active_room_and_messages_ref()
+            .filter(|(room, _)| !room.state.trim().eq_ignore_ascii_case("ARCHIVED"))
+        {
             body = body.child(self.render_room_workspace(
                 room,
                 room_msgs,
@@ -8604,14 +8693,27 @@ impl Render for BotsPane {
                 cx,
             ));
         } else {
-            let active_messages = self.active_messages();
+            let room_unresolved = self.selection.active_room_id().is_some();
+            let active_messages = if room_unresolved {
+                &[]
+            } else {
+                self.active_messages()
+            };
             let center_data = BotCenterData {
-                runs: &active_runs,
+                runs: if room_unresolved { &[] } else { &active_runs },
                 messages: active_messages,
-                genui_blocks: &active_genui_blocks,
+                genui_blocks: if room_unresolved {
+                    &[]
+                } else {
+                    &active_genui_blocks
+                },
             };
             body = body.child(self.render_center_column(
-                active_bot.as_ref(),
+                if room_unresolved {
+                    None
+                } else {
+                    active_bot.as_ref()
+                },
                 center_data,
                 composer_focused,
                 composer_caret_visible,
@@ -8870,10 +8972,11 @@ impl Render for BotsPane {
                 .ok()
                 .and_then(|g| *g)
         {
-            let target_bot_id = if let Some((room, _)) = self.active_room_and_messages_ref() {
-                self.room_model_picker_bot_id(room)
-            } else {
-                active_bot.as_ref().map(|b| b.bot_id.clone())
+            let target_bot_id = match self.resolved_composer_target() {
+                ResolvedBotsComposerTarget::Room(room) => self.room_model_picker_bot_id(room),
+                ResolvedBotsComposerTarget::Bot(bot) => Some(bot.bot_id.clone()),
+                ResolvedBotsComposerTarget::RoomUnresolved { .. }
+                | ResolvedBotsComposerTarget::None => None,
             };
             if let Some(bot_id) = target_bot_id {
                 let popover = self.build_model_picker_popover(&bot_id, palette, cx);

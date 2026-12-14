@@ -9312,15 +9312,27 @@ impl DeskApp {
             }
             BackendMsg::RoomsLoaded(result) => {
                 if let Ok(rooms) = result {
-                    self.rooms_snapshot = rooms.clone();
-                    let sidebar_rooms: Vec<RoomSidebarItem> =
-                        rooms.iter().map(room_summary_to_sidebar_item).collect();
+                    let filtered_rooms: Vec<_> = {
+                        let pane = self.bots_pane.read(cx);
+                        rooms
+                            .into_iter()
+                            .filter(|r| {
+                                !pane.is_room_archived(&r.room_id)
+                                    && !r.state.trim().eq_ignore_ascii_case("ARCHIVED")
+                            })
+                            .collect()
+                    };
+                    self.rooms_snapshot = filtered_rooms.clone();
+                    let sidebar_rooms: Vec<RoomSidebarItem> = filtered_rooms
+                        .iter()
+                        .map(room_summary_to_sidebar_item)
+                        .collect();
                     self.task_pane.update(cx, |pane, cx| {
                         pane.rooms = sidebar_rooms;
                         cx.notify();
                     });
                     self.bots_pane.update(cx, |pane, cx| {
-                        pane.set_rooms(rooms, cx);
+                        pane.set_rooms(filtered_rooms, cx);
                     });
                     self.sync_sidebar_selection(cx);
                     cx.notify();
@@ -9329,21 +9341,35 @@ impl DeskApp {
             BackendMsg::RoomDetailLoaded(result) | BackendMsg::RoomActionResult(result) => {
                 match result {
                     Ok(detail) => {
-                        let item = room_summary_to_sidebar_item(&detail.room);
-                        self.task_pane.update(cx, |pane, cx| {
-                            if let Some(slot) =
-                                pane.rooms.iter_mut().find(|r| r.room_id == item.room_id)
-                            {
-                                *slot = item;
-                            } else {
-                                pane.rooms.push(item);
-                            }
-                            cx.notify();
-                        });
-                        self.bots_pane.update(cx, |pane, cx| {
-                            pane.set_room_detail(detail, cx);
-                            pane.set_error(None, cx);
-                        });
+                        let rid = detail.room.room_id.clone();
+                        let archived = self.bots_pane.read(cx).is_room_archived(&rid)
+                            || detail.room.state.trim().eq_ignore_ascii_case("ARCHIVED");
+                        if archived {
+                            self.rooms_snapshot.retain(|r| r.room_id != rid);
+                            self.task_pane.update(cx, |pane, cx| {
+                                pane.rooms.retain(|r| r.room_id != rid);
+                                cx.notify();
+                            });
+                            self.bots_pane.update(cx, |pane, cx| {
+                                pane.mark_room_archived(&rid, cx);
+                            });
+                        } else {
+                            let item = room_summary_to_sidebar_item(&detail.room);
+                            self.task_pane.update(cx, |pane, cx| {
+                                if let Some(slot) =
+                                    pane.rooms.iter_mut().find(|r| r.room_id == item.room_id)
+                                {
+                                    *slot = item;
+                                } else {
+                                    pane.rooms.push(item);
+                                }
+                                cx.notify();
+                            });
+                            self.bots_pane.update(cx, |pane, cx| {
+                                pane.set_room_detail(detail, cx);
+                                pane.set_error(None, cx);
+                            });
+                        }
                     }
                     Err(err) => {
                         self.bots_pane.update(cx, |pane, cx| {
@@ -9638,14 +9664,13 @@ impl DeskApp {
             BackendMsg::RoomArchived(result) => {
                 match result {
                     Ok(room_id) => {
+                        self.rooms_snapshot.retain(|r| r.room_id != room_id);
                         self.task_pane.update(cx, |pane, cx| {
                             pane.rooms.retain(|r| r.room_id != room_id);
                             cx.notify();
                         });
                         self.bots_pane.update(cx, |pane, cx| {
-                            if pane.active_room_id() == Some(room_id.as_str()) {
-                                pane.select_room(None, cx);
-                            }
+                            pane.mark_room_archived(&room_id, cx);
                         });
                         self.sync_sidebar_selection(cx);
                     }
@@ -9760,6 +9785,7 @@ impl DeskApp {
                     .read(cx)
                     .room_summary_by_id(&room_id)
                     .map(room_summary_to_sidebar_item);
+                let updated_missing = updated_item.is_none();
                 self.task_pane.update(cx, |pane, cx| {
                     if let Some(item) = updated_item {
                         if let Some(slot) =
@@ -9774,10 +9800,14 @@ impl DeskApp {
                     }
                     cx.notify();
                 });
+                if updated_missing {
+                    self.rooms_snapshot.retain(|r| r.room_id != room_id);
+                }
+                let room_archived = self.bots_pane.read(cx).is_room_archived(&room_id);
                 self.sync_sidebar_selection(cx);
-                if !was_known {
+                if !was_known && !room_archived {
                     self.backend.refresh_rooms(None);
-                } else if should_reload_active {
+                } else if should_reload_active && !room_archived {
                     self.backend.load_room(room_id);
                 }
                 cx.notify();
@@ -15135,39 +15165,37 @@ impl DeskApp {
         cx: &App,
     ) -> Option<project_home_confirm::PreSendTargetSummary> {
         let bots_pane = self.bots_pane.read(cx);
-        if let Some(room) = bots_pane.active_room().or_else(|| {
-            bots_pane
-                .active_room_id()
-                .and_then(|rid| self.rooms_snapshot.iter().find(|r| r.room_id == rid))
-        }) {
-            let readers = room
-                .member_bot_ids()
-                .into_iter()
-                .map(|member_id| {
-                    bots_pane
-                        .bots()
-                        .iter()
-                        .find(|b| b.bot_id == member_id)
-                        .map(|b| display_bot_title(b).to_string())
-                        .unwrap_or(member_id)
-                })
-                .collect();
-            let replier = bots_pane.room_reply_target_label(room);
-            Some(project_home_confirm::build_group_room_target_summary(
-                &room.room_id,
-                &room.name,
-                readers,
-                replier,
-            ))
-        } else if let Some(bot_id) = bots_pane.selected_bot_id() {
-            let bot = bots_pane.bots().iter().find(|b| b.bot_id == bot_id)?;
-            Some(project_home_confirm::build_personal_bot_target_summary(
-                &bot.bot_id,
-                display_bot_title(bot),
-                &bot.role,
-            ))
-        } else {
-            None
+        match bots_pane.resolved_composer_target() {
+            bots_pane::ResolvedBotsComposerTarget::Room(room) => {
+                let readers = room
+                    .member_bot_ids()
+                    .into_iter()
+                    .map(|member_id| {
+                        bots_pane
+                            .bots()
+                            .iter()
+                            .find(|b| b.bot_id == member_id)
+                            .map(|b| display_bot_title(b).to_string())
+                            .unwrap_or(member_id)
+                    })
+                    .collect();
+                let replier = bots_pane.room_reply_target_label(room);
+                Some(project_home_confirm::build_group_room_target_summary(
+                    &room.room_id,
+                    &room.name,
+                    readers,
+                    replier,
+                ))
+            }
+            bots_pane::ResolvedBotsComposerTarget::Bot(bot) => {
+                Some(project_home_confirm::build_personal_bot_target_summary(
+                    &bot.bot_id,
+                    display_bot_title(bot),
+                    &bot.role,
+                ))
+            }
+            bots_pane::ResolvedBotsComposerTarget::RoomUnresolved { .. }
+            | bots_pane::ResolvedBotsComposerTarget::None => None,
         }
     }
 

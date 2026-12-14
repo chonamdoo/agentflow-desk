@@ -852,14 +852,84 @@ pub fn run() {
                 );
                 settle_and_draw(cx, any_win).await;
 
+                let bot_a_msgs_before_room_guard = runtime_flow
+                    .block_on(client_flow.list_bot_messages(&bot_a_id))
+                    .expect("list Bot A messages before unloaded room guard")
+                    .len();
+                let bot_b_msgs_before_room_guard = runtime_flow
+                    .block_on(client_flow.list_bot_messages(&bot_b_id))
+                    .expect("list Bot B messages before unloaded room guard")
+                    .len();
+                let room_msgs_before_room_guard = runtime_flow
+                    .block_on(client_flow.get_room(&room_id))
+                    .expect("get room before unloaded room guard")
+                    .messages
+                    .len();
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.rooms_snapshot = vec![room_summary.clone()];
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.set_rooms(Vec::new(), cx);
+                            pane.select_room(Some(room_id.clone()), cx);
+                        });
+                    })
+                    .expect("select unloaded room while rooms_snapshot has room");
+                settle_and_draw(cx, any_win).await;
+                let unloaded_summary = app_entity
+                    .read_with(cx, |app, cx| app.current_bots_pre_send_target_summary(cx))
+                    .expect("read unloaded room pre-send summary");
+                assert_eq!(
+                    unloaded_summary, None,
+                    "unloaded room must never display stale rooms_snapshot or fall back to selected bot"
+                );
+                set_bots_draft(
+                    cx,
+                    &app_entity,
+                    "미로딩 방 지연 제출 초안",
+                    Some(make_attachment(&root_flow, "room-unloaded.txt")),
+                );
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.error_message = None;
+                            pane.trigger_submit(cx);
+                        });
+                    })
+                    .expect("submit while room unloaded must block");
+                settle_and_draw(cx, any_win).await;
+                let unloaded_err = app_entity
+                    .read_with(cx, |app, cx| app.bots_pane.read(cx).error_message.clone())
+                    .expect("read unloaded block error");
+                assert!(
+                    unloaded_err.is_some(),
+                    "unloaded room submit must surface explicit block message"
+                );
+                let (unloaded_kept_text, unloaded_kept_files) = read_bots_draft(cx, &app_entity);
+                assert_eq!(unloaded_kept_text, "미로딩 방 지연 제출 초안");
+                assert_eq!(unloaded_kept_files, vec!["room-unloaded.txt".to_string()]);
+                assert_eq!(
+                    runtime_flow
+                        .block_on(client_flow.list_bot_messages(&bot_a_id))
+                        .expect("Bot A count after unloaded block")
+                        .len(),
+                    bot_a_msgs_before_room_guard
+                );
+                assert_eq!(
+                    runtime_flow
+                        .block_on(client_flow.list_bot_messages(&bot_b_id))
+                        .expect("Bot B count after unloaded block")
+                        .len(),
+                    bot_b_msgs_before_room_guard
+                );
+
                 app_entity
                     .update(cx, |app, cx| {
                         app.bots_pane.update(cx, |pane, cx| {
                             pane.set_rooms(vec![room_summary.clone()], cx);
-                            pane.select_room(Some(room_id.clone()), cx);
                         });
                     })
-                    .expect("bypassed select_room");
+                    .expect("hydrate room before remote archive check");
                 settle_and_draw(cx, any_win).await;
                 let (room_priority_summary, room_priority_draft_key) = app_entity
                     .read_with(cx, |app, cx| {
@@ -880,9 +950,273 @@ pub fn run() {
                     room_priority_draft_key,
                     Some(DraftTargetKey::Room(room_id.clone()))
                 );
-                let (room_init_text, room_init_files) = read_bots_draft(cx, &app_entity);
-                assert_eq!(room_init_text, "");
-                assert!(room_init_files.is_empty());
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.set_rooms(Vec::new(), cx);
+                            pane.error_message = None;
+                            pane.trigger_submit(cx);
+                        });
+                    })
+                    .expect("delayed submit after set_rooms removes active room must block");
+                settle_and_draw(cx, any_win).await;
+                let removed_summary = app_entity
+                    .read_with(cx, |app, cx| app.current_bots_pre_send_target_summary(cx))
+                    .expect("read summary after set_rooms removal");
+                assert_eq!(
+                    removed_summary, None,
+                    "removed active room must not fall back to selected bot"
+                );
+                let (removed_kept_text, removed_kept_files) = read_bots_draft(cx, &app_entity);
+                assert_eq!(removed_kept_text, "미로딩 방 지연 제출 초안");
+                assert_eq!(removed_kept_files, vec!["room-unloaded.txt".to_string()]);
+                assert_eq!(
+                    runtime_flow
+                        .block_on(client_flow.list_bot_messages(&bot_a_id))
+                        .expect("Bot A count after set_rooms removal block")
+                        .len(),
+                    bot_a_msgs_before_room_guard
+                );
+                assert_eq!(
+                    runtime_flow
+                        .block_on(client_flow.list_bot_messages(&bot_b_id))
+                        .expect("Bot B count after set_rooms removal block")
+                        .len(),
+                    bot_b_msgs_before_room_guard
+                );
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.set_rooms(vec![room_summary.clone()], cx);
+                            pane.trigger_submit(cx);
+                        });
+                    })
+                    .expect("submit succeeds to room once hydrated");
+                let room_send_deadline = Instant::now() + Duration::from_secs(10);
+                let mut room_received = false;
+                while Instant::now() < room_send_deadline {
+                    let detail = runtime_flow
+                        .block_on(client_flow.get_room(&room_id))
+                        .expect("poll room messages after hydrated submit");
+                    if detail.messages.len() > room_msgs_before_room_guard
+                        && detail
+                            .messages
+                            .iter()
+                            .any(|m| m.content.contains("미로딩 방 지연 제출 초안"))
+                    {
+                        room_received = true;
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                }
+                assert!(
+                    room_received,
+                    "hydrated room submit must deliver preserved draft to real server room"
+                );
+                assert_eq!(
+                    runtime_flow
+                        .block_on(client_flow.list_bot_messages(&bot_a_id))
+                        .expect("Bot A count after hydrated room submit")
+                        .len(),
+                    bot_a_msgs_before_room_guard
+                );
+                assert_eq!(
+                    runtime_flow
+                        .block_on(client_flow.list_bot_messages(&bot_b_id))
+                        .expect("Bot B count after hydrated room submit")
+                        .len(),
+                    bot_b_msgs_before_room_guard
+                );
+                println!(
+                    "ROOM_UNLOADED_AND_STATE_INJECTION_REMOVAL_VERIFIED unloaded_blocked=true state_injection_set_rooms_removal_blocked=true bot_a_zero_sends=true bot_b_zero_sends=true draft_attachment_preserved=true hydrated_room_submit_ok=true"
+                );
+
+                let archived_room = runtime_flow
+                    .block_on(client_flow.create_room(&CreateRoomRequest {
+                        room_id: None,
+                        name: "실서버 원격 보관 검증 방".to_string(),
+                        mode: "pipeline".to_string(),
+                        coordinator_bot_id: Some(bot_a_id.clone()),
+                        member_bot_ids: vec![bot_a_id.clone(), bot_b_id.clone()],
+                        max_hops: Some(4),
+                        starter_prompt: None,
+                    }))
+                    .expect("create separate room for real server archive_room test");
+                let archived_room_id = archived_room.room_id.clone();
+                let pre_archive_detail = runtime_flow
+                    .block_on(client_flow.get_room(&archived_room_id))
+                    .expect("capture pre-archive RoomDetail from real server");
+                let pre_archive_rooms = runtime_flow
+                    .block_on(client_flow.list_rooms(None))
+                    .expect("capture pre-archive RoomsLoaded list from real server");
+                let archived_room_msgs_before = pre_archive_detail.messages.len();
+                let bot_a_msgs_before_real_archive = runtime_flow
+                    .block_on(client_flow.list_bot_messages(&bot_a_id))
+                    .expect("list Bot A messages before real archive_room")
+                    .len();
+                let bot_b_msgs_before_real_archive = runtime_flow
+                    .block_on(client_flow.list_bot_messages(&bot_b_id))
+                    .expect("list Bot B messages before real archive_room")
+                    .len();
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.set_rooms(pre_archive_rooms.clone(), cx);
+                            pane.select_room(Some(archived_room_id.clone()), cx);
+                        });
+                    })
+                    .expect("select separate room before real server archive_room");
+                settle_and_draw(cx, any_win).await;
+                assert_eq!(
+                    app_entity
+                        .read_with(cx, |app, cx| app
+                            .current_bots_pre_send_target_summary(cx)
+                            .map(|s| s.target))
+                        .expect("read active summary before real archive_room"),
+                    Some(PreSendTargetKind::GroupRoom {
+                        room_id: archived_room_id.clone(),
+                    })
+                );
+                set_bots_draft(
+                    cx,
+                    &app_entity,
+                    "실서버 원격 보관 방 보존 초안",
+                    Some(make_attachment(&root_flow, "real-archived-room.txt")),
+                );
+                settle_and_draw(cx, any_win).await;
+
+                runtime_flow
+                    .block_on(client_flow.archive_room(&archived_room_id))
+                    .expect("real server POST /api/bots/rooms/:id/archive");
+                let post_archive_server_rooms = runtime_flow
+                    .block_on(client_flow.list_rooms(None))
+                    .expect("list_rooms after real server archive_room");
+                assert!(
+                    !post_archive_server_rooms
+                        .iter()
+                        .any(|r| r.room_id == archived_room_id),
+                    "archived room must be omitted from real server list_rooms"
+                );
+                wait_for_ui(cx, &app_entity, "real server room.archived propagates to DeskApp", |cx| {
+                    app_entity
+                        .read_with(cx, |app, cx| {
+                            app.bots_pane.read(cx).is_room_archived(&archived_room_id)
+                        })
+                        .expect("read real room archived state")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+
+                let _ = ui_tx_flow.try_send(BackendMsg::RoomDetailLoaded(Ok(
+                    pre_archive_detail.clone(),
+                )));
+                let _ = ui_tx_flow.try_send(BackendMsg::RoomsLoaded(Ok(
+                    pre_archive_rooms.clone(),
+                )));
+                settle_and_draw(cx, any_win).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                settle_and_draw(cx, any_win).await;
+
+                let (
+                    late_detail_archived_flag,
+                    late_detail_summary,
+                    late_detail_sidebar_has_archived,
+                    late_detail_snapshot_has_archived,
+                ) = app_entity
+                    .read_with(cx, |app, cx| {
+                        (
+                            app.bots_pane.read(cx).is_room_archived(&archived_room_id),
+                            app.current_bots_pre_send_target_summary(cx),
+                            app.task_pane
+                                .read(cx)
+                                .rooms
+                                .iter()
+                                .any(|r| r.room_id == archived_room_id),
+                            app.rooms_snapshot
+                                .iter()
+                                .any(|r| r.room_id == archived_room_id),
+                        )
+                    })
+                    .expect("read state after late RoomDetailLoaded and stale RoomsLoaded");
+                assert!(late_detail_archived_flag);
+                assert_eq!(
+                    late_detail_summary, None,
+                    "late RoomDetailLoaded/RoomsLoaded must never re-enable archived room or fall back to personal bot"
+                );
+                assert!(
+                    !late_detail_sidebar_has_archived,
+                    "late RoomDetailLoaded/RoomsLoaded must not re-insert archived room into task_pane.rooms"
+                );
+                assert!(
+                    !late_detail_snapshot_has_archived,
+                    "late RoomsLoaded must not re-insert archived room into rooms_snapshot"
+                );
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.error_message = None;
+                            pane.trigger_submit(cx);
+                        });
+                    })
+                    .expect("submit to real archived room after late detail/rooms must stay blocked");
+                settle_and_draw(cx, any_win).await;
+                let real_archive_block_err = app_entity
+                    .read_with(cx, |app, cx| app.bots_pane.read(cx).error_message.clone())
+                    .expect("read real archived room block error");
+                assert!(
+                    real_archive_block_err.is_some(),
+                    "real archived room submit must stay explicitly blocked"
+                );
+                let (real_arch_kept_text, real_arch_kept_files) = read_bots_draft(cx, &app_entity);
+                assert_eq!(real_arch_kept_text, "실서버 원격 보관 방 보존 초안");
+                assert_eq!(
+                    real_arch_kept_files,
+                    vec!["real-archived-room.txt".to_string()]
+                );
+                assert_eq!(
+                    runtime_flow
+                        .block_on(client_flow.list_bot_messages(&bot_a_id))
+                        .expect("Bot A count after real archive submit block")
+                        .len(),
+                    bot_a_msgs_before_real_archive
+                );
+                assert_eq!(
+                    runtime_flow
+                        .block_on(client_flow.list_bot_messages(&bot_b_id))
+                        .expect("Bot B count after real archive submit block")
+                        .len(),
+                    bot_b_msgs_before_real_archive
+                );
+                let archived_room_msgs_after = runtime_flow
+                    .block_on(client_flow.get_room(&archived_room_id))
+                    .expect("get archived room after blocked submit")
+                    .messages
+                    .len();
+                assert_eq!(
+                    archived_room_msgs_after, archived_room_msgs_before,
+                    "real archived room must receive 0 messages after blocked submit"
+                );
+                println!(
+                    "REAL_REMOTE_ARCHIVE_AND_LATE_DETAIL_GUARD_VERIFIED room_id={archived_room_id} archived_via_api=true late_detail_blocked=true late_rooms_blocked=true bot_a_zero_sends=true bot_b_zero_sends=true room_zero_sends=true draft_attachment_preserved=true"
+                );
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.set_rooms(vec![room_summary.clone()], cx);
+                            pane.select_room(Some(room_id.clone()), cx);
+                        });
+                    })
+                    .expect("return to active room_id for draft isolation flow");
+                settle_and_draw(cx, any_win).await;
                 set_bots_draft(
                     cx,
                     &app_entity,
@@ -894,10 +1228,10 @@ pub fn run() {
                 app_entity
                     .update(cx, |app, cx| {
                         app.bots_pane.update(cx, |pane, cx| {
-                            pane.set_rooms(Vec::new(), cx);
+                            pane.select_bot_external(bot_b_id.clone(), cx);
                         });
                     })
-                    .expect("bypassed set_rooms active room removal");
+                    .expect("explicit switch to Bot B preserves Bot B draft");
                 settle_and_draw(cx, any_win).await;
                 let (after_room_drop_text, after_room_drop_files) =
                     read_bots_draft(cx, &app_entity);
@@ -907,11 +1241,10 @@ pub fn run() {
                 app_entity
                     .update(cx, |app, cx| {
                         app.bots_pane.update(cx, |pane, cx| {
-                            pane.set_rooms(vec![room_summary.clone()], cx);
                             pane.select_room(Some(room_id.clone()), cx);
                         });
                     })
-                    .expect("re-select room after set_rooms");
+                    .expect("re-select room restores room draft");
                 settle_and_draw(cx, any_win).await;
                 let (room_restored_text, room_restored_files) = read_bots_draft(cx, &app_entity);
                 assert_eq!(room_restored_text, "방 초안");
