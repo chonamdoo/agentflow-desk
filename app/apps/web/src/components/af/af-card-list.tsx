@@ -28,6 +28,7 @@ import {
   pinnedTargetId,
   reconcileBannerWithBoard,
 } from "./af-request-banner-state";
+import { resolveAuthoritativeCardState } from "./af-run-truth";
 import { BEST_EFFORT_NOTICE, isBestEffortGrade, isBestEffortStdout } from "./af-scope-badge";
 import { AfStartDialog, type AfStartRefusalState } from "./af-start-dialog";
 import {
@@ -42,6 +43,9 @@ import {
 import { AfWorkflowDialog } from "./af-workflow-dialog";
 
 export { CardStateGlyph, cardStateBadgeClass } from "./af-card-row";
+
+const POST_OP_SYNC_DELAY_MS = 300;
+const BOARD_LIVE_SYNC_INTERVAL_MS = 1_500;
 
 export function AfCardList({
   projectId,
@@ -68,6 +72,9 @@ export function AfCardList({
   const [workflowDialogCompositionId, setWorkflowDialogCompositionId] = useState<string | null>(
     null,
   );
+  const [readOnlyDenied, setReadOnlyDenied] = useState(false);
+  const effectiveStartLocked = startLocked || readOnlyDenied;
+  const effectiveMutationsLocked = mutationsLocked || readOnlyDenied;
   const [hasShownStartNotice, setHasShownStartNotice] = useState(false);
   const [trackedProjectId, setTrackedProjectId] = useState(projectId);
   const [requestBanners, setRequestBanners] = useState<Record<string, AfRequestBannerRecord>>({});
@@ -88,9 +95,25 @@ export function AfCardList({
   const deadlineTimersRef = useRef(
     new Map<string, { attemptId: number; timer: ReturnType<typeof setTimeout> }>(),
   );
+  const postOpSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingAttemptRef = useRef(new Map<string, number>());
   const reachableRef = useRef(reachable);
   reachableRef.current = reachable;
+  const clientKindRef = useRef(client.kind);
+  clientKindRef.current = client.kind;
+
+  const scheduleProjectionSync = () => {
+    if (clientKindRef.current !== "http") return;
+    if (postOpSyncTimerRef.current !== null) {
+      clearTimeout(postOpSyncTimerRef.current);
+    }
+    postOpSyncTimerRef.current = setTimeout(() => {
+      postOpSyncTimerRef.current = null;
+      if (!reachableRef.current) return;
+      if (queryClient.isFetching({ queryKey: snapshotKey }) > 0) return;
+      void queryClient.refetchQueries({ queryKey: snapshotKey }, { cancelRefetch: false });
+    }, POST_OP_SYNC_DELAY_MS);
+  };
 
   if (trackedProjectId !== projectId) {
     setTrackedProjectId(projectId);
@@ -106,13 +129,46 @@ export function AfCardList({
 
   useEffect(() => {
     const timers = deadlineTimersRef.current;
+    let disposed = false;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleNextPoll = () => {
+      if (disposed) return;
+      pollTimer = setTimeout(() => {
+        pollTimer = null;
+        if (disposed) return;
+        if (
+          clientKindRef.current !== "http" ||
+          !reachableRef.current ||
+          (typeof document !== "undefined" && document.visibilityState === "hidden") ||
+          queryClient.isFetching({ queryKey: snapshotKey }) > 0
+        ) {
+          scheduleNextPoll();
+          return;
+        }
+        void queryClient
+          .refetchQueries({ queryKey: snapshotKey }, { cancelRefetch: false })
+          .finally(() => {
+            scheduleNextPoll();
+          });
+      }, BOARD_LIVE_SYNC_INTERVAL_MS);
+    };
+    scheduleNextPoll();
     return () => {
+      disposed = true;
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
       for (const entry of timers.values()) {
         clearTimeout(entry.timer);
       }
       timers.clear();
+      if (postOpSyncTimerRef.current !== null) {
+        clearTimeout(postOpSyncTimerRef.current);
+        postOpSyncTimerRef.current = null;
+      }
     };
-  }, []);
+  }, [queryClient]);
 
   const project = afState?.projects.find((p) => p.id === projectId);
   const cards = project?.cards ?? afState?.cards.filter((card) => card.project === projectId) ?? [];
@@ -120,16 +176,39 @@ export function AfCardList({
   const runMap = new Map(runs.map((run) => [run.run, run]));
   const prMap = new Map((project?.prs ?? []).map((pr) => [pr.run, pr]));
   const capacity = project?.capacity ?? null;
-  const queuedCount = cards.filter((card) => card.card_state === "QUEUED").length;
-  const activeCards = cards.filter((card) =>
-    ["WORKING", "QUEUED", "NEEDS_YOU", "IDLE", "PAUSED"].includes(card.card_state.toUpperCase()),
-  );
   const empty = cards.length === 0 && runs.length === 0;
-  const stateOptions = collectTaskStateOptions(cards);
   const hasActiveFilter = Boolean(searchQuery.trim() || stateFilter);
-  const filteredCards = cards.filter((card) =>
-    matchesAfCardFilter(card, card.run ? prMap.get(card.run) : undefined, searchQuery, stateFilter),
-  );
+  const activeCards: AfCard[] = [];
+  const filteredCards: AfCard[] = [];
+  const states = new Set<string>();
+  if (stateFilter) states.add(stateFilter);
+  let queuedCount = 0;
+  for (const card of cards) {
+    const { displayState } = resolveAuthoritativeCardState(
+      card,
+      card.run ? runMap.get(card.run) : undefined,
+    );
+    const state = displayState.toUpperCase();
+    states.add(state);
+    if (state === "QUEUED") queuedCount++;
+    const displayCard =
+      displayState === card.card_state ? card : { ...card, card_state: displayState };
+    if (["WORKING", "QUEUED", "NEEDS_YOU", "IDLE", "PAUSED"].includes(state)) {
+      activeCards.push(displayCard);
+    }
+    if (
+      !hasActiveFilter ||
+      matchesAfCardFilter(
+        displayCard,
+        card.run ? prMap.get(card.run) : undefined,
+        searchQuery,
+        stateFilter,
+      )
+    ) {
+      filteredCards.push(card);
+    }
+  }
+  const stateOptions = collectTaskStateOptions(states);
 
   const searchInputRefCallback = useCallback((node: HTMLInputElement | null) => {
     searchInputRef.current = node;
@@ -373,6 +452,7 @@ export function AfCardList({
   };
 
   const runPinnedAbort = async (target: PinnedAbortTarget, cardOrigin?: string | null) => {
+    if (effectiveMutationsLocked) return;
     const targetId = pinnedTargetId(target);
     const pendingKey = `${projectId}:cancel:${targetId}`;
     const attemptId = attemptSeqRef.current + 1;
@@ -435,8 +515,12 @@ export function AfCardList({
         setBestEffortNotice((prev) => ({ seq: (prev?.seq ?? 0) + 1, trigger: "cancel" }));
       }
       await queryClient.refetchQueries({ queryKey: snapshotKey });
+      scheduleProjectionSync();
     } catch (error) {
       clearTargetTimer(targetId, attemptId);
+      if (error instanceof ApiRequestError && error.status === 403) {
+        setReadOnlyDenied(true);
+      }
       setRequestBanners((current) => {
         const existing = current[targetId];
         if (!existing) return current;
@@ -462,6 +546,12 @@ export function AfCardList({
   const executeAf =
     (actionKey: string, cancelKey = actionKey, card?: AfCard): ExecuteAf =>
     async (op, body, successMsg) => {
+      if (
+        (op === "start" && effectiveStartLocked) ||
+        (op !== "start" && effectiveMutationsLocked)
+      ) {
+        return false;
+      }
       const isCancel = op === "abort" || op === "abort-run";
       const key = isCancel ? cancelKey : actionKey;
       const diagTarget = isCancel
@@ -480,6 +570,7 @@ export function AfCardList({
         const result = await client.afOp(op, body);
         if (diagTarget) recordUiCancelAfResponse(diagTarget);
         await queryClient.refetchQueries({ queryKey: snapshotKey });
+        scheduleProjectionSync();
         const resultBestEffort = isBestEffortStdout(result.stdout) || bestEffortEnv;
         if (op === "start" && result.code === 0 && resultBestEffort && !hasShownStartNotice) {
           setHasShownStartNotice(true);
@@ -501,6 +592,9 @@ export function AfCardList({
         return result.code === 0;
       } catch (err) {
         const description = err instanceof Error ? err.message : String(err);
+        if (err instanceof ApiRequestError && err.status === 403) {
+          setReadOnlyDenied(true);
+        }
         if (op === "start") {
           if (err instanceof ApiRequestError) {
             setStartRefusal({
@@ -557,7 +651,7 @@ export function AfCardList({
       <Button
         size="sm"
         variant="outline"
-        disabled={startLocked}
+        disabled={effectiveStartLocked}
         data-testid="af-action-new-task"
         className="border-[var(--line-2)] bg-[var(--s2)] shadow-[inset_0_1px_0_var(--hl)] hover:bg-[var(--s3)]"
         onClick={() => {
@@ -583,6 +677,16 @@ export function AfCardList({
 
   return (
     <>
+      {readOnlyDenied && (
+        <div
+          role="alert"
+          data-testid="af-board-readonly-banner"
+          className="mb-[var(--s3u)] flex items-start gap-[var(--s2u)] rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--refusal)_40%,transparent)] bg-[color-mix(in_oklch,var(--refusal)_10%,var(--s1))] px-[var(--s4u)] py-[var(--s3u)] text-xs text-[var(--refusal)]"
+        >
+          <ShieldAlert className="mt-[var(--s1u)] size-4 shrink-0" />
+          <span>읽기 전용 권한으로 작업판 변경(시작·일시중지·재개·중단)이 잠겼습니다.</span>
+        </div>
+      )}
       {bestEffortNotice && (
         <div
           key={bestEffortNotice.seq}
@@ -615,7 +719,7 @@ export function AfCardList({
                 key={targetId}
                 banner={banner}
                 reachable={reachable}
-                busy={targetBusy || mutationsLocked}
+                busy={targetBusy || effectiveMutationsLocked}
                 onRetry={(item) => void runPinnedAbort(item.target)}
                 onReread={rereadBoard}
               />
@@ -757,8 +861,8 @@ export function AfCardList({
                     }}
                     busy={pending.has(actionKey) || cancelBusy}
                     cancelBusy={cancelBusy}
-                    startLocked={startLocked}
-                    mutationsLocked={mutationsLocked}
+                    startLocked={effectiveStartLocked}
+                    mutationsLocked={effectiveMutationsLocked}
                     reachable={reachable}
                     requestBanners={cardBanners}
                     onAbortTarget={(target) => void runPinnedAbort(target, card.origin)}
@@ -799,7 +903,7 @@ export function AfCardList({
           refusal={startRefusal}
           refusalMessage={startRefusal?.message ?? null}
           busy={pending.has(startKey)}
-          startLocked={startLocked}
+          startLocked={effectiveStartLocked}
           bestEffortNotice={bestEffortEnv && !hasShownStartNotice}
           executeAf={executeAf(startKey)}
           onEditWorkflow={(compositionId) => {

@@ -69,6 +69,7 @@ function makeTaskFixture(projectId: string, count = 120): AfProjectState {
       run,
       project: projectId,
       card_state: cardState,
+      desired: cardState === "READY_TO_MERGE" ? "done" : "live",
       worktree: `/repos/${projectId}/.worktrees/${run}`,
     });
     prs.push({
@@ -529,6 +530,7 @@ describe("Per-project/tab state persistence & safe read-only detail recovery (G3
     const restoredScroll = screen.getByTestId("project-work-scroll");
     expect(restoredSearch.value).toBe("012");
     expect(restoredFilter.value).toBe("READY_TO_MERGE");
+    expect(screen.getByTestId("af-card-card:012").getAttribute("data-run-done")).toBe("true");
     expect(Math.abs(restoredScroll.scrollTop - 240)).toBeLessThan(1);
   });
 

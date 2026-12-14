@@ -33,6 +33,7 @@ import {
   resolvePinnedAbortTarget,
 } from "./af-request-banner-state";
 import { AfRunReviewersView } from "./af-review-panel";
+import { resolveAuthoritativeCardState } from "./af-run-truth";
 import { ABORTING_SLOW_HEADING, ABORTING_THRESHOLD_MS } from "./af-scope-badge";
 import type { TaskDetailTrigger } from "./af-task-navigation";
 
@@ -197,12 +198,15 @@ export function AfCardRow({
   onRenderReport?: (report: AfRecordUiRenderRequest) => void;
 }) {
   const cardKey = card.key;
+  const authState = resolveAuthoritativeCardState(card, matchingRun);
+  const effectiveState = authState.displayState;
+  const completionAuthorized = authState.runDoneConfirmed;
   const isSelected = Boolean(card.run && card.run === selectedRunId);
   const cleanupPending = matchingRun?.cleanup?.pending?.length
     ? matchingRun.cleanup.pending
     : (card.cleanup?.pending ?? []);
   const abort = resolvePinnedAbortTarget(projectId, card);
-  const isAborting = card.card_state === "ABORTING";
+  const isAborting = effectiveState === "ABORTING";
   const [localAbortingSince, setLocalAbortingSince] = useState<number | null>(null);
   const [abortingSlow, setAbortingSlow] = useState(false);
 
@@ -214,14 +218,14 @@ export function AfCardRow({
         requestId: card.request_id,
         origin: card.origin,
       },
-      card.card_state,
+      effectiveState,
       undefined,
       { autoPostOnly: true },
     );
     if (report && onRenderReport) {
       onRenderReport(report);
     }
-  }, [onRenderReport, projectId, card.run, card.request_id, card.origin, card.card_state]);
+  }, [onRenderReport, projectId, card.run, card.request_id, card.origin, effectiveState]);
 
   useEffect(() => {
     if (!isAborting) {
@@ -251,25 +255,26 @@ export function AfCardRow({
       data-af-card-row={cardKey}
       data-af-card-key={cardKey}
       data-af-run-id={card.run ?? undefined}
-      data-state={card.card_state}
+      data-state={effectiveState}
+      data-run-done={authState.runDoneConfirmed ? "true" : "false"}
       className={cn(
         "px-4 py-3.5 transition-colors duration-[var(--dur-1)] ease-[var(--e-out)] hover:bg-[var(--s2)]/45 [box-shadow:inset_0_-1px_0_var(--line)] last:[box-shadow:none]",
-        card.card_state === "NEEDS_YOU" && "bg-[color-mix(in_oklch,var(--needs)_5%,var(--s1))]",
+        effectiveState === "NEEDS_YOU" && "bg-[color-mix(in_oklch,var(--needs)_5%,var(--s1))]",
         isSelected &&
           "bg-[var(--s2)] [box-shadow:inset_2px_0_0_var(--ember),inset_0_-1px_0_var(--line)]",
       )}
     >
-      <div className="flex items-start justify-between gap-3 max-md:gap-2">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-start justify-between gap-3 max-md:gap-2">
+        <div className="flex min-w-0 flex-[1_1_12rem] flex-wrap items-center gap-2">
           <span
             data-testid="af-card-state"
             className={cn(
               "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-2xs font-medium uppercase tracking-[0.02em]",
-              cardStateBadgeClass(card.card_state),
+              cardStateBadgeClass(effectiveState),
             )}
           >
-            <CardStateGlyph state={card.card_state} />
-            {card.card_state}
+            <CardStateGlyph state={effectiveState} />
+            {effectiveState}
           </span>
           {card.run ? (
             <button
@@ -300,6 +305,14 @@ export function AfCardRow({
               className="t-ui max-w-full font-semibold leading-snug text-[var(--fg)] [overflow-wrap:anywhere]"
             >
               {card.title || cardKey}
+            </span>
+          )}
+          {authState.unverifiedCompletionClaim && (
+            <span
+              data-testid="af-card-run-done-missing"
+              className="inline-flex items-center rounded-full border border-[color-mix(in_oklch,var(--needs)_35%,transparent)] bg-[color-mix(in_oklch,var(--needs)_12%,transparent)] px-[var(--s2u)] py-[var(--s1u)] font-mono text-3xs font-medium text-[var(--needs)]"
+            >
+              run.done 미확인 · 자기 보고({authState.claimedState})
             </span>
           )}
           {card.refused && (
@@ -359,12 +372,14 @@ export function AfCardRow({
               });
             }}
             className={cn(
-              "chip t-3xs inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-[var(--s3u)] py-1 pl-2.5 pr-[var(--s3u)] font-mono transition-[background-color,color,box-shadow] duration-[var(--dur-1)] ease-[var(--e-out)] transform-none hover:transform-none active:transform-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ember)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--s1)] max-md:gap-1.5 md:min-h-8",
+              "chip t-3xs inline-flex min-h-11 max-w-full shrink-0 cursor-pointer items-center gap-[var(--s3u)] py-1 pl-2.5 pr-[var(--s3u)] font-mono transition-[background-color,color,box-shadow] duration-[var(--dur-1)] ease-[var(--e-out)] transform-none hover:transform-none active:transform-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ember)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--s1)] max-md:gap-1.5 md:min-h-8",
               isSelected &&
                 "text-[var(--fg)] [box-shadow:inset_0_0_0_1px_color-mix(in_oklch,var(--ember)_48%,transparent)]",
             )}
           >
-            <span>run: {card.run}</span>
+            <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere]">
+              run: {card.run}
+            </span>
             <ChevronRight className="size-3.5 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
           </button>
         )}
@@ -375,7 +390,7 @@ export function AfCardRow({
         {card.provider && <span>모델: {card.provider}</span>}
         {card.host && <span>호스트: {card.host}</span>}
         {matchingRun?.worktree && <span className="truncate">경로: {matchingRun.worktree}</span>}
-        {card.card_state === "QUEUED" && (
+        {effectiveState === "QUEUED" && (
           <span data-testid="af-card-queued-note" className="text-[var(--refusal)]">
             동시 실행 상한 대기 중
             {capacity && capacity.max_live_runs > 0
@@ -384,7 +399,8 @@ export function AfCardRow({
           </span>
         )}
         {matchingPr &&
-          (card.card_state === "PR_OPEN" || card.card_state === "MERGED") &&
+          completionAuthorized &&
+          (effectiveState === "PR_OPEN" || effectiveState === "MERGED") &&
           (/^https?:\/\//.test(matchingPr.url) ? (
             <a
               data-testid="af-card-pr-link"
@@ -393,24 +409,24 @@ export function AfCardRow({
               rel="noreferrer"
               className={cn(
                 "hover:underline",
-                matchingPr.merged || card.card_state === "MERGED"
+                matchingPr.merged || effectiveState === "MERGED"
                   ? "text-[var(--merged)]"
                   : "text-[var(--human)]",
               )}
             >
-              PR{matchingPr.merged || card.card_state === "MERGED" ? " 머지됨" : ""}
+              PR{matchingPr.merged || effectiveState === "MERGED" ? " 머지됨" : ""}
               {matchingPr.sha ? ` (${matchingPr.sha.slice(0, 7)})` : ""}
             </a>
           ) : (
             <span
               data-testid="af-card-pr-link"
               className={cn(
-                matchingPr.merged || card.card_state === "MERGED"
+                matchingPr.merged || effectiveState === "MERGED"
                   ? "text-[var(--merged)]"
                   : "text-[var(--human)]",
               )}
             >
-              PR{matchingPr.merged || card.card_state === "MERGED" ? " 머지됨" : ""}
+              PR{matchingPr.merged || effectiveState === "MERGED" ? " 머지됨" : ""}
               {matchingPr.sha ? ` (${matchingPr.sha.slice(0, 7)})` : ""}
             </span>
           ))}
@@ -471,7 +487,8 @@ export function AfCardRow({
       )}
 
       <div className="mt-3 flex flex-wrap items-center gap-1.5">
-        {(card.card_state === "CANCELLED" || card.card_state === "MERGED") && (
+        {(effectiveState === "CANCELLED" ||
+          (effectiveState === "MERGED" && completionAuthorized)) && (
           <Button
             size="sm"
             variant="outline"
@@ -485,9 +502,9 @@ export function AfCardRow({
         )}
 
         {card.run &&
-          (card.card_state === "WORKING" ||
-            card.card_state === "IDLE" ||
-            card.card_state === "NEEDS_YOU") && (
+          (effectiveState === "WORKING" ||
+            effectiveState === "IDLE" ||
+            effectiveState === "NEEDS_YOU") && (
             <Button
               size="sm"
               variant="outline"
@@ -502,7 +519,7 @@ export function AfCardRow({
             </Button>
           )}
 
-        {card.run && card.card_state === "PAUSED" && matchingRun?.desired !== "held" && (
+        {card.run && effectiveState === "PAUSED" && matchingRun?.desired !== "held" && (
           <Button
             size="sm"
             variant="outline"
@@ -522,9 +539,9 @@ export function AfCardRow({
         )}
 
         {abort &&
-          card.card_state !== "CANCELLED" &&
-          card.card_state !== "MERGED" &&
-          card.card_state !== "ABORTING" && (
+          effectiveState !== "CANCELLED" &&
+          effectiveState !== "MERGED" &&
+          effectiveState !== "ABORTING" && (
             <Button
               size="sm"
               variant="destructive"
@@ -543,7 +560,7 @@ export function AfCardRow({
             </Button>
           )}
 
-        {card.run && card.card_state === "READY_TO_MERGE" && (
+        {card.run && effectiveState === "READY_TO_MERGE" && completionAuthorized && (
           <Button
             size="sm"
             variant="outline"
@@ -563,7 +580,8 @@ export function AfCardRow({
         )}
 
         {card.run &&
-          card.card_state === "PR_OPEN" &&
+          effectiveState === "PR_OPEN" &&
+          completionAuthorized &&
           matchingPr &&
           !matchingPr.merged &&
           matchingPr.sha && (
