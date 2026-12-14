@@ -11,7 +11,7 @@ use af_desk_db::bot_skill_health::{
 };
 use af_desk_db::history_paging::{parse_decimal_cursor, parse_history_page_limit};
 use af_desk_db::rooms::attach_room_workspace_fields;
-use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex, write_json_atomic};
+use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::write_bots::{
     AppendMemoryNoteInput, ApproveMemoryProposalInput, ConsumeBotApprovalInput,
     CreateBotApprovalBoundInput, PinBotSkillInput, ProposeBotToolInput, ProposeMemoryNoteInput,

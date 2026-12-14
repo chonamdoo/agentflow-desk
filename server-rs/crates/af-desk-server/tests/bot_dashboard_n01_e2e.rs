@@ -1278,15 +1278,24 @@ async fn next_page_updated_event(
         let Ok(msg) = serde_json::from_str::<Value>(text) else {
             continue;
         };
-        if msg.get("type").and_then(Value::as_str) != Some("event") {
-            continue;
+        if let Some(events) = msg.get("events").and_then(Value::as_array) {
+            for ev in events {
+                if ev.get("type").and_then(Value::as_str) == Some("bot.page_updated")
+                    && ev["payload"]["pageId"].as_str() == Some(expected_page_id)
+                    && ev["payload"]["action"].as_str() == Some(expected_action)
+                {
+                    return ev.clone();
+                }
+            }
         }
-        let ev = &msg["event"];
-        if ev.get("type").and_then(Value::as_str) == Some("bot.page_updated")
-            && ev["payload"]["pageId"].as_str() == Some(expected_page_id)
-            && ev["payload"]["action"].as_str() == Some(expected_action)
-        {
-            return ev.clone();
+        if msg.get("type").and_then(Value::as_str) == Some("event") {
+            let ev = &msg["event"];
+            if ev.get("type").and_then(Value::as_str) == Some("bot.page_updated")
+                && ev["payload"]["pageId"].as_str() == Some(expected_page_id)
+                && ev["payload"]["action"].as_str() == Some(expected_action)
+            {
+                return ev.clone();
+            }
         }
     }
 }
