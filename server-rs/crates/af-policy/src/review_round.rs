@@ -43,6 +43,7 @@ pub enum ReviewRoundErrorCode {
     UnauthorizedCandidate,
     CandidateAlreadyUsedInRound,
     CandidateOutOfPinnedOrder,
+    ParallelConcurrencyCapReached,
     InvalidFinding,
     RoundIncomplete,
     LedgerError,
@@ -65,6 +66,7 @@ impl ReviewRoundErrorCode {
             Self::UnauthorizedCandidate => "unauthorized_candidate",
             Self::CandidateAlreadyUsedInRound => "candidate_already_used_in_round",
             Self::CandidateOutOfPinnedOrder => "candidate_out_of_pinned_order",
+            Self::ParallelConcurrencyCapReached => "parallel_concurrency_cap_reached",
             Self::InvalidFinding => "invalid_finding",
             Self::RoundIncomplete => "round_incomplete",
             Self::LedgerError => "ledger_error",
@@ -120,14 +122,24 @@ impl ReviewSlotIsolationKey {
 
 pub fn is_safe_review_worktree_key(raw: &str) -> bool {
     let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= MAX_WORKTREE_KEY_LEN
-        && !trimmed.contains("..")
-        && !trimmed.contains('\\')
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_WORKTREE_KEY_LEN
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.contains("//")
+    {
+        return false;
+    }
+    trimmed.split('/').all(|segment| {
+        let seg_bytes = segment.as_bytes();
+        !seg_bytes.is_empty()
+            && seg_bytes[0].is_ascii_alphanumeric()
+            && seg_bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -612,10 +624,12 @@ impl ReviewRunSession {
             validate_review_policy(input.policy, input.catalog).map_err(|err| {
                 ReviewRoundError::new(ReviewRoundErrorCode::InvalidPolicy, err.message)
             })?;
-        if !is_valid_review_max_rounds(validated_policy.max_rounds) {
+        if !is_valid_review_max_rounds(validated_policy.max_rounds)
+            || validated_policy.slots.iter().any(|s| s.id.contains(".."))
+        {
             return Err(ReviewRoundError::new(
                 ReviewRoundErrorCode::InvalidPolicy,
-                "Invalid max_rounds in review policy",
+                "Invalid max_rounds or unsafe slot identifier in review policy",
             ));
         }
 
@@ -890,7 +904,35 @@ impl ReviewRunSession {
         now_ms: i64,
         max_verification_age_ms: i64,
     ) -> Result<ReviewAttemptTransition, ReviewRoundError> {
+        let policy_cap = effective_max_parallel(
+            self.policy.parallel,
+            self.policy.slots.len(),
+            self.runner_parallel_cap,
+        );
+        let effective_cap = self.effective_max_parallel.min(policy_cap);
+        let slot_id_trimmed = slot_id.trim();
+        let attempt_id_trimmed = attempt_id.trim();
+
         let active = self.active_round_mut()?;
+        let running_count = active
+            .ledger
+            .attempts
+            .iter()
+            .filter(|a| matches!(a.status, ReviewAttemptStatus::Running))
+            .count();
+        let target_already_running = active.ledger.attempts.iter().any(|a| {
+            a.slot_id == slot_id_trimmed
+                && a.attempt_id == attempt_id_trimmed
+                && matches!(a.status, ReviewAttemptStatus::Running)
+        });
+        if effective_cap == 0 || (!target_already_running && running_count >= effective_cap) {
+            return Err(ReviewRoundError::new(
+                ReviewRoundErrorCode::ParallelConcurrencyCapReached,
+                format!(
+                    "Parallel review concurrency cap ({effective_cap}) reached ({running_count} running)"
+                ),
+            ));
+        }
         Ok(active
             .ledger
             .begin_slot_attempt_execution(&BeginSlotAttemptInput {
@@ -2718,7 +2760,7 @@ mod tests {
                 DEFAULT_ENTITLEMENT_MAX_AGE_MS,
             )
             .unwrap();
-        session
+        let cap_err = session
             .begin_slot_attempt_execution(
                 "slot-b",
                 "b-2",
@@ -2726,7 +2768,15 @@ mod tests {
                 T0 + 120,
                 DEFAULT_ENTITLEMENT_MAX_AGE_MS,
             )
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(
+            cap_err.code,
+            ReviewRoundErrorCode::ParallelConcurrencyCapReached
+        );
+        assert_eq!(
+            session.rounds[1].ledger.attempts[1].status,
+            ReviewAttemptStatus::Queued
+        );
 
         session
             .submit_slot_result(&SubmitSlotResultInput {
@@ -2751,6 +2801,16 @@ mod tests {
                 max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
             })
             .unwrap();
+
+        session
+            .begin_slot_attempt_execution(
+                "slot-b",
+                "b-2",
+                Some(&snap_b),
+                T0 + 155,
+                DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            )
+            .unwrap();
         session
             .submit_slot_result(&SubmitSlotResultInput {
                 delivery_id: "d-b2",
@@ -2770,7 +2830,7 @@ mod tests {
                 outcome: SlotReviewOutcome::Approve,
                 findings: &[],
                 snapshot: Some(&snap_b),
-                now_ms: T0 + 150,
+                now_ms: T0 + 160,
                 max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
             })
             .unwrap();
@@ -3869,5 +3929,407 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(bounds_err.code, ReviewRoundErrorCode::InvalidPolicy);
+    }
+
+    #[test]
+    fn colon_runtime_ids_roundtrip_execution_identity_and_worktree_key_rejects_traversal() {
+        let catalog = sample_catalog();
+        let policy = ReviewPolicy {
+            revision: Some("rev-colon".to_string()),
+            parallel: false,
+            max_rounds: 2,
+            slots: vec![ReviewSlot {
+                id: "slot-a".to_string(),
+                primary: candidate(
+                    "claude",
+                    "claude-main",
+                    Some("claude-opus-4.6"),
+                    Some("high"),
+                ),
+                backups: vec![],
+            }],
+        };
+        let snap_a = active_snap("claude", "claude-main", 1);
+
+        let mut session = ReviewRunSession::new(&NewReviewRunSessionInput {
+            run_id: "run:proj:1",
+            owner_id: "owner-1",
+            policy: &policy,
+            catalog: &catalog,
+            floor: ReviewFloor::Single,
+            min_approvals: 1,
+        })
+        .unwrap();
+        session
+            .open_round(&OpenReviewRoundInput {
+                round_id: "round:1",
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                now_ms: T0,
+            })
+            .unwrap();
+
+        let (_, spec) = session
+            .queue_slot_attempt(&QueueRoundSlotInput {
+                slot_id: "slot-a",
+                attempt_id: "att:slot-a:1",
+                candidate: &policy.slots[0].primary,
+                catalog: Some(&catalog),
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_a),
+                now_ms: T0 + 10,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        let spec = spec.unwrap();
+        assert_eq!(
+            spec.worktree_key,
+            "review/run:proj:1/r1/slot-a/att:slot-a:1"
+        );
+        assert!(is_safe_review_worktree_key(&spec.worktree_key));
+
+        session
+            .begin_slot_attempt_execution(
+                "slot-a",
+                "att:slot-a:1",
+                Some(&snap_a),
+                T0 + 20,
+                DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            )
+            .unwrap();
+
+        let sub = session
+            .submit_slot_result(&SubmitSlotResultInput {
+                delivery_id: "del:slot-a:1",
+                slot_id: "slot-a",
+                attempt_id: "att:slot-a:1",
+                observed_execution: &ReviewObservedExecution {
+                    provider: "claude".to_string(),
+                    account_id: "claude-main".to_string(),
+                    model: Some("claude-opus-4.6".to_string()),
+                    model_resolved: None,
+                    effort: Some("high".to_string()),
+                    worktree_key: spec.worktree_key,
+                },
+                catalog: Some(&catalog),
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                outcome: SlotReviewOutcome::Approve,
+                findings: &[],
+                snapshot: Some(&snap_a),
+                now_ms: T0 + 30,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        assert!(matches!(sub, SlotSubmissionOutcome::Adopted { .. }));
+
+        let gate = session
+            .evaluate_merge_gate(&MergeGateEvaluationInput {
+                current_head_sha: SHA_1,
+                current_head_tree_hash: TREE_1,
+                current_owner_id: "owner-1",
+                snapshots: core::slice::from_ref(&snap_a),
+                now_ms: T0 + 40,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        assert!(matches!(gate.auto_merge, AutoMergeDecision::Allowed { .. }));
+
+        for bad_key in [
+            "",
+            "../etc/passwd",
+            "review/run/r1/slot/a..b",
+            "/review/run/r1/slot/a",
+            "review/run/r1/slot/a/",
+            "review//r1/slot/a",
+            "review/run r1/slot/a",
+            "review/run/r1/slot/a\0",
+            "review/run\\r1/slot/a",
+            "review/:leading/r1/slot/a",
+        ] {
+            assert!(
+                !is_safe_review_worktree_key(bad_key),
+                "expected unsafe worktree key to be rejected: {bad_key:?}"
+            );
+        }
+
+        let mut dotdot_slot_policy = policy;
+        dotdot_slot_policy.slots[0].id = "slot..a".to_string();
+        let dotdot_err = ReviewRunSession::new(&NewReviewRunSessionInput {
+            run_id: "run-dotdot",
+            owner_id: "owner-1",
+            policy: &dotdot_slot_policy,
+            catalog: &catalog,
+            floor: ReviewFloor::Single,
+            min_approvals: 1,
+        })
+        .unwrap_err();
+        assert_eq!(dotdot_err.code, ReviewRoundErrorCode::InvalidPolicy);
+    }
+
+    #[test]
+    fn begin_slot_attempt_execution_enforces_parallel_concurrency_cap_fail_closed() {
+        let mut catalog = sample_catalog();
+        catalog.runner_parallel_cap = 2;
+        let snap_c1 = active_snap("claude", "claude-main", 1);
+        let snap_c2 = active_snap("claude", "claude-alt", 2);
+        let snap_x1 = active_snap("codex", "codex-main", 3);
+
+        let three_slot_policy = ReviewPolicy {
+            revision: Some("rev-par-cap".to_string()),
+            parallel: true,
+            max_rounds: 3,
+            slots: vec![
+                ReviewSlot {
+                    id: "slot-1".to_string(),
+                    primary: candidate(
+                        "claude",
+                        "claude-main",
+                        Some("claude-opus-4.6"),
+                        Some("high"),
+                    ),
+                    backups: vec![],
+                },
+                ReviewSlot {
+                    id: "slot-2".to_string(),
+                    primary: candidate("codex", "codex-main", Some("gpt-5.4"), Some("high")),
+                    backups: vec![],
+                },
+                ReviewSlot {
+                    id: "slot-3".to_string(),
+                    primary: candidate(
+                        "claude",
+                        "claude-alt",
+                        Some("claude-opus-4.6"),
+                        Some("high"),
+                    ),
+                    backups: vec![],
+                },
+            ],
+        };
+
+        let mut par_session = ReviewRunSession::new(&NewReviewRunSessionInput {
+            run_id: "run-par-cap",
+            owner_id: "owner-1",
+            policy: &three_slot_policy,
+            catalog: &catalog,
+            floor: ReviewFloor::CrossProvider,
+            min_approvals: 2,
+        })
+        .unwrap();
+        assert_eq!(par_session.effective_max_parallel, 2);
+        par_session
+            .open_round(&OpenReviewRoundInput {
+                round_id: "r-1",
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                now_ms: T0,
+            })
+            .unwrap();
+
+        let (_, spec_1) = par_session
+            .queue_slot_attempt(&QueueRoundSlotInput {
+                slot_id: "slot-1",
+                attempt_id: "a-1",
+                candidate: &three_slot_policy.slots[0].primary,
+                catalog: Some(&catalog),
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_c1),
+                now_ms: T0 + 10,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        let (_, _spec_2) = par_session
+            .queue_slot_attempt(&QueueRoundSlotInput {
+                slot_id: "slot-2",
+                attempt_id: "a-2",
+                candidate: &three_slot_policy.slots[1].primary,
+                catalog: Some(&catalog),
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_x1),
+                now_ms: T0 + 10,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        let (_, _spec_3) = par_session
+            .queue_slot_attempt(&QueueRoundSlotInput {
+                slot_id: "slot-3",
+                attempt_id: "a-3",
+                candidate: &three_slot_policy.slots[2].primary,
+                catalog: Some(&catalog),
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_c2),
+                now_ms: T0 + 10,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+
+        par_session
+            .begin_slot_attempt_execution(
+                "slot-1",
+                "a-1",
+                Some(&snap_c1),
+                T0 + 20,
+                DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            )
+            .unwrap();
+        par_session
+            .begin_slot_attempt_execution(
+                "slot-2",
+                "a-2",
+                Some(&snap_x1),
+                T0 + 20,
+                DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            )
+            .unwrap();
+
+        let third_err = par_session
+            .begin_slot_attempt_execution(
+                "slot-3",
+                "a-3",
+                Some(&snap_c2),
+                T0 + 25,
+                DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            )
+            .unwrap_err();
+        assert_eq!(
+            third_err.code,
+            ReviewRoundErrorCode::ParallelConcurrencyCapReached
+        );
+        assert_eq!(
+            par_session.rounds[0].ledger.attempts[2].status,
+            ReviewAttemptStatus::Queued
+        );
+
+        par_session
+            .submit_slot_result(&SubmitSlotResultInput {
+                delivery_id: "del-1",
+                slot_id: "slot-1",
+                attempt_id: "a-1",
+                observed_execution: &ReviewObservedExecution {
+                    provider: "claude".to_string(),
+                    account_id: "claude-main".to_string(),
+                    model: Some("claude-opus-4.6".to_string()),
+                    model_resolved: None,
+                    effort: Some("high".to_string()),
+                    worktree_key: spec_1.unwrap().worktree_key,
+                },
+                catalog: Some(&catalog),
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                outcome: SlotReviewOutcome::Approve,
+                findings: &[],
+                snapshot: Some(&snap_c1),
+                now_ms: T0 + 30,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+
+        let started_third = par_session
+            .begin_slot_attempt_execution(
+                "slot-3",
+                "a-3",
+                Some(&snap_c2),
+                T0 + 35,
+                DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            )
+            .unwrap();
+        assert_eq!(
+            started_third,
+            ReviewAttemptTransition::Started {
+                attempt_id: "a-3".to_string(),
+            }
+        );
+
+        let seq_policy = cross_provider_policy(2, false);
+        let mut seq_session = ReviewRunSession::new(&NewReviewRunSessionInput {
+            run_id: "run-seq-tamper",
+            owner_id: "owner-1",
+            policy: &seq_policy,
+            catalog: &catalog,
+            floor: ReviewFloor::CrossProvider,
+            min_approvals: 2,
+        })
+        .unwrap();
+        seq_session
+            .open_round(&OpenReviewRoundInput {
+                round_id: "r-1",
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                now_ms: T0,
+            })
+            .unwrap();
+        seq_session
+            .queue_slot_attempt(&QueueRoundSlotInput {
+                slot_id: "slot-a",
+                attempt_id: "sa-1",
+                candidate: &seq_policy.slots[0].primary,
+                catalog: Some(&catalog),
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_c1),
+                now_ms: T0 + 10,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        seq_session
+            .queue_slot_attempt(&QueueRoundSlotInput {
+                slot_id: "slot-b",
+                attempt_id: "sb-1",
+                candidate: &seq_policy.slots[1].primary,
+                catalog: Some(&catalog),
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_x1),
+                now_ms: T0 + 10,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+
+        let mut zero_cap = seq_session.clone();
+        zero_cap.effective_max_parallel = 0;
+        let zero_err = zero_cap
+            .begin_slot_attempt_execution(
+                "slot-a",
+                "sa-1",
+                Some(&snap_c1),
+                T0 + 15,
+                DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            )
+            .unwrap_err();
+        assert_eq!(
+            zero_err.code,
+            ReviewRoundErrorCode::ParallelConcurrencyCapReached
+        );
+        assert_eq!(
+            zero_cap.rounds[0].ledger.attempts[0].status,
+            ReviewAttemptStatus::Queued
+        );
+
+        seq_session.effective_max_parallel = 99;
+        seq_session
+            .begin_slot_attempt_execution(
+                "slot-a",
+                "sa-1",
+                Some(&snap_c1),
+                T0 + 20,
+                DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            )
+            .unwrap();
+        let clamped_err = seq_session
+            .begin_slot_attempt_execution(
+                "slot-b",
+                "sb-1",
+                Some(&snap_x1),
+                T0 + 25,
+                DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            )
+            .unwrap_err();
+        assert_eq!(
+            clamped_err.code,
+            ReviewRoundErrorCode::ParallelConcurrencyCapReached
+        );
+        assert_eq!(
+            seq_session.rounds[0].ledger.attempts[1].status,
+            ReviewAttemptStatus::Queued
+        );
     }
 }
