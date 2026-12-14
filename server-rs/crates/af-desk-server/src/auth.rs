@@ -1054,6 +1054,8 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         return !allowed;
     }
     if matches_path_prefix(path, "/api/qa-node")
+        || matches_path_prefix(path, "/mcp")
+        || matches_path_prefix(path, "/runner")
         || matches_path_prefix(path, "/ws/browser-host")
         || matches_path_prefix(path, "/api/network")
         || matches_path_prefix(path, "/api/secrets")
@@ -1098,7 +1100,9 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
     {
         return true;
     }
-    if scope == "mobile:readonly" && matches_path_prefix(path, "/ws/browser") {
+    if scope == "mobile:readonly"
+        && (matches_path_prefix(path, "/ws/browser") || matches_path_prefix(path, "/ws/pty"))
+    {
         return true;
     }
     if scope == "mobile:readonly" {
@@ -2119,5 +2123,67 @@ mod cds_denied_path_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mobile_and_qa_node_ws_and_internal_endpoint_scope_boundaries() {
+        for (method, path) in [
+            (Method::GET, "/ws/pty"),
+            (Method::HEAD, "/ws/pty"),
+            (Method::GET, "/ws/pty/attach"),
+            (Method::GET, "/ws/browser"),
+            (Method::HEAD, "/ws/browser"),
+            (Method::GET, "/ws/browser-host"),
+            (Method::GET, "/runner"),
+            (Method::GET, "/runner/status"),
+            (Method::POST, "/mcp"),
+            (Method::GET, "/mcp"),
+        ] {
+            assert!(
+                is_cds_denied_path(&method, path, "mobile:readonly"),
+                "mobile:readonly must deny {method} {path}"
+            );
+            assert!(
+                is_cds_denied_path(&method, path, "qa:node"),
+                "qa:node must deny {method} {path}"
+            );
+        }
+
+        for (method, path) in [
+            (Method::GET, "/ws/browser-host"),
+            (Method::GET, "/runner"),
+            (Method::GET, "/runner/status"),
+            (Method::POST, "/mcp"),
+            (Method::GET, "/mcp"),
+        ] {
+            assert!(
+                is_cds_denied_path(&method, path, "mobile:standard"),
+                "mobile:standard must deny {method} {path}"
+            );
+        }
+
+        assert!(!is_cds_denied_path(&Method::GET, "/ws", "mobile:readonly"));
+        assert!(!is_cds_denied_path(
+            &Method::GET,
+            "/api/snapshot",
+            "mobile:readonly"
+        ));
+        assert!(!is_cds_denied_path(
+            &Method::POST,
+            "/api/auth/ws-ticket",
+            "mobile:readonly"
+        ));
+        assert!(!is_cds_denied_path(&Method::GET, "/ws", "mobile:standard"));
+        assert!(!is_cds_denied_path(
+            &Method::GET,
+            "/ws/browser",
+            "mobile:standard"
+        ));
+        assert!(!is_cds_denied_path(
+            &Method::GET,
+            "/ws/pty",
+            "mobile:standard"
+        ));
+        assert!(!is_cds_denied_path(&Method::GET, "/api/health", "qa:node"));
     }
 }
