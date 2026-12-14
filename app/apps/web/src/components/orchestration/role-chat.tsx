@@ -44,8 +44,9 @@ import {
   formatHomeProjectRequestError,
   type HomeProjectRequestController,
   useHomeProjectRequestController,
+  wasHomeProjectErrorShownInline,
 } from "./home-project-request-controller";
-import { ReadOnlyBadge, RoleBadge } from "./role-badge";
+import { RoleBadge } from "./role-badge";
 import { SwarmApproval } from "./swarm-approval";
 
 export const roleDraftKey = (role: OrchestrationRole, projectId: string | null) =>
@@ -206,7 +207,9 @@ export function StartComposer({
     onError: (e, { epoch }, restore) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
       restore?.(e);
-      toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
+      if (!wasHomeProjectErrorShownInline(e)) {
+        toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
+      }
     },
   });
   const isValidatingHere =
@@ -570,10 +573,12 @@ export function RoleChat({
           <span className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs font-medium text-[var(--fg3,var(--muted-foreground))]">
             {t("role.notStarted")}
           </span>
-          <ReadOnlyBadge className="ml-auto" />
         </header>
       )}
-      <div className="flex min-h-28 min-w-0 flex-1 flex-col overflow-y-auto scroll-py-3 scroll-thin">
+      <div
+        className="flex min-h-28 min-w-0 flex-1 flex-col overflow-y-auto scroll-py-3 scroll-thin"
+        data-testid="role-chat-starters"
+      >
         {starters}
       </div>
       <StartComposer

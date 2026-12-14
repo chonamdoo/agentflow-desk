@@ -37,7 +37,7 @@ function buildDefaultConfigValues(entry: McpCatalogEntry | null): Record<string,
   if (!entry) return {};
   const defaults: Record<string, string> = {};
   for (const field of entry.configFields) {
-    if (field.defaultValue !== undefined) {
+    if (typeof field.defaultValue === "string") {
       defaults[field.key] = field.defaultValue;
     }
   }
