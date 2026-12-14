@@ -4934,8 +4934,9 @@ impl BotsPane {
         self.selection.active_room_id()
     }
 
-    pub fn active_room(&self) -> Option<&RoomSummary> {
-        self.active_room_and_messages_ref().map(|(room, _)| room)
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn error_message(&self) -> Option<&str> {
+        self.error_message.as_deref()
     }
 
     pub(crate) fn resolved_composer_target(&self) -> ResolvedBotsComposerTarget<'_> {

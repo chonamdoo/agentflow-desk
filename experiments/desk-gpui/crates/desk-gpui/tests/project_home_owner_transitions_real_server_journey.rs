@@ -892,14 +892,19 @@ pub fn run() {
                 app_entity
                     .update(cx, |app, cx| {
                         app.bots_pane.update(cx, |pane, cx| {
-                            pane.error_message = None;
+                            pane.set_error(None, cx);
                             pane.trigger_submit(cx);
                         });
                     })
                     .expect("submit while room unloaded must block");
                 settle_and_draw(cx, any_win).await;
                 let unloaded_err = app_entity
-                    .read_with(cx, |app, cx| app.bots_pane.read(cx).error_message.clone())
+                    .read_with(cx, |app, cx| {
+                        app.bots_pane
+                            .read(cx)
+                            .error_message()
+                            .map(str::to_string)
+                    })
                     .expect("read unloaded block error");
                 assert!(
                     unloaded_err.is_some(),
@@ -955,7 +960,7 @@ pub fn run() {
                     .update(cx, |app, cx| {
                         app.bots_pane.update(cx, |pane, cx| {
                             pane.set_rooms(Vec::new(), cx);
-                            pane.error_message = None;
+                            pane.set_error(None, cx);
                             pane.trigger_submit(cx);
                         });
                     })
@@ -1162,14 +1167,19 @@ pub fn run() {
                 app_entity
                     .update(cx, |app, cx| {
                         app.bots_pane.update(cx, |pane, cx| {
-                            pane.error_message = None;
+                            pane.set_error(None, cx);
                             pane.trigger_submit(cx);
                         });
                     })
                     .expect("submit to real archived room after late detail/rooms must stay blocked");
                 settle_and_draw(cx, any_win).await;
                 let real_archive_block_err = app_entity
-                    .read_with(cx, |app, cx| app.bots_pane.read(cx).error_message.clone())
+                    .read_with(cx, |app, cx| {
+                        app.bots_pane
+                            .read(cx)
+                            .error_message()
+                            .map(str::to_string)
+                    })
                     .expect("read real archived room block error");
                 assert!(
                     real_archive_block_err.is_some(),
