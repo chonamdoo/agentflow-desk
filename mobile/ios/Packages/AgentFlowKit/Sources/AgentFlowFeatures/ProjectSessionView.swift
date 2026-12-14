@@ -16,6 +16,8 @@ public struct ProjectSessionView: View {
     private let sessionScope: MobileScope?
     private let estopActive: Bool
     private let hostMode: HostMode?
+    private let hostId: String?
+    private let workItemsRepository: (any SessionWorkItemsRepository)?
     @FocusState private var composerFocused: Bool
 
     public init(
@@ -28,7 +30,9 @@ public struct ProjectSessionView: View {
         cachedSession: ProjectSessionSummary? = nil,
         sessionScope: MobileScope? = .standard,
         estopActive: Bool = false,
-        hostMode: HostMode? = nil
+        hostMode: HostMode? = nil,
+        hostId: String? = nil,
+        workItemsRepository: (any SessionWorkItemsRepository)? = nil
     ) {
         self.sessionId = sessionId
         self.projectName = projectName
@@ -40,6 +44,8 @@ public struct ProjectSessionView: View {
         self.sessionScope = sessionScope
         self.estopActive = estopActive
         self.hostMode = hostMode
+        self.hostId = hostId
+        self.workItemsRepository = workItemsRepository
     }
 
     @State private var submittedChoiceBlockIds: Set<String> = []
@@ -81,6 +87,20 @@ public struct ProjectSessionView: View {
                             KindTag(model)
                         }
                     }
+                }
+
+                if workItemsRepository != nil {
+                    SessionWorkItemsSectionView(
+                        sessionId: sessionId,
+                        hostId: hostId,
+                        canMutate: SessionWorkItemsPolicy.canMutate(
+                            scope: sessionScope,
+                            estopActive: estopActive,
+                            hostMode: hostMode,
+                            isConnected: hostId != nil
+                        ),
+                        repository: workItemsRepository
+                    )
                 }
 
                 if let errorMessage = state.errorMessage {

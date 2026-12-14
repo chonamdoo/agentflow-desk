@@ -1,0 +1,385 @@
+import AgentFlowDesignSystem
+import AgentFlowDomain
+@testable import AgentFlowFeatures
+import SwiftUI
+import XCTest
+#if canImport(AppKit)
+import AppKit
+#endif
+
+private actor FakeSessionWorkItemsRepository: SessionWorkItemsRepository {
+    var itemsBySession: [String: [SessionWorkItem]] = [:]
+    var historyBySession: [String: [SessionWorkItemHistoryEntry]] = [:]
+    var delayNanosBySession: [String: UInt64] = [:]
+    var forcedError: Error?
+    private(set) var createCalls = 0
+    private(set) var transitionCalls = 0
+    private var nextHistId = 1
+
+    func seed(sessionId: String, items: [SessionWorkItem]) {
+        itemsBySession[sessionId] = items
+    }
+
+    func setDelay(_ nanos: UInt64, for sessionId: String) {
+        delayNanosBySession[sessionId] = nanos
+    }
+
+    func setForcedError(_ error: Error?) {
+        forcedError = error
+    }
+
+    func fetchWorkItems(sessionId: String) async throws -> SessionWorkItemsSnapshot {
+        if let delay = delayNanosBySession[sessionId], delay > 0 {
+            try await Task.sleep(nanoseconds: delay)
+        }
+        if let forcedError {
+            throw forcedError
+        }
+        return SessionWorkItemsSnapshot(
+            sessionId: sessionId,
+            workItems: itemsBySession[sessionId] ?? [],
+            completionAuthority: "af_run_done",
+            isRunDoneTruth: false
+        )
+    }
+
+    func createWorkItem(sessionId: String, input: SessionWorkItemCreateInput) async throws -> SessionWorkItemMutationResult {
+        createCalls += 1
+        if let forcedError {
+            throw forcedError
+        }
+        let item = SessionWorkItem(
+            id: "wi-\(createCalls)",
+            sessionId: sessionId,
+            projectId: "proj-1",
+            originTurnSeq: 1,
+            title: input.title,
+            assignee: input.assignee,
+            dependsOn: input.dependsOn,
+            verbatimConstraint: input.verbatimConstraint,
+            status: input.status,
+            evidenceRef: nil,
+            revision: 1,
+            createdAt: "2026-12-15T00:00:00Z",
+            updatedAt: "2026-12-15T00:00:00Z"
+        )
+        var list = itemsBySession[sessionId] ?? []
+        list.append(item)
+        itemsBySession[sessionId] = list
+        recordHistory(sessionId: sessionId, item: item, action: "create", fromStatus: nil)
+        return SessionWorkItemMutationResult(
+            sessionId: sessionId,
+            workItem: item,
+            workItems: list,
+            seq: createCalls,
+            deduplicated: false,
+            completionAuthority: "af_run_done",
+            isRunDoneTruth: false
+        )
+    }
+
+    func transitionWorkItem(
+        sessionId: String,
+        workItemId: String,
+        input: SessionWorkItemTransitionInput
+    ) async throws -> SessionWorkItemMutationResult {
+        transitionCalls += 1
+        if let forcedError {
+            throw forcedError
+        }
+        var list = itemsBySession[sessionId] ?? []
+        guard let idx = list.firstIndex(where: { $0.id == workItemId }) else {
+            throw DomainError.serverRefused(code: "not_found", message: "not found")
+        }
+        let current = list[idx]
+        guard current.revision == input.expectedRevision else {
+            throw DomainError.serverRefused(code: "revision_conflict", message: "stale revision")
+        }
+        let updated = SessionWorkItem(
+            id: current.id,
+            sessionId: current.sessionId,
+            projectId: current.projectId,
+            originTurnSeq: current.originTurnSeq,
+            title: input.title ?? current.title,
+            assignee: input.assignee ?? current.assignee,
+            dependsOn: input.dependsOn ?? current.dependsOn,
+            verbatimConstraint: input.verbatimConstraint ?? current.verbatimConstraint,
+            status: input.status ?? current.status,
+            evidenceRef: input.evidenceRef ?? current.evidenceRef,
+            revision: current.revision + 1,
+            createdAt: current.createdAt,
+            updatedAt: "2026-12-15T00:05:00Z"
+        )
+        list[idx] = updated
+        itemsBySession[sessionId] = list
+        recordHistory(sessionId: sessionId, item: updated, action: "transition", fromStatus: current.status)
+        return SessionWorkItemMutationResult(
+            sessionId: sessionId,
+            workItem: updated,
+            workItems: list,
+            seq: transitionCalls,
+            deduplicated: false,
+            completionAuthority: "af_run_done",
+            isRunDoneTruth: false
+        )
+    }
+
+    func fetchHistory(sessionId: String, workItemId: String?) async throws -> SessionWorkItemsHistorySnapshot {
+        if let forcedError {
+            throw forcedError
+        }
+        let all = historyBySession[sessionId] ?? []
+        let filtered = workItemId == nil ? all : all.filter { $0.workItemId == workItemId }
+        return SessionWorkItemsHistorySnapshot(
+            sessionId: sessionId,
+            workItemId: workItemId,
+            workItem: workItemId.flatMap { id in (itemsBySession[sessionId] ?? []).first { $0.id == id } },
+            history: filtered,
+            completionAuthority: "af_run_done",
+            isRunDoneTruth: false
+        )
+    }
+
+    private func recordHistory(
+        sessionId: String,
+        item: SessionWorkItem,
+        action: String,
+        fromStatus: SessionWorkItemStatus?
+    ) {
+        let entry = SessionWorkItemHistoryEntry(
+            id: nextHistId,
+            sessionId: sessionId,
+            workItemId: item.id,
+            revision: item.revision,
+            action: action,
+            actor: "mobile:standard",
+            fromStatus: fromStatus,
+            toStatus: item.status,
+            title: item.title,
+            assignee: item.assignee,
+            dependsOn: item.dependsOn,
+            verbatimConstraint: item.verbatimConstraint,
+            evidenceRef: item.evidenceRef,
+            idempotencyKey: nil,
+            createdAt: item.updatedAt
+        )
+        nextHistId += 1
+        var list = historyBySession[sessionId] ?? []
+        list.append(entry)
+        historyBySession[sessionId] = list
+    }
+}
+
+final class SessionWorkItemsTests: XCTestCase {
+    @MainActor
+    func testStandardCreateEvidenceClosureHistoryAndRunDoneImmutability() async {
+        let repo = FakeSessionWorkItemsRepository()
+        let vm = SessionWorkItemsViewModel()
+        await vm.load(sessionId: "sess-1", hostId: "host-a", repository: repo)
+
+        let created = await vm.createItem(
+            sessionId: "sess-1",
+            hostId: "host-a",
+            canMutate: true,
+            title: "압축 후에도 체크리스트 유지",
+            assignee: "ios-worker",
+            verbatimConstraint: "run.done과 분리 유지",
+            repository: repo
+        )
+        XCTAssertTrue(created)
+        XCTAssertEqual(vm.items.count, 1)
+        XCTAssertFalse(vm.isRunDoneTruth)
+
+        let item = vm.items[0]
+        let missingEvidence = await vm.transitionItem(
+            sessionId: "sess-1",
+            hostId: "host-a",
+            canMutate: true,
+            item: item,
+            to: .verifiedDone,
+            evidenceRef: "   ",
+            repository: repo
+        )
+        XCTAssertFalse(missingEvidence)
+        let callsAfterMissing = await repo.transitionCalls
+        XCTAssertEqual(callsAfterMissing, 0)
+
+        let closedWithEvidence = await vm.transitionItem(
+            sessionId: "sess-1",
+            hostId: "host-a",
+            canMutate: true,
+            item: item,
+            to: .verifiedDone,
+            evidenceRef: "sha256:abc123",
+            repository: repo
+        )
+        XCTAssertTrue(closedWithEvidence)
+        XCTAssertEqual(vm.items[0].status, .verifiedDone)
+        XCTAssertEqual(vm.items[0].evidenceRef, "sha256:abc123")
+        XCTAssertEqual(vm.items[0].revision, 2)
+        XCTAssertFalse(vm.isRunDoneTruth)
+
+        await vm.loadHistory(sessionId: "sess-1", hostId: "host-a", workItemId: item.id, repository: repo)
+        XCTAssertEqual(vm.historyEntries.count, 2)
+        XCTAssertEqual(vm.historyEntries.last?.evidenceRef, "sha256:abc123")
+    }
+
+    @MainActor
+    func testReadonlyRevocationAndStaleRevisionConflictProduceZeroSideEffects() async {
+        let repo = FakeSessionWorkItemsRepository()
+        let vm = SessionWorkItemsViewModel()
+        let serverItem = SessionWorkItem(
+            id: "wi-1",
+            sessionId: "sess-1",
+            projectId: "proj-1",
+            originTurnSeq: 1,
+            title: "종결 전 검토",
+            assignee: nil,
+            dependsOn: [],
+            verbatimConstraint: nil,
+            status: .inProgress,
+            evidenceRef: nil,
+            revision: 3,
+            createdAt: "2026-12-15T00:00:00Z",
+            updatedAt: "2026-12-15T00:03:00Z"
+        )
+        await repo.seed(sessionId: "sess-1", items: [serverItem])
+        await vm.load(sessionId: "sess-1", hostId: "host-a", repository: repo)
+
+        let roBlocked = await vm.createItem(
+            sessionId: "sess-1",
+            hostId: "host-a",
+            canMutate: false,
+            title: "읽기 전용 쓰기 금지",
+            assignee: nil,
+            verbatimConstraint: nil,
+            repository: repo
+        )
+        XCTAssertFalse(roBlocked)
+        let roCreates = await repo.createCalls
+        XCTAssertEqual(roCreates, 0)
+
+        let staleCopy = SessionWorkItem(
+            id: "wi-1",
+            sessionId: "sess-1",
+            projectId: "proj-1",
+            originTurnSeq: 1,
+            title: "구버전 항목",
+            assignee: nil,
+            dependsOn: [],
+            verbatimConstraint: nil,
+            status: .open,
+            evidenceRef: nil,
+            revision: 1,
+            createdAt: "2026-12-15T00:00:00Z",
+            updatedAt: "2026-12-15T00:01:00Z"
+        )
+        let staleResult = await vm.transitionItem(
+            sessionId: "sess-1",
+            hostId: "host-a",
+            canMutate: true,
+            item: staleCopy,
+            to: .droppedByUser,
+            evidenceRef: nil,
+            repository: repo
+        )
+        XCTAssertFalse(staleResult)
+        XCTAssertNotNil(vm.conflictNotice)
+        XCTAssertEqual(vm.items.first?.revision, 3)
+        XCTAssertEqual(vm.items.first?.status, .inProgress)
+
+        await repo.setForcedError(DomainError.unauthorized)
+        let revokedResult = await vm.transitionItem(
+            sessionId: "sess-1",
+            hostId: "host-a",
+            canMutate: true,
+            item: serverItem,
+            to: .droppedByUser,
+            evidenceRef: nil,
+            repository: repo
+        )
+        XCTAssertFalse(revokedResult)
+        XCTAssertTrue(vm.errorMessage?.contains("철회") == true)
+    }
+
+    @MainActor
+    func testDeviceSwitchAndRestartRecoveryIsolateDelayedResponses() async {
+        let repo = FakeSessionWorkItemsRepository()
+        let itemA = SessionWorkItem(
+            id: "wi-a",
+            sessionId: "sess-a",
+            projectId: "proj-a",
+            originTurnSeq: 1,
+            title: "기기 A 항목",
+            assignee: nil,
+            dependsOn: [],
+            verbatimConstraint: nil,
+            status: .open,
+            evidenceRef: nil,
+            revision: 1,
+            createdAt: "2026-12-15T00:00:00Z",
+            updatedAt: "2026-12-15T00:00:00Z"
+        )
+        let itemB = SessionWorkItem(
+            id: "wi-b",
+            sessionId: "sess-b",
+            projectId: "proj-b",
+            originTurnSeq: 2,
+            title: "기기 B 복구 항목",
+            assignee: nil,
+            dependsOn: [],
+            verbatimConstraint: nil,
+            status: .verifiedDone,
+            evidenceRef: "commit:1234",
+            revision: 2,
+            createdAt: "2026-12-15T00:00:00Z",
+            updatedAt: "2026-12-15T00:02:00Z"
+        )
+        await repo.seed(sessionId: "sess-a", items: [itemA])
+        await repo.seed(sessionId: "sess-b", items: [itemB])
+        await repo.setDelay(100_000_000, for: "sess-a")
+
+        let vm = SessionWorkItemsViewModel()
+        let slowA = Task { await vm.load(sessionId: "sess-a", hostId: "host-a", repository: repo) }
+        await vm.load(sessionId: "sess-b", hostId: "host-b", repository: repo)
+        await slowA.value
+
+        XCTAssertEqual(vm.items.map(\.id), ["wi-b"])
+        XCTAssertEqual(vm.items.first?.status, .verifiedDone)
+    }
+
+    func testSnapshotForcesRunDoneTruthFalse() {
+        let snapshot = SessionWorkItemsSnapshot(
+            sessionId: "s1",
+            workItems: [],
+            completionAuthority: "af_run_done",
+            isRunDoneTruth: true
+        )
+        XCTAssertFalse(snapshot.isRunDoneTruth)
+        XCTAssertFalse(SessionWorkItemsPolicy.canMutate(scope: .readonly, estopActive: false, hostMode: nil, isConnected: true))
+        XCTAssertTrue(SessionWorkItemsPolicy.canMutate(scope: .standard, estopActive: false, hostMode: nil, isConnected: true))
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testWorkItemsSectionMeasuresCleanlyAcrossNarrowAndRegularThemes() {
+        for scheme in [ColorScheme.dark, ColorScheme.light] {
+            for width in [CGFloat(320), CGFloat(390)] {
+                let view = SessionWorkItemsSectionView(
+                    sessionId: "sess-layout",
+                    hostId: "host-a",
+                    canMutate: true,
+                    repository: nil
+                )
+                .frame(width: width - AgentFlowSpace.u8)
+                .fixedSize(horizontal: false, vertical: true)
+                .environment(\.colorScheme, scheme)
+                let size = NSHostingController(rootView: view)
+                    .sizeThatFits(in: CGSize(width: width - AgentFlowSpace.u8, height: CGFloat.greatestFiniteMagnitude))
+                XCTAssertEqual(size.width, width - AgentFlowSpace.u8, accuracy: 0.5)
+                XCTAssertGreaterThanOrEqual(size.height, 44)
+            }
+        }
+    }
+    #endif
+}

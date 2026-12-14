@@ -231,4 +231,8 @@ package struct WorkspaceClient: Sendable {
             guard let account = receipt.account, account.providerKind == provider.rawValue, account.label == label, account.enabled == false else { throw Self.mismatch }
         }
     }
+
+    package func workItemsRepository() -> LiveSessionWorkItemsRepository {
+        LiveSessionWorkItemsRepository(api: api, profileStore: profiles, boundHost: host)
+    }
 }

@@ -327,7 +327,9 @@ public struct RootView: View {
                 cachedSession: cached,
                 sessionScope: stores.connection.state.activeProfile?.scope,
                 estopActive: stores.halt.state.estop.active,
-                hostMode: stores.hostMode.state.status?.mode
+                hostMode: stores.hostMode.state.status?.mode,
+                hostId: stores.connection.state.activeProfile?.id,
+                workItemsRepository: stores.connection.state.workspace?.workItemsRepository()
             )
         case .botThread(let botId, let botName, let runId):
             let sessionScope = stores.connection.state.activeProfile?.scope
