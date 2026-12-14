@@ -56,6 +56,7 @@ import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
@@ -173,7 +174,7 @@ fun ProjectSessionScreen(
                 item {
                     NoticeBox(
                         title = "대화를 불러오지 못했습니다",
-                        body = state.errorMessage,
+                        body = formatUserFacingNetworkError(state.errorMessage),
                         tone = NoticeTone.DANGER,
                     )
                 }

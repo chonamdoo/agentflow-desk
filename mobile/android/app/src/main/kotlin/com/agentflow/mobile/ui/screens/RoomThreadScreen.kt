@@ -129,6 +129,7 @@ import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.formatProviderModelBadge
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
+import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.domain.repository.PendingRoomDelivery
 import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ChatScreenList
@@ -348,7 +349,8 @@ fun RoomThreadScreen(
                     } else {
                         EmptyStateCard(
                             title = "그룹 대화를 찾을 수 없습니다",
-                            body = state.errorMessage ?: "다시 시도하거나 목록으로 돌아가세요.",
+                            body = state.errorMessage?.let(::formatUserFacingNetworkError)
+                                ?: "다시 시도하거나 목록으로 돌아가세요.",
                             actionLabel = "다시 시도",
                             onAction = onRetry,
                         )
@@ -440,11 +442,19 @@ fun RoomThreadScreen(
             val roomErrorMessage = state.errorMessage
             if (roomErrorMessage != null) {
                 item(key = "room-error", contentType = "notice") {
-                    NoticeBox(
-                        title = "그룹 대화 알림",
-                        body = roomErrorMessage,
-                        tone = NoticeTone.DANGER,
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                        NoticeBox(
+                            title = "그룹 대화 알림",
+                            body = formatUserFacingNetworkError(roomErrorMessage),
+                            tone = NoticeTone.DANGER,
+                        )
+                        SecondaryActionButton(
+                            label = if (state.isLoading) "다시 시도하는 중…" else "다시 시도",
+                            onClick = onRetry,
+                            enabled = !state.isLoading,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
             }
             if (room.messages.isEmpty()) {

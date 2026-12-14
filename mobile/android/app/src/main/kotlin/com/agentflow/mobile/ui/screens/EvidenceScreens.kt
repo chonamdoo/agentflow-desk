@@ -64,6 +64,7 @@ import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.UnifiedPatchParser
 import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.domain.mvi.formatUserFacingUnreachableBody
 import com.agentflow.mobile.domain.mvi.ActionButtonState
 import com.agentflow.mobile.domain.mvi.DiffMode
 import com.agentflow.mobile.domain.mvi.Loadable
@@ -143,7 +144,7 @@ fun EvidenceListScreen(
             item {
                 EmptyStateCard(
                     title = "Desk에 연결할 수 없습니다",
-                    body = "$errorMessage\n데스크톱이 켜져 있는지 확인하거나 기기를 다시 연결하세요.",
+                    body = formatUserFacingUnreachableBody(errorMessage),
                     actionLabel = "다시 시도",
                     onAction = onRetry,
                     secondaryActionLabel = "기기 연결",
