@@ -33,6 +33,7 @@ pub trait AfAttachReadView: Send + Sync {
 
 pub struct Batch1Context<'a> {
     pub grant: af_policy::ElevationGrant,
+    pub actor: &'a str,
     pub db: &'a Arc<DeskDb>,
     pub af_attach: Option<Arc<dyn AfAttachReadView>>,
     pub data_dir: &'a Path,
@@ -81,6 +82,9 @@ pub async fn try_handle_batch1(
     }
     if trimmed == "/decision-metrics/summary" {
         return decision_metrics::handle(trimmed, ctx).await;
+    }
+    if trimmed == "/recall/audit" {
+        return Some(crate::conversation_recall::handle_list_recall_audit(ctx).await);
     }
     system_fs::handle(trimmed, ctx).await
 }

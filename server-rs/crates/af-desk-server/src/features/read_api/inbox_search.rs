@@ -147,6 +147,21 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         ) {
             return bad_request("Invalid role");
         }
+        let has_speaker = q.contains_key("speaker");
+        if has_speaker
+            && let crate::capability::State::Unavailable(reason) =
+                crate::capability::conversation_quote_state(&ctx.capability_probe)
+        {
+            return Some(crate::capability::unavailable_response(
+                crate::capability::Capability::SessionsConversationQuote,
+                reason,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        if !matches!(q.get("speaker").map(String::as_str), None | Some("owner")) {
+            return bad_request("Invalid speaker");
+        }
         let exclude_archived = match q.get("includeArchived").map(String::as_str) {
             None | Some("true") => false,
             Some("false") => true,
@@ -168,6 +183,23 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             }
             _ => return bad_request("Invalid search cursor"),
         };
+        if q.get("speaker").map(String::as_str) == Some("owner") {
+            return Some(
+                crate::conversation_recall::handle_owner_transcript_search(
+                    ctx,
+                    crate::conversation_recall::OwnerTranscriptSearchRequest {
+                        query_text,
+                        project_id: q.remove("projectId"),
+                        session_id: q.remove("sessionId"),
+                        role: q.remove("role"),
+                        exclude_archived,
+                        limit,
+                        cursor,
+                    },
+                )
+                .await,
+            );
+        }
         let res = run_db(ctx.db, move |db| {
             if let Some(id) = q.get_mut("projectId") {
                 Registry::aliases(db)?.storage_id(id);
