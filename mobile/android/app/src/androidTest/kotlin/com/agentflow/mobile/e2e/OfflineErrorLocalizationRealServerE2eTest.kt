@@ -20,10 +20,11 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
-import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.espresso.Espresso
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import com.agentflow.mobile.MainActivity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -51,97 +52,231 @@ class OfflineErrorLocalizationRealServerE2eTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
 
+        var launchedActivity: MainActivity? = null
+        var primaryFailure: Throwable? = null
         postProxyControl(proxyCtrlUrl, "/__test_proxy/restore")
         try {
-            ActivityScenario.launch<MainActivity>(launchIntent).use {
-                logSafeScreen("after_launch")
-                completeInitialPairing()
-                logSafeScreen("after_pairing_home")
+            launchedActivity = launchMainActivity(launchIntent)
+            logSafeScreen("after_launch")
+            completeInitialPairing()
+            logSafeScreen("after_pairing_home")
 
-                assertTrue("Bottom tabs must appear after pairing", waitForNode("봇", 20_000L) && waitForNode("프로젝트", 20_000L))
+            assertTrue("Bottom tabs must appear after pairing", waitForNode("봇", 20_000L) && waitForNode("프로젝트", 20_000L))
 
-                composeRule.onAllNodesWithText("봇").onFirst().assertIsDisplayed().performClick()
-                composeRule.waitForIdle()
-                logSafeScreen("after_bots_tab_click")
-                assertTrue(
-                    "Seeded room '$roomName' must be listed under 봇 tab (labels=${safeVisibleLabels()})",
-                    waitForScrollableNode(roomName, 15_000L),
-                )
-                logSafeScreen("after_scroll_to_room")
+            composeRule.onAllNodesWithText("봇").onFirst().assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+            logSafeScreen("after_bots_tab_click")
+            assertTrue(
+                "Seeded room '$roomName' must be listed under 봇 tab (labels=${safeVisibleLabels()})",
+                waitForScrollableNode(roomName, 15_000L),
+            )
+            logSafeScreen("after_scroll_to_room")
 
-                postProxyControl(proxyCtrlUrl, "/__test_proxy/cut")
-                scrollToAndClick(roomName)
-                logSafeScreen("after_room_outage_click")
+            postProxyControl(proxyCtrlUrl, "/__test_proxy/cut")
+            scrollToAndClick(roomName)
+            logSafeScreen("after_room_outage_click")
 
-                val roomErrorVisible = waitForCondition(20_000L) {
-                    hasSubstringNode("호스트에 연결할 수 없습니다") && hasAnyNodeWithText("다시 시도")
-                }
-                logSafeScreen("after_room_outage_error")
-                assertTrue(
-                    "Room screen must display localized '호스트에 연결할 수 없습니다' and '다시 시도' button during outage (labels=${safeVisibleLabels()})",
-                    roomErrorVisible,
-                )
-                assertNoRawNetworkErrorLeaks()
-
-                postProxyControl(proxyCtrlUrl, "/__test_proxy/restore")
-                scrollToAndClick("다시 시도")
-
-                val roomRecovered = waitForCondition(20_000L) {
-                    !hasSubstringNode("호스트에 연결할 수 없습니다") && hasAnyNodeWithText(roomName)
-                }
-                logSafeScreen("after_room_recovered")
-                assertTrue("Room '$roomName' must recover cleanly after tapping 다시 시도 (labels=${safeVisibleLabels()})", roomRecovered)
-                assertNoRawNetworkErrorLeaks()
-
-                Espresso.pressBack()
-                composeRule.waitForIdle()
-                assertTrue("Must return to bottom tab bar before opening 프로젝트 tab (labels=${safeVisibleLabels()})", waitForNode("프로젝트", 10_000L))
-
-                composeRule.onAllNodesWithText("프로젝트").onFirst().assertIsDisplayed().performClick()
-                composeRule.waitForIdle()
-                logSafeScreen("after_projects_tab_click")
-                assertTrue(
-                    "Seeded project '$projectName' must be listed under 프로젝트 tab (labels=${safeVisibleLabels()})",
-                    waitForScrollableNode(projectName, 15_000L),
-                )
-                scrollToAndClick(projectName)
-                logSafeScreen("after_project_open")
-                if (waitForCondition(4_000L) { hasAnyNodeWithText("작업 · PR") } && !hasAnyNodeWithText(sessionTitle)) {
-                    scrollToAndClick("작업 · PR")
-                }
-                assertTrue(
-                    "Seeded session '$sessionTitle' must be listed under '$projectName' (labels=${safeVisibleLabels()})",
-                    waitForScrollableNode(sessionTitle, 15_000L),
-                )
-                logSafeScreen("after_scroll_to_session")
-
-                postProxyControl(proxyCtrlUrl, "/__test_proxy/cut")
-                scrollToAndClick(sessionTitle)
-
-                val sessionErrorVisible = waitForCondition(20_000L) {
-                    hasSubstringNode("대화를 불러오지 못했습니다") &&
-                        hasSubstringNode("호스트에 연결할 수 없습니다") &&
-                        hasAnyNodeWithText("다시 시도")
-                }
-                assertTrue(
-                    "Session screen must display localized '대화를 불러오지 못했습니다', '호스트에 연결할 수 없습니다', and '다시 시도' during outage (labels=${safeVisibleLabels()})",
-                    sessionErrorVisible,
-                )
-                assertNoRawNetworkErrorLeaks()
-
-                postProxyControl(proxyCtrlUrl, "/__test_proxy/restore")
-                scrollToAndClick("다시 시도")
-
-                val sessionRecovered = waitForCondition(20_000L) {
-                    !hasSubstringNode("대화를 불러오지 못했습니다") &&
-                        !hasSubstringNode("호스트에 연결할 수 없습니다") &&
-                        hasAnyNodeWithText(sessionTitle)
-                }
-                assertTrue("Session '$sessionTitle' must recover cleanly after tapping 다시 시도", sessionRecovered)
-                assertNoRawNetworkErrorLeaks()
+            val roomErrorVisible = waitForCondition(20_000L) {
+                hasSubstringNode("호스트에 연결할 수 없습니다") && hasAnyNodeWithText("다시 시도")
             }
+            logSafeScreen("after_room_outage_error")
+            assertTrue(
+                "Room screen must display localized '호스트에 연결할 수 없습니다' and '다시 시도' button during outage (labels=${safeVisibleLabels()})",
+                roomErrorVisible,
+            )
+            assertNoRawNetworkErrorLeaks()
+
+            postProxyControl(proxyCtrlUrl, "/__test_proxy/restore")
+            scrollToAndClick("다시 시도")
+
+            val roomRecovered = waitForCondition(20_000L) {
+                !hasSubstringNode("호스트에 연결할 수 없습니다") && hasAnyNodeWithText(roomName)
+            }
+            logSafeScreen("after_room_recovered")
+            assertTrue("Room '$roomName' must recover cleanly after tapping 다시 시도 (labels=${safeVisibleLabels()})", roomRecovered)
+            assertNoRawNetworkErrorLeaks()
+
+            Espresso.pressBack()
+            composeRule.waitForIdle()
+            assertTrue("Must return to bottom tab bar before opening 프로젝트 tab (labels=${safeVisibleLabels()})", waitForNode("프로젝트", 10_000L))
+
+            composeRule.onAllNodesWithText("프로젝트").onFirst().assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+            logSafeScreen("after_projects_tab_click")
+            assertTrue(
+                "Seeded project '$projectName' must be listed under 프로젝트 tab (labels=${safeVisibleLabels()})",
+                waitForScrollableNode(projectName, 15_000L),
+            )
+            scrollToAndClick(projectName)
+            logSafeScreen("after_project_open")
+            if (waitForCondition(4_000L) { hasAnyNodeWithText("작업 · PR") } && !hasAnyNodeWithText(sessionTitle)) {
+                scrollToAndClick("작업 · PR")
+            }
+            assertTrue(
+                "Seeded session '$sessionTitle' must be listed under '$projectName' (labels=${safeVisibleLabels()})",
+                waitForScrollableNode(sessionTitle, 15_000L),
+            )
+            logSafeScreen("after_scroll_to_session")
+
+            postProxyControl(proxyCtrlUrl, "/__test_proxy/cut")
+            scrollToAndClick(sessionTitle)
+
+            val sessionErrorVisible = waitForCondition(20_000L) {
+                hasSubstringNode("대화를 불러오지 못했습니다") &&
+                    hasSubstringNode("호스트에 연결할 수 없습니다") &&
+                    hasAnyNodeWithText("다시 시도")
+            }
+            logSafeScreen("after_session_outage_error")
+            assertTrue(
+                "Session screen must display localized '대화를 불러오지 못했습니다', '호스트에 연결할 수 없습니다', and '다시 시도' during outage (labels=${safeVisibleLabels()})",
+                sessionErrorVisible,
+            )
+            assertNoRawNetworkErrorLeaks()
+
+            postProxyControl(proxyCtrlUrl, "/__test_proxy/restore")
+            scrollToAndClick("다시 시도")
+
+            val sessionRecovered = waitForCondition(20_000L) {
+                !hasSubstringNode("대화를 불러오지 못했습니다") &&
+                    !hasSubstringNode("호스트에 연결할 수 없습니다") &&
+                    hasAnyNodeWithText(sessionTitle)
+            }
+            logSafeScreen("after_session_recovered")
+            assertTrue("Session '$sessionTitle' must recover cleanly after tapping 다시 시도", sessionRecovered)
+            assertNoRawNetworkErrorLeaks()
+        } catch (err: Throwable) {
+            primaryFailure = err
+            throw err
         } finally {
             runCatching { postProxyControl(proxyCtrlUrl, "/__test_proxy/restore") }
+            val teardownFailure = runCatching { finishAllMainActivities(launchedActivity) }.exceptionOrNull()
+            if (teardownFailure != null) {
+                if (primaryFailure != null) {
+                    primaryFailure.addSuppressed(teardownFailure)
+                } else {
+                    throw teardownFailure
+                }
+            }
+        }
+    }
+
+    private fun runOnMain(block: () -> Unit) {
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(block)
+    }
+
+    private fun launchMainActivity(baseIntent: Intent): MainActivity {
+        finishAllMainActivities()
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val launchIntent = Intent(baseIntent).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        }
+        val launched = instrumentation.startActivitySync(launchIntent) as MainActivity
+        waitForMainActivity(timeoutMs = 20_000L) { current ->
+            current === launched && !current.isFinishing && !current.isDestroyed
+        }
+        instrumentation.waitForIdleSync()
+        composeRule.waitForIdle()
+        return launched
+    }
+
+    private fun waitForMainActivity(
+        timeoutMs: Long,
+        predicate: (MainActivity) -> Boolean,
+    ): MainActivity {
+        val deadlineMs = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadlineMs) {
+            var matched: MainActivity? = null
+            runOnMain {
+                val current = ActivityLifecycleMonitorRegistry.getInstance()
+                    .getActivitiesInStage(Stage.RESUMED)
+                    .filterIsInstance<MainActivity>()
+                    .lastOrNull()
+                if (current != null && predicate(current)) {
+                    matched = current
+                }
+            }
+            matched?.let { return it }
+            Thread.sleep(150L)
+        }
+        var lastInfo = "none"
+        runOnMain {
+            val last = ActivityLifecycleMonitorRegistry.getInstance()
+                .getActivitiesInStage(Stage.RESUMED)
+                .filterIsInstance<MainActivity>()
+                .lastOrNull()
+            lastInfo = "id=${last?.let(System::identityHashCode)}"
+        }
+        throw AssertionError("Timed out waiting for RESUMED MainActivity matching condition ($lastInfo)")
+    }
+
+    private fun finishAllMainActivities(expectedActivity: MainActivity? = null) {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val monitor = ActivityLifecycleMonitorRegistry.getInstance()
+        val liveStages = listOf(
+            Stage.PRE_ON_CREATE,
+            Stage.CREATED,
+            Stage.STARTED,
+            Stage.RESUMED,
+            Stage.PAUSED,
+            Stage.STOPPED,
+            Stage.RESTARTED,
+        )
+        val tracked = LinkedHashSet<MainActivity>()
+        if (expectedActivity != null) {
+            tracked.add(expectedActivity)
+        }
+        runOnMain {
+            for (stage in liveStages) {
+                monitor.getActivitiesInStage(stage)
+                    .filterIsInstance<MainActivity>()
+                    .forEach { activity ->
+                        tracked.add(activity)
+                    }
+            }
+            tracked.forEach { activity ->
+                if (!activity.isFinishing && !activity.isDestroyed) {
+                    activity.finish()
+                }
+            }
+        }
+        val deadlineMs = System.currentTimeMillis() + 15_000L
+        var allDestroyed = false
+        var lastStages = ""
+        while (System.currentTimeMillis() < deadlineMs) {
+            runOnMain {
+                for (stage in liveStages) {
+                    monitor.getActivitiesInStage(stage)
+                        .filterIsInstance<MainActivity>()
+                        .forEach { activity ->
+                            tracked.add(activity)
+                            if (!activity.isFinishing && !activity.isDestroyed) {
+                                activity.finish()
+                            }
+                        }
+                }
+                val anyLive = liveStages.any { stage ->
+                    monitor.getActivitiesInStage(stage).any { it is MainActivity }
+                }
+                val stages = tracked.map { activity ->
+                    val stage = monitor.getLifecycleStageOf(activity)
+                    "${System.identityHashCode(activity)}:$stage(destroyed=${activity.isDestroyed})"
+                }
+                lastStages = stages.joinToString(", ")
+                allDestroyed = !anyLive && tracked.all { activity ->
+                    monitor.getLifecycleStageOf(activity) == Stage.DESTROYED
+                }
+            }
+            if (allDestroyed) {
+                break
+            }
+            Thread.sleep(150L)
+        }
+        instrumentation.waitForIdleSync()
+        if (!allDestroyed) {
+            throw AssertionError("MainActivity did not reach Stage.DESTROYED within 15s (tracked=[$lastStages])")
+        }
+        if (tracked.isNotEmpty()) {
+            Log.i("RepE2e", "branch=4 stage=after_destroy stages=[$lastStages]")
         }
     }
 
