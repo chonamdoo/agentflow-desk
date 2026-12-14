@@ -172,6 +172,14 @@ impl Batch3State {
         guard.get(session_id).copied().unwrap_or(0)
     }
 
+    pub fn register_session_limit_retry_epoch(&self, session_id: &str) -> u64 {
+        let mut guard = self
+            .session_limit_retry_epochs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard.entry(session_id.to_string()).or_insert(0)
+    }
+
     pub fn bump_non_af_limit_retry_epochs(&self, af_bound_ids: &std::collections::HashSet<String>) {
         let mut guard = self
             .session_limit_retry_epochs
