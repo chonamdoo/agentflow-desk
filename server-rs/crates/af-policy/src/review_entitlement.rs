@@ -22,6 +22,17 @@ const MAX_RUNTIME_ID_LEN: usize = 64;
 const MIN_SHA_LEN: usize = 7;
 const MAX_SHA_LEN: usize = 64;
 
+pub fn is_safe_review_provider_token(raw: &str) -> bool {
+    let norm = normalize_provider_key(raw);
+    let bytes = norm.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_RUNTIME_ID_LEN
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 pub fn is_safe_review_owner_id(raw: &str) -> bool {
     let trimmed = raw.trim();
     let bytes = trimmed.as_bytes();
@@ -220,6 +231,7 @@ pub fn evaluate_review_entitlement(
     input: &ReviewEntitlementCheckInput<'_>,
 ) -> ReviewEntitlementVerdict {
     if !is_safe_review_owner_id(input.expected_owner_id)
+        || !is_safe_review_provider_token(&input.candidate.provider)
         || !is_safe_review_subject_account_id(&input.candidate.account_id)
     {
         return ReviewEntitlementVerdict::Unknown {
@@ -234,6 +246,7 @@ pub fn evaluate_review_entitlement(
     };
 
     if !is_safe_review_owner_id(&snap.owner_id)
+        || !is_safe_review_provider_token(&snap.provider)
         || !is_safe_review_subject_account_id(&snap.account_id)
     {
         return ReviewEntitlementVerdict::Unknown {
@@ -259,17 +272,20 @@ pub fn evaluate_review_entitlement(
         return ReviewEntitlementVerdict::Revoked { reason };
     }
 
-    if let Some(expected_billing) = input.expected_billing_mode {
-        if snap.billing_mode == ReviewCandidateBillingMode::Unknown {
-            return ReviewEntitlementVerdict::Unknown {
-                reason: ReviewEntitlementUnknownReason::Unverified,
-            };
-        }
-        if snap.billing_mode != expected_billing {
-            return ReviewEntitlementVerdict::Revoked {
-                reason: ReviewEntitlementRevocationReason::UnauthorizedBillingSwitch,
-            };
-        }
+    if snap.billing_mode == ReviewCandidateBillingMode::Unknown
+        || input.expected_billing_mode == Some(ReviewCandidateBillingMode::Unknown)
+    {
+        return ReviewEntitlementVerdict::Unknown {
+            reason: ReviewEntitlementUnknownReason::Unverified,
+        };
+    }
+
+    if let Some(expected_billing) = input.expected_billing_mode
+        && snap.billing_mode != expected_billing
+    {
+        return ReviewEntitlementVerdict::Revoked {
+            reason: ReviewEntitlementRevocationReason::UnauthorizedBillingSwitch,
+        };
     }
 
     if snap.entitlement_epoch == 0 {
@@ -448,6 +464,7 @@ pub enum ReviewLedgerErrorCode {
     DuplicateAttemptId,
     InvalidCandidate,
     CannotOverwriteRequestChanges,
+    RoundInvalidated,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -635,6 +652,8 @@ pub struct ReviewRoundLedger {
     pub required_slot_ids: Vec<String>,
     pub attempts: Vec<ReviewSlotAttempt>,
     pub next_sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidated_reason: Option<ReviewAttemptInvalidationReason>,
 }
 
 impl ReviewRoundLedger {
@@ -711,7 +730,31 @@ impl ReviewRoundLedger {
             required_slot_ids: slots,
             attempts: Vec::new(),
             next_sequence: 1,
+            invalidated_reason: None,
         })
+    }
+
+    fn supersede_active_slot_attempts(&mut self, slot_id: &str, now_ms: i64) {
+        for existing in &mut self.attempts {
+            if existing.slot_id == slot_id
+                && matches!(
+                    existing.status,
+                    ReviewAttemptStatus::Queued
+                        | ReviewAttemptStatus::Running
+                        | ReviewAttemptStatus::HeldAtExecution { .. }
+                        | ReviewAttemptStatus::HeldAtAdoption { .. }
+                        | ReviewAttemptStatus::Adopted {
+                            outcome: SlotReviewOutcome::Approve,
+                            ..
+                        }
+                )
+            {
+                existing.status = ReviewAttemptStatus::Invalidated {
+                    reason: ReviewAttemptInvalidationReason::SupersededByNewAttempt,
+                    invalidated_at_ms: now_ms,
+                };
+            }
+        }
     }
 
     fn latest_slot_attempt_index(&self, slot_id: &str) -> Option<usize> {
@@ -733,6 +776,12 @@ impl ReviewRoundLedger {
         &mut self,
         input: &QueueSlotAttemptInput<'_>,
     ) -> Result<ReviewAttemptTransition, ReviewLedgerError> {
+        if self.invalidated_reason.is_some() {
+            return Err(ReviewLedgerError::new(
+                ReviewLedgerErrorCode::RoundInvalidated,
+                "Cannot queue attempt on an invalidated review round",
+            ));
+        }
         let slot_id = input.slot_id.trim();
         if !self.required_slot_ids.iter().any(|s| s == slot_id) {
             return Err(ReviewLedgerError::new(
@@ -756,7 +805,9 @@ impl ReviewRoundLedger {
 
         let norm_provider = normalize_provider_key(&input.candidate.provider);
         let norm_account = input.candidate.account_id.trim();
-        if norm_provider.is_empty() || !is_safe_review_subject_account_id(norm_account) {
+        if !is_safe_review_provider_token(&norm_provider)
+            || !is_safe_review_subject_account_id(norm_account)
+        {
             return Err(ReviewLedgerError::new(
                 ReviewLedgerErrorCode::InvalidCandidate,
                 "Candidate provider or account identifier is invalid",
@@ -820,26 +871,7 @@ impl ReviewRoundLedger {
             ReviewEntitlementVerdict::Valid {
                 entitlement_epoch, ..
             } => {
-                for existing in &mut self.attempts {
-                    if existing.slot_id == slot_id
-                        && matches!(
-                            existing.status,
-                            ReviewAttemptStatus::Queued
-                                | ReviewAttemptStatus::Running
-                                | ReviewAttemptStatus::HeldAtExecution { .. }
-                                | ReviewAttemptStatus::HeldAtAdoption { .. }
-                                | ReviewAttemptStatus::Adopted {
-                                    outcome: SlotReviewOutcome::Approve,
-                                    ..
-                                }
-                        )
-                    {
-                        existing.status = ReviewAttemptStatus::Invalidated {
-                            reason: ReviewAttemptInvalidationReason::SupersededByNewAttempt,
-                            invalidated_at_ms: input.now_ms,
-                        };
-                    }
-                }
+                self.supersede_active_slot_attempts(slot_id, input.now_ms);
                 let seq = self.next_sequence;
                 self.next_sequence = self.next_sequence.saturating_add(1);
                 self.attempts.push(ReviewSlotAttempt {
@@ -862,6 +894,7 @@ impl ReviewRoundLedger {
                 })
             }
             ReviewEntitlementVerdict::Revoked { reason } => {
+                self.supersede_active_slot_attempts(slot_id, input.now_ms);
                 let seq = self.next_sequence;
                 self.next_sequence = self.next_sequence.saturating_add(1);
                 let inv_reason = ReviewAttemptInvalidationReason::EntitlementRevoked { reason };
@@ -943,6 +976,31 @@ impl ReviewRoundLedger {
             return ReviewAttemptTransition::RejectedState {
                 attempt_id: attempt_id.to_string(),
                 reason: ReviewAdoptionRejection::AttemptAlreadyFinalized,
+            };
+        }
+
+        if let Some(reason) = self.invalidated_reason {
+            self.attempts[idx].status = ReviewAttemptStatus::Invalidated {
+                reason,
+                invalidated_at_ms: input.now_ms,
+            };
+            self.attempts[idx].last_checkpoint = ReviewEntitlementCheckpoint::BeforeExecution;
+            return ReviewAttemptTransition::Invalidated {
+                attempt_id: attempt_id.to_string(),
+                reason,
+            };
+        }
+
+        if self.attempts[idx].owner_id.trim() != self.owner_id.trim() {
+            let reason = ReviewAttemptInvalidationReason::OwnerChanged;
+            self.attempts[idx].status = ReviewAttemptStatus::Invalidated {
+                reason,
+                invalidated_at_ms: input.now_ms,
+            };
+            self.attempts[idx].last_checkpoint = ReviewEntitlementCheckpoint::BeforeExecution;
+            return ReviewAttemptTransition::Invalidated {
+                attempt_id: attempt_id.to_string(),
+                reason,
             };
         }
 
@@ -1093,6 +1151,7 @@ impl ReviewRoundLedger {
         } else {
             ReviewAttemptInvalidationReason::TargetTreeChanged
         };
+        self.invalidated_reason = Some(reason);
         let mut count = 0usize;
         for attempt in &mut self.attempts {
             if !matches!(attempt.status, ReviewAttemptStatus::Invalidated { .. }) {
@@ -1266,6 +1325,36 @@ impl ReviewRoundLedger {
             SlotReviewOutcome::Approve | SlotReviewOutcome::RequestChanges => {}
         }
 
+        if let Some(reason) = self.invalidated_reason {
+            self.attempts[idx].status = ReviewAttemptStatus::Invalidated {
+                reason,
+                invalidated_at_ms: delivery.now_ms,
+            };
+            self.attempts[idx].last_checkpoint = ReviewEntitlementCheckpoint::BeforeAdoption;
+            self.attempts[idx]
+                .delivered_receipt_ids
+                .insert(delivery_id.to_string());
+            return ReviewAdoptionDecision::Rejected {
+                reason: ReviewAdoptionRejection::AttemptAlreadyInvalidated { reason },
+            };
+        }
+
+        if self.attempts[idx].owner_id.trim() != self.owner_id.trim() {
+            self.attempts[idx].status = ReviewAttemptStatus::Invalidated {
+                reason: ReviewAttemptInvalidationReason::OwnerChanged,
+                invalidated_at_ms: delivery.now_ms,
+            };
+            self.attempts[idx].last_checkpoint = ReviewEntitlementCheckpoint::BeforeAdoption;
+            self.attempts[idx]
+                .delivered_receipt_ids
+                .insert(delivery_id.to_string());
+            return ReviewAdoptionDecision::Rejected {
+                reason: ReviewAdoptionRejection::EntitlementRevokedAtAdoption {
+                    reason: ReviewEntitlementRevocationReason::OwnerChanged,
+                },
+            };
+        }
+
         let verdict = evaluate_review_entitlement(&ReviewEntitlementCheckInput {
             checkpoint: ReviewEntitlementCheckpoint::BeforeAdoption,
             expected_owner_id: &self.owner_id,
@@ -1325,7 +1414,8 @@ impl ReviewRoundLedger {
     ) -> RoundRetentionSummary {
         let current_sha = input.current_target_sha.trim();
         let current_tree = input.current_target_tree_hash.trim();
-        let target_matches = current_sha.eq_ignore_ascii_case(&self.target_sha)
+        let target_matches = self.invalidated_reason.is_none()
+            && current_sha.eq_ignore_ascii_case(&self.target_sha)
             && current_tree.eq_ignore_ascii_case(&self.target_tree_hash);
 
         let mut slot_entries = Vec::with_capacity(self.required_slot_ids.len());
@@ -1374,24 +1464,129 @@ impl ReviewRoundLedger {
                         continue;
                     }
 
-                    let matching_snap = input.snapshots.iter().find(|snap| {
-                        canonical_account_key(&snap.provider, &snap.account_id)
-                            == canonical_account_key(
-                                &attempt.candidate.provider,
-                                &attempt.candidate.account_id,
-                            )
-                    });
+                    if !is_safe_review_owner_id(input.current_owner_id) {
+                        slot_entries.push(SlotRetentionEntry {
+                            slot_id: slot_id.clone(),
+                            status: SlotRetentionStatus::HeldVerificationUnknown {
+                                attempt_id: attempt.attempt_id.clone(),
+                                reason: ReviewEntitlementUnknownReason::InvalidSubjectIdentifier,
+                            },
+                        });
+                        receipts.push(SlotQuorumReceipt {
+                            slot_id: slot_id.clone(),
+                            provider: attempt.candidate.provider.clone(),
+                            outcome,
+                            current_head: true,
+                            valid_entitlement: false,
+                        });
+                        continue;
+                    }
 
-                    let verdict = evaluate_review_entitlement(&ReviewEntitlementCheckInput {
-                        checkpoint: ReviewEntitlementCheckpoint::BeforeAdoption,
-                        expected_owner_id: input.current_owner_id,
-                        candidate: &attempt.candidate,
-                        expected_billing_mode: Some(attempt.billing_mode),
-                        bound_epoch: Some(attempt.entitlement_epoch),
-                        snapshot: matching_snap,
-                        now_ms: input.now_ms,
-                        max_verification_age_ms: input.max_verification_age_ms,
-                    });
+                    if input.current_owner_id.trim() != self.owner_id.trim()
+                        || input.current_owner_id.trim() != attempt.owner_id.trim()
+                    {
+                        slot_entries.push(SlotRetentionEntry {
+                            slot_id: slot_id.clone(),
+                            status: SlotRetentionStatus::DroppedEntitlementRevoked {
+                                attempt_id: attempt.attempt_id.clone(),
+                                reason: ReviewEntitlementRevocationReason::OwnerChanged,
+                            },
+                        });
+                        receipts.push(SlotQuorumReceipt {
+                            slot_id: slot_id.clone(),
+                            provider: attempt.candidate.provider.clone(),
+                            outcome,
+                            current_head: true,
+                            valid_entitlement: false,
+                        });
+                        continue;
+                    }
+
+                    let target_acct_key = canonical_account_key(
+                        &attempt.candidate.provider,
+                        &attempt.candidate.account_id,
+                    );
+                    let mut matched_count = 0usize;
+                    let mut first_revoked: Option<ReviewEntitlementRevocationReason> = None;
+                    let mut first_unknown: Option<ReviewEntitlementUnknownReason> = None;
+                    let mut consistent_valid: Option<(
+                        ReviewCandidateAccessState,
+                        u64,
+                        Option<i64>,
+                    )> = None;
+                    let mut conflicting_valid = false;
+
+                    for snap in input.snapshots {
+                        if canonical_account_key(&snap.provider, &snap.account_id)
+                            != target_acct_key
+                        {
+                            continue;
+                        }
+                        matched_count += 1;
+                        let snap_verdict =
+                            evaluate_review_entitlement(&ReviewEntitlementCheckInput {
+                                checkpoint: ReviewEntitlementCheckpoint::BeforeAdoption,
+                                expected_owner_id: input.current_owner_id,
+                                candidate: &attempt.candidate,
+                                expected_billing_mode: Some(attempt.billing_mode),
+                                bound_epoch: Some(attempt.entitlement_epoch),
+                                snapshot: Some(snap),
+                                now_ms: input.now_ms,
+                                max_verification_age_ms: input.max_verification_age_ms,
+                            });
+                        match snap_verdict {
+                            ReviewEntitlementVerdict::Revoked { reason } => {
+                                if first_revoked.is_none() {
+                                    first_revoked = Some(reason);
+                                }
+                            }
+                            ReviewEntitlementVerdict::Unknown { reason } => {
+                                if first_unknown.is_none() {
+                                    first_unknown = Some(reason);
+                                }
+                            }
+                            ReviewEntitlementVerdict::Valid {
+                                access_state,
+                                entitlement_epoch,
+                                valid_until_ms,
+                            } => {
+                                let sig = (access_state, entitlement_epoch, valid_until_ms);
+                                if let Some(prev) = consistent_valid {
+                                    if prev != sig {
+                                        conflicting_valid = true;
+                                    }
+                                } else {
+                                    consistent_valid = Some(sig);
+                                }
+                            }
+                        }
+                    }
+
+                    let verdict = if matched_count == 0 {
+                        ReviewEntitlementVerdict::Unknown {
+                            reason: ReviewEntitlementUnknownReason::Unverified,
+                        }
+                    } else if let Some(reason) = first_revoked {
+                        ReviewEntitlementVerdict::Revoked { reason }
+                    } else if let Some(reason) = first_unknown {
+                        ReviewEntitlementVerdict::Unknown { reason }
+                    } else if conflicting_valid {
+                        ReviewEntitlementVerdict::Unknown {
+                            reason: ReviewEntitlementUnknownReason::Unverified,
+                        }
+                    } else if let Some((access_state, entitlement_epoch, valid_until_ms)) =
+                        consistent_valid
+                    {
+                        ReviewEntitlementVerdict::Valid {
+                            access_state,
+                            entitlement_epoch,
+                            valid_until_ms,
+                        }
+                    } else {
+                        ReviewEntitlementVerdict::Unknown {
+                            reason: ReviewEntitlementUnknownReason::Unverified,
+                        }
+                    };
 
                     match verdict {
                         ReviewEntitlementVerdict::Valid { .. } => {
@@ -2484,5 +2679,473 @@ mod tests {
             err.code,
             ReviewLedgerErrorCode::CannotOverwriteRequestChanges
         );
+    }
+
+    #[test]
+    fn full_owner_transfer_and_owner_tampering_fail_closed_across_checkpoints_and_retention() {
+        let mut ledger =
+            ReviewRoundLedger::new("run-owner", 1, 3, "owner-1", SHA_1, TREE_1, &["slot-a"])
+                .expect("round");
+        let cand_a = cand("claude", "acc-c1", "claude-opus-5-5");
+        let snap_owner1 = active_snap("claude", "acc-c1", "owner-1", 1, T0 - 500);
+        let snap_owner2 = active_snap("claude", "acc-c1", "owner-2", 1, T0 - 500);
+
+        ledger
+            .queue_slot_attempt(&QueueSlotAttemptInput {
+                slot_id: "slot-a",
+                attempt_id: "att-o1",
+                candidate: &cand_a,
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_owner1),
+                now_ms: T0,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .expect("queue o1");
+        ledger.begin_slot_attempt_execution(&BeginSlotAttemptInput {
+            slot_id: "slot-a",
+            attempt_id: "att-o1",
+            snapshot: Some(&snap_owner1),
+            now_ms: T0 + 10,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        });
+        assert_eq!(
+            ledger.adopt_slot_attempt_result(&ReviewAttemptDelivery {
+                run_id: "run-owner",
+                round_number: 1,
+                slot_id: "slot-a",
+                attempt_id: "att-o1",
+                delivery_id: "del-o1",
+                delivered_sha: SHA_1,
+                delivered_tree_hash: TREE_1,
+                outcome: SlotReviewOutcome::Approve,
+                snapshot: Some(&snap_owner1),
+                now_ms: T0 + 20,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            }),
+            ReviewAdoptionDecision::Adopted {
+                attempt_id: "att-o1".to_string(),
+                outcome: SlotReviewOutcome::Approve,
+            }
+        );
+
+        let full_transfer_eval =
+            ledger.evaluate_round_retention_and_quorum(&RoundRetentionEvalInput {
+                current_target_sha: SHA_1,
+                current_target_tree_hash: TREE_1,
+                current_owner_id: "owner-2",
+                floor: ReviewFloor::Single,
+                min_approvals: 1,
+                snapshots: core::slice::from_ref(&snap_owner2),
+                now_ms: T0 + 30,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            });
+        assert!(!full_transfer_eval.quorum.approved);
+        assert_eq!(
+            full_transfer_eval.slots[0].status,
+            SlotRetentionStatus::DroppedEntitlementRevoked {
+                attempt_id: "att-o1".to_string(),
+                reason: ReviewEntitlementRevocationReason::OwnerChanged,
+            }
+        );
+
+        let unsafe_owner_eval =
+            ledger.evaluate_round_retention_and_quorum(&RoundRetentionEvalInput {
+                current_target_sha: SHA_1,
+                current_target_tree_hash: TREE_1,
+                current_owner_id: "Bearer invalid-owner",
+                floor: ReviewFloor::Single,
+                min_approvals: 1,
+                snapshots: core::slice::from_ref(&snap_owner1),
+                now_ms: T0 + 30,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            });
+        assert!(!unsafe_owner_eval.quorum.approved);
+        assert_eq!(
+            unsafe_owner_eval.slots[0].status,
+            SlotRetentionStatus::HeldVerificationUnknown {
+                attempt_id: "att-o1".to_string(),
+                reason: ReviewEntitlementUnknownReason::InvalidSubjectIdentifier,
+            }
+        );
+
+        let mut exec_tampered =
+            ReviewRoundLedger::new("run-owner-2", 1, 3, "owner-1", SHA_1, TREE_1, &["slot-a"])
+                .expect("round 2");
+        exec_tampered
+            .queue_slot_attempt(&QueueSlotAttemptInput {
+                slot_id: "slot-a",
+                attempt_id: "att-t1",
+                candidate: &cand_a,
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_owner1),
+                now_ms: T0,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .expect("queue t1");
+        exec_tampered.attempts[0].owner_id = "owner-2".to_string();
+        assert_eq!(
+            exec_tampered.begin_slot_attempt_execution(&BeginSlotAttemptInput {
+                slot_id: "slot-a",
+                attempt_id: "att-t1",
+                snapshot: Some(&snap_owner1),
+                now_ms: T0 + 10,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            }),
+            ReviewAttemptTransition::Invalidated {
+                attempt_id: "att-t1".to_string(),
+                reason: ReviewAttemptInvalidationReason::OwnerChanged,
+            }
+        );
+
+        let mut adopt_tampered =
+            ReviewRoundLedger::new("run-owner-3", 1, 3, "owner-1", SHA_1, TREE_1, &["slot-a"])
+                .expect("round 3");
+        adopt_tampered
+            .queue_slot_attempt(&QueueSlotAttemptInput {
+                slot_id: "slot-a",
+                attempt_id: "att-t2",
+                candidate: &cand_a,
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_owner1),
+                now_ms: T0,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .expect("queue t2");
+        adopt_tampered.begin_slot_attempt_execution(&BeginSlotAttemptInput {
+            slot_id: "slot-a",
+            attempt_id: "att-t2",
+            snapshot: Some(&snap_owner1),
+            now_ms: T0 + 10,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        });
+        adopt_tampered.attempts[0].owner_id = "owner-2".to_string();
+        assert_eq!(
+            adopt_tampered.adopt_slot_attempt_result(&ReviewAttemptDelivery {
+                run_id: "run-owner-3",
+                round_number: 1,
+                slot_id: "slot-a",
+                attempt_id: "att-t2",
+                delivery_id: "del-t2",
+                delivered_sha: SHA_1,
+                delivered_tree_hash: TREE_1,
+                outcome: SlotReviewOutcome::Approve,
+                snapshot: Some(&snap_owner1),
+                now_ms: T0 + 20,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            }),
+            ReviewAdoptionDecision::Rejected {
+                reason: ReviewAdoptionRejection::EntitlementRevokedAtAdoption {
+                    reason: ReviewEntitlementRevocationReason::OwnerChanged,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn duplicate_snapshots_fail_closed_without_first_match_shadowing() {
+        let mut ledger =
+            ReviewRoundLedger::new("run-dup", 1, 3, "owner-1", SHA_1, TREE_1, &["slot-a"])
+                .expect("round");
+        let cand_a = cand("claude", "acc-c1", "claude-opus-5-5");
+        let snap_active = active_snap("claude", "acc-c1", "owner-1", 1, T0 - 500);
+        let mut snap_revoked = snap_active.clone();
+        snap_revoked.status = ReviewEntitlementStatus::Revoked {
+            reason: ReviewEntitlementRevocationReason::LoggedOut,
+        };
+        let mut snap_unknown = snap_active.clone();
+        snap_unknown.status = ReviewEntitlementStatus::Unknown {
+            reason: ReviewEntitlementUnknownReason::ProviderCheckFailed,
+        };
+        let mut snap_ending_conflict = snap_active.clone();
+        snap_ending_conflict.status = ReviewEntitlementStatus::EndingAtPeriodEnd {
+            period_end_ms: Some(T0 + 60_000),
+            period_end_invalid: false,
+        };
+
+        ledger
+            .queue_slot_attempt(&QueueSlotAttemptInput {
+                slot_id: "slot-a",
+                attempt_id: "att-d1",
+                candidate: &cand_a,
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_active),
+                now_ms: T0,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .expect("queue d1");
+        ledger.begin_slot_attempt_execution(&BeginSlotAttemptInput {
+            slot_id: "slot-a",
+            attempt_id: "att-d1",
+            snapshot: Some(&snap_active),
+            now_ms: T0 + 10,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        });
+        assert_eq!(
+            ledger.adopt_slot_attempt_result(&ReviewAttemptDelivery {
+                run_id: "run-dup",
+                round_number: 1,
+                slot_id: "slot-a",
+                attempt_id: "att-d1",
+                delivery_id: "del-d1",
+                delivered_sha: SHA_1,
+                delivered_tree_hash: TREE_1,
+                outcome: SlotReviewOutcome::Approve,
+                snapshot: Some(&snap_active),
+                now_ms: T0 + 20,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            }),
+            ReviewAdoptionDecision::Adopted {
+                attempt_id: "att-d1".to_string(),
+                outcome: SlotReviewOutcome::Approve,
+            }
+        );
+
+        let active_then_revoked =
+            ledger.evaluate_round_retention_and_quorum(&RoundRetentionEvalInput {
+                current_target_sha: SHA_1,
+                current_target_tree_hash: TREE_1,
+                current_owner_id: "owner-1",
+                floor: ReviewFloor::Single,
+                min_approvals: 1,
+                snapshots: &[snap_active.clone(), snap_revoked],
+                now_ms: T0 + 30,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            });
+        assert!(!active_then_revoked.quorum.approved);
+        assert_eq!(
+            active_then_revoked.slots[0].status,
+            SlotRetentionStatus::DroppedEntitlementRevoked {
+                attempt_id: "att-d1".to_string(),
+                reason: ReviewEntitlementRevocationReason::LoggedOut,
+            }
+        );
+
+        let active_then_unknown =
+            ledger.evaluate_round_retention_and_quorum(&RoundRetentionEvalInput {
+                current_target_sha: SHA_1,
+                current_target_tree_hash: TREE_1,
+                current_owner_id: "owner-1",
+                floor: ReviewFloor::Single,
+                min_approvals: 1,
+                snapshots: &[snap_active.clone(), snap_unknown],
+                now_ms: T0 + 30,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            });
+        assert!(!active_then_unknown.quorum.approved);
+        assert_eq!(
+            active_then_unknown.slots[0].status,
+            SlotRetentionStatus::HeldVerificationUnknown {
+                attempt_id: "att-d1".to_string(),
+                reason: ReviewEntitlementUnknownReason::ProviderCheckFailed,
+            }
+        );
+
+        let active_then_conflicting_valid =
+            ledger.evaluate_round_retention_and_quorum(&RoundRetentionEvalInput {
+                current_target_sha: SHA_1,
+                current_target_tree_hash: TREE_1,
+                current_owner_id: "owner-1",
+                floor: ReviewFloor::Single,
+                min_approvals: 1,
+                snapshots: &[snap_active.clone(), snap_ending_conflict],
+                now_ms: T0 + 30,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            });
+        assert!(!active_then_conflicting_valid.quorum.approved);
+        assert_eq!(
+            active_then_conflicting_valid.slots[0].status,
+            SlotRetentionStatus::HeldVerificationUnknown {
+                attempt_id: "att-d1".to_string(),
+                reason: ReviewEntitlementUnknownReason::Unverified,
+            }
+        );
+
+        let identical_valid_dups =
+            ledger.evaluate_round_retention_and_quorum(&RoundRetentionEvalInput {
+                current_target_sha: SHA_1,
+                current_target_tree_hash: TREE_1,
+                current_owner_id: "owner-1",
+                floor: ReviewFloor::Single,
+                min_approvals: 1,
+                snapshots: &[snap_active.clone(), snap_active],
+                now_ms: T0 + 30,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            });
+        assert!(identical_valid_dups.quorum.approved);
+        assert_eq!(
+            identical_valid_dups.slots[0].status,
+            SlotRetentionStatus::Retained {
+                attempt_id: "att-d1".to_string(),
+                outcome: SlotReviewOutcome::Approve,
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_billing_mode_and_empty_or_invalid_provider_fail_closed() {
+        let valid_cand = cand("claude", "acc-c1", "claude-opus-5-5");
+        let mut snap_unknown_billing = active_snap("claude", "acc-c1", "owner-1", 1, T0 - 500);
+        snap_unknown_billing.billing_mode = ReviewCandidateBillingMode::Unknown;
+
+        assert_eq!(
+            evaluate_review_entitlement(&ReviewEntitlementCheckInput {
+                checkpoint: ReviewEntitlementCheckpoint::Queued,
+                expected_owner_id: "owner-1",
+                candidate: &valid_cand,
+                expected_billing_mode: None,
+                bound_epoch: None,
+                snapshot: Some(&snap_unknown_billing),
+                now_ms: T0,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            }),
+            ReviewEntitlementVerdict::Unknown {
+                reason: ReviewEntitlementUnknownReason::Unverified,
+            }
+        );
+
+        let snap_sub = active_snap("claude", "acc-c1", "owner-1", 1, T0 - 500);
+        assert_eq!(
+            evaluate_review_entitlement(&ReviewEntitlementCheckInput {
+                checkpoint: ReviewEntitlementCheckpoint::Queued,
+                expected_owner_id: "owner-1",
+                candidate: &valid_cand,
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Unknown),
+                bound_epoch: None,
+                snapshot: Some(&snap_sub),
+                now_ms: T0,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            }),
+            ReviewEntitlementVerdict::Unknown {
+                reason: ReviewEntitlementUnknownReason::Unverified,
+            }
+        );
+
+        for bad_provider in ["", "   ", "../claude", "claude;bad"] {
+            let bad_cand = cand(bad_provider, "acc-c1", "claude-opus-5-5");
+            let bad_snap = active_snap(bad_provider, "acc-c1", "owner-1", 1, T0 - 500);
+            assert_eq!(
+                evaluate_review_entitlement(&ReviewEntitlementCheckInput {
+                    checkpoint: ReviewEntitlementCheckpoint::Queued,
+                    expected_owner_id: "owner-1",
+                    candidate: &bad_cand,
+                    expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                    bound_epoch: None,
+                    snapshot: Some(&bad_snap),
+                    now_ms: T0,
+                    max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+                }),
+                ReviewEntitlementVerdict::Unknown {
+                    reason: ReviewEntitlementUnknownReason::InvalidSubjectIdentifier,
+                }
+            );
+            assert_eq!(
+                evaluate_review_entitlement(&ReviewEntitlementCheckInput {
+                    checkpoint: ReviewEntitlementCheckpoint::Queued,
+                    expected_owner_id: "owner-1",
+                    candidate: &valid_cand,
+                    expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                    bound_epoch: None,
+                    snapshot: Some(&bad_snap),
+                    now_ms: T0,
+                    max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+                }),
+                ReviewEntitlementVerdict::Unknown {
+                    reason: ReviewEntitlementUnknownReason::InvalidSubjectIdentifier,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn revoked_queue_supersedes_prior_active_and_invalidated_round_blocks_requeue() {
+        let mut ledger =
+            ReviewRoundLedger::new("run-stale", 1, 3, "owner-1", SHA_1, TREE_1, &["slot-a"])
+                .expect("round");
+        let cand_a = cand("claude", "acc-c1", "claude-opus-5-5");
+        let cand_b = cand("codex", "acc-x1", "gpt-6-3-astra");
+        let snap_a = active_snap("claude", "acc-c1", "owner-1", 1, T0 - 500);
+        let mut snap_b_revoked = active_snap("codex", "acc-x1", "owner-1", 1, T0 - 500);
+        snap_b_revoked.status = ReviewEntitlementStatus::Revoked {
+            reason: ReviewEntitlementRevocationReason::PaymentFailed,
+        };
+
+        ledger
+            .queue_slot_attempt(&QueueSlotAttemptInput {
+                slot_id: "slot-a",
+                attempt_id: "att-1",
+                candidate: &cand_a,
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_a),
+                now_ms: T0,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .expect("queue att-1");
+        ledger.begin_slot_attempt_execution(&BeginSlotAttemptInput {
+            slot_id: "slot-a",
+            attempt_id: "att-1",
+            snapshot: Some(&snap_a),
+            now_ms: T0 + 10,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        });
+
+        assert_eq!(
+            ledger
+                .queue_slot_attempt(&QueueSlotAttemptInput {
+                    slot_id: "slot-a",
+                    attempt_id: "att-2",
+                    candidate: &cand_b,
+                    expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                    snapshot: Some(&snap_b_revoked),
+                    now_ms: T0 + 20,
+                    max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+                })
+                .expect("queue revoked att-2"),
+            ReviewAttemptTransition::Invalidated {
+                attempt_id: "att-2".to_string(),
+                reason: ReviewAttemptInvalidationReason::EntitlementRevoked {
+                    reason: ReviewEntitlementRevocationReason::PaymentFailed,
+                },
+            }
+        );
+        assert_eq!(
+            ledger.attempts[0].status,
+            ReviewAttemptStatus::Invalidated {
+                reason: ReviewAttemptInvalidationReason::SupersededByNewAttempt,
+                invalidated_at_ms: T0 + 20,
+            }
+        );
+
+        let invalidated_on_sha = ledger.invalidate_for_target_change(SHA_2, TREE_2, T0 + 30);
+        assert_eq!(invalidated_on_sha, 0);
+        assert_eq!(
+            ledger.invalidated_reason,
+            Some(ReviewAttemptInvalidationReason::TargetShaChanged)
+        );
+
+        let err = ledger
+            .queue_slot_attempt(&QueueSlotAttemptInput {
+                slot_id: "slot-a",
+                attempt_id: "att-3",
+                candidate: &cand_a,
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_a),
+                now_ms: T0 + 40,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .expect_err("requeue on invalidated round must fail");
+        assert_eq!(err.code, ReviewLedgerErrorCode::RoundInvalidated);
+
+        let stale_eval = ledger.evaluate_round_retention_and_quorum(&RoundRetentionEvalInput {
+            current_target_sha: SHA_1,
+            current_target_tree_hash: TREE_1,
+            current_owner_id: "owner-1",
+            floor: ReviewFloor::Single,
+            min_approvals: 1,
+            snapshots: core::slice::from_ref(&snap_a),
+            now_ms: T0 + 50,
+            max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+        });
+        assert!(!stale_eval.target_matches);
+        assert!(!stale_eval.quorum.approved);
     }
 }

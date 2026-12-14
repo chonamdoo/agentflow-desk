@@ -834,13 +834,36 @@ fn parallel_slot_race_retains_valid_same_sha_slot_during_entitlement_fallback_an
             current_owner_id: "owner-other",
             floor: ReviewFloor::CrossProvider,
             min_approvals: 2,
-            snapshots: &[snap_a, snap_g],
+            snapshots: &[snap_a.clone(), snap_g.clone()],
             now_ms: T0 + 500,
             max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
         });
     assert!(!owner_switched_eval.quorum.approved);
     assert_eq!(
         owner_switched_eval.slots[0].status,
+        SlotRetentionStatus::DroppedEntitlementRevoked {
+            attempt_id: "a-1".to_string(),
+            reason: ReviewEntitlementRevocationReason::OwnerChanged,
+        }
+    );
+
+    let mut snap_a_transferred = snap_a;
+    snap_a_transferred.owner_id = "owner-other".to_string();
+    let mut snap_g_transferred = snap_g;
+    snap_g_transferred.owner_id = "owner-other".to_string();
+    let full_transfer_eval = ledger.evaluate_round_retention_and_quorum(&RoundRetentionEvalInput {
+        current_target_sha: SHA_1,
+        current_target_tree_hash: TREE_1,
+        current_owner_id: "owner-other",
+        floor: ReviewFloor::CrossProvider,
+        min_approvals: 2,
+        snapshots: &[snap_a_transferred, snap_g_transferred],
+        now_ms: T0 + 500,
+        max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+    });
+    assert!(!full_transfer_eval.quorum.approved);
+    assert_eq!(
+        full_transfer_eval.slots[0].status,
         SlotRetentionStatus::DroppedEntitlementRevoked {
             attempt_id: "a-1".to_string(),
             reason: ReviewEntitlementRevocationReason::OwnerChanged,
