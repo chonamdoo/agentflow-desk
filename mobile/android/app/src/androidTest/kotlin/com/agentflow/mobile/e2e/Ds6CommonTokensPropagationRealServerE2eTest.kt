@@ -87,7 +87,7 @@ class Ds6CommonTokensPropagationRealServerE2eTest {
                                 modifier = Modifier.testTag("ds6-running-badge"),
                             )
                             CardStateBadge(
-                                state = CardState.DONE,
+                                state = CardState.READY_TO_MERGE,
                                 modifier = Modifier.testTag("ds6-unrelated-done-badge"),
                             )
                         }
