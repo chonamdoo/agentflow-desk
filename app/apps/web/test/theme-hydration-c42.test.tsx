@@ -251,4 +251,78 @@ describe("Theme store hydration & race guard (#797 C42)", () => {
       vi.resetModules();
     }
   });
+
+  it("updates SidebarFooter aria-label and toggles to the opposite theme when OS scheme changes in system mode", async () => {
+    const originalMatchMedia = window.matchMedia;
+    let matches = false;
+    const listeners = new Set<(event: MediaQueryListEvent) => void>();
+
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      writable: true,
+      value: vi.fn((query: string) => ({
+        get matches() {
+          return matches;
+        },
+        media: query,
+        onchange: null,
+        addEventListener: (_event: string, listener: (event: MediaQueryListEvent) => void) => {
+          listeners.add(listener);
+        },
+        removeEventListener: (_event: string, listener: (event: MediaQueryListEvent) => void) => {
+          listeners.delete(listener);
+        },
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => true,
+      })),
+    });
+
+    try {
+      vi.resetModules();
+      const freshTheme = await import("@/stores/theme");
+      const freshI18n = await import("@/lib/i18n");
+      const { SidebarFooter } = await import("@/components/shell/sidebar/sidebar-footer");
+      const { createMockClient: makeMockClient } = await import("@/lib/api/mock");
+      const { renderWithClient: renderFresh } = await import("./utils");
+
+      freshTheme.useThemeStore.setState({ preference: "system" });
+      freshTheme.applyTheme("system", "dark");
+
+      const base = makeMockClient();
+      const updateSettingsSpy = vi.fn(base.updateSettings.bind(base));
+      const freshClient = { ...base, updateSettings: updateSettingsSpy };
+
+      renderFresh(<SidebarFooter />, freshClient, { withRouter: true });
+
+      const lightLabel = freshI18n.t("footer.lightTheme");
+      const darkLabel = freshI18n.t("footer.darkTheme");
+
+      await screen.findByRole("button", { name: lightLabel });
+      expect(screen.queryByRole("button", { name: darkLabel })).toBeNull();
+
+      await act(async () => {
+        matches = true;
+        for (const listener of listeners) {
+          listener({ matches: true } as MediaQueryListEvent);
+        }
+      });
+
+      const switchToDarkBtn = await screen.findByRole("button", { name: darkLabel });
+      expect(screen.queryByRole("button", { name: lightLabel })).toBeNull();
+
+      fireEvent.click(switchToDarkBtn);
+      await waitFor(() => {
+        expect(freshTheme.useThemeStore.getState().preference).toBe("dark");
+        expect(updateSettingsSpy).toHaveBeenCalledWith({ appearance: { theme: "dark" } });
+      });
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        writable: true,
+        value: originalMatchMedia,
+      });
+      vi.resetModules();
+    }
+  });
 });
