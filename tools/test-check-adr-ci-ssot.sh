@@ -156,7 +156,7 @@ node -e '
     [hasTarget(serverMeta, "af-desk-server", "session_role_policy_e2e", "test"), "af-desk-server::session_role_policy_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "provider_contract_n02_e2e", "test"), "af-desk-server::provider_contract_n02_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "c48_project_agents_hooks_compaction_e2e", "test"), "af-desk-server::c48_project_agents_hooks_compaction_e2e test"],
-  "lsp_manager_ls1_e2e"
+    [hasTarget(serverMeta, "af-desk-server", "lsp_manager_ls1_e2e", "test"), "af-desk-server::lsp_manager_ls1_e2e test"],
     [hasPkg(serverMeta, "af-policy"), "server-rs package af-policy"],
     [hasPkg(serverMeta, "af-protocol"), "server-rs package af-protocol"],
     [hasPkg(serverMeta, "af-tamper-verdict"), "server-rs package af-tamper-verdict"],
