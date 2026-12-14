@@ -195,11 +195,7 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
   });
 
   const refreshAll = async () => {
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ["mcp-marketplace", "catalog"] }),
-      queryClient.invalidateQueries({ queryKey: ["mcp-marketplace", "installs"] }),
-      queryClient.invalidateQueries({ queryKey: ["unified-connectors"] }),
-    ]);
+    await Promise.all([catalogQuery.refetch(), installsQuery.refetch(), connectorsQuery.refetch()]);
   };
 
   const toggleMutation = useMutation({
@@ -379,13 +375,20 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
 
       {actionError || catalogQuery.error || installsQuery.error ? (
         <div
-          className="rounded-lg border border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3 py-2 text-xs text-[var(--failed)]"
+          className="flex flex-col gap-[var(--s1_5u)] rounded-lg border border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--failed)]"
           data-testid="mcp-marketplace-error"
         >
-          {actionError ??
-            catalogQuery.error?.message ??
-            installsQuery.error?.message ??
-            "오류가 발생했습니다."}
+          {actionError ? <div data-testid="mcp-marketplace-action-error">{actionError}</div> : null}
+          {catalogQuery.error ? (
+            <div data-testid="mcp-marketplace-catalog-error">
+              카탈로그 조회 오류: {catalogQuery.error.message}
+            </div>
+          ) : null}
+          {installsQuery.error ? (
+            <div data-testid="mcp-marketplace-installs-error">
+              설치 목록 조회 오류: {installsQuery.error.message}
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -409,7 +412,7 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
                 <div
                   key={install.installId}
                   data-testid={`mcp-installed-row-${install.installId}`}
-                  className="well flex flex-wrap items-center justify-between gap-3 p-3"
+                  className="well flex flex-col gap-[var(--s3u)] p-[var(--s3u)] sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -469,7 +472,7 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
                       </div>
                     ) : null}
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-[var(--s1_5u)] sm:shrink-0">
                     <Button
                       type="button"
                       size="xs"

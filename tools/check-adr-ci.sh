@@ -176,6 +176,8 @@ SERVER_TEST_TARGETS=(
   "routine_boundaries_n03_e2e"
   "c53_swarm_parallel_retry_e2e"
   "review_quota_db_adapter"
+  "project_materials_e2e"
+  "review_entitlement_race"
 )
 
 SERVER_LIB_TEST_FILTERS=(
