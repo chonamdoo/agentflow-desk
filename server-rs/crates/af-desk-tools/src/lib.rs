@@ -2,6 +2,7 @@
 
 pub mod completion_report;
 pub mod contract_parity_gate;
+pub mod design_tokens;
 pub mod eval_golden;
 pub mod feature_map;
 pub mod feature_map_ledger;
