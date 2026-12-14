@@ -1198,8 +1198,11 @@ mod tests {
         for (cand_model, ov_model) in [
             ("claude-opus-5-5", "claude-opus-5-5-202612"),
             ("claude-opus-5-5-202612", "claude-opus-5-5"),
+            ("claude-opus-5-5", "CLAUDE-OPUS-5-5-202612"),
+            ("claude-opus-5-5-202612", "CLAUDE-OPUS-5-5"),
         ] {
             let policy = ReviewPolicy {
+                revision: Some("rev-alias-override".to_string()),
                 parallel: false,
                 max_rounds: 2,
                 slots: vec![ReviewSlot {
@@ -1234,7 +1237,9 @@ mod tests {
                     access: None,
                     billing_mode: None,
                     telemetry: None,
-                    signal: Some(ReviewCandidateRuntimeSignal::RateLimited429),
+                    signal: Some(ReviewCandidateRuntimeSignal::RateLimited429 {
+                        retry_after_ms: None,
+                    }),
                     resolved_model: None,
                 }],
                 db_windows: &[],
@@ -1255,7 +1260,82 @@ mod tests {
             );
         }
 
+        let reset_ms = now_ms + 3_600_000;
+        for (cand_model, db_window_id) in [
+            ("claude-opus-5-5", "model:claude-opus-5-5-202612"),
+            ("claude-opus-5-5-202612", "model:claude-opus-5-5"),
+        ] {
+            let policy = ReviewPolicy {
+                revision: Some("rev-alias-db-window".to_string()),
+                parallel: false,
+                max_rounds: 2,
+                slots: vec![ReviewSlot {
+                    id: "slot-a".to_string(),
+                    primary: ReviewCandidate {
+                        provider: "claude".to_string(),
+                        account_id: "acc-c1".to_string(),
+                        model: Some(cand_model.to_string()),
+                        effort: Some("high".to_string()),
+                    },
+                    backups: vec![ReviewCandidate {
+                        provider: "claude".to_string(),
+                        account_id: "acc-c2".to_string(),
+                        model: Some("claude-opus-5-5".to_string()),
+                        effort: Some("high".to_string()),
+                    }],
+                }],
+            };
+
+            let db_window = RateLimitWindowRecord {
+                account_id: "acc-c1".to_string(),
+                account_label: Some("Claude 1".to_string()),
+                provider: "claude".to_string(),
+                window_id: db_window_id.to_string(),
+                label: "Model scoped".to_string(),
+                status: "limited".to_string(),
+                used_percent: Some(100.0),
+                used_percent_at: Some(iso(now_ms - 1_000)),
+                resets_at: Some(iso(reset_ms)),
+                observed_at: iso(now_ms - 1_000),
+                stale: false,
+                session_id: None,
+            };
+
+            let sel = select_review_slot_candidate_from_db(&DbReviewSlotSelectionInput {
+                policy: &policy,
+                slot_id: "slot-a",
+                floor: ReviewFloor::Single,
+                min_approvals: 1,
+                catalog: &catalog,
+                accounts: &accounts,
+                unit_hints: &default_unit_hints(),
+                live_overrides: &[],
+                db_windows: &[db_window],
+                attempted_candidates: &[],
+                other_slot_assignments: &[],
+                trigger: ReviewFallbackTrigger::Initial,
+                now_ms,
+                max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+            })
+            .expect("select with db model alias window");
+
+            assert_eq!(
+                sel.decision,
+                SlotReviewerDecision::UseBackup {
+                    backup_index: 0,
+                    candidate: ReviewCandidate {
+                        provider: "claude".to_string(),
+                        account_id: "acc-c2".to_string(),
+                        model: Some("claude-opus-5-5".to_string()),
+                        effort: Some("high".to_string()),
+                    },
+                },
+                "db window {db_window_id} must match candidate {cand_model}"
+            );
+        }
+
         let policy_resolved = ReviewPolicy {
+            revision: Some("rev-alias-contrast".to_string()),
             parallel: false,
             max_rounds: 2,
             slots: vec![ReviewSlot {
@@ -1291,7 +1371,9 @@ mod tests {
                     access: None,
                     billing_mode: None,
                     telemetry: None,
-                    signal: Some(ReviewCandidateRuntimeSignal::RateLimited429),
+                    signal: Some(ReviewCandidateRuntimeSignal::RateLimited429 {
+                        retry_after_ms: None,
+                    }),
                     resolved_model: None,
                 },
                 ReviewCandidateLiveOverride {
@@ -1301,7 +1383,9 @@ mod tests {
                     access: None,
                     billing_mode: None,
                     telemetry: None,
-                    signal: Some(ReviewCandidateRuntimeSignal::RateLimited429),
+                    signal: Some(ReviewCandidateRuntimeSignal::RateLimited429 {
+                        retry_after_ms: None,
+                    }),
                     resolved_model: None,
                 },
             ],
@@ -1316,12 +1400,14 @@ mod tests {
 
         assert_eq!(
             sel_contrast.decision,
-            SlotReviewerDecision::UsePrimary(ReviewCandidate {
-                provider: "claude".to_string(),
-                account_id: "acc-c1".to_string(),
-                model: Some("claude-opus-5-5-202612".to_string()),
-                effort: Some("high".to_string()),
-            })
+            SlotReviewerDecision::UsePrimary {
+                candidate: ReviewCandidate {
+                    provider: "claude".to_string(),
+                    account_id: "acc-c1".to_string(),
+                    model: Some("claude-opus-5-5-202612".to_string()),
+                    effort: Some("high".to_string()),
+                },
+            }
         );
     }
 }

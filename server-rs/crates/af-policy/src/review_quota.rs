@@ -2847,11 +2847,20 @@ mod tests {
             status: ReviewQuotaWindowStatus::Exhausted,
             resets_at_ms: Some(T0 + FIVE_H_MS),
             resets_at_raw: None,
+            resets_at_invalid: false,
             observed_at_ms: Some(T0 - 1_000),
             stale: false,
         };
         let exhausted_scoped_id = ReviewQuotaWindow {
             model_scope: Some("claude-opus-5-5".to_string()),
+            ..exhausted_scoped_resolved.clone()
+        };
+        let exhausted_scoped_resolved_upper = ReviewQuotaWindow {
+            model_scope: Some("CLAUDE-OPUS-5-5-202612".to_string()),
+            ..exhausted_scoped_resolved.clone()
+        };
+        let exhausted_scoped_id_upper = ReviewQuotaWindow {
+            model_scope: Some("CLAUDE-OPUS-5-5".to_string()),
             ..exhausted_scoped_resolved.clone()
         };
         let exhausted_other_model = ReviewQuotaWindow {
@@ -2863,6 +2872,25 @@ mod tests {
             account_id: "acc-c2".to_string(),
             ..exhausted_scoped_id.clone()
         };
+
+        assert!(catalog_models_equivalent(
+            &catalog,
+            "claude",
+            "CLAUDE-OPUS-5-5",
+            "claude-opus-5-5-202612"
+        ));
+        assert!(catalog_models_equivalent(
+            &catalog,
+            "claude",
+            "CLAUDE-OPUS-5-5-202612",
+            "claude-opus-5-5"
+        ));
+        assert!(!catalog_models_equivalent(
+            &catalog,
+            "claude",
+            "claude-opus-5-5-202612",
+            "claude-sonnet-4-6"
+        ));
 
         let probes_base = vec![
             active_sub_probe("claude", "acc-c1"),
@@ -2879,6 +2907,16 @@ mod tests {
                 "reverse_resolved_to_id",
                 &cand_by_resolved,
                 &exhausted_scoped_id,
+            ),
+            (
+                "forward_id_to_resolved_case_insensitive",
+                &cand_by_id,
+                &exhausted_scoped_resolved_upper,
+            ),
+            (
+                "reverse_resolved_to_id_case_insensitive",
+                &cand_by_resolved,
+                &exhausted_scoped_id_upper,
             ),
         ] {
             let slot = ReviewSlot {
@@ -2909,9 +2947,12 @@ mod tests {
                 "{label} must honor exhausted alias scope and fail over"
             );
             assert_eq!(
-                sel.primary_evaluation.status,
-                CandidateQuotaStatus::Exhausted,
-                "{label} primary must be Exhausted"
+                sel.primary_evaluation
+                    .as_ref()
+                    .expect("primary evaluation")
+                    .availability,
+                CandidateAvailability::BlockedConfirmedExhausted,
+                "{label} primary must be BlockedConfirmedExhausted"
             );
         }
 
@@ -2920,16 +2961,40 @@ mod tests {
         let eval_preset = evaluate_candidate_with_catalog(
             &cand_by_resolved,
             &catalog,
+            &[probe_with_preset_resolved.clone()],
+            &[exhausted_scoped_id.clone()],
+            T0,
+            DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+        );
+        assert_eq!(
+            eval_preset.availability,
+            CandidateAvailability::BlockedConfirmedExhausted
+        );
+
+        let cand_without_model = ReviewCandidate {
+            provider: "claude".to_string(),
+            account_id: "acc-c1".to_string(),
+            model: None,
+            effort: Some("high".to_string()),
+        };
+        let eval_preset_none_model = evaluate_candidate_with_catalog(
+            &cand_without_model,
+            &catalog,
             &[probe_with_preset_resolved],
             &[exhausted_scoped_id.clone()],
             T0,
             DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
         );
-        assert_eq!(eval_preset.status, CandidateQuotaStatus::Exhausted);
+        assert_eq!(
+            eval_preset_none_model.availability,
+            CandidateAvailability::BlockedConfirmedExhausted
+        );
 
         let mut probe_forward_alias = active_sub_probe("claude", "acc-c1");
-        probe_forward_alias.model = Some("claude-opus-5-5-202612".to_string());
-        probe_forward_alias.signal = ReviewCandidateRuntimeSignal::RateLimited429;
+        probe_forward_alias.model = Some("CLAUDE-OPUS-5-5-202612".to_string());
+        probe_forward_alias.signal = ReviewCandidateRuntimeSignal::RateLimited429 {
+            retry_after_ms: None,
+        };
         let eval_probe_fwd = evaluate_candidate_with_catalog(
             &cand_by_id,
             &catalog,
@@ -2939,13 +3004,15 @@ mod tests {
             DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
         );
         assert_eq!(
-            eval_probe_fwd.status,
-            CandidateQuotaStatus::Hold(ReviewQuotaHoldReason::RateLimited429)
+            eval_probe_fwd.availability,
+            CandidateAvailability::Held(ReviewQuotaHoldReason::RateLimited429)
         );
 
         let mut probe_reverse_alias = active_sub_probe("claude", "acc-c1");
-        probe_reverse_alias.model = Some("claude-opus-5-5".to_string());
-        probe_reverse_alias.signal = ReviewCandidateRuntimeSignal::RateLimited429;
+        probe_reverse_alias.model = Some("CLAUDE-OPUS-5-5".to_string());
+        probe_reverse_alias.signal = ReviewCandidateRuntimeSignal::RateLimited429 {
+            retry_after_ms: None,
+        };
         let eval_probe_rev = evaluate_candidate_with_catalog(
             &cand_by_resolved,
             &catalog,
@@ -2955,8 +3022,8 @@ mod tests {
             DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
         );
         assert_eq!(
-            eval_probe_rev.status,
-            CandidateQuotaStatus::Hold(ReviewQuotaHoldReason::RateLimited429)
+            eval_probe_rev.availability,
+            CandidateAvailability::Held(ReviewQuotaHoldReason::RateLimited429)
         );
 
         let eval_other_model = evaluate_candidate_with_catalog(
@@ -2967,7 +3034,10 @@ mod tests {
             T0,
             DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
         );
-        assert_eq!(eval_other_model.status, CandidateQuotaStatus::Available);
+        assert_eq!(
+            eval_other_model.availability,
+            CandidateAvailability::Available
+        );
 
         let eval_other_account = evaluate_candidate_with_catalog(
             &cand_by_resolved,
@@ -2977,6 +3047,9 @@ mod tests {
             T0,
             DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
         );
-        assert_eq!(eval_other_account.status, CandidateQuotaStatus::Available);
+        assert_eq!(
+            eval_other_account.availability,
+            CandidateAvailability::Available
+        );
     }
 }
