@@ -75,17 +75,20 @@ import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -323,6 +326,81 @@ class GenUiFormSubmissionFlowTest {
         vm.attach(botA)
         runCurrent()
         assertEquals(FormSubmitState.Accepted("apr-a"), vm.formStates.value[sharedBlock.id])
+    }
+
+    @Test
+    fun resetConnectionClearsPerBotCacheAndBlocksLateInFlightResponseAcrossHostRoundTrip() = runTest(mainDispatcher) {
+        val staleGateA = CompletableDeferred<Result<GenUiSubmission>>()
+        val calls = AtomicInteger(0)
+        val genUi = object : GenUiRepository {
+            override suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission> {
+                val n = calls.incrementAndGet()
+                return when (n) {
+                    1 -> Result.success(GenUiSubmission(blockId, "apr-host-a", "apr:apr-host-a", "write_external"))
+                    2 -> Result.success(GenUiSubmission(blockId, "apr-host-b", "apr:apr-host-b", "write_external"))
+                    3 -> withContext(NonCancellable) { staleGateA.await() }
+                    4 -> Result.success(GenUiSubmission(blockId, "apr-other", "apr:apr-other", "write_external"))
+                    else -> Result.success(GenUiSubmission(blockId, "apr-fresh-a", "apr:apr-fresh-a", "write_external"))
+                }
+            }
+        }
+        val vm = makeBotLiveViewModel(genUi)
+        val receivedApprovals = mutableListOf<String>()
+        val collectJob = launch { vm.submittedApprovals.collect { receivedApprovals += it } }
+        val botSameId = sampleBot(botId = "bot-same", displayName = "Shared Bot")
+        val blockSameId = formBlock("blk-same")
+        val otherBlock = formBlock("blk-other")
+
+        vm.attach(botSameId)
+        runCurrent()
+        vm.submitForm(botSameId.botId, blockSameId, mapOf("target" to "host-a"))
+        runCurrent()
+        assertEquals(FormSubmitState.Accepted("apr-host-a"), vm.formStates.value[blockSameId.id])
+        assertEquals(listOf("apr-host-a"), receivedApprovals)
+
+        vm.resetConnection()
+        runCurrent()
+        assertTrue(vm.formStates.value.isEmpty())
+
+        vm.attach(botSameId)
+        runCurrent()
+        assertTrue(vm.formStates.value.isEmpty())
+        vm.submitForm(botSameId.botId, blockSameId, mapOf("target" to "host-b"))
+        runCurrent()
+        assertEquals(FormSubmitState.Accepted("apr-host-b"), vm.formStates.value[blockSameId.id])
+        assertEquals(listOf("apr-host-a", "apr-host-b"), receivedApprovals)
+
+        vm.resetConnection()
+        runCurrent()
+        vm.attach(botSameId)
+        runCurrent()
+        vm.submitForm(botSameId.botId, blockSameId, mapOf("target" to "host-a-inflight"))
+        runCurrent()
+        assertEquals(FormSubmitState.Submitting, vm.formStates.value[blockSameId.id])
+
+        vm.resetConnection()
+        runCurrent()
+        vm.attach(botSameId)
+        runCurrent()
+        vm.resetConnection()
+        runCurrent()
+        vm.attach(botSameId)
+        runCurrent()
+
+        vm.submitForm(botSameId.botId, otherBlock, mapOf("target" to "other"))
+        runCurrent()
+        assertEquals(FormSubmitState.Accepted("apr-other"), vm.formStates.value[otherBlock.id])
+
+        staleGateA.complete(Result.success(GenUiSubmission(blockSameId.blockId, "apr-stale-aba", "apr:apr-stale-aba", "write_external")))
+        runCurrent()
+        assertEquals(null, vm.formStates.value[blockSameId.id])
+        assertEquals(listOf("apr-host-a", "apr-host-b", "apr-other"), receivedApprovals)
+
+        vm.submitForm(botSameId.botId, blockSameId, mapOf("target" to "host-a-fresh"))
+        runCurrent()
+        assertEquals(FormSubmitState.Accepted("apr-fresh-a"), vm.formStates.value[blockSameId.id])
+        assertEquals(listOf("apr-host-a", "apr-host-b", "apr-other", "apr-fresh-a"), receivedApprovals)
+        collectJob.cancel()
     }
 
     @Test
