@@ -151,11 +151,65 @@ async function switchProductTheme(
     .toBe(target);
 }
 
-async function measureLayoutAndLatestOverlap(page: Page, rootFontPx: number, cardTestId: string) {
+async function applyRootFont(page: Page, rootFontPx: number) {
   await page.evaluate((px) => {
     document.documentElement.style.fontSize = `${px}px`;
   }, rootFontPx);
   await page.waitForTimeout(120);
+}
+
+async function measureHitTargets(
+  page: Page,
+  cardTestId: string,
+  controlTestIds: readonly string[],
+) {
+  const results: Record<
+    string,
+    { width: number; height: number; hit: boolean; topElementTag: string | null }
+  > = {};
+  const card = page.getByTestId(cardTestId);
+  for (const tid of controlTestIds) {
+    const loc = card.getByTestId(tid).first();
+    await loc.scrollIntoViewIfNeeded();
+    await page.waitForTimeout(60);
+    results[tid] = await page.evaluate(
+      ({ cardId, targetId }) => {
+        const cardEl = document.querySelector(`[data-testid="${cardId}"]`);
+        const el = cardEl?.querySelector(`[data-testid="${targetId}"]`);
+        if (!el) return { width: 0, height: 0, hit: false, topElementTag: null };
+        const rect = el.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const stack = document.elementsFromPoint(cx, cy);
+        const top = stack[0] ?? null;
+        const latestBtn = document.querySelector('[data-testid="transcript-latest-btn"]');
+        const blockedByLatest = Boolean(latestBtn && stack.includes(latestBtn));
+        const hit =
+          !blockedByLatest &&
+          rect.width > 0 &&
+          rect.height > 0 &&
+          Boolean(top && (el === top || el.contains(top) || top.contains(el)));
+        return {
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+          hit,
+          topElementTag: top ? top.tagName.toLowerCase() : null,
+        };
+      },
+      { cardId: cardTestId, targetId: tid },
+    );
+  }
+  return results;
+}
+
+async function measureLatestVisibleAndSettled(
+  page: Page,
+  rootFontPx: number,
+  cardTestId: string,
+  controlTestIds: readonly string[],
+  screenshotPath?: string,
+) {
+  await applyRootFont(page, rootFontPx);
 
   await page.evaluate(() => {
     const scroller = document.querySelector('[data-testid="transcript-scroll"]');
@@ -165,14 +219,23 @@ async function measureLayoutAndLatestOverlap(page: Page, rootFontPx: number, car
       scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
     }
   });
-  await page.waitForTimeout(120);
+  await page.waitForTimeout(140);
 
-  return page.evaluate((tid) => {
+  const latestVisibleState = await page.evaluate((tid) => {
     const latestBtn = document.querySelector('[data-testid="transcript-latest-btn"]');
     const scroller = document.querySelector('[data-testid="transcript-scroll"]');
     const card = document.querySelector(`[data-testid="${tid}"]`);
     const latestRect = latestBtn ? latestBtn.getBoundingClientRect() : null;
     const scrollerRect = scroller ? scroller.getBoundingClientRect() : null;
+    const cardRect = card ? card.getBoundingClientRect() : null;
+    const cardVisibleHeight =
+      cardRect && scrollerRect
+        ? Math.max(
+            0,
+            Math.min(cardRect.bottom, scrollerRect.bottom) -
+              Math.max(cardRect.top, scrollerRect.top),
+          )
+        : 0;
     const intersects = (a: DOMRect, b: DOMRect) =>
       a.width > 0 &&
       a.height > 0 &&
@@ -200,6 +263,15 @@ async function measureLayoutAndLatestOverlap(page: Page, rootFontPx: number, car
         .map((el) => el.getAttribute("data-testid") || el.tagName.toLowerCase());
     }
 
+    let latestHitSelf = false;
+    if (latestBtn && latestRect && latestRect.width > 0 && latestRect.height > 0) {
+      const topEl = document.elementFromPoint(
+        latestRect.left + latestRect.width / 2,
+        latestRect.top + latestRect.height / 2,
+      );
+      latestHitSelf = Boolean(topEl && (topEl === latestBtn || latestBtn.contains(topEl)));
+    }
+
     const latestOverlapsScroller =
       latestRect && scrollerRect ? latestRect.top < scrollerRect.bottom - 0.5 : false;
 
@@ -209,13 +281,51 @@ async function measureLayoutAndLatestOverlap(page: Page, rootFontPx: number, car
       isDark: document.documentElement.classList.contains("dark"),
       overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
       bodyBg: getComputedStyle(document.body).backgroundColor,
+      cardPresent: Boolean(card),
+      cardVisibleHeight: Math.round(cardVisibleHeight),
       latestVisible: Boolean(latestRect && latestRect.height > 0),
+      latestLabel: latestBtn?.textContent?.trim() ?? "",
+      latestHitSelf,
       latestTop: latestRect ? Math.round(latestRect.top) : null,
       scrollerBottom: scrollerRect ? Math.round(scrollerRect.bottom) : null,
       latestOverlapsScroller,
       latestOverlapsCardTargets: overlappingSelectors.length,
     };
   }, cardTestId);
+
+  if (screenshotPath) {
+    await page.screenshot({ path: screenshotPath });
+  }
+
+  const latestBtnLoc = page.getByTestId("transcript-latest-btn");
+  await expect(latestBtnLoc).toBeVisible();
+  await latestBtnLoc.click();
+  await page.waitForTimeout(160);
+
+  const bottomSettledState = await page.evaluate((tid) => {
+    const latestBtn = document.querySelector('[data-testid="transcript-latest-btn"]');
+    const scroller = document.querySelector('[data-testid="transcript-scroll"]');
+    const card = document.querySelector(`[data-testid="${tid}"]`);
+    const scrollerRect = scroller ? scroller.getBoundingClientRect() : null;
+    const cardRect = card ? card.getBoundingClientRect() : null;
+    const cardVisibleHeight =
+      cardRect && scrollerRect
+        ? Math.max(
+            0,
+            Math.min(cardRect.bottom, scrollerRect.bottom) -
+              Math.max(cardRect.top, scrollerRect.top),
+          )
+        : 0;
+    return {
+      latestVisible: Boolean(latestBtn),
+      cardPresent: Boolean(card),
+      cardVisibleHeight: Math.round(cardVisibleHeight),
+      overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+    };
+  }, cardTestId);
+
+  const hitTargets = await measureHitTargets(page, cardTestId, controlTestIds);
+  return { latestVisibleState, bottomSettledState, hitTargets };
 }
 
 test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB insert), Edit blocked (actionHash != version) + 320px real touch toggle/revision/deny, Bash approve 1x execution, non-overlapping Latest bar", async ({
@@ -449,6 +559,8 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
     const narrowEditCard = narrowPage.getByTestId(editCardTestId);
     await expect(narrowEditCard).toBeVisible({ timeout: 20_000 });
     expect(await narrowEditCard.getAttribute("data-approval-id")).toBe(editRec.approvalId);
+
+    await applyRootFont(narrowPage, 24);
     await expect(narrowEditCard.getByTestId("approval-provenance-meta")).toBeVisible();
     await expect(narrowEditCard.getByTestId("approval-scope-mismatch-notice")).toBeVisible();
     await expect(narrowEditCard.getByTestId("approval-blocked-reason")).toBeVisible();
@@ -476,33 +588,71 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
     expect(editStillPendingAfterRevision?.status).toBe("pending");
     expect(existsSync(join(markerDir, `${supTag}_edit.marker`))).toBe(false);
 
-    const narrow320Dark = await measureLayoutAndLatestOverlap(narrowPage, 24, editCardTestId);
-    expect(narrow320Dark.isDark).toBe(true);
-    expect(narrow320Dark.overflowX).toBe(0);
-    expect(narrow320Dark.latestVisible).toBe(true);
-    expect(narrow320Dark.latestOverlapsScroller).toBe(false);
-    expect(narrow320Dark.latestOverlapsCardTargets).toBe(0);
-    if (evidDir) {
-      await narrowPage.screenshot({ path: join(evidDir, "1192-narrow320-150pct-dark.png") });
+    const editControls = [
+      "approval-file-toggle-docs/approval-guide.md",
+      "approval-revision-input",
+      "approval-revision-fill-btn",
+      "approval-deny-btn",
+    ] as const;
+
+    const narrow320Dark = await measureLatestVisibleAndSettled(
+      narrowPage,
+      24,
+      editCardTestId,
+      editControls,
+      evidDir ? join(evidDir, "1192-narrow320-150pct-dark.png") : undefined,
+    );
+    expect(narrow320Dark.latestVisibleState.isDark).toBe(true);
+    expect(narrow320Dark.latestVisibleState.overflowX).toBe(0);
+    expect(narrow320Dark.latestVisibleState.cardPresent).toBe(true);
+    expect(narrow320Dark.latestVisibleState.cardVisibleHeight).toBeGreaterThanOrEqual(100);
+    expect(narrow320Dark.latestVisibleState.latestVisible).toBe(true);
+    expect(narrow320Dark.latestVisibleState.latestLabel).toBe("최신으로");
+    expect(narrow320Dark.latestVisibleState.latestHitSelf).toBe(true);
+    expect(narrow320Dark.latestVisibleState.latestOverlapsScroller).toBe(false);
+    expect(narrow320Dark.latestVisibleState.latestOverlapsCardTargets).toBe(0);
+    expect(narrow320Dark.bottomSettledState.latestVisible).toBe(false);
+    expect(narrow320Dark.bottomSettledState.cardVisibleHeight).toBeGreaterThanOrEqual(100);
+    for (const tid of editControls) {
+      expect(narrow320Dark.hitTargets[tid]?.hit).toBe(true);
     }
 
     await switchProductTheme(widePage, server.url, authHeaders, "light");
     await narrowPage.reload({ waitUntil: "domcontentloaded" });
     await assertUnlocked(narrowPage);
     await expect(narrowEditCard).toBeVisible({ timeout: 20_000 });
+    await applyRootFont(narrowPage, 24);
     await expect
       .poll(() => narrowPage.evaluate(() => document.documentElement.classList.contains("dark")), {
         timeout: 10_000,
       })
       .toBe(false);
-    const narrow320Light = await measureLayoutAndLatestOverlap(narrowPage, 24, editCardTestId);
-    expect(narrow320Light.isDark).toBe(false);
-    expect(narrow320Light.overflowX).toBe(0);
-    expect(narrow320Light.latestVisible).toBe(true);
-    expect(narrow320Light.latestOverlapsScroller).toBe(false);
-    expect(narrow320Light.latestOverlapsCardTargets).toBe(0);
-    if (evidDir) {
-      await narrowPage.screenshot({ path: join(evidDir, "1192-narrow320-150pct-light.png") });
+    await narrowEditCard
+      .getByTestId("approval-file-toggle-docs/approval-guide.md")
+      .scrollIntoViewIfNeeded();
+    await narrowEditCard.getByTestId("approval-file-toggle-docs/approval-guide.md").tap();
+    await narrowEditCard
+      .getByTestId("approval-revision-input")
+      .fill("문서 범위만 먼저 반영해 주세요");
+    const narrow320Light = await measureLatestVisibleAndSettled(
+      narrowPage,
+      24,
+      editCardTestId,
+      editControls,
+      evidDir ? join(evidDir, "1192-narrow320-150pct-light.png") : undefined,
+    );
+    expect(narrow320Light.latestVisibleState.isDark).toBe(false);
+    expect(narrow320Light.latestVisibleState.overflowX).toBe(0);
+    expect(narrow320Light.latestVisibleState.cardPresent).toBe(true);
+    expect(narrow320Light.latestVisibleState.cardVisibleHeight).toBeGreaterThanOrEqual(100);
+    expect(narrow320Light.latestVisibleState.latestVisible).toBe(true);
+    expect(narrow320Light.latestVisibleState.latestLabel).toBe("최신으로");
+    expect(narrow320Light.latestVisibleState.latestHitSelf).toBe(true);
+    expect(narrow320Light.latestVisibleState.latestOverlapsScroller).toBe(false);
+    expect(narrow320Light.latestVisibleState.latestOverlapsCardTargets).toBe(0);
+    expect(narrow320Light.bottomSettledState.latestVisible).toBe(false);
+    for (const tid of editControls) {
+      expect(narrow320Light.hitTargets[tid]?.hit).toBe(true);
     }
 
     await narrowEditCard.getByTestId("approval-deny-btn").scrollIntoViewIfNeeded();
@@ -517,6 +667,9 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
     await narrowEditCard.getByTestId("approval-deny-btn").tap();
     const denyRes = await denyResPromise;
     expect(denyRes.status()).toBe(200);
+    await expect(
+      narrowPage.getByTestId(`approval-card-settled-${editRec.requestId}`),
+    ).toContainText("거절됨");
     await narrowPage.close();
 
     expect(existsSync(join(markerDir, `${supTag}_edit.marker`))).toBe(false);
@@ -551,26 +704,54 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
     expect(await wideBashCard.getAttribute("data-approval-id")).toBe(bashRec.approvalId);
     await expect(wideBashCard.getByTestId("approval-allow-once-btn")).toBeEnabled();
 
+    const bashControls = [
+      "approval-allow-once-btn",
+      "approval-deny-btn",
+      "approval-revision-input",
+    ] as const;
+
     await switchProductTheme(widePage, server.url, authHeaders, "dark");
-    const wide1280Dark = await measureLayoutAndLatestOverlap(widePage, 16, bashCardTestId);
-    expect(wide1280Dark.isDark).toBe(true);
-    expect(wide1280Dark.overflowX).toBe(0);
-    expect(wide1280Dark.latestVisible).toBe(true);
-    expect(wide1280Dark.latestOverlapsScroller).toBe(false);
-    expect(wide1280Dark.latestOverlapsCardTargets).toBe(0);
-    if (evidDir) {
-      await widePage.screenshot({ path: join(evidDir, "1192-wide1280-dark.png") });
+    const wide1280Dark = await measureLatestVisibleAndSettled(
+      widePage,
+      16,
+      bashCardTestId,
+      bashControls,
+      evidDir ? join(evidDir, "1192-wide1280-dark.png") : undefined,
+    );
+    expect(wide1280Dark.latestVisibleState.isDark).toBe(true);
+    expect(wide1280Dark.latestVisibleState.overflowX).toBe(0);
+    expect(wide1280Dark.latestVisibleState.cardPresent).toBe(true);
+    expect(wide1280Dark.latestVisibleState.cardVisibleHeight).toBeGreaterThanOrEqual(100);
+    expect(wide1280Dark.latestVisibleState.latestVisible).toBe(true);
+    expect(wide1280Dark.latestVisibleState.latestLabel).toBe("최신으로");
+    expect(wide1280Dark.latestVisibleState.latestHitSelf).toBe(true);
+    expect(wide1280Dark.latestVisibleState.latestOverlapsScroller).toBe(false);
+    expect(wide1280Dark.latestVisibleState.latestOverlapsCardTargets).toBe(0);
+    expect(wide1280Dark.bottomSettledState.latestVisible).toBe(false);
+    for (const tid of bashControls) {
+      expect(wide1280Dark.hitTargets[tid]?.hit).toBe(true);
     }
 
     await switchProductTheme(widePage, server.url, authHeaders, "light");
-    const wide1280Light = await measureLayoutAndLatestOverlap(widePage, 16, bashCardTestId);
-    expect(wide1280Light.isDark).toBe(false);
-    expect(wide1280Light.overflowX).toBe(0);
-    expect(wide1280Light.latestVisible).toBe(true);
-    expect(wide1280Light.latestOverlapsScroller).toBe(false);
-    expect(wide1280Light.latestOverlapsCardTargets).toBe(0);
-    if (evidDir) {
-      await widePage.screenshot({ path: join(evidDir, "1192-wide1280-light.png") });
+    const wide1280Light = await measureLatestVisibleAndSettled(
+      widePage,
+      16,
+      bashCardTestId,
+      bashControls,
+      evidDir ? join(evidDir, "1192-wide1280-light.png") : undefined,
+    );
+    expect(wide1280Light.latestVisibleState.isDark).toBe(false);
+    expect(wide1280Light.latestVisibleState.overflowX).toBe(0);
+    expect(wide1280Light.latestVisibleState.cardPresent).toBe(true);
+    expect(wide1280Light.latestVisibleState.cardVisibleHeight).toBeGreaterThanOrEqual(100);
+    expect(wide1280Light.latestVisibleState.latestVisible).toBe(true);
+    expect(wide1280Light.latestVisibleState.latestLabel).toBe("최신으로");
+    expect(wide1280Light.latestVisibleState.latestHitSelf).toBe(true);
+    expect(wide1280Light.latestVisibleState.latestOverlapsScroller).toBe(false);
+    expect(wide1280Light.latestVisibleState.latestOverlapsCardTargets).toBe(0);
+    expect(wide1280Light.bottomSettledState.latestVisible).toBe(false);
+    for (const tid of bashControls) {
+      expect(wide1280Light.hitTargets[tid]?.hit).toBe(true);
     }
 
     await wideBashCard.getByTestId("approval-allow-once-btn").scrollIntoViewIfNeeded();
@@ -585,6 +766,9 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
     await wideBashCard.getByTestId("approval-allow-once-btn").click();
     const approveRes = await approveResPromise;
     expect(approveRes.status()).toBe(200);
+    await expect(widePage.getByTestId(`approval-card-settled-${bashRec.requestId}`)).toContainText(
+      "1회 승인됨",
+    );
 
     const bashMarkerPath = join(markerDir, `${supTag}_bash.marker`);
     await expect.poll(() => existsSync(bashMarkerPath), { timeout: 20_000 }).toBe(true);

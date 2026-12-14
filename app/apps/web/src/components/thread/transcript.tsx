@@ -2,6 +2,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, ArrowUp, Loader2 } from "lucide-react";
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { useI18n } from "@/lib/i18n";
 import type { EarlierTurns } from "@/lib/queries";
 import type { TranscriptState } from "@/lib/transcript/reducer";
 import { buildTimeline, rowIndexOfItem, type TimelineRow } from "@/lib/transcript/timeline";
@@ -64,6 +65,7 @@ export function Transcript({
   className?: string;
   contentClassName?: string;
 }) {
+  const { t } = useI18n();
   const rows = useMemo(
     () =>
       buildTimeline(transcript, threadId).filter(
@@ -295,7 +297,7 @@ export function Transcript({
               scrollToEnd(true);
             }}
           >
-            <ArrowDown /> Latest
+            <ArrowDown /> {t("transcript.latest")}
           </Button>
         </div>
       )}

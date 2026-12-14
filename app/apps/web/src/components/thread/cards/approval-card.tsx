@@ -28,6 +28,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { snapshotKey } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useComposerStore } from "@/stores/composer";
@@ -44,12 +45,6 @@ const actionLabel: Record<ItemOf<"approval_request">["action"], string> = {
   tool: "Tool",
   plan: "Plan",
   other: "Action",
-};
-
-const decisionLabel: Record<ApprovalDecision, string> = {
-  allow_once: "Approved once",
-  allow_session: "Always allowed this session",
-  deny: "Denied",
 };
 
 const revisionDraftsByScope = new Map<string, string>();
@@ -122,6 +117,7 @@ function ActionApprovalCard({
   onDecide?: (decision: ApprovalDecision) => Promise<unknown>;
 }) {
   const client = useClient();
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   const cachedSnapshot = queryClient.getQueryData<Snapshot>(snapshotKey);
   const session = cachedSnapshot?.sessions.find((s) => s.id === sessionId);
@@ -207,7 +203,7 @@ function ActionApprovalCard({
       setConfirmOpen(false);
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
       void queryClient.invalidateQueries({ queryKey: ["session", vars.targetSessionId] });
-      toast.error("Couldn't send the decision", { description: e.message });
+      toast.error(t("approval.sendFailed"), { description: e.message });
     },
     onSettled: () => {
       inFlightRef.current = false;
@@ -265,8 +261,16 @@ function ActionApprovalCard({
         />
         <span className="min-w-0 truncate">{item.title}</span>
         <span className="ml-auto shrink-0 text-2xs">
-          {item.decision ? decisionLabel[item.decision] : "Cancelled"}
-          {item.decidedBy && item.decidedBy !== "user" ? ` by ${item.decidedBy}` : ""}
+          {item.decision === "allow_once"
+            ? t("approval.approvedOnce")
+            : item.decision === "allow_session"
+              ? t("approval.alwaysAllowedSession")
+              : item.decision === "deny"
+                ? t("approval.denied")
+                : t("approval.cancelled")}
+          {item.decidedBy && item.decidedBy !== "user"
+            ? ` ${t("approval.decidedBy", { actor: item.decidedBy })}`
+            : ""}
         </span>
       </div>
     );
@@ -285,7 +289,7 @@ function ActionApprovalCard({
       <div className="flex flex-wrap items-center gap-[var(--s2u)] border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_22%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-[var(--s3_5u)] py-[var(--s2u)]">
         <ShieldAlert className="size-4 text-[var(--needs,var(--status-waiting))]" />
         <span className="text-2xs font-semibold tracking-wider text-[var(--needs,var(--status-waiting))] uppercase">
-          Approval needed
+          {t("approval.needed")}
         </span>
         <span
           data-testid="approval-lifecycle-phase"
@@ -409,7 +413,8 @@ function ActionApprovalCard({
                 }
               }}
             >
-              <Check /> {needsConfirmDialog ? "이번 한 번 승인" : "Approve"}
+              <Check />{" "}
+              {needsConfirmDialog ? t("approval.approveOnceConfirm") : t("approval.approve")}
             </Button>
           ) : null}
           {item.options.includes("allow_session") ? (
@@ -419,7 +424,7 @@ function ActionApprovalCard({
               disabled={approveDisabled}
               onClick={() => submitDecision("allow_session")}
             >
-              Always allow this session
+              {t("approval.alwaysAllowSession")}
             </Button>
           ) : null}
           {item.options.includes("deny") ? (
@@ -431,7 +436,7 @@ function ActionApprovalCard({
               className="text-muted-foreground hover:text-status-failed"
               onClick={() => submitDecision("deny")}
             >
-              Deny
+              {t("approval.deny")}
             </Button>
           ) : null}
           {!compact && item.cwd ? (
