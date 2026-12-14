@@ -232,6 +232,32 @@ describe("persisted events", () => {
         sessionId: null,
         payload: { automationId: sampleAutomation.id, projectId: null },
       },
+      {
+        type: "schedule.updated",
+        sessionId: null,
+        payload: {
+          action: "automation_schedule_updated",
+          automationId: sampleAutomation.id,
+          projectId: "p1",
+          paused: null,
+          botId: null,
+          routineId: null,
+          runId: null,
+          estop: null,
+        },
+      },
+      {
+        type: "schedule.updated",
+        sessionId: null,
+        payload: {
+          action: "routine_updated",
+          botId: "bot-1",
+          routineId: "rt-1",
+          runId: null,
+          paused: false,
+          estop: null,
+        },
+      },
       { type: "settings.updated", sessionId: null, payload: { settings: defaultSettings() } },
       {
         type: "runner.connected",

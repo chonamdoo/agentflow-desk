@@ -393,29 +393,7 @@ impl DeskDb {
         after_seq: i64,
         limit: usize,
     ) -> Result<Vec<EventRecord>, DbError> {
-        let cap = limit.clamp(1, 2000) as i64;
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT seq, session_id, type, payload, ts FROM events
-                 WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![after_seq, cap], |row| {
-                let raw_payload: String = row.get(3)?;
-                let payload = parse_json_req(raw_payload, json!({}));
-                Ok(EventRecord {
-                    seq: row.get(0)?,
-                    session_id: row.get(1)?,
-                    event_type: row.get(2)?,
-                    payload,
-                    ts: row.get(4)?,
-                })
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
-        })
+        self.list_events_in_range(after_seq, i64::MAX, limit)
     }
 
     pub fn list_projects(&self, include_archived: bool) -> Result<Vec<ProjectRecord>, DbError> {
@@ -1119,6 +1097,69 @@ impl DeskDb {
     pub fn list_scheduled_runs(&self, limit: usize) -> Result<Vec<AutomationRunRecord>, DbError> {
         let clamped = crate::validation::clamp_page_limit(limit) as i64;
         self.query_automation_runs("ORDER BY started_at DESC LIMIT ?1", [clamped])
+    }
+
+    pub fn list_scheduled_runs_filtered(
+        &self,
+        project_id: Option<&str>,
+        automation_id: Option<&str>,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AutomationRunRecord>, DbError> {
+        let clamped = crate::validation::clamp_page_limit(limit) as i64;
+        self.with_conn(|conn| {
+            let mut clauses = Vec::new();
+            let mut args: Vec<SqlValue> = Vec::new();
+            if let Some(pid) = project_id {
+                args.push(SqlValue::Text(pid.to_string()));
+                clauses.push(format!("project_id = ?{}", args.len()));
+            }
+            if let Some(aid) = automation_id {
+                args.push(SqlValue::Text(aid.to_string()));
+                clauses.push(format!("automation_id = ?{}", args.len()));
+            }
+            if let Some(st) = status {
+                args.push(SqlValue::Text(st.to_string()));
+                clauses.push(format!("status = ?{}", args.len()));
+            }
+            args.push(SqlValue::Integer(clamped));
+            let limit_param = args.len();
+            let where_sql = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", clauses.join(" AND "))
+            };
+            let sql = format!(
+                "SELECT id, automation_id, project_id, status, triggered_by, started_by, purpose, work_key, scope, progress, skip_reason, session_id, issue_number, started_at, finished_at, error
+                 FROM automation_runs{where_sql} ORDER BY started_at DESC LIMIT ?{limit_param}"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(args), |r| {
+                Ok(AutomationRunRecord {
+                    id: r.get(0)?,
+                    automation_id: r.get(1)?,
+                    project_id: r.get(2)?,
+                    status: r.get(3)?,
+                    triggered_by: r.get(4)?,
+                    started_by: parse_started_by(r.get(5)?),
+                    purpose: r.get(6)?,
+                    work_key: r.get(7)?,
+                    scope: parse_json_req(r.get(8)?, json!({})),
+                    progress: parse_json_opt(r.get(9)?),
+                    skip_reason: r.get(10)?,
+                    session_id: r.get(11)?,
+                    issue_number: r.get(12)?,
+                    started_at: r.get(13)?,
+                    finished_at: r.get(14)?,
+                    error: parse_json_opt(r.get(15)?),
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
     }
 
     pub(crate) fn query_automation_runs(

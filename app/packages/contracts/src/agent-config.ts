@@ -233,7 +233,7 @@ export const McpServerSpec = z.discriminatedUnion("type", [
 export type McpServerSpec = z.infer<typeof McpServerSpec>;
 
 /** One configured MCP server. `codeden` entries are CodeDen's own server (read-only). */
-export const McpServerEntry = z.object({
+const McpServerEntryBase = z.object({
   provider: z.enum(["claude", "codex", "codeden"]),
   scope: McpConfigScope,
   name: z.string(),
@@ -243,9 +243,12 @@ export const McpServerEntry = z.object({
   /** Project the entry belongs to (`local` and `project` scopes). */
   projectId: Id.nullable(),
 });
+
+export const McpServerEntry = McpServerEntryBase.extend({
+  provider: z.union([McpServerEntryBase.shape.provider, z.literal("agy")]),
+});
 export type McpServerEntry = z.infer<typeof McpServerEntry>;
 
-/** `GET /api/agent-config/mcp?projectId=`. */
 export const McpServerListResponse = z.object({ servers: z.array(McpServerEntry) });
 export type McpServerListResponse = z.infer<typeof McpServerListResponse>;
 

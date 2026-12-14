@@ -304,7 +304,7 @@ export function AssistantMessage({
         />
       )}
       {!streaming && (item.text || (formatted && timestamp)) && (
-        <div className="absolute -bottom-5 left-0 flex items-center gap-2.5 text-3xs text-muted-foreground">
+        <div className="absolute -bottom-5 left-0 flex items-center gap-2.5 text-3xs text-muted-foreground pointer-coarse:static pointer-coarse:mt-[var(--s1u)]">
           {formatted && timestamp && (
             <time
               dateTime={timestamp}
@@ -318,7 +318,7 @@ export function AssistantMessage({
           {item.text && (
             <button
               type="button"
-              className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 hover:text-foreground touch:opacity-100"
+              className="flex items-center justify-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 hover:text-foreground touch:opacity-100 pointer-coarse:px-[var(--s2u)]"
               onClick={() => void copyWithFeedback(item.text, "Copied message")}
             >
               <Copy className="size-3" /> Copy

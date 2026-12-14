@@ -184,6 +184,7 @@ impl CodexPermissionPlan {
 pub struct CodexAdapter;
 
 impl ProviderAdapter for CodexAdapter {
+    const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: "codex",
         aliases: &[],
@@ -1415,7 +1416,7 @@ pub(crate) async fn initialize_codex_metadata(
         let response = read_json_line_matching(lines, |v| v["id"] == 42).await?;
         let a = &response["result"]["account"];
         if a["type"] != "chatgpt"
-            || !non_empty_str(a.get("planType")).is_some_and(|p| !matches!(p, "free" | "unknown"))
+            || non_empty_str(a.get("planType")).is_none_or(|p| matches!(p, "free" | "unknown"))
         {
             return Err("No active ChatGPT subscription login".to_owned());
         }

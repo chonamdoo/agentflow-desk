@@ -1879,6 +1879,9 @@ pub(crate) fn extract_claude_or_agy_tool_events(val: &Value, out: &mut Vec<Value
                 extract_tool_entry_from_object(val, out);
             }
             for list_key in ["tool_calls", "toolCalls", "tools", "tool_uses", "toolUses"] {
+                if list_key == "tools" && (val["type"] == "system" || val["subtype"] == "init") {
+                    continue;
+                }
                 if let Some(Value::Array(entries)) = map.get(list_key) {
                     for entry in entries {
                         if let Some(name) = entry.as_str() {
@@ -13510,6 +13513,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
     #[test]
     fn parse_cli_output_extracts_claude_codex_and_agy_tool_events_safely() {
         let claude_ndjson = concat!(
+            r#"{"type":"system","subtype":"init","tools":["mcp__af_skills__skills_get",{"name":"uninvoked"}]}"#,
+            "\n",
             r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"WebSearch","input":{"query":"AI coding tools"}},{"type":"tool_use","name":"Skill","input":{"skill":"bug-reproduction","args":"login"}}]},"session_id":"c-1"}"#,
             "\n",
             r#"{"type":"result","result":"done","session_id":"c-1"}"#

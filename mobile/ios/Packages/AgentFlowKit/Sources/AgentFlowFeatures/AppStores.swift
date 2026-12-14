@@ -22,6 +22,11 @@ public typealias HostModeStore = MviStore<HostModeState, HostModeIntent, HostMod
 public typealias QaStore = MviStore<QaState, QaIntent, QaEffect>
 public typealias HealthStudioStore = MviStore<HealthStudioState, HealthStudioIntent, HealthStudioEffect>
 public typealias RoomDetailStore = MviStore<RoomDetailState, RoomDetailIntent, RoomDetailEffect>
+
+@MainActor
+private final class RoomConnectionEpoch {
+    var current = 0
+}
 public typealias ProjectSessionStore = MviStore<ProjectSessionState, ProjectSessionIntent, ProjectSessionEffect>
 public typealias AccountFailoverStore = MviStore<AccountFailoverState, AccountFailoverIntent, AccountFailoverEffect>
 
@@ -31,6 +36,12 @@ public final class AppStores {
     public let inbox: InboxStore
     public let bots: BotsStore
     public let roomDetail: RoomDetailStore
+    private let roomConnection = RoomConnectionEpoch()
+
+    func resetRoomConnection() {
+        roomConnection.current += 1
+        roomDetail.send(.resetForConnectionChange)
+    }
     public let projects: ProjectsStore
     public let projectSession: ProjectSessionStore
     public let connection: ConnectionStore
@@ -44,6 +55,8 @@ public final class AppStores {
     public let qa: QaStore
     public let healthStudio: HealthStudioStore
     public let accountFailover: AccountFailoverStore
+    public let appUpdates: AppUpdateStore
+    public let networkReachability: NetworkReachabilityObserver
 
     public var onQaPushNavigation: ((QaPushNotificationPayload) -> Void)?
 
@@ -55,6 +68,9 @@ public final class AppStores {
     private let evidenceRepo: any EvidenceRepository
     private let pushRepo: any PushRegistrationRepository
     private let qaRepo: any QaRepository
+    private var lastConnectionProfileId: String?
+    private var lastConnectionEnvironmentId: String?
+    private var lastConnectionRequiresRepair = false
     #if canImport(UserNotifications)
     private var alertDelegate: ForegroundAlertDelegate?
     #endif
@@ -116,6 +132,7 @@ public final class AppStores {
 
     public init() {
         let container = Container.shared
+        let selfRoomConnection = roomConnection
         let projectRepo = container.projectRepository()
         let inboxRepo = container.inboxRepository()
         let botRepo = container.botRepository()
@@ -143,6 +160,8 @@ public final class AppStores {
         self.evidenceRepo = evidenceRepo
         self.pushRepo = pushRepo
         self.qaRepo = qaRepo
+        self.appUpdates = AppUpdateStoreFactory.make()
+        self.networkReachability = NetworkReachabilityObserver()
         let readStore = ReadNotificationStore()
         let qaAnchorStore = QaResumeAnchorStore()
         let approvalAlerts = ApprovalAlertService()
@@ -213,6 +232,8 @@ public final class AppStores {
                 case .fetchBots:
                     do {
                         dispatch(.loaded(try await botRepo.fetchBots()))
+                    } catch DomainError.noActiveProfile {
+                        dispatch(.resetForConnectionChange)
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(error.localizedDescription))
@@ -427,26 +448,77 @@ public final class AppStores {
         }
 
         let botsStore = self.bots
+        let roomRepo = container.liveRepository()
+        var deliveryChanges: [String: Int] = [:]
         self.roomDetail = RoomDetailStore(initialState: RoomDetailState(), reducer: RoomDetailReducer()) { effect, dispatch in
+            let connection = selfRoomConnection.current
             Task {
+                guard connection == selfRoomConnection.current else { return }
+                @MainActor func current(_ context: RoomDeliveryContext) async -> Bool {
+                    let matches = await roomRepo.isCurrentDelivery(context)
+                    guard connection == selfRoomConnection.current else { return false }
+                    if !matches { dispatch(.deliveryInvalidated(context)) }
+                    return matches
+                }
+                @MainActor func finish(
+                    _ context: RoomDeliveryContext,
+                    request: SendRoomMessageRequestDTO? = nil,
+                    retry: PendingRoomDelivery? = nil
+                ) async {
+                    let id = context.roomId
+                    defer {
+                        if connection == selfRoomConnection.current { deliveryChanges[id, default: 0] += 1 }
+                    }
+                    do {
+                        let room = try await roomRepo.deliverRoomMessage(context, request: request, retry: retry)
+                        guard await current(context) else { return }
+                        dispatch(.messageSent(room, roomId: id))
+                        botsStore.send(.roomUpserted(room))
+                    } catch {
+                        guard await current(context) else { return }
+                        if let confirmed = error as? RoomDeliveryConfirmed {
+                            dispatch(.deliveryConfirmed(context, confirmed.room, confirmed.record))
+                            botsStore.send(.roomUpserted(confirmed.room))
+                        } else if let rejected = error as? RoomRetryRejected, let retry {
+                            dispatch(.retryRejected(context, retry, rejected.draft, message: Self.roomErrorMessage(rejected.cause)))
+                        } else if let deferred = error as? RoomDeliveryDeferred {
+                            notifyIfUnauthorized(deferred.cause)
+                            dispatch(.deliveryDeferred(context, deferred.record, message: Self.roomErrorMessage(deferred.cause)))
+                        } else {
+                            notifyIfUnauthorized(error)
+                            dispatch(Self.roomPostFailure(error, roomId: id))
+                            if retry != nil { dispatch(.refresh) }
+                        }
+                    }
+                }
                 switch effect {
                 case .fetchRoom(let roomId):
+                    let revision = deliveryChanges[roomId, default: 0]
                     do {
-                        let room = try await botRepo.fetchRoomDetail(roomId: roomId)
+                        let (room, context) = try await roomRepo.loadRoom(roomId: roomId)
                         let page = try? await botRepo.fetchRoomMessagesPage(
                             roomId: roomId,
                             beforeSeq: nil,
                             limit: RoomDetailState.defaultMessagePageSize
                         )
+                        var pending: PendingRoomDelivery?
+                        if let context { pending = try await roomRepo.pendingRoomMessage(context) }
+                        guard connection == selfRoomConnection.current else { return }
+                        guard revision == deliveryChanges[roomId, default: 0] else {
+                            dispatch(.refresh)
+                            return
+                        }
                         if let page {
                             dispatch(.loadedPage(room: room, page: page))
                             let bounded = room.withMessages(page.messages)
-                            await MainActor.run { botsStore.send(.roomUpserted(bounded)) }
+                            botsStore.send(.roomUpserted(bounded))
                         } else {
                             dispatch(.loaded(room))
-                            await MainActor.run { botsStore.send(.roomUpserted(room)) }
+                            botsStore.send(.roomUpserted(room))
                         }
+                        dispatch(.deliveryLoaded(roomId: roomId, context: context, pending: pending))
                     } catch {
+                        guard connection == selfRoomConnection.current else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(Self.errorMessage(error), roomId: roomId))
                     }
@@ -471,24 +543,35 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.olderMessagesLoadFailed(roomId: roomId, message: Self.roomErrorMessage(error), requestToken: requestToken))
                     }
-                case .postMessage(let roomId, let content, let turnSeq, let targetBotId, let attachments, let sendMode, let resume, let deepDrill, let replyTarget):
+                case .postMessage(let roomId, let content, let turnSeq, let targetBotId, let attachments, let sendMode, let resume, let deepDrill, let replyTarget, let delivery):
+                    guard let delivery, roomId == delivery.roomId else {
+                        dispatch(.sendFailed("전송 정보를 먼저 불러와 주세요.", roomId: roomId))
+                        return
+                    }
+                    let request = SendRoomMessageRequestDTO(
+                        content: content,
+                        roomSendScope: delivery.scope,
+                        turnSeq: turnSeq,
+                        toBotId: targetBotId,
+                        attachments: attachments,
+                        sendMode: sendMode?.rawValue,
+                        resume: resume ? true : nil,
+                        deepDrill: deepDrill,
+                        replyTarget: replyTarget
+                    )
+                    await finish(delivery, request: request)
+                case .retryDelivery(let context, let record):
+                    await finish(context, retry: record)
+                case .discardDelivery(let context, let record):
                     do {
-                        let room = try await botRepo.sendRoomMessage(
-                            roomId: roomId,
-                            content: content,
-                            turnSeq: turnSeq,
-                            targetBotId: targetBotId,
-                            attachments: attachments,
-                            sendMode: sendMode,
-                            resume: resume,
-                            deepDrill: deepDrill,
-                            replyTarget: replyTarget
-                        )
-                        dispatch(.messageSent(room, roomId: roomId))
-                        await MainActor.run { botsStore.send(.roomUpserted(room)) }
+                        try await roomRepo.discardRoomMessage(context, record: record)
+                        guard await current(context) else { return }
+                        deliveryChanges[context.roomId, default: 0] += 1
+                        dispatch(.deliveryDiscarded(context, record))
                     } catch {
-                        notifyIfUnauthorized(error)
-                        dispatch(Self.roomPostFailure(error, roomId: roomId))
+                        guard await current(context) else { return }
+                        dispatch(.sendFailed(Self.errorMessage(error), roomId: context.roomId))
+                        dispatch(.refresh)
                     }
                 case .postStop(let roomId):
                     do {
@@ -670,10 +753,20 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
                     }
-                case .sendPrompt(let text, let model, let sendToken):
+                case .sendPrompt(let text, let attachments, let model, let sendToken):
                     do {
-                        let receipt = try await projectRepo.sendOrchestratorPrompt(text, model: model)
-                        dispatch(.promptAccepted(sessionId: receipt.sessionId, status: receipt.status, sentText: text, sendToken: sendToken))
+                        let receipt = try await projectRepo.sendOrchestratorPrompt(text, model: model, attachments: attachments)
+                        dispatch(
+                            .promptAccepted(
+                                sessionId: receipt.sessionId,
+                                status: receipt.status,
+                                sentText: text,
+                                sendToken: sendToken,
+                                turnId: receipt.turnId,
+                                itemId: receipt.itemId,
+                                clientMessageId: receipt.clientMessageId
+                            )
+                        )
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.sendFailed(message: Self.errorMessage(error), sentText: text, sendToken: sendToken))
@@ -990,6 +1083,25 @@ public final class AppStores {
         #endif
     }
 
+    public func syncConnectionBoundary() {
+        let currentProfileId = connection.state.activeProfile?.id
+        let currentEnvironmentId = connection.state.activeProfile?.environmentId
+        let currentRequiresRepair = connection.state.requiresRepair
+        let switchedHost = currentProfileId != lastConnectionProfileId
+            || currentEnvironmentId != lastConnectionEnvironmentId
+        let repairedSession = lastConnectionRequiresRepair && !currentRequiresRepair
+        lastConnectionProfileId = currentProfileId
+        lastConnectionEnvironmentId = currentEnvironmentId
+        lastConnectionRequiresRepair = currentRequiresRepair
+        if switchedHost || repairedSession {
+            bots.send(.resetForConnectionChange)
+            orchestrator.send(.resetForConnectionChange)
+            projectSession.send(.resetForConnectionChange)
+            healthStudio.send(.resetForConnectionChange)
+            accountFailover.send(.resetForConnectionChange)
+        }
+    }
+
     public func syncSessionScope() {
         let scope = connection.state.activeProfile?.scope
         hostMode.send(.updateScope(scope))
@@ -1000,6 +1112,7 @@ public final class AppStores {
     public func refreshAll() {
         if let token = PushTokenCenter.shared.currentToken { registerPush(token: token) }
         connection.send(.load)
+        syncConnectionBoundary()
         syncSessionScope()
         board.send(.load)
         inbox.send(.load)
@@ -1151,6 +1264,7 @@ public final class AppStores {
             case .fetchSession(let sessionId, let generation):
                 fetchBox.activeFetch?.cancel()
                 fetchBox.activeFetch = Task {
+                    guard !Task.isCancelled else { return }
                     do {
                         let detail = try await projectRepo.fetchSessionDetail(sessionId: sessionId)
                         guard !Task.isCancelled else { return }
@@ -1368,6 +1482,7 @@ extension AppStores {
     }
 
     public func refreshData() {
+        syncConnectionBoundary()
         guard !connection.state.requiresRepair else { return }
         syncSessionScope()
         board.send(.load)

@@ -534,7 +534,14 @@ test("device revocation yields a real 401 and reauthentication instead of offlin
   const denied = page.waitForResponse(
     (r) => r.url().includes("/api/search/transcripts?") && r.status() === 401,
   );
-  await api("DELETE", "/network/devices");
+  await page.route(
+    "**/api/search/transcripts?*",
+    async (route) => {
+      await api("DELETE", "/network/devices");
+      await route.continue();
+    },
+    { times: 1 },
+  );
   await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
   await denied;
   await expect(page.getByTestId("unauthorized")).toBeVisible();

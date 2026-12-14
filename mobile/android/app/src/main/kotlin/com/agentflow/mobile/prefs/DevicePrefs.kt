@@ -19,6 +19,7 @@ data class DevicePrefsState(
     val quietEnd: LocalTime = LocalTime.of(7, 0),
     val followUps: Boolean = true,
     val displayMode: DisplayMode = DisplayMode.SYSTEM,
+    val appUpdateAlertsEnabled: Boolean = true,
 ) {
     fun isQuietNow(now: LocalTime): Boolean = quietHours && when {
         quietStart < quietEnd -> now >= quietStart && now < quietEnd
@@ -40,6 +41,7 @@ class DevicePrefs @Inject constructor(@ApplicationContext context: Context) {
             quietEnd = LocalTime.ofSecondOfDay(prefs.getLong("quiet_end", 7 * 3600L)),
             followUps = prefs.getBoolean("follow_ups", true),
             displayMode = DisplayMode.entries.find { it.name == prefs.getString("display_mode", null) } ?: DisplayMode.SYSTEM,
+            appUpdateAlertsEnabled = prefs.getBoolean("app_update_alerts", true),
         ),
     )
     val state: StateFlow<DevicePrefsState> = mutable.asStateFlow()
@@ -48,6 +50,7 @@ class DevicePrefs @Inject constructor(@ApplicationContext context: Context) {
     fun setReadAloud(value: Boolean) = update("read_aloud", value) { it.copy(readAloud = value) }
     fun setQuietHours(value: Boolean) = update("quiet_hours", value) { it.copy(quietHours = value) }
     fun setFollowUps(value: Boolean) = update("follow_ups", value) { it.copy(followUps = value) }
+    fun setAppUpdateAlerts(value: Boolean) = update("app_update_alerts", value) { it.copy(appUpdateAlertsEnabled = value) }
 
     fun setQuietRange(start: LocalTime, end: LocalTime) {
         require(start != end)
