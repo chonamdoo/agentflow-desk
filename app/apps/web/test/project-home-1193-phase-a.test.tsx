@@ -1,11 +1,12 @@
-import type { Capabilities, Project, StarterIssueItem } from "@codeden/contracts";
+import type { Capabilities, Project, Session, StarterIssueItem } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { roleDraftKey } from "@/components/orchestration/role-chat";
 import type { CodeDenClient } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
-import { MESSAGES } from "@/lib/i18n";
+import { MESSAGES, translate } from "@/lib/i18n";
 import { applyStarterDraftText, applySuggestionDraftText } from "@/lib/new-session-starters";
 import { HomePage } from "@/routes/home";
 import { NewSessionPage } from "@/routes/new-session";
@@ -14,6 +15,7 @@ import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/compose
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useNewSessionStore } from "@/stores/new-session";
+import { useUiStore } from "@/stores/ui";
 import { renderWithClient } from "./utils";
 
 const PNG_B64 =
@@ -64,6 +66,31 @@ const SAMPLE_ISSUE: StarterIssueItem = {
   linkedSessionCount: 1,
   linkSource: "session",
 };
+
+function SwitchablePmHost({
+  initialProjectId,
+  targets,
+}: {
+  readonly initialProjectId: string;
+  readonly targets: readonly { readonly testId: string; readonly projectId: string }[];
+}) {
+  const [pid, setPid] = useState(initialProjectId);
+  return (
+    <>
+      {targets.map((target) => (
+        <button
+          key={target.testId}
+          type="button"
+          data-testid={target.testId}
+          onClick={() => setPid(target.projectId)}
+        >
+          {target.projectId}
+        </button>
+      ))}
+      <PmPage projectId={pid} />
+    </>
+  );
+}
 
 beforeEach(() => {
   localStorage.clear();
@@ -441,5 +468,620 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     expect(errorCard.getAttribute("data-error-code")).toBe("forbidden");
     expect(errorCard.textContent).toContain("읽기 전용 권한");
     expect(box.value).toBe("읽기 전용 권한 테스트");
+  });
+
+  it("enforces beforeSend, pinnedBanner, and IME guard when an existing empty PM session is active", async () => {
+    const base = createMockClient();
+    const sendMessage = vi.fn(base.sendMessage);
+    const listIssues = vi.fn(async () => ({
+      status: "ok" as const,
+      repo: "acme/storefront",
+      syncedAt: "2026-12-14T00:05:00.000Z",
+      staleAfterSec: 900,
+      items: [SAMPLE_ISSUE],
+    }));
+    const revalidate = vi.fn(async () => ({
+      valid: false,
+      status: "closed" as const,
+      repo: "acme/storefront",
+      number: 918,
+      syncedAt: "2026-12-14T00:06:00.000Z",
+      staleAfterSec: 900,
+      item: null,
+    }));
+    const baseSnap = await base.getSnapshot();
+    const templateSession = baseSnap.sessions[0];
+    if (!templateSession) throw new Error("expected mock session");
+    const emptyPmSession: Session = {
+      ...templateSession,
+      id: "s-pm-empty",
+      projectId: "p-storefront",
+      role: "pm",
+      rootThreadId: "t-pm-empty",
+      status: "idle",
+      archivedAt: null,
+    };
+    const client: CodeDenClient = {
+      ...base,
+      sendMessage,
+      starterIssues: { list: listIssues, revalidate },
+      getSnapshot: async () => {
+        const snap = await base.getSnapshot();
+        return {
+          ...snap,
+          capabilities: makeCapabilities(true),
+          sessions: [emptyPmSession],
+          roleSessions: { orchestrator: null, pms: { "p-storefront": emptyPmSession.id } },
+        };
+      },
+      getSessionSnapshot: async () => ({
+        seq: 1,
+        session: emptyPmSession,
+        threads: [
+          {
+            id: "t-pm-empty",
+            sessionId: emptyPmSession.id,
+            parentThreadId: null,
+            parentItemId: null,
+            title: null,
+            agentType: null,
+            createdAt: emptyPmSession.createdAt,
+          },
+        ],
+        turns: [],
+        items: [],
+        earlierTurns: 0,
+      }),
+    };
+
+    renderWithClient(<PmPage projectId="p-storefront" />, client, { withRouter: true });
+    expect(await screen.findByTestId("pm-starter-issue-card-918")).toBeTruthy();
+
+    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+    fireEvent.compositionStart(box);
+    fireEvent.click(screen.getByTestId("pm-starter-writing"));
+    expect(box.value).toBe("");
+    fireEvent.compositionEnd(box);
+
+    fireEvent.click(screen.getByTestId("pm-starter-issue-draft-918"));
+    expect(box.value).toContain("#918");
+    expect(screen.getByTestId("pm-starter-issue-draft-pill")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
+    const blocked = await screen.findByTestId("pm-starter-issue-send-blocked");
+    expect(blocked.getAttribute("data-revalidation-status")).toBe("closed");
+    expect(revalidate).toHaveBeenCalledWith("p-storefront", 918, {
+      repo: "acme/storefront",
+      forSend: true,
+    });
+    expect(sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("preserves selectedIssue on failed send so retry revalidates, and unlinks only after send succeeds", async () => {
+    const base = createMockClient();
+    let attempt = 0;
+    const send = vi.fn(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        throw new Error("temporary network failure");
+      }
+      return { sessionId: "s-pm-new", status: "sent" as const };
+    });
+    const revalidate = vi.fn(async () => ({
+      valid: true,
+      status: "ok" as const,
+      repo: "acme/storefront",
+      number: 918,
+      syncedAt: "2026-12-14T00:06:00.000Z",
+      staleAfterSec: 900,
+      item: SAMPLE_ISSUE,
+    }));
+    const client: CodeDenClient = {
+      ...base,
+      orchestration: { ...base.orchestration, send },
+      starterIssues: {
+        list: async () => ({
+          status: "ok",
+          repo: "acme/storefront",
+          syncedAt: "2026-12-14T00:05:00.000Z",
+          staleAfterSec: 900,
+          items: [SAMPLE_ISSUE],
+        }),
+        revalidate,
+      },
+      getSnapshot: async () => {
+        const snap = await base.getSnapshot();
+        return {
+          ...snap,
+          capabilities: makeCapabilities(true),
+          sessions: snap.sessions.filter((s) => s.role !== "pm"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+    };
+
+    renderWithClient(<PmPage projectId="p-storefront" />, client, { withRouter: true });
+    expect(await screen.findByTestId("pm-starter-issue-card-918")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("pm-starter-issue-draft-918"));
+    expect(screen.getByTestId("pm-starter-issue-draft-pill")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(
+        (
+          screen.getByRole("textbox", {
+            name: MESSAGES.ko["composer.messageAria"],
+          }) as HTMLTextAreaElement
+        ).value,
+      ).toContain("#918"),
+    );
+    expect(screen.getByTestId("pm-starter-issue-draft-pill")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(revalidate).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(screen.queryByTestId("pm-starter-issue-draft-pill")).toBeNull());
+  });
+
+  it("aborts mid-flight PM send when project switches during beforeSend revalidation", async () => {
+    const base = createMockClient();
+    const send = vi.fn(base.orchestration.send);
+    let resolveReval:
+      | ((value: {
+          valid: boolean;
+          status: "ok";
+          repo: string;
+          number: number;
+          syncedAt: string;
+          staleAfterSec: number;
+          item: StarterIssueItem;
+        }) => void)
+      | null = null;
+    const revalidate = vi.fn(
+      () =>
+        new Promise<{
+          valid: boolean;
+          status: "ok";
+          repo: string;
+          number: number;
+          syncedAt: string;
+          staleAfterSec: number;
+          item: StarterIssueItem;
+        }>((resolve) => {
+          resolveReval = resolve;
+        }),
+    );
+    const baseSnap = await base.getSnapshot();
+    const template = baseSnap.projects[0];
+    if (!template) throw new Error("expected mock project");
+    const projectB = makeLocalProject(template, "p-other", "다른 프로젝트", "/workspace/other");
+    const client: CodeDenClient = {
+      ...base,
+      orchestration: { ...base.orchestration, send },
+      starterIssues: {
+        list: async () => ({
+          status: "ok",
+          repo: "acme/storefront",
+          syncedAt: "2026-12-14T00:05:00.000Z",
+          staleAfterSec: 900,
+          items: [SAMPLE_ISSUE],
+        }),
+        revalidate,
+      },
+      getSnapshot: async () => {
+        const snap = await base.getSnapshot();
+        return {
+          ...snap,
+          capabilities: makeCapabilities(true),
+          projects: [...snap.projects, projectB],
+          sessions: snap.sessions.filter((s) => s.role !== "pm"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+    };
+
+    renderWithClient(
+      <SwitchablePmHost
+        initialProjectId="p-storefront"
+        targets={[{ testId: "switch-to-b", projectId: "p-other" }]}
+      />,
+      client,
+      { withRouter: true },
+    );
+    expect(await screen.findByTestId("pm-starter-issue-card-918")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("pm-starter-issue-draft-918"));
+    fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
+    await waitFor(() => expect(revalidate).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByTestId("switch-to-b"));
+    await waitFor(() =>
+      expect(screen.getByTestId("pm-project-context-pill").textContent).toContain("다른 프로젝트"),
+    );
+
+    await act(async () => {
+      resolveReval?.({
+        valid: true,
+        status: "ok",
+        repo: "acme/storefront",
+        number: 918,
+        syncedAt: "2026-12-14T00:06:00.000Z",
+        staleAfterSec: 900,
+        item: SAMPLE_ISSUE,
+      });
+      await Promise.resolve();
+    });
+
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("dismisses stale StarterOverwriteDialog when switching from Project A to Project B", async () => {
+    const base = createMockClient();
+    const baseSnap = await base.getSnapshot();
+    const template = baseSnap.projects[0];
+    if (!template) throw new Error("expected mock project");
+    const projectA = makeLocalProject(template, "p-alpha", "프로젝트 A", "/workspace/a");
+    const projectB = makeLocalProject(template, "p-beta", "프로젝트 B", "/workspace/b");
+    const client: CodeDenClient = {
+      ...base,
+      getSnapshot: async () => {
+        const snap = await base.getSnapshot();
+        return {
+          ...snap,
+          projects: [projectA, projectB],
+          sessions: [],
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+    };
+
+    renderWithClient(
+      <SwitchablePmHost
+        initialProjectId="p-alpha"
+        targets={[{ testId: "switch-to-beta", projectId: "p-beta" }]}
+      />,
+      client,
+      { withRouter: true },
+    );
+    expect(await screen.findByTestId("pm-starter-writing")).toBeTruthy();
+
+    const box = screen.getByRole("textbox", {
+      name: MESSAGES.ko["composer.messageAria"],
+    }) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "프로젝트 A 초안" } });
+    fireEvent.click(screen.getByTestId("pm-starter-todo"));
+    expect(await screen.findByTestId("starter-overwrite-dialog")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("switch-to-beta"));
+    await waitFor(() => expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull());
+    expect(getDraft(useComposerStore.getState(), roleDraftKey("pm", "p-beta")).text).toBe("");
+    expect(getDraft(useComposerStore.getState(), roleDraftKey("pm", "p-alpha")).text).toBe(
+      "프로젝트 A 초안",
+    );
+  });
+
+  it("preserves linked starter issue on Append and restores both text and linked issue on Replace + Undo in PmPage", async () => {
+    const base = createMockClient();
+    const client: CodeDenClient = {
+      ...base,
+      starterIssues: {
+        list: async () => ({
+          status: "ok",
+          repo: "acme/storefront",
+          syncedAt: "2026-12-14T00:05:00.000Z",
+          staleAfterSec: 900,
+          items: [SAMPLE_ISSUE],
+        }),
+        revalidate: async () => ({
+          valid: true,
+          status: "ok",
+          repo: "acme/storefront",
+          number: 918,
+          syncedAt: "2026-12-14T00:06:00.000Z",
+          staleAfterSec: 900,
+          item: SAMPLE_ISSUE,
+        }),
+      },
+      getSnapshot: async () => {
+        const snap = await base.getSnapshot();
+        return {
+          ...snap,
+          capabilities: makeCapabilities(true),
+          sessions: snap.sessions.filter((s) => s.role !== "pm"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+    };
+
+    renderWithClient(<PmPage projectId="p-storefront" />, client, { withRouter: true });
+    expect(await screen.findByTestId("pm-starter-issue-card-918")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("pm-starter-issue-draft-918"));
+    const box = screen.getByRole("textbox", {
+      name: MESSAGES.ko["composer.messageAria"],
+    }) as HTMLTextAreaElement;
+    const issueDraftText = box.value;
+    expect(screen.getByTestId("pm-starter-issue-draft-pill")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("pm-starter-todo"));
+    const dialog1 = await screen.findByTestId("starter-overwrite-dialog");
+    fireEvent.click(within(dialog1).getByTestId("starter-overwrite-append"));
+    expect(box.value).toBe(`${issueDraftText}\n${MESSAGES.ko["pm.suggestion2Draft"]}`);
+    expect(screen.getByTestId("pm-starter-issue-draft-pill")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("starter-undo-replace"));
+    expect(box.value).toBe(issueDraftText);
+    expect(screen.getByTestId("pm-starter-issue-draft-pill")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("pm-starter-writing"));
+    const dialog2 = await screen.findByTestId("starter-overwrite-dialog");
+    fireEvent.click(within(dialog2).getByTestId("starter-overwrite-replace"));
+    expect(box.value).toBe(MESSAGES.ko["pm.suggestion1Draft"]);
+    expect(screen.queryByTestId("pm-starter-issue-draft-pill")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("starter-undo-replace"));
+    expect(box.value).toBe(issueDraftText);
+    expect(screen.getByTestId("pm-starter-issue-draft-pill")).toBeTruthy();
+  });
+
+  it("blocks SuggestionGrid onAction during IME composition and renders starter arrow indicator and localized room audience label", async () => {
+    expect(translate("ko", "bots.roomAudienceLabel", { members: "A, B" })).toBe("공개: A, B");
+    expect(translate("en", "bots.roomAudienceLabel", { members: "A, B" })).toBe("Visible to: A, B");
+
+    const base = createMockClient();
+    const client: CodeDenClient = {
+      ...base,
+      getSnapshot: async () => {
+        const snap = await base.getSnapshot();
+        return {
+          ...snap,
+          sessions: snap.sessions.filter((s) => s.role !== "orchestrator"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+    };
+
+    renderWithClient(<HomePage />, client, { withRouter: true });
+    const resumeBtn = await screen.findByTestId("home-starter-resume-project");
+    expect(resumeBtn.querySelector(".request-example-arrow")).toBeTruthy();
+
+    const box = screen.getByRole("textbox", {
+      name: MESSAGES.ko["composer.messageAria"],
+    }) as HTMLTextAreaElement;
+    fireEvent.compositionStart(box);
+    fireEvent.click(resumeBtn);
+    expect(screen.queryByTestId("home-project-picker-dialog")).toBeNull();
+    fireEvent.compositionEnd(box);
+
+    useUiStore.setState({ addProjectOpen: false });
+    fireEvent.click(resumeBtn);
+    const picker = await screen.findByTestId("home-project-picker-dialog");
+    const addBtn = within(picker).getByRole("button", { name: MESSAGES.ko["home.addProject"] });
+    fireEvent.click(addBtn);
+    expect(useUiStore.getState().addProjectOpen).toBe(true);
+    await waitFor(() => expect(screen.queryByTestId("home-project-picker-dialog")).toBeNull());
+    expect(document.activeElement).not.toBe(resumeBtn);
+  });
+
+  it("clears PmGitHubStarterIssues validatingNumber when project switches mid-flight and respects auth lock", async () => {
+    const base = createMockClient();
+    let resolveReval:
+      | ((value: {
+          valid: boolean;
+          status: "ok";
+          repo: string;
+          number: number;
+          syncedAt: string;
+          staleAfterSec: number;
+          item: StarterIssueItem;
+        }) => void)
+      | null = null;
+    const revalidate = vi.fn(
+      () =>
+        new Promise<{
+          valid: boolean;
+          status: "ok";
+          repo: string;
+          number: number;
+          syncedAt: string;
+          staleAfterSec: number;
+          item: StarterIssueItem;
+        }>((resolve) => {
+          resolveReval = resolve;
+        }),
+    );
+    const baseSnap = await base.getSnapshot();
+    const template = baseSnap.projects[0];
+    if (!template) throw new Error("expected mock project");
+    const projectB = makeLocalProject(
+      template,
+      "p-other-2",
+      "두 번째 프로젝트",
+      "/workspace/other-2",
+    );
+    const client: CodeDenClient = {
+      ...base,
+      starterIssues: {
+        list: async () => ({
+          status: "ok",
+          repo: "acme/storefront",
+          syncedAt: "2026-12-14T00:05:00.000Z",
+          staleAfterSec: 900,
+          items: [SAMPLE_ISSUE],
+        }),
+        revalidate,
+      },
+      getSnapshot: async () => {
+        const snap = await base.getSnapshot();
+        return {
+          ...snap,
+          capabilities: makeCapabilities(true),
+          projects: [...snap.projects, projectB],
+          sessions: snap.sessions.filter((s) => s.role !== "pm"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+    };
+
+    renderWithClient(
+      <SwitchablePmHost
+        initialProjectId="p-storefront"
+        targets={[
+          { testId: "to-b", projectId: "p-other-2" },
+          { testId: "to-a", projectId: "p-storefront" },
+        ]}
+      />,
+      client,
+      { withRouter: true },
+    );
+    const viewBtn = (await screen.findByTestId("pm-starter-issue-view-918")) as HTMLButtonElement;
+    fireEvent.click(viewBtn);
+    await waitFor(() => expect(viewBtn.disabled).toBe(true));
+
+    fireEvent.click(screen.getByTestId("to-b"));
+    await waitFor(() =>
+      expect(screen.getByTestId("pm-project-context-pill").textContent).toContain(
+        "두 번째 프로젝트",
+      ),
+    );
+
+    await act(async () => {
+      resolveReval?.({
+        valid: true,
+        status: "ok",
+        repo: "acme/storefront",
+        number: 918,
+        syncedAt: "2026-12-14T00:06:00.000Z",
+        staleAfterSec: 900,
+        item: SAMPLE_ISSUE,
+      });
+      await Promise.resolve();
+    });
+
+    fireEvent.click(screen.getByTestId("to-a"));
+    const viewBtnAgain = (await screen.findByTestId(
+      "pm-starter-issue-view-918",
+    )) as HTMLButtonElement;
+    expect(viewBtnAgain.disabled).toBe(false);
+    expect(screen.queryByTestId("pm-starter-issue-detail")).toBeNull();
+  });
+
+  it("aborts useStartDraft.decide when starterIssue changes mid-flight during conflict resolution", async () => {
+    const base = createMockClient();
+    const resolveConflict = vi.fn(base.resolveConflict);
+    let resolveSecondReval:
+      | ((value: {
+          valid: boolean;
+          status: "ok";
+          repo: string;
+          number: number;
+          syncedAt: string;
+          staleAfterSec: number;
+          item: StarterIssueItem;
+        }) => void)
+      | null = null;
+    let revalCalls = 0;
+    const revalidate = vi.fn(() => {
+      revalCalls += 1;
+      if (revalCalls === 1) {
+        return Promise.resolve({
+          valid: true,
+          status: "ok" as const,
+          repo: "acme/storefront",
+          number: 918,
+          syncedAt: "2026-12-14T00:06:00.000Z",
+          staleAfterSec: 900,
+          item: SAMPLE_ISSUE,
+        });
+      }
+      return new Promise<{
+        valid: boolean;
+        status: "ok";
+        repo: string;
+        number: number;
+        syncedAt: string;
+        staleAfterSec: number;
+        item: StarterIssueItem;
+      }>((resolve) => {
+        resolveSecondReval = resolve;
+      });
+    });
+    const startSession = vi.fn(async () => ({
+      status: "conflict" as const,
+      conflictId: "c-drift",
+      existing: [
+        {
+          kind: "session" as const,
+          id: "s-existing",
+          sessionId: "s-existing",
+          projectId: "p-storefront",
+          startedBy: { kind: "pm" as const },
+          purpose: "기존 작업",
+          workKey: "issue-918",
+          scope: { projectId: "p-storefront" },
+          progress: null,
+          status: "running" as const,
+          startedAt: "2026-12-14T00:00:00.000Z",
+        },
+      ],
+    }));
+    const client: CodeDenClient = {
+      ...base,
+      startSession,
+      resolveConflict,
+      listConflicts: async () => [],
+      starterIssues: {
+        list: async () => ({
+          status: "ok",
+          repo: "acme/storefront",
+          syncedAt: "2026-12-14T00:05:00.000Z",
+          staleAfterSec: 900,
+          items: [SAMPLE_ISSUE],
+        }),
+        revalidate,
+      },
+      getSnapshot: async () => {
+        const snap = await base.getSnapshot();
+        return {
+          ...snap,
+          capabilities: makeCapabilities(true),
+        };
+      },
+    };
+
+    renderWithClient(<NewSessionPage projectId="p-storefront" />, client, { withRouter: true });
+    await screen.findByTestId("new-session");
+    expect(await screen.findByTestId("starter-issue-card-918")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("starter-issue-draft-918"));
+    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(startSession).toHaveBeenCalledTimes(1));
+
+    const waitBtn = await screen.findByRole("button", { name: /^Wait$/i });
+    fireEvent.click(waitBtn);
+    await waitFor(() => expect(revalidate).toHaveBeenCalledTimes(2));
+
+    act(() => {
+      useNewSessionStore.getState().setStarterIssue("p-storefront", null);
+    });
+
+    await act(async () => {
+      resolveSecondReval?.({
+        valid: true,
+        status: "ok",
+        repo: "acme/storefront",
+        number: 918,
+        syncedAt: "2026-12-14T00:07:00.000Z",
+        staleAfterSec: 900,
+        item: SAMPLE_ISSUE,
+      });
+      await Promise.resolve();
+    });
+
+    expect(startSession).toHaveBeenCalledTimes(1);
+    expect(resolveConflict).not.toHaveBeenCalled();
   });
 });

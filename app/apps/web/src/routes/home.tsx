@@ -47,6 +47,7 @@ export interface SuggestionItem {
 }
 
 interface PendingSuggestionChoice {
+  readonly draftKey: string;
   readonly prompt: string;
   readonly hasText: boolean;
   readonly existingText: string;
@@ -59,6 +60,7 @@ interface SuggestionUndoSnapshot {
   readonly previousText: string;
   readonly appliedText: string;
   readonly appliedAttachmentIds: readonly string[];
+  readonly restore?: () => void;
 }
 
 export function SuggestionGrid({
@@ -70,7 +72,7 @@ export function SuggestionGrid({
   draftKey: string;
   items: readonly SuggestionItem[];
   isComposing?: boolean;
-  onAfterApply?: () => void;
+  onAfterApply?: (mode: "fill" | "append" | "replace") => (() => void) | undefined;
 }) {
   const { lang } = useI18n();
   const copy = getStarterCopy(lang);
@@ -78,6 +80,10 @@ export function SuggestionGrid({
   const [undoSnapshot, setUndoSnapshot] = useState<SuggestionUndoSnapshot | null>(null);
   const closeReasonRef = useRef<"confirm" | "cancel" | null>(null);
   const draft = useComposerStore((s) => getDraft(s, draftKey));
+  const visiblePendingChoice =
+    !isComposing && pendingChoice !== null && pendingChoice.draftKey === draftKey
+      ? pendingChoice
+      : null;
 
   const canUndo =
     !isComposing &&
@@ -93,38 +99,44 @@ export function SuggestionGrid({
     });
   };
 
-  const applyDraftNow = (prompt: string, mode: "fill" | "append" | "replace") => {
-    if (isComposing) return;
+  const applyDraftNow = (
+    prompt: string,
+    mode: "fill" | "append" | "replace",
+    expectedDraftKey: string,
+  ) => {
+    if (isComposing || expectedDraftKey !== draftKey) return;
     const store = useComposerStore.getState();
     const liveDraft = getDraft(store, draftKey);
     const nextText = applySuggestionDraftText(liveDraft.text, prompt, mode);
+    store.setText(draftKey, nextText);
+    const restoreAfterApply = onAfterApply?.(mode);
     if (mode === "append" || mode === "replace") {
       setUndoSnapshot({
         draftKey,
         previousText: liveDraft.text,
         appliedText: nextText,
         appliedAttachmentIds: attachmentIdsOf(liveDraft),
+        restore: typeof restoreAfterApply === "function" ? restoreAfterApply : undefined,
       });
     } else {
       setUndoSnapshot(null);
     }
-    store.setText(draftKey, nextText);
-    onAfterApply?.();
     store.focus();
   };
 
   const handleSelect = (item: SuggestionItem, triggerEl: HTMLButtonElement | null) => {
+    if (isComposing) return;
     if (item.onAction) {
       item.onAction(triggerEl);
       return;
     }
-    if (isComposing) return;
     const prompt = item.draft ?? item.text;
     const store = useComposerStore.getState();
     const liveDraft = getDraft(store, draftKey);
     if (hasExistingDraftContent(liveDraft)) {
       closeReasonRef.current = null;
       setPendingChoice({
+        draftKey,
         prompt,
         hasText: liveDraft.text.length > 0,
         existingText: liveDraft.text,
@@ -133,21 +145,21 @@ export function SuggestionGrid({
       });
       return;
     }
-    applyDraftNow(prompt, "fill");
+    applyDraftNow(prompt, "fill", draftKey);
   };
 
   const handleConfirmPending = (mode: "append" | "replace") => {
     closeReasonRef.current = "confirm";
-    const choice = pendingChoice;
+    const choice = visiblePendingChoice;
     setPendingChoice(null);
-    if (!choice) return;
-    applyDraftNow(choice.prompt, mode);
+    if (!choice || choice.draftKey !== draftKey || isComposing) return;
+    applyDraftNow(choice.prompt, mode, choice.draftKey);
   };
 
   const handleCancelPending = () => {
     if (closeReasonRef.current !== null) return;
     closeReasonRef.current = "cancel";
-    const triggerEl = pendingChoice?.triggerEl ?? null;
+    const triggerEl = visiblePendingChoice?.triggerEl ?? null;
     setPendingChoice(null);
     restoreTriggerFocus(triggerEl);
   };
@@ -165,6 +177,7 @@ export function SuggestionGrid({
       return;
     }
     store.setText(draftKey, undoSnapshot.previousText);
+    undoSnapshot.restore?.();
     store.focus();
     setUndoSnapshot(null);
   };
@@ -205,12 +218,12 @@ export function SuggestionGrid({
         ))}
       </div>
       <StarterOverwriteDialog
-        open={pendingChoice !== null}
+        open={visiblePendingChoice !== null}
         copy={copy}
         lang={lang}
-        hasText={Boolean(pendingChoice?.hasText)}
-        existingText={pendingChoice?.existingText ?? ""}
-        attachmentCount={pendingChoice?.attachmentCount ?? 0}
+        hasText={Boolean(visiblePendingChoice?.hasText)}
+        existingText={visiblePendingChoice?.existingText ?? ""}
+        attachmentCount={visiblePendingChoice?.attachmentCount ?? 0}
         onOpenChange={(open) => {
           if (!open && closeReasonRef.current === null) {
             handleCancelPending();
@@ -248,6 +261,7 @@ function ProjectResumePickerDialog({
 }) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
+  const skipReturnFocusRef = useRef(false);
   const activeProjects = useMemo(() => projects.filter((p) => !p.archivedAt), [projects]);
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -258,7 +272,9 @@ function ProjectResumePickerDialog({
   }, [activeProjects, query]);
 
   const handleOpenChange = (nextOpen: boolean) => {
-    if (!nextOpen) {
+    if (nextOpen) {
+      skipReturnFocusRef.current = false;
+    } else {
       setQuery("");
     }
     onOpenChange(nextOpen);
@@ -270,6 +286,11 @@ function ProjectResumePickerDialog({
         data-testid="home-project-picker-dialog"
         className="sm:max-w-lg"
         onCloseAutoFocus={(event) => {
+          if (skipReturnFocusRef.current) {
+            skipReturnFocusRef.current = false;
+            event.preventDefault();
+            return;
+          }
           const trigger = triggerRef.current;
           if (trigger?.isConnected) {
             event.preventDefault();
@@ -349,6 +370,7 @@ function ProjectResumePickerDialog({
               variant="secondary"
               className="min-h-11"
               onClick={() => {
+                skipReturnFocusRef.current = true;
                 handleOpenChange(false);
                 onAddProject();
               }}
@@ -365,6 +387,7 @@ function ProjectResumePickerDialog({
               variant="outline"
               className="min-h-11"
               onClick={() => {
+                skipReturnFocusRef.current = true;
                 handleOpenChange(false);
                 onAddProject();
               }}

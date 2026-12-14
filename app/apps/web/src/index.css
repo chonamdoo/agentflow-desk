@@ -3070,7 +3070,7 @@
 }
 
 .request-heading > span {
-  margin: 0 auto var(--s3u);
+  margin: 0 auto var(--s4u);
   border-radius: var(--r-md);
 }
 
@@ -3095,16 +3095,18 @@
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--s3u);
-  margin-top: var(--s6u);
+  margin-top: var(--s7u);
 }
 
 .request-example {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: var(--s3u);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  justify-items: start;
+  column-gap: var(--s3u);
+  row-gap: var(--s4u);
   min-height: 112px;
-  padding: var(--s4u);
+  padding: var(--s4u) var(--s5u);
   color: var(--fg);
   border: 1px solid var(--line);
   border-radius: var(--r-xl);
@@ -3138,6 +3140,8 @@
 }
 
 .request-example-icon {
+  grid-row: 1;
+  grid-column: 1;
   display: grid;
   place-items: center;
   width: 34px;
@@ -3158,8 +3162,29 @@
   background: color-mix(in oklch, var(--done) 12%, transparent);
 }
 
+.request-example-arrow {
+  grid-row: 1;
+  grid-column: 2;
+  justify-self: end;
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+  color: var(--fg3);
+  transition:
+    color var(--dur-1, 120ms) ease,
+    transform var(--dur-1, 120ms) ease;
+}
+
+.request-example:hover:not(:disabled) .request-example-arrow {
+  color: var(--fg2);
+  transform: translateX(2px);
+}
+
 .request-example-body {
+  grid-row: 2;
+  grid-column: 1 / -1;
   display: flex;
+  width: 100%;
   min-width: 0;
   flex-direction: column;
   gap: var(--s1u);
@@ -3189,14 +3214,22 @@
   .request-grid {
     grid-template-columns: 1fr;
     gap: var(--s2u);
-    margin-top: var(--s4u);
+    margin-top: var(--s5u);
   }
   .request-example {
+    display: flex;
     flex-direction: row;
     align-items: center;
-    min-height: 44px;
+    min-height: 48px;
     padding: var(--s3u) var(--s4u);
     gap: var(--s3u);
+  }
+  .request-example-body {
+    flex: 1;
+    width: auto;
+  }
+  .request-example-arrow {
+    margin-left: auto;
   }
 }
 
@@ -3204,25 +3237,34 @@
   .request-grid {
     grid-template-columns: 1fr;
     gap: var(--s2u);
-    margin-top: var(--s4u);
+    margin-top: var(--s5u);
   }
   .request-example {
+    display: flex;
     flex-direction: row;
     align-items: center;
-    min-height: 44px;
+    min-height: 48px;
     padding: var(--s3u) var(--s4u);
     gap: var(--s3u);
+  }
+  .request-example-body {
+    flex: 1;
+    width: auto;
+  }
+  .request-example-arrow {
+    margin-left: auto;
   }
 }
 
 @media (max-height: 590px) {
   .request-grid {
-    margin-top: var(--s3u);
+    margin-top: var(--s4u);
     gap: var(--s2u);
   }
   .request-example {
     min-height: 44px;
-    padding: var(--s3u);
+    padding: var(--s3u) var(--s4u);
+    row-gap: var(--s3u);
   }
   .request-hint {
     margin-top: var(--s2u);

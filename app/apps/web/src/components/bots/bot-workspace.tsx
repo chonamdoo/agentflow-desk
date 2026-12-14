@@ -4083,10 +4083,13 @@ export function BotWorkspace({
                                 .join(", ")}
                             >
                               <span className="truncate">
-                                공개:{" "}
-                                {activeRoomMembers
-                                  .map((member) => botsById.get(member.botId)?.name ?? member.botId)
-                                  .join(", ")}
+                                {t("bots.roomAudienceLabel", {
+                                  members: activeRoomMembers
+                                    .map(
+                                      (member) => botsById.get(member.botId)?.name ?? member.botId,
+                                    )
+                                    .join(", "),
+                                })}
                               </span>
                             </span>
                           ) : null}

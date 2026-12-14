@@ -47,6 +47,8 @@ interface PmBlockedIssueSend {
 }
 
 interface PmPendingIssueChoice {
+  readonly projectId: string;
+  readonly draftKey: string;
   readonly prompt: string;
   readonly issue: StarterIssueDraftRef;
   readonly hasText: boolean;
@@ -56,6 +58,7 @@ interface PmPendingIssueChoice {
 }
 
 interface PmIssueUndoSnapshot {
+  readonly projectId: string;
   readonly draftKey: string;
   readonly previousText: string;
   readonly appliedText: string;
@@ -122,7 +125,11 @@ function PmGitHubStarterIssues({
     readonly number: number;
     readonly reason: StarterIssueSendBlockReason;
   } | null>(null);
-  const [validatingNumber, setValidatingNumber] = useState<number | null>(null);
+  const [validatingState, setValidatingState] = useState<{
+    readonly projectId: string;
+    readonly number: number;
+    readonly seq: number;
+  } | null>(null);
   const [pendingChoice, setPendingChoice] = useState<PmPendingIssueChoice | null>(null);
   const [undoSnapshot, setUndoSnapshot] = useState<PmIssueUndoSnapshot | null>(null);
 
@@ -130,6 +137,19 @@ function PmGitHubStarterIssues({
   const closeReasonRef = useRef<"confirm" | "cancel" | null>(null);
   const activeProjectIdRef = useRef(project.id);
   activeProjectIdRef.current = project.id;
+  const mountedRef = useRef(false);
+  const attachMountRef = useCallback((node: HTMLDivElement | null) => {
+    mountedRef.current = node !== null;
+  }, []);
+  const validatingNumber =
+    validatingState?.projectId === project.id ? validatingState.number : null;
+  const visiblePendingChoice =
+    !isComposing &&
+    pendingChoice !== null &&
+    pendingChoice.projectId === project.id &&
+    pendingChoice.draftKey === draftKey
+      ? pendingChoice
+      : null;
 
   const shouldQuery =
     project.kind === "github" &&
@@ -183,6 +203,7 @@ function PmGitHubStarterIssues({
   const canUndo =
     !isComposing &&
     undoSnapshot !== null &&
+    undoSnapshot.projectId === project.id &&
     undoSnapshot.draftKey === draftKey &&
     draft.text === undoSnapshot.appliedText &&
     sameAttachmentIds(draft.attachments, undoSnapshot.appliedAttachmentIds);
@@ -191,13 +212,16 @@ function PmGitHubStarterIssues({
     prompt: string,
     issue: StarterIssueDraftRef,
     mode: "fill" | "append" | "replace",
+    expectedProjectId: string,
+    expectedDraftKey: string,
   ) => {
-    if (isComposing) return;
+    if (isComposing || expectedProjectId !== project.id || expectedDraftKey !== draftKey) return;
     const store = useComposerStore.getState();
     const liveDraft = getDraft(store, draftKey);
     const nextText = applySuggestionDraftText(liveDraft.text, prompt, mode);
     if (mode === "append" || mode === "replace") {
       setUndoSnapshot({
+        projectId: project.id,
         draftKey,
         previousText: liveDraft.text,
         appliedText: nextText,
@@ -226,6 +250,8 @@ function PmGitHubStarterIssues({
     if (hasExistingDraftContent(liveDraft)) {
       closeReasonRef.current = null;
       setPendingChoice({
+        projectId: project.id,
+        draftKey,
         prompt,
         issue,
         hasText: liveDraft.text.length > 0,
@@ -235,7 +261,7 @@ function PmGitHubStarterIssues({
       });
       return;
     }
-    applyIssueDraft(prompt, issue, "fill");
+    applyIssueDraft(prompt, issue, "fill", project.id, draftKey);
   };
 
   const handleToggleDetail = async (item: StarterIssueItem) => {
@@ -247,10 +273,14 @@ function PmGitHubStarterIssues({
     const seq = ++reqSeqRef.current;
     setDetailBlocked(null);
     if (offline || isClientDisconnected()) {
+      setDetailIssue(null);
+      setValidatingState((prev) => (prev?.projectId === capturedProjectId ? null : prev));
       setDetailBlocked({ projectId: capturedProjectId, number: item.number, reason: "offline" });
       return;
     }
     if (!starterIssuesSupported || !client.starterIssues) {
+      setDetailIssue(null);
+      setValidatingState((prev) => (prev?.projectId === capturedProjectId ? null : prev));
       setDetailBlocked({
         projectId: capturedProjectId,
         number: item.number,
@@ -258,14 +288,26 @@ function PmGitHubStarterIssues({
       });
       return;
     }
-    setValidatingNumber(item.number);
+    const isAuthLockedNow = () => useConnectionStore.getState().auth === "unauthorized";
+    if (isAuthLockedNow()) {
+      setDetailIssue(null);
+      setValidatingState((prev) => (prev?.projectId === capturedProjectId ? null : prev));
+      return;
+    }
+    setValidatingState({ projectId: capturedProjectId, number: item.number, seq });
     try {
       const reval = await client.starterIssues.revalidate(capturedProjectId, item.number, {
         repo: item.repo,
         forSend: false,
       });
-      if (reqSeqRef.current !== seq || activeProjectIdRef.current !== capturedProjectId) return;
-      setValidatingNumber(null);
+      if (
+        !mountedRef.current ||
+        reqSeqRef.current !== seq ||
+        activeProjectIdRef.current !== capturedProjectId ||
+        isAuthLockedNow()
+      ) {
+        return;
+      }
       if (!reval.valid || reval.status !== "ok") {
         setDetailIssue(null);
         setDetailBlocked({
@@ -278,8 +320,14 @@ function PmGitHubStarterIssues({
       }
       setDetailIssue({ projectId: capturedProjectId, item: reval.item ?? item });
     } catch (error) {
-      if (reqSeqRef.current !== seq || activeProjectIdRef.current !== capturedProjectId) return;
-      setValidatingNumber(null);
+      if (
+        !mountedRef.current ||
+        reqSeqRef.current !== seq ||
+        activeProjectIdRef.current !== capturedProjectId ||
+        isAuthLockedNow()
+      ) {
+        return;
+      }
       setDetailIssue(null);
       let reason: StarterIssueSendBlockReason = "request_failed";
       if (error instanceof ApiRequestError) {
@@ -288,6 +336,8 @@ function PmGitHubStarterIssues({
         else if (error.status === 0) reason = "offline";
       }
       setDetailBlocked({ projectId: capturedProjectId, number: item.number, reason });
+    } finally {
+      setValidatingState((prev) => (prev?.seq === seq ? null : prev));
     }
   };
 
@@ -295,7 +345,11 @@ function PmGitHubStarterIssues({
   if (items.length === 0 && noticeKind === "none" && !visibleDetailBlocked && !canUndo) return null;
 
   return (
-    <div className="mt-[var(--s4u)] w-full text-left" data-testid="pm-starter-issues">
+    <div
+      ref={attachMountRef}
+      className="mt-[var(--s4u)] w-full text-left"
+      data-testid="pm-starter-issues"
+    >
       {canUndo && (
         <div
           role="status"
@@ -314,6 +368,7 @@ function PmGitHubStarterIssues({
               const store = useComposerStore.getState();
               const liveDraft = getDraft(store, draftKey);
               if (
+                undoSnapshot.projectId === project.id &&
                 undoSnapshot.draftKey === draftKey &&
                 liveDraft.text === undoSnapshot.appliedText &&
                 sameAttachmentIds(liveDraft.attachments, undoSnapshot.appliedAttachmentIds)
@@ -474,16 +529,16 @@ function PmGitHubStarterIssues({
       )}
 
       <StarterOverwriteDialog
-        open={pendingChoice !== null}
+        open={visiblePendingChoice !== null}
         copy={copy}
         lang={lang}
-        hasText={Boolean(pendingChoice?.hasText)}
-        existingText={pendingChoice?.existingText ?? ""}
-        attachmentCount={pendingChoice?.attachmentCount ?? 0}
+        hasText={Boolean(visiblePendingChoice?.hasText)}
+        existingText={visiblePendingChoice?.existingText ?? ""}
+        attachmentCount={visiblePendingChoice?.attachmentCount ?? 0}
         onOpenChange={(open) => {
           if (!open && closeReasonRef.current === null) {
             closeReasonRef.current = "cancel";
-            const triggerEl = pendingChoice?.triggerEl ?? null;
+            const triggerEl = visiblePendingChoice?.triggerEl ?? null;
             setPendingChoice(null);
             if (triggerEl?.isConnected) {
               requestAnimationFrame(() => triggerEl.focus());
@@ -499,19 +554,45 @@ function PmGitHubStarterIssues({
         }}
         onAppend={() => {
           closeReasonRef.current = "confirm";
-          const choice = pendingChoice;
+          const choice = visiblePendingChoice;
           setPendingChoice(null);
-          if (choice) applyIssueDraft(choice.prompt, choice.issue, "append");
+          if (
+            choice &&
+            choice.projectId === project.id &&
+            choice.draftKey === draftKey &&
+            !isComposing
+          ) {
+            applyIssueDraft(
+              choice.prompt,
+              choice.issue,
+              "append",
+              choice.projectId,
+              choice.draftKey,
+            );
+          }
         }}
         onReplace={() => {
           closeReasonRef.current = "confirm";
-          const choice = pendingChoice;
+          const choice = visiblePendingChoice;
           setPendingChoice(null);
-          if (choice) applyIssueDraft(choice.prompt, choice.issue, "replace");
+          if (
+            choice &&
+            choice.projectId === project.id &&
+            choice.draftKey === draftKey &&
+            !isComposing
+          ) {
+            applyIssueDraft(
+              choice.prompt,
+              choice.issue,
+              "replace",
+              choice.projectId,
+              choice.draftKey,
+            );
+          }
         }}
         onKeep={() => {
           closeReasonRef.current = "cancel";
-          const triggerEl = pendingChoice?.triggerEl ?? null;
+          const triggerEl = visiblePendingChoice?.triggerEl ?? null;
           setPendingChoice(null);
           if (triggerEl?.isConnected) {
             requestAnimationFrame(() => triggerEl.focus());
@@ -537,6 +618,10 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
   const activeBlocked = blockedSend?.projectId === projectId ? blockedSend : null;
   const starterIssuesSupported =
     Boolean(client.starterIssues) && isCapabilityAvailable(capabilities, "sessions.starter_issues");
+  const activeProjectIdRef = useRef(projectId);
+  activeProjectIdRef.current = projectId;
+  const activeIssueRef = useRef(selectedIssue);
+  activeIssueRef.current = selectedIssue;
 
   const setProjectIssue = useCallback(
     (issue: StarterIssueDraftRef | null) => {
@@ -546,41 +631,78 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
     [projectId],
   );
 
+  const handleSendSuccess = useCallback((sentProjectId: string | null) => {
+    if (!sentProjectId) return;
+    setSelectedIssuesByProject((prev) =>
+      prev[sentProjectId] == null ? prev : { ...prev, [sentProjectId]: null },
+    );
+    setBlockedSend((prev) => (prev?.projectId === sentProjectId ? null : prev));
+  }, []);
+
   const beforeSend = useCallback(async (): Promise<boolean> => {
-    if (!selectedIssue) return true;
+    const capturedProjectId = projectId;
+    const capturedIssue = selectedIssue;
+    if (!capturedIssue) return true;
+    if (useConnectionStore.getState().auth === "unauthorized") {
+      return false;
+    }
     if (
       isClientDisconnected() ||
       (typeof navigator !== "undefined" && navigator.onLine === false)
     ) {
-      setBlockedSend({ projectId, reason: "offline", issue: selectedIssue });
+      setBlockedSend({ projectId: capturedProjectId, reason: "offline", issue: capturedIssue });
       return false;
     }
     if (!starterIssuesSupported || !client.starterIssues) {
-      setBlockedSend({ projectId, reason: "unsupported", issue: selectedIssue });
+      setBlockedSend({ projectId: capturedProjectId, reason: "unsupported", issue: capturedIssue });
       return false;
     }
     try {
-      const reval = await client.starterIssues.revalidate(projectId, selectedIssue.number, {
-        repo: selectedIssue.repo,
+      const reval = await client.starterIssues.revalidate(capturedProjectId, capturedIssue.number, {
+        repo: capturedIssue.repo,
         forSend: true,
       });
-      if (!reval.valid || reval.status !== "ok") {
-        setBlockedSend({ projectId, reason: reval.status, issue: selectedIssue });
+      if (
+        activeProjectIdRef.current !== capturedProjectId ||
+        useConnectionStore.getState().auth === "unauthorized"
+      ) {
         return false;
       }
-      setProjectIssue(null);
+      const liveIssue = activeIssueRef.current;
+      if (
+        !liveIssue ||
+        liveIssue.repo !== capturedIssue.repo ||
+        liveIssue.number !== capturedIssue.number
+      ) {
+        return false;
+      }
+      if (!reval.valid || reval.status !== "ok") {
+        setBlockedSend({
+          projectId: capturedProjectId,
+          reason: reval.status,
+          issue: capturedIssue,
+        });
+        return false;
+      }
+      setBlockedSend((prev) => (prev?.projectId === capturedProjectId ? null : prev));
       return true;
     } catch (error) {
+      if (
+        activeProjectIdRef.current !== capturedProjectId ||
+        useConnectionStore.getState().auth === "unauthorized"
+      ) {
+        return false;
+      }
       let reason: StarterIssueSendBlockReason = "request_failed";
       if (error instanceof ApiRequestError) {
         if (error.status === 403) reason = "permission_denied";
         else if (isUnsupportedStarterIssuesError(error)) reason = "unsupported";
         else if (error.status === 0) reason = "offline";
       }
-      setBlockedSend({ projectId, reason, issue: selectedIssue });
+      setBlockedSend({ projectId: capturedProjectId, reason, issue: capturedIssue });
       return false;
     }
-  }, [client.starterIssues, projectId, selectedIssue, setProjectIssue, starterIssuesSupported]);
+  }, [client.starterIssues, projectId, selectedIssue, starterIssuesSupported]);
 
   if (!project) return null;
 
@@ -662,6 +784,7 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
       hideHeader={embedded}
       pinnedBanner={pinnedBanner}
       beforeSend={selectedIssue ? beforeSend : undefined}
+      onSendSuccess={handleSendSuccess}
       empty={(draftKey, isComposing) => (
         <div className="my-auto w-full px-4 py-6 sm:px-6">
           <div className="request-guide" data-testid="pm-d-guide" data-project-id={project.id}>
@@ -697,7 +820,21 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
               draftKey={draftKey}
               items={suggestions}
               isComposing={isComposing}
-              onAfterApply={() => setProjectIssue(null)}
+              onAfterApply={(mode) => {
+                const previousIssue = selectedIssue;
+                const targetProjectId = projectId;
+                if (mode !== "append") {
+                  setSelectedIssuesByProject((prev) => ({ ...prev, [targetProjectId]: null }));
+                  setBlockedSend((prev) => (prev?.projectId === targetProjectId ? null : prev));
+                }
+                return () => {
+                  setSelectedIssuesByProject((prev) => ({
+                    ...prev,
+                    [targetProjectId]: previousIssue,
+                  }));
+                  setBlockedSend((prev) => (prev?.projectId === targetProjectId ? null : prev));
+                };
+              }}
             />
             <p className="request-hint" data-testid="pm-edit-before-send-hint">
               {t("pm.hint")}

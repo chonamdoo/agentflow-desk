@@ -429,6 +429,7 @@ export const enPages = {
   "setup.claudeSupportStartError": "Couldn't start the install",
   "setup.claudeSupportRetry": "Retry",
   "setup.claudeSupportInstallNow": "Install now",
+  "bots.roomAudienceLabel": "Visible to: {members}",
   "bots.routing.title": "Provider bindings & route steps",
   "bots.routing.loading": "Loading bindings and steps…",
   "bots.routing.loadError": "Could not load routing configuration",

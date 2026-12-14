@@ -34,6 +34,7 @@ import {
 import { useProject, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { useViewport } from "@/lib/viewport";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 import {
   formatHomeProjectRequestError,
   type HomeProjectRequestController,
@@ -71,12 +72,14 @@ export function StartComposer({
   homeController,
   pinnedBanner,
   beforeSend,
+  onSendSuccess,
 }: {
   kind: OrchestrationRole;
   projectId: string | null;
   homeController?: HomeProjectRequestController;
   pinnedBanner?: ReactNode;
   beforeSend?: (input: UserInputInit) => Promise<boolean>;
+  onSendSuccess?: (projectId: string | null) => void;
 }) {
   const client = useClient();
   const project = useProject(projectId);
@@ -96,8 +99,18 @@ export function StartComposer({
   const { setText, addAttachments, clear } = useComposerStore.getState();
   const ref = useRef<HTMLTextAreaElement>(null);
   const sendTokenRef = useRef(0);
-  const sendInFlightRef = useRef(0);
-  const [validatingSend, setValidatingSend] = useState(false);
+  const inFlightDraftKeysRef = useRef<Set<string>>(new Set());
+  const activeProjectIdRef = useRef(projectId);
+  activeProjectIdRef.current = projectId;
+  const activeRoleRef = useRef(role);
+  activeRoleRef.current = role;
+  const onSendSuccessRef = useRef(onSendSuccess);
+  onSendSuccessRef.current = onSendSuccess;
+  const [validatingSend, setValidatingSend] = useState<{
+    readonly token: number;
+    readonly projectId: string | null;
+    readonly role: OrchestrationRole;
+  } | null>(null);
   const [caret, setCaret] = useState(0);
   const listId = useId();
   const provider = project?.defaultProvider ?? defaultProvider;
@@ -125,11 +138,20 @@ export function StartComposer({
   const send = useMutation({
     networkMode: "always",
     retry: false,
-    mutationFn: ({ input }: { input: UserInputInit; token: number; draftKey: string }) => {
+    mutationFn: ({
+      input,
+      targetRole,
+      targetProjectId,
+    }: {
+      input: UserInputInit;
+      draftKey: string;
+      targetRole: OrchestrationRole;
+      targetProjectId: string | null;
+    }) => {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return client.orchestration.send(role, projectId, input);
+      return client.orchestration.send(targetRole, targetProjectId, input);
     },
     onMutate: ({ draftKey: targetDraftKey }) => {
       const snapshotDraft = getDraft(useComposerStore.getState(), targetDraftKey);
@@ -137,10 +159,11 @@ export function StartComposer({
       clear(targetDraftKey);
       return { snapshot: snapshotDraft, draftKey: targetDraftKey };
     },
-    onSettled: (_d, _e, { token }) => {
-      if (sendInFlightRef.current === token) {
-        sendInFlightRef.current = 0;
-      }
+    onSuccess: (_d, { targetProjectId }) => {
+      onSendSuccessRef.current?.(targetProjectId);
+    },
+    onSettled: (_d, _e, { draftKey: targetDraftKey }) => {
+      inFlightDraftKeysRef.current.delete(targetDraftKey);
       setStartedAt(null);
     },
     onError: (e, { input, draftKey: targetDraftKey }, context) => {
@@ -151,7 +174,13 @@ export function StartComposer({
   const sendHomeProject = useMutation({
     networkMode: "always",
     retry: false,
-    mutationFn: ({ input }: { input: UserInputInit; token: number; draftKey: string }) => {
+    mutationFn: ({
+      input,
+    }: {
+      input: UserInputInit;
+      draftKey: string;
+      targetProjectId: string | null;
+    }) => {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
@@ -164,24 +193,30 @@ export function StartComposer({
       clear(targetDraftKey);
       return { snapshot: snapshotDraft, draftKey: targetDraftKey };
     },
-    onSettled: (_d, _e, { token }) => {
-      if (sendInFlightRef.current === token) {
-        sendInFlightRef.current = 0;
-      }
+    onSuccess: (_d, { targetProjectId }) => {
+      onSendSuccessRef.current?.(targetProjectId);
+    },
+    onSettled: (_d, _e, { draftKey: targetDraftKey }) => {
+      inFlightDraftKeysRef.current.delete(targetDraftKey);
     },
     onError: (e, { input, draftKey: targetDraftKey }, context) => {
       restoreFailedDraft(context?.draftKey ?? targetDraftKey, input.text, context?.snapshot);
       toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
     },
   });
+  const isValidatingHere =
+    validatingSend !== null &&
+    validatingSend.projectId === projectId &&
+    validatingSend.role === role;
   const isBusy =
-    validatingSend ||
+    isValidatingHere ||
     send.isPending ||
     sendHomeProject.isPending ||
     Boolean(activeHomeController?.isBusy);
   const canSend = canSendDraft(draft);
   const submit = async () => {
-    if (!canSend || isBusy || sendInFlightRef.current !== 0) return;
+    const targetDraftKey = key;
+    if (!canSend || isBusy || inFlightDraftKeysRef.current.has(targetDraftKey)) return;
     if (parseSideChatDraft(draft.text)) {
       toast.error(sideChatDisabledReason);
       return;
@@ -200,29 +235,48 @@ export function StartComposer({
       toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
       return;
     }
-    const targetDraftKey = key;
+    const capturedProjectId = projectId;
+    const capturedRole = role;
     const token = ++sendTokenRef.current;
-    sendInFlightRef.current = token;
+    inFlightDraftKeysRef.current.add(targetDraftKey);
     if (beforeSend) {
-      setValidatingSend(true);
+      setValidatingSend({ token, projectId: capturedProjectId, role: capturedRole });
       let allowed = false;
       try {
         allowed = await beforeSend(input);
       } finally {
-        setValidatingSend(false);
+        if (ref.current?.isConnected) {
+          setValidatingSend((prev) => (prev?.token === token ? null : prev));
+        }
       }
-      if (!allowed) {
-        if (sendInFlightRef.current === token) {
-          sendInFlightRef.current = 0;
+      const isMounted = Boolean(ref.current?.isConnected);
+      const isSameTarget =
+        activeProjectIdRef.current === capturedProjectId && activeRoleRef.current === capturedRole;
+      const isAuthLocked = useConnectionStore.getState().auth === "unauthorized";
+      const isOnline =
+        !isClientDisconnected() && (typeof navigator === "undefined" || navigator.onLine !== false);
+      if (!allowed || !isMounted || !isSameTarget || isAuthLocked || !isOnline) {
+        inFlightDraftKeysRef.current.delete(targetDraftKey);
+        if (allowed && isMounted && isSameTarget && !isAuthLocked && !isOnline) {
+          toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
         }
         return;
       }
     }
     if (decision?.kind === "send") {
-      sendHomeProject.mutate({ input, token, draftKey: targetDraftKey });
+      sendHomeProject.mutate({
+        input,
+        draftKey: targetDraftKey,
+        targetProjectId: capturedProjectId,
+      });
       return;
     }
-    send.mutate({ input, token, draftKey: targetDraftKey });
+    send.mutate({
+      input,
+      draftKey: targetDraftKey,
+      targetRole: capturedRole,
+      targetProjectId: capturedProjectId,
+    });
   };
   const pick = (insert: string) => {
     if (!suggestions.trigger) return;
@@ -406,6 +460,7 @@ export function RoleChat({
   hideDesktopHeader = false,
   pinnedBanner,
   beforeSend,
+  onSendSuccess,
 }: {
   kind: OrchestrationRole;
   projectId: string | null;
@@ -414,54 +469,69 @@ export function RoleChat({
   hideDesktopHeader?: boolean;
   pinnedBanner?: ReactNode;
   beforeSend?: (input: UserInputInit) => Promise<boolean>;
+  onSendSuccess?: (projectId: string | null) => void;
 }) {
   const session = useRoleSession(role, projectId);
   const project = useProject(projectId);
   const { drawerNav } = useViewport();
   const { t } = useI18n();
   const homeController = useHomeProjectRequestController();
-  const [composing, setComposing] = useState(false);
+  const activeDraftKey = session ? session.id : roleDraftKey(role, projectId);
+  const [composingState, setComposingState] = useState<{
+    readonly key: string;
+    readonly active: boolean;
+  }>({ key: activeDraftKey, active: false });
+  const composing = composingState.key === activeDraftKey && composingState.active;
   const isHome = role === "orchestrator";
   const showHeader = !hideHeader && (!hideDesktopHeader || drawerNav);
   if (session) {
     return (
-      <ThreadView
-        sessionId={session.id}
-        empty={empty(session.id, composing)}
-        aboveComposer={
-          isHome ? (
-            <HomeProjectRequestCard
-              state={homeController.state}
-              onConfirmCandidate={homeController.confirmCandidate}
-              onDismiss={homeController.dismiss}
-            />
-          ) : projectId ? (
-            <SwarmApproval projectId={projectId} updatedAt={session.updatedAt} />
-          ) : undefined
-        }
-        composerExtraOptions={
-          isHome ? (
-            <HomeProjectTargetPicker
-              projects={homeController.projects}
-              selectedProjectId={homeController.selectedProjectId}
-              disabled={homeController.isBusy}
-              onSelect={homeController.setSelectedProjectId}
-            />
-          ) : undefined
-        }
-        checkInterceptSend={isHome ? homeController.checkIntercept : undefined}
-        onInterceptBlocked={isHome ? homeController.reportBlocked : undefined}
-        onInterceptSend={isHome ? homeController.sendTargeted : undefined}
-        interceptSending={isHome ? homeController.isBusy : undefined}
-      />
+      <div
+        className="flex min-h-0 flex-1 flex-col"
+        onCompositionStart={() => setComposingState({ key: activeDraftKey, active: true })}
+        onCompositionEnd={() => setComposingState({ key: activeDraftKey, active: false })}
+      >
+        <ThreadView
+          sessionId={session.id}
+          empty={empty(session.id, composing)}
+          pinnedBanner={pinnedBanner}
+          beforeSend={beforeSend}
+          onSendSuccess={onSendSuccess}
+          aboveComposer={
+            isHome ? (
+              <HomeProjectRequestCard
+                state={homeController.state}
+                onConfirmCandidate={homeController.confirmCandidate}
+                onDismiss={homeController.dismiss}
+              />
+            ) : projectId ? (
+              <SwarmApproval projectId={projectId} updatedAt={session.updatedAt} />
+            ) : undefined
+          }
+          composerExtraOptions={
+            isHome ? (
+              <HomeProjectTargetPicker
+                projects={homeController.projects}
+                selectedProjectId={homeController.selectedProjectId}
+                disabled={homeController.isBusy}
+                onSelect={homeController.setSelectedProjectId}
+              />
+            ) : undefined
+          }
+          checkInterceptSend={isHome ? homeController.checkIntercept : undefined}
+          onInterceptBlocked={isHome ? homeController.reportBlocked : undefined}
+          onInterceptSend={isHome ? homeController.sendTargeted : undefined}
+          interceptSending={isHome ? homeController.isBusy : undefined}
+        />
+      </div>
     );
   }
   return (
     <div
       className="flex min-h-0 flex-1 flex-col"
       data-testid="role-chat-start"
-      onCompositionStart={() => setComposing(true)}
-      onCompositionEnd={() => setComposing(false)}
+      onCompositionStart={() => setComposingState({ key: activeDraftKey, active: true })}
+      onCompositionEnd={() => setComposingState({ key: activeDraftKey, active: false })}
     >
       {showHeader && (
         <header className="flex h-12 shrink-0 items-center gap-2.5 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/70 px-4">
@@ -487,6 +557,7 @@ export function RoleChat({
         homeController={isHome ? homeController : undefined}
         pinnedBanner={pinnedBanner}
         beforeSend={beforeSend}
+        onSendSuccess={onSendSuccess}
       />
     </div>
   );

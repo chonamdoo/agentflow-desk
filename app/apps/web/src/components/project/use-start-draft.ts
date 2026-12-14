@@ -327,6 +327,15 @@ export function useStartDraft(
         if (visitGenerationRef.current !== decideGeneration || active.current !== projectId) {
           throw new Error("stale_request_aborted");
         }
+        const currentStarterIssue =
+          getNewSessionDraft(useNewSessionStore.getState(), projectId).starterIssue ?? null;
+        if (
+          !currentStarterIssue ||
+          currentStarterIssue.repo !== linkedIssue.repo ||
+          currentStarterIssue.number !== linkedIssue.number
+        ) {
+          throw new Error("stale_request_aborted");
+        }
         if (!checked.ok) {
           setRawIssueBlocked({ projectId, reason: checked.reason, issue: linkedIssue });
           void queryClient.invalidateQueries({ queryKey: ["starter-issues", projectId] });

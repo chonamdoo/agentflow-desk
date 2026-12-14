@@ -433,6 +433,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "setup.claudeSupportStartError": "설치를 시작하지 못했습니다",
   "setup.claudeSupportRetry": "다시 시도",
   "setup.claudeSupportInstallNow": "지금 설치",
+  "bots.roomAudienceLabel": "공개: {members}",
   "bots.routing.title": "프로바이더 바인딩과 라우트 단계",
   "bots.routing.loading": "바인딩과 라우트 단계를 불러오는 중…",
   "bots.routing.loadError": "라우팅 설정을 불러오지 못했습니다",

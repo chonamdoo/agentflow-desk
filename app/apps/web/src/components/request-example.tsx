@@ -1,4 +1,4 @@
-import type { LucideIcon } from "lucide-react";
+import { ArrowRight, type LucideIcon } from "lucide-react";
 import type { ComponentPropsWithoutRef, ReactNode } from "react";
 import { Logo } from "@/components/shell/logo";
 import { cn } from "@/lib/utils";
@@ -56,6 +56,7 @@ export function RequestExample({
         <span className="request-example-title">{children}</span>
         {summary ? <span className="request-example-summary">{summary}</span> : null}
       </span>
+      <ArrowRight aria-hidden="true" className="request-example-arrow" />
     </button>
   );
 }
