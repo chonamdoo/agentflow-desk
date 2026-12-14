@@ -71,6 +71,7 @@ import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
@@ -561,7 +562,7 @@ fun WorkingRoomStack(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(tokens.s1)
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2_5u),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -606,7 +607,7 @@ fun WorkingRoomStack(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
+                .padding(AgentFlowSpacing.s4u),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             items.forEach { item ->
@@ -698,7 +699,7 @@ private fun WorkingCompactButton(
                         base.innerTopHighlight(highlightColor = tokens.hl, shape = pillShape, borderColor = borderColor)
                     }
                 }
-                .padding(horizontal = 10.dp, vertical = 4.dp),
+                .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s1u),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
@@ -845,7 +846,7 @@ private fun WorkingNoteRow(note: WorkingNote) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 15.dp, vertical = 12.dp),
+            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
         verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -992,7 +993,7 @@ private fun WorkingDetailDrawer(
                 }
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                 ) {
                     if (split.thinkingMs > 0L) {
                         WorkingLegendItem(
