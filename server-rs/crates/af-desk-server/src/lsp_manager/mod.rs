@@ -24,7 +24,7 @@ use tokio::sync::{Mutex, OnceCell, RwLock, watch};
 use install::{
     BinaryOrigin, CompatibilityState, InstallArtifactSource, InstallBinding, InstallLifecycleState,
     LspInstallCoordinator, LspLanguage, ManualInstallGuide, VerifiedHttpsArtifactSource,
-    discover_installed_binary, verify_managed_binary_integrity,
+    verify_managed_binary_integrity,
 };
 use jsonrpc::{
     DocumentPositionQuery, LspConnection, NormalizedDiagnostic, NormalizedLocation,
@@ -490,9 +490,30 @@ impl LspManager {
             })
             .collect();
 
+        let disabled = self.is_disabled();
+        let policy_disabled = self.is_policy_disabled();
+        let estop_active = self.check_estop_active();
         let servers = LspLanguage::all()
             .iter()
             .map(|&lang| {
+                if disabled || policy_disabled || estop_active {
+                    return ServerDiscoverySnapshot {
+                        language: lang,
+                        server_name: lang.server_name().to_string(),
+                        installed: false,
+                        binary_path: None,
+                        origin: None,
+                        compatibility: CompatibilityState::NotInstalled,
+                        compatibility_reason: None,
+                        detected_version: None,
+                        required_runtime: lang.required_runtime().map(ToString::to_string),
+                        runtime_available: false,
+                        direct_install_supported: false,
+                        manual_guide: lang.manual_install_guide(),
+                        install_state: InstallLifecycleState::NotInstalled,
+                        last_install_error: self.installs.last_error_for(lang),
+                    };
+                }
                 let override_bin = self
                     .config
                     .binary_overrides
@@ -518,18 +539,18 @@ impl LspManager {
             })
             .collect();
 
-        let disabled = self.is_disabled();
-        let policy_disabled = self.is_policy_disabled();
         let disabled_reason = if disabled {
             Some("Disabled by AFDESK_B_OFF=1 or AFDESK_LSP_OFF=1".to_string())
         } else if policy_disabled {
             Some("Hard memory enforcement requested but unsupported on this host".to_string())
+        } else if estop_active {
+            Some("Emergency stop is active".to_string())
         } else {
             None
         };
 
         LspManagerStatus {
-            enabled: !disabled && !policy_disabled,
+            enabled: !disabled && !policy_disabled && !estop_active,
             disabled_reason,
             policy_disabled,
             enforcement_grade: self.enforcement_grade,
@@ -554,9 +575,14 @@ impl LspManager {
         }
     }
 
-    pub async fn rediscover(&self) -> LspManagerStatus {
-        self.installs.rediscover_all();
-        self.status().await
+    pub async fn rediscover(&self) -> Result<LspManagerStatus, LspError> {
+        self.ensure_operational().await?;
+        self.installs.rediscover_all().await;
+        Ok(self.status().await)
+    }
+
+    pub(crate) async fn ensure_operational_for_route(&self) -> Result<(), LspError> {
+        self.ensure_operational().await
     }
 
     pub async fn query(self: &Arc<Self>, req: LspReadRequest) -> Result<LspReadResponse, LspError> {
@@ -1264,9 +1290,7 @@ impl LspManager {
         if let Some(spec) = self.config.binary_overrides.get(&language) {
             return Ok((spec.binary.clone(), spec.args.clone()));
         }
-        if let Some(found) =
-            discover_installed_binary(&self.data_dir, language, self.config.path_override.as_ref())
-        {
+        if let Some(found) = self.installs.resolve_launch_binary(language) {
             if found.origin == BinaryOrigin::ManagedToolDir {
                 verify_managed_binary_integrity(&found.path)?;
             }

@@ -297,6 +297,28 @@ pub fn is_direct_install_supported_for_host(
     }
 }
 
+fn drain_bounded_pipe<R: Read + Send + 'static>(
+    mut reader: R,
+    cap: usize,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if out.len() < cap {
+                        let take = (cap - out.len()).min(n);
+                        out.extend_from_slice(&chunk[..take]);
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
 fn probe_binary_compatibility(
     language: LspLanguage,
     binary: &Path,
@@ -307,24 +329,34 @@ fn probe_binary_compatibility(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(path_var) = path_override {
-        cmd.env("PATH", path_var);
+    super::process::apply_safe_std_child_env(&mut cmd, path_override);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
     }
     let Ok(mut child) = cmd.spawn() else {
         return Err("binary_probe_spawn_failed".to_string());
     };
+    let mut pgid_guard = crate::providers::drivers::ProcessGroupGuard::new(
+        Some(child.id()),
+        Duration::from_millis(200),
+    );
+    let out_handle = child
+        .stdout
+        .take()
+        .map(|stdout| drain_bounded_pipe(stdout, 4096));
+    let err_handle = child
+        .stderr
+        .take()
+        .map(|stderr| drain_bounded_pipe(stderr, 4096));
     let deadline = std::time::Instant::now() + Duration::from_millis(VERSION_PROBE_TIMEOUT_MS);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let mut out_buf = Vec::new();
-                let mut err_buf = Vec::new();
-                if let Some(stdout) = child.stdout.take() {
-                    let _ = stdout.take(4096).read_to_end(&mut out_buf);
-                }
-                if let Some(stderr) = child.stderr.take() {
-                    let _ = stderr.take(4096).read_to_end(&mut err_buf);
-                }
+                pgid_guard.disarm();
+                let out_buf = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                let err_buf = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
                 let combined = format!(
                     "{}\n{}",
                     String::from_utf8_lossy(&out_buf),
@@ -352,15 +384,21 @@ fn probe_binary_compatibility(
             }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
+                    drop(pgid_guard);
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = out_handle.map(|h| h.join());
+                    let _ = err_handle.map(|h| h.join());
                     return Err("binary_probe_timeout".to_string());
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => {
+                drop(pgid_guard);
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = out_handle.map(|h| h.join());
+                let _ = err_handle.map(|h| h.join());
                 return Err("binary_probe_wait_failed".to_string());
             }
         }
@@ -503,32 +541,55 @@ pub fn probe_server_host(
                 manual_guide,
             };
         }
-        return match probe_binary_compatibility(language, &host_bin, path_override) {
-            Ok(version) => HostDiscoveryReport {
-                installed: true,
-                binary_path: Some(host_bin.display().to_string()),
-                origin: Some(BinaryOrigin::HostPath),
-                compatibility: CompatibilityState::Compatible,
-                compatibility_reason: None,
-                detected_version: version,
-                required_runtime,
-                runtime_available,
-                direct_install_supported,
-                manual_guide,
-            },
-            Err(reason) => HostDiscoveryReport {
-                installed: false,
-                binary_path: Some(host_bin.display().to_string()),
-                origin: Some(BinaryOrigin::HostPath),
-                compatibility: CompatibilityState::Incompatible,
-                compatibility_reason: Some(reason),
-                detected_version: None,
-                required_runtime,
-                runtime_available,
-                direct_install_supported,
-                manual_guide,
-            },
-        };
+        match probe_binary_compatibility(language, &host_bin, path_override) {
+            Ok(version) => {
+                return HostDiscoveryReport {
+                    installed: true,
+                    binary_path: Some(host_bin.display().to_string()),
+                    origin: Some(BinaryOrigin::HostPath),
+                    compatibility: CompatibilityState::Compatible,
+                    compatibility_reason: None,
+                    detected_version: version,
+                    required_runtime,
+                    runtime_available,
+                    direct_install_supported,
+                    manual_guide,
+                };
+            }
+            Err(reason) => {
+                if let Some(managed) = find_managed_binary(data_dir, language) {
+                    let managed_ver = managed
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .map(ToString::to_string);
+                    return HostDiscoveryReport {
+                        installed: true,
+                        binary_path: Some(managed.display().to_string()),
+                        origin: Some(BinaryOrigin::ManagedToolDir),
+                        compatibility: CompatibilityState::Compatible,
+                        compatibility_reason: None,
+                        detected_version: managed_ver,
+                        required_runtime,
+                        runtime_available,
+                        direct_install_supported,
+                        manual_guide,
+                    };
+                }
+                return HostDiscoveryReport {
+                    installed: false,
+                    binary_path: Some(host_bin.display().to_string()),
+                    origin: Some(BinaryOrigin::HostPath),
+                    compatibility: CompatibilityState::Incompatible,
+                    compatibility_reason: Some(reason),
+                    detected_version: None,
+                    required_runtime,
+                    runtime_available,
+                    direct_install_supported,
+                    manual_guide,
+                };
+            }
+        }
     }
 
     if let Some(managed) = find_managed_binary(data_dir, language) {
@@ -660,8 +721,7 @@ fn find_managed_binary(data_dir: &Path, language: LspLanguage) -> Option<PathBuf
         if !is_valid_executable_binary(&candidate) {
             continue;
         }
-        let pin_path = sha256_pin_path(&candidate);
-        if pin_path.exists() && verify_managed_binary_integrity(&candidate).is_err() {
+        if verify_managed_binary_integrity(&candidate).is_err() {
             continue;
         }
         return Some(candidate);
@@ -970,6 +1030,7 @@ impl InstallArtifactSource for VerifiedHttpsArtifactSource {
                 ));
             }
             let mut cmd = tokio::process::Command::new("curl");
+            let max_filesize = MAX_ARTIFACT_BYTES.to_string();
             cmd.args([
                 "--proto",
                 "=https",
@@ -981,6 +1042,8 @@ impl InstallArtifactSource for VerifiedHttpsArtifactSource {
                 "10",
                 "--max-time",
                 "120",
+                "--max-filesize",
+                max_filesize.as_str(),
                 "--fail",
                 "--silent",
                 "--show-error",
@@ -991,7 +1054,7 @@ impl InstallArtifactSource for VerifiedHttpsArtifactSource {
             .arg(source.https_url.trim())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .kill_on_drop(true);
             scrub_child_command_env(&mut cmd);
             #[cfg(unix)]
@@ -1055,16 +1118,22 @@ async fn reap_download_child(child: &mut tokio::process::Child, pid: Option<u32>
 }
 
 struct InProgressInstallGuard<'a> {
-    set: &'a Mutex<HashSet<LspLanguage>>,
+    coord: &'a LspInstallCoordinator,
     language: LspLanguage,
+    approval_id: String,
+    completed: bool,
 }
 
 impl<'a> InProgressInstallGuard<'a> {
     fn try_acquire(
-        set: &'a Mutex<HashSet<LspLanguage>>,
+        coord: &'a LspInstallCoordinator,
         language: LspLanguage,
+        approval_id: String,
     ) -> Result<Self, LspError> {
-        let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = coord
+            .in_progress_servers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !guard.insert(language) {
             return Err(LspError::new(
                 StatusCode::CONFLICT,
@@ -1072,16 +1141,43 @@ impl<'a> InProgressInstallGuard<'a> {
                 "An installation for this language server is already in progress",
             ));
         }
-        Ok(Self { set, language })
+        Ok(Self {
+            coord,
+            language,
+            approval_id,
+            completed: false,
+        })
+    }
+
+    fn mark_completed(&mut self) {
+        self.completed = true;
     }
 }
 
 impl Drop for InProgressInstallGuard<'_> {
     fn drop(&mut self) {
-        self.set
+        self.coord
+            .active_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.approval_id);
+        self.coord
+            .in_progress_servers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.language);
+        if !self.completed {
+            let mut states = self.coord.states.lock().unwrap_or_else(|e| e.into_inner());
+            if states.get(&self.language) == Some(&InstallLifecycleState::Installing) {
+                let fallback = if find_managed_binary(&self.coord.data_dir, self.language).is_some()
+                {
+                    InstallLifecycleState::Installed
+                } else {
+                    InstallLifecycleState::NotInstalled
+                };
+                states.insert(self.language, fallback);
+            }
+        }
     }
 }
 
@@ -1141,23 +1237,60 @@ impl LspInstallCoordinator {
                 override_binary,
             );
         }
-        let discovered =
-            discover_installed_binary(&self.data_dir, language, self.path_override.as_ref());
-        let current_bin = discovered.as_ref().map(|d| d.path.display().to_string());
+        let host_bin = find_host_binary(language, self.path_override.as_ref());
+        let managed_bin = find_managed_binary(&self.data_dir, language);
+        let host_str = host_bin.as_ref().map(|p| p.display().to_string());
+        let managed_str = managed_bin.as_ref().map(|p| p.display().to_string());
         if let Some(cached) = self
             .discovery_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&language)
             .cloned()
-            && cached.binary_path == current_bin
         {
-            return cached;
+            let matches_disk = match cached.origin {
+                Some(BinaryOrigin::ManagedToolDir) => cached.binary_path == managed_str,
+                Some(BinaryOrigin::HostPath) => cached.binary_path == host_str,
+                _ => cached.binary_path.is_none() && host_str.is_none() && managed_str.is_none(),
+            };
+            if matches_disk {
+                return cached;
+            }
         }
+        let discovered = match (host_bin, managed_bin) {
+            (Some(path), _) => Some(DiscoveredBinary {
+                path,
+                origin: BinaryOrigin::HostPath,
+            }),
+            (None, Some(path)) => Some(DiscoveredBinary {
+                path,
+                origin: BinaryOrigin::ManagedToolDir,
+            }),
+            (None, None) => None,
+        };
         fast_stat_discovery_report(language, self.path_override.as_ref(), discovered)
     }
 
-    pub fn rediscover_all(&self) {
+    pub async fn rediscover_all(&self) {
+        let data_dir = self.data_dir.clone();
+        let path_override = self.path_override.clone();
+        let probed = tokio::task::spawn_blocking(move || {
+            LspLanguage::all()
+                .iter()
+                .map(|&lang| {
+                    let report = probe_server_host(&data_dir, lang, path_override.as_ref(), None);
+                    (lang, report)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        if !probed.is_empty() {
+            self.commit_rediscovered_reports(probed);
+        }
+    }
+
+    fn commit_rediscovered_reports(&self, probed: Vec<(LspLanguage, HostDiscoveryReport)>) {
         self.last_errors
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1168,8 +1301,7 @@ impl LspInstallCoordinator {
             .unwrap_or_else(|e| e.into_inner());
         cache.clear();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        for &lang in LspLanguage::all() {
-            let report = probe_server_host(&self.data_dir, lang, self.path_override.as_ref(), None);
+        for (lang, report) in probed {
             let installed = report.installed;
             cache.insert(lang, report);
             let current = states.get(&lang).copied();
@@ -1182,9 +1314,68 @@ impl LspInstallCoordinator {
             if installed {
                 states.insert(lang, InstallLifecycleState::Installed);
             } else {
-                states.remove(&lang);
+                states.insert(lang, InstallLifecycleState::NotInstalled);
             }
         }
+    }
+
+    pub fn resolve_launch_binary(&self, language: LspLanguage) -> Option<DiscoveredBinary> {
+        let host_bin = find_host_binary(language, self.path_override.as_ref());
+        let managed_bin = find_managed_binary(&self.data_dir, language);
+        if let Some(host) = host_bin {
+            let host_str = host.display().to_string();
+            let cached = self
+                .discovery_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&language)
+                .cloned();
+            if let Some(report) = cached {
+                if report.origin == Some(BinaryOrigin::ManagedToolDir)
+                    && report.installed
+                    && let Some(managed) = managed_bin
+                {
+                    return Some(DiscoveredBinary {
+                        path: managed,
+                        origin: BinaryOrigin::ManagedToolDir,
+                    });
+                }
+                if report.origin == Some(BinaryOrigin::HostPath)
+                    && report.binary_path.as_deref() == Some(host_str.as_str())
+                    && report.compatibility == CompatibilityState::Incompatible
+                {
+                    return managed_bin.map(|managed| DiscoveredBinary {
+                        path: managed,
+                        origin: BinaryOrigin::ManagedToolDir,
+                    });
+                }
+                if report.origin == Some(BinaryOrigin::HostPath)
+                    && report.binary_path.as_deref() == Some(host_str.as_str())
+                    && report.installed
+                {
+                    return Some(DiscoveredBinary {
+                        path: host,
+                        origin: BinaryOrigin::HostPath,
+                    });
+                }
+            }
+            if managed_bin.is_some()
+                && probe_binary_compatibility(language, &host, self.path_override.as_ref()).is_err()
+            {
+                return managed_bin.map(|managed| DiscoveredBinary {
+                    path: managed,
+                    origin: BinaryOrigin::ManagedToolDir,
+                });
+            }
+            return Some(DiscoveredBinary {
+                path: host,
+                origin: BinaryOrigin::HostPath,
+            });
+        }
+        managed_bin.map(|managed| DiscoveredBinary {
+            path: managed,
+            origin: BinaryOrigin::ManagedToolDir,
+        })
     }
 
     pub fn state_for(&self, language: LspLanguage) -> InstallLifecycleState {
@@ -1196,6 +1387,18 @@ impl LspInstallCoordinator {
             .copied()
         {
             return explicit;
+        }
+        if let Some(cached) = self
+            .discovery_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&language)
+        {
+            return if cached.installed {
+                InstallLifecycleState::Installed
+            } else {
+                InstallLifecycleState::NotInstalled
+            };
         }
         if discover_installed_binary(&self.data_dir, language, self.path_override.as_ref())
             .is_some()
@@ -1411,8 +1614,8 @@ impl LspInstallCoordinator {
         }
         let intent =
             self.consume_intent_cas(binding, &request.approval_id, &request.intent_hash)?;
-        let _in_progress =
-            InProgressInstallGuard::try_acquire(&self.in_progress_servers, intent.language)?;
+        let mut in_progress =
+            InProgressInstallGuard::try_acquire(self, intent.language, intent.approval_id.clone())?;
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         self.active_cancels
             .lock()
@@ -1422,11 +1625,8 @@ impl LspInstallCoordinator {
 
         let result = self.execute_verified_install(&intent, &mut cancel_rx).await;
 
-        self.active_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&intent.approval_id);
-        drop(_in_progress);
+        in_progress.mark_completed();
+        drop(in_progress);
 
         match &result {
             Ok(_) => {

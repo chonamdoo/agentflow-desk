@@ -279,7 +279,13 @@ pub(super) const ROWS: &[Row] = &[
     },
     Row {
         capability: Capability::LspManager,
-        routes: &[],
+        routes: &[
+            route(Verb::Post, "/api/lsp/query"),
+            route(Verb::Post, "/api/lsp/rediscover"),
+            route(Verb::Post, "/api/lsp/install/preview"),
+            route(Verb::Post, "/api/lsp/install/approve"),
+            route(Verb::Post, "/api/lsp/install/cancel"),
+        ],
         state: lsp_manager_state,
     },
     Row {

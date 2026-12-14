@@ -1529,6 +1529,12 @@ async fn preinstalled_path_priority_numeric_version_and_zero_unattended_auto_ins
     assert_eq!(artifact_source.fetches(), 0);
     assert!(!data_dir.join("tools").exists());
 
+    let managed_payload = b"#!/bin/sh\nexit 0\n";
+    let managed_sha = {
+        let mut h = Sha256::new();
+        h.update(managed_payload);
+        format!("{:x}", h.finalize())
+    };
     for ver in ["v2.0.0", "v10.0.0", "1.9.0", "1.10.0"] {
         let dir = data_dir
             .join("tools")
@@ -1537,12 +1543,26 @@ async fn preinstalled_path_priority_numeric_version_and_zero_unattended_auto_ins
             .join(ver);
         fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("rust-analyzer");
-        fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(&bin, managed_payload).unwrap();
+        fs::write(format!("{}.sha256", bin.display()), &managed_sha).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+    let unpinned_dir = data_dir
+        .join("tools")
+        .join("lsp")
+        .join("rust-analyzer")
+        .join("v99.0.0");
+    fs::create_dir_all(&unpinned_dir).unwrap();
+    let unpinned_bin = unpinned_dir.join("rust-analyzer");
+    fs::write(&unpinned_bin, managed_payload).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&unpinned_bin, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let managed =
         discover_installed_binary(&data_dir, LspLanguage::Rust, Some(&OsString::new())).unwrap();

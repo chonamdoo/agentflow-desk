@@ -20,7 +20,10 @@ use af_desk_server::lsp_manager::install::{
     InstallSourceSpec, LspInstallCoordinator, LspLanguage, StrictOfflineRejectSource,
     cleanup_stale_partials_on_boot, probe_server_host, validate_archive_entry_path,
 };
-use af_desk_server::lsp_manager::process::SystemRssSampler;
+use af_desk_server::lsp_manager::process::{
+    EnforcementGrade, MemoryEnforcementPolicy, SystemRssSampler,
+};
+use af_desk_server::lsp_manager::routes::{LspRouteContext, try_handle_lsp};
 use af_desk_server::lsp_manager::{BinarySpec, LspError, LspManager, LspManagerConfig};
 use af_desk_server::providers::{
     AccountRuntimeEnv, IsolationScope, ResolvedPermission, SupportedProvider, TurnInstructions,
@@ -528,6 +531,24 @@ async fn ls2_discovery_compatibility_manual_guide_and_rediscover() {
     )
     .await;
     assert_eq!(unauth_st, StatusCode::UNAUTHORIZED);
+
+    let (disabled_st, disabled_body) = fixture
+        .owner_req(Method::POST, "/api/lsp/rediscover", None)
+        .await;
+    assert_eq!(
+        disabled_st,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{disabled_body}"
+    );
+    assert_eq!(disabled_body["error"]["code"], "capability_unavailable");
+    assert_eq!(disabled_body["error"]["capability"], "lsp.manager");
+    assert_eq!(disabled_body["error"]["reason"], "disabled");
+
+    fs::write(
+        fixture.data.join("settings.json"),
+        serde_json::to_vec_pretty(&json!({ "lsp": { "enabled": true } })).expect("settings"),
+    )
+    .expect("write settings");
 
     let (st, rediscovered) = fixture
         .owner_req(Method::POST, "/api/lsp/rediscover", None)
@@ -1423,5 +1444,482 @@ async fn ls2_class_b_afdesk_lsp_bridge_readonly_allowlist_worktree_estop_and_pro
 
     let _ = shutdown_tx.send(true);
     manager.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn ls2_r2_probe_env_scrub_pgid_reap_and_large_output_no_deadlock() {
+    if std::env::var("AFDESK_PROBE_CANARY").ok().as_deref() != Some("secret-canary-do-not-leak") {
+        let exe = std::env::current_exe().expect("current test exe");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "ls2_r2_probe_env_scrub_pgid_reap_and_large_output_no_deadlock",
+                "--nocapture",
+            ])
+            .env("AFDESK_PROBE_CANARY", "secret-canary-do-not-leak")
+            .env("AFDESK_VAULT_KEY", "vault-canary-do-not-leak")
+            .output()
+            .expect("spawn canary child test");
+        assert!(
+            output.status.success(),
+            "canary child test failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    assert_eq!(
+        std::env::var("AFDESK_PROBE_CANARY").as_deref(),
+        Ok("secret-canary-do-not-leak")
+    );
+    assert_eq!(
+        std::env::var("AFDESK_VAULT_KEY").as_deref(),
+        Ok("vault-canary-do-not-leak")
+    );
+
+    let root = std::env::temp_dir().join(format!("af-ls2-r2-probe-{}", Uuid::new_v4()));
+    let data = root.join("data");
+    let fake_bin = root.join("bin");
+    fs::create_dir_all(&data).expect("mkdir data");
+    fs::create_dir_all(&fake_bin).expect("mkdir bin");
+    let env_dump = root.join("probed-env.txt");
+    let big_script = format!(
+        "#!/bin/sh\n/usr/bin/env > '{}'\ni=0\nwhile [ \"$i\" -lt 1600 ]; do\n  echo \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n  echo \"err0123456789abcdef0123456789abcdef0123456789abcdef0123456789abc\" >&2\n  i=$((i + 1))\ndone\nexit 0\n",
+        env_dump.display()
+    );
+    make_executable(&fake_bin.join("rust-analyzer"), &big_script);
+    let path_override = OsString::from(fake_bin.as_os_str());
+    let report = probe_server_host(&data, LspLanguage::Rust, Some(&path_override), None);
+    assert!(report.installed, "{report:?}");
+    assert_eq!(report.compatibility, CompatibilityState::Compatible);
+
+    let dumped = fs::read_to_string(&env_dump).expect("read probed env dump");
+    assert!(
+        !dumped.contains("AFDESK_PROBE_CANARY"),
+        "canary env leaked: {dumped}"
+    );
+    assert!(
+        !dumped.contains("secret-canary-do-not-leak"),
+        "canary value leaked: {dumped}"
+    );
+    assert!(
+        !dumped.contains("AFDESK_VAULT_KEY"),
+        "vault key env leaked: {dumped}"
+    );
+    assert!(
+        !dumped.contains("vault-canary-do-not-leak"),
+        "vault key value leaked: {dumped}"
+    );
+
+    let child_pid_file = root.join("orphan-child.pid");
+    let hang_script = format!(
+        "#!/bin/sh\n/bin/sleep 30 &\necho $! > '{}'\nwait\n",
+        child_pid_file.display()
+    );
+    make_executable(&fake_bin.join("rust-analyzer"), &hang_script);
+    let hang_report = probe_server_host(&data, LspLanguage::Rust, Some(&path_override), None);
+    assert!(!hang_report.installed);
+    assert_eq!(hang_report.compatibility, CompatibilityState::Incompatible);
+    assert_eq!(
+        hang_report.compatibility_reason.as_deref(),
+        Some("binary_probe_timeout")
+    );
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    if let Ok(pid_txt) = fs::read_to_string(&child_pid_file)
+        && let Ok(pid) = pid_txt.trim().parse::<u32>()
+    {
+        let alive = std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(
+            !alive,
+            "timed-out probe descendant pid={pid} must be reaped"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn ls2_r2_rediscover_operational_gates_zero_probes_and_non_blocking_status() {
+    if let Ok(mode) = std::env::var("AFDESK_R2_ENV_BLOCK_MODE") {
+        let root = std::env::temp_dir().join(format!("af-ls2-r2-env-{mode}-{}", Uuid::new_v4()));
+        let data = root.join("data");
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&data).expect("mkdir data");
+        fs::create_dir_all(&fake_bin).expect("mkdir bin");
+        let marker = root.join("probe-count.log");
+        make_executable(
+            &fake_bin.join("rust-analyzer"),
+            &format!(
+                "#!/bin/sh\necho hit >> '{}'\necho 'rust-analyzer 1.0'\n",
+                marker.display()
+            ),
+        );
+        let (_tx, rx) = watch::channel(false);
+        let mut cfg = LspManagerConfig::default();
+        cfg.path_override = Some(OsString::from(fake_bin.as_os_str()));
+        let mgr = LspManager::start_with_options(
+            data.clone(),
+            format!("host-r2-{mode}"),
+            cfg,
+            Arc::new(SystemRssSampler),
+            Arc::new(StrictOfflineRejectSource),
+            rx,
+            None,
+        );
+        let st = mgr.status().await;
+        assert!(!st.enabled);
+        let err = mgr
+            .rediscover()
+            .await
+            .expect_err("must block under off env");
+        assert_eq!(err.code, "lsp_disabled");
+        assert!(!marker.exists(), "0 probes allowed under {mode}");
+        mgr.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+
+    for (mode, env_key) in [("b_off", "AFDESK_B_OFF"), ("lsp_off", "AFDESK_LSP_OFF")] {
+        let exe = std::env::current_exe().expect("current exe");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "ls2_r2_rediscover_operational_gates_zero_probes_and_non_blocking_status",
+                "--nocapture",
+            ])
+            .env("AFDESK_R2_ENV_BLOCK_MODE", mode)
+            .env(env_key, "1")
+            .output()
+            .expect("spawn env-off child");
+        assert!(
+            out.status.success(),
+            "env-off child {mode} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let root = std::env::temp_dir().join(format!("af-ls2-r2-gates-{}", Uuid::new_v4()));
+    let data = root.join("data");
+    let fake_bin = root.join("bin");
+    fs::create_dir_all(&data).expect("mkdir data");
+    fs::create_dir_all(&fake_bin).expect("mkdir bin");
+    let marker = root.join("probe-count.log");
+    make_executable(
+        &fake_bin.join("rust-analyzer"),
+        &format!(
+            "#!/bin/sh\necho hit >> '{}'\n/bin/sleep 0.25\necho 'rust-analyzer 1.0'\n",
+            marker.display()
+        ),
+    );
+    let path_override = OsString::from(fake_bin.as_os_str());
+    let db = open_test_db(&root);
+
+    let (_tx_pol, rx_pol) = watch::channel(false);
+    let mut pol_cfg = LspManagerConfig::default();
+    pol_cfg.path_override = Some(path_override.clone());
+    pol_cfg.memory_policy = MemoryEnforcementPolicy::RequireHardCap;
+    pol_cfg.enforcement_grade_override = Some(EnforcementGrade::MacOsBestEffortPgid);
+    let pol_mgr = LspManager::start_with_options(
+        data.clone(),
+        "host-r2-policy".into(),
+        pol_cfg,
+        Arc::new(SystemRssSampler),
+        Arc::new(StrictOfflineRejectSource),
+        rx_pol,
+        Some(Arc::clone(&db)),
+    );
+    assert!(!pol_mgr.status().await.enabled);
+    let pol_err = pol_mgr
+        .rediscover()
+        .await
+        .expect_err("policy disabled must reject rediscover");
+    assert_eq!(pol_err.code, "lsp_policy_disabled");
+    assert!(!marker.exists(), "0 probes under memory policy disable");
+    pol_mgr.shutdown().await;
+
+    let (_tx, rx) = watch::channel(false);
+    let mut cfg = LspManagerConfig::default();
+    cfg.path_override = Some(path_override);
+    let mgr = LspManager::start_with_options(
+        data.clone(),
+        "host-r2-op".into(),
+        cfg,
+        Arc::new(SystemRssSampler),
+        Arc::new(StrictOfflineRejectSource),
+        rx,
+        Some(Arc::clone(&db)),
+    );
+
+    let hold_resp = try_handle_lsp(
+        &Method::POST,
+        "/api/lsp/rediscover",
+        &LspRouteContext {
+            manager: &mgr,
+            host_mode: HostMode::BootHold,
+            actor: "desktop_owner:local",
+            body: &[],
+            csp_host: None,
+            skip_csp: true,
+        },
+    )
+    .await
+    .expect("boot hold matches");
+    assert_eq!(hold_resp.status(), StatusCode::CONFLICT);
+    assert!(!marker.exists(), "0 probes under BootHold");
+
+    db.set_estop(true).expect("enable estop");
+    assert!(!mgr.status().await.enabled);
+    let estop_err = mgr
+        .rediscover()
+        .await
+        .expect_err("estop must reject rediscover");
+    assert_eq!(estop_err.code, "estop_active");
+    assert!(!marker.exists(), "0 probes under E-STOP");
+    db.set_estop(false).expect("clear estop");
+
+    let mgr_clone = Arc::clone(&mgr);
+    let rediscover_task = tokio::spawn(async move { mgr_clone.rediscover().await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let t0 = std::time::Instant::now();
+    let _mid_status = mgr.status().await;
+    assert!(
+        t0.elapsed() < Duration::from_millis(120),
+        "status() must not block on in-flight rediscover (elapsed={:?})",
+        t0.elapsed()
+    );
+    let ok_status = rediscover_task
+        .await
+        .expect("join rediscover")
+        .expect("operational rediscover succeeds");
+    assert!(ok_status.enabled);
+    assert!(
+        marker.exists(),
+        "positive operational rediscover must run probe"
+    );
+    mgr.shutdown().await;
+
+    let fixture = Ls2ServerFixture::start().await;
+    let (snap_st, snap) = fixture.owner_req(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(snap_st, StatusCode::OK);
+    assert_eq!(
+        snap["capabilities"]["items"]["lsp.manager"],
+        json!({ "state": "unavailable", "reason": "disabled" })
+    );
+    for route_path in [
+        "/api/lsp/query",
+        "/api/lsp/rediscover",
+        "/api/lsp/install/preview",
+        "/api/lsp/install/approve",
+        "/api/lsp/install/cancel",
+    ] {
+        let (st, body) = fixture
+            .owner_req(Method::POST, route_path, Some(json!({})))
+            .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{route_path}: {body}");
+        assert_eq!(body["error"]["code"], "capability_unavailable");
+        assert_eq!(body["error"]["capability"], "lsp.manager");
+        assert_eq!(body["error"]["reason"], "disabled");
+    }
+    let (status_st, _) = fixture
+        .owner_req(Method::GET, "/api/lsp/status", None)
+        .await;
+    assert_eq!(status_st, StatusCode::OK);
+    fixture.shutdown().await;
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn ls2_r2_broken_host_proxy_falls_back_to_managed_and_raii_drop_cleans_install() {
+    let root = std::env::temp_dir().join(format!("af-ls2-r2-fallback-{}", Uuid::new_v4()));
+    let data = root.join("data");
+    let fake_bin = root.join("bin");
+    fs::create_dir_all(&data).expect("mkdir data");
+    fs::create_dir_all(&fake_bin).expect("mkdir bin");
+    let db = open_test_db(&root);
+
+    make_executable(
+        &fake_bin.join("rust-analyzer"),
+        "#!/bin/sh\necho \"error: Unknown binary 'rust-analyzer' in official toolchain\" >&2\nexit 1\n",
+    );
+    let path_override = OsString::from(fake_bin.as_os_str());
+
+    let v1_bytes = b"#!/bin/sh\necho 'rust-analyzer 2026-01-01'\n".to_vec();
+    let v1_sha = sha256_hex(&v1_bytes);
+    let mut payloads = BTreeMap::new();
+    payloads.insert("2026-01-01".to_string(), v1_bytes.clone());
+    let source = Arc::new(PayloadArtifactSource {
+        payloads,
+        fetches: AtomicUsize::new(0),
+    });
+    let coord = LspInstallCoordinator::new(
+        data.clone(),
+        Some(Arc::clone(&db)),
+        Some(path_override.clone()),
+        source,
+    );
+
+    coord.rediscover_all().await;
+    let broken_report = coord.discovery_report_for(LspLanguage::Rust, None);
+    assert!(!broken_report.installed);
+    assert_eq!(
+        broken_report.compatibility,
+        CompatibilityState::Incompatible
+    );
+    assert_eq!(
+        coord.state_for(LspLanguage::Rust),
+        InstallLifecycleState::NotInstalled
+    );
+
+    let binding = InstallBinding {
+        owner: "desktop_owner:local".into(),
+        host: "host-r2-fallback".into(),
+        root: fs::canonicalize(&data).unwrap().display().to_string(),
+        policy_generation: 1,
+    };
+    let intent_v1 = coord
+        .preview_install(
+            &binding,
+            InstallPreviewInput {
+                language: LspLanguage::Rust,
+                version: "2026-01-01".into(),
+                source: InstallSourceSpec {
+                    official_provider: "rust-lang".into(),
+                    https_url: "https://github.com/rust-lang/rust-analyzer/releases/download/2026-01-01/rust-analyzer".into(),
+                    sha256: v1_sha,
+                    size_bytes: v1_bytes.len() as u64,
+                },
+            },
+        )
+        .expect("preview v1");
+    let res_v1 = coord
+        .approve_and_install(
+            &binding,
+            InstallApprovalRequest {
+                approval_id: intent_v1.approval_id,
+                intent_hash: intent_v1.intent_hash,
+                origin: ApprovalOrigin::Owner,
+            },
+        )
+        .await
+        .expect("install v1");
+    assert_eq!(res_v1.state, InstallLifecycleState::Installed);
+
+    let unpinned_dir = data
+        .join("tools")
+        .join("lsp")
+        .join("rust-analyzer")
+        .join("2099-01-01");
+    make_executable(
+        &unpinned_dir.join("rust-analyzer"),
+        "#!/bin/sh\necho unpinned\n",
+    );
+
+    coord.rediscover_all().await;
+    let fallback_report = coord.discovery_report_for(LspLanguage::Rust, None);
+    assert!(fallback_report.installed, "{fallback_report:?}");
+    assert_eq!(fallback_report.origin, Some(BinaryOrigin::ManagedToolDir));
+    assert_eq!(
+        fallback_report.compatibility,
+        CompatibilityState::Compatible
+    );
+    assert_eq!(
+        fallback_report.binary_path.as_deref(),
+        Some(res_v1.installed_path.display().to_string().as_str())
+    );
+    assert_eq!(
+        coord.state_for(LspLanguage::Rust),
+        InstallLifecycleState::Installed
+    );
+    let launch_bin = coord
+        .resolve_launch_binary(LspLanguage::Rust)
+        .expect("resolve launch binary");
+    assert_eq!(launch_bin.origin, BinaryOrigin::ManagedToolDir);
+    assert_eq!(launch_bin.path, res_v1.installed_path);
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let drop_source = Arc::new(GatedArtifactSource {
+        payload: b"#!/bin/sh\necho dropped\n".to_vec(),
+        fetches: Arc::new(AtomicUsize::new(0)),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    let drop_coord = Arc::new(LspInstallCoordinator::new(
+        data.clone(),
+        Some(Arc::clone(&db)),
+        Some(path_override),
+        drop_source,
+    ));
+    let drop_intent = drop_coord
+        .preview_install(
+            &binding,
+            InstallPreviewInput {
+                language: LspLanguage::Rust,
+                version: "2026-06-01".into(),
+                source: InstallSourceSpec {
+                    official_provider: "rust-lang".into(),
+                    https_url: "https://github.com/rust-lang/rust-analyzer/releases/download/2026-06-01/rust-analyzer".into(),
+                    sha256: sha256_hex(b"#!/bin/sh\necho dropped\n"),
+                    size_bytes: 23,
+                },
+            },
+        )
+        .expect("preview dropped");
+    let c_drop = Arc::clone(&drop_coord);
+    let b_drop = binding.clone();
+    let handle = tokio::spawn(async move {
+        let _ = c_drop
+            .approve_and_install(
+                &b_drop,
+                InstallApprovalRequest {
+                    approval_id: drop_intent.approval_id,
+                    intent_hash: drop_intent.intent_hash,
+                    origin: ApprovalOrigin::Owner,
+                },
+            )
+            .await;
+    });
+    entered.notified().await;
+    handle.abort();
+    let _ = handle.await;
+    assert_eq!(
+        drop_coord.state_for(LspLanguage::Rust),
+        InstallLifecycleState::Installed
+    );
+    let retry_intent = drop_coord
+        .preview_install(
+            &binding,
+            InstallPreviewInput {
+                language: LspLanguage::Rust,
+                version: "2026-07-01".into(),
+                source: InstallSourceSpec {
+                    official_provider: "rust-lang".into(),
+                    https_url: "https://github.com/rust-lang/rust-analyzer/releases/download/2026-07-01/rust-analyzer".into(),
+                    sha256: sha256_hex(b"#!/bin/sh\necho dropped\n"),
+                    size_bytes: 23,
+                },
+            },
+        )
+        .expect("preview retry after abort");
+    release.notify_one();
+    let retry_res = drop_coord
+        .approve_and_install(
+            &binding,
+            InstallApprovalRequest {
+                approval_id: retry_intent.approval_id,
+                intent_hash: retry_intent.intent_hash,
+                origin: ApprovalOrigin::Owner,
+            },
+        )
+        .await
+        .expect("subsequent install succeeds after dropped future RAII cleanup");
+    assert_eq!(retry_res.state, InstallLifecycleState::Installed);
+
     let _ = fs::remove_dir_all(&root);
 }
