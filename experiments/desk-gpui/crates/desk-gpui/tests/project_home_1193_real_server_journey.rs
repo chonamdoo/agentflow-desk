@@ -111,9 +111,40 @@ fn real_server_phase_a_project_home_read_paths_create_zero_sessions() {
     let project_dir = srv.home.join("neutral-workspace");
     std::fs::create_dir_all(&project_dir).expect("create project_dir");
     let project_path = project_dir.to_str().expect("project path utf8");
-    let added_id = rt
-        .block_on(client.add_project_by_path(project_path))
-        .expect("POST /api/af/project-add on real af-desk-server");
+    let create_body = serde_json::json!({
+        "name": "중립 프로젝트",
+        "source": {
+            "type": "local",
+            "path": project_path
+        }
+    })
+    .to_string();
+    let create_out = Command::new("curl")
+        .arg("-fsS")
+        .arg("-X")
+        .arg("POST")
+        .arg("-H")
+        .arg(format!("Authorization: Bearer {}", srv.token))
+        .arg("-H")
+        .arg("Content-Type: application/json")
+        .arg("-d")
+        .arg(&create_body)
+        .arg(format!("{}/api/projects", srv.url))
+        .output()
+        .expect("POST /api/projects via curl");
+    assert!(
+        create_out.status.success(),
+        "POST /api/projects failed: {}",
+        String::from_utf8_lossy(&create_out.stderr)
+    );
+    let created: serde_json::Value =
+        serde_json::from_slice(&create_out.stdout).expect("parse created project JSON");
+    let added_id = created
+        .get("project")
+        .and_then(|p| p.get("id"))
+        .or_else(|| created.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
     assert!(added_id.is_some());
 
     let bots = rt
