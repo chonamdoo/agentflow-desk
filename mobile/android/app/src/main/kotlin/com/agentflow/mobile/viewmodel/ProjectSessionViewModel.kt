@@ -465,15 +465,17 @@ class ProjectSessionViewModel internal constructor(
                         }
                     } else if (!pending.preservesDraft) {
                         if (latest.sessionId == pending.sessionId) {
-                            val remainingText = if (latest.inputText.trim() == pending.submittedText) "" else latest.inputText
-                            val remainingAttachments = latest.attachments
-                                .filterNot { it.id in pending.submittedAttachmentIds }
-                                .toImmutableList()
-                            mutableState.value = latest.copy(
-                                inputText = remainingText,
-                                attachments = remainingAttachments,
-                            )
-                            saveCurrentSessionDraft()
+                            if (!latest.isSending) {
+                                val remainingText = if (latest.inputText.trim() == pending.submittedText) "" else latest.inputText
+                                val remainingAttachments = latest.attachments
+                                    .filterNot { it.id in pending.submittedAttachmentIds }
+                                    .toImmutableList()
+                                mutableState.value = latest.copy(
+                                    inputText = remainingText,
+                                    attachments = remainingAttachments,
+                                )
+                                saveCurrentSessionDraft()
+                            }
                         } else {
                             val saved = draftsBySessionId[pending.sessionId]
                             if (saved != null) {
