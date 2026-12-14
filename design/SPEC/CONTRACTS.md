@@ -1593,7 +1593,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
   - `lsp.manager`, `lsp.bridge`(LS0, `#1015`, §36): 언어 중립 외부 LSP 수퍼바이저 및 읽기 전용 `afdesk_lsp` 브리지.
 - **소유자 승인 확장 기능 표지 (`#1194#issuecomment-7689646955`, `#1193` Phase B 대안 A, `NotBuilt == 0` 래칫 준수).** 아래 3종을 `CapabilityId`에 등록하며, 서버 구현과 E2E 검증이 완료되기 전까지 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다:
   - `projects.materials`(`CapabilityId::ProjectsMaterials`, B1, `#1194`, §46.1): 정적 라우트 게이트 `GET /api/projects/**/materials` 및 `GET /api/projects/**/materials/**`.
-  - `sessions.material_ref_guard`(`CapabilityId::SessionsMaterialRefGuard`, B3, `#1194`, §46.2): 공용 기존 전송 경로(`POST /api/sessions`, `POST /api/orchestration/home/project-request`, `POST /api/bots/:id/messages`, `POST /api/bots/rooms/:roomId/messages` 및 별칭 `POST /api/rooms/:roomId/messages`) 핸들러 조건 게이트(`materialRef` 지정 시에만 `503 capability_unavailable`; `materialRef` 미지정 일반 전송은 무영향).
+  - `sessions.material_ref_guard`(`CapabilityId::SessionsMaterialRefGuard`, B3, `#1194`, §46.2): 공용 기존 전송 경로 5종(`POST /api/sessions`, `POST /api/sessions/:id/messages`, `POST /api/orchestration/home/project-request`, `POST /api/bots/:id/messages`, `POST /api/bots/rooms/:roomId/messages` 및 별칭 `POST /api/rooms/:roomId/messages`) 핸들러 조건 게이트(`materialRef` 지정 시에만 `503 capability_unavailable`; `materialRef` 미지정 일반 전송은 무영향).
   - `bots.result_checklists`(`CapabilityId::BotsResultChecklists`, B2, `#1194`, §46.3): 정적 라우트 게이트 `GET /api/bots/**/result-checklists/**` 및 `PATCH /api/bots/**/result-checklists/**`.
 
 ---
@@ -2203,7 +2203,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 3. **비밀·내부·심볼릭링크·경로 탈출 차단 (`M3`).**
    - `af-protocol/src/policy.rs`의 단일 정책 상수(`FORBIDDEN_CONFIG_FILENAMES`, `.env`, `.env.*`, `FORBIDDEN_CONFIG_EXTENSIONS`, 보호 디렉터리 판정)를 재사용한다.
    - 보호 디렉터리(`.git`, `.agent-flow`, `.ssh`, `.aws`, `node_modules`, `<data_dir>`, `<data_dir>/vault`, 프로바이더 로그인 디렉터리)와 비밀 파일·확장자(`.pem`, `.key`, `.p12`, `.pfx`, `.keystore`, `.jks`, 대소문자 무시)는 목록에서 완전히 제외하고 단건 조회 시 **`403 material_permission_denied`**로 거부한다(파일 존재 여부·크기·발췌 누출 0건).
-   - 심볼릭 링크는 `symlink_metadata`/`file_type().is_symlink()` 단계에서 목록 제외 및 단건 거절한다. 추가로 `canonicalize(target).starts_with(canonicalize(project_root))`를 검증해 `..`, NUL 바이트, 루트 이탈 경로를 전면 차단한다.
+   - 심볼릭 링크 및 TOCTOU 치환 방어: 프로젝트 루트에서 대상 파일까지 경로 구성요소별(component-wise) `symlink_metadata()`/`file_type().is_symlink()` 순회로 중간 디렉터리·최종 대상의 심볼릭 링크를 목록 제외 및 단건 거절(`403 material_permission_denied`)한다. 추가로 `canonicalize(target).starts_with(canonicalize(project_root))`로 `..`, NUL 바이트, 루트 이탈 경로를 전면 차단하며, 실제 미리보기·SHA-256 바이트 읽기는 `O_NOFOLLOW` 플래그로 연 일반 파일 디스크립터에서만 수행해 검사-열기 사이의 심볼릭 링크 치환 경합(TOCTOU)을 닫는다.
 4. **정렬·응답 스키마·캐시·읽기 무부작용 (`M5`, `M6`).**
    - 목록 정렬: `mtime DESC, relPath ASC`(결정적 동률 정렬).
    - 단건·목록 항목 공통 메타데이터:
@@ -2229,8 +2229,9 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ### 46.2 B3 — 전송 전 서버 권위 `materialRef` 재검증 계약 (`sessions.material_ref_guard`)
 
 1. **적용 전송 엔드포인트 및 기능 표지.**
-   - 대상 전송 경로 4종(별칭 포함):
-     - `POST /api/sessions`
+   - 대상 전송 경로 5종(별칭 포함):
+     - `POST /api/sessions` (신규 세션 생성 전송)
+     - `POST /api/sessions/:id/messages` (기존 세션 후속 전송, `creates_session = false` — DB 메시지 쓰기·프로바이더 호출 이전에 동일한 5단계 사전 재검증을 수행하며 4단계에서 `materialRef.projectId == session.projectId`를 강제하고 세션에 일치하는 프로젝트가 없으면 거절)
      - `POST /api/orchestration/home/project-request`
      - `POST /api/bots/:id/messages`
      - `POST /api/bots/rooms/:roomId/messages` 및 별칭 `POST /api/rooms/:roomId/messages`(§39)
@@ -2250,9 +2251,9 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    서버는 어떠한 세션 생성, DB 메시지 저장, 프로바이더 호출도 시작하기 전에 아래 5단계를 순서대로 재검증한다:
    1. **권한 재검증 (`S1`):** 호출자 인증·`mobile:readonly` 차단·`allowed_project_ids` 포함·§46.1 비밀/내부/심볼릭링크/루트 경계 검증. 실패 시 **`403 material_permission_denied`**(프로젝트 비허용은 `403 project_forbidden`, 읽기 전용은 `403 readonly_forbidden` 허용 — 모두 HTTP `403`·부작용 0건).
    2. **존재 재검증 (`S1`):** 대상 정규 파일이 디스크에 살아 있고 읽기 가능한지 확인. 삭제·이동·접근 불가 시 **`410 material_unavailable`**.
-   3. **SHA-256 버전 재검증 (`S2`):** 현재 파일 바이트의 SHA-256을 다시 계산해 `materialRef.sha256`과 대조. 불일치(드리프트) 시 **`409 material_version_mismatch`**.
-   4. **수신자·프로젝트 일치 재검증 (`S3`):** `materialRef.projectId`가 요청 대상(세션 프로젝트, 홈 프로젝트, 바인딩된 봇/룸 프로젝트 및 유효 멤버)과 일치하는지 확인. 불일치 시 **`409 material_recipient_mismatch`**.
-   5. **자료-요청 정합성 재검증 (`S3`):** 서버 Rust 분류기가 검증된 라이브 자료 `kind`와 대상 요청 작업 분류를 대조한다(예: 비코드 `document`/`notes` 원고·행사 메모 자료에 코드 변경·PR 검토·브랜치/병합 요청을 조합한 경우). 불일치 시 **`409 material_request_mismatch`**. 시안 `home.js`의 하드코딩 정규식을 클라이언트 권위 규칙으로 복제하는 것을 금지하며, 서버가 유일한 판정 주체다.
+   3. **SHA-256 및 라이브 `kind` 버전 재검증 (`S2`):** §46.1(3)의 구성요소별 `symlink_metadata` 순회와 `O_NOFOLLOW`로 연 파일 디스크립터에서 현재 파일 바이트의 SHA-256과 서버 판정 `live_kind`를 다시 계산한다. 서버가 검증한 `live_kind`가 유일한 권위 값이며, `materialRef.sha256 != live_sha256`이거나 클라이언트가 보낸 `materialRef.kind != live_kind`(예: 실제 `"document"` 파일에 `"code"`로 위조 제출)이면 즉시 **`409 material_version_mismatch`**로 거절한다(세션 0건·전송 0건·초안 및 첨부 보존).
+   4. **수신자·프로젝트 일치 재검증 (`S3`):** `materialRef.projectId`가 요청 대상(신규 세션의 대상 프로젝트, 기존 세션 `POST /api/sessions/:id/messages`의 `session.projectId` — 세션에 일치하는 프로젝트가 없거나 미바인딩이면 즉시 거절 —, 홈 프로젝트, 바인딩된 봇/룸 프로젝트 및 유효 멤버)과 일치하는지 확인. 불일치 시 **`409 material_recipient_mismatch`**.
+   5. **자료-요청 정합성 재검증 (`S3`):** 서버 Rust 분류기가 클라이언트 입력 `materialRef.kind`가 아니라 3단계에서 서버가 재산출한 유일 권위 `live_kind`와 대상 요청 작업 분류를 대조한다(예: 비코드 `document`/`notes` 원고·행사 메모 자료에 코드 변경·PR 검토·브랜치/병합 요청을 조합한 경우). 불일치 시 **`409 material_request_mismatch`**. 시안 `home.js`의 하드코딩 정규식을 클라이언트 권위 규칙으로 복제하는 것을 금지하며, 서버가 유일한 판정 주체다.
 3. **거절 시 무부작용 및 초안·첨부 보존 (`S4`, `S5`).**
    - 오류 응답은 표준 봉투 `{"error":{"code":"<위 코드>","message":"…"}}`를 따른다(§28).
    - 위 어느 단계에서든 거절되면 서버는 **세션 생성 0건, 전송 실행 0건, DB 메시지 기록 0건, 프로바이더 호출 0건**을 보장한다(`S4`).
@@ -2267,7 +2268,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 2. **전용 엔드포인트·DB 경계 및 기능 표지 (`C3`, `C4`).**
    - 기능 표지(§28): `CapabilityId::BotsResultChecklists`(`"bots.result_checklists"`).
    - 조회: `GET /api/bots/:id/result-checklists/:blockId`
-   - 토글 저장: `PATCH /api/bots/:id/result-checklists/:blockId/items/:itemId` (본문 `{"checked": true | false, "conversationId"?: "string", "label"?: "string"}`)
+   - 토글 저장: `PATCH /api/bots/:id/result-checklists/:blockId/items/:itemId` (본문 `{"checked": true | false, "conversationId"?: "string"}` — 비영속 필드를 두지 않아 요청 본문·SQLite 표 `bot_result_checklist_items`·응답 `{ itemId, checked, updatedAt }`를 100% 일치시킨다)
    - 응답 스키마:
      ```json
      {
@@ -2286,17 +2287,21 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
      }
      ```
    - DB 경계(`af-desk-db`, 추가 전용 마이그레이션): 전용 표 `bot_result_checklist_items`에 복합 기본키 `(bot_id, block_id, item_id)`로 영속한다(`bot_id`, `block_id`, `item_id`, `conversation_id`, `checked`, `updated_at`, `updated_by_actor`). `bot_approvals`, `af_delegations`, `af` 원장 파일에는 쓰지 않는다.
+   - 식별자·상한·대화 결속·승인 블록 충돌 검증 (`C1`, `C3`):
+     - `blockId`와 `itemId`는 안전한 ASCII 문자 집합(`[A-Za-z0-9._:-]`) 및 길이 `1..=128`로 제한하고, `(bot_id, block_id)`당 저장 항목 상한은 `<= 100`으로 제한한다(기존 `itemId` 갱신은 허용, 신규 삽입이 상한 초과이거나 형식·길이 위반이면 **`400 invalid_checklist_input`**으로 거절).
+     - `conversationId` 결속 일관성: `(bot_id, block_id)`가 이미 다른 `conversation_id`에 결속돼 있거나 요청 `conversationId`가 해당 봇의 대화가 아니면 **`409 checklist_conversation_mismatch`**로 거절한다(기존 행 미변경).
+     - 승인 블록 충돌 거절: `blockId`가 승인 요청을 담는 블록(`bot_approvals` 행 존재 또는 승인 동작 카드 블록)을 가리키면 **`409 checklist_approval_block_conflict`**로 거절하고 `bot_approvals`와 체크리스트 행을 변경하지 않는다(`C1`).
    - 권한 가드(`C3`): `GET`은 `local`·`ssh-attach`·`mobile:standard`·`mobile:readonly` 허용(`qa:node`·미인증 `401`/`403`, 봇이 프로젝트에 바인딩된 경우 `allowed_project_ids` 강제). `PATCH`는 `mobile:readonly`에 **`403 readonly_forbidden`**, 비허용 프로젝트·타 호스트/소유권 불일치에 **`403 project_forbidden`**(또는 `403 forbidden`), 존재하지 않는 봇에 `404`를 반환한다.
    - 왕복·재연결 영속(`C4`): 클라이언트는 대화 재진입, 홈·다른 탭 왕복, 네트워크 재연결 시 `GET /api/bots/:id/result-checklists/:blockId`로 서버 영속 상태를 재수화한다. `bots.result_checklists` 표지가 `disabled`/미지원인 서버에서는 `genui/submit` 우회나 거짓 영속 표시를 금지한다.
 
 ### 46.4 정형 모델 검증 및 비모델화 항목 검증 기준
 
-- **정형 모델 (`IMPLEMENTER-GUIDE §8`):** `design/model/src/bin/project_materials_model.rs`(모델 19a·19b·19c, 출력 `design/model/project_materials_output.txt`)가 대안 A 설계에서 `M1`–`M6`, `S1`–`S5`, `C1`–`C4` 반례 `0`건과 기준선 3종 + 변이 16종의 기대 반례 100% 검출을 증명한다. `abort_model`과 `gates_model`은 전이 무변경으로 반례 `0`건을 유지한다.
+- **정형 모델 (`IMPLEMENTER-GUIDE §8`):** `design/model/src/bin/project_materials_model.rs`(모델 19a·19b·19c, 출력 `design/model/project_materials_output.txt`)가 대안 A 설계에서 `M1`–`M6`, `S1`–`S5`, `C1`–`C4` 반례 `0`건과 기준선 3종 + 단일 결함 변이 19종의 기대 반례 100% 검출을 증명한다. `abort_model`과 `gates_model`은 전이 무변경으로 반례 `0`건을 유지한다.
 - **모델로 표현할 수 없는 구현 세부 및 필수 재현 검증 명령:**
   1. HTTP JSON 필드 대소문자·봉투 형식 및 `Cache-Control: no-store` 헤더 실측: 서버 통합 시험(`af-desk-server` B1/B3/B2 E2E) 및 `curl -i` 실서버 검증.
-  2. OS 파일시스템 심볼릭 링크·대소문자 무시 경로 정규화(`canonicalize`/`symlink_metadata`) 및 `FORBIDDEN_CONFIG_FILENAMES` 실파일 차단: 임시 디렉터리에 `.env`, `.env.local`, `.git/config`, `.agent-flow/x`, 탈출 심볼릭 링크를 배치한 Rust 통합 시험.
-  3. 실파일 바이트 SHA-256 계산과 전송 직전 디스크 수정 드리프트(`409 material_version_mismatch`): 실파일 수정 전후 `POST` 통합 시험.
-  4. SQLite `bot_result_checklist_items` DDL 마이그레이션, 서버 재기동 후 재수화, `bot_approvals` 행 0건 검증: `af-desk-db`·`af-desk-server` 통합 시험.
+  2. OS 파일시스템 경로 구성요소별 `symlink_metadata` 순회·`O_NOFOLLOW` 파일 열기(TOCTOU 심볼릭 링크 치환 방어)·대소문자 무시 경로 정규화(`canonicalize`) 및 `FORBIDDEN_CONFIG_FILENAMES` 실파일 차단: 임시 디렉터리에 `.env`, `.env.local`, `.git/config`, `.agent-flow/x`, 중간 디렉터리·최종 파일 탈출 심볼릭 링크를 배치한 Rust 통합 시험.
+  3. 실파일 바이트 SHA-256 계산, 전송 직전 디스크 수정 드리프트 및 클라이언트 위조 `materialRef.kind != live_kind` 거절(`409 material_version_mismatch`, `POST /api/sessions/:id/messages` 포함 5개 전송 경로): 실파일 수정 전후 및 위조 `kind` 제출 `POST` 통합 시험.
+  4. SQLite `bot_result_checklist_items` DDL 마이그레이션, 서버 재기동 후 재수화, `bot_approvals` 행 0건, `blockId`/`itemId` 형식·길이·`<= 100` 상한(`400`), `conversationId` 불일치·승인 블록 충돌(`409`) 검증: `af-desk-db`·`af-desk-server` 통합 시험.
   5. Web·GPUI·Android·iOS 4플랫폼 초안·첨부 보존 및 홈 왕복 체크 상태 유지: 각 플랫폼 실서버 E2E 및 `#1042` 4플랫폼 실기기 대조 검증.
 
 ---
@@ -2307,7 +2312,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
-| 1 | `§46` 신설 및 `§7.6`·`§28` 개정(`#1194#issuecomment-7689646955`, `#1193` Phase B): (a) **B1(`§46.1`, `projects.materials`)** 전용 `GET /api/projects/:id/materials`·`GET /api/projects/:id/materials/:materialId?forSend=` 신설(`mtime DESC` 정렬, `sha256`, `Cache-Control: no-store`, `allowed_project_ids`, `af-protocol` 비밀·내부·심볼릭링크·루트 이탈 차단, `mobile:readonly` `forSend=true` `403`, `/api/files` 원격 차단 유지, 읽기 부작용 0건), (b) **B3(`§46.2`, `sessions.material_ref_guard`)** 4개 전송 경로의 선택 필드 `materialRef`에 대해 세션·메시지·전송 전 서버 권위 5단계 재검증(권한 `403` → 존재 `410` → SHA-256 `409` → 수신자 `409` → 요청 정합성 `409 material_request_mismatch`, 거절 시 세션 0건·전송 0건·초안/첨부 보존, 시안 정규식 복제 금지), (c) **B2(`§46.3`, `bots.result_checklists`)** 1:1 봇 비승인 결과 카드 체크리스트 전용 `GET/PATCH /api/bots/:id/result-checklists/:blockId` 및 SQLite `bot_result_checklist_items` 경계 신설(`isRunDoneTruth: false`, `createsApproval: false`, `genui/submit`·`run.done` 완전 분리, `mobile:readonly`·비소유자 `403`) | 비-GitHub 프로젝트 최근 자료 조회 시 기존 `/api/projects/:id/files`·`/api/files`의 비밀·심볼릭링크·권한 우회를 차단하고, 클라이언트 정규식 우회·구버전 오전송·가짜 승인 생성·`run.done` 진실 오염을 서버 권위 계약으로 선제 방지하기 위함(`project_materials_model` 모델 19a·19b·19c 대안 A 반례 0, 기준선 3+변이 16 전수 검출, `abort_model`·`gates_model` 무변경) | `design/model`(`project_materials_model.rs`, `coverage.tsv`), `af-protocol`(`capabilities.rs`, `policy.rs`), `af-desk-db`(`bot_result_checklist_items`), `af-desk-server`(`features/read_api/projects.rs`, `auth.rs`, `capability/`, `routes_batch3/{sessions_inbox_orch,bots_platform,bot_genui_skills}.rs`), `app/packages/contracts`, Web(`#1195`), GPUI(`#1197`), iOS(`#1198`), Android(`#1199`), 서버 충돌 주의(`#1098`, `#1131`, `#1138`, `#1147`, `#1150`, `#1153`) |
+| 1 | `§46` 신설 및 `§7.6`·`§28` 개정(`#1194#issuecomment-7689646955`, `#1193` Phase B): (a) **B1(`§46.1`, `projects.materials`)** 전용 `GET /api/projects/:id/materials`·`GET /api/projects/:id/materials/:materialId?forSend=` 신설(`mtime DESC` 정렬, `sha256`, `Cache-Control: no-store`, `allowed_project_ids`, `af-protocol` 비밀·내부·구성요소별 `symlink_metadata`+`O_NOFOLLOW`·루트 이탈 차단, `mobile:readonly` `forSend=true` `403`, `/api/files` 원격 차단 유지, 읽기 부작용 0건), (b) **B3(`§46.2`, `sessions.material_ref_guard`)** 5개 전송 경로(`POST /api/sessions/:id/messages` 포함)의 선택 필드 `materialRef`에 대해 세션·메시지·전송 전 서버 권위 5단계 재검증(권한 `403` → 존재 `410` → SHA-256·서버 권위 `live_kind` `409` → 수신자 `409` → 요청 정합성 `409 material_request_mismatch`, 거절 시 세션 0건·전송 0건·초안/첨부 보존, 시안 정규식 복제 금지), (c) **B2(`§46.3`, `bots.result_checklists`)** 1:1 봇 비승인 결과 카드 체크리스트 전용 `GET/PATCH /api/bots/:id/result-checklists/:blockId` 및 SQLite `bot_result_checklist_items` 경계 신설(`isRunDoneTruth: false`, `createsApproval: false`, `genui/submit`·`run.done` 완전 분리, `blockId`/`itemId`·100건 상한 `400`, `conversationId`·승인 블록 충돌 `409`, `mobile:readonly`·비소유자 `403`) | 비-GitHub 프로젝트 최근 자료 조회 시 기존 `/api/projects/:id/files`·`/api/files`의 비밀·심볼릭링크·권한 우회를 차단하고, 클라이언트 정규식 우회·구버전 오전송·가짜 승인 생성·`run.done` 진실 오염을 서버 권위 계약으로 선제 방지하기 위함(`project_materials_model` 모델 19a·19b·19c 대안 A 반례 0, 기준선 3+단일 결함 변이 19 전수 검출, `abort_model`·`gates_model` 무변경) | `design/model`(`project_materials_model.rs`, `coverage.tsv`), `af-protocol`(`capabilities.rs`, `policy.rs`), `af-desk-db`(`bot_result_checklist_items`), `af-desk-server`(`features/read_api/projects.rs`, `auth.rs`, `capability/`, `routes_batch3/{sessions_inbox_orch,bots_platform,bot_genui_skills}.rs`), `app/packages/contracts`, Web(`#1195`), GPUI(`#1197`), iOS(`#1198`), Android(`#1199`), 서버 충돌 주의(`#1098`, `#1131`, `#1138`, `#1147`, `#1150`, `#1153`) |
 
 ### 2026-12-13, 설계 변경 (3차 미수렴 21건 재설계 공용 계약 7개 경계 및 확정 위험 결정 — `#920`·`#969`·`#970`·`#972` · `#801` · `#988`·`#986`·`#987` · `#850` · `#837` · `#807` · `#855`, `#1050` 후속)
 

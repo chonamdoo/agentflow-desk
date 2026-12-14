@@ -253,24 +253,28 @@ type State19b = [i32; 13];
 
 #[derive(Clone, Copy)]
 struct Cfg19b {
-    check_perm_and_exists: bool,
+    check_perm: bool,
+    check_exists: bool,
     check_sha256: bool,
     check_recipient_match: bool,
     check_req_compat_server: bool,
     check_req_compat_client_regex: bool,
     create_session_before_revalidate: bool,
+    write_message_before_revalidate: bool,
     preserve_draft_on_reject: bool,
 }
 
 impl Default for Cfg19b {
     fn default() -> Self {
         Self {
-            check_perm_and_exists: true,
+            check_perm: true,
+            check_exists: true,
             check_sha256: true,
             check_recipient_match: true,
             check_req_compat_server: true,
             check_req_compat_client_regex: false,
             create_session_before_revalidate: false,
+            write_message_before_revalidate: false,
             preserve_draft_on_reject: true,
         }
     }
@@ -283,7 +287,8 @@ fn entry_name(entry: i32) -> &'static str {
         0 => "POST /api/sessions",
         1 => "POST /api/orchestration/home/project-request",
         2 => "POST /api/bots/:id/messages",
-        _ => "POST /api/bots/rooms/:roomId/messages",
+        3 => "POST /api/bots/rooms/:roomId/messages",
+        _ => "POST /api/sessions/:id/messages",
     }
 }
 
@@ -359,7 +364,7 @@ fn trans19b(s: &State19b, c: &Cfg19b) -> Vec<Step<State19b>> {
     }
 
     if phase == 0 {
-        for e in 0..=3 {
+        for e in 0..=4 {
             out.push(Step {
                 label: format!("select:materialRef 선택 ({})", entry_name(e)),
                 kind: StepKind::Env,
@@ -460,23 +465,24 @@ fn trans19b(s: &State19b, c: &Cfg19b) -> Vec<Step<State19b>> {
 
     let creates_session_route = entry == 0 || entry == 1;
     let pre_sessions = i32::from(c.create_session_before_revalidate && creates_session_route);
+    let pre_sends = i32::from(c.write_message_before_revalidate && !creates_session_route);
     let reject_draft = i32::from(c.preserve_draft_on_reject);
 
     let (next_status, next_sessions, next_sends, next_draft, next_reval, desc) =
-        if c.check_perm_and_exists && perm_ok == 0 {
+        if c.check_perm && perm_ok == 0 {
             (
                 403,
                 pre_sessions,
-                0,
+                pre_sends,
                 reject_draft,
                 0,
                 "S:materialRef 권한 재검증 거절(403 material_permission_denied)",
             )
-        } else if c.check_perm_and_exists && exists == 0 {
+        } else if c.check_exists && exists == 0 {
             (
                 410,
                 pre_sessions,
-                0,
+                pre_sends,
                 reject_draft,
                 0,
                 "S:materialRef 존재 재검증 거절(410 material_unavailable)",
@@ -485,7 +491,7 @@ fn trans19b(s: &State19b, c: &Cfg19b) -> Vec<Step<State19b>> {
             (
                 409,
                 pre_sessions,
-                0,
+                pre_sends,
                 reject_draft,
                 0,
                 "S:materialRef SHA-256 버전 불일치 거절(409 material_version_mismatch)",
@@ -494,7 +500,7 @@ fn trans19b(s: &State19b, c: &Cfg19b) -> Vec<Step<State19b>> {
             (
                 409,
                 pre_sessions,
-                0,
+                pre_sends,
                 reject_draft,
                 0,
                 "S:materialRef 수신자·프로젝트 불일치 거절(409 material_recipient_mismatch)",
@@ -503,7 +509,7 @@ fn trans19b(s: &State19b, c: &Cfg19b) -> Vec<Step<State19b>> {
             (
                 409,
                 pre_sessions,
-                0,
+                pre_sends,
                 reject_draft,
                 0,
                 "S:materialRef 자료-요청 불일치 거절(409 material_request_mismatch)",
@@ -932,10 +938,24 @@ fn main() -> ExitCode {
         &mut covered_a,
     );
     ok &= check_model(
-        "MutB1ExposeSecretOrSymlink",
+        "MutB1ExposeSecretOrInternal",
         INIT19A,
         &Cfg19a {
             block_secret_and_internal: false,
+            ..Cfg19a::default()
+        },
+        &F19A,
+        trans19a,
+        sinks19a,
+        &["M3"],
+        &["M1", "M2", "M4", "M5", "M6"],
+        show,
+        &mut covered_a,
+    );
+    ok &= check_model(
+        "MutB1ExposeSymlinkOrOutside",
+        INIT19A,
+        &Cfg19a {
             block_symlink_and_outside: false,
             ..Cfg19a::default()
         },
@@ -1012,7 +1032,8 @@ fn main() -> ExitCode {
         "BaselineB3NoServerMaterialRef",
         INIT19B,
         &Cfg19b {
-            check_perm_and_exists: false,
+            check_perm: false,
+            check_exists: false,
             check_sha256: false,
             check_recipient_match: false,
             check_req_compat_server: false,
@@ -1028,10 +1049,25 @@ fn main() -> ExitCode {
         &mut covered_b,
     );
     ok &= check_model(
-        "MutB3SkipPermOrExistenceCheck",
+        "MutB3SkipPermissionCheck",
         INIT19B,
         &Cfg19b {
-            check_perm_and_exists: false,
+            check_perm: false,
+            ..Cfg19b::default()
+        },
+        &F19B,
+        trans19b,
+        sinks19b,
+        &["S1"],
+        &["S2", "S3", "S4", "S5"],
+        show,
+        &mut covered_b,
+    );
+    ok &= check_model(
+        "MutB3SkipExistenceCheck",
+        INIT19B,
+        &Cfg19b {
+            check_exists: false,
             ..Cfg19b::default()
         },
         &F19B,
@@ -1093,6 +1129,21 @@ fn main() -> ExitCode {
         INIT19B,
         &Cfg19b {
             create_session_before_revalidate: true,
+            ..Cfg19b::default()
+        },
+        &F19B,
+        trans19b,
+        sinks19b,
+        &["S1", "S2", "S3", "S4"],
+        &["S5"],
+        show,
+        &mut covered_b,
+    );
+    ok &= check_model(
+        "MutB3WriteMessageBeforeRevalidate",
+        INIT19B,
+        &Cfg19b {
+            write_message_before_revalidate: true,
             ..Cfg19b::default()
         },
         &F19B,

@@ -10,7 +10,10 @@ MutB1SkipAuth                                상태      241  전이       248  
 MutB1SkipAllowedProjects                     상태      241  전이       243  반례: M2
     기대 성질 M2: 나옴
     나오면 안 되는 성질 M1,M3,M4,M5,M6: 안 나옴
-MutB1ExposeSecretOrSymlink                   상태      241  전이       284  반례: M3
+MutB1ExposeSecretOrInternal                  상태      241  전이       262  반례: M3
+    기대 성질 M3: 나옴
+    나오면 안 되는 성질 M1,M2,M4,M5,M6: 안 나옴
+MutB1ExposeSymlinkOrOutside                  상태      241  전이       262  반례: M3
     기대 성질 M3: 나옴
     나오면 안 되는 성질 M1,M2,M4,M5,M6: 안 나옴
 MutB1AllowReadonlyForSend                    상태      241  전이       241  반례: M4
@@ -24,27 +27,33 @@ MutB1ReadCreatesSession                      상태      241  전이       251  
     나오면 안 되는 성질 M1,M2,M3,M4,M5: 안 나옴
 
 == 모델 19b (B3): 서버 권위 전송 전 materialRef 재검증·세션 0건·초안 보존 ==
-설계 19b (대안 A, 모든 가드 켬)                       상태      769  전이      1284  반례 0
+설계 19b (대안 A, 모든 가드 켬)                       상태      961  전이      1605  반례 0
 -- 기준선 및 변이 19b (모두 기대 반례가 나와야 한다)
-BaselineB3NoServerMaterialRef                상태      769  전이      1652  반례: S1, S2, S3
+BaselineB3NoServerMaterialRef                상태      961  전이      2065  반례: S1, S2, S3
     기대 성질 S1,S2,S3: 나옴
     나오면 안 되는 성질 S4,S5: 안 나옴
-MutB3SkipPermOrExistenceCheck                상태      769  전이      1308  반례: S1
+MutB3SkipPermissionCheck                     상태      961  전이      1615  반례: S1
     기대 성질 S1: 나옴
     나오면 안 되는 성질 S2,S3,S4,S5: 안 나옴
-MutB3SkipSha256VersionCheck                  상태      769  전이      1292  반례: S2
+MutB3SkipExistenceCheck                      상태      961  전이      1615  반례: S1
+    기대 성질 S1: 나옴
+    나오면 안 되는 성질 S2,S3,S4,S5: 안 나옴
+MutB3SkipSha256VersionCheck                  상태      961  전이      1615  반례: S2
     기대 성질 S2: 나옴
     나오면 안 되는 성질 S1,S3,S4,S5: 안 나옴
-MutB3ClientOnlyRegexBypass                   상태      769  전이      1288  반례: S3
+MutB3ClientOnlyRegexBypass                   상태      961  전이      1610  반례: S3
     기대 성질 S3: 나옴
     나오면 안 되는 성질 S1,S2,S4,S5: 안 나옴
-MutB3SkipRecipientOrRequestMatch             상태      769  전이      1292  반례: S3
+MutB3SkipRecipientOrRequestMatch             상태      961  전이      1615  반례: S3
     기대 성질 S3: 나옴
     나오면 안 되는 성질 S1,S2,S4,S5: 안 나옴
-MutB3CreateSessionBeforeRevalidate           상태      769  전이      1664  반례: S1, S2, S3, S4
+MutB3CreateSessionBeforeRevalidate           상태      961  전이      1985  반례: S1, S2, S3, S4
     기대 성질 S1,S2,S3,S4: 나옴
     나오면 안 되는 성질 S5: 안 나옴
-MutB3DropDraftOnReject                       상태      769  전이      1532  반례: S5
+MutB3WriteMessageBeforeRevalidate            상태      961  전이      2175  반례: S1, S2, S3, S4
+    기대 성질 S1,S2,S3,S4: 나옴
+    나오면 안 되는 성질 S5: 안 나옴
+MutB3DropDraftOnReject                       상태      961  전이      1915  반례: S5
     기대 성질 S5: 나옴
     나오면 안 되는 성질 S1,S2,S3,S4: 안 나옴
 

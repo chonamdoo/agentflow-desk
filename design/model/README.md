@@ -376,7 +376,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin swarm_board_mo
 
 ## 프로젝트 최근 자료·전송 전 `materialRef` 재검증·비승인 체크리스트 모델 (`src/bin/project_materials_model.rs`, #1194 대안 A, #1193)
 
-비-GitHub 프로젝트 최근 자료 조회·미리보기 권한·비밀 보호(`B1`, 모델 19a), 4개 전송 경로의 서버 권위 `materialRef` 재검증 및 세션 0건·초안 보존(`B3`, 모델 19b), 1:1 봇 결과 카드 비승인 체크리스트 영속·승인 분리·`run.done` 불변(`B2`, 모델 19c)을 전수 탐색으로 검증한다(`SPEC/CONTRACTS.md` §46). `af` 원장·중단 상태가 아니므로 `abort_model`·`gates_model`과 분리하고 탐색기(`explore`, `found`, `report`)만 공유한다.
+비-GitHub 프로젝트 최근 자료 조회·미리보기 권한·비밀 보호(`B1`, 모델 19a), 5개 전송 경로의 서버 권위 `materialRef` 재검증 및 세션 0건·전송 0건·초안 보존(`B3`, 모델 19b), 1:1 봇 결과 카드 비승인 체크리스트 영속·승인 분리·`run.done` 불변(`B2`, 모델 19c)을 전수 탐색으로 검증한다(`SPEC/CONTRACTS.md` §46). `af` 원장·중단 상태가 아니므로 `abort_model`·`gates_model`과 분리하고 탐색기(`explore`, `found`, `report`)만 공유한다.
 
 ```sh
 cargo run --release --manifest-path design/model/Cargo.toml --bin project_materials_model -- --trace
@@ -385,8 +385,8 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin project_materi
 
 | 모델 | 다루는 것 | 성질 | 기준선·변이 |
 |---|---|---|---|
-| 19a (`B1`) | 호출자 6종(`local`, `ssh_attach`, `cds_mobile_rw`, `cds_mobile_readonly`, `qa_node`, `unauth`) × `allowed_project_ids` × 파일 5종(`normal_doc`, `secret_env_or_key`, `agent_flow_internal`, `symlink_escape`, `outside_root`) × `forSend`(`false`/`true`), `Cache-Control: no-store`, 읽기 부작용 0건 | `M1`–`M6`, `L19a` (반례 0, 순환 0) | 기준선 1(`BaselineB1LegacyProjectFiles`) + 변이 6(`MutB1SkipAuth`, `MutB1SkipAllowedProjects`, `MutB1ExposeSecretOrSymlink`, `MutB1AllowReadonlyForSend`, `MutB1OmitNoStore`, `MutB1ReadCreatesSession`) |
-| 19b (`B3`) | 전송 4경로(`POST /api/sessions`, `/api/orchestration/home/project-request`, `/api/bots/:id/messages`, `/api/bots/rooms/:roomId/messages`), 선택 후 라이브 드리프트(삭제·권한 철회·SHA-256 변경·수신자 불일치·요청 불일치·클라이언트 정규식 우회), 전송 거절 시 세션 0건·전송 0건·초안 보존 | `S1`–`S5`, `L19b` (반례 0, 순환 0) | 기준선 1(`BaselineB3NoServerMaterialRef`) + 변이 6(`MutB3SkipPermOrExistenceCheck`, `MutB3SkipSha256VersionCheck`, `MutB3ClientOnlyRegexBypass`, `MutB3SkipRecipientOrRequestMatch`, `MutB3CreateSessionBeforeRevalidate`, `MutB3DropDraftOnReject`) |
+| 19a (`B1`) | 호출자 6종(`local`, `ssh_attach`, `cds_mobile_rw`, `cds_mobile_readonly`, `qa_node`, `unauth`) × `allowed_project_ids` × 파일 5종(`normal_doc`, `secret_env_or_key`, `agent_flow_internal`, `symlink_escape`, `outside_root`) × `forSend`(`false`/`true`), `Cache-Control: no-store`, 읽기 부작용 0건 | `M1`–`M6`, `L19a` (반례 0, 순환 0) | 기준선 1(`BaselineB1LegacyProjectFiles`) + 변이 7(`MutB1SkipAuth`, `MutB1SkipAllowedProjects`, `MutB1ExposeSecretOrInternal`, `MutB1ExposeSymlinkOrOutside`, `MutB1AllowReadonlyForSend`, `MutB1OmitNoStore`, `MutB1ReadCreatesSession`) |
+| 19b (`B3`) | 전송 5경로(`POST /api/sessions`, `POST /api/sessions/:id/messages`, `/api/orchestration/home/project-request`, `/api/bots/:id/messages`, `/api/bots/rooms/:roomId/messages`), 선택 후 라이브 드리프트(삭제·권한 철회·SHA-256/`live_kind` 변경·수신자 불일치·요청 불일치·클라이언트 정규식 우회), 전송 거절 시 세션 0건·전송 0건·초안 보존 | `S1`–`S5`, `L19b` (반례 0, 순환 0) | 기준선 1(`BaselineB3NoServerMaterialRef`) + 변이 8(`MutB3SkipPermissionCheck`, `MutB3SkipExistenceCheck`, `MutB3SkipSha256VersionCheck`, `MutB3ClientOnlyRegexBypass`, `MutB3SkipRecipientOrRequestMatch`, `MutB3CreateSessionBeforeRevalidate`, `MutB3WriteMessageBeforeRevalidate`, `MutB3DropDraftOnReject`) |
 | 19c (`B2`) | 1:1 봇 결과 카드 비승인 체크리스트 토글, 홈·탭 왕복 및 재연결 후 서버 재수화, 승인 요청 0건, `run.done` 진실 불변(`isRunDoneTruth: false`), 소유권·`mobile:readonly` 쓰기 403 가드 | `C1`–`C4`, `L19c` (반례 0, 순환 0) | 기준선 1(`BaselineB2LegacyGenuiSubmit`) + 변이 4(`MutB2RouteThroughApprovalSubmit`, `MutB2TreatChecklistCompleteAsRunDone`, `MutB2SkipOwnershipOrReadonlyGuard`, `MutB2ClientMemoryOnlyNoPersist`) |
 
 - **모델이 말하지 않는 것과 담당 검증:** HTTP JSON 필드 직렬화·와이어 키 대소문자, OS 심볼릭 링크/대소문자 무시 파일시스템 정규화 시스템 콜, 실제 SHA-256 바이트 해싱, SQLite 마이그레이션 DDL 및 서버 재기동 후 디스크 영속, 4개 클라이언트 초안·첨부 보존 UI 상호작용은 `SPEC/CONTRACTS.md` §46.4의 서버 통합 시험과 4플랫폼 실서버 E2E가 검증한다.
