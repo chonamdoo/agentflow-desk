@@ -127,13 +127,13 @@ function About() {
         <div className="flex flex-col items-start gap-3 p-5 @[30rem]:flex-row @[30rem]:items-center @[30rem]:gap-4">
           <Logo className="size-10 @[30rem]:size-12" />
           <div className="min-w-0">
-            <div className="text-[15px] font-semibold">
+            <div className="text-[length:var(--t-title)] font-semibold">
               AgentFlow{" "}
-              <span className="font-mono text-xs font-normal text-muted-foreground">
+              <span className="font-mono text-[length:var(--t-ui)] font-normal text-muted-foreground">
                 v{version}
               </span>
             </div>
-            <p className="mt-0.5 text-[13px] text-muted-foreground">
+            <p className="mt-[var(--s0_5u)] text-[length:var(--t-ui)] text-muted-foreground">
               {t("settings.about.tagline")}
             </p>
             <p className="mt-1 text-2xs text-muted-foreground">
@@ -343,10 +343,10 @@ const CROSS_LINKS: SettingsCrossLink[] = [
 
 function SettingsCrossNavLink({ link, label }: { link: SettingsCrossLink; label: string }) {
   const cls =
-    "set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-11";
+    "set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-[var(--sz-control-lg)]";
   const body = (
     <>
-      <link.icon className="size-4 shrink-0 text-[var(--fg3)]" />
+      <link.icon className="size-[var(--sz-icon-md)] shrink-0 text-[var(--fg3)]" />
       <span>{label}</span>
     </>
   );
@@ -426,21 +426,22 @@ export function SettingsPage({ section }: { section: string }) {
         className="set-rail hidden md:flex"
         data-testid="settings-rail"
       >
-        <button
+        <Button
           type="button"
+          variant="unstyled"
+          size="unstyled"
           onClick={handleBack}
-          aria-label="Back"
           title={t("settings.exitToWork")}
           data-testid="settings-exit-btn"
           className="set-exit ds-press"
         >
-          <ArrowLeft className="size-4 shrink-0" />
+          <ArrowLeft className="size-[var(--sz-icon-md)] shrink-0" />
           <span>{t("settings.exitToWork")}</span>
-        </button>
+        </Button>
         <div className="set-index scroll-thin">
           <h2 className="set-index-title">{t("settings.title")}</h2>
           <label className="set-search">
-            <Search className="size-4 shrink-0" aria-hidden="true" />
+            <Search className="size-[var(--sz-icon-md)] shrink-0" aria-hidden="true" />
             <input
               type="search"
               value={searchQuery}
@@ -452,8 +453,15 @@ export function SettingsPage({ section }: { section: string }) {
           </label>
           {filteredGroups.length > 0 ? (
             filteredGroups.map((group) => (
-              <section key={group.id} className="set-group" data-settings-group={group.id}>
-                <h4 className="set-group-title">{t(group.labelKey)}</h4>
+              <section
+                key={group.id}
+                className="set-group"
+                data-settings-group={group.id}
+                aria-labelledby={`settings-group-${group.id}`}
+              >
+                <div id={`settings-group-${group.id}`} className="set-group-title">
+                  {t(group.labelKey)}
+                </div>
                 {group.sections.map((s) => {
                   const current = s.id === active?.id;
                   return (
@@ -461,17 +469,18 @@ export function SettingsPage({ section }: { section: string }) {
                       key={s.id}
                       to="/settings/$section"
                       params={{ section: s.id }}
+                      replace
                       aria-current={current ? "page" : undefined}
                       data-section={s.id}
                       className={cn(
-                        "set-row ds-press hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-11",
+                        "set-row ds-press hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-[var(--sz-control-lg)]",
                         current &&
                           "bg-[var(--s2)] font-semibold text-foreground shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)]",
                       )}
                     >
                       <s.icon
                         className={cn(
-                          "size-4 shrink-0",
+                          "size-[var(--sz-icon-md)] shrink-0",
                           current ? "text-[var(--action)]" : "text-[var(--fg3)]",
                         )}
                       />
@@ -506,15 +515,20 @@ export function SettingsPage({ section }: { section: string }) {
               aria-label={t("settings.exitToWork")}
               onClick={handleBack}
               data-testid="settings-mobile-back-btn"
+              className="pointer-coarse:size-[var(--sz-control-lg)]"
             >
-              <ArrowLeft className="size-4" />
+              <ArrowLeft className="size-[var(--sz-icon-md)]" />
             </Button>
             <select
               aria-label={t("settings.sectionPicker")}
-              className="in h-[var(--sz-control-md)] min-w-0 flex-1 px-[var(--s3u)] text-[length:var(--t-ui)]"
+              className="in h-[var(--sz-control-md)] min-w-0 flex-1 px-[var(--s3u)] text-[length:var(--t-ui)] pointer-coarse:h-[var(--sz-control-lg)] pointer-coarse:min-h-[var(--sz-control-lg)]"
               value={active?.id}
               onChange={(e) =>
-                void navigate({ to: "/settings/$section", params: { section: e.target.value } })
+                void navigate({
+                  to: "/settings/$section",
+                  params: { section: e.target.value },
+                  replace: true,
+                })
               }
               data-testid="settings-section-picker"
             >
@@ -538,7 +552,7 @@ export function SettingsPage({ section }: { section: string }) {
             data-testid="settings-close-btn"
             className="hidden shrink-0 md:inline-flex"
           >
-            <X className="size-4" />
+            <X className="size-[var(--sz-icon-md)]" />
           </Button>
         </header>
         <div className="set-body scroll-thin">

@@ -1,0 +1,159 @@
+import { expect, test } from "@playwright/test";
+import { type E2eServer, startE2eServer } from "./support/server";
+
+test.describe("Settings canonical single-sidebar rail and workspace header (#1042)", () => {
+  test.setTimeout(90_000);
+
+  let server: E2eServer;
+
+  test.beforeAll(async () => {
+    server = await startE2eServer({ builtin: true });
+    const headers = {
+      authorization: `Bearer ${server.token}`,
+      "content-type": "application/json",
+    };
+    const res = await fetch(`${server.url}/api/setup/complete`, {
+      method: "POST",
+      headers,
+      body: "{}",
+    });
+    expect(res.ok, await res.text()).toBe(true);
+  });
+
+  test.afterAll(async () => {
+    await server?.stop();
+  });
+
+  test("renders single 270px rail on desktop 1280x800, filters settings, and exits in one click after multiple section switches", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
+    await expect(page.getByTestId("ambient-bar")).toBeVisible();
+
+    await page.getByTestId("sidebar-settings-link").click();
+    const rail = page.getByTestId("settings-rail");
+    await expect(rail).toBeVisible();
+    await expect(page.getByTestId("ambient-bar")).toHaveCount(0);
+    await expect(page.getByTestId("ambient-footer")).toHaveCount(0);
+
+    const layout = await page.evaluate(() => {
+      const asides = Array.from(document.querySelectorAll("aside")).filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && getComputedStyle(el).display !== "none";
+      });
+      const railRect = document
+        .querySelector('[data-testid="settings-rail"]')
+        ?.getBoundingClientRect();
+      const headRect = document
+        .querySelector('[data-testid="settings-head"]')
+        ?.getBoundingClientRect();
+      const h1 = document.querySelector('[data-testid="settings-section-heading"]');
+      const h1Rect = h1?.getBoundingClientRect();
+      const shellChrome =
+        document.querySelector('[data-e810-shell="true"]')?.getAttribute("data-shell-chrome") ??
+        null;
+      return {
+        visibleAsideCount: asides.length,
+        railWidth: railRect ? Math.round(railRect.width) : 0,
+        railHeight: railRect ? Math.round(railRect.height) : 0,
+        headHeight: headRect ? Math.round(headRect.height) : 0,
+        h1X: h1Rect ? Math.round(h1Rect.x) : 0,
+        h1Width: h1Rect ? Math.round(h1Rect.width) : 0,
+        h1FontSize: h1 ? getComputedStyle(h1).fontSize : null,
+        overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+        shellChrome,
+      };
+    });
+
+    expect(layout.visibleAsideCount).toBe(1);
+    expect(layout.railWidth).toBe(270);
+    expect(layout.railHeight).toBe(800);
+    expect(layout.headHeight).toBe(56);
+    expect(layout.h1X).toBe(385);
+    expect(layout.h1Width).toBe(780);
+    expect(layout.h1FontSize).toBe("27px");
+    expect(layout.overflowX).toBe(0);
+    expect(layout.shellChrome).toBe("route-footer");
+
+    const search = page.getByTestId("settings-search-input");
+    await search.fill("단축키");
+    await expect(rail.locator('[data-section="shortcuts"]')).toBeVisible();
+    await expect(rail.locator('[data-section="network"]')).toHaveCount(0);
+    await search.fill("존재하지않는항목xyz");
+    await expect(page.getByTestId("settings-search-empty")).toBeVisible();
+    await search.fill("");
+
+    await rail.locator('[data-section="providers"]').click();
+    await expect(page.getByTestId("settings-breadcrumb")).toHaveText("설정 / 작업 공간");
+    await rail.locator('[data-section="autonomy"]').click();
+    await rail.locator('[data-section="about"]').click();
+    await expect(page.getByTestId("settings-breadcrumb")).toHaveText("설정 / 시스템");
+    await expect(page.getByTestId("settings-section-heading")).toHaveText("기기 · 업데이트");
+
+    await page.getByTestId("settings-exit-btn").click();
+    await page.waitForURL((u) => u.pathname === "/");
+    await expect(page.getByTestId("ambient-bar")).toBeVisible();
+    await expect(page.getByTestId("ambient-footer")).toBeVisible();
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("keeps >=44px coarse touch targets and single-tap exit at 360x740", async ({ browser }) => {
+    const context = await browser.newContext({
+      viewport: { width: 360, height: 740 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    try {
+      const page = await context.newPage();
+      const pageErrors: string[] = [];
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+
+      await page.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
+      const origin = new URL(server.launchUrl).origin;
+      await page.goto(`${origin}/settings/general`, { waitUntil: "domcontentloaded" });
+      await expect(page.getByTestId("settings-section-heading")).toHaveText("일반");
+
+      const mobileLayout = await page.evaluate(() => {
+        const backRect = document
+          .querySelector('[data-testid="settings-mobile-back-btn"]')
+          ?.getBoundingClientRect();
+        const pickerRect = document
+          .querySelector('[data-testid="settings-section-picker"]')
+          ?.getBoundingClientRect();
+        const visibleAsides = Array.from(document.querySelectorAll("aside")).filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && getComputedStyle(el).display !== "none";
+        }).length;
+        return {
+          overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+          visibleAsides,
+          backW: backRect?.width ?? 0,
+          backH: backRect?.height ?? 0,
+          pickerH: pickerRect?.height ?? 0,
+        };
+      });
+
+      expect(mobileLayout.overflowX).toBe(0);
+      expect(mobileLayout.visibleAsides).toBe(0);
+      expect(mobileLayout.backW).toBeGreaterThanOrEqual(43.5);
+      expect(mobileLayout.backH).toBeGreaterThanOrEqual(43.5);
+      expect(mobileLayout.pickerH).toBeGreaterThanOrEqual(43.5);
+
+      const picker = page.getByTestId("settings-section-picker");
+      await picker.selectOption("providers");
+      await expect(page.getByTestId("settings-section-heading")).toHaveText("프로바이더");
+      await picker.selectOption("about");
+      await expect(page.getByTestId("settings-section-heading")).toHaveText("기기 · 업데이트");
+
+      await page.getByTestId("settings-mobile-back-btn").tap();
+      await page.waitForURL((u) => u.pathname === "/");
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+});

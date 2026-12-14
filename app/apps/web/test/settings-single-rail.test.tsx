@@ -42,10 +42,15 @@ function mockDesktopViewport(width = 1280) {
 
 function renderSettingsInShell(initialEntries: string[]) {
   const root = createRootRoute({ component: AppShell });
+  const inboxRoute = createRoute({
+    getParentRoute: () => root,
+    path: "/inbox",
+    component: () => <div data-testid="workspace-surface">Inbox</div>,
+  });
   const homeRoute = createRoute({
     getParentRoute: () => root,
     path: "/",
-    component: () => <div data-testid="home-surface">Home</div>,
+    component: () => <div data-testid="workspace-surface">Home</div>,
   });
   const settingsRoute = createRoute({
     getParentRoute: () => root,
@@ -56,7 +61,7 @@ function renderSettingsInShell(initialEntries: string[]) {
     },
   });
   const router = createRouter({
-    routeTree: root.addChildren([homeRoute, settingsRoute]),
+    routeTree: root.addChildren([homeRoute, inboxRoute, settingsRoute]),
     history: createMemoryHistory({
       initialEntries,
       initialIndex: initialEntries.length - 1,
@@ -90,11 +95,14 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
 
   it("renders strictly 1 <aside> on desktop /settings/* with breadcrumb, canonical H1, search filter, and exits cleanly back to workspace", async () => {
     mockDesktopViewport(1280);
-    const { container } = renderSettingsInShell(["/", "/settings/about"]);
+    const { container } = renderSettingsInShell(["/inbox", "/settings/about"]);
 
     const rail = await screen.findByTestId("settings-rail");
     expect(container.querySelectorAll("aside")).toHaveLength(1);
     expect(container.querySelector("aside")).toBe(rail);
+    expect(
+      container.querySelector('[data-e810-shell="true"]')?.getAttribute("data-shell-chrome"),
+    ).toBe("route-footer");
     expect(screen.queryByTestId("ambient-bar")).toBeNull();
     expect(screen.queryByTestId("ambient-footer")).toBeNull();
     expect(screen.getByTestId("settings-breadcrumb").textContent).toBe("설정 / 시스템");
@@ -111,19 +119,45 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
       "맞는 설정을 찾지 못했습니다.",
     );
 
+    fireEvent.change(search, { target: { value: "" } });
+    fireEvent.click(within(rail).getByText("일반"));
+    await waitFor(() =>
+      expect(screen.getByTestId("settings-section-heading").textContent).toBe("일반"),
+    );
+    fireEvent.click(within(rail).getByText("프로바이더"));
+    await waitFor(() =>
+      expect(screen.getByTestId("settings-section-heading").textContent).toBe("프로바이더"),
+    );
+    fireEvent.click(within(rail).getByText("자율 권한"));
+    await waitFor(() =>
+      expect(screen.getByTestId("settings-section-heading").textContent).toBe("자율 권한"),
+    );
+
     fireEvent.click(screen.getByTestId("settings-close-btn"));
-    await waitFor(() => expect(screen.getByTestId("home-surface")).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId("workspace-surface")).toBeTruthy());
     expect(screen.getByTestId("ambient-bar")).toBeTruthy();
     expect(screen.getByTestId("ambient-footer")).toBeTruthy();
   });
 
-  it("keeps mobile section picker and mobile back controls available at 360px", async () => {
+  it("exits /settings/* directly after multiple mobile section-picker switches", async () => {
     mockDesktopViewport(360);
-    renderSettingsInShell(["/settings/general"]);
+    renderSettingsInShell(["/inbox", "/settings/general"]);
 
     const picker = (await screen.findByTestId("settings-section-picker")) as HTMLSelectElement;
     expect(picker.value).toBe("general");
     expect(screen.getByTestId("settings-mobile-back-btn")).toBeTruthy();
     expect(screen.getByTestId("settings-section-heading").textContent).toBe("일반");
+
+    fireEvent.change(picker, { target: { value: "providers" } });
+    await waitFor(() =>
+      expect(screen.getByTestId("settings-section-heading").textContent).toBe("프로바이더"),
+    );
+    fireEvent.change(picker, { target: { value: "about" } });
+    await waitFor(() =>
+      expect(screen.getByTestId("settings-section-heading").textContent).toBe("기기 · 업데이트"),
+    );
+
+    fireEvent.click(screen.getByTestId("settings-mobile-back-btn"));
+    await waitFor(() => expect(screen.getByTestId("workspace-surface")).toBeTruthy());
   });
 });

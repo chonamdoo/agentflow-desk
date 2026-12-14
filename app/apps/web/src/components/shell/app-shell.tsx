@@ -95,10 +95,15 @@ export function AppShell() {
   const remoteDisconnect = useRemoteDisconnect();
   const isDisconnected = Boolean(remoteDisconnect);
 
+  const effectiveBottomChrome =
+    isSettingsRoute && shellChrome.bottomChrome === "desktop-footer"
+      ? "route-footer"
+      : shellChrome.bottomChrome;
+
   return (
     <div
       data-e810-shell="true"
-      data-shell-chrome={shellChrome.bottomChrome}
+      data-shell-chrome={effectiveBottomChrome}
       data-settings-shell={isSettingsRoute ? "true" : undefined}
       className="flex h-dvh overflow-hidden bg-[var(--bg)] text-[var(--fg)]"
     >
@@ -154,9 +159,9 @@ export function AppShell() {
           <div key="shell-outlet" className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <Outlet />
           </div>
-          {shellChrome.bottomChrome === "desktop-footer" && !isSettingsRoute ? (
+          {effectiveBottomChrome === "desktop-footer" ? (
             <AmbientStatusFooter key="shell-desktop-footer" />
-          ) : shellChrome.bottomChrome === "phone-tabs" ? (
+          ) : effectiveBottomChrome === "phone-tabs" ? (
             <MobileBottomNav
               key="shell-mobile-bottom-nav"
               activeTab={shellChrome.route.mobileTab}
