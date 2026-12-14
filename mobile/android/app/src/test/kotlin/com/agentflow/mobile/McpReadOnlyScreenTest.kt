@@ -6,10 +6,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.AgentHueSlot
@@ -129,6 +132,8 @@ class McpReadOnlyScreenTest {
         composeRule.onNodeWithText("streamable-http · 이 봇에 연결 안 됨").assertIsDisplayed()
         composeRule.onAllNodesWithText("stdio · 정상 · 2도구").assertCountEquals(0)
         composeRule.onAllNodesWithText("streamable-http · 정상 · 3도구").assertCountEquals(0)
+        composeRule.onNode(hasScrollToNodeAction())
+            .performScrollToNode(hasText("MCP 연결은 데스크톱에서 바꿀 수 있습니다."))
         composeRule.onNodeWithText("MCP 연결은 데스크톱에서 바꿀 수 있습니다.").assertIsDisplayed()
     }
 

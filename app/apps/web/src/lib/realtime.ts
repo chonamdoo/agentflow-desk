@@ -13,6 +13,8 @@ import {
 } from "@codeden/contracts";
 import type { QueryClient } from "@tanstack/react-query";
 import { usageKeys } from "@/components/usage/api";
+import { purgePersistedComposerDrafts } from "@/stores/composer";
+import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { recordAfSnapshotCards } from "./af-diagnostics";
@@ -119,6 +121,86 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   let projectionRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let projectionRetryDelay = 500;
 
+  const identity = client.draftIdentity;
+  let identityRequest: AbortController | undefined;
+  let retryIdentity = false;
+
+  const suspendDrafts = () => {
+    identityRequest?.abort();
+    retryIdentity = false;
+    useConnectionStore.setState({ draftScope: null, checkingDrafts: true });
+  };
+
+  const verifyDrafts = async (expectedInstance?: string) => {
+    if (!identity || stopped || restartInProgress || conn().auth !== "ok") return;
+    suspendDrafts();
+    const request = new AbortController();
+    identityRequest = request;
+    const epoch = getComposerDraftAuthEpoch();
+    const current = () =>
+      !stopped &&
+      !request.signal.aborted &&
+      conn().auth === "ok" &&
+      conn().draftScope === null &&
+      getComposerDraftAuthEpoch() === epoch;
+    const timeout = setTimeout(() => {
+      if (!current()) return;
+      request.abort();
+      retryIdentity = true;
+    }, 8_000);
+    try {
+      const verified = await identity.read(request.signal, () => {
+        if (current()) conn().setAuth("unauthorized");
+      });
+      if (!current()) return;
+      if (expectedInstance && verified && verified.instanceId !== expectedInstance) {
+        retryIdentity = true;
+        return;
+      }
+      if (!verified || verified.scope.origin !== identity.origin) {
+        purgePersistedComposerDrafts();
+        useConnectionStore.setState({ checkingDrafts: false });
+        return;
+      }
+      useConnectionStore.setState({
+        draftScope: verified.scope,
+        hostInstanceId: verified.instanceId,
+        checkingDrafts: false,
+      });
+    } catch (error) {
+      if (!current()) return;
+      if (error instanceof ApiRequestError && error.status === 401) {
+        conn().setAuth("unauthorized");
+      } else {
+        retryIdentity = true;
+      }
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
+
+  if (identity) {
+    if (conn().draftScope && conn().draftScope?.origin !== identity.origin) {
+      purgePersistedComposerDrafts();
+    }
+    useConnectionStore.setState({ auth: "unknown", draftScope: null, checkingDrafts: true });
+  }
+  const offIdentity = useConnectionStore.subscribe((next, prev) => {
+    if (!identity || stopped) return;
+    if (next.auth !== "ok") {
+      identityRequest?.abort();
+      return;
+    }
+    if (restartInProgress) return;
+    const hostChanged =
+      next.hostInstanceId !== prev.hostInstanceId && next.hostInstanceId !== null;
+    const recovered =
+      next.lastHealthyAt !== prev.lastHealthyAt && (prev.disconnected || retryIdentity);
+    if ((hostChanged && next.draftScope === prev.draftScope) || recovered) {
+      void verifyDrafts(next.hostInstanceId ?? undefined);
+    }
+  });
+
   let previousSocketState: string = "connecting";
   let hasOpenedOnce = false;
   conn().setSocket("connecting");
@@ -128,6 +210,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     previousSocketState = state;
     conn().setSocket(state);
     if (reconnected && !stopped) {
+      void verifyDrafts();
       invalidateOtherQueries();
     }
   });
@@ -232,11 +315,12 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   };
 
   const recoverRestart = async () => {
+    const epoch = getComposerDraftAuthEpoch();
     const read = snapshotReadGuard(queryClient);
     try {
       const snap = await client.getSnapshot();
       recordAfSnapshotCards(snap.af, { fromLiveUpdate: true });
-      if (stopped) return;
+      if (stopped || epoch !== getComposerDraftAuthEpoch() || conn().auth === "unauthorized") return;
       const next = mergeGuardedSnapshot(
         queryClient.getQueryData<Snapshot>(snapshotKey),
         snap,
@@ -247,13 +331,18 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       advanceSnapshotEpoch(queryClient);
       queryClient.setQueryData(snapshotKey, next);
       restartInProgress = false;
+      void verifyDrafts();
       retryDelay = 500;
       conn().setSeq(next.seq);
       conn().setRunner(next.runner, next.runners);
       invalidateOtherQueries();
       connect(next.seq);
-    } catch {
-      if (stopped) return;
+    } catch (error) {
+      if (stopped || epoch !== getComposerDraftAuthEpoch()) return;
+      if (error instanceof ApiRequestError && error.status === 401) {
+        conn().setAuth("unauthorized");
+        return;
+      }
       retryTimer = setTimeout(() => void recoverRestart(), retryDelay);
       retryDelay = Math.min(retryDelay * 2, 10_000);
     }
@@ -352,6 +441,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           if (msg.reason === "server_restarted") {
             if (!restartInProgress) {
               restartInProgress = true;
+              if (identity) suspendDrafts();
               generation += 1;
               inFlight = undefined;
               projectionPending = false;
@@ -370,11 +460,13 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   };
 
   const start = async () => {
+    const epoch = getComposerDraftAuthEpoch();
     try {
       const snap = await loadInitial();
-      if (stopped) return;
+      if (stopped || epoch !== getComposerDraftAuthEpoch() || conn().auth === "unauthorized") return;
       startupRetryDelay = 1000;
       conn().setAuth("ok");
+      void verifyDrafts();
       conn().setSeq(snap.seq);
       conn().setRunner(snap.runner, snap.runners);
       if (snap.hostMode) {
@@ -382,6 +474,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       }
       connect(snap.seq);
     } catch (error) {
+      if (stopped || epoch !== getComposerDraftAuthEpoch()) return;
+      if (error instanceof ApiRequestError && error.status === 401) {
+        conn().setAuth("unauthorized");
+      }
       retrySnapshot(error, () => void start());
     }
   };
@@ -389,6 +485,8 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
 
   return () => {
     stopped = true;
+    identityRequest?.abort();
+    offIdentity();
     clearTimeout(snapshotRetry);
     clearTimeout(retryTimer);
     resetProjectionRetry();

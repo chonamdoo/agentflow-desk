@@ -3869,7 +3869,7 @@ fn render_markdown_preview(
 
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
-            MessageBlock::Prose(prose) => {
+            MessageBlock::Prose(prose) | MessageBlock::A2UiSentinel { raw: prose, .. } => {
                 for (l_ix, line) in prose.lines().enumerate() {
                     let trimmed = line.trim_start();
                     if trimmed.is_empty() {
