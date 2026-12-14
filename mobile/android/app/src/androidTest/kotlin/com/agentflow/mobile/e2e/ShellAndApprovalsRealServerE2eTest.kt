@@ -320,13 +320,26 @@ class ShellAndApprovalsRealServerE2eTest {
             )
 
             scrollToAndClickSubstring("file.edit")
+            val darkFileEditReady = waitForCondition(15_000L) {
+                hasAnyNodeWithText("파일 변경 승인 대기") &&
+                    hasSubstringNode("README.md") &&
+                    hasAnyNodeWithText("승인")
+            }
+            val darkHasTitle = hasAnyNodeWithText("파일 변경 승인 대기")
+            val darkHasTarget = hasSubstringNode("README.md")
+            val darkHasExplanation = hasSubstringNode("README.md 한 파일을 수정합니다")
+            val darkHasApprove = hasAnyNodeWithText("승인")
+            val darkLabels = safeVisibleLabels()
+            Log.i(
+                "ShellApprovalsE2E",
+                "stage=dark_file_edit_detail ready=$darkFileEditReady hasTitle=$darkHasTitle hasTargetReadme=$darkHasTarget hasExplanation=$darkHasExplanation hasApproveBtn=$darkHasApprove labels=$darkLabels",
+            )
+            if (!darkFileEditReady) {
+                runCatching { postControl(ctrlUrl, "/__test_ctrl/capture?name=fail-dark-file-edit-detail") }
+            }
             assertTrue(
-                "Dark local file-change approval detail must show 파일 변경 승인 대기, README.md, and 승인 button",
-                waitForCondition(15_000L) {
-                    hasAnyNodeWithText("파일 변경 승인 대기") &&
-                        hasSubstringNode("README.md") &&
-                        hasAnyNodeWithText("승인")
-                },
+                "Dark local file-change approval detail missing predicates: hasTitle=$darkHasTitle hasTargetReadme=$darkHasTarget hasExplanation=$darkHasExplanation hasApproveBtn=$darkHasApprove labels=$darkLabels",
+                darkFileEditReady,
             )
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-approval-detail")
@@ -346,13 +359,26 @@ class ShellAndApprovalsRealServerE2eTest {
             )
 
             scrollToAndClickSubstring("file.edit")
+            val lightFileEditReady = waitForCondition(15_000L) {
+                hasAnyNodeWithText("파일 변경 승인 대기") &&
+                    hasSubstringNode("README.md") &&
+                    hasAnyNodeWithText("승인")
+            }
+            val lightHasTitle = hasAnyNodeWithText("파일 변경 승인 대기")
+            val lightHasTarget = hasSubstringNode("README.md")
+            val lightHasExplanation = hasSubstringNode("README.md 한 파일을 수정합니다")
+            val lightHasApprove = hasAnyNodeWithText("승인")
+            val lightLabels = safeVisibleLabels()
+            Log.i(
+                "ShellApprovalsE2E",
+                "stage=light_file_edit_detail ready=$lightFileEditReady hasTitle=$lightHasTitle hasTargetReadme=$lightHasTarget hasExplanation=$lightHasExplanation hasApproveBtn=$lightHasApprove labels=$lightLabels",
+            )
+            if (!lightFileEditReady) {
+                runCatching { postControl(ctrlUrl, "/__test_ctrl/capture?name=fail-light-file-edit-detail") }
+            }
             assertTrue(
-                "Light local file-change approval detail must display 파일 변경 승인 대기, README.md, and 승인 button",
-                waitForCondition(15_000L) {
-                    hasAnyNodeWithText("파일 변경 승인 대기") &&
-                        hasSubstringNode("README.md") &&
-                        hasAnyNodeWithText("승인")
-                },
+                "Light local file-change approval detail missing predicates: hasTitle=$lightHasTitle hasTargetReadme=$lightHasTarget hasExplanation=$lightHasExplanation hasApproveBtn=$lightHasApprove labels=$lightLabels",
+                lightFileEditReady,
             )
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-approval-detail")
