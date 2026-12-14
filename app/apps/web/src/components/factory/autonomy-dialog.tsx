@@ -99,7 +99,7 @@ export function AutonomyDialog({
     onMutate: () => project.autonomyMode,
     onSuccess: (res, _, previousMode) => {
       toast.success(
-        same
+        res.mode === previousMode
           ? t("project.modeSaved")
           : t("project.modeChanged", { project: project.name, mode: modeName(res.mode) }),
       );
@@ -136,7 +136,9 @@ export function AutonomyDialog({
                   </span>
                 )}
               </span>
-              <span className="text-2xs leading-relaxed text-fg3">{t(`project.modeSummary.${id}`)}</span>
+              <span className="text-2xs leading-relaxed text-fg3">
+                {t(`project.modeSummary.${id}`)}
+              </span>
               <span className="mt-1 text-3xs text-fg4">{t(`project.modeRoles.${id}`)}</span>
             </button>
           ))}
@@ -174,9 +176,7 @@ export function AutonomyDialog({
                     </Link>
                   )}
                 </Requirement>
-                <Requirement ok={budgetOk}>
-                  {t("project.modeBudget")}
-                </Requirement>
+                <Requirement ok={budgetOk}>{t("project.modeBudget")}</Requirement>
               </ul>
               <p className="mt-3 text-3xs leading-relaxed text-muted-foreground">
                 {t("project.modePipeline")}

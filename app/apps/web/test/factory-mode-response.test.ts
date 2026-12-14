@@ -75,6 +75,8 @@ describe("project mode acknowledgement", () => {
 
   it("does not treat an empty or refused write as saved", async () => {
     await expect(save(new Response(null, { status: 204 }))).rejects.toThrow();
-    await expect(save(Response.json(saved, { status: 403 }))).rejects.toMatchObject({ status: 403 });
+    await expect(save(Response.json(saved, { status: 403 }))).rejects.toMatchObject({
+      status: 403,
+    });
   });
 });
