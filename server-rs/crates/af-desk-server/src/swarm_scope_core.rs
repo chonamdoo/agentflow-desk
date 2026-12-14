@@ -984,7 +984,7 @@ pub(crate) fn parse_porcelain_v1_z_entries(bytes: &[u8]) -> PorcelainV1ZParsed {
             if (matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C')) && i < tokens.len() {
                 let orig_tok = tokens[i];
                 i += 1;
-                Some(String::from_utf8_lossy(orig_tok).into_owned())
+                (!orig_tok.is_empty()).then(|| String::from_utf8_lossy(orig_tok).into_owned())
             } else {
                 None
             };
