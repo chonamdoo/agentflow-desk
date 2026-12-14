@@ -380,8 +380,10 @@ if (command === "state-root") {
   start(readBoard());
 } else if (command === "reconcile" && args.includes("--all")) {
   const board = readBoard();
+  const projectFilter = flag("--project");
+  const targets = projectFilter ? [targetProject(board)] : board.projects;
   let changed = false;
-  for (const project of board.projects) {
+  for (const project of targets) {
     for (const run of project.board.runs) {
       if (run.desired !== "aborted" || run.cleanup.pending.length === 0) continue;
       reconcile(project, run);
