@@ -23,7 +23,9 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.ActionDescriptor
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.DeviceOverview
+import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
@@ -36,9 +38,12 @@ import com.agentflow.mobile.core.model.PairedDevice
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.VpnTransportState
+import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.DeviceRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.usecase.LoadHomeDashboardUseCase
+import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
 import com.agentflow.mobile.notification.ActiveDeviceIdentityStore
 import com.agentflow.mobile.notification.ApprovalNotifier
 import com.agentflow.mobile.prefs.DevicePrefs
@@ -53,6 +58,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -625,5 +631,118 @@ class NotificationDeepLinkFlowAndNotifierTest {
         advanceUntilIdle()
         assertEquals("dev-B", switchStore.deviceIdFor("host-B"))
         assertTrue(switchVm.machineState.value.gate is NotificationDeepLinkGateState.LockedPendingAuth)
+    }
+
+    private fun snapshotWithApprovals(approvals: List<BotApprovalItem>): DeskSnapshot = DeskSnapshot(
+        serverVersion = "0.7.14",
+        generatedAt = "2026-12-14T00:00:00Z",
+        estop = EstopState(active = false),
+        bots = emptyList(),
+        approvals = approvals,
+        rooms = emptyList(),
+        boardCards = emptyList(),
+        notifications = emptyList(),
+        evidence = emptyList(),
+        orchestratorSessionId = null,
+    )
+
+    @Test
+    fun foregroundResumeDoesNotReconcileStaleCacheBeforeFreshAuthoritativeRefresh() = runTest(testDispatcher) {
+        val app = RuntimeEnvironment.getApplication()
+        val shadowApp = Shadows.shadowOf(app)
+        val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val shadowNm = Shadows.shadowOf(nm)
+        nm.cancelAll()
+        val notifier = ApprovalNotifier(app)
+        val prefs = DevicePrefs(app)
+        prefs.setNotifiedApprovalIds(emptySet())
+        val host = hostProfile(id = "host-fg", envId = "env-fg", scope = "mobile:standard", pairedAt = 100L)
+        val hostRepo = FakeHostRepo(initial = host)
+        val approvalA = sampleApproval("apr_bg_resolved")
+        val approvalB = sampleApproval("apr_still_pending")
+        var nextResult: Result<DeskSnapshot> = Result.success(snapshotWithApprovals(listOf(approvalA, approvalB)))
+        val snapshotRepo = object : DeskSnapshotRepository {
+            override suspend fun fetchSnapshot(): Result<DeskSnapshot> = nextResult
+        }
+
+        shadowApp.denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val vm = HomeViewModel(
+            loadHomeDashboard = LoadHomeDashboardUseCase(snapshotRepo, OrderApprovalsNarrowFirstUseCase()),
+            hostRepository = hostRepo,
+            sessionExpiry = SessionExpiry(),
+            onSnapshotAlerts = { snap ->
+                val active = hostRepo.activeProfile.value
+                if (active != null && snap.isApprovalFeedAuthoritative) {
+                    HomeViewModel.alertNewApprovals(
+                        approvals = snap.approvals,
+                        allowAlerts = true,
+                        devicePrefs = prefs,
+                        approvalNotifier = notifier,
+                        hostId = active.id,
+                        environmentId = active.environmentId,
+                        deviceId = "dev-fg",
+                    )
+                }
+            },
+            onClearAlerts = { notifier.clearDeferred() },
+            onSyncPush = {},
+            pollIntervalMs = 60_000L,
+        )
+        runCurrent()
+        assertEquals(0, shadowNm.allNotifications.size)
+        assertTrue("apr_bg_resolved" in notifier.deferredIds())
+        assertTrue("apr_still_pending" in notifier.deferredIds())
+
+        vm.setForeground(false)
+        runCurrent()
+        shadowApp.grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+
+        nextResult = Result.failure(IllegalStateException("offline"))
+        vm.setForeground(true)
+        runCurrent()
+        assertEquals(0, shadowNm.allNotifications.size)
+
+        vm.setForeground(false)
+        runCurrent()
+        nextResult = Result.success(snapshotWithApprovals(listOf(approvalB)))
+        vm.setForeground(true)
+        runCurrent()
+
+        assertEquals(1, shadowNm.allNotifications.size)
+        assertTrue("apr_still_pending" in prefs.notifiedApprovalIds())
+        assertFalse("apr_bg_resolved" in prefs.notifiedApprovalIds())
+        assertTrue(notifier.deferredIds().isEmpty())
+
+        vm.setForeground(false)
+        runCurrent()
+        vm.setForeground(true)
+        runCurrent()
+        assertEquals(1, shadowNm.allNotifications.size)
+
+        nm.cancelAll()
+        prefs.setNotifiedApprovalIds(emptySet())
+        shadowApp.denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val oldHostApproval = sampleApproval("apr_old_host_only")
+        nextResult = Result.success(snapshotWithApprovals(listOf(oldHostApproval)))
+        vm.setForeground(false)
+        runCurrent()
+        vm.setForeground(true)
+        runCurrent()
+        assertTrue("apr_old_host_only" in notifier.deferredIds())
+        assertEquals(0, shadowNm.allNotifications.size)
+
+        val hostB = hostProfile(id = "host-fg-B", envId = "env-fg-B", scope = "mobile:standard", pairedAt = 200L)
+        vm.setForeground(false)
+        runCurrent()
+        shadowApp.grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        nextResult = Result.success(snapshotWithApprovals(emptyList()))
+        hostRepo.activeProfile.value = hostB
+        vm.setForeground(true)
+        runCurrent()
+        assertEquals(0, shadowNm.allNotifications.size)
+        assertFalse("apr_old_host_only" in prefs.notifiedApprovalIds())
+        assertTrue(notifier.deferredIds().isEmpty())
+        vm.setForeground(false)
+        runCurrent()
     }
 }

@@ -343,4 +343,179 @@ class NotificationDeepLinkTest {
             ),
         )
     }
+
+    @Test
+    fun staleBiometricCallbackFromSupersededRequestOrGenerationIsIgnored() {
+        val ctx = NotificationHostContext(
+            activeHostId = "host-A",
+            activeEnvironmentId = "env-A",
+            activeDeviceId = "dev-A",
+            activeScope = "mobile:standard",
+            sessionEpoch = 100L,
+            authExpired = false,
+            reachable = true,
+            hostHydrated = true,
+        )
+        val req1 = NotificationDeepLinkRequest(
+            target = NotificationDeepLinkTarget.Approval("apr-1"),
+            deliveryId = "deliv-1",
+            expectedHostId = "host-A",
+            expectedEnvironmentId = "env-A",
+            expectedDeviceId = "dev-A",
+            requiresBiometricUnlock = true,
+            fromLockScreen = true,
+        )
+        val req2 = NotificationDeepLinkRequest(
+            target = NotificationDeepLinkTarget.Approval("apr-2"),
+            deliveryId = "deliv-2",
+            expectedHostId = "host-A",
+            expectedEnvironmentId = "env-A",
+            expectedDeviceId = "dev-A",
+            requiresBiometricUnlock = true,
+            fromLockScreen = true,
+        )
+
+        val locked1 = NotificationDeepLinkGateReducer.receive(NotificationDeepLinkMachineState(), req1, ctx)
+        val gate1 = locked1.gate as NotificationDeepLinkGateState.LockedPendingAuth
+        assertEquals("deliv-1", gate1.request.deliveryId)
+        assertTrue(gate1.authGeneration > 0L)
+
+        val locked2 = NotificationDeepLinkGateReducer.receive(locked1, req2, ctx)
+        val gate2 = locked2.gate as NotificationDeepLinkGateState.LockedPendingAuth
+        assertEquals("deliv-2", gate2.request.deliveryId)
+        assertTrue(gate2.authGeneration > gate1.authGeneration)
+
+        val afterStaleSuccess = NotificationDeepLinkGateReducer.onBiometricResult(
+            current = locked2,
+            succeeded = true,
+            biometricAvailable = true,
+            hostContext = ctx,
+            expectedDeliveryId = gate1.request.deliveryId,
+            expectedAuthGeneration = gate1.authGeneration,
+        )
+        assertEquals(locked2, afterStaleSuccess)
+
+        val afterStaleCancel = NotificationDeepLinkGateReducer.onBiometricResult(
+            current = locked2,
+            succeeded = false,
+            biometricAvailable = true,
+            hostContext = ctx,
+            expectedDeliveryId = gate1.request.deliveryId,
+            expectedAuthGeneration = gate1.authGeneration,
+        )
+        assertEquals(locked2, afterStaleCancel)
+
+        val lockedAAgain = NotificationDeepLinkGateReducer.receive(locked2, req1, ctx)
+        val gateA3 = lockedAAgain.gate as NotificationDeepLinkGateState.LockedPendingAuth
+        assertEquals("deliv-1", gateA3.request.deliveryId)
+        assertTrue(gateA3.authGeneration > gate2.authGeneration)
+
+        assertEquals(
+            lockedAAgain,
+            NotificationDeepLinkGateReducer.onBiometricResult(
+                current = lockedAAgain,
+                succeeded = true,
+                biometricAvailable = true,
+                hostContext = ctx,
+                expectedDeliveryId = gate1.request.deliveryId,
+                expectedAuthGeneration = gate1.authGeneration,
+            ),
+        )
+        assertEquals(
+            lockedAAgain,
+            NotificationDeepLinkGateReducer.onBiometricResult(
+                current = lockedAAgain,
+                succeeded = false,
+                biometricAvailable = true,
+                hostContext = ctx,
+                expectedDeliveryId = gate1.request.deliveryId,
+                expectedAuthGeneration = gate1.authGeneration,
+            ),
+        )
+
+        val cancelledA3 = NotificationDeepLinkGateReducer.onBiometricResult(
+            current = lockedAAgain,
+            succeeded = false,
+            biometricAvailable = true,
+            hostContext = ctx,
+            expectedDeliveryId = gateA3.request.deliveryId,
+            expectedAuthGeneration = gateA3.authGeneration,
+        )
+        val blockedA3 = cancelledA3.gate as NotificationDeepLinkGateState.Blocked
+        assertTrue(blockedA3.canRetryAuth)
+        assertTrue(blockedA3.authGeneration > gateA3.authGeneration)
+
+        assertEquals(
+            cancelledA3,
+            NotificationDeepLinkGateReducer.onBiometricResult(
+                current = cancelledA3,
+                succeeded = true,
+                biometricAvailable = true,
+                hostContext = ctx,
+                expectedDeliveryId = gateA3.request.deliveryId,
+                expectedAuthGeneration = gateA3.authGeneration,
+            ),
+        )
+
+        val retriedA = NotificationDeepLinkGateReducer.onRetryAuth(cancelledA3, ctx)
+        val gateA4 = retriedA.gate as NotificationDeepLinkGateState.LockedPendingAuth
+        assertTrue(gateA4.authGeneration > blockedA3.authGeneration)
+
+        assertEquals(
+            retriedA,
+            NotificationDeepLinkGateReducer.onBiometricResult(
+                current = retriedA,
+                succeeded = true,
+                biometricAvailable = true,
+                hostContext = ctx,
+                expectedDeliveryId = gateA3.request.deliveryId,
+                expectedAuthGeneration = gateA3.authGeneration,
+            ),
+        )
+        assertEquals(
+            retriedA,
+            NotificationDeepLinkGateReducer.onBiometricResult(
+                current = retriedA,
+                succeeded = false,
+                biometricAvailable = true,
+                hostContext = ctx,
+                expectedDeliveryId = gateA3.request.deliveryId,
+                expectedAuthGeneration = gateA3.authGeneration,
+            ),
+        )
+
+        val authorizedA = NotificationDeepLinkGateReducer.onBiometricResult(
+            current = retriedA,
+            succeeded = true,
+            biometricAvailable = true,
+            hostContext = ctx,
+            expectedDeliveryId = gateA4.request.deliveryId,
+            expectedAuthGeneration = gateA4.authGeneration,
+        )
+        assertTrue(authorizedA.gate is NotificationDeepLinkGateState.ReadyToRoute)
+
+        val relockedA = NotificationDeepLinkGateReducer.onScreenOffOrBackground(authorizedA)
+        val relockedGate = relockedA.gate as NotificationDeepLinkGateState.LockedPendingAuth
+        assertTrue(relockedGate.authGeneration > gateA4.authGeneration)
+
+        val afterOldGenSameDelivery = NotificationDeepLinkGateReducer.onBiometricResult(
+            current = relockedA,
+            succeeded = true,
+            biometricAvailable = true,
+            hostContext = ctx,
+            expectedDeliveryId = gateA4.request.deliveryId,
+            expectedAuthGeneration = gateA4.authGeneration,
+        )
+        assertEquals(relockedA, afterOldGenSameDelivery)
+
+        val afterFreshGen = NotificationDeepLinkGateReducer.onBiometricResult(
+            current = relockedA,
+            succeeded = true,
+            biometricAvailable = true,
+            hostContext = ctx,
+            expectedDeliveryId = relockedGate.request.deliveryId,
+            expectedAuthGeneration = relockedGate.authGeneration,
+        )
+        assertTrue(afterFreshGen.gate is NotificationDeepLinkGateState.ReadyToRoute)
+    }
 }

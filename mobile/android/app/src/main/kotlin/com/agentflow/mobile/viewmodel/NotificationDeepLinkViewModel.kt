@@ -166,6 +166,8 @@ class NotificationDeepLinkViewModel internal constructor(
     fun onBiometricResult(
         succeeded: Boolean,
         biometricAvailable: Boolean,
+        expectedDeliveryId: String? = null,
+        expectedAuthGeneration: Long? = null,
     ) {
         val ctx = currentHostContext()
         mutableMachine.update { current ->
@@ -174,6 +176,8 @@ class NotificationDeepLinkViewModel internal constructor(
                 succeeded = succeeded,
                 biometricAvailable = biometricAvailable,
                 hostContext = ctx,
+                expectedDeliveryId = expectedDeliveryId,
+                expectedAuthGeneration = expectedAuthGeneration,
             )
         }
     }

@@ -111,7 +111,12 @@ class MainActivity : FragmentActivity() {
 
             LaunchedEffect(gate) {
                 if (gate is NotificationDeepLinkGateState.LockedPendingAuth) {
-                    triggerDeepLinkBiometric(gate.promptTitle, gate.promptSubtitle)
+                    triggerDeepLinkBiometric(
+                        deliveryId = gate.request.deliveryId,
+                        authGeneration = gate.authGeneration,
+                        title = gate.promptTitle,
+                        subtitle = gate.promptSubtitle,
+                    )
                 }
             }
 
@@ -163,7 +168,12 @@ class MainActivity : FragmentActivity() {
                         onAuthenticate = {
                             val locked = gate as? NotificationDeepLinkGateState.LockedPendingAuth
                             if (locked != null) {
-                                triggerDeepLinkBiometric(locked.promptTitle, locked.promptSubtitle)
+                                triggerDeepLinkBiometric(
+                                    deliveryId = locked.request.deliveryId,
+                                    authGeneration = locked.authGeneration,
+                                    title = locked.promptTitle,
+                                    subtitle = locked.promptSubtitle,
+                                )
                             }
                         },
                         onRetryAuth = notificationDeepLinkViewModel::retryAuth,
@@ -230,10 +240,20 @@ class MainActivity : FragmentActivity() {
         captureNotificationDeepLink(intent)
     }
 
-    private fun triggerDeepLinkBiometric(title: String, subtitle: String) {
+    private fun triggerDeepLinkBiometric(
+        deliveryId: String,
+        authGeneration: Long,
+        title: String,
+        subtitle: String,
+    ) {
         val available = BiometricAuthGate.isStrongAvailable(this)
         if (!available) {
-            notificationDeepLinkViewModel.onBiometricResult(succeeded = false, biometricAvailable = false)
+            notificationDeepLinkViewModel.onBiometricResult(
+                succeeded = false,
+                biometricAvailable = false,
+                expectedDeliveryId = deliveryId,
+                expectedAuthGeneration = authGeneration,
+            )
             return
         }
         BiometricAuthGate.authenticate(
@@ -241,7 +261,12 @@ class MainActivity : FragmentActivity() {
             title = title,
             subtitle = subtitle,
             onResult = { verified ->
-                notificationDeepLinkViewModel.onBiometricResult(succeeded = verified, biometricAvailable = true)
+                notificationDeepLinkViewModel.onBiometricResult(
+                    succeeded = verified,
+                    biometricAvailable = true,
+                    expectedDeliveryId = deliveryId,
+                    expectedAuthGeneration = authGeneration,
+                )
             },
         )
     }

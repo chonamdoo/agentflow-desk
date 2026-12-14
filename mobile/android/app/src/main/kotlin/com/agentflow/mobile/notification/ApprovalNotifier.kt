@@ -100,6 +100,10 @@ class ApprovalNotifier @Inject constructor(
         NotificationManagerCompat.from(context).cancel(approvalId.hashCode())
     }
 
+    fun clearDeferred() {
+        deferredApprovalIds.clear()
+    }
+
     private fun ensureChannel() {
         if (Build.VERSION.SDK_INT >= 26) {
             val manager = context.getSystemService(NotificationManager::class.java)

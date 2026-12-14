@@ -122,6 +122,7 @@ sealed interface NotificationDeepLinkGateState {
         val promptSubtitle: String,
         val initiatedHostId: String? = null,
         val initiatedSessionEpoch: Long = 0L,
+        val authGeneration: Long = 0L,
     ) : NotificationDeepLinkGateState
 
     @Immutable
@@ -131,6 +132,7 @@ sealed interface NotificationDeepLinkGateState {
         val canRetryAuth: Boolean,
         val initiatedHostId: String? = null,
         val initiatedSessionEpoch: Long = 0L,
+        val authGeneration: Long = 0L,
     ) : NotificationDeepLinkGateState
 
     @Immutable
@@ -149,6 +151,7 @@ data class NotificationDeepLinkMachineState(
     val gate: NotificationDeepLinkGateState = NotificationDeepLinkGateState.Idle,
     val consumedDeliveryIds: Set<String> = emptySet(),
     val activeGrant: BiometricUnlockGrant? = null,
+    val authGenerationCounter: Long = 0L,
 )
 
 object NotificationDeepLinkParser {
@@ -688,6 +691,7 @@ object NotificationDeepLinkGateReducer {
                 current.activeGrant.sessionEpoch == hostContext.sessionEpoch &&
                 current.activeGrant.deliveryId == request.deliveryId
             if (!grantMatches) {
+                val nextGen = current.authGenerationCounter + 1L
                 return current.copy(
                     gate = NotificationDeepLinkGateState.LockedPendingAuth(
                         request = request,
@@ -695,8 +699,10 @@ object NotificationDeepLinkGateReducer {
                         promptSubtitle = promptSubtitleFor(request.target),
                         initiatedHostId = hostContext.activeHostId,
                         initiatedSessionEpoch = hostContext.sessionEpoch,
+                        authGeneration = nextGen,
                     ),
                     activeGrant = null,
+                    authGenerationCounter = nextGen,
                 )
             }
         }
@@ -717,13 +723,34 @@ object NotificationDeepLinkGateReducer {
         succeeded: Boolean,
         biometricAvailable: Boolean,
         hostContext: NotificationHostContext,
+        expectedDeliveryId: String? = null,
+        expectedAuthGeneration: Long? = null,
     ): NotificationDeepLinkMachineState {
-        val (request, initiatedHostId, initiatedSessionEpoch) = when (val gate = current.gate) {
-            is NotificationDeepLinkGateState.LockedPendingAuth ->
-                Triple(gate.request, gate.initiatedHostId, gate.initiatedSessionEpoch)
-            is NotificationDeepLinkGateState.Blocked ->
-                if (gate.canRetryAuth) Triple(gate.request, gate.initiatedHostId, gate.initiatedSessionEpoch) else return current
+        val request: NotificationDeepLinkRequest
+        val initiatedHostId: String?
+        val initiatedSessionEpoch: Long
+        val activeAuthGeneration: Long
+        when (val gate = current.gate) {
+            is NotificationDeepLinkGateState.LockedPendingAuth -> {
+                request = gate.request
+                initiatedHostId = gate.initiatedHostId
+                initiatedSessionEpoch = gate.initiatedSessionEpoch
+                activeAuthGeneration = gate.authGeneration
+            }
+            is NotificationDeepLinkGateState.Blocked -> {
+                if (!gate.canRetryAuth) return current
+                request = gate.request
+                initiatedHostId = gate.initiatedHostId
+                initiatedSessionEpoch = gate.initiatedSessionEpoch
+                activeAuthGeneration = gate.authGeneration
+            }
             else -> return current
+        }
+        if (expectedDeliveryId != null && request.deliveryId != expectedDeliveryId) {
+            return current
+        }
+        if (expectedAuthGeneration != null && activeAuthGeneration != expectedAuthGeneration) {
+            return current
         }
         if (request.deliveryId in current.consumedDeliveryIds) {
             return current.copy(
@@ -767,6 +794,7 @@ object NotificationDeepLinkGateReducer {
             )
         }
         if (!succeeded) {
+            val nextGen = current.authGenerationCounter + 1L
             return current.copy(
                 gate = NotificationDeepLinkGateState.Blocked(
                     request = request,
@@ -774,8 +802,10 @@ object NotificationDeepLinkGateReducer {
                     canRetryAuth = true,
                     initiatedHostId = initiatedHostId,
                     initiatedSessionEpoch = initiatedSessionEpoch,
+                    authGeneration = nextGen,
                 ),
                 activeGrant = null,
+                authGenerationCounter = nextGen,
             )
         }
         val activeHostId = hostContext.activeHostId ?: return current.copy(
@@ -830,6 +860,7 @@ object NotificationDeepLinkGateReducer {
                 activeGrant = null,
             )
         }
+        val nextGen = current.authGenerationCounter + 1L
         return current.copy(
             gate = NotificationDeepLinkGateState.LockedPendingAuth(
                 request = gate.request,
@@ -837,8 +868,10 @@ object NotificationDeepLinkGateReducer {
                 promptSubtitle = promptSubtitleFor(gate.request.target),
                 initiatedHostId = gate.initiatedHostId ?: hostContext.activeHostId,
                 initiatedSessionEpoch = if (gate.initiatedHostId != null) gate.initiatedSessionEpoch else hostContext.sessionEpoch,
+                authGeneration = nextGen,
             ),
             activeGrant = null,
+            authGenerationCounter = nextGen,
         )
     }
 
@@ -865,15 +898,18 @@ object NotificationDeepLinkGateReducer {
     fun onScreenOffOrBackground(
         current: NotificationDeepLinkMachineState,
     ): NotificationDeepLinkMachineState {
+        var nextCounter = current.authGenerationCounter
         val nextGate = when (val gate = current.gate) {
             is NotificationDeepLinkGateState.ReadyToRoute -> {
                 if (requiresBiometric(gate.request)) {
+                    nextCounter += 1L
                     NotificationDeepLinkGateState.LockedPendingAuth(
                         request = gate.request,
                         promptTitle = "지문 인증",
                         promptSubtitle = promptSubtitleFor(gate.request.target),
                         initiatedHostId = gate.verifiedHostId,
                         initiatedSessionEpoch = gate.hostSessionEpoch,
+                        authGeneration = nextCounter,
                     )
                 } else {
                     gate
@@ -884,6 +920,7 @@ object NotificationDeepLinkGateReducer {
         return current.copy(
             gate = nextGate,
             activeGrant = null,
+            authGenerationCounter = nextCounter,
         )
     }
 
@@ -941,15 +978,18 @@ object NotificationDeepLinkGateReducer {
             current.activeGrant.hostId == hostContext.activeHostId &&
             current.activeGrant.sessionEpoch == hostContext.sessionEpoch &&
             current.activeGrant.deliveryId == request.deliveryId
+        var nextCounter = current.authGenerationCounter
         val nextGate = when (gate) {
             is NotificationDeepLinkGateState.ReadyToRoute -> {
                 if (requiresBiometric(request) && !grantStillValid) {
+                    nextCounter += 1L
                     NotificationDeepLinkGateState.LockedPendingAuth(
                         request = request,
                         promptTitle = "지문 인증",
                         promptSubtitle = promptSubtitleFor(request.target),
                         initiatedHostId = hostContext.activeHostId,
                         initiatedSessionEpoch = hostContext.sessionEpoch,
+                        authGeneration = nextCounter,
                     )
                 } else {
                     gate.copy(
@@ -966,6 +1006,7 @@ object NotificationDeepLinkGateReducer {
         return current.copy(
             gate = nextGate,
             activeGrant = if (grantStillValid) current.activeGrant else null,
+            authGenerationCounter = nextCounter,
         )
     }
 

@@ -177,7 +177,6 @@ class HomeViewModel internal constructor(
     private val pollIntervalMs: Long = POLL_INTERVAL_MS,
     private val onSyncHostDevice: suspend (HostProfile) -> Unit = {},
     private val onReachabilityChanged: (HostProfile?, Boolean) -> Unit = { _, _ -> },
-    private val onReconcileForegroundAlerts: (DeskSnapshot) -> Unit = {},
 ) : ViewModel() {
 
     @Inject
@@ -218,6 +217,7 @@ class HomeViewModel internal constructor(
         },
         onClearAlerts = {
             notifier.clear()
+            approvalNotifier.clearDeferred()
             deviceIdentityStore.clear()
         },
         onSyncPush = { pushRegistrar.sync() },
@@ -235,23 +235,6 @@ class HomeViewModel internal constructor(
                 deviceIdentityStore.updateReachability(host.id, reachable)
             } else {
                 deviceIdentityStore.clear()
-            }
-        },
-        onReconcileForegroundAlerts = { snapshot ->
-            val prefs = devicePrefs.state.value
-            val quiet = prefs.isQuietNow(LocalTime.now())
-            val allowAlerts = prefs.notificationsEnabled && !quiet
-            val activeHost = hostRepository.activeProfile.value
-            if (allowAlerts && snapshot.isApprovalFeedAuthoritative) {
-                alertNewApprovals(
-                    approvals = snapshot.approvals,
-                    allowAlerts = true,
-                    devicePrefs = devicePrefs,
-                    approvalNotifier = approvalNotifier,
-                    hostId = activeHost?.id,
-                    environmentId = activeHost?.environmentId,
-                    deviceId = deviceIdentityStore.deviceIdFor(activeHost?.id),
-                )
             }
         },
     )
@@ -277,7 +260,8 @@ class HomeViewModel internal constructor(
             ) { host, vpn, foreground, epochs ->
                 PollingInputs(host, vpn, foreground, host != null && epochs[host.id] == host.pairedAtEpochMs)
             }.collect { (host, vpn, foreground, halted) ->
-                val hostChanged = host != lastSyncedHost
+                val previousHost = lastSyncedHost
+                val hostChanged = host != previousHost
                 lastSyncedHost = host
                 dispatch(HomeUiIntent.HostChanged(host, vpn))
                 pollJob?.cancel()
@@ -305,6 +289,9 @@ class HomeViewModel internal constructor(
                     return@collect
                 }
                 if (hostChanged) {
+                    if (previousHost != null) {
+                        onClearAlerts()
+                    }
                     deviceSyncJob?.cancel()
                     viewModelScope.launch { onSyncPush() }
                     deviceSyncJob = viewModelScope.launch { onSyncHostDevice(host) }
@@ -323,9 +310,6 @@ class HomeViewModel internal constructor(
 
     fun setForeground(inForeground: Boolean) {
         isForeground.value = inForeground
-        if (inForeground) {
-            mutableState.value.snapshot?.let(onReconcileForegroundAlerts)
-        }
     }
 
     fun dispatch(intent: HomeUiIntent) {
