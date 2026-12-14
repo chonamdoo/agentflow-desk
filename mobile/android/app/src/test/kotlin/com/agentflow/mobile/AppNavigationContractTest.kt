@@ -71,6 +71,7 @@ class AppNavigationContractTest {
             AppDestination.QaDetail(afRun = "run_91c4", requestId = "req-1", attempt = 2, platform = "android"),
             AppDestination.HostModeDetail,
             AppDestination.StopHandoff(runId = "run_91c4", exitCode = 75),
+            AppDestination.AppUpdates,
         )
         keys.forEach { key ->
             val encoded = Json.encodeToString(AppDestination.serializer(), key)
