@@ -146,6 +146,7 @@ export function ProjectPage({
     scrollTop: number;
   } | null>(null);
   const savedScrollTopRef = useRef(0);
+  const drawerOpenScrollTopRef = useRef<number | null>(null);
   const retrySeqRef = useRef(0);
   const activeScopeRef = useRef<{ projectId: string; runId: string | null }>({
     projectId: "",
@@ -185,6 +186,7 @@ export function ProjectPage({
     setDetailRetrying(false);
     setDetailRetryError(null);
     originTriggerRef.current = null;
+    drawerOpenScrollTopRef.current = null;
     pendingRestoreRef.current = null;
     retrySeqRef.current += 1;
     const nextSection =
@@ -222,8 +224,9 @@ export function ProjectPage({
   const closeDrawer = useCallback(
     (_source: "top" | "x" | "esc" | "filter" | "switch", restoreFocus = true) => {
       const origin = originTriggerRef.current;
-      const savedTop = savedScrollTopRef.current;
+      const savedTop = drawerOpenScrollTopRef.current ?? savedScrollTopRef.current;
       originTriggerRef.current = null;
+      drawerOpenScrollTopRef.current = null;
       retrySeqRef.current += 1;
       setSelectedRunId(null);
       setDrawerOpen(false);
@@ -487,6 +490,9 @@ export function ProjectPage({
     }
     const scrollEl = workScrollRef.current;
     const currentTop = scrollEl?.scrollTop ?? 0;
+    if (!drawerOpen) {
+      drawerOpenScrollTopRef.current = currentTop;
+    }
     savedScrollTopRef.current = currentTop;
     setWorkScrollTop(effectiveAfProjId, currentTop);
     const activeEl =
