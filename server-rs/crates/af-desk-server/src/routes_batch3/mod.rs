@@ -2,6 +2,7 @@ pub mod bot_approvals;
 pub mod bot_backups_onboarding;
 pub mod bot_dashboard;
 pub mod bot_genui_skills;
+pub mod bot_result_checklists;
 pub mod bot_skills_tone;
 pub mod bot_templates;
 pub mod bot_workflows;
@@ -627,6 +628,18 @@ impl<'a> Batch3Context<'a> {
 
     pub fn as_batch1(&self) -> Batch1Context<'a> {
         self.as_batch2().as_batch1()
+    }
+
+    pub(crate) fn as_material_guard(&self) -> crate::project_materials::MaterialGuardContext<'_> {
+        crate::project_materials::MaterialGuardContext {
+            db: self.db,
+            b2: self.b2,
+            data_dir: self.data_dir,
+            actor: self.actor,
+            bearer_token: self.bearer_token,
+            csp_host: self.csp_host,
+            skip_csp: self.skip_csp,
+        }
     }
 
     pub(crate) async fn chat_models(&self, accounts: &[Value]) -> Response<Full<Bytes>> {

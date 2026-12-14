@@ -1888,3 +1888,318 @@ async fn mobile_sign_out_terminates_live_ws_and_sse_subscriptions() {
     shutdown_server(srv).await;
     let _ = fs::remove_dir_all(&root);
 }
+
+async fn send_raw_ws_upgrade_full(
+    port: u16,
+    method: &str,
+    path: &str,
+    bearer: &str,
+) -> (u16, String, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect raw ws");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {bearer}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.expect("write ws");
+    stream.flush().await.expect("flush ws");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read ws");
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("missing HTTP separator in response: {text:?}"));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or_else(|| panic!("invalid status line: {head:?}"));
+    (status, head.to_string(), body.to_string())
+}
+
+async fn send_raw_ws_upgrade_head(
+    port: u16,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+) -> (u16, String, TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect raw ws");
+    let auth_line = bearer
+        .map(|tok| format!("Authorization: Bearer {tok}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_line}Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.expect("write ws");
+    stream.flush().await.expect("flush ws");
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let sep_pos = loop {
+        let n = stream.read(&mut chunk).await.expect("read ws head");
+        assert!(n > 0, "unexpected EOF before HTTP header end");
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..sep_pos]).into_owned();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or_else(|| panic!("invalid status line: {head:?}"));
+    (status, head, stream)
+}
+
+#[tokio::test]
+async fn c35_mobile_ws_pty_runner_mcp_and_ticket_scope_boundaries_enforce_403_without_side_effects()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_dir("c35-ws-scope-403");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    let srv = spawn_isolated_pair_server(&root, test_config(&data_dir, &lock_dir)).await;
+    let port = srv.port();
+
+    let pair_token = |scope: String, device_id: String, is_qa_node: bool| async move {
+        let mut req_body = json!({ "allowLoopback": true, "scope": scope });
+        if is_qa_node {
+            req_body["nodeId"] = json!(device_id);
+            req_body["projectIds"] = json!(["proj-qa-ws"]);
+        }
+        let (st, issued) = send_http(
+            port,
+            "POST",
+            "/api/network/mobile-pair",
+            None,
+            Some(TEST_TOKEN),
+            Some(&req_body),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "issue pair code failed: {issued}");
+        let mut ex_body = json!({
+            "code": issued["code"],
+            "env": issued["environmentId"],
+            "deviceId": device_id,
+            "deviceName": device_id,
+            "platform": if is_qa_node { "macos" } else { "ios" },
+        });
+        if is_qa_node {
+            ex_body["scope"] = json!("qa:node");
+        }
+        let (st, exchanged) = send_http(
+            port,
+            "POST",
+            "/api/auth/pair/exchange",
+            None,
+            None,
+            Some(&ex_body),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "pair exchange failed: {exchanged}");
+        exchanged["sessionToken"]
+            .as_str()
+            .expect("sessionToken")
+            .to_string()
+    };
+
+    let readonly_tok = pair_token(
+        "mobile:readonly".to_string(),
+        "dev-ro-pty".to_string(),
+        false,
+    )
+    .await;
+    let standard_tok = pair_token(
+        "mobile:standard".to_string(),
+        "dev-std-pty".to_string(),
+        false,
+    )
+    .await;
+    let qa_node_tok = pair_token("qa:node".to_string(), "qa-node-pty".to_string(), true).await;
+
+    let marker_path = root.join("pty-spawn-marker");
+    let marker_bin = root.join("mark-pty.sh");
+    fs::write(
+        &marker_bin,
+        format!(
+            "#!/bin/sh\nprintf 'spawned' > '{}'\n",
+            marker_path.display()
+        ),
+    )
+    .expect("write marker script");
+    fs::set_permissions(&marker_bin, fs::Permissions::from_mode(0o755)).expect("chmod script");
+    let pty_path = format!("/ws/pty?command={}&cols=80&rows=24", marker_bin.display());
+
+    let (st_tkt, tkt_body) = send_http(
+        port,
+        "POST",
+        "/api/auth/ws-ticket",
+        None,
+        Some(&readonly_tok),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st_tkt, StatusCode::OK, "readonly ws-ticket: {tkt_body}");
+    let ro_ticket = tkt_body["ticket"]
+        .as_str()
+        .expect("readonly ws ticket")
+        .to_string();
+    let pty_with_ticket = format!("{pty_path}&ticket={ro_ticket}");
+
+    for (path, token, label) in [
+        (pty_path.as_str(), readonly_tok.as_str(), "readonly /ws/pty"),
+        (
+            pty_with_ticket.as_str(),
+            readonly_tok.as_str(),
+            "readonly /ws/pty?ticket",
+        ),
+        ("/runner", readonly_tok.as_str(), "readonly /runner"),
+        ("/ws/browser", readonly_tok.as_str(), "readonly /ws/browser"),
+        (
+            "/ws/browser-host",
+            readonly_tok.as_str(),
+            "readonly /ws/browser-host",
+        ),
+        ("/runner", standard_tok.as_str(), "standard /runner"),
+        (
+            "/ws/browser-host",
+            standard_tok.as_str(),
+            "standard /ws/browser-host",
+        ),
+        (pty_path.as_str(), qa_node_tok.as_str(), "qa:node /ws/pty"),
+        ("/ws", qa_node_tok.as_str(), "qa:node /ws"),
+        ("/ws/browser", qa_node_tok.as_str(), "qa:node /ws/browser"),
+        ("/runner", qa_node_tok.as_str(), "qa:node /runner"),
+    ] {
+        let (status, head, raw_body) = send_raw_ws_upgrade_full(port, "GET", path, token).await;
+        assert_eq!(status, 403, "{label}: {head}\n{raw_body}");
+        let parsed: Value = serde_json::from_str(&raw_body)
+            .unwrap_or_else(|err| panic!("{label}: invalid JSON body {raw_body:?}: {err}"));
+        assert_eq!(parsed["error"]["code"], "forbidden", "{label}: {parsed}");
+    }
+
+    let (head_pty_st, head_pty_hdrs, head_pty_body) =
+        send_raw_ws_upgrade_full(port, "HEAD", "/ws/pty", &readonly_tok).await;
+    assert_eq!(head_pty_st, 403, "HEAD /ws/pty: {head_pty_hdrs}");
+    assert!(head_pty_body.is_empty());
+
+    let (ticket_only_st, ticket_only_head, ticket_only_stream) =
+        send_raw_ws_upgrade_head(port, "GET", &pty_with_ticket, None).await;
+    drop(ticket_only_stream);
+    assert_eq!(
+        ticket_only_st, 401,
+        "ticket-only /ws/pty must be rejected before upgrade: {ticket_only_head}"
+    );
+
+    for (token, label) in [
+        (readonly_tok.as_str(), "readonly"),
+        (standard_tok.as_str(), "standard"),
+        (qa_node_tok.as_str(), "qa:node"),
+    ] {
+        let (st_rs, rs_body) =
+            send_http(port, "GET", "/runner/status", None, Some(token), None).await;
+        assert_eq!(
+            st_rs,
+            StatusCode::FORBIDDEN,
+            "{label} /runner/status: {rs_body}"
+        );
+        assert_eq!(rs_body["error"]["code"], "forbidden");
+
+        let (st_mcp, mcp_body) = send_http(
+            port,
+            "POST",
+            "/mcp",
+            None,
+            Some(token),
+            Some(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })),
+        )
+        .await;
+        assert_eq!(st_mcp, StatusCode::UNAUTHORIZED, "{label} /mcp: {mcp_body}");
+        assert_eq!(
+            mcp_body["error"]["code"], -32001,
+            "{label} /mcp: {mcp_body}"
+        );
+    }
+
+    assert!(
+        !marker_path.exists(),
+        "denied scopes must not spawn any PTY process"
+    );
+
+    let (st_ro_snap, _) = send_http(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&readonly_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_ro_snap, StatusCode::OK);
+
+    let (ro_ws_st, ro_ws_head, ro_ws_stream) =
+        send_raw_ws_upgrade_head(port, "GET", "/ws", Some(&readonly_tok)).await;
+    drop(ro_ws_stream);
+    assert_eq!(
+        ro_ws_st, 101,
+        "readonly /ws must stay allowed: {ro_ws_head}"
+    );
+
+    let (ro_tkt_ws_st, ro_tkt_ws_head, ro_tkt_ws_stream) =
+        send_raw_ws_upgrade_head(port, "GET", &format!("/ws?ticket={ro_ticket}"), None).await;
+    drop(ro_tkt_ws_stream);
+    assert_eq!(
+        ro_tkt_ws_st, 101,
+        "readonly ws-ticket on /ws must stay allowed: {ro_tkt_ws_head}"
+    );
+
+    let (st_qa_health, _) =
+        send_http(port, "GET", "/api/health", None, Some(&qa_node_tok), None).await;
+    assert_eq!(st_qa_health, StatusCode::OK);
+
+    let noop_bin = root.join("noop-pty.sh");
+    fs::write(&noop_bin, "#!/bin/sh\nexit 0\n").expect("write noop script");
+    fs::set_permissions(&noop_bin, fs::Permissions::from_mode(0o755)).expect("chmod noop");
+    let (std_pty_st, std_pty_head, std_pty_stream) = send_raw_ws_upgrade_head(
+        port,
+        "GET",
+        &format!("/ws/pty?command={}&cols=80&rows=24", noop_bin.display()),
+        Some(&standard_tok),
+    )
+    .await;
+    drop(std_pty_stream);
+    assert_eq!(
+        std_pty_st, 101,
+        "mobile:standard /ws/pty must stay allowed per canonical scope contract: {std_pty_head}"
+    );
+
+    let (owner_pty_st, owner_pty_head, owner_pty_stream) =
+        send_raw_ws_upgrade_head(port, "GET", &pty_path, Some(TEST_TOKEN)).await;
+    assert_eq!(
+        owner_pty_st, 101,
+        "desktop:owner /ws/pty positive control must upgrade: {owner_pty_head}"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !marker_path.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    drop(owner_pty_stream);
+    assert!(
+        marker_path.exists(),
+        "desktop:owner /ws/pty positive control must execute marker script"
+    );
+
+    shutdown_server(srv).await;
+    let _ = fs::remove_dir_all(&root);
+}
