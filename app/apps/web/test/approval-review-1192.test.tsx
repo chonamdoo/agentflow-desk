@@ -1,0 +1,353 @@
+import type { InboxItem, ItemOf, Snapshot } from "@codeden/contracts";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  ApprovalReviewDetail,
+  buildApprovalScopeKey,
+  dedupeApprovalInboxItems,
+  prioritizeActionableItems,
+  resolveSafeApprovalTarget,
+  shouldDeferSuggestionsForDraft,
+} from "@/components/inbox/approval-review-detail";
+import { ApprovalCard } from "@/components/thread/cards/approval-card";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ClientProvider } from "@/lib/api";
+import { createMockClient } from "@/lib/api/mock";
+import { snapshotKey } from "@/lib/queries";
+import { useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
+import { renderWithClient } from "./utils";
+
+function makeInboxApproval(overrides: Partial<InboxItem> = {}): InboxItem {
+  return {
+    id: "in-1",
+    kind: "approval",
+    status: "open",
+    priority: "high",
+    notify: "needs_you",
+    title: "파일 변경 승인 요청",
+    body: null,
+    projectId: "proj-1",
+    sessionId: "sess-1",
+    threadId: "th-1",
+    itemId: "item-1",
+    requestId: "req-1",
+    issue: null,
+    pr: null,
+    automationRunId: null,
+    createdAt: "2026-12-14T20:00:00Z",
+    updatedAt: "2026-12-14T20:00:01Z",
+    resolvedAt: null,
+    resolution: null,
+    ...overrides,
+  };
+}
+
+function makeFileApprovalItem(
+  overrides: Partial<ItemOf<"approval_request">> = {},
+): ItemOf<"approval_request"> {
+  return {
+    id: "item-file-1",
+    kind: "approval_request",
+    status: "in_progress",
+    requestId: "req-file-1",
+    action: "file_change",
+    title: "승인 화면 버튼 간격 조정",
+    reason: "문서와 실제 화면 코드를 함께 수정합니다.",
+    paths: [
+      "docs/approval-guide.md",
+      "app/apps/web/src/components/thread/cards/very_long_whitespace_free_approval_review_component_path_name.tsx",
+    ],
+    toolInput: {
+      before: "gap-2",
+      after: "gap-[var(--s3u)]",
+    },
+    options: ["allow_once", "allow_session", "deny"],
+    ...overrides,
+  };
+}
+
+describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
+  beforeEach(() => {
+    useConnectionStore.setState({ disconnected: false, hostInstanceId: "host-a" });
+    useComposerStore.setState({ drafts: {} });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("R1 & R6: deduplicates identical requests, prioritizes open approvals, handles 1,000 identical-title requests, and guards ambiguous targets", () => {
+    const notice = makeInboxApproval({
+      id: "notice-1",
+      kind: "message",
+      requestId: null,
+      title: "일반 안내",
+    });
+    const dupOlder = makeInboxApproval({
+      id: "in-dup-1",
+      sessionId: "sess-1",
+      requestId: "req-same",
+      updatedAt: "2026-12-14T20:00:01Z",
+    });
+    const dupNewer = makeInboxApproval({
+      id: "in-dup-2",
+      sessionId: "sess-1",
+      requestId: "req-same",
+      updatedAt: "2026-12-14T20:00:09Z",
+    });
+    const ordered = prioritizeActionableItems([notice, dupOlder, dupNewer]);
+    expect(ordered).toHaveLength(2);
+    expect(ordered[0]?.id).toBe("in-dup-2");
+    expect(ordered[1]?.id).toBe("notice-1");
+
+    const thousandSameTitle: InboxItem[] = Array.from({ length: 1000 }, (_, idx) =>
+      makeInboxApproval({
+        id: `in-bulk-${idx}`,
+        sessionId: `sess-${idx % 10}`,
+        requestId: `req-bulk-${idx}`,
+        title: "동일 제목 파일 변경 승인 요청",
+      }),
+    );
+    const dedupedBulk = dedupeApprovalInboxItems(thousandSameTitle);
+    expect(dedupedBulk).toHaveLength(1000);
+    expect(dedupedBulk[999]?.requestId).toBe("req-bulk-999");
+
+    const sessions = [{ id: "sess-1", projectId: "proj-1" }];
+    expect(
+      resolveSafeApprovalTarget(makeInboxApproval({ sessionId: null, requestId: null }), sessions),
+    ).toEqual({ kind: "fallback_list", reason: "ambiguous_identifier" });
+
+    expect(
+      resolveSafeApprovalTarget(
+        makeInboxApproval({ sessionId: "sess-1", projectId: "proj-other" }),
+        sessions,
+      ),
+    ).toEqual({ kind: "fallback_list", reason: "project_session_mismatch" });
+
+    expect(shouldDeferSuggestionsForDraft("작성 중인 초안", 0)).toBe(true);
+    expect(shouldDeferSuggestionsForDraft("   ", 1)).toBe(true);
+    expect(shouldDeferSuggestionsForDraft("   ", 0)).toBe(false);
+  });
+
+  it("R2: shows verifiable file evidence without triggering execution on toggle, flags doc+UI scope mismatch, and blocks approval when evidence or revision is missing", () => {
+    const client = createMockClient();
+    const respondSpy = vi.spyOn(client, "respond").mockResolvedValue();
+
+    renderWithClient(
+      <ApprovalCard
+        item={makeFileApprovalItem()}
+        sessionId="sess-1"
+        revision="2026-12-14T20:00:01Z"
+      />,
+      client,
+    );
+
+    expect(screen.getByTestId("approval-scope-mismatch-notice")).toBeTruthy();
+    const longPath =
+      "app/apps/web/src/components/thread/cards/very_long_whitespace_free_approval_review_component_path_name.tsx";
+    const toggleBtn = screen.getByTestId(`approval-file-toggle-${longPath}`);
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByTestId(`approval-file-chevron-${longPath}`).className).toContain(
+      "mr-[var(--s3u)]",
+    );
+
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByTestId(`approval-file-body-${longPath}`).textContent).toContain("gap-2");
+    expect(screen.getByTestId(`approval-file-body-${longPath}`).textContent).toContain(
+      "gap-[var(--s3u)]",
+    );
+    expect(respondSpy).toHaveBeenCalledTimes(0);
+
+    cleanup();
+
+    renderWithClient(
+      <ApprovalCard
+        item={makeFileApprovalItem({ toolInput: undefined, command: undefined })}
+        sessionId="sess-1"
+        revision="2026-12-14T20:00:01Z"
+      />,
+      client,
+    );
+    expect(screen.getByTestId("approval-blocked-reason")).toBeTruthy();
+    expect((screen.getByTestId("approval-allow-once-btn") as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+
+    cleanup();
+
+    renderWithClient(
+      <ApprovalCard item={makeFileApprovalItem()} sessionId="sess-1" revision={null} />,
+      client,
+    );
+    expect(screen.getByTestId("approval-blocked-reason").textContent).toContain("최신 버전");
+    expect((screen.getByTestId("approval-allow-once-btn") as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+  });
+
+  it("R3 & R5: requires stacked 52px+ 0px-radius confirm dialog for allow_once and routes revision suggestion only to original composer draft", async () => {
+    const client = createMockClient();
+    const respondSpy = vi.spyOn(client, "respond").mockResolvedValue();
+    const onDraftReady = vi.fn();
+
+    renderWithClient(
+      <ApprovalCard
+        item={makeFileApprovalItem()}
+        sessionId="sess-1"
+        revision="rev-42"
+        onRevisionDraftReady={onDraftReady}
+      />,
+      client,
+    );
+
+    fireEvent.change(screen.getByTestId("approval-revision-input"), {
+      target: { value: "문서만 먼저 수정해 주세요" },
+    });
+    fireEvent.click(screen.getByTestId("approval-revision-fill-btn"));
+    expect(useComposerStore.getState().drafts["sess-1"]?.text).toContain(
+      "[수정 요청 · req-file-1] 문서만 먼저 수정해 주세요",
+    );
+    expect(screen.getByTestId("approval-revision-handoff-notice")).toBeTruthy();
+    expect(onDraftReady).toHaveBeenCalledWith("sess-1");
+    expect(respondSpy).toHaveBeenCalledTimes(0);
+
+    fireEvent.click(screen.getByTestId("approval-allow-once-btn"));
+    expect(respondSpy).toHaveBeenCalledTimes(0);
+
+    const dialog = await screen.findByTestId("approval-confirm-dialog");
+    expect(dialog).toBeTruthy();
+    const confirmOnceBtn = screen.getByTestId("approval-confirm-once-btn");
+    const cancelBtn = screen.getByTestId("approval-confirm-cancel-btn");
+    expect(confirmOnceBtn.className).toContain("min-h-13");
+    expect(confirmOnceBtn.className).toContain("w-full");
+    expect(confirmOnceBtn.className).toContain("rounded-none");
+    expect(cancelBtn.className).toContain("min-h-13");
+    expect(cancelBtn.className).toContain("w-full");
+    expect(cancelBtn.className).toContain("rounded-none");
+
+    fireEvent.click(confirmOnceBtn);
+    fireEvent.click(confirmOnceBtn);
+
+    await waitFor(() => {
+      expect(respondSpy).toHaveBeenCalledTimes(1);
+      expect(respondSpy).toHaveBeenCalledWith("sess-1", "req-file-1", {
+        kind: "approval",
+        decision: "allow_once",
+      });
+    });
+  });
+
+  it("R4: isolates revision drafts across request/version scopes and resyncs server state on error without blocking independent requests", async () => {
+    const keyA = buildApprovalScopeKey({
+      hostInstanceId: "host-a",
+      accountId: "acc-1",
+      projectId: "proj-1",
+      sessionId: "sess-1",
+      requestId: "req-a",
+      revision: "rev-1",
+    });
+    const keyB = buildApprovalScopeKey({
+      hostInstanceId: "host-a",
+      accountId: "acc-1",
+      projectId: "proj-1",
+      sessionId: "sess-1",
+      requestId: "req-b",
+      revision: "rev-1",
+    });
+    expect(keyA).not.toBe(keyB);
+
+    const baseClient = createMockClient();
+    const snap = await baseClient.getSnapshot();
+    const respondSpy = vi.fn(async (_sid: string, reqId: string) => {
+      if (reqId === "req-a") {
+        throw new Error("settled on another device (409)");
+      }
+    });
+    const client = {
+      ...baseClient,
+      respond: respondSpy,
+      getSnapshot: async (): Promise<Snapshot> => snap,
+    };
+
+    const { rerender, queryClient } = renderWithClient(
+      <ApprovalCard
+        item={makeFileApprovalItem({ requestId: "req-a" })}
+        sessionId="sess-1"
+        revision="rev-1"
+      />,
+      client,
+    );
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    fireEvent.change(screen.getByTestId("approval-revision-input"), {
+      target: { value: "요청 A 전용 수정 초안" },
+    });
+
+    const wrap = (node: React.ReactNode) => (
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>{node}</TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>
+    );
+
+    rerender(
+      wrap(
+        <ApprovalReviewDetail
+          inboxItem={makeInboxApproval({
+            id: "in-b",
+            sessionId: "sess-1",
+            requestId: "req-b",
+            updatedAt: "rev-1",
+          })}
+          approvalItem={makeFileApprovalItem({ requestId: "req-b" })}
+          sessions={[{ id: "sess-1", projectId: "proj-1" }]}
+        />,
+      ),
+    );
+    expect((screen.getByTestId("approval-revision-input") as HTMLInputElement).value).toBe("");
+
+    rerender(
+      wrap(
+        <ApprovalReviewDetail
+          inboxItem={makeInboxApproval({
+            id: "in-a",
+            sessionId: "sess-1",
+            requestId: "req-a",
+            updatedAt: "rev-1",
+          })}
+          approvalItem={makeFileApprovalItem({ requestId: "req-a" })}
+          sessions={[{ id: "sess-1", projectId: "proj-1" }]}
+        />,
+      ),
+    );
+    expect((screen.getByTestId("approval-revision-input") as HTMLInputElement).value).toBe(
+      "요청 A 전용 수정 초안",
+    );
+
+    fireEvent.click(screen.getByTestId("approval-allow-once-btn"));
+    fireEvent.click(await screen.findByTestId("approval-confirm-once-btn"));
+
+    await waitFor(() => {
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: snapshotKey });
+      expect(screen.getByTestId("approval-lifecycle-phase").textContent).toContain("재조회");
+    });
+
+    const onFallback = vi.fn();
+    rerender(
+      wrap(
+        <ApprovalReviewDetail
+          inboxItem={makeInboxApproval({ sessionId: null, requestId: null })}
+          sessions={[{ id: "sess-1", projectId: "proj-1" }]}
+          onFallbackToList={onFallback}
+        />,
+      ),
+    );
+    fireEvent.click(screen.getByTestId("approval-review-fallback-btn"));
+    expect(onFallback).toHaveBeenCalledWith("ambiguous_identifier");
+  });
+});
