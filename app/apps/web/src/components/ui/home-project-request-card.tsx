@@ -162,8 +162,11 @@ export function HomeProjectTargetPicker({
     ? (projects.find((p) => p.id === selectedProjectId) ?? null)
     : null;
   return (
-    <div className="inline-flex items-center gap-1.5" data-testid="home-project-target-picker">
-      <label className="inline-flex items-center gap-1.5 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2.5 py-0.5 text-2xs font-medium text-[var(--fg2,var(--foreground))]">
+    <div
+      className="inline-flex min-w-0 max-w-full items-center gap-1.5"
+      data-testid="home-project-target-picker"
+    >
+      <label className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2.5 py-0.5 text-2xs font-medium text-[var(--fg2,var(--foreground))]">
         <FolderKanban className="size-3 shrink-0 text-[var(--fg3,var(--muted-foreground))]" />
         <select
           aria-label="프로젝트 대상 선택"
@@ -171,7 +174,8 @@ export function HomeProjectTargetPicker({
           value={selectedProjectId ?? ""}
           disabled={disabled || locked}
           onChange={(e) => onSelect(e.target.value || null)}
-          className="max-w-44 cursor-pointer bg-transparent text-2xs font-medium text-[var(--fg,var(--foreground))] outline-none disabled:cursor-not-allowed disabled:opacity-60"
+          title={selected?.name}
+          className="min-w-0 max-w-44 cursor-pointer truncate bg-transparent text-2xs font-medium text-[var(--fg,var(--foreground))] outline-none disabled:cursor-not-allowed disabled:opacity-60"
         >
           <option value="">홈 전체</option>
           {selectedProjectId && !selected && (
@@ -193,7 +197,7 @@ export function HomeProjectTargetPicker({
           data-testid="home-project-target-clear"
           disabled={disabled || locked}
           onClick={() => onSelect(null)}
-          className="inline-flex size-5 items-center justify-center rounded-full text-[var(--fg3,var(--muted-foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))] disabled:opacity-50"
+          className="inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[var(--fg3,var(--muted-foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))] disabled:opacity-50"
         >
           <X className="size-3" />
         </button>

@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Locator, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { type E2eServer, startE2eServer } from "./support/server";
 
@@ -23,6 +23,88 @@ async function api<T>(
   const json = (await res.json().catch(() => null)) as T;
   expect(res.status(), `${method} ${path}: ${JSON.stringify(json)}`).toBeLessThan(300);
   return json;
+}
+
+const startSizes = [
+  { width: 1280, height: 800, label: "1280" },
+  { width: 390, height: 844, label: "390" },
+  { width: 360, height: 740, label: "360x740" },
+  { width: 360, height: 800, label: "360" },
+];
+
+async function visibleBox(item: Locator) {
+  await expect(item).toBeVisible();
+  await expect(item).toBeInViewport({ ratio: 1 });
+  const box = await item.evaluate((el) => {
+    const { left, right, top, bottom } = el.getBoundingClientRect();
+    const center = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+    return { left, right, top, bottom, covered: !el.contains(center) };
+  });
+  expect(box.covered, `${item} is covered`).toBe(false);
+  return box;
+}
+
+async function readableBox(item: Locator) {
+  const box = await visibleBox(item);
+  const overflow = await item.evaluate((el) => ({
+    horizontal: el.scrollWidth - el.clientWidth,
+    vertical: el.scrollHeight - el.clientHeight,
+  }));
+  expect(overflow, `${item} clips its contents`).toEqual({ horizontal: 0, vertical: 0 });
+  return box;
+}
+
+async function expectExample(button: Locator, name: string) {
+  const frame = await readableBox(button);
+  const label = await readableBox(button.getByText(name, { exact: true }));
+  expect(label.left).toBeGreaterThanOrEqual(frame.left);
+  expect(label.right).toBeLessThanOrEqual(frame.right);
+  expect(label.top).toBeGreaterThanOrEqual(frame.top);
+  expect(label.bottom).toBeLessThanOrEqual(frame.bottom);
+  return frame;
+}
+
+async function expectStartComposer(page: Page, project?: string) {
+  const start = page.getByTestId("role-chat-start");
+  const composer = start.locator("fieldset");
+  const overflow = await start.evaluate((el) =>
+    [document.documentElement, el].map((area) => area.scrollWidth - area.clientWidth),
+  );
+  expect(overflow, "Page and start area must not scroll sideways").toEqual([0, 0]);
+  const frame = await readableBox(composer);
+  const bar = composer.getByTestId("execution-location-bar");
+  const badge = project ? bar.locator(":scope > span") : bar;
+  const hint = composer.getByTestId("role-first-message-hint");
+  await expect(badge).toHaveText(`읽기 전용 · ${project ?? "워크트리 없음"}`);
+  await expect(hint).toHaveText(
+    `메시지를 보내면 ${project ? "프로젝트" : "홈 대화"}가 시작됩니다.`,
+  );
+  const permission = await readableBox(badge);
+  const guidance = await readableBox(hint);
+  for (const content of [permission, guidance]) {
+    expect(content.left).toBeGreaterThan(frame.left);
+    expect(content.right).toBeLessThan(frame.right);
+    expect(content.top).toBeGreaterThan(frame.top);
+    expect(content.bottom).toBeLessThan(frame.bottom);
+  }
+  if (project) {
+    const label = badge.locator(":scope > span");
+    const text = await visibleBox(label);
+    const prefix = await label.evaluate((el, name) => {
+      const node = el.firstChild;
+      if (!(node instanceof Text)) throw new Error("Expected the project permission label");
+      const range = document.createRange();
+      range.setStart(node, 0);
+      range.setEnd(node, `읽기 전용 · ${name.split(" ")[0]}`.length);
+      const { left, right, width } = range.getBoundingClientRect();
+      return { left, right, width };
+    }, project);
+    expect(prefix.width).toBeGreaterThan(0);
+    expect(prefix.left).toBeGreaterThanOrEqual(text.left);
+    expect(prefix.right).toBeLessThanOrEqual(text.right);
+    expect(text.right).toBeLessThanOrEqual(permission.right);
+  }
+  return { frame, permission, guidance };
 }
 
 test.use({ hasTouch: true });
@@ -129,6 +211,18 @@ for (const theme of ["dark", "light"] as const) {
           animations: "disabled",
         });
 
+      const captureOtherSizes = async (name: string, prepare: () => Promise<unknown>) => {
+        const original = page.viewportSize();
+        if (!original) throw new Error("Expected a fixed viewport");
+        for (const { width, height, label } of startSizes) {
+          if (width === original.width && height === original.height) continue;
+          await page.setViewportSize({ width, height });
+          await prepare();
+          await capture(`${name}-${label}`);
+        }
+        await page.setViewportSize(original);
+      };
+
       await test.step("neutral Home shows 3 cards and produces 0 writes", async () => {
         await page.setViewportSize({ width: 1280, height: 800 });
         await page.goto(`${server.url}/`);
@@ -142,7 +236,9 @@ for (const theme of ["dark", "light"] as const) {
         await expect(page.getByTestId("home-starter-resume-project")).toBeVisible();
         await expect(page.getByText(/풀 리퀘스트/)).toHaveCount(0);
         await expect(page.getByText(/QA 상태/)).toHaveCount(0);
+        await expectStartComposer(page);
         await capture("home-1280");
+        await captureOtherSizes("home", () => expectStartComposer(page));
 
         await page.getByTestId("home-starter-todo").click();
         const composer = page.getByLabel("메시지", { exact: true });
@@ -170,6 +266,7 @@ for (const theme of ["dark", "light"] as const) {
         await expect(dialog).toBeVisible();
         await expect(dialog.getByTestId("starter-overwrite-attachments")).toContainText("1개");
         await capture("overwrite-1280");
+        await captureOtherSizes("overwrite", () => expect(dialog).toBeInViewport());
         await dialog.getByTestId("starter-overwrite-keep").click();
         await expect(dialog).toBeHidden();
         await expect(composer).toHaveValue(originalDraft);
@@ -182,7 +279,11 @@ for (const theme of ["dark", "light"] as const) {
         );
         await expect(page.getByRole("button", { name: "Remove note.png" })).toBeVisible();
 
-        await page.getByTestId("starter-undo-replace").click();
+        const undo = page.getByTestId("starter-undo-replace");
+        await expect(undo).toBeInViewport({ ratio: 1 });
+        await capture("undo-1280");
+        await captureOtherSizes("undo", () => undo.scrollIntoViewIfNeeded());
+        await undo.click();
         await expect(composer).toHaveValue(originalDraft);
         await expect(page.getByRole("button", { name: "Remove note.png" })).toBeVisible();
 
@@ -220,6 +321,7 @@ for (const theme of ["dark", "light"] as const) {
         const choice = picker.getByTestId(`home-project-picker-item-${projA?.id}`);
         await expect(choice).toBeFocused();
         await capture("picker-390");
+        await captureOtherSizes("picker", () => expect(choice).toBeFocused());
         await choice.press("Enter");
         await expect(picker).toBeHidden();
 
@@ -244,6 +346,9 @@ for (const theme of ["dark", "light"] as const) {
           actionsBox?.x ?? 0,
         );
         await capture("project-switch");
+        await captureOtherSizes("project-switch", () =>
+          expect(pmComposer).toHaveValue("예약 전용 초안"),
+        );
         await linkB.click();
         await expect(page.getByTestId("pm-project-context-pill")).toContainText("녹취 기록");
         await expect(page.getByLabel("메시지", { exact: true })).toHaveValue("");
@@ -259,26 +364,89 @@ for (const theme of ["dark", "light"] as const) {
         const project = createdProjects[3];
         if (!project) throw new Error("Expected a long project name");
         const guide = page.getByTestId("pm-d-guide");
-        const title = guide.getByRole("heading", { name: longName });
+        const header = page.getByRole("heading", { level: 1, name: longName, exact: true });
+        const title = guide.getByRole("heading", { name: longName, exact: true });
         const input = page.getByLabel("메시지", { exact: true });
-        for (const width of [1280, 390, 360]) {
-          await page.setViewportSize({ width, height: width === 390 ? 844 : 800 });
+        const writing = guide.getByTestId("pm-starter-writing");
+        const todo = guide.getByTestId("pm-starter-todo");
+        const status = guide.getByTestId("pm-starter-status");
+        const hint = guide.getByTestId("pm-edit-before-send-hint");
+        for (const { width, height, label } of startSizes) {
+          await page.setViewportSize({ width, height });
           await page.goto(`${server.url}/projects/${project.id}`);
           await expect(title).toBeInViewport({ ratio: 1 });
-          await capture(`project-${width}`);
-          for (const item of [
-            title,
-            guide.getByTestId("pm-starter-writing"),
-            guide.getByTestId("pm-starter-todo"),
-            guide.getByTestId("pm-starter-status"),
-          ]) {
-            await item.scrollIntoViewIfNeeded();
-            await expect(item).toBeInViewport({ ratio: 1 });
-            const rect = await item.boundingBox();
-            const box = await input.boundingBox();
-            expect(rect && rect.y + rect.height).toBeLessThanOrEqual(box?.y ?? 0);
+          await expect(hint).toHaveText("보내기 전에 내용을 고칠 수 있어요.");
+          await expect(input).toBeInViewport({ ratio: 1 });
+          await capture(`project-${label}`);
+          const initial = await expectStartComposer(page, longName);
+          const pageTitle = await visibleBox(header);
+          const heading = await visibleBox(title);
+          for (const item of [header, title]) {
+            await expect(item.getByTitle(longName, { exact: true })).toHaveText(longName);
           }
-          await capture(`examples-${width}`);
+          expect(pageTitle.bottom).toBeLessThanOrEqual(heading.top);
+
+          const expectExamples = async (composerTop: number) => {
+            const [first, second, third, editHint] = await Promise.all([
+              expectExample(writing, "글 다듬기"),
+              expectExample(todo, "할 일 정리하기"),
+              expectExample(status, "현재 상태 정리하기"),
+              readableBox(hint),
+            ]);
+            for (const card of [first, second, third]) {
+              expect(card.bottom).toBeLessThanOrEqual(editHint.top);
+            }
+            expect(editHint.bottom).toBeLessThanOrEqual(composerTop);
+            if (width === 1280) {
+              expect(first.right).toBeLessThanOrEqual(second.left);
+              expect(second.right).toBeLessThanOrEqual(third.left);
+            } else {
+              expect(first.bottom).toBeLessThanOrEqual(second.top);
+              expect(second.bottom).toBeLessThanOrEqual(third.top);
+            }
+            return { first, second, third, editHint };
+          };
+          const initialExamples =
+            width === 1280
+              ? await expectExamples(initial.frame.top)
+              : { first: await expectExample(writing, "글 다듬기") };
+          const { first } = initialExamples;
+          expect(heading.bottom).toBeLessThanOrEqual(first.top);
+          expect(first.bottom).toBeLessThanOrEqual(initial.frame.top);
+
+          await page.mouse.move((first.left + first.right) / 2, (first.top + first.bottom) / 2);
+          await page.mouse.wheel(0, height);
+          await expect(hint).toBeInViewport({ ratio: 1 });
+          await capture(`examples-${label}`);
+          const scrolled = await expectStartComposer(page, longName);
+          const examples = await expectExamples(scrolled.frame.top);
+          const titleRatio = await title.evaluate((el) => {
+            const { promise, resolve } = Promise.withResolvers<number>();
+            const observer = new IntersectionObserver(([entry]) => {
+              if (!entry) return;
+              observer.disconnect();
+              resolve(entry.intersectionRatio);
+            });
+            observer.observe(el);
+            return promise;
+          });
+          expect([0, 1], "Scrolling to the hint must not slice the project title").toContain(
+            titleRatio,
+          );
+          await info.attach(`${theme}-geometry-${label}`, {
+            contentType: "application/json",
+            body: JSON.stringify({
+              width,
+              height,
+              pageTitle,
+              heading,
+              initial,
+              initialExamples,
+              scrolled,
+              examples,
+              titleRatio,
+            }),
+          });
         }
         await guide.getByTestId("pm-starter-status").tap();
         await expect(input).toBeFocused();
@@ -298,6 +466,7 @@ for (const theme of ["dark", "light"] as const) {
         await expect(audiencePill).toContainText("품질 점검");
         await expect(replyTargetPill).toContainText("답장:");
         await capture("room");
+        await captureOtherSizes("room", () => replyTargetPill.scrollIntoViewIfNeeded());
         expect(writeRequests).toHaveLength(0);
       });
 
@@ -355,6 +524,7 @@ for (const theme of ["dark", "light"] as const) {
         const form = page.getByTestId("bot-run-form");
         await expect(form).toContainText("받는 봇: 릴리즈 리더");
         await capture("private-bot");
+        await captureOtherSizes("private-bot", () => form.scrollIntoViewIfNeeded());
         const content = "배포 일정을 정리해 줘.";
         await page.getByTestId("bot-run-prompt-input").fill(content);
         const path = `${bot}/messages`;
@@ -367,6 +537,7 @@ for (const theme of ["dark", "light"] as const) {
         await page.goto(`${server.url}/projects/${project.id}/new`);
         const name = page.getByTestId("new-session-project-name");
         await expect(name).toContainText(project.name);
+        await captureOtherSizes("new-session", () => expect(name).toBeInViewport());
         const permissions = page.getByRole("button", { name: "권한", exact: true });
         await permissions.tap();
         await page
@@ -396,7 +567,9 @@ for (const theme of ["dark", "light"] as const) {
         await expect(picker).toHaveValue(project.id);
         await expect(remove).toBeVisible();
         expect(writeRequests).toHaveLength(writesBefore);
+        await expectStartComposer(page);
         await capture("pm-attachment-blocked");
+        await captureOtherSizes("pm-attachment-blocked", () => expectStartComposer(page));
         await remove.tap();
         await expect(remove).toBeHidden();
         await expect(message).toHaveValue(content);
@@ -424,7 +597,9 @@ for (const theme of ["dark", "light"] as const) {
           `/projects/${project.id}/pm`,
         );
         await expect(page.getByText(blocked)).toHaveCount(0);
+        await expectStartComposer(page);
         await capture("pm-delivery");
+        await captureOtherSizes("pm-delivery", () => expectStartComposer(page));
         await page.getByTestId("home-project-evidence-link").press("Enter");
         await expect(page).toHaveURL(`${server.url}/sessions/${receipt.sessionId}`);
         await expect(page.getByText(content, { exact: true }).first()).toBeVisible();

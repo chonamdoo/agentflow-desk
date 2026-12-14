@@ -460,7 +460,7 @@ function OrchestratorEmpty({ draftKey, isComposing }: { draftKey: string; isComp
   };
 
   return (
-    <div className="my-auto w-full shrink-0 px-4 py-6 sm:px-6">
+    <div className="my-auto w-full shrink-0 px-4 py-2 sm:p-6">
       <div className="request-guide" data-testid="home-d-guide">
         <RequestHeading title={t("home.heading")} subtitle={t("home.subtitle")} />
         {isLoading ? (

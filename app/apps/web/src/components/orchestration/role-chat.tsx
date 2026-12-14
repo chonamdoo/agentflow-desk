@@ -333,6 +333,10 @@ export function StartComposer({
     e.preventDefault();
     void submit();
   };
+  const projectScope =
+    role === "orchestrator"
+      ? undefined
+      : t("role.readonlyProject", { project: project?.name ?? t("role.projectFallback") });
   return (
     <>
       {activeHomeController ? (
@@ -405,20 +409,18 @@ export function StartComposer({
           </>
         }
         options={
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 sm:flex-nowrap">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
             {activeHomeController ? (
-              <div className="shrink-0">
-                <HomeProjectTargetPicker
-                  projects={activeHomeController.projects}
-                  selectedProjectId={activeHomeController.selectedProjectId}
-                  disabled={isBusy}
-                  onSelect={activeHomeController.setSelectedProjectId}
-                />
-              </div>
+              <HomeProjectTargetPicker
+                projects={activeHomeController.projects}
+                selectedProjectId={activeHomeController.selectedProjectId}
+                disabled={isBusy}
+                onSelect={activeHomeController.setSelectedProjectId}
+              />
             ) : null}
             {role === "orchestrator" ? (
               <span
-                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 text-3xs font-medium text-[var(--human,var(--status-running))]"
+                className="inline-flex max-w-full items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 text-3xs font-medium text-[var(--human,var(--status-running))]"
                 data-testid="execution-location-bar"
               >
                 <Lock className="size-2.5 shrink-0" />
@@ -426,10 +428,8 @@ export function StartComposer({
               </span>
             ) : null}
             <span
-              className="min-w-0 truncate px-1 text-2xs text-muted-foreground"
-              title={t("role.firstMessageStarts", {
-                role: role === "orchestrator" ? t("role.orchestratorLower") : t("role.pmShort"),
-              })}
+              className="min-w-0 break-keep px-1 text-2xs text-muted-foreground [overflow-wrap:anywhere]"
+              data-testid="role-first-message-hint"
             >
               {t("role.firstMessageStarts", {
                 role: role === "orchestrator" ? t("role.orchestratorLower") : t("role.pmShort"),
@@ -438,19 +438,17 @@ export function StartComposer({
           </div>
         }
         footer={
-          role === "orchestrator" ? undefined : (
-            <div
-              className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
-              data-testid="execution-location-bar"
-            >
-              <span className="inline-flex items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 font-medium text-[var(--human,var(--status-running))]">
-                <Lock className="size-2.5" />
-                {t("role.readonlyProject", {
-                  project: project?.name ?? t("role.projectFallback"),
-                })}
+          projectScope ? (
+            <div className="flex min-w-0 flex-1" data-testid="execution-location-bar">
+              <span
+                className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 font-medium text-[var(--human,var(--status-running))]"
+                title={projectScope}
+              >
+                <Lock className="size-2.5 shrink-0" />
+                <span className="min-w-0 truncate">{projectScope}</span>
               </span>
             </div>
-          )
+          ) : undefined
         }
       >
         <Button
@@ -548,7 +546,7 @@ export function RoleChat({
   }
   return (
     <div
-      className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin"
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto scroll-thin"
       data-testid="role-chat-start"
       onCompositionStart={() => setComposingState({ key: activeDraftKey, active: true })}
       onCompositionEnd={() => setComposingState({ key: activeDraftKey, active: false })}
@@ -568,7 +566,7 @@ export function RoleChat({
           <ReadOnlyBadge className="ml-auto" />
         </header>
       )}
-      <div className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-10 scroll-thin">
+      <div className="flex min-h-28 min-w-0 flex-1 flex-col overflow-y-auto scroll-py-3 scroll-thin">
         {starters}
       </div>
       <StartComposer

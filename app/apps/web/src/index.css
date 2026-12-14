@@ -3264,6 +3264,15 @@
     gap: var(--s2u);
     margin-top: var(--s5u);
   }
+  .project-request-guide .request-grid {
+    margin-top: var(--s3u);
+  }
+  .project-request-guide .request-example {
+    padding-block: var(--s2u);
+  }
+  .project-request-guide .request-hint {
+    margin-top: var(--s2u);
+  }
   .request-example {
     display: flex;
     flex-direction: row;

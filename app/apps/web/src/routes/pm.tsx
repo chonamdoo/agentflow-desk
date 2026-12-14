@@ -821,26 +821,29 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
       beforeSend={selectedIssue ? beforeSend : undefined}
       onSendSuccess={handleSendSuccess}
       empty={(draftKey, isComposing) => (
-        <div className="my-auto w-full shrink-0 px-4 py-6 sm:px-6">
-          <div className="request-guide" data-testid="pm-d-guide" data-project-id={project.id}>
-            <div className="mb-3 flex flex-wrap items-center justify-center gap-2">
-              <span
-                className="inline-flex min-h-7 max-w-full min-w-0 items-center gap-1.5 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 text-2xs font-medium text-[var(--fg2,var(--foreground))]"
-                data-testid="pm-project-context-pill"
-                data-project-id={project.id}
-              >
-                <ProjectTile project={project} />
-                <span className="truncate">{project.name}</span>
-              </span>
-              <ReadOnlyBadge />
-            </div>
+        <div className="my-auto w-full shrink-0 px-4 py-2 sm:p-6">
+          <div
+            className="request-guide project-request-guide"
+            data-testid="pm-d-guide"
+            data-project-id={project.id}
+          >
             <RequestHeading
               icon={
-                <span className="mx-auto mb-[var(--s3u)] flex size-12 items-center justify-center rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s2)]">
+                <span className="hidden size-12 items-center justify-center border border-[var(--line)] bg-[var(--s2)] sm:flex">
                   <ProjectTile project={project} />
                 </span>
               }
-              title={t("pm.title", { name: project.name })}
+              title={
+                <span
+                  className="block truncate"
+                  title={project.name}
+                  data-testid="pm-project-context-pill"
+                  data-project-id={project.id}
+                >
+                  {t("pm.title", { name: project.name })}
+                </span>
+              }
+              badge={<ReadOnlyBadge />}
               subtitle={t("pm.subtitle")}
             />
             <PmGitHubStarterIssues

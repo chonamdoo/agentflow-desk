@@ -7,15 +7,20 @@ export function RequestHeading({
   title,
   subtitle,
   icon,
+  badge,
 }: {
-  readonly title: string;
+  readonly title: ReactNode;
   readonly subtitle?: string;
   readonly icon?: ReactNode;
+  readonly badge?: ReactNode;
 }) {
   return (
     <div className="request-heading">
       {icon ?? <Logo tile className="size-11" />}
-      <h2>{title}</h2>
+      <div className="flex max-w-full items-center justify-center gap-2">
+        <h2 className="min-w-0">{title}</h2>
+        {badge}
+      </div>
       {subtitle ? <p className="request-subtitle">{subtitle}</p> : null}
     </div>
   );
