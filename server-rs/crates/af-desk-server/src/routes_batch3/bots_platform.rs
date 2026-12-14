@@ -59,6 +59,8 @@ const MULTI_PLATFORM_UI_DESIGN_SKILL_ID: &str = "multi-platform-ui-design";
 const MULTI_PLATFORM_UI_DESIGN_SKILL_VERSION: &str = "1.0.1";
 const CODEBASE_GARDENER_SKILL_ID: &str = "codebase-gardener";
 const CODEBASE_GARDENER_SKILL_VERSION: &str = "1.0.0";
+const WRITING_EDITOR_SKILL_ID: &str = "write-for-work";
+const WRITING_EDITOR_SKILL_VERSION: &str = "1.0.0";
 
 pub fn is_market_research_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
     let template_match = origin_template_id
@@ -91,11 +93,33 @@ pub fn is_codebase_gardener_bot(slug: &str, origin_template_id: Option<&str>) ->
         || normalized_slug.starts_with("codebase-gardener-")
 }
 
+fn is_writing_editor_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
+    match origin_template_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        Some(id) => matches!(id, "writing-editor" | "writing_editor"),
+        None => {
+            let slug = slug.trim();
+            slug == "writing-editor"
+                || slug.strip_prefix("writing-editor-").is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                })
+        }
+    }
+}
+
+pub(super) fn default_template_skill(id: &str) -> Option<(&'static str, &'static str)> {
+    default_skill_spec_for_bot("", Some(id))
+}
+
 fn default_skill_spec_for_bot(
     slug: &str,
     origin_template_id: Option<&str>,
 ) -> Option<(&'static str, &'static str)> {
-    if is_market_research_bot(slug, origin_template_id) {
+    if is_writing_editor_bot(slug, origin_template_id) {
+        Some((WRITING_EDITOR_SKILL_ID, WRITING_EDITOR_SKILL_VERSION))
+    } else if is_market_research_bot(slug, origin_template_id) {
         Some((DEEP_RESEARCH_SKILL_ID, DEEP_RESEARCH_SKILL_VERSION))
     } else if is_ui_design_bot(slug, origin_template_id) {
         Some((
@@ -526,6 +550,12 @@ fn check_existing_dir_no_symlink(path: &Path) -> Result<bool, PathGuardError> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err((StatusCode::BAD_REQUEST, "invalid_path", err.to_string())),
     }
+}
+
+pub(super) fn default_bots_root(ctx: &Batch3Context<'_>) -> PathBuf {
+    desk_storage_root(ctx)
+        .map(|(_, canon)| canon.join("bots"))
+        .unwrap_or_else(|_| ctx.db.data_dir().unwrap_or(ctx.data_dir).join("bots"))
 }
 
 fn desk_storage_root(ctx: &Batch3Context<'_>) -> Result<(PathBuf, PathBuf), PathGuardError> {
@@ -3957,9 +3987,7 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let bots_root = desk_storage_root(ctx)
-                .map(|(_, canon)| canon.join("bots"))
-                .unwrap_or_else(|_| ctx.db.data_dir().unwrap_or(ctx.data_dir).join("bots"));
+            let bots_root = default_bots_root(ctx);
             let create_actor = ctx.actor.to_string();
             let res = run_db(ctx.db, move |db| {
                 let bot = db.create_bot_with_actor(&body, &create_actor)?;

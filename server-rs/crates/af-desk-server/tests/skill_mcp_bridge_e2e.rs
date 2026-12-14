@@ -207,6 +207,24 @@ async fn fake_af_stdio_mcp_e2e_serves_verified_pinned_skills_and_companions() {
             .contains(&format!("### Skill: {non_mandatory_name}@"))
     );
 
+    assert_skill_rpc(
+        active,
+        non_mandatory_name,
+        non_mandatory["sha256"].as_str().expect("expected sha"),
+    );
+
+    drop(prepared);
+    assert!(
+        !manifest_dir.exists(),
+        "dropping ActiveSkillMcpSession must remove temporary pin manifest dir"
+    );
+}
+
+fn assert_skill_rpc(
+    active: &af_desk_server::skill_mcp::ActiveSkillMcpSession,
+    name: &str,
+    expected_sha: &str,
+) {
     let mut child = Command::new(&active.attachment.command)
         .args(&active.attachment.args)
         .stdin(Stdio::piped())
@@ -249,25 +267,16 @@ async fn fake_af_stdio_mcp_e2e_serves_verified_pinned_skills_and_companions() {
         "jsonrpc":"2.0",
         "id":3,
         "method":"tools/call",
-        "params":{"name":"skills_get","arguments":{"name":non_mandatory_name}}
+        "params":{"name":"skills_get","arguments":{"name":name}}
     }));
     let fetched_text = fetched["result"]["content"][0]["text"]
         .as_str()
         .expect("fetched text");
-    assert_eq!(
-        sha256_lower_hex(fetched_text.as_bytes()),
-        non_mandatory["sha256"].as_str().expect("expected sha")
-    );
+    assert_eq!(sha256_lower_hex(fetched_text.as_bytes()), expected_sha);
 
     drop(stdin);
     let status = child.wait().expect("wait child");
     assert!(status.success());
-
-    drop(prepared);
-    assert!(
-        !manifest_dir.exists(),
-        "dropping ActiveSkillMcpSession must remove temporary pin manifest dir"
-    );
 }
 
 #[tokio::test]
@@ -779,6 +788,65 @@ fn provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_wor
         panic!("expected Acp");
     };
     assert!(agy_worker.skill_mcp.is_none());
+}
+
+#[tokio::test]
+async fn writing_editor_backfills_once_and_serves_the_reviewed_skill_over_mcp() {
+    use af_desk_server::routes_batch3::bots_platform::backfill_default_bot_skills_on_boot;
+
+    let tmp = TempDirGuard::new("af-skill-mcp-writing-editor");
+    let data_dir = tmp.root.join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let db = Arc::new(DeskDb::open(&data_dir.join("desk.db"), None).expect("open db"));
+    let bot = db
+        .create_bot(&json!({
+            "slug": "my-editor",
+            "displayName": "내 편집자",
+            "role": "퇴고",
+            "originTemplateId": "writing-editor",
+            "instructionsMd": "내 말투 유지",
+            "writeMode": "read_only",
+            "autonomyLevel": 0
+        }))
+        .expect("create writing bot");
+    let id = bot["botId"].as_str().expect("bot id");
+    assert_eq!(
+        backfill_default_bot_skills_on_boot(&db, &data_dir).unwrap(),
+        1
+    );
+    assert_eq!(
+        backfill_default_bot_skills_on_boot(&db, &data_dir).unwrap(),
+        0
+    );
+    assert_eq!(
+        db.get_bot_instructions_md(id).unwrap().as_deref(),
+        Some("내 말투 유지")
+    );
+
+    let release = find_reviewed_release("write-for-work", "1.0.0")
+        .unwrap()
+        .unwrap();
+    let active = maybe_prepare_bot_skill_mcp_with_af_bin(
+        Arc::clone(&db),
+        data_dir,
+        id,
+        PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp")),
+        SupportedProvider::Claude,
+        false,
+    )
+    .await
+    .expect("writing skill MCP");
+    assert_eq!(active.skill_count, 1);
+    assert!(
+        active
+            .compact_index_section
+            .contains("<<<skill-mcp write-for-work ")
+    );
+    assert_skill_rpc(
+        &active,
+        "write-for-work",
+        &sha256_lower_hex(release.raw_skill_md),
+    );
 }
 
 #[tokio::test]
