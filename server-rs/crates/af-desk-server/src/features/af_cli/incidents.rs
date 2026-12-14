@@ -1465,7 +1465,8 @@ fn load_incidents_store_strict(data_dir: &Path) -> Result<Value, IncidentHttpErr
     }
 }
 
-pub fn read_incidents_store(data_dir: &Path) -> Value {
+#[cfg(test)]
+pub(crate) fn read_incidents_store(data_dir: &Path) -> Value {
     load_incidents_store_strict(data_dir).unwrap_or_else(|_| empty_incidents_store())
 }
 
@@ -1517,15 +1518,15 @@ fn build_incidents_overview_from_store(store: &Value) -> Value {
         }
     }
 
-    let publish_config = load_publish_config(&store);
-    let mut dispatch_ledger = load_dispatch_ledger(&store);
+    let publish_config = load_publish_config(store);
+    let mut dispatch_ledger = load_dispatch_ledger(store);
     if dispatch_ledger.records.len() > MAX_DISPATCH_RECORDS {
         let excess = dispatch_ledger.records.len() - MAX_DISPATCH_RECORDS;
         dispatch_ledger.records.drain(..excess);
         dispatch_ledger.dropped_count = dispatch_ledger.dropped_count.saturating_add(excess as u64);
     }
     prune_delivery_keys(&mut dispatch_ledger, "");
-    let approvals_by_id = load_approvals(&store);
+    let approvals_by_id = load_approvals(store);
     let mut approvals_by_draft: BTreeMap<String, IncidentApprovalRecord> = BTreeMap::new();
     for appr in approvals_by_id.values() {
         if !matches!(appr.action.as_str(), "create" | "update" | "reopen") {
@@ -1922,16 +1923,25 @@ fn merge_extra_fields(base: Value, extra: Value) -> Value {
     Value::Object(out)
 }
 
-fn apply_reproduction_fields(
-    data_dir: &Path,
-    actor: &str,
+struct ReproductionFieldCtx<'a> {
+    data_dir: &'a Path,
+    actor: &'a str,
     host_mode: HostMode,
-    body: &Value,
+    body: &'a Value,
+    now: &'a str,
+}
+
+fn apply_reproduction_fields(
+    ctx: &ReproductionFieldCtx<'_>,
     repro_val: &Value,
     tracking: &mut IncidentTrackingRecord,
     approvals: &mut HashMap<String, IncidentApprovalRecord>,
-    now: &str,
 ) -> Result<(), IncidentHttpError> {
+    let data_dir = ctx.data_dir;
+    let actor = ctx.actor;
+    let host_mode = ctx.host_mode;
+    let body = ctx.body;
+    let now = ctx.now;
     let Some(obj) = repro_val.as_object() else {
         return Err(IncidentHttpError::new(
             StatusCode::BAD_REQUEST,
@@ -2514,19 +2524,18 @@ fn apply_tracking_update(
         }
     }
 
+    let repro_ctx = ReproductionFieldCtx {
+        data_dir,
+        actor,
+        host_mode,
+        body,
+        now,
+    };
+
     if let Some(repro_val) = body.get("reproduction")
         && !repro_val.is_null()
     {
-        apply_reproduction_fields(
-            data_dir,
-            actor,
-            host_mode,
-            body,
-            repro_val,
-            &mut updated,
-            approvals,
-            now,
-        )?;
+        apply_reproduction_fields(&repro_ctx, repro_val, &mut updated, approvals)?;
     }
 
     let mut top_level_repro_patch = Map::new();
@@ -2548,14 +2557,10 @@ fn apply_tracking_update(
     }
     if !top_level_repro_patch.is_empty() {
         apply_reproduction_fields(
-            data_dir,
-            actor,
-            host_mode,
-            body,
+            &repro_ctx,
             &Value::Object(top_level_repro_patch),
             &mut updated,
             approvals,
-            now,
         )?;
     }
 
@@ -3152,7 +3157,8 @@ fn evaluate_reopen_decision(
     Ok((decision, provenance, proposal))
 }
 
-pub fn execute_incident_action(
+#[cfg(test)]
+pub(crate) fn execute_incident_action(
     data_dir: &Path,
     actor: &str,
     host_mode: HostMode,
@@ -4039,14 +4045,14 @@ fn execute_incident_action_inner(
                 .or_else(|| non_empty_json_str(body.get("source_id")));
             let legacy_source = non_empty_json_str(body.get("mergedWith"));
             let source_id_opt = explicit_source.or(legacy_source).map(ToString::to_string);
-            if let Some(ref src_id) = source_id_opt {
-                if !is_valid_incident_id(src_id) || src_id == &id {
-                    return Err(IncidentHttpError::new(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request",
-                        "sourceId must be a valid incident id different from targetId",
-                    ));
-                }
+            if let Some(ref src_id) = source_id_opt
+                && (!is_valid_incident_id(src_id) || src_id == &id)
+            {
+                return Err(IncidentHttpError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "sourceId must be a valid incident id different from targetId",
+                ));
             }
             if explicit_source.is_some() && existing.is_none() {
                 return Err(IncidentHttpError::new(
