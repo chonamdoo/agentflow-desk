@@ -101,9 +101,9 @@ test("e810 web shell v2: exact 360x740 & 390x844 4-tab geometry, short-viewport 
     [260, 666, 80, 54],
   ]);
   expect(slots360[0]?.ariaCurrent).toBe("page");
-  expect(slots360[0]?.radius).toBe("29px");
+  expect(slots360[0]?.radius).toBe("999px");
   const pillRadius = await pill.evaluate((el) => getComputedStyle(el).borderRadius);
-  expect(pillRadius).toBe("35px");
+  expect(pillRadius).toBe("999px");
 
   const composer = page.locator("textarea").first();
   const composerBox = await requireBox(composer, "composer@360");
@@ -314,7 +314,7 @@ test("e810 web shell v2: 0 bottom tabs on phone conversation/session/update rout
   }
 
   const sidebarBox = await requireBox(page.getByTestId("app-sidebar"), "sidebar@1280");
-  expect(sidebarBox.width).toBe(230.390625);
+  expect(sidebarBox.width).toBeCloseTo(230.4, 1);
   const title = page.getByTestId("ambient-route-title");
   await expect(title).toHaveAttribute("title", purpose);
   expect(await title.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);

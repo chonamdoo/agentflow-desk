@@ -25,7 +25,6 @@ import { type MessageKey, translate } from "@/lib/i18n";
 import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
 
-
 const koT = (key: MessageKey) => translate("ko", key);
 
 function createMatchMediaController(initialWidth: number) {

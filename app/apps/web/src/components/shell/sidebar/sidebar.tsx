@@ -316,15 +316,15 @@ export function Sidebar({
       className="flex h-full shrink-0 flex-col overflow-hidden bg-[var(--sunk,var(--sidebar))] text-sidebar-foreground"
     >
       <div className="flex h-14 shrink-0 items-center gap-2 border-b border-line pr-2.5 pl-5">
-        <Logo tile className="size-[25px]" />
-        <span className="min-w-0 truncate text-[19px] font-[720] tracking-[-0.04em] text-foreground">
+        <Logo tile className="size-[var(--sz-avatar-sm)]" />
+        <span className="min-w-0 truncate text-[length:var(--t-h2)] font-bold tracking-[-0.04em] text-foreground">
           AgentFlow
         </span>
         {onClose ? (
           <Button
             variant="ghost"
             size="icon-sm"
-            className="ml-auto min-h-11 min-w-11 shrink-0 text-muted-foreground"
+            className="ml-auto size-[var(--sz-control-lg)] shrink-0 text-muted-foreground"
             onClick={onClose}
             aria-label={t("nav.closeMenu")}
           >
@@ -363,7 +363,7 @@ export function Sidebar({
         </button>
         <input
           type="search"
-          className="h-11 min-w-0 flex-1 bg-transparent pr-2 text-[13px] outline-none"
+          className="h-[var(--sz-control-lg)] min-w-0 flex-1 bg-transparent pr-[var(--s2u)] text-[length:var(--t-ui)] outline-none"
           aria-label={t("nav.filterProjects")}
           placeholder={t("nav.filterProjects")}
           value={filter}
@@ -468,7 +468,7 @@ export function Sidebar({
             {compact && (
               <button
                 type="button"
-                className={cn(rowBase, "text-[13px] text-[var(--e810-accent)]")}
+                className={cn(rowBase, "text-[length:var(--t-ui)] text-[var(--e810-accent)]")}
                 aria-expanded={showProjects}
                 onClick={() => setShowProjects((open) => !open)}
               >

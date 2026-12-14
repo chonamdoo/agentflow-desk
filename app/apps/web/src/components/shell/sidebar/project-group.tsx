@@ -174,7 +174,7 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
   const settled = task.tone === "done" || task.tone === "idle";
   const rowClassName = cn(
     rowBase,
-    "min-h-9 shrink-0 gap-[var(--shell-child-gap)] rounded-lg pr-2 pl-[calc(var(--s4u)-var(--shell-stroke))] text-[13px] leading-[1.45]",
+    "min-h-9 shrink-0 gap-[var(--shell-child-gap)] rounded-[var(--r-sm)] pr-[var(--s2u)] pl-[calc(var(--s4u)-var(--shell-stroke))] text-[length:var(--t-ui)] leading-[var(--lh-ui)]",
     active && rowActive,
   );
 

@@ -30,7 +30,7 @@ function IconButton({
         <Button
           variant="ghost"
           size="icon-sm"
-          className="size-8 pointer-coarse:size-11 shrink-0 rounded-[10px] text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]"
+          className="size-8 pointer-coarse:size-[var(--sz-control-lg)] shrink-0 rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]"
           onClick={onClick}
           aria-label={label}
           data-testid={testId}
@@ -70,7 +70,7 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
     >
       {!compact && (
         <div
-          className="flex min-w-0 flex-1 items-center gap-2 px-1.5 text-[12px] text-[var(--fg3)]"
+          className="flex min-w-0 flex-1 items-center gap-[var(--s2u)] px-[var(--s1_5u)] text-[length:var(--t-2xs)] text-[var(--fg3)]"
           role="status"
           title={detail}
         >
@@ -111,7 +111,7 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
             <Button
               variant="ghost"
               size="icon-sm"
-              className="size-8 pointer-coarse:size-11 shrink-0 rounded-[10px] text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]"
+              className="size-8 pointer-coarse:size-[var(--sz-control-lg)] shrink-0 rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]"
               aria-label={t("footer.settings")}
               asChild
             >
