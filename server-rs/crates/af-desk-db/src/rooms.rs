@@ -359,6 +359,8 @@ pub struct RoomSendKey {
     digest: String,
 }
 
+pub type RoomSendPublishHook<'a> = &'a mut dyn FnMut(&Connection) -> Result<Vec<String>, DbError>;
+
 #[derive(Serialize, Deserialize)]
 struct RoomSendReceipt<'a> {
     digest: &'a str,
@@ -3294,7 +3296,7 @@ impl DeskDb {
         body: &Value,
         grant_flags: &crate::room_summary::RoomGrantFlags,
         key: Option<&RoomSendKey>,
-        publish: Option<&mut dyn FnMut(&Connection) -> Result<Vec<String>, DbError>>,
+        publish: Option<RoomSendPublishHook<'_>>,
     ) -> Result<Value, DbError> {
         self.send_p4_room_message_inner(room_id, body, Some(grant_flags), key, publish)
     }
@@ -3305,7 +3307,7 @@ impl DeskDb {
         body: &Value,
         grant_flags: Option<&crate::room_summary::RoomGrantFlags>,
         key: Option<&RoomSendKey>,
-        publish: Option<&mut dyn FnMut(&Connection) -> Result<Vec<String>, DbError>>,
+        publish: Option<RoomSendPublishHook<'_>>,
     ) -> Result<Value, DbError> {
         if key.is_none() && body.get("clientMessageId").is_some_and(|id| !id.is_null()) {
             return Err(DbError::InvalidInput {
