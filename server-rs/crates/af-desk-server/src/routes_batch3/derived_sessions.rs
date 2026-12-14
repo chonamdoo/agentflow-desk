@@ -1003,6 +1003,7 @@ async fn run_handoff_or_review(
     let sid_owned = sid.to_string();
     let (source, snapshot, checkpoints, project) = run_db(ctx.db, move |db| {
         let source = db.get_session(&sid_owned)?;
+        source.validate_wire_role()?;
         let snapshot = db.load_derived_source_snapshot(&sid_owned)?;
         let checkpoints = db.list_session_checkpoints(&sid_owned)?;
         let project = source
@@ -1826,8 +1827,10 @@ async fn run_promote(
 
     let sid_owned = sid.to_string();
     let (session, raw_messages) = run_db(ctx.db, move |db| {
+        let session = db.get_session(&sid_owned)?;
+        session.validate_wire_role()?;
         Ok((
-            db.get_session(&sid_owned)?,
+            session,
             db.load_conversation_messages_for_promote(&sid_owned)?,
         ))
     })
@@ -2174,6 +2177,7 @@ async fn run_restore(
     let data_dir = ctx.data_dir.to_path_buf();
     let (session, has_active_turn, checkpoints) = run_db(ctx.db, move |db| {
         let session = db.get_session(&sid_owned)?;
+        session.validate_wire_role()?;
         let snapshot = db.load_derived_source_snapshot(&sid_owned)?;
         let checkpoints = if restore_is_read_only(db, &data_dir, &session) {
             None
