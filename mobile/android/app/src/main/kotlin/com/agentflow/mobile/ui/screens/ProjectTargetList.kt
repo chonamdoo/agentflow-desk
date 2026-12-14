@@ -122,6 +122,7 @@ internal fun ProjectTargetList(
         }
         Text(
             when {
+                projects.isEmpty() -> "연결된 프로젝트가 아직 없어요"
                 term.isEmpty() -> "프로젝트 ${projects.size}개"
                 matches.isEmpty() -> "검색 결과가 없습니다"
                 else -> "검색 결과 ${matches.size}개"

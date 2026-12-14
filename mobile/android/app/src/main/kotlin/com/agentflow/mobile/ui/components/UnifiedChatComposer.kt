@@ -36,8 +36,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,9 +55,12 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -69,6 +74,54 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
+import kotlin.math.abs
+
+data class BorderRingCoverage(
+    val matchedColumns: Int,
+    val totalColumns: Int,
+) {
+    val ratio: Float
+        get() = if (totalColumns <= 0) 0f else matchedColumns.toFloat() / totalColumns.toFloat()
+}
+
+fun measureTopBorderRingCoverage(
+    pixels: IntArray,
+    width: Int,
+    height: Int,
+    expectedRingArgb: Int,
+    maxChannelDiff: Int = 32,
+    maxManhattanDiff: Int = 72,
+): BorderRingCoverage {
+    if (width <= 0 || height <= 0 || pixels.size < width * height) {
+        return BorderRingCoverage(matchedColumns = 0, totalColumns = 0)
+    }
+    val targetR = (expectedRingArgb shr 16) and 0xff
+    val targetG = (expectedRingArgb shr 8) and 0xff
+    val targetB = expectedRingArgb and 0xff
+    var matchedColumns = 0
+    for (x in 0 until width) {
+        var columnMatched = false
+        for (y in 0 until height) {
+            val pixel = pixels[y * width + x]
+            val dr = abs(((pixel shr 16) and 0xff) - targetR)
+            val dg = abs(((pixel shr 8) and 0xff) - targetG)
+            val db = abs((pixel and 0xff) - targetB)
+            if (
+                dr <= maxChannelDiff &&
+                dg <= maxChannelDiff &&
+                db <= maxChannelDiff &&
+                dr + dg + db <= maxManhattanDiff
+            ) {
+                columnMatched = true
+                break
+            }
+        }
+        if (columnMatched) {
+            matchedColumns += 1
+        }
+    }
+    return BorderRingCoverage(matchedColumns = matchedColumns, totalColumns = width)
+}
 
 internal enum class ComposerPrimaryActionMode {
     SENDING,
@@ -119,6 +172,8 @@ internal fun UnifiedChatComposer(
     onRemoveAttachment: ((String) -> Unit)? = null,
     errorBanner: (@Composable () -> Unit)? = null,
     focusRequester: FocusRequester? = null,
+    cursorToEndRevision: Int = 0,
+    headerContextSlot: (@Composable () -> Unit)? = null,
     leadingActionSlot: (@Composable RowScope.() -> Unit)? = null,
     footerSlot: (@Composable () -> Unit)? = null,
     showVoiceButton: Boolean = true,
@@ -134,6 +189,40 @@ internal fun UnifiedChatComposer(
     val pressed by interactionSource.collectIsPressedAsState()
     val actionFocused by interactionSource.collectIsFocusedAsState()
     var isInputFocused by remember { mutableStateOf(false) }
+    var textFieldValue by remember {
+        mutableStateOf(TextFieldValue(text = value, selection = TextRange(value.length)))
+    }
+    var lastObservedValue by remember { mutableStateOf(value) }
+    val pendingEmittedTexts = remember { ArrayDeque<String>() }
+    var appliedCursorRevision by rememberSaveable { mutableIntStateOf(cursorToEndRevision) }
+    if (cursorToEndRevision != appliedCursorRevision) {
+        appliedCursorRevision = cursorToEndRevision
+        if (cursorToEndRevision > 0) {
+            pendingEmittedTexts.clear()
+            textFieldValue = TextFieldValue(
+                text = value,
+                selection = TextRange(value.length),
+            )
+            lastObservedValue = value
+        }
+    }
+    if (value != lastObservedValue) {
+        lastObservedValue = value
+        if (value == textFieldValue.text) {
+            pendingEmittedTexts.clear()
+        } else {
+            val matchedIndex = pendingEmittedTexts.indexOfFirst { it == value }
+            if (matchedIndex >= 0) {
+                repeat(matchedIndex + 1) { pendingEmittedTexts.removeFirst() }
+            } else if (textFieldValue.composition == null || value.isEmpty()) {
+                pendingEmittedTexts.clear()
+                textFieldValue = TextFieldValue(
+                    text = value,
+                    selection = TextRange(value.length),
+                )
+            }
+        }
+    }
     val hasModelPicker = showModelPicker && onLoadModels != null && onSelectModel != null
     val hasContextRow = leadingActionSlot != null || hasModelPicker
     val primaryAction = resolveComposerPrimaryAction(
@@ -205,6 +294,19 @@ internal fun UnifiedChatComposer(
                     },
                 ),
         ) {
+            if (headerContextSlot != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(
+                            start = AgentFlowSpacing.s3u,
+                            end = AgentFlowSpacing.s3u,
+                            top = AgentFlowSpacing.s1u,
+                        ),
+                ) {
+                    headerContextSlot()
+                }
+            }
             if (hasContextRow) {
                 Row(
                     modifier = Modifier
@@ -244,7 +346,6 @@ internal fun UnifiedChatComposer(
                     }
                 }
             }
-
             VoiceListeningStrip(
                 visible = activeVoice.state.isListening,
                 onStop = activeVoice::stopListening,
@@ -268,7 +369,6 @@ internal fun UnifiedChatComposer(
                     }
                 }
             }
-
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -310,10 +410,18 @@ internal fun UnifiedChatComposer(
                         )
                     }
                     BasicTextField(
-                        value = value,
+                        value = textFieldValue,
                         onValueChange = { updated ->
-                            activeVoice.cancelForManualEdit()
-                            onEdit(updated)
+                            val previousText = textFieldValue.text
+                            textFieldValue = updated
+                            if (updated.text != previousText) {
+                                if (pendingEmittedTexts.size >= 16) {
+                                    pendingEmittedTexts.removeFirst()
+                                }
+                                pendingEmittedTexts.addLast(updated.text)
+                                activeVoice.cancelForManualEdit()
+                                onEdit(updated.text)
+                            }
                         },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -406,12 +514,18 @@ internal fun UnifiedChatComposer(
                                         onClickLabel = "보내기",
                                         onClick = handleSend,
                                     )
-                                    ComposerPrimaryActionMode.STOPPING -> Modifier.semantics {
+                                    ComposerPrimaryActionMode.STOPPING -> Modifier.semantics(mergeDescendants = true) {
                                         contentDescription = "멈추는 중…"
+                                        disabled()
                                     }
-                                    ComposerPrimaryActionMode.SENDING,
-                                    ComposerPrimaryActionMode.SEND_DISABLED,
-                                    -> Modifier
+                                    ComposerPrimaryActionMode.SENDING -> Modifier.semantics(mergeDescendants = true) {
+                                        contentDescription = "보내는 중…"
+                                        disabled()
+                                    }
+                                    ComposerPrimaryActionMode.SEND_DISABLED -> Modifier.semantics(mergeDescendants = true) {
+                                        contentDescription = "보내기, 입력 필요"
+                                        disabled()
+                                    }
                                 },
                             ),
                         contentAlignment = Alignment.Center,
@@ -439,7 +553,7 @@ internal fun UnifiedChatComposer(
                             -> {
                                 Icon(
                                     imageVector = Icons.Rounded.ArrowUpward,
-                                    contentDescription = "보내기",
+                                    contentDescription = if (primaryAction == ComposerPrimaryActionMode.SEND_ENABLED) "보내기" else null,
                                     tint = actionFg,
                                     modifier = Modifier.size(AgentFlowSpacing.s5u),
                                 )
@@ -528,7 +642,7 @@ private fun ComposerAttachmentChip(
             val removeFocused by removeInteraction.collectIsFocusedAsState()
             Box(
                 modifier = Modifier
-                    .size(44.dp)
+                    .size(AgentFlowSpacing.s8u)
                     .clip(CircleShape)
                     .then(
                         if (removeFocused) {
