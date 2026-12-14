@@ -247,7 +247,7 @@ if [[ -n "${BASE_COMMIT:-}" ]]; then
 else
   "${FEATURE_MAP_CHECK_BIN}" --repo-root "${REPO_ROOT}"
 fi
-"${FEATURE_MAP_CHECK_BIN}" --repo-root "${REPO_ROOT}" --feature-map "skills/desk/control-desk/1.0.4/references/desk-feature-map.md"
+"${FEATURE_MAP_CHECK_BIN}" --repo-root "${REPO_ROOT}" --feature-map "skills/desk/control-desk/1.0.5/references/desk-feature-map.md"
 "${FEATURE_MAP_CHECK_BIN}" --repo-root "${REPO_ROOT}" --self-test
 
 SKILLEVALUATOR_BIN=""
