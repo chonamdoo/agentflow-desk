@@ -160,7 +160,8 @@ async function measureLayoutAndLatestOverlap(page: Page, rootFontPx: number, car
   await page.evaluate(() => {
     const scroller = document.querySelector('[data-testid="transcript-scroll"]');
     if (scroller) {
-      scroller.scrollTop = 0;
+      const target = Math.max(0, scroller.scrollHeight - scroller.clientHeight - 96);
+      scroller.scrollTop = target;
       scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
     }
   });

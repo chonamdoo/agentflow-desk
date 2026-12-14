@@ -61,9 +61,7 @@ async function parseToolApprovalResponse<T>(
   return parse(json);
 }
 
-async function fetchSessionToolApprovals(
-  sessionId: string,
-): Promise<SessionToolApprovalRecord[]> {
+async function fetchSessionToolApprovals(sessionId: string): Promise<SessionToolApprovalRecord[]> {
   if (isMockMode) return [];
   const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/tool-approvals`, {
     credentials: "include",
