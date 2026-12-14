@@ -558,4 +558,51 @@ describe("page preview dual-clock expiry monitor and hook", () => {
     expect(result.current.bundle).toBeNull();
     unmount();
   });
+
+  it("clears loading and exposes error when bundle fetch fails, and close() resets error", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    let resolveFetch!: (res: Response) => void;
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+
+    const { result, unmount } = renderHook(() => usePagePreview("bot:bot-chief"), { wrapper });
+
+    act(() => {
+      result.current.open("bot-chief", "page-missing");
+    });
+    expect(result.current.loading).toBe(true);
+    expect(result.current.error).toBeUndefined();
+
+    await act(async () => {
+      resolveFetch(
+        new Response(JSON.stringify({ error: "Page not found" }), {
+          status: 404,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(result.current.loading).toBe(false);
+    });
+    expect(result.current.bundle).toBeNull();
+    expect(result.current.error).toContain("Page not found");
+
+    act(() => {
+      result.current.close();
+    });
+    expect(result.current.error).toBeUndefined();
+    expect(result.current.loading).toBe(false);
+    unmount();
+  });
 });

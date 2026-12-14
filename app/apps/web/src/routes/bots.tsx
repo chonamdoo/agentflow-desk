@@ -83,6 +83,7 @@ import { BotPackInstallerModal } from "@/components/bots/p45-pages/BotPackInstal
 import { BotPagesViewer, PreviewBlobLru } from "@/components/bots/p45-pages/BotPagesViewer";
 import { usePagePreview } from "@/components/bots/p45-pages/use-page-preview";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
+import { Button } from "@/components/ui/design-system";
 import { useI18n } from "@/lib/i18n";
 import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
@@ -1626,36 +1627,59 @@ function ScopedBotsPage({
           <BotLibraryPanel entries={libraryEntries} onSelectEntry={handleSelectLibraryEntry} />
         ) : null}
 
-        {pageError ? <p role="alert">{pageError}</p> : null}
+        {pageError ? (
+          <div
+            role="alert"
+            data-testid="stored-page-error"
+            className="flex flex-wrap items-center justify-between gap-(--s3u) rounded-lg border border-failed/40 bg-s1 px-(--s4u) py-(--s3u) text-xs text-failed"
+          >
+            <span className="min-w-0 flex-1 break-words">{pageError}</span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="close-page-viewer-btn"
+              onClick={closePage}
+              className="shrink-0"
+            >
+              {lang === "ko" ? "페이지 뷰어 닫기" : "Close Page Viewer"}
+            </Button>
+          </div>
+        ) : null}
         {pageLoading && !activeBundle && !pageError ? (
           <div
             role="status"
             aria-live="polite"
             data-testid="stored-page-loading"
-            className="flex items-center justify-between gap-3 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-4 py-3 text-xs text-muted-foreground"
+            className="flex flex-wrap items-center justify-between gap-(--s3u) rounded-lg border border-line bg-s1 px-(--s4u) py-(--s3u) text-xs text-fg3"
           >
-            <span>페이지를 불러오는 중...</span>
-            <button
+            <span className="min-w-0 flex-1">
+              {lang === "ko" ? "페이지를 불러오는 중..." : "Loading page..."}
+            </span>
+            <Button
               type="button"
+              variant="outline"
+              size="sm"
               data-testid="close-page-viewer-btn"
               onClick={closePage}
-              className="rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent"
+              className="shrink-0"
             >
-              Close Page Viewer
-            </button>
+              {lang === "ko" ? "페이지 뷰어 닫기" : "Close Page Viewer"}
+            </Button>
           </div>
         ) : null}
         {activeBundle ? (
-          <div className="flex flex-col gap-2">
+          <div className="flex flex-col gap-(--s2u)">
             <div className="flex justify-end">
-              <button
+              <Button
                 type="button"
+                variant="outline"
+                size="sm"
                 data-testid="close-page-viewer-btn"
                 onClick={closePage}
-                className="rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent"
               >
-                Close Page Viewer
-              </button>
+                {lang === "ko" ? "페이지 뷰어 닫기" : "Close Page Viewer"}
+              </Button>
             </div>
             <BotPagesViewer
               key={`${activeBundle.botId}:${activeBundle.pageId}:${activeBundle.version}`}
