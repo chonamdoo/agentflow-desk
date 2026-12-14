@@ -145,6 +145,7 @@ SERVER_TEST_TARGETS=(
   "dc3_grounding_wiring_e2e"
   "dc4_session_turn_origin"
   "dc4_decision_metrics_e2e"
+  "conversation_recall_cr1_e2e"
   "policy_shadow_e2e"
   "policy_stop_enforce_e2e"
   "policy_provider_model_enforce_e2e"

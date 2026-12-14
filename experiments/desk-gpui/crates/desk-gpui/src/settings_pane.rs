@@ -861,6 +861,11 @@ pub struct SettingsPane {
     pub secrets: SecretsListResponse,
     pub updates: Option<UpdateStatusResponse>,
     pub update_notes: Option<UpdateNotesResponse>,
+    pub app_update: crate::app_updates::MacAppUpdateState,
+    pub app_update_layout_probe: Option<crate::app_updates::AppUpdateLayoutProbe>,
+    pub render_inline_guide_modal: bool,
+    on_app_update_notice_changed: Option<Arc<dyn Fn(Option<String>) + Send + Sync>>,
+    on_request_app_update_check: Option<Arc<dyn Fn(bool, u64) + Send + Sync>>,
     pub image_engines: Option<ImageEnginesResponse>,
     pub image_test_result: Option<ImageTestResponse>,
     pub image_test_busy: bool,
@@ -925,6 +930,11 @@ impl SettingsPane {
             secrets: SecretsListResponse::default(),
             updates: None,
             update_notes: None,
+            app_update: crate::app_updates::MacAppUpdateState::detect_on_launch(),
+            app_update_layout_probe: None,
+            render_inline_guide_modal: true,
+            on_app_update_notice_changed: None,
+            on_request_app_update_check: None,
             image_engines: None,
             image_test_result: None,
             image_test_busy: false,
@@ -1184,6 +1194,7 @@ impl SettingsPane {
             );
             self.response_style_ui
                 .apply_settings_error(&mut self.settings.response_style);
+            self.notify_sidebar_update_notice();
         }
         self.notice = Some((err, true));
         cx.notify();
@@ -1264,6 +1275,79 @@ impl SettingsPane {
         cx.notify();
     }
 
+    pub fn set_on_app_update_notice_changed(
+        &mut self,
+        handler: Arc<dyn Fn(Option<String>) + Send + Sync>,
+    ) {
+        self.on_app_update_notice_changed = Some(handler);
+    }
+
+    pub fn set_on_request_app_update_check(
+        &mut self,
+        handler: Arc<dyn Fn(bool, u64) + Send + Sync>,
+    ) {
+        self.on_request_app_update_check = Some(handler);
+    }
+
+    pub fn current_sidebar_update_notice(&self) -> Option<String> {
+        let notice_enabled = self.settings.updates.effective_mode() != UpdateMode::Off;
+        self.app_update.sidebar_notice_version(notice_enabled)
+    }
+
+    pub fn notify_sidebar_update_notice(&self) {
+        if let Some(cb) = self.on_app_update_notice_changed.as_ref() {
+            cb(self.current_sidebar_update_notice());
+        }
+    }
+
+    pub fn trigger_app_update_check(&mut self, refresh: bool, cx: &mut Context<Self>) -> bool {
+        let Some(seq) = self
+            .app_update
+            .begin_check(self.app_update.connection_generation)
+        else {
+            return false;
+        };
+        if let Some(cb) = self.on_request_app_update_check.as_ref() {
+            cb(refresh, seq);
+        } else {
+            (self.callbacks.on_refresh_updates)(refresh);
+        }
+        cx.notify();
+        true
+    }
+
+    pub fn apply_app_update_status(
+        &mut self,
+        generation: u64,
+        seq: Option<u64>,
+        result: Result<UpdateStatusResponse, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let applied = self
+            .app_update
+            .apply_status_response(generation, seq, result.clone());
+        if !applied {
+            return;
+        }
+        match result {
+            Ok(status) => {
+                self.updates = Some(status);
+            }
+            Err(err) => {
+                self.notice = Some((err, true));
+            }
+        }
+        self.notify_sidebar_update_notice();
+        cx.notify();
+    }
+
+    pub fn close_app_update_guide(&mut self, cx: &mut Context<Self>) {
+        if self.app_update.guide_open {
+            self.app_update.close_install_guide();
+            cx.notify();
+        }
+    }
+
     pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
         if self.capabilities != capabilities {
             self.capabilities = capabilities;
@@ -1286,8 +1370,35 @@ impl SettingsPane {
         pane_capability_unavailable_text(self.capabilities.as_ref(), id)
     }
 
+    fn ensure_notes_fetched_for_available(&self) {
+        let Some(target) = self.app_update.available_version() else {
+            return;
+        };
+        let already_loaded = self
+            .update_notes
+            .as_ref()
+            .and_then(|n| n.version.as_deref())
+            .is_some_and(|v| {
+                v.trim().trim_start_matches(['v', 'V'])
+                    == target.trim().trim_start_matches(['v', 'V'])
+            });
+        if !already_loaded {
+            (self.callbacks.on_fetch_update_notes)(Some(target));
+        }
+    }
+
+    pub fn maybe_trigger_initial_app_update_check(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.settings.updates.effective_mode() == UpdateMode::Off
+            || self.app_update.last_success.is_some()
+            || self.app_update.checking
+        {
+            return false;
+        }
+        self.trigger_app_update_check(false, cx)
+    }
+
     /// Triggers initial data fetches relevant to the active tab.
-    pub fn refresh_active_tab_data(&self) {
+    pub fn refresh_active_tab_data(&mut self, cx: &mut Context<Self>) {
         match self.active_tab {
             SettingsTab::General => {
                 (self.callbacks.on_refresh_af_state)();
@@ -1306,7 +1417,7 @@ impl SettingsPane {
                 (self.callbacks.on_refresh_secrets)();
             }
             SettingsTab::UpdatesNetwork => {
-                (self.callbacks.on_refresh_updates)(false);
+                let _ = self.trigger_app_update_check(false, cx);
             }
             SettingsTab::Shortcuts => {}
         }
@@ -1379,6 +1490,12 @@ impl SettingsPane {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" && self.app_update.guide_open {
+            self.app_update.close_install_guide();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let Some(field) = self.active_field else {
             return;
         };
@@ -3033,6 +3150,7 @@ impl SettingsPane {
                             this.settings.updates.mode = UpdateMode::Off;
                             this.settings.updates.check = None;
                             this.dispatch_settings_patch(json!({ "updates": { "mode": "off" } }));
+                            this.notify_sidebar_update_notice();
                             cx.notify();
                         },
                         cx,
@@ -3048,6 +3166,7 @@ impl SettingsPane {
                             this.dispatch_settings_patch(
                                 json!({ "updates": { "mode": "notify" } }),
                             );
+                            this.notify_sidebar_update_notice();
                             cx.notify();
                         },
                         cx,
@@ -3061,6 +3180,7 @@ impl SettingsPane {
                             this.settings.updates.mode = UpdateMode::Auto;
                             this.settings.updates.check = None;
                             this.dispatch_settings_patch(json!({ "updates": { "mode": "auto" } }));
+                            this.notify_sidebar_update_notice();
                             cx.notify();
                         },
                         cx,
@@ -4742,6 +4862,92 @@ impl SettingsPane {
             .flex_col()
             .gap(px(space::S3U));
 
+        let pane_for_check = cx.entity().clone();
+        let pane_for_notes = cx.entity().clone();
+        let pane_for_guide = cx.entity().clone();
+        let pane_for_defer = cx.entity().clone();
+        let app_update_card = crate::app_updates::render_mac_app_update_card(
+            &self.app_update,
+            self.update_notes.as_ref(),
+            palette,
+            self.app_update_layout_probe.clone(),
+            crate::app_updates::MacUpdateCardCallbacks {
+                on_check: Arc::new(move |app| {
+                    let _ = pane_for_check.update(app, |this, cx| {
+                        let _ = this.trigger_app_update_check(true, cx);
+                    });
+                }),
+                on_toggle_notes: Arc::new(move |app| {
+                    let _ = pane_for_notes.update(app, |this, cx| {
+                        if this.app_update.toggle_notes_expanded() {
+                            this.ensure_notes_fetched_for_available();
+                        }
+                        cx.notify();
+                    });
+                }),
+                on_open_guide: Arc::new(move |app| {
+                    let _ = pane_for_guide.update(app, |this, cx| {
+                        if this.app_update.open_install_guide() {
+                            this.ensure_notes_fetched_for_available();
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_toggle_defer: Arc::new(move |app| {
+                    let _ = pane_for_defer.update(app, |this, cx| {
+                        let _ = this.app_update.toggle_defer_notice();
+                        this.notify_sidebar_update_notice();
+                        cx.notify();
+                    });
+                }),
+            },
+        );
+        let notice_toggle_on = self.settings.updates.effective_mode() != UpdateMode::Off;
+        let app_update_section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U))
+            .child(
+                div()
+                    .text_size(px(type_scale::BODY))
+                    .line_height(px(type_scale::LH_BODY))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(palette.merged))
+                    .child("앱 업데이트"),
+            )
+            .child(app_update_card)
+            .child(Self::render_setting_row(
+                palette,
+                "새 버전 알림",
+                Some("새 버전이 나오면 설정 위에 표시합니다.".to_string()),
+                Self::render_toggle_button(
+                    "settings-app-update-notice-toggle",
+                    notice_toggle_on,
+                    "켜짐",
+                    "꺼짐",
+                    palette,
+                    |this, _, cx| {
+                        let next_on = this.settings.updates.effective_mode() == UpdateMode::Off;
+                        this.settings.updates.mode = if next_on {
+                            UpdateMode::Notify
+                        } else {
+                            UpdateMode::Off
+                        };
+                        this.settings.updates.check = None;
+                        this.dispatch_settings_patch(json!({
+                            "updates": {
+                                "mode": if next_on { "notify" } else { "off" }
+                            }
+                        }));
+                        this.notify_sidebar_update_notice();
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            ));
+        col = col.child(app_update_section);
+
         let current_ver = self
             .updates
             .as_ref()
@@ -4834,7 +5040,9 @@ impl SettingsPane {
                     "업데이트 확인",
                     false,
                     palette,
-                    |this, _, _| (this.callbacks.on_refresh_updates)(true),
+                    |this, _, cx| {
+                        let _ = this.trigger_app_update_check(true, cx);
+                    },
                     cx,
                 ))
                 .child(Self::render_action_button(
@@ -5450,7 +5658,8 @@ impl SettingsPane {
                 move |this, _, cx| {
                     this.active_tab = tab;
                     this.active_field = None;
-                    this.refresh_active_tab_data();
+                    this.app_update.close_install_guide();
+                    this.refresh_active_tab_data(cx);
                     cx.notify();
                 },
                 cx,
@@ -5494,8 +5703,32 @@ impl SettingsPane {
             SettingsTab::Shortcuts => self.render_shortcuts_tab(palette, cx),
         };
 
+        let inline_guide = if self.render_inline_guide_modal && self.app_update.guide_open {
+            self.app_update.available_version().map(|target| {
+                let official_url = crate::app_updates::validated_official_release_url(
+                    self.update_notes.as_ref(),
+                    &target,
+                );
+                let pane_for_close = cx.entity().clone();
+                crate::app_updates::render_mac_manual_install_guide_modal(
+                    &target,
+                    official_url.as_deref(),
+                    palette,
+                    self.app_update_layout_probe.clone(),
+                    Arc::new(move |app| {
+                        let _ = pane_for_close.update(app, |this, cx| {
+                            this.close_app_update_guide(cx);
+                        });
+                    }),
+                )
+            })
+        } else {
+            None
+        };
+
         div()
             .id("settings-pane-root")
+            .relative()
             .key_context("SettingsPane")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_paste))
@@ -5540,6 +5773,7 @@ impl SettingsPane {
             })
             .when_some(notice_banner, |d, b| d.child(b))
             .child(self.probe_children("settings-body", body))
+            .children(inline_guide)
     }
 }
 

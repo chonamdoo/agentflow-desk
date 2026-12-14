@@ -267,11 +267,16 @@ pub fn execute_qa_summary_turn(params: QaSummaryTurnParams<'_>) -> Result<Value,
         .get("state")
         .and_then(Value::as_str)
         .unwrap_or("active");
-    if bot_state == "estopped" {
-        return Err(DbError::Forbidden {
-            code: "estop_active",
-            message: format!("Bot {canonical_bot_id} is estopped"),
-        });
+    let global_estop = crate::policy_shadow::read_estop_fail_closed(db);
+    if let Err(reason) =
+        crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
+            host_mode: af_protocol::host_mode::HostMode::Normal,
+            estop: global_estop || bot_state == "estopped",
+            scope_paused: bot_state == "paused",
+            project_paused: false,
+        })
+    {
+        return Err(crate::policy_shadow::stop_deny_db_error(reason));
     }
 
     let conv_id = body

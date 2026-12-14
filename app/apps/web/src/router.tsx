@@ -279,7 +279,7 @@ const visionRoute = createRoute({
   path: "/projects/$projectId/vision",
   component: withPage(VisionPage, function Vision() {
     const { projectId } = visionRoute.useParams();
-    return <VisionPage projectId={projectId} />;
+    return <VisionPage key={projectId} projectId={projectId} />;
   }),
 });
 

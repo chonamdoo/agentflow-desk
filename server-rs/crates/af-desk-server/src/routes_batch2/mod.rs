@@ -1127,6 +1127,7 @@ impl<'a> Batch2Context<'a> {
     pub fn as_batch1(&self) -> Batch1Context<'a> {
         Batch1Context {
             grant: crate::policy_shadow::elevation_grant_for_actor(self.actor),
+            actor: self.actor,
             db: self.db,
             af_attach: self
                 .server_state
