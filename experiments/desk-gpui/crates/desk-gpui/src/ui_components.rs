@@ -25,8 +25,8 @@ use crate::bot_avatars::{render_resolved_bot_avatar, resolve_bot_avatar};
 use crate::composer::floor_char_boundary;
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemePalette, danger_pill_colors, radius, space, status_pill,
-    type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemePalette, border, component_size, danger_pill_colors,
+    radius, space, status_pill, type_scale,
 };
 
 pub(crate) type ChildLayoutProbe = Rc<RefCell<Vec<(String, Bounds<Pixels>)>>>;
@@ -58,15 +58,15 @@ pub(crate) fn render_custom_flow_chip(
         .id(id)
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(7.0))
-        .py(px(2.5))
+        .px(px(space::S2U))
+        .py(px(space::S0_5U))
         .rounded(px(radius::PILL))
         .bg(rgb(palette.s2))
         .hover(|s| s.bg(rgb(palette.s3)))
-        .border_1()
+        .border(px(border::HAIRLINE))
         .border_color(rgba(palette.line))
         .font_family(MONO_FONT_FAMILY)
-        .text_size(px(10.5))
+        .text_size(px(type_scale::XS3))
         .text_color(rgb(palette.fg))
         .cursor_pointer()
         .child(label.into())
@@ -88,18 +88,84 @@ pub(crate) fn render_connections_channel_chips(
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .px(px(space::S2U))
-                .py(px(2.5))
+                .py(px(space::S0_5U))
                 .rounded(px(radius::PILL))
                 .bg(rgb(palette.s2))
-                .border_1()
+                .border(px(border::HAIRLINE))
                 .border_color(rgba(palette.line))
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg2))
                 .child(name),
         );
     }
     probe_div_children(probe, "connections-card-channels", channel_chips)
+}
+
+pub fn render_mono_tag_chip(label: impl Into<SharedString>, palette: &ThemePalette) -> Div {
+    div()
+        .flex_shrink_0()
+        .px(px(space::S2U))
+        .py(px(space::S0_5U))
+        .rounded(px(radius::XS))
+        .bg(rgb(palette.s2))
+        .font_family(MONO_FONT_FAMILY)
+        .text_size(px(type_scale::XS3))
+        .line_height(px(type_scale::LH_XS3))
+        .text_color(rgb(palette.fg3))
+        .child(label.into())
+}
+
+pub fn render_accent_pill_badge(label: impl Into<SharedString>, palette: &ThemePalette) -> Div {
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(space::S1_5U))
+        .py(px(space::S0_5U))
+        .rounded(px(radius::PILL))
+        .bg(palette.tint_bg(palette.ember))
+        .border(px(border::HAIRLINE))
+        .border_color(palette.tint_border(palette.ember))
+        .font_family(type_scale::FONT_SANS)
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(palette.fg))
+        .child(label.into())
+}
+
+pub fn render_popover_panel(
+    id: impl Into<gpui::ElementId>,
+    width_px: f32,
+    header_title: impl Into<SharedString>,
+    body: impl IntoElement,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(width_px))
+        .max_w_full()
+        .p(px(space::S1_5U))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.surface_popover))
+        .border(px(border::HAIRLINE))
+        .border_color(rgba(palette.border_strong))
+        .shadow(palette.lift_2())
+        .flex()
+        .flex_col()
+        .gap(px(space::S1U))
+        .child(
+            div()
+                .px(px(space::S2_5U))
+                .py(px(space::S1_5U))
+                .border_b(px(border::HAIRLINE))
+                .border_color(rgba(palette.border_subtle))
+                .text_size(px(type_scale::XS2))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.text_tertiary))
+                .child(header_title.into()),
+        )
+        .child(body)
 }
 
 pub const DEEP_DRILL_SLUG: &str = "deep-drill";
@@ -535,31 +601,13 @@ pub fn render_bot_mention_popup(
         );
     }
 
-    let popup = div()
-        .id((id_prefix, 999usize))
-        .w(px(320.0))
-        .max_w_full()
-        .p(px(space::S1_5U))
-        .rounded(px(radius::XL))
-        .bg(rgb(palette.surface_popover))
-        .border_1()
-        .border_color(rgba(palette.border_strong))
-        .shadow(palette.lift_2())
-        .flex()
-        .flex_col()
-        .gap(px(space::S1U))
-        .child(
-            div()
-                .px(px(space::S2_5U))
-                .py(px(5.0))
-                .border_b_1()
-                .border_color(rgba(palette.border_subtle))
-                .text_size(px(type_scale::XS2))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.text_tertiary))
-                .child("봇"),
-        )
-        .child(rows);
+    let popup = render_popover_panel(
+        (id_prefix, 999usize),
+        crate::theme::target_switcher::MENU_WIDTH_PX,
+        "봇",
+        rows,
+        palette,
+    );
 
     if let Some(bounds) = composer_bounds {
         deferred(
@@ -1173,10 +1221,10 @@ pub fn render_composer_hint_chip(palette: &'static ThemePalette, label: &'static
     div()
         .flex_shrink_0()
         .px(px(space::S2U))
-        .py(px(3.0))
+        .py(px(space::S0_5U))
         .rounded(px(radius::SM))
         .bg(rgb(palette.s2))
-        .border_1()
+        .border(px(border::HAIRLINE))
         .border_color(rgba(palette.line))
         .text_size(px(type_scale::XS2))
         .line_height(px(type_scale::LH_XS2))
@@ -1194,12 +1242,13 @@ pub fn render_secondary_button_frame(
         .id(id)
         .flex_shrink_0()
         .whitespace_nowrap()
+        .min_h(px(component_size::CONTROL_SM))
         .px(px(space::S2_5U))
-        .py(px(5.0))
+        .py(px(space::S1_5U))
         .rounded(px(radius::MD))
         .bg(rgb(palette.s2))
         .hover(|s| s.bg(rgb(palette.s3)))
-        .border_1()
+        .border(px(border::HAIRLINE))
         .border_color(rgba(palette.line2))
         .flex()
         .items_center()

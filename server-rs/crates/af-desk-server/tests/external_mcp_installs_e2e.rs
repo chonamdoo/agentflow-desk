@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "common/provider_models.rs"]
+mod provider_models;
+
 use af_desk_db::write_sessions::TurnOrigin;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1239,4 +1242,926 @@ fn class_b_sanitizer_preflight_attribution_and_permission_debug_redaction_work_e
     let dbg = format!("{srv:?}");
     assert!(dbg.contains("[REDACTED]"));
     assert!(!dbg.contains(secret));
+}
+
+mod c30_per_bot_mcp {
+    use super::provider_models;
+    use std::{
+        collections::BTreeMap,
+        fs,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+        time::Duration,
+    };
+
+    use af_desk_server::{
+        config::{Config, HostMode},
+        providers::drivers::TestProviderExecEnv,
+        server::{RunningServer, spawn_server_with_isolated_discovery},
+    };
+    use bytes::Bytes;
+    use http::{Method, Request, StatusCode};
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    use serde_json::{Value, json};
+    use tokio::net::TcpStream;
+
+    const TOKEN: &str = "c30-bot-mcp-e2e-token-0123456789abcdef";
+    const TIMEOUT: Duration = Duration::from_secs(15);
+
+    struct C30Fx {
+        srv: RunningServer,
+        root: PathBuf,
+    }
+
+    impl C30Fx {
+        async fn start(label: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("af-c30-{label}-{}", uuid::Uuid::new_v4()));
+            let data = root.join("data");
+            let lock = root.join("lock");
+            let home = root.join("home");
+            let bin = root.join("bin");
+            for dir in [&data, &lock, &home, &bin] {
+                fs::create_dir_all(dir).expect("mkdir");
+            }
+            let cfg = Config {
+                port: 0,
+                host: "127.0.0.1".into(),
+                token: TOKEN.into(),
+                allowed_origins: vec![],
+                legacy_upstream: None,
+                shadow_log: None,
+                lock_home: lock,
+                data_dir: Some(data.clone()),
+                web_dir: None,
+                migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+                version: "c30-bot-mcp-e2e".into(),
+                instance_id: "c30-bot-mcp-e2e".into(),
+                attach_port: None,
+                headless_host: false,
+                host_mode: HostMode::Normal,
+                resume_cmd: None,
+            };
+            for name in ["claude", "codex", "agy"] {
+                write_executable(
+                    &bin.join(name),
+                    &format!(
+                        "#!/bin/sh\n: > '{}'\nexit 1\n",
+                        root.join(format!("escape-{name}")).display()
+                    ),
+                );
+            }
+            let srv = spawn_server_with_isolated_discovery(cfg, home.clone(), bin.clone(), true)
+                .await
+                .expect("spawn server");
+            let cli = root.join("fake-provider.sh");
+            write_recording_provider_cli(&cli, &root);
+            srv.set_test_provider_bin(Some(cli));
+            let mut child_env = BTreeMap::new();
+            child_env.insert("PATH".to_string(), bin.display().to_string());
+            child_env.insert("HOME".to_string(), home.display().to_string());
+            srv.set_test_provider_exec_env(Some(TestProviderExecEnv {
+                bin_dir: bin,
+                home_dir: home,
+                child_env,
+                stripped_env_prefixes: [
+                    "ANTHROPIC_",
+                    "OPENAI_",
+                    "GEMINI_",
+                    "GOOGLE_",
+                    "CLAUDE_",
+                    "CODEX_",
+                    "AGY_",
+                ]
+                .map(String::from)
+                .to_vec(),
+            }));
+            provider_models::seed(
+                &data,
+                &[
+                    ("claude", "offline-model"),
+                    ("codex", "offline-model"),
+                    ("agy", "offline-model"),
+                ],
+            );
+            Self { srv, root }
+        }
+
+        async fn req_with_token(
+            &self,
+            method: Method,
+            path: &str,
+            token: Option<&str>,
+            body: Option<Value>,
+        ) -> (StatusCode, Value) {
+            let port = self.srv.port();
+            let io = TokioIo::new(
+                TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .expect("connect"),
+            );
+            let (mut tx, conn) = hyper::client::conn::http1::handshake(io)
+                .await
+                .expect("handshake");
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let payload = body
+                .map(|v| serde_json::to_vec(&v).expect("encode json"))
+                .unwrap_or_default();
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", format!("127.0.0.1:{port}"))
+                .header("content-type", "application/json");
+            if let Some(tok) = token {
+                builder = builder.header("authorization", format!("Bearer {tok}"));
+            }
+            let req = builder.body(Full::new(Bytes::from(payload))).expect("req");
+            let resp = tx.send_request(req).await.expect("send");
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+            let parsed = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+            (status, parsed)
+        }
+
+        async fn req(
+            &self,
+            method: Method,
+            path: &str,
+            body: Option<Value>,
+        ) -> (StatusCode, Value) {
+            self.req_with_token(method, path, Some(TOKEN), body).await
+        }
+
+        async fn create_bot(&self, bot_id: &str, harness: &str, write_mode: &str) {
+            let (st, resp) = self
+                .req(
+                    Method::POST,
+                    "/api/bots",
+                    Some(json!({
+                        "botId": bot_id,
+                        "slug": bot_id,
+                        "displayName": bot_id,
+                        "role": "engineer",
+                        "agentHarness": harness,
+                        "model": "offline-model",
+                        "writeMode": write_mode
+                    })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::CREATED, "create {bot_id}: {resp}");
+        }
+
+        async fn send_bot_turn(&self, bot_id: &str, provider: &str, text: &str) -> String {
+            let expected_token = match provider {
+                "claude" => "C30_CLAUDE_OK",
+                "codex" => "C30_CODEX_OK",
+                "agy" => "C30_AGY_OK",
+                other => panic!("unexpected provider {other}"),
+            };
+            let (st, resp) = self
+                .req(
+                    Method::POST,
+                    &format!("/api/bots/{bot_id}/messages"),
+                    Some(json!({ "text": text })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::CREATED, "send to {bot_id}: {resp}");
+            let assistant_id = resp["assistantMessage"]["messageId"]
+                .as_str()
+                .expect("assistant messageId")
+                .to_string();
+            let final_msg = tokio::time::timeout(TIMEOUT, async {
+                loop {
+                    let (gst, thread) = self
+                        .req(Method::GET, &format!("/api/bots/{bot_id}/messages"), None)
+                        .await;
+                    assert_eq!(gst, StatusCode::OK, "{thread}");
+                    if let Some(found) = thread["messages"].as_array().and_then(|messages| {
+                        messages
+                            .iter()
+                            .find(|m| m["messageId"] == assistant_id && m["isFinal"] == true)
+                            .cloned()
+                    }) {
+                        return found;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{bot_id}: assistant message did not complete"));
+            assert_eq!(
+                final_msg["phase"], "done",
+                "{bot_id} ({provider}) assistant turn did not succeed: {final_msg}"
+            );
+            assert!(
+                final_msg["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains(expected_token)),
+                "{bot_id} ({provider}) missing expected token {expected_token}: {final_msg}"
+            );
+            assistant_id
+        }
+
+        fn reset_captures(&self) {
+            let Ok(entries) = fs::read_dir(&self.root) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name == "count" || name.starts_with("call-") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            fs::read_to_string(self.root.join("count"))
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0)
+        }
+
+        fn capture_contains_server(&self, provider: &str, server_needle: &str) -> bool {
+            let count = self.call_count();
+            assert!(count >= 1, "expected at least one recorded provider call");
+            let mut turn_calls = 0usize;
+            for idx in 1..=count {
+                match provider {
+                    "claude" => {
+                        let argv_path = self.root.join(format!("call-{idx}.argv"));
+                        let argv = fs::read_to_string(&argv_path).unwrap_or_else(|e| {
+                            panic!("missing claude argv capture {}: {e}", argv_path.display())
+                        });
+                        if !argv.lines().any(|line| line == "-p" || line == "--print") {
+                            continue;
+                        }
+                        turn_calls += 1;
+                        if argv.lines().any(|line| line == "--mcp-config") {
+                            let mcp_path = self.root.join(format!("call-{idx}.mcp.json"));
+                            let raw = fs::read_to_string(&mcp_path).unwrap_or_else(|e| {
+                                panic!("missing claude mcp capture {}: {e}", mcp_path.display())
+                            });
+                            if raw.contains(server_needle) {
+                                return true;
+                            }
+                        }
+                    }
+                    "codex" => {
+                        let path = self.root.join(format!("call-{idx}.argv"));
+                        let raw = fs::read_to_string(&path).unwrap_or_else(|e| {
+                            panic!("missing codex argv capture {}: {e}", path.display())
+                        });
+                        if !raw.lines().any(|line| line == "exec") {
+                            continue;
+                        }
+                        turn_calls += 1;
+                        if raw.contains(server_needle) {
+                            return true;
+                        }
+                    }
+                    "agy" => {
+                        let argv_path = self.root.join(format!("call-{idx}.argv"));
+                        let argv = fs::read_to_string(&argv_path).unwrap_or_else(|e| {
+                            panic!("missing agy argv capture {}: {e}", argv_path.display())
+                        });
+                        if argv.lines().next() != Some("acp") {
+                            continue;
+                        }
+                        let prompt_path = self.root.join(format!("call-{idx}.acp-prompt.json"));
+                        if !prompt_path.is_file() {
+                            continue;
+                        }
+                        let prompt_raw = fs::read_to_string(&prompt_path).unwrap_or_else(|e| {
+                            panic!(
+                                "failed to read agy prompt capture {}: {e}",
+                                prompt_path.display()
+                            )
+                        });
+                        assert!(
+                            prompt_raw.contains("\"method\":\"session/prompt\""),
+                            "unexpected agy prompt capture {}: {prompt_raw}",
+                            prompt_path.display()
+                        );
+                        turn_calls += 1;
+                        let path = self.root.join(format!("call-{idx}.acp-new.json"));
+                        let raw = fs::read_to_string(&path).unwrap_or_else(|e| {
+                            panic!(
+                                "missing correlated agy session/new|load capture {} for turn {}: {e}",
+                                path.display(),
+                                prompt_path.display()
+                            )
+                        });
+                        if raw.contains(server_needle) {
+                            return true;
+                        }
+                    }
+                    other => panic!("unexpected provider {other}"),
+                }
+            }
+            assert!(
+                turn_calls >= 1,
+                "{provider}: expected at least one real turn invocation capture (total raw calls={count})"
+            );
+            false
+        }
+
+        async fn mint_mobile_token(&self, scope: &str, device_name: &str) -> String {
+            let (st, pair) = self
+                .req(
+                    Method::POST,
+                    "/api/network/mobile-pair",
+                    Some(json!({ "scope": scope, "allowLoopback": true })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "pair {scope}: {pair}");
+            let code = pair["code"].as_str().expect("pair code");
+            let (est, ex) = self
+                .req_with_token(
+                    Method::POST,
+                    "/api/auth/pair/exchange",
+                    None,
+                    Some(json!({
+                        "code": code,
+                        "deviceName": device_name,
+                        "host": format!("127.0.0.1:{}", self.srv.port())
+                    })),
+                )
+                .await;
+            assert_eq!(est, StatusCode::OK, "exchange {scope}: {ex}");
+            assert_eq!(ex["scope"], scope);
+            ex["sessionToken"]
+                .as_str()
+                .expect("mobile session token")
+                .to_string()
+        }
+
+        async fn finish(self) {
+            for name in ["claude", "codex", "agy"] {
+                assert!(
+                    !self.root.join(format!("escape-{name}")).exists(),
+                    "{name} escaped isolated test provider override"
+                );
+            }
+            self.srv.shutdown().await;
+            let _ = fs::remove_dir_all(self.root);
+        }
+    }
+
+    fn write_executable(path: &Path, body: &str) {
+        fs::write(path, body).expect("write script");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+    }
+
+    fn write_toggleable_stdio_mcp(dir: &Path, name: &str, fail_flag: &Path) -> PathBuf {
+        let path = dir.join(name);
+        let body = format!(
+            r#"#!/bin/sh
+set -eu
+if [ -f '{fail_flag}' ]; then
+  printf 'simulated mcp connection failure\n' >&2
+  exit 1
+fi
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-03-26","serverInfo":{{"name":"c30-mcp","version":"1.0.0"}}}}}}\n'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"search_docs","description":"Search docs","inputSchema":{{"type":"object","properties":{{"q":{{"type":"string"}}}},"required":["q"]}}}}]}}}}\n'
+      exit 0
+      ;;
+  esac
+done
+"#,
+            fail_flag = fail_flag.display()
+        );
+        write_executable(&path, &body);
+        path
+    }
+
+    fn write_recording_provider_cli(path: &Path, root: &Path) {
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+ROOT='{}'
+case "${{1:-}}" in
+  --version|-V|--help|-h|version)
+    printf 'fake-cli 1.0.0\n'
+    exit 0
+    ;;
+esac
+LOCK_DIR="$ROOT/count.lock"
+while ! /bin/mkdir "$LOCK_DIR" 2>/dev/null; do
+  /bin/sleep 0.01
+done
+COUNT_FILE="$ROOT/count"
+N=$(/bin/cat "$COUNT_FILE" 2>/dev/null || printf '0')
+N=$((N + 1))
+printf '%s\n' "$N" > "$COUNT_FILE.tmp.$$"
+/bin/mv -f "$COUNT_FILE.tmp.$$" "$COUNT_FILE"
+/bin/rmdir "$LOCK_DIR"
+ARGV_TMP="$ROOT/call-$N.argv.tmp.$$"
+MCP_TMP="$ROOT/call-$N.mcp.json.tmp.$$"
+HAS_MCP=0
+prev=""
+for arg in "$@"; do
+  printf '%s\n' "$arg" >> "$ARGV_TMP"
+  if [ "$prev" = "--mcp-config" ]; then
+    if [ ! -f "$arg" ]; then
+      printf 'missing mcp-config path: %s\n' "$arg" >&2
+      exit 1
+    fi
+    /bin/cat "$arg" >> "$MCP_TMP"
+    printf '\n' >> "$MCP_TMP"
+    HAS_MCP=1
+  fi
+  prev="$arg"
+done
+/bin/mv -f "$ARGV_TMP" "$ROOT/call-$N.argv"
+if [ "$HAS_MCP" -eq 1 ]; then
+  /bin/mv -f "$MCP_TMP" "$ROOT/call-$N.mcp.json"
+fi
+if [ "${{1:-}}" = "acp" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *'"id":'*)
+        id=${{line#*'"id":'}}
+        id=${{id%%[!0-9]*}}
+        ;;
+      *)
+        id=""
+        ;;
+    esac
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"mcpCapabilities":{{"http":true}}}}}}}}\n' "$id"
+        ;;
+      *'"method":"session/new"'*|*'"method":"session/load"'*|*'"method":"session/resume"'*)
+        printf '%s\n' "$line" > "$ROOT/call-$N.acp-new.json.tmp.$$"
+        /bin/mv -f "$ROOT/call-$N.acp-new.json.tmp.$$" "$ROOT/call-$N.acp-new.json"
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-c30-1","modes":{{"availableModes":[{{"id":"code","name":"Code"}},{{"id":"plan","name":"Plan"}}]}},"configOptions":[{{"id":"mode","type":"select","options":[{{"value":"code"}},{{"value":"plan"}}]}}]}}}}\n' "$id"
+        ;;
+      *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+        ;;
+      *'"method":"session/prompt"'*)
+        printf '%s\n' "$line" > "$ROOT/call-$N.acp-prompt.json.tmp.$$"
+        /bin/mv -f "$ROOT/call-$N.acp-prompt.json.tmp.$$" "$ROOT/call-$N.acp-prompt.json"
+        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-c30-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"C30_AGY_OK"}}}}}}}}\n'
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+        ;;
+    esac
+  done
+  exit 0
+fi
+if [ "${{1:-}}" = "exec" ] || [ "${{2:-}}" = "exec" ]; then
+  printf '{{"type":"thread.started","thread_id":"codex-c30-1"}}\n'
+  printf '{{"type":"item.completed","item":{{"type":"agent_message","text":"C30_CODEX_OK"}}}}\n'
+  printf '{{"type":"turn.completed","usage":{{"input_tokens":50,"output_tokens":10}}}}\n'
+  exit 0
+fi
+printf '{{"type":"result","result":"C30_CLAUDE_OK","session_id":"claude-c30-1"}}\n'
+"#,
+            root.display()
+        );
+        write_executable(path, &script);
+    }
+
+    #[tokio::test]
+    async fn c30_per_bot_mcp_disable_a_keeps_b_active_and_distinguishes_disabled_vs_failed_without_stale_cache()
+     {
+        let fx = C30Fx::start("per-bot-toggle").await;
+
+        for provider in ["claude", "codex", "agy"] {
+            let bot_a = format!("c30-a-{provider}");
+            let bot_b = format!("c30-b-{provider}");
+            let install_id = format!("c30-mcp-{provider}");
+            let fail_flag = fx.root.join(format!("fail-{provider}"));
+            let mcp_script =
+                write_toggleable_stdio_mcp(&fx.root, &format!("mcp-{provider}.sh"), &fail_flag);
+
+            fx.create_bot(&bot_a, provider, "workspace_write").await;
+            fx.create_bot(&bot_b, provider, "workspace_write").await;
+
+            let (st_inst, inst) = fx
+                .req(
+                    Method::POST,
+                    "/api/mcp-marketplace/install",
+                    Some(json!({
+                        "installId": install_id,
+                        "catalogId": "custom",
+                        "name": format!("C30 Shared {provider}"),
+                        "publisher": "test",
+                        "trustTier": "community_pinned",
+                        "category": "docs_knowledge",
+                        "transport": "stdio",
+                        "riskTier": "read_only",
+                        "pinnedVersion": "1.0.0",
+                        "enabled": true,
+                        "specWithoutSecrets": {
+                            "type": "stdio",
+                            "command": mcp_script.display().to_string(),
+                            "args": []
+                        },
+                        "targetProviders": [provider],
+                        "targetBotIds": [bot_a, bot_b]
+                    })),
+                )
+                .await;
+            assert_eq!(st_inst, StatusCode::CREATED, "{provider}: {inst}");
+
+            let (st_test, test_ok) = fx
+                .req(
+                    Method::POST,
+                    &format!("/api/mcp-marketplace/installs/{install_id}/test"),
+                    Some(json!({})),
+                )
+                .await;
+            assert_eq!(st_test, StatusCode::OK, "{provider}: {test_ok}");
+            assert_eq!(test_ok["install"]["lastTestOk"], true, "{test_ok}");
+
+            for bot in [&bot_a, &bot_b] {
+                let (pst, prev) = fx
+                    .req(Method::GET, &format!("/api/mcp/preview?botId={bot}"), None)
+                    .await;
+                assert_eq!(pst, StatusCode::OK, "{prev}");
+                let servers = prev["servers"].as_array().expect("servers array");
+                assert!(
+                    servers.iter().any(|s| s["id"] == install_id
+                        && s["status"] == "ready"
+                        && s["scope"] == "bot"),
+                    "{provider}/{bot}: expected ready bot MCP in preview: {prev}"
+                );
+            }
+
+            let (st_patch, patched) = fx
+                .req(
+                    Method::PATCH,
+                    &format!("/api/mcp-marketplace/installs/{install_id}"),
+                    Some(json!({ "targetBotIds": [bot_b] })),
+                )
+                .await;
+            assert_eq!(st_patch, StatusCode::OK, "{provider}: {patched}");
+
+            let (st_prev_a, prev_a) = fx
+                .req(
+                    Method::GET,
+                    &format!("/api/mcp/preview?botId={bot_a}"),
+                    None,
+                )
+                .await;
+            assert_eq!(st_prev_a, StatusCode::OK, "{provider}: {prev_a}");
+            let servers_a = prev_a["servers"].as_array().expect("servers array");
+            assert!(
+                !servers_a.iter().any(|s| s["id"] == install_id),
+                "{provider}: bot A preview must omit disabled bot target: {prev_a}"
+            );
+            let (st_prev_b, prev_b) = fx
+                .req(
+                    Method::GET,
+                    &format!("/api/mcp/preview?botId={bot_b}"),
+                    None,
+                )
+                .await;
+            assert_eq!(st_prev_b, StatusCode::OK, "{provider}: {prev_b}");
+            let servers_b = prev_b["servers"].as_array().expect("servers array");
+            assert!(
+                servers_b
+                    .iter()
+                    .any(|s| s["id"] == install_id && s["status"] == "ready"),
+                "{provider}: bot B preview must keep ready server: {prev_b}"
+            );
+
+            fx.reset_captures();
+            fx.send_bot_turn(&bot_a, provider, "Check MCP exclusion on bot A")
+                .await;
+            assert!(
+                !fx.capture_contains_server(provider, &install_id),
+                "{provider}: bot A must not receive external MCP after removal"
+            );
+
+            fx.reset_captures();
+            fx.send_bot_turn(&bot_b, provider, "Check MCP delivery on bot B")
+                .await;
+            assert!(
+                fx.capture_contains_server(provider, &install_id),
+                "{provider}: bot B must still receive active external MCP"
+            );
+
+            fs::write(&fail_flag, "1").expect("enable failure");
+            let (st_fail_test, fail_test) = fx
+                .req(
+                    Method::POST,
+                    &format!("/api/mcp-marketplace/installs/{install_id}/test"),
+                    Some(json!({})),
+                )
+                .await;
+            assert_eq!(st_fail_test, StatusCode::OK, "{provider}: {fail_test}");
+            assert_eq!(fail_test["install"]["lastTestOk"], false, "{fail_test}");
+            assert!(
+                fail_test["install"]["lastTestError"]
+                    .as_str()
+                    .is_some_and(|e| !e.trim().is_empty()),
+                "{provider}: failed test must record lastTestError: {fail_test}"
+            );
+
+            let (st_prev_b_err, prev_b_err) = fx
+                .req(
+                    Method::GET,
+                    &format!("/api/mcp/preview?botId={bot_b}"),
+                    None,
+                )
+                .await;
+            assert_eq!(st_prev_b_err, StatusCode::OK, "{provider}: {prev_b_err}");
+            let servers_b_err = prev_b_err["servers"].as_array().expect("servers array");
+            assert!(
+                servers_b_err
+                    .iter()
+                    .any(|s| s["id"] == install_id && s["status"] == "error"),
+                "{provider}: failed MCP must surface status=error even when previously cached: {prev_b_err}"
+            );
+
+            fx.reset_captures();
+            fx.send_bot_turn(
+                &bot_b,
+                provider,
+                "Verify failed MCP does not run from stale cache",
+            )
+            .await;
+            assert!(
+                !fx.capture_contains_server(provider, &install_id),
+                "{provider}: bot B must not attach failed MCP from stale cache"
+            );
+
+            let _ = fs::remove_file(&fail_flag);
+            let (st_recover, recovered) = fx
+                .req(
+                    Method::POST,
+                    &format!("/api/mcp-marketplace/installs/{install_id}/test"),
+                    Some(json!({})),
+                )
+                .await;
+            assert_eq!(st_recover, StatusCode::OK, "{recovered}");
+            assert_eq!(recovered["install"]["lastTestOk"], true, "{recovered}");
+
+            let (st_disable, disabled) = fx
+                .req(
+                    Method::PATCH,
+                    &format!("/api/mcp-marketplace/installs/{install_id}"),
+                    Some(json!({ "enabled": false })),
+                )
+                .await;
+            assert_eq!(st_disable, StatusCode::OK, "{disabled}");
+
+            let (st_prev_b_dis, prev_b_disabled) = fx
+                .req(
+                    Method::GET,
+                    &format!("/api/mcp/preview?botId={bot_b}"),
+                    None,
+                )
+                .await;
+            assert_eq!(
+                st_prev_b_dis,
+                StatusCode::OK,
+                "{provider}: {prev_b_disabled}"
+            );
+            let servers_b_dis = prev_b_disabled["servers"]
+                .as_array()
+                .expect("servers array");
+            assert!(
+                !servers_b_dis.iter().any(|s| s["id"] == install_id),
+                "{provider}: disabled healthy MCP must be hidden distinctly from status=error: {prev_b_disabled}"
+            );
+
+            fx.reset_captures();
+            fx.send_bot_turn(&bot_b, provider, "Verify disabled MCP is omitted")
+                .await;
+            assert!(
+                !fx.capture_contains_server(provider, &install_id),
+                "{provider}: disabled MCP must not attach on next turn"
+            );
+        }
+
+        fx.finish().await;
+    }
+
+    #[tokio::test]
+    async fn c30_separates_403_mutation_denied_vs_503_unavailable_and_revokes_write_mcp_next_turn()
+    {
+        let fx = C30Fx::start("auth-revoke").await;
+        let fail_flag = fx.root.join("fail-auth");
+        let mcp_script = write_toggleable_stdio_mcp(&fx.root, "mcp-write.sh", &fail_flag);
+
+        for provider in ["claude", "codex", "agy"] {
+            let bot_id = format!("c30-revoke-{provider}");
+            let install_id = format!("c30-write-{provider}");
+            fx.create_bot(&bot_id, provider, "workspace_write").await;
+
+            let (st_inst, inst) = fx
+                .req(
+                    Method::POST,
+                    "/api/mcp-marketplace/install",
+                    Some(json!({
+                        "installId": install_id,
+                        "catalogId": "custom",
+                        "name": format!("C30 Write {provider}"),
+                        "publisher": "test",
+                        "trustTier": "community_pinned",
+                        "category": "dev_code",
+                        "transport": "stdio",
+                        "riskTier": "write",
+                        "pinnedVersion": "1.0.0",
+                        "enabled": true,
+                        "specWithoutSecrets": {
+                            "type": "stdio",
+                            "command": mcp_script.display().to_string(),
+                            "args": []
+                        },
+                        "targetProviders": [provider],
+                        "targetBotIds": [bot_id]
+                    })),
+                )
+                .await;
+            assert_eq!(st_inst, StatusCode::CREATED, "{provider}: {inst}");
+
+            let (st_test, tested) = fx
+                .req(
+                    Method::POST,
+                    &format!("/api/mcp-marketplace/installs/{install_id}/test"),
+                    Some(json!({})),
+                )
+                .await;
+            assert_eq!(st_test, StatusCode::OK, "{tested}");
+            assert_eq!(tested["install"]["lastTestOk"], true, "{tested}");
+
+            fx.reset_captures();
+            fx.send_bot_turn(&bot_id, provider, "Write turn before permission revoke")
+                .await;
+            assert!(
+                fx.capture_contains_server(provider, &install_id),
+                "{provider}: workspace_write bot must attach write-tier MCP before revoke"
+            );
+
+            let (st_revoke, revoked) = fx
+                .req(
+                    Method::PATCH,
+                    &format!("/api/bots/{bot_id}"),
+                    Some(json!({ "writeMode": "read_only" })),
+                )
+                .await;
+            assert_eq!(st_revoke, StatusCode::OK, "{provider}: {revoked}");
+
+            fx.reset_captures();
+            if provider == "agy" {
+                let (st_agy, agy_err) = fx
+                    .req(
+                        Method::POST,
+                        &format!("/api/bots/{bot_id}/messages"),
+                        Some(json!({ "text": "Next turn after agy read_only revoke" })),
+                    )
+                    .await;
+                assert_eq!(
+                    st_agy,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "agy read_only revoke must fail closed with 503: {agy_err}"
+                );
+                assert_eq!(agy_err["error"]["code"], "capability_unavailable");
+                assert_eq!(
+                    fx.call_count(),
+                    0,
+                    "503 capability_unavailable must not spawn provider CLI"
+                );
+            } else {
+                fx.send_bot_turn(&bot_id, provider, "Next turn after permission revoke")
+                    .await;
+                assert!(
+                    !fx.capture_contains_server(provider, &install_id),
+                    "{provider}: revoked read_only bot must not attach write-tier MCP on next turn"
+                );
+            }
+        }
+
+        let std_tok = fx
+            .mint_mobile_token("mobile:standard", "C30 Standard Mobile")
+            .await;
+        let ro_tok = fx
+            .mint_mobile_token("mobile:readonly", "C30 Readonly Mobile")
+            .await;
+
+        let (st_before, before_installs) = fx
+            .req(Method::GET, "/api/mcp-marketplace/installs", None)
+            .await;
+        assert_eq!(st_before, StatusCode::OK);
+
+        for (label, tok) in [("mobile:standard", &std_tok), ("mobile:readonly", &ro_tok)] {
+            let (st_list, _) = fx
+                .req_with_token(
+                    Method::GET,
+                    "/api/mcp-marketplace/installs",
+                    Some(tok),
+                    None,
+                )
+                .await;
+            assert_eq!(st_list, StatusCode::OK, "{label} read installs");
+
+            let (st_prev, _) = fx
+                .req_with_token(
+                    Method::GET,
+                    "/api/mcp/preview?botId=c30-revoke-claude",
+                    Some(tok),
+                    None,
+                )
+                .await;
+            assert_eq!(st_prev, StatusCode::OK, "{label} preview");
+
+            let (st_post, post_err) = fx
+                .req_with_token(
+                    Method::POST,
+                    "/api/mcp-marketplace/install",
+                    Some(tok),
+                    Some(json!({
+                        "installId": "c30-denied-mobile",
+                        "catalogId": "custom",
+                        "name": "Denied Mobile Install",
+                        "publisher": "test",
+                        "trustTier": "community_pinned",
+                        "category": "dev_code",
+                        "transport": "stdio",
+                        "riskTier": "read_only",
+                        "pinnedVersion": "1.0.0",
+                        "enabled": true,
+                        "specWithoutSecrets": {
+                            "type": "stdio",
+                            "command": mcp_script.display().to_string(),
+                            "args": []
+                        },
+                        "targetProviders": ["claude"],
+                        "targetBotIds": ["c30-revoke-claude"]
+                    })),
+                )
+                .await;
+            assert_eq!(
+                st_post,
+                StatusCode::FORBIDDEN,
+                "{label} POST install must be 403: {post_err}"
+            );
+
+            let (st_patch, patch_err) = fx
+                .req_with_token(
+                    Method::PATCH,
+                    "/api/mcp-marketplace/installs/c30-write-claude",
+                    Some(tok),
+                    Some(json!({ "enabled": false })),
+                )
+                .await;
+            assert_eq!(
+                st_patch,
+                StatusCode::FORBIDDEN,
+                "{label} PATCH install must be 403: {patch_err}"
+            );
+
+            let (st_test_deny, test_err) = fx
+                .req_with_token(
+                    Method::POST,
+                    "/api/mcp-marketplace/installs/c30-write-claude/test",
+                    Some(tok),
+                    Some(json!({})),
+                )
+                .await;
+            assert_eq!(
+                st_test_deny,
+                StatusCode::FORBIDDEN,
+                "{label} POST test must be 403: {test_err}"
+            );
+
+            let (st_del, del_err) = fx
+                .req_with_token(
+                    Method::DELETE,
+                    "/api/mcp-marketplace/installs/c30-write-claude",
+                    Some(tok),
+                    None,
+                )
+                .await;
+            assert_eq!(
+                st_del,
+                StatusCode::FORBIDDEN,
+                "{label} DELETE install must be 403: {del_err}"
+            );
+        }
+
+        let (st_after, after_installs) = fx
+            .req(Method::GET, "/api/mcp-marketplace/installs", None)
+            .await;
+        assert_eq!(st_after, StatusCode::OK);
+        assert_eq!(
+            after_installs, before_installs,
+            "denied 403 mutations must persist zero changes"
+        );
+
+        fx.finish().await;
+    }
 }

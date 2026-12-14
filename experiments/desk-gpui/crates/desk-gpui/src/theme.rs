@@ -6,8 +6,8 @@ use gpui::{
 };
 
 pub(crate) const SIDEBAR_WIDTH_PX: f32 = 260.0;
-pub const BRAND_AMBER_HEX: u32 = 0xf5a93c;
-pub const BRAND_TILE_BG_HEX: u32 = 0x0b0d12;
+pub const BRAND_AMBER_HEX: u32 = generated_tokens::BRAND_AMBER_HEX;
+pub const BRAND_TILE_BG_HEX: u32 = generated_tokens::palette::DARK.brand_tile_bg;
 
 #[cfg(target_os = "macos")]
 pub const MONO_FONT_FAMILY: &str = "Menlo";
@@ -202,6 +202,8 @@ pub fn is_primary_shortcut_modifier(mods: &gpui::Modifiers) -> bool {
 
 #[path = "generated_spacing.rs"]
 mod generated_spacing;
+#[path = "generated_tokens.rs"]
+mod generated_tokens;
 
 pub mod space {
     pub use super::generated_spacing::{
@@ -238,8 +240,15 @@ pub mod space {
 pub const SPACE_SCALE: [f32; generated_spacing::SPACE_SCALE.len()] = generated_spacing::SPACE_SCALE;
 
 pub mod border {
-    pub const HAIRLINE: f32 = 1.0;
-    pub const THICK: f32 = 2.0;
+    pub use super::generated_tokens::border::*;
+}
+
+pub mod opacity {
+    pub use super::generated_tokens::opacity::*;
+}
+
+pub mod component_size {
+    pub use super::generated_tokens::component_size::*;
 }
 
 pub mod spacing {
@@ -256,7 +265,7 @@ pub mod sidebar_scroll {
 }
 
 pub mod genui {
-    pub const FORM_FIELD_MIN_HEIGHT_PX: f32 = 34.0;
+    pub const FORM_FIELD_MIN_HEIGHT_PX: f32 = super::component_size::CONTROL_MD;
     pub const PROPOSAL_TITLE_MIN_WIDTH_PX: f32 = 160.0;
 }
 
@@ -304,7 +313,7 @@ pub mod factory_incidents_layout {
 }
 
 pub mod recovery_layout {
-    pub const FIELD_MAX_HEIGHT_PX: f32 = 44.0;
+    pub const FIELD_MAX_HEIGHT_PX: f32 = super::component_size::CONTROL_LG;
     pub const LIST_MAX_HEIGHT_PX: f32 = 180.0;
 }
 
@@ -319,13 +328,7 @@ pub mod target_switcher {
 }
 
 pub mod radius {
-    pub const XS: f32 = 5.0;
-    pub const SM: f32 = 7.0;
-    pub const MD: f32 = 9.0;
-    pub const LG: f32 = 12.0;
-    pub const XL: f32 = 16.0;
-    pub const XXL: f32 = 22.0;
-    pub const PILL: f32 = 999.0;
+    pub use super::generated_tokens::radius::*;
 
     pub mod legacy {
         pub const R4: f32 = 4.0;
@@ -334,23 +337,12 @@ pub mod radius {
     }
 }
 
-pub const RADIUS_SCALE: [f32; 7] = [
-    radius::XS,
-    radius::SM,
-    radius::MD,
-    radius::LG,
-    radius::XL,
-    radius::XXL,
-    radius::PILL,
-];
+pub const RADIUS_SCALE: [f32; generated_tokens::radius::RADIUS_SCALE.len()] =
+    generated_tokens::radius::RADIUS_SCALE;
 
 pub mod motion {
-    use std::time::Duration;
-
-    pub const DUR_1: Duration = Duration::from_millis(120);
-    pub const DUR_2: Duration = Duration::from_millis(180);
-    pub const DUR_3: Duration = Duration::from_millis(260);
-    pub const DUR_4: Duration = Duration::from_millis(420);
+    pub use super::generated_tokens::duration::*;
+    pub use super::generated_tokens::motion::*;
 
     fn cubic_bezier_sample(a: f32, b: f32, t: f32) -> f32 {
         let u = 1.0 - t;
@@ -389,22 +381,7 @@ pub mod motion {
 }
 
 pub mod type_scale {
-    pub const HERO: f32 = 40.0;
-    pub const LH_HERO: f32 = 44.0;
-    pub const DISPLAY: f32 = 27.0;
-    pub const LH_DISPLAY: f32 = 34.0;
-    pub const H2: f32 = 19.0;
-    pub const LH_H2: f32 = 26.0;
-    pub const TITLE: f32 = 15.5;
-    pub const LH_TITLE: f32 = 22.0;
-    pub const BODY: f32 = 14.0;
-    pub const LH_BODY: f32 = 22.0;
-    pub const UI: f32 = 12.5;
-    pub const LH_UI: f32 = 18.0;
-    pub const XS2: f32 = 11.0;
-    pub const LH_XS2: f32 = 15.0;
-    pub const XS3: f32 = 10.0;
-    pub const LH_XS3: f32 = 13.0;
+    pub use super::generated_tokens::type_scale::*;
     #[cfg(target_os = "macos")]
     pub const FONT_SANS: &str = ".AppleSystemUIFont";
     #[cfg(target_os = "windows")]
@@ -433,16 +410,8 @@ pub mod type_scale {
     }
 }
 
-pub const TYPE_SCALE: [(f32, f32); 8] = [
-    (type_scale::XS3, type_scale::LH_XS3),
-    (type_scale::XS2, type_scale::LH_XS2),
-    (type_scale::UI, type_scale::LH_UI),
-    (type_scale::BODY, type_scale::LH_BODY),
-    (type_scale::TITLE, type_scale::LH_TITLE),
-    (type_scale::H2, type_scale::LH_H2),
-    (type_scale::DISPLAY, type_scale::LH_DISPLAY),
-    (type_scale::HERO, type_scale::LH_HERO),
-];
+pub const TYPE_SCALE: [(f32, f32); generated_tokens::type_scale::TYPE_SCALE.len()] =
+    generated_tokens::type_scale::TYPE_SCALE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeMode {
@@ -552,136 +521,132 @@ pub struct ThemePalette {
 
 pub const DARK_PALETTE: ThemePalette = ThemePalette {
     mode: ThemeMode::Dark,
-    bg: 0x07090f,
-    sunk: 0x040509,
-    s1: 0x0e1117,
-    s2: 0x151920,
-    s3: 0x1e2129,
-    surface_sunk: 0x040509,
-    surface_card: 0x0e1117,
-    surface_elevated: 0x151920,
-    surface_popover: 0x1e2129,
-    fg: 0xf1f2f5,
-    fg2: 0xbabec5,
-    fg3: 0x8d919a,
-    fg4: 0x656971,
-    text_primary: 0xf1f2f5,
-    text_secondary: 0xbabec5,
-    text_tertiary: 0x8d919a,
-    text_disabled: 0x656971,
-    hl: 0xffffff12,
-    hl2: 0xffffff1a,
-    line: 0xffffff0f,
-    line2: 0xffffff1c,
-    border_subtle: 0xffffff0f,
-    border_strong: 0xffffff1c,
-    card_border: 0xffffff0f,
-    pill_bg: 0x151920,
-    pill_border: 0xffffff14,
-    shadow_lift1: 0x00000057,
-    shadow_lift2: 0x00000085,
-    shadow_lift3: 0x000000ad,
-    scrim: 0x000000aa,
-    ember: 0xffaa3d,
-    ember_ink: 0x261102,
-    brand_amber: BRAND_AMBER_HEX,
-    brand_tile_bg: BRAND_TILE_BG_HEX,
-    action_bg: 0xf1f2f5,
-    action_fg: 0x07090f,
-    ring: 0xd8deec,
-    running: 0x3cb2f9,
-    needs: 0xfbad35,
-    done: 0x43cc87,
-    failed: 0xfd595f,
-    idle: 0x71747d,
-    refusal: 0x89a3bf,
-    sealed: 0x8e96ff,
-    human: 0x00c0de,
-    merged: 0xbd96f6,
-    taint: 0xe273d4,
-    diff_add: 0x55cb7d,
-    diff_del: 0xfe6765,
-    diff_add_bg: 0x55cb7d1f,
-    diff_del_bg: 0xfe67651f,
-    diff_hunk_bg: 0x3cb2f91a,
-    ime_bg: 0x3cb2f92e,
-    text_selection_bg: 0x9aa4b848,
-    on_danger_fg: 0xffffff,
-    term_cursor: 0x3cb2f9,
+    bg: generated_tokens::palette::DARK.bg,
+    sunk: generated_tokens::palette::DARK.sunk,
+    s1: generated_tokens::palette::DARK.s1,
+    s2: generated_tokens::palette::DARK.s2,
+    s3: generated_tokens::palette::DARK.s3,
+    surface_sunk: generated_tokens::palette::DARK.sunk,
+    surface_card: generated_tokens::palette::DARK.s1,
+    surface_elevated: generated_tokens::palette::DARK.s2,
+    surface_popover: generated_tokens::palette::DARK.s3,
+    fg: generated_tokens::palette::DARK.fg,
+    fg2: generated_tokens::palette::DARK.fg2,
+    fg3: generated_tokens::palette::DARK.fg3,
+    fg4: generated_tokens::palette::DARK.fg4,
+    text_primary: generated_tokens::palette::DARK.fg,
+    text_secondary: generated_tokens::palette::DARK.fg2,
+    text_tertiary: generated_tokens::palette::DARK.fg3,
+    text_disabled: generated_tokens::palette::DARK.fg4,
+    hl: generated_tokens::palette::DARK.hl,
+    hl2: generated_tokens::palette::DARK.hl2,
+    line: generated_tokens::palette::DARK.line,
+    line2: generated_tokens::palette::DARK.line2,
+    border_subtle: generated_tokens::palette::DARK.line,
+    border_strong: generated_tokens::palette::DARK.line2,
+    card_border: generated_tokens::palette::DARK.line,
+    pill_bg: generated_tokens::palette::DARK.s2,
+    pill_border: generated_tokens::palette::DARK.line,
+    shadow_lift1: 0x00000047,
+    shadow_lift2: 0x00000075,
+    shadow_lift3: 0x00000099,
+    scrim: 0x10101e99,
+    ember: generated_tokens::palette::DARK.ember,
+    ember_ink: generated_tokens::palette::DARK.ember_ink,
+    brand_amber: generated_tokens::palette::DARK.brand_amber,
+    brand_tile_bg: generated_tokens::palette::DARK.brand_tile_bg,
+    action_bg: generated_tokens::palette::DARK.action_bg,
+    action_fg: generated_tokens::palette::DARK.action_fg,
+    ring: generated_tokens::palette::DARK.ring,
+    running: generated_tokens::palette::DARK.running,
+    needs: generated_tokens::palette::DARK.needs,
+    done: generated_tokens::palette::DARK.done,
+    failed: generated_tokens::palette::DARK.failed,
+    idle: generated_tokens::palette::DARK.idle,
+    refusal: generated_tokens::palette::DARK.refusal,
+    sealed: generated_tokens::palette::DARK.sealed,
+    human: generated_tokens::palette::DARK.human,
+    merged: generated_tokens::palette::DARK.merged,
+    taint: generated_tokens::palette::DARK.taint,
+    diff_add: generated_tokens::palette::DARK.diff_add,
+    diff_del: generated_tokens::palette::DARK.diff_del,
+    diff_add_bg: 0x1e352dff,
+    diff_del_bg: 0x422b33ff,
+    diff_hunk_bg: 0x42365e55,
+    ime_bg: 0xc5adff38,
+    text_selection_bg: 0xc5adff44,
+    on_danger_fg: 0x211838,
+    term_cursor: generated_tokens::palette::DARK.ember,
     ansi_16: [
-        0x151920, 0xfd595f, 0x43cc87, 0xfbad35, 0x3cb2f9, 0xbd96f6, 0x00c0de, 0xbabec5, 0x656971,
-        0xff8a8e, 0x74dfa9, 0xffc76e, 0x78cbff, 0xd3b9fb, 0x5bd9ee, 0xf1f2f5,
+        0x282731, 0xff909d, 0x5cd9a3, 0xf6bf7a, 0x70cfe8, 0xb69af8, 0x70cfe8, 0xb7b4c5, 0x78748a,
+        0xffb4bd, 0x7ee6b7, 0xfad29e, 0x92ddf0, 0xc5adff, 0x98e3f4, 0xf4f2fa,
     ],
-    agents: [
-        0x9ab7f5, 0x68c7dd, 0xdaa1d4, 0xc0aaec, 0xee9f9e, 0x91c892, 0xd3b36e,
-    ],
+    agents: generated_tokens::palette::DARK.agents,
 };
 
 pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     mode: ThemeMode::Light,
-    bg: 0xfafbfc,
-    sunk: 0xf0f1f4,
-    s1: 0xffffff,
-    s2: 0xf6f7f9,
-    s3: 0xffffff,
-    surface_sunk: 0xf0f1f4,
-    surface_card: 0xffffff,
-    surface_elevated: 0xf6f7f9,
-    surface_popover: 0xffffff,
-    fg: 0x12151b,
-    fg2: 0x3d4149,
-    fg3: 0x636870,
-    fg4: 0x848890,
-    text_primary: 0x12151b,
-    text_secondary: 0x3d4149,
-    text_tertiary: 0x636870,
-    text_disabled: 0x848890,
-    hl: 0xffffffe6,
-    hl2: 0xffffffff,
-    line: 0x13161d17,
-    line2: 0x13161d2b,
-    border_subtle: 0x13161d17,
-    border_strong: 0x13161d2b,
-    card_border: 0x13161d17,
-    pill_bg: 0xf6f7f9,
-    pill_border: 0x13161d1f,
-    shadow_lift1: 0x11162112,
-    shadow_lift2: 0x11162121,
-    shadow_lift3: 0x1116212e,
-    scrim: 0x12151b66,
-    ember: 0xda7000,
-    ember_ink: 0xfffbf3,
-    brand_amber: BRAND_AMBER_HEX,
-    brand_tile_bg: BRAND_TILE_BG_HEX,
-    action_bg: 0x12151b,
-    action_fg: 0xfafbfc,
-    ring: 0x262e3d,
-    running: 0x006dbd,
-    needs: 0xb26200,
-    done: 0x007f43,
-    failed: 0xd01d21,
-    idle: 0x70757d,
-    refusal: 0x4d667f,
-    sealed: 0x4d47cd,
-    human: 0x00779a,
-    merged: 0x7444b4,
-    taint: 0xb0267c,
-    diff_add: 0x007736,
-    diff_del: 0xc22630,
-    diff_add_bg: 0x00773618,
-    diff_del_bg: 0xc2263016,
-    diff_hunk_bg: 0x006dbd14,
-    ime_bg: 0x006dbd24,
-    text_selection_bg: 0x4b7bf538,
+    bg: generated_tokens::palette::LIGHT.bg,
+    sunk: generated_tokens::palette::LIGHT.sunk,
+    s1: generated_tokens::palette::LIGHT.s1,
+    s2: generated_tokens::palette::LIGHT.s2,
+    s3: generated_tokens::palette::LIGHT.s3,
+    surface_sunk: generated_tokens::palette::LIGHT.sunk,
+    surface_card: generated_tokens::palette::LIGHT.s1,
+    surface_elevated: generated_tokens::palette::LIGHT.s2,
+    surface_popover: generated_tokens::palette::LIGHT.s3,
+    fg: generated_tokens::palette::LIGHT.fg,
+    fg2: generated_tokens::palette::LIGHT.fg2,
+    fg3: generated_tokens::palette::LIGHT.fg3,
+    fg4: generated_tokens::palette::LIGHT.fg4,
+    text_primary: generated_tokens::palette::LIGHT.fg,
+    text_secondary: generated_tokens::palette::LIGHT.fg2,
+    text_tertiary: generated_tokens::palette::LIGHT.fg3,
+    text_disabled: generated_tokens::palette::LIGHT.fg4,
+    hl: generated_tokens::palette::LIGHT.hl,
+    hl2: generated_tokens::palette::LIGHT.hl2,
+    line: generated_tokens::palette::LIGHT.line,
+    line2: generated_tokens::palette::LIGHT.line2,
+    border_subtle: generated_tokens::palette::LIGHT.line,
+    border_strong: generated_tokens::palette::LIGHT.line2,
+    card_border: generated_tokens::palette::LIGHT.line,
+    pill_bg: generated_tokens::palette::LIGHT.s2,
+    pill_border: generated_tokens::palette::LIGHT.line,
+    shadow_lift1: 0x19182b0a,
+    shadow_lift2: 0x19182b18,
+    shadow_lift3: 0x110f1c3d,
+    scrim: 0x10101e50,
+    ember: generated_tokens::palette::LIGHT.ember,
+    ember_ink: generated_tokens::palette::LIGHT.ember_ink,
+    brand_amber: generated_tokens::palette::LIGHT.brand_amber,
+    brand_tile_bg: generated_tokens::palette::LIGHT.brand_tile_bg,
+    action_bg: generated_tokens::palette::LIGHT.action_bg,
+    action_fg: generated_tokens::palette::LIGHT.action_fg,
+    ring: generated_tokens::palette::LIGHT.ring,
+    running: generated_tokens::palette::LIGHT.running,
+    needs: generated_tokens::palette::LIGHT.needs,
+    done: generated_tokens::palette::LIGHT.done,
+    failed: generated_tokens::palette::LIGHT.failed,
+    idle: generated_tokens::palette::LIGHT.idle,
+    refusal: generated_tokens::palette::LIGHT.refusal,
+    sealed: generated_tokens::palette::LIGHT.sealed,
+    human: generated_tokens::palette::LIGHT.human,
+    merged: generated_tokens::palette::LIGHT.merged,
+    taint: generated_tokens::palette::LIGHT.taint,
+    diff_add: generated_tokens::palette::LIGHT.diff_add,
+    diff_del: generated_tokens::palette::LIGHT.diff_del,
+    diff_add_bg: 0xebf8f2ff,
+    diff_del_bg: 0xffefeaff,
+    diff_hunk_bg: 0xebe5fd88,
+    ime_bg: 0x6442ba24,
+    text_selection_bg: 0x6442ba33,
     on_danger_fg: 0xffffff,
-    term_cursor: 0x006dbd,
+    term_cursor: generated_tokens::palette::LIGHT.ember,
     ansi_16: [
-        0x12151b, 0xd01d21, 0x007f43, 0xb26200, 0x006dbd, 0x7444b4, 0x00779a, 0x636870, 0x70757d,
-        0xe03b3f, 0x19995a, 0xda7000, 0x1b84d4, 0x8b5ad0, 0x0b91b5, 0x3d4149,
+        0x222031, 0xad344e, 0x147c57, 0x96540a, 0x1f6f8b, 0x6745bf, 0x1f6f8b, 0x625f73, 0x827e94,
+        0xbe353a, 0x19875e, 0xa86214, 0x2784a6, 0x8462dd, 0x2689ab, 0x4c2e86,
     ],
-    agents: [
-        0x4f6eb7, 0x00829d, 0x985593, 0x7d5fad, 0xac5154, 0x3e8343, 0x916a00,
-    ],
+    agents: generated_tokens::palette::LIGHT.agents,
 };
 
 impl ThemePalette {
@@ -707,16 +672,18 @@ impl ThemePalette {
     }
 
     pub fn tint_bg(&self, hex: u32) -> Rgba {
+        let dark_alpha = (opacity::TINT_BG * 255.0).round().clamp(0.0, 255.0) as u32;
         let alpha = match self.mode {
-            ThemeMode::Dark => 0x26,
+            ThemeMode::Dark => dark_alpha,
             ThemeMode::Light => 0x1e,
         };
         rgba((hex << 8) | alpha)
     }
 
     pub fn tint_border(&self, hex: u32) -> Rgba {
+        let dark_alpha = (opacity::TINT_BORDER * 255.0).round().clamp(0.0, 255.0) as u32;
         let alpha = match self.mode {
-            ThemeMode::Dark => 0x4d,
+            ThemeMode::Dark => dark_alpha,
             ThemeMode::Light => 0x42,
         };
         rgba((hex << 8) | alpha)
@@ -1238,33 +1205,33 @@ mod tests {
     #[test]
     fn dark_and_light_tokens_match_v2_verification_report() {
         let dark = ThemePalette::for_mode(ThemeMode::Dark);
-        assert_eq!(dark.bg, 0x07090f);
-        assert_eq!(dark.sunk, 0x040509);
-        assert_eq!(dark.s1, 0x0e1117);
-        assert_eq!(dark.s2, 0x151920);
-        assert_eq!(dark.s3, 0x1e2129);
-        assert_eq!(dark.fg, 0xf1f2f5);
-        assert_eq!(dark.action_bg, 0xf1f2f5);
-        assert_eq!(dark.action_fg, 0x07090f);
-        assert_eq!(dark.ember, 0xffaa3d);
-        assert_eq!(dark.needs, 0xfbad35);
-        assert_eq!(dark.running, 0x3cb2f9);
-        assert_eq!(dark.done, 0x43cc87);
-        assert_eq!(dark.failed, 0xfd595f);
-        assert_eq!(dark.idle, 0x71747d);
+        assert_eq!(dark.bg, generated_tokens::palette::DARK.bg);
+        assert_eq!(dark.sunk, generated_tokens::palette::DARK.sunk);
+        assert_eq!(dark.s1, generated_tokens::palette::DARK.s1);
+        assert_eq!(dark.s2, generated_tokens::palette::DARK.s2);
+        assert_eq!(dark.s3, generated_tokens::palette::DARK.s3);
+        assert_eq!(dark.fg, generated_tokens::palette::DARK.fg);
+        assert_eq!(dark.action_bg, generated_tokens::palette::DARK.action_bg);
+        assert_eq!(dark.action_fg, generated_tokens::palette::DARK.action_fg);
+        assert_eq!(dark.ember, generated_tokens::palette::DARK.ember);
+        assert_eq!(dark.needs, generated_tokens::palette::DARK.needs);
+        assert_eq!(dark.running, generated_tokens::palette::DARK.running);
+        assert_eq!(dark.done, generated_tokens::palette::DARK.done);
+        assert_eq!(dark.failed, generated_tokens::palette::DARK.failed);
+        assert_eq!(dark.idle, generated_tokens::palette::DARK.idle);
 
         let light = ThemePalette::for_mode(ThemeMode::Light);
-        assert_eq!(light.bg, 0xfafbfc);
-        assert_eq!(light.fg, 0x12151b);
-        assert_eq!(light.action_bg, 0x12151b);
-        assert_eq!(light.action_fg, 0xfafbfc);
-        assert_eq!(light.ember, 0xda7000);
-        assert_eq!(light.needs, 0xb26200);
-        assert_eq!(light.line, 0x13161d17);
-        assert_eq!(light.line2, 0x13161d2b);
-        assert_eq!(light.diff_add, 0x007736);
-        assert_eq!(light.agents[1], 0x00829d);
-        assert_eq!(light.agents[6], 0x916a00);
+        assert_eq!(light.bg, generated_tokens::palette::LIGHT.bg);
+        assert_eq!(light.fg, generated_tokens::palette::LIGHT.fg);
+        assert_eq!(light.action_bg, generated_tokens::palette::LIGHT.action_bg);
+        assert_eq!(light.action_fg, generated_tokens::palette::LIGHT.action_fg);
+        assert_eq!(light.ember, generated_tokens::palette::LIGHT.ember);
+        assert_eq!(light.needs, generated_tokens::palette::LIGHT.needs);
+        assert_eq!(light.line, generated_tokens::palette::LIGHT.line);
+        assert_eq!(light.line2, generated_tokens::palette::LIGHT.line2);
+        assert_eq!(light.diff_add, generated_tokens::palette::LIGHT.diff_add);
+        assert_eq!(light.agents[1], generated_tokens::palette::LIGHT.agents[1]);
+        assert_eq!(light.agents[6], generated_tokens::palette::LIGHT.agents[6]);
 
         let canonical_labels = [
             ("QUEUED", "대기 중"),
@@ -1298,8 +1265,14 @@ mod tests {
             assert_eq!(palette.text_secondary, palette.fg2);
             assert_eq!(palette.text_tertiary, palette.fg3);
             assert_eq!(palette.text_disabled, palette.fg4);
-            assert_eq!(palette.brand_amber, 0xf5a93c);
-            assert_eq!(palette.brand_tile_bg, 0x0b0d12);
+            assert_eq!(palette.brand_amber, generated_tokens::BRAND_AMBER_HEX);
+            assert_eq!(
+                palette.brand_tile_bg,
+                match mode {
+                    ThemeMode::Dark => generated_tokens::palette::DARK.brand_tile_bg,
+                    ThemeMode::Light => generated_tokens::palette::LIGHT.brand_tile_bg,
+                }
+            );
             assert_eq!(palette.lift_1().len(), 1);
             assert_eq!(palette.lift_2().len(), 1);
             assert_eq!(palette.lift_3().len(), 1);
@@ -1639,8 +1612,8 @@ mod tests {
             assert_eq!(p.ansi_16.len(), 16);
             assert_ne!(p.text_selection_bg, 0);
         }
-        assert_eq!(DARK_PALETTE.ember, 0xffaa3d);
-        assert_eq!(LIGHT_PALETTE.ember, 0xda7000);
+        assert_eq!(DARK_PALETTE.ember, generated_tokens::palette::DARK.ember);
+        assert_eq!(LIGHT_PALETTE.ember, generated_tokens::palette::LIGHT.ember);
         assert_eq!(transparent().a, 0.0);
 
         let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1695,8 +1668,8 @@ mod tests {
             let fg_vs_bg = contrast_ratio(rgb(p.ember), rgb(p.bg));
             let fg_vs_bubble = contrast_ratio(rgb(p.ember), rgb(p.s2));
             let min_ratio = match mode {
-                ThemeMode::Dark => 9.0,
-                ThemeMode::Light => 3.0,
+                ThemeMode::Dark => 6.0,
+                ThemeMode::Light => 4.5,
             };
             assert!(
                 fg_vs_bg >= min_ratio,

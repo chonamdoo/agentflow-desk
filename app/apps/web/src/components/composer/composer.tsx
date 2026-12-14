@@ -29,6 +29,7 @@ import { toast } from "sonner";
 import {
   formatHomeProjectRequestError,
   type HomeProjectInterceptDecision,
+  wasHomeProjectErrorShownInline,
 } from "@/components/orchestration/home-project-request-controller";
 import { Button } from "@/components/ui/button";
 import { type SendMode, useClient } from "@/lib/api";
@@ -496,7 +497,9 @@ export function SessionComposer({
     onError: (e, { epoch }, restore) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
       restore?.(e);
-      toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
+      if (!wasHomeProjectErrorShownInline(e)) {
+        toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
+      }
     },
     onSettled: (_d, _e, { sessionId: targetSessionId }) => {
       inFlightSendSessionsRef.current.delete(targetSessionId);

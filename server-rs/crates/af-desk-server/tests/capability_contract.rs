@@ -82,6 +82,9 @@ const EXPECTED_IDS: &[&str] = &[
     "sessions.conversation_quote",
     "sessions.approved_recall",
     "sessions.starter_issues",
+    "projects.materials",
+    "sessions.material_ref_guard",
+    "bots.result_checklists",
     "lsp.manager",
     "lsp.bridge",
 ];
@@ -151,6 +154,27 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "GET",
         "/api/projects/p-1/starter-issues/1",
         "sessions.starter_issues",
+    ),
+    ("GET", "/api/projects/p-1/materials", "projects.materials"),
+    (
+        "GET",
+        "/api/projects/p-1/materials/m1_ZG9jcy9kcmFmdC5tZA",
+        "projects.materials",
+    ),
+    (
+        "POST",
+        "/api/orchestration/home/project-request",
+        "sessions.material_ref_guard",
+    ),
+    (
+        "GET",
+        "/api/bots/b-1/result-checklists/blk-1",
+        "bots.result_checklists",
+    ),
+    (
+        "PATCH",
+        "/api/bots/b-1/result-checklists/blk-1/items/item-1",
+        "bots.result_checklists",
     ),
     (
         "POST",
@@ -501,6 +525,7 @@ fn methods_for(verb: Verb) -> &'static [&'static str] {
         Verb::Get => &["GET", "HEAD"],
         Verb::Post => &["POST"],
         Verb::GetPost => &["GET", "HEAD", "POST"],
+        Verb::GetPatch => &["GET", "HEAD", "PATCH"],
         Verb::Any => &["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
     }
 }

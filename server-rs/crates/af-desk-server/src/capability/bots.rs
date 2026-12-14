@@ -81,4 +81,9 @@ pub(super) const ROWS: &[Row] = &[
         routes: &[],
         state: disabled,
     },
+    Row {
+        capability: Capability::BotsResultChecklists,
+        routes: &[route(Verb::GetPatch, "/api/bots/*/result-checklists/**")],
+        state: available,
+    },
 ];
