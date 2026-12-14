@@ -1,5 +1,6 @@
+import type { Snapshot } from "@codeden/contracts";
 import { File as FileView } from "@pierre/diffs/react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronRight,
   File,
@@ -8,11 +9,14 @@ import {
   FolderGit2,
   FolderOpen,
   GitBranch,
+  Paperclip,
   Search,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
+import { filesToAttachments } from "@/components/composer/attachments";
 import { Markdown } from "@/components/thread/markdown";
 import { Badge, Button, Card, Chip, FilterChip } from "@/components/ui/design-system";
 import { Input } from "@/components/ui/input";
@@ -20,9 +24,10 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import type { FileNode } from "@/lib/api/types";
 import { buildFileTree } from "@/lib/file-tree";
-import { useProject, useSession } from "@/lib/queries";
+import { snapshotKey, useProject, useProjectArchived, useSession } from "@/lib/queries";
 import { isNotGitRepo } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
+import { getDraft, useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
 import { useResolvedTheme } from "@/stores/theme";
 
@@ -215,14 +220,43 @@ function TreeNode({
   );
 }
 
+function matchingLines(content: string, query: string) {
+  const lines: { number: number; excerpt: string }[] = [];
+  if (!query) return lines;
+  let number = 1;
+  let start = 0;
+  const literal = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
+  while (start < content.length) {
+    literal.lastIndex = start;
+    const match = literal.exec(content);
+    if (!match) break;
+    const index = match.index;
+    for (let cursor = start; cursor < index; cursor++) {
+      if (content[cursor] === "\n") number++;
+    }
+    const end = content.indexOf("\n", index);
+    const left = Math.max(content.lastIndexOf("\n", index) + 1, index - 24);
+    const right = Math.min(end < 0 ? content.length : end, index + query.length + 40);
+    lines.push({ number, excerpt: content.slice(left, right) });
+    if (end === -1 || lines.length > 10) break;
+    start = end + 1;
+    number++;
+  }
+  return lines;
+}
+
 export function FilesPanel({ sessionId }: { sessionId: string }) {
   const client = useClient();
   const theme = useResolvedTheme();
   const session = useSession(sessionId);
   const project = useProject(session?.projectId);
+  const queryClient = useQueryClient();
+  const archived = useProjectArchived(session?.projectId);
+  const canAttach = session?.role === "agent" && !archived;
   const [selected, setSelected] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [changedOnly, setChangedOnly] = useState(false);
+  const [attaching, setAttaching] = useState(false);
   const [followChanges, setFollowChanges] = useState(true);
   const [mdMode, setMdMode] = useState<"preview" | "code">("preview");
 
@@ -240,16 +274,25 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
 
   const prevSessionRef = useRef(sessionId);
   const seenChangedRef = useRef<Set<string> | null>(null);
+  const attachAttemptRef = useRef(0);
+  const activeAttachTargetRef = useRef({ sessionId, selected });
+  activeAttachTargetRef.current.sessionId = sessionId;
+  activeAttachTargetRef.current.selected = selected;
 
   useEffect(() => {
     if (prevSessionRef.current !== sessionId) {
       prevSessionRef.current = sessionId;
       seenChangedRef.current = null;
+      attachAttemptRef.current += 1;
       setSelected(null);
       setSearchQuery("");
       setChangedOnly(false);
+      setAttaching(false);
       setMdMode("preview");
     }
+    return () => {
+      attachAttemptRef.current += 1;
+    };
   }, [sessionId]);
 
   useEffect(() => {
@@ -297,6 +340,71 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     enabled: Boolean(selected),
     retry: false,
   });
+
+  const preview =
+    !file.error && file.data?.path === selected && !file.data.binary ? file.data : null;
+  const needle = searchQuery.trim();
+  const matches = useMemo(
+    () => (preview && needle ? matchingLines(preview.content, needle) : null),
+    [preview, needle],
+  );
+  const attachPreview = async () => {
+    if (!canAttach || !preview || attaching || preview.truncated) return;
+    const targetSessionId = sessionId;
+    const targetPath = preview.path;
+    const { name } = splitFilePath(targetPath);
+    const source = new window.File([preview.content], name);
+    if (source.size !== preview.sizeBytes || preview.content.includes("\uFFFD")) {
+      toast.error("원본 텍스트를 확인할 수 없어 첨부하지 않았습니다.");
+      return;
+    }
+    const existing = getDraft(useComposerStore.getState(), targetSessionId).attachments;
+    const attemptId = ++attachAttemptRef.current;
+    setAttaching(true);
+    try {
+      const { attachments, errors } = await filesToAttachments([source], existing);
+      if (
+        attachAttemptRef.current !== attemptId ||
+        activeAttachTargetRef.current.sessionId !== targetSessionId ||
+        activeAttachTargetRef.current.selected !== targetPath
+      ) {
+        return;
+      }
+      if (errors.length) {
+        toast.error(errors[0]);
+        return;
+      }
+      const snapshot = queryClient.getQueryData<Snapshot>(snapshotKey);
+      if (session.projectId && !snapshot?.projects.some((item) => item.id === session.projectId)) {
+        return;
+      }
+      const store = useComposerStore.getState();
+      if (getDraft(store, targetSessionId).attachments !== existing) {
+        toast.error("첨부 목록이 바뀌었습니다. 다시 시도해 주세요.");
+        return;
+      }
+      const nextAttachments = attachments.map((item) =>
+        item.type === "file" ? { ...item, path: targetPath } : item,
+      );
+      const firstAttachment = nextAttachments[0];
+      if (
+        firstAttachment &&
+        existing.some((item) =>
+          item.type === "file" && firstAttachment.type === "file"
+            ? item.path === firstAttachment.path && item.data === firstAttachment.data
+            : item.name === firstAttachment.name && item.data === firstAttachment.data,
+        )
+      ) {
+        toast.info("같은 파일이 이미 첨부되어 있습니다.");
+        return;
+      }
+      store.addAttachments(targetSessionId, nextAttachments);
+    } finally {
+      if (attachAttemptRef.current === attemptId) {
+        setAttaching(false);
+      }
+    }
+  };
 
   const selectFile = (path: string) => {
     setSelected(path);
@@ -347,8 +455,9 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
           <Input
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="파일 찾기"
+            placeholder={preview ? "이름 · 열린 파일 내용" : "파일 찾기"}
             aria-label="파일 찾기"
+            title="파일 이름과 열린 파일의 표시된 내용에서 찾기"
             className="h-7 bg-[var(--sunk,var(--muted))] pr-6 pl-7 text-xs"
           />
           {searchQuery && (
@@ -451,7 +560,11 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
           </div>
         ) : filteredTree.length === 0 ? (
           <div className="px-2 py-4 text-center text-2xs text-[var(--fg3,var(--muted-foreground))]">
-            {changedOnly ? "변경된 파일이 없습니다" : "일치하는 파일이 없습니다"}
+            {needle
+              ? "일치하는 파일 이름이 없습니다"
+              : changedOnly
+                ? "변경된 파일이 없습니다"
+                : "작업 공간에 파일이 없습니다"}
           </div>
         ) : (
           <div data-testid="files-tree">
@@ -480,6 +593,20 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
             >
               {selected}
             </span>
+            {canAttach && preview && !preview.truncated && preview.sizeBytes > 0 && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className="shrink-0"
+                disabled={attaching}
+                onClick={attachPreview}
+                aria-label={`${selected} 첨부`}
+              >
+                <Paperclip className="size-3.5" />
+                첨부
+              </Button>
+            )}
             {isMarkdownPath(selected) && (
               <fieldset
                 aria-label="마크다운 보기 전환"
@@ -517,6 +644,25 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
         )}
 
         <div className="min-h-0 flex-1 overflow-auto pb-8 scroll-pb-8 scroll-thin">
+          {matches && (
+            <div
+              data-testid="files-content-matches"
+              className="border-b border-[var(--line,var(--border))] px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--fg,var(--foreground))]"
+            >
+              <div role="status" className="text-[var(--fg3,var(--muted-foreground))]">
+                {preview?.truncated ? "열린 파일 미리보기" : "열린 파일 내용"} ·{" "}
+                {matches.length > 10 ? "처음 10줄 표시" : `${matches.length}줄 일치`}
+              </div>
+              {matches.slice(0, 10).map(({ number, excerpt }) => (
+                <div key={number} className="mt-[var(--s1u)] break-all font-mono">
+                  <span className="mr-[var(--s2u)] text-[var(--fg3,var(--muted-foreground))]">
+                    {number}행
+                  </span>
+                  {excerpt}
+                </div>
+              ))}
+            </div>
+          )}
           {!selected ? (
             <EmptyState icon={<Files />} title="파일을 선택하세요" className="h-full">
               작업 폴더의 파일을 탐색하거나 검색하세요.
