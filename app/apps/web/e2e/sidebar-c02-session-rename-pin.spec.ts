@@ -1,6 +1,6 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Locator, type Page, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
 async function assertUnlocked(page: Page) {
@@ -13,14 +13,38 @@ async function assertUnlocked(page: Page) {
   expect(txt).not.toContain("AgentFlow is locked");
 }
 
+async function activateControl(locator: Locator, isTouch: boolean) {
+  await expect(locator).toBeVisible({ timeout: 10_000 });
+  if (isTouch) {
+    await locator.tap();
+  } else {
+    await locator.click();
+  }
+}
+
+async function waitAnimationsSettled(page: Page) {
+  await page.evaluate(async () => {
+    await Promise.all(
+      document
+        .getAnimations()
+        .filter((a) => a.playState === "running")
+        .map((a) => a.finished.catch(() => undefined)),
+    );
+  });
+}
+
 async function openMobileDrawerIfNeeded(page: Page, isTouch: boolean) {
   if (!isTouch) return;
   const sidebarFilter = page.getByTestId("sidebar-filter-input");
-  if (await sidebarFilter.isVisible().catch(() => false)) return;
+  if (await sidebarFilter.isVisible().catch(() => false)) {
+    await waitAnimationsSettled(page);
+    if (await sidebarFilter.isVisible().catch(() => false)) return;
+  }
   const openBtn = page.getByTestId("mobile-nav-button");
   await expect(openBtn).toBeVisible({ timeout: 10_000 });
   await openBtn.tap();
   await expect(sidebarFilter).toBeVisible({ timeout: 10_000 });
+  await waitAnimationsSettled(page);
 }
 
 async function switchProductTheme(
@@ -34,10 +58,11 @@ async function switchProductTheme(
   const isDark = await page.evaluate(() => document.documentElement.classList.contains("dark"));
   if ((target === "dark" && !isDark) || (target === "light" && isDark)) {
     const toggleBtn = page
+      .getByTestId("app-sidebar")
       .getByRole("button", { name: /^(라이트 테마|다크 테마|Light theme|Dark theme)$/i })
       .first();
-    await expect(toggleBtn).toBeVisible({ timeout: 10_000 });
-    await toggleBtn.click();
+    await toggleBtn.scrollIntoViewIfNeeded();
+    await activateControl(toggleBtn, isTouch);
   }
   await expect
     .poll(() => page.evaluate(() => document.documentElement.classList.contains("dark")), {
@@ -57,10 +82,10 @@ async function switchProductTheme(
     .toBe(target);
 }
 
-test("C02 (#861): 6-cell wide/touch x 3 providers real UI session title rename, project pin (projects.pinned), search, archive, page 2 & tab return, restore & reconnect", async ({
+test("C02 (#861): 6-cell wide(fine)/touch(coarse) x 3 providers real UI rename, project pin, search, archive page2 & tab return, restore, reload & live offline reconnect", async ({
   browser,
 }) => {
-  test.setTimeout(180_000);
+  test.setTimeout(210_000);
   const server = await startE2eServer({ useAfStub: true });
   const evidDir = process.env.AF_EVIDENCE_DIR ?? "";
 
@@ -130,24 +155,32 @@ test("C02 (#861): 6-cell wide/touch x 3 providers real UI session title rename, 
     }
 
     const providers = ["claude", "codex", "agy"] as const;
-    const authCtx = await browser.newContext({
+
+    const wideCtx = await browser.newContext({
       viewport: { width: 1280, height: 800 },
-      hasTouch: true,
+      hasTouch: false,
     });
-    const basePage = await authCtx.newPage();
-    await basePage.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
-    await basePage.waitForURL((u) => !u.pathname.startsWith("/auth/callback"), { timeout: 15_000 });
-    await assertUnlocked(basePage);
+    const authPage = await wideCtx.newPage();
+    await authPage.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
+    await authPage.waitForURL((u) => !u.pathname.startsWith("/auth/callback"), { timeout: 15_000 });
+    await assertUnlocked(authPage);
+    const storageState = await wideCtx.storageState();
+    await authPage.close();
+
+    const touchCtx = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      storageState,
+    });
 
     const cellResults: Record<string, unknown>[] = [];
 
     for (const surface of [
-      { id: "web-wide", width: 1280, height: 800, isTouch: false },
-      { id: "web-touch", width: 390, height: 844, isTouch: true },
+      { id: "web-wide", ctx: wideCtx, isTouch: false },
+      { id: "web-touch", ctx: touchCtx, isTouch: true },
     ] as const) {
-      const page = await authCtx.newPage();
-      await page.setViewportSize({ width: surface.width, height: surface.height });
-      await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}`, {
+      const page = await surface.ctx.newPage();
+      await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}?tab=work`, {
         waitUntil: "domcontentloaded",
       });
       await assertUnlocked(page);
@@ -181,21 +214,39 @@ test("C02 (#861): 6-cell wide/touch x 3 providers real UI session title rename, 
         if (!(await taskLink.isVisible().catch(() => false))) {
           const toggle = page.getByTestId(`sidebar-project-toggle-${projectId}`);
           if (await toggle.isVisible().catch(() => false)) {
-            await toggle.click();
+            await activateControl(toggle, surface.isTouch);
           }
         }
         await expect(taskLink).toBeVisible({ timeout: 15_000 });
 
-        await taskLink.hover();
         const menuBtn = page.getByRole("button", { name: `${initialTitle} actions` });
-        await expect(menuBtn).toBeVisible({ timeout: 10_000 });
-        await menuBtn.click();
+        let sessionMenuBox: { width: number; height: number } | null = null;
+        if (!surface.isTouch) {
+          await taskLink.hover();
+        } else {
+          await expect(menuBtn).toBeVisible({ timeout: 10_000 });
+          const box = await menuBtn.boundingBox();
+          expect(box).not.toBeNull();
+          sessionMenuBox = {
+            width: Math.round((box?.width ?? 0) * 10) / 10,
+            height: Math.round((box?.height ?? 0) * 10) / 10,
+          };
+          expect(sessionMenuBox.width).toBeGreaterThanOrEqual(44);
+          expect(sessionMenuBox.height).toBeGreaterThanOrEqual(44);
+        }
+        await activateControl(menuBtn, surface.isTouch);
+
         const renameItem = page.getByRole("menuitem", { name: "Rename" });
-        await expect(renameItem).toBeVisible({ timeout: 10_000 });
-        await renameItem.click();
+        await activateControl(renameItem, surface.isTouch);
 
         const renameInput = page.getByTestId(`sidebar-project-task-rename-input-${sessionId}`);
         await expect(renameInput).toBeVisible({ timeout: 10_000 });
+        let renameInputHeight: number | null = null;
+        if (surface.isTouch) {
+          const ibox = await renameInput.boundingBox();
+          renameInputHeight = Math.round((ibox?.height ?? 0) * 10) / 10;
+          expect(renameInputHeight).toBeGreaterThanOrEqual(44);
+        }
         const patchPromise = page.waitForResponse(
           (res) =>
             res.url().includes(`/api/sessions/${encodeURIComponent(sessionId)}`) &&
@@ -208,12 +259,31 @@ test("C02 (#861): 6-cell wide/touch x 3 providers real UI session title rename, 
         await expect(taskLink).toContainText(renamedTitle, { timeout: 10_000 });
 
         const projMenuBtn = page.getByRole("button", { name: `${projectName} actions` }).first();
-        await projMenuBtn.scrollIntoViewIfNeeded();
-        await projMenuBtn.click({ force: true });
+        let projectMenuBox: { width: number; height: number } | null = null;
+        if (!surface.isTouch) {
+          const projLink = page
+            .getByTestId("app-sidebar")
+            .getByRole("link", { name: projectName })
+            .first();
+          await projLink.hover();
+        } else {
+          await expect(projMenuBtn).toBeVisible({ timeout: 10_000 });
+          const pbox = await projMenuBtn.boundingBox();
+          expect(pbox).not.toBeNull();
+          projectMenuBox = {
+            width: Math.round((pbox?.width ?? 0) * 10) / 10,
+            height: Math.round((pbox?.height ?? 0) * 10) / 10,
+          };
+          expect(projectMenuBox.width).toBeGreaterThanOrEqual(44);
+          expect(projectMenuBox.height).toBeGreaterThanOrEqual(44);
+        }
+        await activateControl(projMenuBtn, surface.isTouch);
+
         const pinItem = page.getByRole("menuitem", { name: /^(고정|고정 해제)$/ }).first();
         await expect(pinItem).toBeVisible({ timeout: 10_000 });
         const pinBeforeText = (await pinItem.textContent())?.trim() ?? "";
-        await pinItem.click();
+        const expectedPinnedAfter = pinBeforeText === "고정";
+        await activateControl(pinItem, surface.isTouch);
         await expect
           .poll(async () => {
             const snapRes = await fetch(`${server.url}/api/snapshot`, { headers: authHeaders });
@@ -223,7 +293,7 @@ test("C02 (#861): 6-cell wide/touch x 3 providers real UI session title rename, 
             const p = (snap.projects ?? []).find((x) => x.id === projectId);
             return Boolean(p?.pinned);
           })
-          .toBe(pinBeforeText === "고정");
+          .toBe(expectedPinnedAfter);
 
         const filterInput = page.getByTestId("sidebar-filter-input");
         await filterInput.fill(projectName);
@@ -231,8 +301,7 @@ test("C02 (#861): 6-cell wide/touch x 3 providers real UI session title rename, 
         await filterInput.fill("");
 
         const searchBtn = page.getByTestId("sidebar-search-btn");
-        await expect(searchBtn).toBeVisible({ timeout: 10_000 });
-        await searchBtn.click();
+        await activateControl(searchBtn, surface.isTouch);
         const paletteInput = page.locator("[cmdk-input]").first();
         await expect(paletteInput).toBeVisible({ timeout: 10_000 });
         await paletteInput.fill(renamedTitle);
@@ -243,13 +312,13 @@ test("C02 (#861): 6-cell wide/touch x 3 providers real UI session title rename, 
         await expect(paletteInput).toHaveCount(0, { timeout: 10_000 });
 
         await openMobileDrawerIfNeeded(page, surface.isTouch);
-        await taskLink.hover();
         const renamedMenuBtn = page.getByRole("button", { name: `${renamedTitle} actions` });
-        await expect(renamedMenuBtn).toBeVisible({ timeout: 10_000 });
-        await renamedMenuBtn.click();
+        if (!surface.isTouch) {
+          await taskLink.hover();
+        }
+        await activateControl(renamedMenuBtn, surface.isTouch);
         const archiveItem = page.getByRole("menuitem", { name: "Archive" });
-        await expect(archiveItem).toBeVisible({ timeout: 10_000 });
-        await archiveItem.click();
+        await activateControl(archiveItem, surface.isTouch);
         await expect(taskLink).toHaveCount(0, { timeout: 15_000 });
 
         await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}?tab=work`, {
@@ -257,23 +326,21 @@ test("C02 (#861): 6-cell wide/touch x 3 providers real UI session title rename, 
         });
         await assertUnlocked(page);
         const archivedTab = page.getByRole("tab", { name: /Archived|보관/i }).first();
-        await expect(archivedTab).toBeVisible({ timeout: 10_000 });
-        await archivedTab.click();
+        await activateControl(archivedTab, surface.isTouch);
         await expect(page.getByText(renamedTitle).first()).toBeVisible({ timeout: 15_000 });
 
         const loadMoreBtn = page.getByRole("button", { name: /Load more|더 보기/i }).first();
         await expect(loadMoreBtn).toBeVisible({ timeout: 10_000 });
         const beforePage2Links = await page.locator('a[href*="/sessions/"]').count();
-        await loadMoreBtn.click();
+        await activateControl(loadMoreBtn, surface.isTouch);
         await expect
           .poll(() => page.locator('a[href*="/sessions/"]').count(), { timeout: 15_000 })
           .toBeGreaterThan(beforePage2Links);
         const afterPage2Links = await page.locator('a[href*="/sessions/"]').count();
 
         const activeTab = page.getByRole("tab", { name: /Active|진행 중|활성/i }).first();
-        await expect(activeTab).toBeVisible({ timeout: 10_000 });
-        await activeTab.click();
-        await archivedTab.click();
+        await activateControl(activeTab, surface.isTouch);
+        await activateControl(archivedTab, surface.isTouch);
         await expect(page.getByText(renamedTitle).first()).toBeVisible({ timeout: 10_000 });
 
         const restoreBtn = page.getByRole("button", { name: `Unarchive ${renamedTitle}` });
@@ -283,7 +350,7 @@ test("C02 (#861): 6-cell wide/touch x 3 providers real UI session title rename, 
             res.url().includes(`/api/sessions/${encodeURIComponent(sessionId)}/unarchive`) &&
             res.request().method() === "POST",
         );
-        await restoreBtn.click();
+        await activateControl(restoreBtn, surface.isTouch);
         const unarchiveRes = await unarchivePromise;
         expect(unarchiveRes.status()).toBeLessThan(300);
 
@@ -294,6 +361,59 @@ test("C02 (#861): 6-cell wide/touch x 3 providers real UI session title rename, 
           renamedTitle,
           { timeout: 15_000 },
         );
+        const pinnedSectionVisibleAfterReload = await page
+          .getByTestId("app-sidebar")
+          .getByText("고정됨", { exact: true })
+          .isVisible()
+          .catch(() => false);
+        expect(pinnedSectionVisibleAfterReload).toBe(expectedPinnedAfter);
+
+        let liveOfflineReconnectVerified = false;
+        if (provider === "claude") {
+          if (surface.isTouch) {
+            const closeDrawerBtn = page
+              .getByRole("button", { name: /^(메뉴 닫기|Close menu|사이드바 닫기)$/i })
+              .first();
+            if (await closeDrawerBtn.isVisible().catch(() => false)) {
+              await closeDrawerBtn.tap();
+              await expect(page.getByTestId("sidebar-filter-input")).toHaveCount(0, {
+                timeout: 10_000,
+              });
+            }
+          }
+          await surface.ctx.setOffline(true);
+          const offlineLocator = page.getByText(/오프라인|연결 끊김|Offline/i).first();
+          await expect(offlineLocator).toBeVisible({ timeout: 15_000 });
+          await surface.ctx.setOffline(false);
+          await expect(offlineLocator).toHaveCount(0, { timeout: 20_000 });
+          if (!surface.isTouch) {
+            await expect(page.getByText(/연결됨|Connected/i).first()).toBeVisible({
+              timeout: 20_000,
+            });
+          }
+          await expect
+            .poll(
+              () =>
+                page.evaluate(async () => {
+                  const r = await fetch("/api/snapshot", { credentials: "include" });
+                  return r.status;
+                }),
+              { timeout: 15_000 },
+            )
+            .toBe(200);
+          await openMobileDrawerIfNeeded(page, surface.isTouch);
+          await expect(page.getByTestId(`sidebar-project-task-${sessionId}`)).toContainText(
+            renamedTitle,
+            { timeout: 15_000 },
+          );
+          const pinnedAfterReconnect = await page
+            .getByTestId("app-sidebar")
+            .getByText("고정됨", { exact: true })
+            .isVisible()
+            .catch(() => false);
+          expect(pinnedAfterReconnect).toBe(expectedPinnedAfter);
+          liveOfflineReconnectVerified = true;
+        }
 
         const overflowX = await page.evaluate(() =>
           Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
@@ -309,10 +429,17 @@ test("C02 (#861): 6-cell wide/touch x 3 providers real UI session title rename, 
 
         cellResults.push({
           surface: surface.id,
+          hasTouch: surface.isTouch,
           provider,
           sessionId,
           renamedTitle,
           projectPinToggledViaProjectMenu: true,
+          expectedPinnedAfter,
+          pinnedSectionVisibleAfterReload,
+          liveOfflineReconnectVerified,
+          sessionMenuBox,
+          projectMenuBox,
+          renameInputHeight,
           sessionsPinnedFabricated: false,
           archivedPage1Count: beforePage2Links,
           archivedPage2Count: afterPage2Links,
@@ -333,7 +460,7 @@ test("C02 (#861): 6-cell wide/touch x 3 providers real UI session title rename, 
             cellsVerified: cellResults.length,
             cells: cellResults,
             sessionsPinnedAddedToDbOrContracts: false,
-            projectPinLabeledAccuratelyAsProjectPin: true,
+            projectPinMenuLabel: "고정 / 고정 해제 (projects.pinned)",
             paidModelCalls: 0,
           },
           null,
@@ -342,7 +469,8 @@ test("C02 (#861): 6-cell wide/touch x 3 providers real UI session title rename, 
       );
     }
 
-    await authCtx.close();
+    await wideCtx.close();
+    await touchCtx.close();
   } finally {
     await server.stop();
   }

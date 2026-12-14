@@ -230,9 +230,10 @@ function SessionTaskMenuRow({
             maxLength={200}
             aria-label="Session title"
             data-testid={`sidebar-project-task-rename-input-${task.sessionId}`}
-            className="h-7 min-w-0 flex-1 rounded-sm border border-[var(--line,var(--input))] bg-[var(--bg,var(--background))] px-[var(--s1_5u)] text-[length:var(--t-ui)] text-[var(--fg,var(--foreground))] outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+            className="h-7 min-w-0 flex-1 rounded-sm border border-[var(--line,var(--input))] bg-[var(--bg,var(--background))] px-[var(--s1_5u)] text-[length:var(--t-ui)] text-[var(--fg,var(--foreground))] outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring pointer-coarse:h-11 touch:h-11"
             onKeyDown={(e) => {
               e.stopPropagation();
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === "Enter") finishRename(e.currentTarget.value, true);
               if (e.key === "Escape") finishRename(null, true);
             }}
@@ -260,7 +261,7 @@ function SessionTaskMenuRow({
             menu={menu}
             entries={entries}
             label={`${task.title} actions`}
-            className="size-5 opacity-0 transition-opacity group-focus-within/task:opacity-100 group-hover/task:opacity-100 data-[state=open]:opacity-100 touch:size-8 touch:opacity-100"
+            className="size-5 opacity-0 transition-opacity group-focus-within/task:opacity-100 group-hover/task:opacity-100 data-[state=open]:opacity-100 pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
           />
           <button
             type="button"
@@ -272,7 +273,7 @@ function SessionTaskMenuRow({
               e.stopPropagation();
               onRequestDelete();
             }}
-            className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-destructive/15 hover:text-destructive focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none touch:opacity-100"
+            className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-destructive/15 hover:text-destructive focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
           >
             <Trash2 className="size-3" />
           </button>
@@ -373,6 +374,7 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
       <>
         {resolvedSession ? (
           <SessionTaskMenuRow
+            key={resolvedSession.id}
             session={resolvedSession}
             task={task}
             rowClassName={rowClassName}
@@ -407,7 +409,7 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
                 e.stopPropagation();
                 setConfirming(true);
               }}
-              className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-destructive/15 hover:text-destructive focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none touch:opacity-100"
+              className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-destructive/15 hover:text-destructive focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
             >
               <Trash2 className="size-3" />
             </button>
@@ -659,7 +661,7 @@ export function ProjectGroup({
       </Link>
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--s2,var(--sidebar-accent))] pl-1 opacity-0 transition-opacity group-hover/head:pointer-events-auto group-hover/head:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 has-[[data-state=open]]:pointer-events-auto has-[[data-state=open]]:opacity-100 touch:pointer-events-auto touch:opacity-100 pointer-coarse:static pointer-coarse:shrink-0 pointer-coarse:translate-y-0 pointer-coarse:bg-transparent"
+        className="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--s2,var(--sidebar-accent))] pl-1 opacity-0 transition-opacity group-hover/head:pointer-events-auto group-hover/head:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 has-[[data-state=open]]:pointer-events-auto has-[[data-state=open]]:opacity-100 pointer-coarse:static pointer-coarse:pointer-events-auto pointer-coarse:shrink-0 pointer-coarse:translate-y-0 pointer-coarse:bg-transparent pointer-coarse:opacity-100 touch:pointer-events-auto touch:opacity-100"
       >
         <button
           type="button"
@@ -691,7 +693,12 @@ export function ProjectGroup({
           <Trash2 className="size-3.5" />
         </button>
         {entries.length > 0 && (
-          <RowMenuButton menu={menu} entries={entries} label={`${project.name} actions`} />
+          <RowMenuButton
+            menu={menu}
+            entries={entries}
+            label={`${project.name} actions`}
+            className="pointer-coarse:size-11 touch:size-11"
+          />
         )}
       </div>
     </div>
