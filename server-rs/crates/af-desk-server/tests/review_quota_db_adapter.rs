@@ -8,7 +8,8 @@ use af_protocol::review_policy::{
     ReviewPolicy, ReviewPolicyError, ReviewPolicyErrorCode, ReviewQuotaTelemetryState,
     ReviewQuotaWindow, ReviewSlot, ReviewSupportCatalog, RoundSlotAssignment,
     SlotReviewerSelection, SlotReviewerSelectionInput, canonical_account_key,
-    classify_quota_window_id, parse_quota_window_status, select_slot_reviewer_candidate,
+    catalog_models_equivalent, classify_quota_window_id, parse_quota_window_status,
+    select_slot_reviewer_candidate,
 };
 use chrono::DateTime;
 use serde_json::Value;
@@ -201,6 +202,7 @@ fn find_unit_hint<'a>(
 fn find_live_override<'a>(
     overrides: &'a [ReviewCandidateLiveOverride],
     candidate: &ReviewCandidate,
+    catalog: &ReviewSupportCatalog,
 ) -> Option<&'a ReviewCandidateLiveOverride> {
     let target_key = canonical_account_key(&candidate.provider, &candidate.account_id);
     let cand_model = candidate
@@ -209,6 +211,7 @@ fn find_live_override<'a>(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let mut alias_match: Option<&'a ReviewCandidateLiveOverride> = None;
     let mut account_fallback: Option<&'a ReviewCandidateLiveOverride> = None;
     for ov in overrides {
         if canonical_account_key(&ov.provider, &ov.account_id) != target_key {
@@ -217,6 +220,13 @@ fn find_live_override<'a>(
         let ov_model = ov.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
         match (cand_model, ov_model) {
             (Some(cm), Some(om)) if cm.eq_ignore_ascii_case(om) => return Some(ov),
+            (Some(cm), Some(om))
+                if catalog_models_equivalent(catalog, &candidate.provider, cm, om) =>
+            {
+                if alias_match.is_none() {
+                    alias_match = Some(ov);
+                }
+            }
             (_, None) => {
                 if account_fallback.is_none() {
                     account_fallback = Some(ov);
@@ -225,11 +235,12 @@ fn find_live_override<'a>(
             _ => {}
         }
     }
-    account_fallback
+    alias_match.or(account_fallback)
 }
 
 fn build_probe_for_candidate(
     candidate: &ReviewCandidate,
+    catalog: &ReviewSupportCatalog,
     accounts: &[Value],
     unit_hints: &[ReviewUnitQuotaHint],
     live_overrides: &[ReviewCandidateLiveOverride],
@@ -237,7 +248,7 @@ fn build_probe_for_candidate(
     let provider = normalize_provider_key(&candidate.provider);
     let account_id = candidate.account_id.trim().to_string();
     let hint = find_unit_hint(unit_hints, &provider);
-    let live = find_live_override(live_overrides, candidate);
+    let live = find_live_override(live_overrides, candidate, catalog);
     let db_account = find_db_account(accounts, &provider, &account_id);
     let db_inactive = db_account.is_some_and(is_db_account_inactive);
 
@@ -292,6 +303,7 @@ fn build_probe_for_candidate(
 
 fn build_slot_candidate_probes(
     slot: &ReviewSlot,
+    catalog: &ReviewSupportCatalog,
     accounts: &[Value],
     unit_hints: &[ReviewUnitQuotaHint],
     live_overrides: &[ReviewCandidateLiveOverride],
@@ -299,6 +311,7 @@ fn build_slot_candidate_probes(
     let mut probes = Vec::with_capacity(1 + slot.backups.len());
     probes.push(build_probe_for_candidate(
         &slot.primary,
+        catalog,
         accounts,
         unit_hints,
         live_overrides,
@@ -306,6 +319,7 @@ fn build_slot_candidate_probes(
     for backup in &slot.backups {
         probes.push(build_probe_for_candidate(
             backup,
+            catalog,
             accounts,
             unit_hints,
             live_overrides,
@@ -331,8 +345,13 @@ fn select_review_slot_candidate_from_db(
     };
 
     let windows = convert_db_rate_limit_windows(input.db_windows);
-    let probes =
-        build_slot_candidate_probes(slot, input.accounts, input.unit_hints, input.live_overrides);
+    let probes = build_slot_candidate_probes(
+        slot,
+        input.catalog,
+        input.accounts,
+        input.unit_hints,
+        input.live_overrides,
+    );
 
     Ok(select_slot_reviewer_candidate(
         &SlotReviewerSelectionInput {
@@ -1154,6 +1173,155 @@ mod tests {
         assert_eq!(
             resolve_candidate_access_state(&accounts, "claude", "acc-c2", Some(true), Some(true)),
             ReviewCandidateAccessState::Revoked
+        );
+    }
+
+    #[test]
+    fn live_override_and_db_windows_match_catalog_model_aliases_bidirectionally() {
+        let now_ms = 1_760_000_000_000i64;
+        let catalog = catalog_all();
+        let accounts = vec![
+            json!({
+                "id": "acc-c1",
+                "providerKind": "claude",
+                "authMode": "subscription_cli",
+                "enabled": true
+            }),
+            json!({
+                "id": "acc-c2",
+                "providerKind": "claude",
+                "authMode": "subscription_cli",
+                "enabled": true
+            }),
+        ];
+
+        for (cand_model, ov_model) in [
+            ("claude-opus-5-5", "claude-opus-5-5-202612"),
+            ("claude-opus-5-5-202612", "claude-opus-5-5"),
+        ] {
+            let policy = ReviewPolicy {
+                parallel: false,
+                max_rounds: 2,
+                slots: vec![ReviewSlot {
+                    id: "slot-a".to_string(),
+                    primary: ReviewCandidate {
+                        provider: "claude".to_string(),
+                        account_id: "acc-c1".to_string(),
+                        model: Some(cand_model.to_string()),
+                        effort: Some("high".to_string()),
+                    },
+                    backups: vec![ReviewCandidate {
+                        provider: "claude".to_string(),
+                        account_id: "acc-c2".to_string(),
+                        model: Some("claude-opus-5-5".to_string()),
+                        effort: Some("high".to_string()),
+                    }],
+                }],
+            };
+
+            let sel = select_review_slot_candidate_from_db(&DbReviewSlotSelectionInput {
+                policy: &policy,
+                slot_id: "slot-a",
+                floor: ReviewFloor::Single,
+                min_approvals: 1,
+                catalog: &catalog,
+                accounts: &accounts,
+                unit_hints: &default_unit_hints(),
+                live_overrides: &[ReviewCandidateLiveOverride {
+                    provider: "claude".to_string(),
+                    account_id: "acc-c1".to_string(),
+                    model: Some(ov_model.to_string()),
+                    access: None,
+                    billing_mode: None,
+                    telemetry: None,
+                    signal: Some(ReviewCandidateRuntimeSignal::RateLimited429),
+                    resolved_model: None,
+                }],
+                db_windows: &[],
+                attempted_candidates: &[],
+                other_slot_assignments: &[],
+                trigger: ReviewFallbackTrigger::Initial,
+                now_ms,
+                max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+            })
+            .expect("select with model alias override");
+
+            assert_eq!(
+                sel.decision,
+                SlotReviewerDecision::Hold {
+                    reason: ReviewQuotaHoldReason::RateLimited429,
+                },
+                "live_override {ov_model} must match candidate {cand_model}"
+            );
+        }
+
+        let policy_resolved = ReviewPolicy {
+            parallel: false,
+            max_rounds: 2,
+            slots: vec![ReviewSlot {
+                id: "slot-a".to_string(),
+                primary: ReviewCandidate {
+                    provider: "claude".to_string(),
+                    account_id: "acc-c1".to_string(),
+                    model: Some("claude-opus-5-5-202612".to_string()),
+                    effort: Some("high".to_string()),
+                },
+                backups: vec![ReviewCandidate {
+                    provider: "claude".to_string(),
+                    account_id: "acc-c2".to_string(),
+                    model: Some("claude-opus-5-5".to_string()),
+                    effort: Some("high".to_string()),
+                }],
+            }],
+        };
+
+        let sel_contrast = select_review_slot_candidate_from_db(&DbReviewSlotSelectionInput {
+            policy: &policy_resolved,
+            slot_id: "slot-a",
+            floor: ReviewFloor::Single,
+            min_approvals: 1,
+            catalog: &catalog,
+            accounts: &accounts,
+            unit_hints: &default_unit_hints(),
+            live_overrides: &[
+                ReviewCandidateLiveOverride {
+                    provider: "claude".to_string(),
+                    account_id: "acc-c1".to_string(),
+                    model: Some("claude-sonnet-4-6".to_string()),
+                    access: None,
+                    billing_mode: None,
+                    telemetry: None,
+                    signal: Some(ReviewCandidateRuntimeSignal::RateLimited429),
+                    resolved_model: None,
+                },
+                ReviewCandidateLiveOverride {
+                    provider: "claude".to_string(),
+                    account_id: "acc-c2".to_string(),
+                    model: Some("claude-opus-5-5".to_string()),
+                    access: None,
+                    billing_mode: None,
+                    telemetry: None,
+                    signal: Some(ReviewCandidateRuntimeSignal::RateLimited429),
+                    resolved_model: None,
+                },
+            ],
+            db_windows: &[],
+            attempted_candidates: &[],
+            other_slot_assignments: &[],
+            trigger: ReviewFallbackTrigger::Initial,
+            now_ms,
+            max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+        })
+        .expect("select contrast");
+
+        assert_eq!(
+            sel_contrast.decision,
+            SlotReviewerDecision::UsePrimary(ReviewCandidate {
+                provider: "claude".to_string(),
+                account_id: "acc-c1".to_string(),
+                model: Some("claude-opus-5-5-202612".to_string()),
+                effort: Some("high".to_string()),
+            })
         );
     }
 }

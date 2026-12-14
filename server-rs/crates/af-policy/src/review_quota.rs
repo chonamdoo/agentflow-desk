@@ -426,23 +426,135 @@ fn model_token_matches_scope(model: &str, scope: &str) -> bool {
     false
 }
 
+fn push_unique_ascii_ci(out: &mut Vec<String>, token: &str) {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !out
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+    {
+        out.push(trimmed.to_string());
+    }
+}
+
+pub fn catalog_model_aliases(
+    catalog: &ReviewSupportCatalog,
+    provider: &str,
+    model: &str,
+) -> Vec<String> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut aliases = Vec::new();
+    push_unique_ascii_ci(&mut aliases, trimmed);
+    if let Some(support) = catalog.find_provider(provider) {
+        for entry in &support.models {
+            let id_matches = entry.id.trim().eq_ignore_ascii_case(trimmed);
+            let resolved_matches = entry
+                .resolved_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|r| r.eq_ignore_ascii_case(trimmed));
+            if id_matches || resolved_matches {
+                push_unique_ascii_ci(&mut aliases, &entry.id);
+                if let Some(resolved) = entry.resolved_id.as_deref() {
+                    push_unique_ascii_ci(&mut aliases, resolved);
+                }
+            }
+        }
+    }
+    aliases
+}
+
+pub fn catalog_models_equivalent(
+    catalog: &ReviewSupportCatalog,
+    provider: &str,
+    left: &str,
+    right: &str,
+) -> bool {
+    let left_trimmed = left.trim();
+    let right_trimmed = right.trim();
+    if left_trimmed.is_empty() || right_trimmed.is_empty() {
+        return false;
+    }
+    if left_trimmed.eq_ignore_ascii_case(right_trimmed) {
+        return true;
+    }
+    let left_aliases = catalog_model_aliases(catalog, provider, left_trimmed);
+    let right_aliases = catalog_model_aliases(catalog, provider, right_trimmed);
+    left_aliases
+        .iter()
+        .any(|l| right_aliases.iter().any(|r| l.eq_ignore_ascii_case(r)))
+}
+
+fn catalog_canonical_model_key(
+    catalog: Option<&ReviewSupportCatalog>,
+    provider: &str,
+    model: &str,
+) -> String {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(cat) = catalog
+        && let Some(support) = cat.find_provider(provider)
+        && let Some(entry) = support.models.iter().find(|entry| {
+            entry.id.trim().eq_ignore_ascii_case(trimmed)
+                || entry
+                    .resolved_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|r| r.eq_ignore_ascii_case(trimmed))
+        })
+    {
+        let canonical = entry
+            .resolved_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| entry.id.trim());
+        return canonical.to_ascii_lowercase();
+    }
+    trimmed.to_ascii_lowercase()
+}
+
 fn match_model_scope(
     scope: &str,
+    provider: &str,
     candidate_model: Option<&str>,
     resolved_model: Option<&str>,
+    catalog: Option<&ReviewSupportCatalog>,
 ) -> ModelScopeMatch {
     let scope_trimmed = scope.trim();
     if scope_trimmed.is_empty() {
         return ModelScopeMatch::Indeterminate;
     }
-    let cand_m = candidate_model.map(str::trim).filter(|s| !s.is_empty());
-    let res_m = resolved_model.map(str::trim).filter(|s| !s.is_empty());
-    if cand_m.is_none() && res_m.is_none() {
+    let mut candidate_tokens = Vec::new();
+    for raw in [candidate_model, resolved_model].into_iter().flatten() {
+        if let Some(cat) = catalog {
+            for alias in catalog_model_aliases(cat, provider, raw) {
+                push_unique_ascii_ci(&mut candidate_tokens, &alias);
+            }
+        } else {
+            push_unique_ascii_ci(&mut candidate_tokens, raw);
+        }
+    }
+    if candidate_tokens.is_empty() {
         return ModelScopeMatch::Indeterminate;
     }
-    if cand_m.is_some_and(|m| model_token_matches_scope(m, scope_trimmed))
-        || res_m.is_some_and(|m| model_token_matches_scope(m, scope_trimmed))
-    {
+    let scope_tokens = if let Some(cat) = catalog {
+        catalog_model_aliases(cat, provider, scope_trimmed)
+    } else {
+        alloc::vec![scope_trimmed.to_string()]
+    };
+    if candidate_tokens.iter().any(|cand_tok| {
+        scope_tokens
+            .iter()
+            .any(|scope_tok| model_token_matches_scope(cand_tok, scope_tok))
+    }) {
         ModelScopeMatch::Matched
     } else {
         ModelScopeMatch::NotMatched
@@ -482,6 +594,7 @@ fn canonical_window_id_key(kind: ReviewQuotaWindowKind, window_id: &str) -> Stri
 
 fn window_dedup_key(
     window: &ReviewQuotaWindow,
+    catalog: Option<&ReviewSupportCatalog>,
 ) -> (String, String, ReviewQuotaWindowKind, String, String) {
     let (norm_provider, canonical_acct) =
         canonical_account_key(&window.provider, &window.account_id);
@@ -489,9 +602,8 @@ fn window_dedup_key(
     let norm_scope = window
         .model_scope
         .as_deref()
-        .map(str::trim)
-        .unwrap_or("")
-        .to_ascii_lowercase();
+        .map(|raw| catalog_canonical_model_key(catalog, &norm_provider, raw))
+        .unwrap_or_default();
     (
         norm_provider,
         canonical_acct,
@@ -505,6 +617,7 @@ fn reconcile_matching_windows<'a>(
     windows: &'a [ReviewQuotaWindow],
     cand_provider: &str,
     cand_account: &str,
+    catalog: Option<&ReviewSupportCatalog>,
 ) -> Vec<ReconciledWindow<'a>> {
     let mut by_key: BTreeMap<
         (String, String, ReviewQuotaWindowKind, String, String),
@@ -515,7 +628,7 @@ fn reconcile_matching_windows<'a>(
         if !window_account_matches(window, cand_provider, cand_account) {
             continue;
         }
-        let key = window_dedup_key(window);
+        let key = window_dedup_key(window, catalog);
         match by_key.get_mut(&key) {
             None => {
                 by_key.insert(
@@ -589,6 +702,7 @@ fn reconcile_matching_windows<'a>(
 fn find_candidate_probe<'a>(
     probes: &'a [ReviewCandidateProbe],
     candidate: &ReviewCandidate,
+    catalog: &ReviewSupportCatalog,
 ) -> Option<&'a ReviewCandidateProbe> {
     let target_acct = canonical_account_key(&candidate.provider, &candidate.account_id);
     let cand_model = candidate
@@ -597,6 +711,7 @@ fn find_candidate_probe<'a>(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let mut alias_match: Option<&'a ReviewCandidateProbe> = None;
     let mut account_fallback: Option<&'a ReviewCandidateProbe> = None;
     for probe in probes {
         if canonical_account_key(&probe.provider, &probe.account_id) != target_acct {
@@ -609,6 +724,13 @@ fn find_candidate_probe<'a>(
             .filter(|s| !s.is_empty());
         match (cand_model, probe_model) {
             (Some(cm), Some(pm)) if cm.eq_ignore_ascii_case(pm) => return Some(probe),
+            (Some(cm), Some(pm))
+                if catalog_models_equivalent(catalog, &candidate.provider, cm, pm) =>
+            {
+                if alias_match.is_none() {
+                    alias_match = Some(probe);
+                }
+            }
             (_, None) => {
                 if account_fallback.is_none() {
                     account_fallback = Some(probe);
@@ -617,7 +739,7 @@ fn find_candidate_probe<'a>(
             _ => {}
         }
     }
-    account_fallback
+    alias_match.or(account_fallback)
 }
 
 fn is_window_cache_stale(
@@ -671,7 +793,14 @@ fn resolve_catalog_model_id(
     support
         .models
         .iter()
-        .find(|entry| entry.id == model_id || entry.resolved_id.as_deref() == Some(model_id))
+        .find(|entry| {
+            entry.id.trim().eq_ignore_ascii_case(model_id)
+                || entry
+                    .resolved_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|r| r.eq_ignore_ascii_case(model_id))
+        })
         .and_then(|entry| entry.resolved_id.clone())
 }
 
@@ -705,6 +834,13 @@ fn record_hold_reason(slot: &mut Option<ReviewQuotaHoldReason>, next: ReviewQuot
 }
 
 pub fn evaluate_candidate_quota(input: &CandidateQuotaInput<'_>) -> CandidateQuotaEvaluation {
+    evaluate_candidate_quota_with_catalog(input, None)
+}
+
+fn evaluate_candidate_quota_with_catalog(
+    input: &CandidateQuotaInput<'_>,
+    catalog: Option<&ReviewSupportCatalog>,
+) -> CandidateQuotaEvaluation {
     let normalized_candidate = ReviewCandidate {
         provider: normalize_provider_key(&input.candidate.provider),
         account_id: input.candidate.account_id.trim().to_string(),
@@ -742,6 +878,7 @@ pub fn evaluate_candidate_quota(input: &CandidateQuotaInput<'_>) -> CandidateQuo
         input.windows,
         &normalized_candidate.provider,
         &normalized_candidate.account_id,
+        catalog,
     );
 
     let mut blocking_windows = Vec::new();
@@ -765,8 +902,10 @@ pub fn evaluate_candidate_quota(input: &CandidateQuotaInput<'_>) -> CandidateQuo
                 {
                     Some(scope) => match_model_scope(
                         scope,
+                        &normalized_candidate.provider,
                         normalized_candidate.model.as_deref(),
                         resolved_model,
+                        catalog,
                     ),
                     None => ModelScopeMatch::Indeterminate,
                 },
@@ -1098,7 +1237,7 @@ fn evaluate_candidate_with_catalog(
     now_ms: i64,
     max_cache_age_ms: i64,
 ) -> CandidateQuotaEvaluation {
-    let base_probe = find_candidate_probe(probes, candidate);
+    let base_probe = find_candidate_probe(probes, candidate, catalog);
     let catalog_resolved = resolve_catalog_model_id(catalog, candidate);
     let effective_probe = match (base_probe, catalog_resolved) {
         (Some(p), Some(resolved)) if p.resolved_model.is_none() => {
@@ -1109,13 +1248,16 @@ fn evaluate_candidate_with_catalog(
         (Some(p), _) => Some(p.clone()),
         (None, _) => None,
     };
-    evaluate_candidate_quota(&CandidateQuotaInput {
-        candidate,
-        probe: effective_probe.as_ref(),
-        windows,
-        now_ms,
-        max_cache_age_ms,
-    })
+    evaluate_candidate_quota_with_catalog(
+        &CandidateQuotaInput {
+            candidate,
+            probe: effective_probe.as_ref(),
+            windows,
+            now_ms,
+            max_cache_age_ms,
+        },
+        Some(catalog),
+    )
 }
 
 fn fold_recheck_evidence(evidence: &mut RecheckEvidence, eval: &CandidateQuotaEvaluation) {
@@ -1196,7 +1338,7 @@ pub fn select_slot_reviewer_candidate(
     let slot_id = input.slot.id.trim().to_string();
     let primary_account_key =
         canonical_account_key(&input.slot.primary.provider, &input.slot.primary.account_id);
-    let primary_probe = find_candidate_probe(input.probes, &input.slot.primary);
+    let primary_probe = find_candidate_probe(input.probes, &input.slot.primary, input.catalog);
     let primary_billing = primary_probe
         .map(|p| p.billing_mode)
         .unwrap_or(ReviewCandidateBillingMode::Unknown);
@@ -1462,7 +1604,7 @@ pub fn select_slot_reviewer_candidate(
             }
         };
 
-        let backup_probe = find_candidate_probe(input.probes, &validated_backup);
+        let backup_probe = find_candidate_probe(input.probes, &validated_backup, input.catalog);
         let backup_billing = backup_probe
             .map(|p| p.billing_mode)
             .unwrap_or(ReviewCandidateBillingMode::Unknown);
@@ -2671,5 +2813,170 @@ mod tests {
             assert!(!ev.recheck_confirms_availability);
             assert_eq!(ev.blocking_windows.len(), 2);
         }
+    }
+
+    #[test]
+    fn catalog_model_alias_equivalence_bidirectional_probes_and_contrasts() {
+        let catalog = sample_catalog();
+
+        let cand_by_id = ReviewCandidate {
+            provider: "claude".to_string(),
+            account_id: "acc-c1".to_string(),
+            model: Some("claude-opus-5-5".to_string()),
+            effort: Some("high".to_string()),
+        };
+        let cand_by_resolved = ReviewCandidate {
+            provider: "claude".to_string(),
+            account_id: "acc-c1".to_string(),
+            model: Some("claude-opus-5-5-202612".to_string()),
+            effort: Some("high".to_string()),
+        };
+        let backup = ReviewCandidate {
+            provider: "codex".to_string(),
+            account_id: "acc-x1".to_string(),
+            model: Some("gpt-6-3-astra".to_string()),
+            effort: Some("high".to_string()),
+        };
+
+        let exhausted_scoped_resolved = ReviewQuotaWindow {
+            provider: "claude".to_string(),
+            account_id: "acc-c1".to_string(),
+            window_id: "model-opus".to_string(),
+            kind: ReviewQuotaWindowKind::ModelScoped,
+            model_scope: Some("claude-opus-5-5-202612".to_string()),
+            status: ReviewQuotaWindowStatus::Exhausted,
+            resets_at_ms: Some(T0 + FIVE_H_MS),
+            resets_at_raw: None,
+            observed_at_ms: Some(T0 - 1_000),
+            stale: false,
+        };
+        let exhausted_scoped_id = ReviewQuotaWindow {
+            model_scope: Some("claude-opus-5-5".to_string()),
+            ..exhausted_scoped_resolved.clone()
+        };
+        let exhausted_other_model = ReviewQuotaWindow {
+            window_id: "model-sonnet".to_string(),
+            model_scope: Some("claude-sonnet-4-6".to_string()),
+            ..exhausted_scoped_resolved.clone()
+        };
+        let exhausted_other_account = ReviewQuotaWindow {
+            account_id: "acc-c2".to_string(),
+            ..exhausted_scoped_id.clone()
+        };
+
+        let probes_base = vec![
+            active_sub_probe("claude", "acc-c1"),
+            active_sub_probe("codex", "acc-x1"),
+        ];
+
+        for (label, primary, win) in [
+            (
+                "forward_id_to_resolved",
+                &cand_by_id,
+                &exhausted_scoped_resolved,
+            ),
+            (
+                "reverse_resolved_to_id",
+                &cand_by_resolved,
+                &exhausted_scoped_id,
+            ),
+        ] {
+            let slot = ReviewSlot {
+                id: "slot-a".to_string(),
+                primary: primary.clone(),
+                backups: vec![backup.clone()],
+            };
+            let sel = select_slot_reviewer_candidate(&SlotReviewerSelectionInput {
+                slot: &slot,
+                floor: ReviewFloor::Single,
+                min_approvals: 1,
+                total_policy_slots: 1,
+                catalog: &catalog,
+                probes: &probes_base,
+                windows: &[win.clone()],
+                attempted_candidates: &[],
+                other_slot_assignments: &[],
+                trigger: ReviewFallbackTrigger::Initial,
+                now_ms: T0,
+                max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+            });
+            assert_eq!(
+                sel.decision,
+                SlotReviewerDecision::UseBackup {
+                    backup_index: 0,
+                    candidate: backup.clone(),
+                },
+                "{label} must honor exhausted alias scope and fail over"
+            );
+            assert_eq!(
+                sel.primary_evaluation.status,
+                CandidateQuotaStatus::Exhausted,
+                "{label} primary must be Exhausted"
+            );
+        }
+
+        let mut probe_with_preset_resolved = active_sub_probe("claude", "acc-c1");
+        probe_with_preset_resolved.resolved_model = Some("claude-opus-5-5-202612".to_string());
+        let eval_preset = evaluate_candidate_with_catalog(
+            &cand_by_resolved,
+            &catalog,
+            &[probe_with_preset_resolved],
+            &[exhausted_scoped_id.clone()],
+            T0,
+            DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+        );
+        assert_eq!(eval_preset.status, CandidateQuotaStatus::Exhausted);
+
+        let mut probe_forward_alias = active_sub_probe("claude", "acc-c1");
+        probe_forward_alias.model = Some("claude-opus-5-5-202612".to_string());
+        probe_forward_alias.signal = ReviewCandidateRuntimeSignal::RateLimited429;
+        let eval_probe_fwd = evaluate_candidate_with_catalog(
+            &cand_by_id,
+            &catalog,
+            &[probe_forward_alias],
+            &[],
+            T0,
+            DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+        );
+        assert_eq!(
+            eval_probe_fwd.status,
+            CandidateQuotaStatus::Hold(ReviewQuotaHoldReason::RateLimited429)
+        );
+
+        let mut probe_reverse_alias = active_sub_probe("claude", "acc-c1");
+        probe_reverse_alias.model = Some("claude-opus-5-5".to_string());
+        probe_reverse_alias.signal = ReviewCandidateRuntimeSignal::RateLimited429;
+        let eval_probe_rev = evaluate_candidate_with_catalog(
+            &cand_by_resolved,
+            &catalog,
+            &[probe_reverse_alias],
+            &[],
+            T0,
+            DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+        );
+        assert_eq!(
+            eval_probe_rev.status,
+            CandidateQuotaStatus::Hold(ReviewQuotaHoldReason::RateLimited429)
+        );
+
+        let eval_other_model = evaluate_candidate_with_catalog(
+            &cand_by_resolved,
+            &catalog,
+            &probes_base,
+            &[exhausted_other_model],
+            T0,
+            DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+        );
+        assert_eq!(eval_other_model.status, CandidateQuotaStatus::Available);
+
+        let eval_other_account = evaluate_candidate_with_catalog(
+            &cand_by_resolved,
+            &catalog,
+            &probes_base,
+            &[exhausted_other_account],
+            T0,
+            DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+        );
+        assert_eq!(eval_other_account.status, CandidateQuotaStatus::Available);
     }
 }
