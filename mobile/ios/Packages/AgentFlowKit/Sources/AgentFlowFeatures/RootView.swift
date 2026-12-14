@@ -334,6 +334,10 @@ public struct RootView: View {
                 onConsumeInitialDraft: {
                     stores.bots.send(.consumeHandoffDraft(botId: botId))
                 },
+                storedDraft: stores.bots.state.draftsByBotId[botId] ?? .empty,
+                onUpdateDraft: { updated in
+                    stores.bots.send(.updateBotDraft(botId: botId, draft: updated))
+                },
                 botSummary: bot,
                 activeConversationId: stores.bots.state.chatConversationIdByBotId[botId],
                 chatMessages: stores.bots.state.chatMessagesByBotId[botId] ?? [],

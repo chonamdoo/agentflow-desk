@@ -266,13 +266,22 @@ public struct OrchestratorMessage: Identifiable, Codable, Sendable, Equatable, H
     public let text: String
     public let timestamp: Date
     public let isError: Bool
+    public let genuiBlocksJson: String?
 
-    public init(id: String, role: Role, text: String, timestamp: Date, isError: Bool = false) {
+    public init(
+        id: String,
+        role: Role,
+        text: String,
+        timestamp: Date,
+        isError: Bool = false,
+        genuiBlocksJson: String? = nil
+    ) {
         self.id = id
         self.role = role
         self.text = text
         self.timestamp = timestamp
         self.isError = isError
+        self.genuiBlocksJson = genuiBlocksJson
     }
 }
 

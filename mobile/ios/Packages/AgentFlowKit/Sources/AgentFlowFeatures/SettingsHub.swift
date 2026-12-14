@@ -172,7 +172,6 @@ struct PreferenceControls: View {
     var title: String { page.title(utilityModelAvailable: images.utilityModelAvailable) }
     @AppStorage("desk.appearance") private var appearance = "system"
     @AppStorage("home.showSuggestions") private var suggestions = true
-    @AppStorage("home.sendSuggestion") private var immediate = false
     @State private var adding = false
 
     @ViewBuilder var body: some View {
@@ -186,8 +185,7 @@ struct PreferenceControls: View {
                 }.pickerStyle(.segmented)
                 LabeledContent("표시 언어", value: "한국어")
                 Toggle("후속 제안 표시", isOn: $suggestions)
-                Toggle("후속 제안 즉시 전송", isOn: $immediate).disabled(!suggestions)
-                Text("즉시 전송을 끄면 제안을 선택해도 입력창에만 채워집니다.").font(.footnote).foregroundStyle(.secondary)
+                Text("예시를 선택하면 입력창에만 채워지고 보내기 전까지 전송되지 않습니다.").font(.footnote).foregroundStyle(.secondary)
             }.padding().agentFlowCard()
         case .accounts:
             if let failover {

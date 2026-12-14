@@ -106,6 +106,102 @@ public struct HomeComposerQuickAction: Identifiable, Sendable, Equatable {
     }
 }
 
+public enum HomeStartCopy {
+    public static let title = "무엇을 도와드릴까요?"
+    public static let subtitle = "한 줄의 메모부터 함께 시작해요."
+    public static let editBeforeSendHint = "보내기 전에 내용을 고칠 수 있어요."
+    public static let loadingTitle = "이전 대화를 불러오고 있어요."
+}
+
+public struct HomeStarterItem: Identifiable, Sendable, Equatable {
+    public enum Action: Sendable, Equatable {
+        case fillPrompt(String)
+        case openProjectPicker
+    }
+
+    public let id: String
+    public let title: String
+    public let systemImage: String
+    public let trailingSystemImage: String
+    public let action: Action
+
+    public init(
+        id: String,
+        title: String,
+        systemImage: String,
+        trailingSystemImage: String,
+        action: Action
+    ) {
+        self.id = id
+        self.title = title
+        self.systemImage = systemImage
+        self.trailingSystemImage = trailingSystemImage
+        self.action = action
+    }
+
+    public static let defaultItems: [HomeStarterItem] = [
+        HomeStarterItem(
+            id: "polish-writing",
+            title: "글 다듬기",
+            systemImage: "pencil.line",
+            trailingSystemImage: "arrow.up.right",
+            action: .fillPrompt("금요일 오후 3시로 회의가 바뀌었어. 팀에 보낼 공지로 다듬어 줘.")
+        ),
+        HomeStarterItem(
+            id: "organize-todos",
+            title: "할 일 정리하기",
+            systemImage: "checklist",
+            trailingSystemImage: "arrow.up.right",
+            action: .fillPrompt("내일 회의 준비를 도와줘. 안건 정리, 자료 공유, 참석자 확인을 할 일로 만들어 줘.")
+        ),
+        HomeStarterItem(
+            id: "continue-project",
+            title: "프로젝트 이어가기",
+            systemImage: "folder",
+            trailingSystemImage: "chevron.right",
+            action: .openProjectPicker
+        )
+    ]
+}
+
+public enum ComposerFooterStyle: Sendable, Equatable {
+    case workspace
+    case status
+
+    public var systemImage: String {
+        switch self {
+        case .workspace:
+            return "folder"
+        case .status:
+            return "info.circle"
+        }
+    }
+
+    public var accessibilityIdentifier: String {
+        switch self {
+        case .workspace:
+            return "room-workspace-footer"
+        case .status:
+            return "home-composer-footer"
+        }
+    }
+
+    public func accessibilityLabel(for cleanFooter: String) -> String {
+        switch self {
+        case .workspace:
+            return "작업 폴더 \(cleanFooter)"
+        case .status:
+            return cleanFooter
+        }
+    }
+}
+
+public enum TargetSheetDismissPolicy {
+    public static func shouldFocusComposer(didSelectTarget: Bool) -> Bool {
+        didSelectTarget
+    }
+}
+
 public enum HomeComposerStateHelper {
     public static let placeholder = "메시지나 작업을 입력하세요"
 
@@ -115,6 +211,42 @@ public enum HomeComposerStateHelper {
 
     public static func canSend(text: String, isConnected: Bool, isSending: Bool) -> Bool {
         isConnected && !isSending && !trimmedPrompt(text).isEmpty
+    }
+
+    public static func footerStyle(
+        selectedProjectName: String?,
+        hasDirective: Bool,
+        needsTarget: Bool,
+        estopActive: Bool,
+        canEditWorkspace: Bool
+    ) -> ComposerFooterStyle {
+        guard !needsTarget, !estopActive, canEditWorkspace else {
+            return .status
+        }
+        if let selectedProjectName,
+           !selectedProjectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .workspace
+        }
+        return hasDirective ? .workspace : .status
+    }
+
+    public static func footerAccessibilityLabel(
+        footerText: String,
+        selectedProjectName: String?,
+        hasDirective: Bool,
+        needsTarget: Bool,
+        estopActive: Bool,
+        canEditWorkspace: Bool
+    ) -> String {
+        let clean = footerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let style = footerStyle(
+            selectedProjectName: selectedProjectName,
+            hasDirective: hasDirective,
+            needsTarget: needsTarget,
+            estopActive: estopActive,
+            canEditWorkspace: canEditWorkspace
+        )
+        return style.accessibilityLabel(for: clean)
     }
 
     public static func quickActions(isConnected: Bool) -> [HomeComposerQuickAction] {

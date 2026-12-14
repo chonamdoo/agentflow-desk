@@ -413,6 +413,7 @@ public struct BotLiveRunView: View {
     private let sentCount: Int
     private let initialDraft: String?
     private let onConsumeInitialDraft: (() -> Void)?
+    private let onUpdateDraft: ((ComposerDraftSnapshot) -> Void)?
     private let onSendPrompt: (String, ComposerModel?, [ChatAttachmentDraft], Bool?) -> Void
     private let onSubmitForm: (String, [String: String]) -> Void
     private let onOpenApproval: (String) -> Void
@@ -444,6 +445,8 @@ public struct BotLiveRunView: View {
         sentCount: Int = 0,
         initialDraft: String? = nil,
         onConsumeInitialDraft: (() -> Void)? = nil,
+        storedDraft: ComposerDraftSnapshot = .empty,
+        onUpdateDraft: ((ComposerDraftSnapshot) -> Void)? = nil,
         botSummary: BotSummary? = nil,
         activeConversationId: String? = nil,
         chatMessages: [BotChatMessage] = [],
@@ -591,7 +594,9 @@ public struct BotLiveRunView: View {
         self.sentCount = sentCount
         self.initialDraft = initialDraft
         self.onConsumeInitialDraft = onConsumeInitialDraft
-        self._draft = State(initialValue: Self.resolvedInitialDraft(initialDraft))
+        self.onUpdateDraft = onUpdateDraft
+        self._draft = State(initialValue: storedDraft.text.isEmpty ? Self.resolvedInitialDraft(initialDraft) : storedDraft.text)
+        self._attachments = State(initialValue: storedDraft.attachments)
         self.onSendPrompt = onSendPrompt
         self.onSubmitForm = onSubmitForm
         self.onOpenApproval = onOpenApproval
@@ -1002,6 +1007,12 @@ public struct BotLiveRunView: View {
                     }
                 )
             }
+        }
+        .onChange(of: draft) { _, updated in
+            onUpdateDraft?(ComposerDraftSnapshot(text: updated, attachments: attachments))
+        }
+        .onChange(of: attachments) { _, updated in
+            onUpdateDraft?(ComposerDraftSnapshot(text: draft, attachments: updated))
         }
         .onChange(of: sentCount) { _, _ in
             if draft.trimmingCharacters(in: .whitespacesAndNewlines) == lastSubmittedPrompt { draft = "" }
