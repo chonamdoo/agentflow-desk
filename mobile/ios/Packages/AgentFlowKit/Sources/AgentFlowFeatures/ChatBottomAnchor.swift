@@ -19,17 +19,23 @@ struct ChatScrollFollow {
 #if os(iOS)
 struct ChatBottomAnchor: UIViewRepresentable {
     var snapToBottomToken: Int = 0
+    var isEnabled: Bool = true
 
     func makeUIView(context: Context) -> AnchorView {
         let view = AnchorView()
         view.lastSnapToken = snapToBottomToken
+        view.isEnabled = isEnabled
         return view
     }
 
     func updateUIView(_ uiView: AnchorView, context: Context) {
-        if uiView.lastSnapToken != snapToBottomToken {
+        let becameEnabled = !uiView.isEnabled && isEnabled
+        uiView.isEnabled = isEnabled
+        if isEnabled && (becameEnabled || uiView.lastSnapToken != snapToBottomToken) {
             uiView.lastSnapToken = snapToBottomToken
             uiView.snapToBottom()
+        } else if !isEnabled {
+            uiView.lastSnapToken = snapToBottomToken
         }
     }
 
@@ -38,8 +44,10 @@ struct ChatBottomAnchor: UIViewRepresentable {
         private var observations: [NSKeyValueObservation] = []
         private var follow = ChatScrollFollow()
         var lastSnapToken = 0
+        var isEnabled = true
 
         func snapToBottom() {
+            guard isEnabled else { return }
             follow.snapToLatest()
             adjustAfterLayout()
         }
@@ -84,7 +92,7 @@ struct ChatBottomAnchor: UIViewRepresentable {
 
         private func adjustAfterLayout() {
             DispatchQueue.main.async { [weak self] in
-                guard let self, let scroll = self.scroll, self.follow.shouldFollow(isInteracting: self.isInteracting(scroll)) else { return }
+                guard let self, self.isEnabled, let scroll = self.scroll, self.follow.shouldFollow(isInteracting: self.isInteracting(scroll)) else { return }
                 let target = self.bottom(scroll)
                 if abs(scroll.contentOffset.y - target) > 0.5 {
                     scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: target), animated: false)

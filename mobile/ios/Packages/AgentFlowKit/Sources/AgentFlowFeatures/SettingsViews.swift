@@ -330,7 +330,12 @@ public struct SettingsView: View {
                     SettingsDiagnosticsContainer(connection: connection, actions: actionRelay)
                 }
                 if page == nil || page == .about {
-                    SettingsAboutSectionView(versionString: Self.versionString).equatable().id("settings-about")
+                    SettingsAboutSectionView(
+                        versionString: Self.versionString,
+                        channelLabel: Self.installedIdentity.channel.displayName
+                    )
+                    .equatable()
+                    .id("settings-about")
                 }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
@@ -345,7 +350,11 @@ public struct SettingsView: View {
     }
 
     private static var versionString: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "dev"
+        InstalledAppIdentity.current().version
+    }
+
+    private static var installedIdentity: InstalledAppIdentity {
+        InstalledAppIdentity.current()
     }
 }
 
@@ -1143,13 +1152,14 @@ private struct SettingsDiagnosticsSectionContent: View {
 
 private struct SettingsAboutSectionView: View, Equatable {
     let versionString: String
+    let channelLabel: String
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.versionString == rhs.versionString
+        lhs.versionString == rhs.versionString && lhs.channelLabel == rhs.channelLabel
     }
 
     var body: some View {
-        SettingsAboutSectionContent(versionString: versionString)
+        SettingsAboutSectionContent(versionString: versionString, channelLabel: channelLabel)
     }
 }
 
@@ -1159,6 +1169,7 @@ private struct SettingsAboutSectionContent: View {
     @Environment(\.settingsBodyObserver) private var bodyObserver
     #endif
     let versionString: String
+    let channelLabel: String
 
     var body: some View {
         #if DEBUG
@@ -1173,7 +1184,7 @@ private struct SettingsAboutSectionContent: View {
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
                     Spacer(minLength: 0)
-                    Text("v\(versionString)")
+                    Text("v\(versionString) · \(channelLabel)")
                         .font(AgentFlowFont.monoSmall)
                         .foregroundStyle(palette.fg4)
                 }

@@ -6,8 +6,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use af_desk_db::CreateQaRequestOutcome;
 use af_desk_db::write::{QaArtifactInput, new_uuid, sha256_lower_hex, write_json_atomic};
+use af_desk_db::{AutomationRecord, AutomationRunRecord, CreateQaRequestOutcome, DbError, DeskDb};
 use af_redact::{is_sensitive_json_key, redact_sensitive_text_untruncated};
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
@@ -24,6 +24,7 @@ use crate::artifact_security::{
 };
 use crate::auth::{IngressMode, tokens_equal};
 use crate::disk_guard::DiskGuard;
+use crate::features::read_api::registry::Registry;
 use crate::qa_browser::{QaBrowserManager, routes as qa_routes};
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{
@@ -803,6 +804,34 @@ fn validate_usage_settings_payload(body: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn public_project_id(aliases: &Registry, value: &mut Value) {
+    if let Some(Value::String(id)) = value.get_mut("projectId") {
+        aliases.public_id(id);
+    }
+}
+
+fn public_scoped_record(aliases: &Registry, value: &mut Value) {
+    public_project_id(aliases, value);
+    if let Some(scope) = value.get_mut("scope") {
+        public_project_id(aliases, scope);
+    }
+}
+
+fn public_triage_result(aliases: &Registry, mut result: (Value, i64)) -> (Value, i64) {
+    for path in [
+        "/item",
+        "/session",
+        "/existing",
+        "/start/session",
+        "/start/existing",
+    ] {
+        if let Some(record) = result.0.pointer_mut(path) {
+            public_scoped_record(aliases, record);
+        }
+    }
+    result
+}
+
 async fn handle_triage_route(
     method: &Method,
     path: &str,
@@ -814,7 +843,7 @@ async fn handle_triage_route(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let Some(project_id) = body
+        let Some(mut project_id) = body
             .get("projectId")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -867,6 +896,8 @@ async fn handle_triage_route(
             .to_string();
         let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
+            let aliases = Registry::aliases(db)?;
+            aliases.storage_id(&mut project_id);
             let allow_start = body
                 .get("policyAllowStart")
                 .and_then(Value::as_bool)
@@ -890,7 +921,9 @@ async fn handle_triage_route(
             } else {
                 body
             };
-            db.report_triage_ready(&project_id, issue_number, &title, &resolved_body)
+            let result =
+                db.report_triage_ready(&project_id, issue_number, &title, &resolved_body)?;
+            Ok(public_triage_result(&aliases, result))
         })
         .await;
         return Some(match res {
@@ -936,7 +969,8 @@ async fn handle_triage_route(
             };
             let data_dir = ctx.data_dir.to_path_buf();
             let res = run_db(ctx.db, move |db| {
-                let project_id = db.get_inbox_item(&id).ok().and_then(|item| item.project_id);
+                let aliases = Registry::aliases(db)?;
+                let project_id = db.get_inbox_item(&id)?.project_id;
                 let resolved = af_desk_db::resolve_session_body_with_enabled_provider(
                     db,
                     &data_dir,
@@ -951,7 +985,10 @@ async fn handle_triage_route(
                         message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
                     });
                 }
-                db.accept_triage_inbox_item(&id, &resolved)
+                Ok(public_triage_result(
+                    &aliases,
+                    db.accept_triage_inbox_item(&id, &resolved)?,
+                ))
             })
             .await;
             return Some(match res {
@@ -992,7 +1029,14 @@ async fn handle_triage_route(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let res = run_db(ctx.db, move |db| db.decline_triage_inbox_item(&id, &body)).await;
+            let res = run_db(ctx.db, move |db| {
+                let aliases = Registry::aliases(db)?;
+                Ok(public_triage_result(
+                    &aliases,
+                    db.decline_triage_inbox_item(&id, &body)?,
+                ))
+            })
+            .await;
             return Some(match res {
                 Ok((mut val, seq)) => {
                     if let Some(obj) = val.as_object_mut() {
@@ -1047,6 +1091,77 @@ fn automation_matches_bot(auto: &af_desk_db::AutomationRecord, bot_id: &str) -> 
         .is_some_and(|c| c == bot_id || c == bot_prefix)
 }
 
+fn storage_filter(aliases: &Registry, mut id: Option<String>) -> Option<String> {
+    if let Some(id) = &mut id {
+        aliases.storage_id(id);
+    }
+    id
+}
+
+fn map_target(target: &mut Value, map: impl Fn(&mut String)) {
+    for field in ["projectId", "project_id"] {
+        if let Some(Value::String(id)) = target.get_mut(field) {
+            map(id);
+        }
+    }
+}
+
+fn storage_automation_target(aliases: &Registry, payload: &mut Value) {
+    if let Some(target) = payload.get_mut("target") {
+        map_target(target, |id| {
+            let trimmed = id.trim();
+            if trimmed.len() != id.len() {
+                *id = trimmed.to_owned();
+            }
+            aliases.storage_id(id);
+        });
+    }
+}
+
+fn public_run(aliases: &Registry, run: &mut AutomationRunRecord) {
+    if let Some(id) = &mut run.project_id {
+        aliases.public_id(id);
+    }
+    public_project_id(aliases, &mut run.scope);
+}
+
+fn public_automation_item(aliases: &Registry, item: &mut Value) {
+    if let Some(target) = item.pointer_mut("/automation/target") {
+        public_project_id(aliases, target);
+    }
+    if let Some(Value::Array(states)) = item.get_mut("states") {
+        for state in states {
+            public_project_id(aliases, state);
+        }
+    }
+    if let Some(run) = item.get_mut("lastRun") {
+        public_scoped_record(aliases, run);
+    }
+}
+
+fn automation_response(
+    db: &DeskDb,
+    aliases: &Registry,
+    data_dir: Option<&Path>,
+    mut auto: AutomationRecord,
+    project: Option<&str>,
+) -> Result<Value, DbError> {
+    if let Some(dir) = data_dir {
+        let mut items = crate::automation_engine::build_automation_list_items(
+            db,
+            Some(dir),
+            std::slice::from_ref(&auto),
+            project,
+        )?;
+        let mut item = items.pop().unwrap_or_else(|| json!({}));
+        public_automation_item(aliases, &mut item);
+        Ok(item)
+    } else {
+        map_target(&mut auto.target, |id| aliases.public_id(id));
+        Ok(serde_json::to_value(auto)?)
+    }
+}
+
 async fn handle_automations(
     method: &Method,
     path: &str,
@@ -1073,6 +1188,8 @@ async fn handle_automations(
                 let want_list_envelope = project_filter.is_some() || format_list;
                 let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
+                    let aliases = Registry::aliases(db)?;
+                    let project_filter = storage_filter(&aliases, project_filter);
                     let mut list = db.list_automations()?;
                     if let Some(ref bid) = bot_filter {
                         list.retain(|a| automation_matches_bot(a, bid));
@@ -1083,15 +1200,21 @@ async fn handle_automations(
                         });
                     }
                     if want_list_envelope {
-                        let items = crate::automation_engine::build_automation_list_items(
+                        let mut items = crate::automation_engine::build_automation_list_items(
                             db,
                             Some(&data_dir),
                             &list,
                             project_filter.as_deref(),
                         )?;
+                        for item in &mut items {
+                            public_automation_item(&aliases, item);
+                        }
                         Ok(json!({ "automations": items, "errors": [] }))
                     } else {
-                        Ok(serde_json::to_value(&list)?)
+                        for auto in &mut list {
+                            map_target(&mut auto.target, |id| aliases.public_id(id));
+                        }
+                        Ok(serde_json::to_value(list)?)
                     }
                 })
                 .await;
@@ -1107,36 +1230,29 @@ async fn handle_automations(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
-                let resolved = match crate::automations_catalog::resolve_create_automation_payload(
-                    &body,
-                    ctx.data_dir,
-                ) {
-                    Ok(v) => v,
-                    Err((status, code, msg)) => {
-                        return Some(json_error_opts(
-                            status,
-                            code,
-                            &msg,
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ));
-                    }
-                };
+                let mut resolved =
+                    match crate::automations_catalog::resolve_create_automation_payload(
+                        &body,
+                        ctx.data_dir,
+                    ) {
+                        Ok(v) => v,
+                        Err((status, code, msg)) => {
+                            return Some(json_error_opts(
+                                status,
+                                code,
+                                &msg,
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
+                    };
                 let create_actor = ctx.actor.to_string();
                 let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
+                    let aliases = Registry::aliases(db)?;
+                    storage_automation_target(&aliases, &mut resolved);
                     let auto = db.create_automation_with_actor(&resolved, &create_actor)?;
-                    if format_list {
-                        let mut items = crate::automation_engine::build_automation_list_items(
-                            db,
-                            Some(&data_dir),
-                            std::slice::from_ref(&auto),
-                            None,
-                        )?;
-                        Ok(items.pop().unwrap_or_else(|| json!({})))
-                    } else {
-                        Ok(serde_json::to_value(&auto)?)
-                    }
+                    automation_response(db, &aliases, format_list.then_some(&data_dir), auto, None)
                 })
                 .await;
                 Some(match res {
@@ -1195,13 +1311,19 @@ async fn handle_automations(
             };
             let import_actor = ctx.actor.to_string();
             let res = run_db(ctx.db, move |db| {
-                crate::automation_engine::import_sharing_source(
+                let aliases = Registry::aliases(db)?;
+                let pid = storage_filter(&aliases, pid);
+                let (mut created, failed) = crate::automation_engine::import_sharing_source(
                     db,
                     &source,
                     pid.as_deref(),
                     select.as_deref(),
                     &import_actor,
-                )
+                )?;
+                for item in &mut created {
+                    public_automation_item(&aliases, item);
+                }
+                Ok((created, failed))
             })
             .await;
             return Some(match res {
@@ -1244,7 +1366,16 @@ async fn handle_automations(
         };
         let import_actor = ctx.actor.to_string();
         let res = run_db(ctx.db, move |db| {
-            db.import_automations_with_actor(&items, &import_actor)
+            let aliases = Registry::aliases(db)?;
+            let mut items = items;
+            for item in &mut items {
+                storage_automation_target(&aliases, item);
+            }
+            let mut imported = db.import_automations_with_actor(&items, &import_actor)?;
+            for auto in &mut imported {
+                map_target(&mut auto.target, |id| aliases.public_id(id));
+            }
+            Ok(imported)
         })
         .await;
         return Some(match res {
@@ -1398,7 +1529,13 @@ async fn handle_automations(
     if path == "/automations/reload" && *method == Method::POST {
         let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            crate::automation_engine::build_automation_list_response(db, Some(&data_dir))
+            let aliases = Registry::aliases(db)?;
+            let (count, mut items) =
+                crate::automation_engine::build_automation_list_response(db, Some(&data_dir))?;
+            for item in &mut items {
+                public_automation_item(&aliases, item);
+            }
+            Ok((count, items))
         })
         .await;
         return Some(match res {
@@ -1442,15 +1579,29 @@ async fn handle_automations(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let payload = body.get("payload").cloned().unwrap_or_else(|| json!({}));
-        let dispatched = if let Some(ref server_state) = ctx.server_state {
+        let dispatched = if let Some(server_state) = &ctx.server_state {
+            let aliases = match run_db(ctx.db, Registry::aliases).await {
+                Ok(aliases) => aliases,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            let pid = storage_filter(&aliases, pid.map(str::to_owned));
             let runtime = crate::automation_engine::AutomationRuntime {
                 db: Arc::clone(ctx.db),
                 state: Arc::clone(&server_state.batch3_state),
                 realtime: Arc::clone(&server_state.batch4_state),
                 data_dir: ctx.data_dir.to_path_buf(),
             };
-            crate::automation_engine::dispatch_automation_event(&runtime, event_type, pid, &payload)
-                .await
+            let mut runs = crate::automation_engine::dispatch_automation_event(
+                &runtime,
+                event_type,
+                pid.as_deref(),
+                &payload,
+            )
+            .await;
+            for run in &mut runs {
+                public_run(&aliases, run);
+            }
+            runs
         } else {
             Vec::new()
         };
@@ -1467,7 +1618,15 @@ async fn handle_automations(
     }
 
     if path == "/automations/export" && *method == Method::GET {
-        let res = run_db(ctx.db, |db| db.list_automations()).await;
+        let res = run_db(ctx.db, |db| {
+            let aliases = Registry::aliases(db)?;
+            let mut list = db.list_automations()?;
+            for auto in &mut list {
+                map_target(&mut auto.target, |id| aliases.public_id(id));
+            }
+            Ok(list)
+        })
+        .await;
         return Some(match res {
             Ok(list) => {
                 let raw = json!({ "automations": list });
@@ -1498,12 +1657,20 @@ async fn handle_automations(
             .unwrap_or(20);
         let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            crate::automations_catalog::list_upcoming_runs(
+            let aliases = Registry::aliases(db)?;
+            let project_id = storage_filter(&aliases, project_id);
+            let mut upcoming = crate::automations_catalog::list_upcoming_runs(
                 db,
                 &data_dir,
                 project_id.as_deref(),
                 limit,
-            )
+            )?;
+            if let Value::Array(items) = &mut upcoming {
+                for item in items {
+                    public_project_id(&aliases, item);
+                }
+            }
+            Ok(upcoming)
         })
         .await;
         return Some(match res {
@@ -1547,15 +1714,20 @@ async fn handle_automations(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let res = run_db(ctx.db, move |db| {
-            let runs = db.list_scheduled_runs_filtered(
+            let aliases = Registry::aliases(db)?;
+            let project_filter = storage_filter(&aliases, project_filter);
+            let mut runs = db.list_scheduled_runs_filtered(
                 project_filter.as_deref(),
                 automation_filter.as_deref(),
                 status_filter.as_deref(),
                 limit,
             )?;
             Ok(runs
-                .iter()
-                .map(crate::automation_engine::run_to_contract)
+                .iter_mut()
+                .map(|run| {
+                    public_run(&aliases, run);
+                    crate::automation_engine::run_to_contract(run)
+                })
                 .collect::<Vec<_>>())
         })
         .await;
@@ -1599,9 +1771,17 @@ async fn handle_automations(
                     data_dir: ctx.data_dir.to_path_buf(),
                 }
             });
+            let aliases = match run_db(ctx.db, Registry::aliases).await {
+                Ok(aliases) => aliases,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
             let res =
                 crate::automation_engine::cancel_automation_run_with_turn(rt.as_ref(), ctx.db, rid)
-                    .await;
+                    .await
+                    .map(|mut run| {
+                        public_run(&aliases, &mut run);
+                        run
+                    });
             return Some(match res {
                 Ok(run) => json_response_opts(
                     StatusCode::OK,
@@ -1614,7 +1794,13 @@ async fn handle_automations(
         }
         if !rest.contains('/') && *method == Method::GET {
             let run_id = rest.to_string();
-            let res = run_db(ctx.db, move |db| db.get_automation_run(&run_id)).await;
+            let res = run_db(ctx.db, move |db| {
+                let aliases = Registry::aliases(db)?;
+                let mut run = db.get_automation_run(&run_id)?;
+                public_run(&aliases, &mut run);
+                Ok(run)
+            })
+            .await;
             return Some(match res {
                 Ok(run) => json_response_opts(
                     StatusCode::OK,
@@ -1633,26 +1819,32 @@ async fn handle_automations(
         if pid.is_empty() || pid.contains('/') {
             return None;
         }
-        let project_id = pid.to_string();
+        let mut project_id = match decode_path_id(pid, "Project id", false, ctx) {
+            Ok(v) => v,
+            Err(resp) => return Some(*resp),
+        };
         match (method, sub) {
-            (&Method::GET, "settings") => {
-                let res = run_db(ctx.db, move |db| {
-                    db.get_project_automation_settings(&project_id)
-                })
-                .await;
-                return Some(match res {
-                    Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-                    Err(err) => db_error_response(err, &b1),
-                });
-            }
-            (&Method::PATCH, "settings") => {
-                let body = match parse_json_body(ctx.body, ctx) {
-                    Ok(v) => v,
-                    Err(r) => return Some(*r),
+            (&Method::GET | &Method::PATCH, "settings") => {
+                let enabled = if *method == Method::PATCH {
+                    let body = match parse_json_body(ctx.body, ctx) {
+                        Ok(v) => v,
+                        Err(r) => return Some(*r),
+                    };
+                    Some(body.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+                } else {
+                    None
                 };
-                let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
                 let res = run_db(ctx.db, move |db| {
-                    db.set_project_automation_settings(&project_id, enabled)
+                    let aliases = Registry::aliases(db)?;
+                    aliases.storage_id(&mut project_id);
+                    let mut settings = match enabled {
+                        Some(enabled) => {
+                            db.set_project_automation_settings(&project_id, enabled)?
+                        }
+                        None => db.get_project_automation_settings(&project_id)?,
+                    };
+                    public_project_id(&aliases, &mut settings);
+                    Ok(settings)
                 })
                 .await;
                 return Some(match res {
@@ -1669,13 +1861,23 @@ async fn handle_automations(
                 let data_dir = ctx.data_dir.to_path_buf();
                 let starter_actor = ctx.actor.to_string();
                 let res = run_db(ctx.db, move |db| {
-                    crate::automations_catalog::create_starter_set(
+                    let aliases = Registry::aliases(db)?;
+                    aliases.storage_id(&mut project_id);
+                    let mut result = crate::automations_catalog::create_starter_set(
                         db,
                         &data_dir,
                         &project_id,
                         enable,
                         &starter_actor,
-                    )
+                    )?;
+                    if let Some(Value::Array(autos)) = result.get_mut("automations") {
+                        for auto in autos {
+                            if let Some(target) = auto.get_mut("target") {
+                                public_project_id(&aliases, target);
+                            }
+                        }
+                    }
+                    Ok(result)
                 })
                 .await;
                 return Some(match res {
@@ -1695,18 +1897,9 @@ async fn handle_automations(
             (&Method::GET, None) => {
                 let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
+                    let aliases = Registry::aliases(db)?;
                     let auto = db.get_automation(&id)?;
-                    if format_list {
-                        let mut items = crate::automation_engine::build_automation_list_items(
-                            db,
-                            Some(&data_dir),
-                            std::slice::from_ref(&auto),
-                            None,
-                        )?;
-                        Ok(items.pop().unwrap_or_else(|| json!({})))
-                    } else {
-                        Ok(serde_json::to_value(&auto)?)
-                    }
+                    automation_response(db, &aliases, format_list.then_some(&data_dir), auto, None)
                 })
                 .await;
                 return Some(match res {
@@ -1736,19 +1929,12 @@ async fn handle_automations(
                 let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
                 let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
+                    let aliases = Registry::aliases(db)?;
+                    let mut body = body;
+                    storage_automation_target(&aliases, &mut body);
                     let auto =
                         db.update_automation_with_actor(&id, &body, &patch_actor, is_owner)?;
-                    if format_list {
-                        let mut items = crate::automation_engine::build_automation_list_items(
-                            db,
-                            Some(&data_dir),
-                            std::slice::from_ref(&auto),
-                            None,
-                        )?;
-                        Ok(items.pop().unwrap_or_else(|| json!({})))
-                    } else {
-                        Ok(serde_json::to_value(&auto)?)
-                    }
+                    automation_response(db, &aliases, format_list.then_some(&data_dir), auto, None)
                 })
                 .await;
                 return Some(match res {
@@ -1800,6 +1986,8 @@ async fn handle_automations(
                     .map(ToString::to_string);
                 let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
+                    let aliases = Registry::aliases(db)?;
+                    let project_id = storage_filter(&aliases, project_id);
                     let current = db.get_automation(&id)?;
                     let is_all_projects =
                         crate::automation_engine::target_project_id(&current.target).is_none();
@@ -1811,17 +1999,13 @@ async fn handle_automations(
                     } else {
                         db.update_automation(&id, &json!({ "enabled": enabled }))?
                     };
-                    if format_list {
-                        let mut items = crate::automation_engine::build_automation_list_items(
-                            db,
-                            Some(&data_dir),
-                            std::slice::from_ref(&auto),
-                            project_id.as_deref(),
-                        )?;
-                        Ok(items.pop().unwrap_or_else(|| json!({})))
-                    } else {
-                        Ok(serde_json::to_value(&auto)?)
-                    }
+                    automation_response(
+                        db,
+                        &aliases,
+                        format_list.then_some(&data_dir),
+                        auto,
+                        project_id.as_deref(),
+                    )
                 })
                 .await;
                 return Some(match res {
@@ -1843,10 +2027,17 @@ async fn handle_automations(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
-                let pid = body
-                    .get("projectId")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
+                let aliases = match run_db(ctx.db, Registry::aliases).await {
+                    Ok(aliases) => aliases,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
+                let pid = storage_filter(
+                    &aliases,
+                    body.get("projectId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .map(ToString::to_string),
+                );
                 let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
                 let conflict = body.get("conflict").filter(|v| !v.is_null()).cloned();
                 let context = body.get("context").filter(|v| !v.is_null()).cloned();
@@ -1871,7 +2062,7 @@ async fn handle_automations(
                         .await
                         {
                             Ok(outcome) => {
-                                let out_body = match outcome {
+                                let mut out_body = match outcome {
                                     ManualRunOutcome::Started(run) => {
                                         json!({ "status": "started", "run": crate::automation_engine::run_to_contract(&run), "sessionId": run.session_id })
                                     }
@@ -1889,6 +2080,9 @@ async fn handle_automations(
                                         json!({ "status": "joined", "sessionId": session_id })
                                     }
                                 };
+                                if let Some(run) = out_body.get_mut("run") {
+                                    public_scoped_record(&aliases, run);
+                                }
                                 json_response_opts(
                                     StatusCode::OK,
                                     &out_body,
@@ -1896,20 +2090,25 @@ async fn handle_automations(
                                     ctx.skip_csp,
                                 )
                             }
-                            Err(AutomationExecuteError::Conflict(existing)) => json_response_opts(
-                                StatusCode::CONFLICT,
-                                &json!({
-                                    "error": {
-                                        "code": "automation_run_conflict",
-                                        "message": "Automation already has an active run",
+                            Err(AutomationExecuteError::Conflict(mut existing)) => {
+                                for run in &mut existing {
+                                    public_scoped_record(&aliases, run);
+                                }
+                                json_response_opts(
+                                    StatusCode::CONFLICT,
+                                    &json!({
+                                        "error": {
+                                            "code": "automation_run_conflict",
+                                            "message": "Automation already has an active run",
+                                            "existing": existing,
+                                        },
+                                        "status": "conflict",
                                         "existing": existing,
-                                    },
-                                    "status": "conflict",
-                                    "existing": existing,
-                                }),
-                                ctx.csp_host,
-                                ctx.skip_csp,
-                            ),
+                                    }),
+                                    ctx.csp_host,
+                                    ctx.skip_csp,
+                                )
+                            }
                             Err(AutomationExecuteError::PolicyDenied(reason)) => {
                                 crate::policy_shadow::stop_deny_http_response(
                                     reason,
@@ -1929,8 +2128,8 @@ async fn handle_automations(
                 }
                 let host_mode_fb = ctx.host_state.current_mode();
                 let data_dir_fb = ctx.data_dir.to_path_buf();
-                let id_fb = id.clone();
-                let pid_fb = pid.clone();
+                let id_fb = id;
+                let pid_fb = pid;
                 let stop_fb = run_db(ctx.db, move |db| {
                     let auto = db.get_automation(&id_fb)?;
                     let settings = af_desk_db::read_settings_json(&data_dir_fb);
@@ -1948,7 +2147,9 @@ async fn handle_automations(
                     ) {
                         return Err(crate::policy_shadow::stop_deny_db_error(reason));
                     }
-                    db.create_automation_run(&id_fb, pid_fb.as_deref())
+                    let mut run = db.create_automation_run(&id_fb, pid_fb.as_deref())?;
+                    public_run(&aliases, &mut run);
+                    Ok(run)
                 })
                 .await;
                 return Some(match stop_fb {
@@ -1983,21 +2184,28 @@ async fn handle_automations(
                     .get("projectId")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("_global")
-                    .to_string();
+                    .filter(|s| !s.is_empty() && *s != "_global")
+                    .map(str::to_owned);
                 let data_dir = ctx.data_dir.to_path_buf();
                 let action_kind = sub.unwrap_or_default().to_string();
                 let res = run_db(ctx.db, move |db| {
+                    let aliases = Registry::aliases(db)?;
+                    let pid = storage_filter(&aliases, pid);
+                    let scope_pid = pid.as_deref();
                     let auto = db.get_automation(&id)?;
-                    db.set_automation_schedule_flag(&id, &pid, paused, skip, clear)?;
-                    let scope_pid = (pid != "_global").then_some(pid.as_str());
+                    db.set_automation_schedule_flag(
+                        &id,
+                        scope_pid.unwrap_or("_global"),
+                        paused,
+                        skip,
+                        clear,
+                    )?;
                     if action_kind == "skip-next" || action_kind == "unskip-next" {
                         let upcoming = crate::automations_catalog::list_upcoming_runs(
                             db, &data_dir, scope_pid, 100,
                         )?;
                         let want_skipped = action_kind == "skip-next";
-                        let matched = upcoming
+                        let mut matched = upcoming
                             .as_array()
                             .and_then(|arr| {
                                 arr.iter().find(|item| {
@@ -2013,19 +2221,15 @@ async fn handle_automations(
                             })
                             .cloned()
                             .unwrap_or(Value::Null);
+                        public_project_id(&aliases, &mut matched);
                         if want_skipped {
                             Ok(json!({ "ok": true, "skipped": matched }))
                         } else {
                             Ok(json!({ "ok": true, "next": matched }))
                         }
                     } else {
-                        let mut items = crate::automation_engine::build_automation_list_items(
-                            db,
-                            Some(&data_dir),
-                            std::slice::from_ref(&auto),
-                            scope_pid,
-                        )?;
-                        let mut out = items.pop().unwrap_or_else(|| json!({}));
+                        let mut out =
+                            automation_response(db, &aliases, Some(&data_dir), auto, scope_pid)?;
                         if let Some(obj) = out.as_object_mut() {
                             obj.insert("ok".to_string(), json!(true));
                         }
@@ -2048,7 +2252,11 @@ async fn handle_automations(
                 });
             }
             (&Method::GET, Some("export")) => {
-                let res = run_db(ctx.db, move |db| db.get_automation(&id)).await;
+                let res = run_db(ctx.db, move |db| {
+                    let aliases = Registry::aliases(db)?;
+                    automation_response(db, &aliases, None, db.get_automation(&id)?, None)
+                })
+                .await;
                 return Some(match res {
                     Ok(a) => json_response_opts(StatusCode::OK, &a, ctx.csp_host, ctx.skip_csp),
                     Err(err) => db_error_response(err, &b1),
@@ -2058,6 +2266,7 @@ async fn handle_automations(
                 let dup_actor = ctx.actor.to_string();
                 let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
+                    let aliases = Registry::aliases(db)?;
                     let orig = db.get_automation(&id)?;
                     let auto = db.create_automation_with_actor(
                         &json!({
@@ -2071,17 +2280,7 @@ async fn handle_automations(
                         }),
                         &dup_actor,
                     )?;
-                    if format_list {
-                        let mut items = crate::automation_engine::build_automation_list_items(
-                            db,
-                            Some(&data_dir),
-                            std::slice::from_ref(&auto),
-                            None,
-                        )?;
-                        Ok(items.pop().unwrap_or_else(|| json!({})))
-                    } else {
-                        Ok(serde_json::to_value(&auto)?)
-                    }
+                    automation_response(db, &aliases, format_list.then_some(&data_dir), auto, None)
                 })
                 .await;
                 return Some(match res {
@@ -2222,25 +2421,51 @@ async fn fail_sync(
     let _ = run_db(ctx.db, move |db| db.record_github_sync_error(&pid, &msg)).await;
     github_port_error_response(err, ctx)
 }
+fn public_github_record(aliases: &Registry, record: &mut Value) {
+    public_project_id(aliases, record);
+    if let Some((stored, suffix)) = record
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|id| id.split_once(':'))
+        && let Some(public) = record.get("projectId").and_then(Value::as_str)
+        && stored != public
+    {
+        record["id"] = Value::String(format!("{public}:{suffix}"));
+    }
+}
+
 async fn find_pr_and_project(
     ctx: &Batch2Context<'_>,
-    pr_ref: String,
+    aliases: &Registry,
+    mut pr_ref: String,
     project_id: Option<String>,
 ) -> Result<(Value, Option<af_desk_db::ProjectRecord>), Box<Response<Full<Bytes>>>> {
-    run_db(ctx.db, move |db| {
+    let project_id = storage_filter(aliases, project_id);
+    if let Some((prefix, _)) = pr_ref.split_once(':') {
+        let mut pid = prefix.trim().to_owned();
+        aliases.storage_id(&mut pid);
+        if pid != prefix {
+            pr_ref.replace_range(..prefix.len(), &pid);
+        }
+    }
+    let (mut pr, project) = run_db(ctx.db, move |db| {
         let pr = db.find_github_pr(&pr_ref, project_id.as_deref())?;
         let project = pr
             .get("projectId")
             .and_then(Value::as_str)
-            .and_then(|pid| db.get_project(pid).ok());
+            .map(|pid| db.get_project(pid))
+            .transpose()?;
         Ok((pr, project))
     })
     .await
-    .map_err(|err| Box::new(db_error_response(err, &ctx.as_batch1())))
+    .map_err(|err| Box::new(db_error_response(err, &ctx.as_batch1())))?;
+    public_github_record(aliases, &mut pr);
+    Ok((pr, project))
 }
 async fn list_project_github(
     ctx: &Batch2Context<'_>,
     gh: &crate::factory::github_gh::GhCli,
+    aliases: &Registry,
     pid: String,
     is_pr: bool,
 ) -> Response<Full<Bytes>> {
@@ -2256,8 +2481,14 @@ async fn list_project_github(
         ))),
     );
     match res {
-        Ok((mut list, sync)) => {
+        Ok((mut list, mut sync)) => {
             filter_github_list(&mut list, ctx.raw_query, is_pr);
+            for record in &mut list {
+                public_github_record(aliases, record);
+            }
+            if let Some(sync) = &mut sync {
+                public_project_id(aliases, sync);
+            }
             gh_json(
                 StatusCode::OK,
                 &json!({ "connection": conn, "sync": sync, (if is_pr { "prs" } else { "issues" }): list }),
@@ -2268,7 +2499,7 @@ async fn list_project_github(
     }
 }
 
-fn decode_github_path_id(
+fn decode_path_id(
     raw: &str,
     label: &str,
     allow_slash: bool,
@@ -2315,13 +2546,20 @@ async fn handle_github(
         && !sid.contains('/')
         && is_get
     {
-        let session_id = match decode_github_path_id(sid, "Session id", false, ctx) {
+        let session_id = match decode_path_id(sid, "Session id", false, ctx) {
             Ok(v) => v,
             Err(resp) => return Some(*resp),
         };
         let (conn, res) = tokio::join!(
             gh.connection_status(),
-            run_db(ctx.db, move |db| db.list_session_github(&session_id))
+            run_db(ctx.db, move |db| {
+                let aliases = Registry::aliases(db)?;
+                let mut links = db.list_session_github(&session_id)?;
+                if let Some(pr) = links.get_mut("pr") {
+                    public_github_record(&aliases, pr);
+                }
+                Ok(links)
+            })
         );
         return Some(match res {
             Ok(links) => gh_json(
@@ -2338,6 +2576,10 @@ async fn handle_github(
     }
 
     if let Some(pr_rest) = path.strip_prefix("/prs/") {
+        let aliases = match run_db(ctx.db, Registry::aliases).await {
+            Ok(aliases) => aliases,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
         if let Some(pr_id) = pr_rest.strip_suffix("/merge")
             && *method == Method::POST
         {
@@ -2367,14 +2609,15 @@ async fn handle_github(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let pr_ref = match decode_github_path_id(pr_id, "Pull request identifier", true, ctx) {
+            let pr_ref = match decode_path_id(pr_id, "Pull request identifier", true, ctx) {
                 Ok(v) => v,
                 Err(resp) => return Some(*resp),
             };
-            let (pr, project_opt) = match find_pr_and_project(ctx, pr_ref, project_id_opt).await {
-                Ok(pair) => pair,
-                Err(resp) => return Some(*resp),
-            };
+            let (pr, project_opt) =
+                match find_pr_and_project(ctx, &aliases, pr_ref, project_id_opt).await {
+                    Ok(pair) => pair,
+                    Err(resp) => return Some(*resp),
+                };
             let Some(project) = project_opt else {
                 return Some(gh_err(
                     StatusCode::NOT_FOUND,
@@ -2433,7 +2676,7 @@ async fn handle_github(
                 Ok(sha_opt) => sha_opt,
                 Err(err) => return Some(github_port_error_response(err, ctx)),
             };
-            let pid_mark = project.id.clone();
+            let pid_mark = project.id;
             let number_i64 = i64::try_from(number).unwrap_or(i64::MAX);
             return Some(
                 match run_db(ctx.db, move |db| {
@@ -2441,18 +2684,20 @@ async fn handle_github(
                 })
                 .await
                 {
-                    Ok(pr_val) => gh_json(
-                        StatusCode::OK,
-                        &json!({ "ok": true, "merged": true, "sha": merge_sha, "pr": pr_val }),
-                        ctx,
-                    ),
+                    Ok(mut pr_val) => {
+                        public_github_record(&aliases, &mut pr_val);
+                        gh_json(
+                            StatusCode::OK,
+                            &json!({ "ok": true, "merged": true, "sha": merge_sha, "pr": pr_val }),
+                            ctx,
+                        )
+                    }
                     Err(err) => db_error_response(err, &b1),
                 },
             );
         }
         if is_get {
-            let pr_ref = match decode_github_path_id(pr_rest, "Pull request identifier", true, ctx)
-            {
+            let pr_ref = match decode_path_id(pr_rest, "Pull request identifier", true, ctx) {
                 Ok(v) => v,
                 Err(resp) => return Some(*resp),
             };
@@ -2460,10 +2705,11 @@ async fn handle_github(
                 .get("projectId")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            let (mut pr, project_opt) = match find_pr_and_project(ctx, pr_ref, project_id).await {
-                Ok(pair) => pair,
-                Err(resp) => return Some(*resp),
-            };
+            let (mut pr, project_opt) =
+                match find_pr_and_project(ctx, &aliases, pr_ref, project_id).await {
+                    Ok(pair) => pair,
+                    Err(resp) => return Some(*resp),
+                };
             let number = pr["number"].as_u64().unwrap_or(0);
             if number > 0
                 && let Some(repo) = project_opt
@@ -2501,10 +2747,16 @@ async fn handle_github(
         if pid.contains('/') {
             return Some(gh_bad_req("Project id is invalid", ctx));
         }
-        let project_id = match decode_github_path_id(pid, "Project id", false, ctx) {
+        let project_id = match decode_path_id(pid, "Project id", false, ctx) {
             Ok(v) => v,
             Err(resp) => return Some(*resp),
         };
+        let aliases = match run_db(ctx.db, Registry::aliases).await {
+            Ok(aliases) => aliases,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        let mut project_id = project_id;
+        aliases.storage_id(&mut project_id);
         if sub == "/sync" && *method == Method::POST {
             let repo = match load_project_repo(ctx, &project_id).await {
                 Ok(r) => r,
@@ -2529,21 +2781,24 @@ async fn handle_github(
             })
             .await;
             return Some(match res {
-                Ok((saved_issues, saved_prs, sync_status)) => {
+                Ok((mut saved_issues, mut saved_prs, sync_status)) => {
+                    for record in saved_issues.iter_mut().chain(&mut saved_prs) {
+                        public_github_record(&aliases, record);
+                    }
                     let mut payload = json!({
                         "ok": true, "projectId": project_id, "lastSyncAt": Value::Null,
                         "lastError": Value::Null, "intervalMs": 60_000, "nextSyncAt": Value::Null,
                         "repo": repo.slug(), "syncedIssues": saved_issues.len(), "syncedPrs": saved_prs.len(),
                         "issues": saved_issues, "prs": saved_prs,
                     });
-                    if let (Some(dst), Some(src)) = (
-                        payload.as_object_mut(),
-                        sync_status.and_then(|v| v.as_object().cloned()),
-                    ) {
+                    if let (Some(dst), Some(Value::Object(src))) =
+                        (payload.as_object_mut(), sync_status)
+                    {
                         for (k, v) in src {
                             dst.insert(k, v);
                         }
                     }
+                    public_project_id(&aliases, &mut payload);
                     gh_json(StatusCode::OK, &payload, ctx)
                 }
                 Err(err) => db_error_response(err, &b1),
@@ -2551,7 +2806,9 @@ async fn handle_github(
         }
         if sub == "/issues" {
             return match *method {
-                Method::GET => Some(list_project_github(ctx, &gh, project_id, false).await),
+                Method::GET => {
+                    Some(list_project_github(ctx, &gh, &aliases, project_id, false).await)
+                }
                 Method::POST => {
                     let body = match parse_json_body(ctx.body, ctx) {
                         Ok(v) => v,
@@ -2599,7 +2856,10 @@ async fn handle_github(
                         })
                         .await
                         {
-                            Ok(issue) => gh_json(StatusCode::CREATED, &issue, ctx),
+                            Ok(mut issue) => {
+                                public_project_id(&aliases, &mut issue);
+                                gh_json(StatusCode::CREATED, &issue, ctx)
+                            }
                             Err(err) => db_error_response(err, &b1),
                         },
                     )
@@ -2624,6 +2884,7 @@ async fn handle_github(
                 })
                 .await
                 {
+                    public_project_id(&aliases, &mut saved);
                     if let Some(obj) = saved.as_object_mut() {
                         obj.insert("recentComments".into(), Value::Array(comments));
                     }
@@ -2633,6 +2894,7 @@ async fn handle_github(
             return Some(
                 match run_db(ctx.db, move |db| db.get_github_issue(&project_id, number)).await {
                     Ok(mut issue) => {
+                        public_project_id(&aliases, &mut issue);
                         if let Some(obj) = issue.as_object_mut() {
                             obj.insert("recentComments".into(), json!([]));
                         }
@@ -2643,7 +2905,7 @@ async fn handle_github(
             );
         }
         if sub == "/prs" && *method == Method::GET {
-            return Some(list_project_github(ctx, &gh, project_id, true).await);
+            return Some(list_project_github(ctx, &gh, &aliases, project_id, true).await);
         }
     }
     None

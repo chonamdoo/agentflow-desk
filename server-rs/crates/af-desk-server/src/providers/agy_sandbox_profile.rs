@@ -849,7 +849,7 @@ fn build_seatbelt_profile_with_leader(
         out.push_str(")\n");
     }
     #[cfg(target_os = "macos")]
-    if let Ok(root) = crate::skill_mcp::sandbox_catalog_root()
+    if let Ok(root) = sandbox_catalog_root()
         && denied_paths.contains(&root)
         && allowed_paths.iter().any(|p| is_sandbox_catalog(p, &root))
     {
@@ -943,6 +943,11 @@ fn build_seatbelt_profile_with_leader(
         ));
     }
     Ok((out, canon_leader_tmp))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn sandbox_catalog_root() -> std::io::Result<PathBuf> {
+    Ok(fs::canonicalize(std::env::temp_dir())?.join("af-private-skill-catalogs"))
 }
 
 pub fn build_seatbelt_profile(config: &AgyPmSandboxConfig) -> Result<String, AgyPmSandboxError> {
@@ -1272,11 +1277,10 @@ pub fn collect_default_read_policy_for(
     let abs_cwd = absolute_path(cwd);
     let mut denied_read_paths = Vec::new();
     #[cfg(target_os = "macos")]
-    let catalog_root =
-        crate::skill_mcp::sandbox_catalog_root().map_err(|e| AgyPmSandboxError::InvalidPath {
-            field: "skill_catalog",
-            detail: e.to_string(),
-        })?;
+    let catalog_root = sandbox_catalog_root().map_err(|e| AgyPmSandboxError::InvalidPath {
+        field: "skill_catalog",
+        detail: e.to_string(),
+    })?;
     #[cfg(target_os = "macos")]
     push_unique_path(
         &mut denied_read_paths,

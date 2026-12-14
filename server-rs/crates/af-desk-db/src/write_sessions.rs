@@ -723,6 +723,20 @@ pub struct PriorFlagNarrow<'a> {
     pub narrow: &'a dyn Fn(&str) -> Option<String>,
 }
 
+pub type SessionTurnPublishHook<'a> = &'a mut dyn FnMut() -> std::io::Result<()>;
+
+pub type SessionTurnNarrowContext<'a, 'b, 'c, 'd> = (
+    Option<&'a crate::pm_swarm::RoleTurnGuard>,
+    &'b PriorFlagNarrow<'c>,
+    Option<SessionTurnPublishHook<'d>>,
+);
+
+type SessionTurnInnerContext<'a, 'b, 'c, 'd> = (
+    Option<&'a crate::pm_swarm::RoleTurnGuard>,
+    Option<&'b PriorFlagNarrow<'c>>,
+    Option<SessionTurnPublishHook<'d>>,
+);
+
 fn narrow_prior_flag_on_tx(tx: &Connection, prior: &PriorFlagNarrow<'_>) -> Result<(), DbError> {
     let previous: Option<String> = tx
         .query_row(
@@ -1084,15 +1098,15 @@ pub fn repair_duplicate_empty_role_sessions_on_conn(
             let changed = update_stmt.execute(params![dup_id, now])?;
             if changed > 0 {
                 archived_count += changed;
-                if let Ok(updated) = get_session_on_conn(conn, &dup_id) {
-                    if let Ok(updated_val) = serialize_session_record_value(&updated) {
-                        let _ = append_event_on_conn(
-                            conn,
-                            Some(&dup_id),
-                            "session.updated",
-                            &json!({ "session": updated_val, "archived": true }),
-                        );
-                    }
+                if let Ok(updated) = get_session_on_conn(conn, &dup_id)
+                    && let Ok(updated_val) = serialize_session_record_value(&updated)
+                {
+                    let _ = append_event_on_conn(
+                        conn,
+                        Some(&dup_id),
+                        "session.updated",
+                        &json!({ "session": updated_val, "archived": true }),
+                    );
                 }
             }
         }
@@ -2463,11 +2477,7 @@ impl DeskDb {
         action: &str,
         body: &Value,
         models: (Option<&ChatTurnModel>, &TurnEffortPatch),
-        (role_guard, prior, publish): (
-            Option<&crate::pm_swarm::RoleTurnGuard>,
-            &PriorFlagNarrow<'_>,
-            Option<&mut dyn FnMut() -> std::io::Result<()>>,
-        ),
+        (role_guard, prior, publish): SessionTurnNarrowContext<'_, '_, '_, '_>,
         origin: TurnOrigin,
     ) -> Result<Value, DbError> {
         self.append_session_turn_inner(
@@ -2486,11 +2496,7 @@ impl DeskDb {
         action: &str,
         body: &Value,
         (selection, effort_patch): (Option<&ChatTurnModel>, &TurnEffortPatch),
-        (role_guard, prior, publish): (
-            Option<&crate::pm_swarm::RoleTurnGuard>,
-            Option<&PriorFlagNarrow<'_>>,
-            Option<&mut dyn FnMut() -> std::io::Result<()>>,
-        ),
+        (role_guard, prior, publish): SessionTurnInnerContext<'_, '_, '_, '_>,
         origin: TurnOrigin,
     ) -> Result<Value, DbError> {
         Self::validate_session_turn_action(action)?;

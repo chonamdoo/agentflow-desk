@@ -341,11 +341,6 @@ fn write_claude_stdio_mcp_config(
     fs::canonicalize(&path)
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn sandbox_catalog_root() -> std::io::Result<PathBuf> {
-    Ok(fs::canonicalize(std::env::temp_dir())?.join("af-private-skill-catalogs"))
-}
-
 fn catalog_dir(data_dir: &Path, transport: SkillTransport) -> std::io::Result<PathBuf> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -357,7 +352,7 @@ fn catalog_dir(data_dir: &Path, transport: SkillTransport) -> std::io::Result<Pa
         #[cfg(target_os = "macos")]
         SkillTransport::SandboxedStdio => {
             use std::os::unix::fs::MetadataExt;
-            let root = sandbox_catalog_root()?;
+            let root = crate::providers::agy_sandbox_profile::sandbox_catalog_root()?;
             let temp = fs::metadata(root.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
             if temp.mode() & 0o077 != 0 {
                 return Err(std::io::ErrorKind::PermissionDenied.into());
@@ -610,6 +605,7 @@ fn format_bot_pinned_skills_index(skills: &[MaterializedSkillInput]) -> String {
     out
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn maybe_prepare_bot_skill_mcp_with_af_bin(
     db: Arc<DeskDb>,
     data_dir: PathBuf,
@@ -731,15 +727,6 @@ async fn prepare_bot_catalog(
     }
     let af_bin = resolve_af_executable(&data_dir, None).ok()?;
     prepare_pins(db, data_dir, bot_id, af_bin, transport, query).await
-}
-
-pub async fn maybe_prepare_bot_skill_mcp(
-    db: Arc<DeskDb>,
-    data_dir: PathBuf,
-    bot_id: &str,
-    provider: SupportedProvider,
-) -> Option<ActiveSkillMcpSession> {
-    prepare_bot_catalog(db, data_dir, bot_id, provider.skill_transport(), "").await
 }
 
 pub fn auto_skill_task_kind_mandatory_flag(id: &str, task_kind: AutoSkillTaskKind) -> bool {

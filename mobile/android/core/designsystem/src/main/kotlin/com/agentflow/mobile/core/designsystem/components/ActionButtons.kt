@@ -104,6 +104,9 @@ fun PrimaryActionButton(
     ) { ButtonLabel(label, icon, if (enabled) tokens.actionInk else disabledContent) }
 }
 
+internal fun secondaryActionContainerColor(tokens: AgentFlowColors): Color =
+    tokens.secondaryAction
+
 @Composable
 fun SecondaryActionButton(
     label: String,
@@ -135,7 +138,7 @@ fun SecondaryActionButton(
         shape = ButtonShape,
         border = BorderStroke(1.dp, tokens.line),
         colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = tokens.s2,
+            containerColor = secondaryActionContainerColor(tokens),
             contentColor = tokens.fg,
             disabledContentColor = tokens.fg4,
         ),

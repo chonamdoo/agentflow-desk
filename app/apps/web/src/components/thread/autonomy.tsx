@@ -1,5 +1,6 @@
 import type { AutonomyLevel, ProviderInfo } from "@codeden/contracts";
 import { Eye, type LucideIcon, ShieldAlert, ShieldCheck, ShieldOff } from "lucide-react";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 /**
@@ -52,17 +53,18 @@ export function supportsReadOnly(provider: ProviderInfo | undefined): boolean {
 }
 
 export function AutonomyBadge({ level, className }: { level: AutonomyLevel; className?: string }) {
+  const { t } = useI18n();
   const a = AUTONOMY[level];
   return (
     <span
-      title={`Permissions: ${a.description}`}
+      title={`${t("composer.permissions")}: ${t(`composer.levelHint.${level}`)}`}
       className={cn(
         "inline-flex h-6 items-center gap-1.5 rounded-md border border-border/80 px-2 text-2xs text-muted-foreground",
         className,
       )}
     >
       <a.icon className={cn("size-3", a.tone)} />
-      {a.short}
+      {t(`composer.level.${level}`)}
     </span>
   );
 }
