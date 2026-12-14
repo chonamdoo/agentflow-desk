@@ -721,11 +721,13 @@ export function GenUiFrame({
 function GenUiFormRenderer({
   block,
   locale,
+  readOnly = false,
   onSubmitReview,
   onA2UiAction,
 }: {
   block: GenUiFormBlock;
   locale: "ko" | "en";
+  readOnly?: boolean;
   onSubmitReview?: (submission: { blockId?: string; values: Record<string, string> }) => void;
   onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
 }) {
@@ -774,6 +776,7 @@ function GenUiFormRenderer({
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (readOnly) return;
     if (hasValidationErrors) {
       setSubmitAttempted(true);
       return;
@@ -830,11 +833,13 @@ function GenUiFormRenderer({
             <input
               type="text"
               name={key}
+              disabled={readOnly}
               required={field.required}
               placeholder={livePlaceholder}
               aria-invalid={showError ? true : undefined}
               value={values[key] ?? ""}
               onChange={(event) => {
+                if (readOnly) return;
                 const nextValue = event.target.value;
                 setTouchedFields((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
                 setValues((prev) => ({ ...prev, [key]: nextValue }));
@@ -861,7 +866,7 @@ function GenUiFormRenderer({
               ? "Submits to an approval card before executing"
               : "보내면 승인 카드로 올라갑니다")}
         </span>
-        <Button type="submit" variant="action" size="sm">
+        <Button type="submit" variant="action" size="sm" disabled={readOnly}>
           {safeSubmitLabel(block.submitLabel, locale)}
         </Button>
       </div>
@@ -871,10 +876,12 @@ function GenUiFormRenderer({
 
 function GenUiChoiceListRenderer({
   block,
+  readOnly = false,
   onSelectChoice,
   onA2UiAction,
 }: {
   block: GenUiChoiceListBlock;
+  readOnly?: boolean;
   onSelectChoice?: (choiceId: string, blockId?: string) => void;
   onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
 }) {
@@ -923,8 +930,10 @@ function GenUiChoiceListRenderer({
           <button
             key={hasItemClaims ? undefined : itemKeys[idx]}
             type="button"
+            disabled={readOnly}
             aria-pressed={active}
             onClick={() => {
+              if (readOnly) return;
               setSelectedId(item.id);
               const nextModel = item.bindingPath
                 ? setJsonPointer(dataModel, item.bindingPath, item.id)
@@ -1122,11 +1131,13 @@ function GenUiPreviewCardRenderer({ block }: { block: GenUiPreviewCardBlock }) {
 function GenUiToggleGroupRenderer({
   block,
   locale,
+  readOnly = false,
   onToggle,
   onA2UiAction,
 }: {
   block: GenUiToggleGroupBlock;
   locale: "ko" | "en";
+  readOnly?: boolean;
   onToggle?: (toggleId: string, enabled: boolean, blockId?: string) => void;
   onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
 }) {
@@ -1163,10 +1174,12 @@ function GenUiToggleGroupRenderer({
             <button
               type="button"
               role="switch"
+              disabled={readOnly}
               aria-checked={checked}
               aria-label={item.label}
               className="genui-switch"
               onClick={() => {
+                if (readOnly) return;
                 const next = !checked;
                 setStates((prev) => ({ ...prev, [item.id]: next }));
                 const nextModel = item.bindingPath
@@ -1199,6 +1212,7 @@ export interface GenUiSurfaceProps
   block: GenUiBlock;
   hue?: string;
   locale?: "ko" | "en";
+  readOnly?: boolean;
   onSubmitReview?: (submission: { blockId?: string; values: Record<string, string> }) => void;
   onSelectChoice?: (choiceId: string, blockId?: string) => void;
   onToggle?: (toggleId: string, enabled: boolean, blockId?: string) => void;
@@ -1210,6 +1224,7 @@ export function GenUiSurface({
   block,
   hue,
   locale = "ko",
+  readOnly = false,
   onSubmitReview,
   onSelectChoice,
   onToggle,
@@ -1245,12 +1260,14 @@ export function GenUiSurface({
       live={live}
       locale={locale}
       data-genui-kind={block.kind}
+      data-readonly={readOnly ? "true" : undefined}
       {...props}
     >
       {block.kind === "form" && (
         <GenUiFormRenderer
           block={block}
           locale={locale}
+          readOnly={readOnly}
           onSubmitReview={onSubmitReview}
           onA2UiAction={onA2UiAction}
         />
@@ -1258,6 +1275,7 @@ export function GenUiSurface({
       {block.kind === "choice_list" && (
         <GenUiChoiceListRenderer
           block={block}
+          readOnly={readOnly}
           onSelectChoice={onSelectChoice}
           onA2UiAction={onA2UiAction}
         />
@@ -1271,6 +1289,7 @@ export function GenUiSurface({
         <GenUiToggleGroupRenderer
           block={block}
           locale={locale}
+          readOnly={readOnly}
           onToggle={onToggle}
           onA2UiAction={onA2UiAction}
         />

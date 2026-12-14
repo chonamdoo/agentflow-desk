@@ -31,7 +31,11 @@ export function renderableDecisionEntries(
       if (hasChoiceOptions(entry.block)) rendered.push({ entry, generic: null });
       continue;
     }
-    const generic = normalizeServerGenUiBlock({ ...entry.block, blockId: entry.blockId });
+    const generic = normalizeServerGenUiBlock({
+      ...entry.block,
+      ...(entry.a2ui !== undefined && entry.block.a2ui === undefined ? { a2ui: entry.a2ui } : {}),
+      blockId: entry.blockId,
+    });
     if (isRenderableGenUiBlock(generic)) rendered.push({ entry, generic });
   }
   return rendered;
@@ -83,6 +87,7 @@ export function SessionDecisionSurfaces({
               key={entry.blockId}
               agentName="에이전트"
               block={generic}
+              readOnly={!selectable}
               className="min-w-0 max-w-full"
             />
           );
