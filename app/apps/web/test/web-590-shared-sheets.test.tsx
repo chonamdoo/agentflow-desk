@@ -15,6 +15,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { ActionSheetDialog } from "@/components/ui/design-system";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { BotsPage } from "@/routes/bots";
@@ -111,6 +112,12 @@ describe("Shared 590px ActionSheetDialog migration & scrim separation", () => {
     expect(sheet.getAttribute("data-sheet-width")).toBe("590");
     expect(sheet.className).toContain("max-w-[590px]");
     expect(sheet.getAttribute("role")).toBe("dialog");
+
+    const sheetHeader = sheet.querySelector('[data-slot="dialog-header"]');
+    const closeBtn = within(sheet).getByTestId("action-sheet-close-btn");
+    expect(sheetHeader?.contains(closeBtn)).toBe(true);
+    expect(sheet.querySelectorAll('[data-slot="dialog-close"]')).toHaveLength(1);
+    expect(ActionSheetDialog).toBeTypeOf("function");
 
     const overlay = document.querySelector('[data-slot="dialog-overlay"]');
     expect(overlay).toBeTruthy();
@@ -242,6 +249,9 @@ describe("Shared 590px ActionSheetDialog migration & scrim separation", () => {
     const modal = await screen.findByTestId("room-create-modal");
     expect(modal.getAttribute("data-sheet-width")).toBe("590");
     expect(modal.className).toContain("max-w-[590px]");
+    const modalHeader = modal.querySelector('[data-slot="dialog-header"]');
+    const modalCloseBtn = within(modal).getByTestId("action-sheet-close-btn");
+    expect(modalHeader?.contains(modalCloseBtn)).toBe(true);
 
     const overlay = document.querySelector('[data-slot="dialog-overlay"]');
     expect(overlay).toBeTruthy();
@@ -251,7 +261,17 @@ describe("Shared 590px ActionSheetDialog migration & scrim separation", () => {
     const submitBtn = within(modal).getByTestId("room-create-submit-btn") as HTMLButtonElement;
     expect(submitBtn.disabled).toBe(true);
 
-    fireEvent.click(within(modal).getByTestId("room-create-cancel-btn"));
+    fireEvent.click(modalCloseBtn);
+    await waitFor(() => {
+      expect(screen.queryByTestId("room-create-modal")).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+    });
+    expect(createRoomCalls).toHaveLength(0);
+
+    trigger.focus();
+    fireEvent.click(trigger);
+    const cancelModal = await screen.findByTestId("room-create-modal");
+    fireEvent.click(within(cancelModal).getByTestId("room-create-cancel-btn"));
     await waitFor(() => {
       expect(screen.queryByTestId("room-create-modal")).toBeNull();
       expect(document.activeElement).toBe(trigger);

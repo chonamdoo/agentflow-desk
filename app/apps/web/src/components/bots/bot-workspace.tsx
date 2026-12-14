@@ -28,13 +28,14 @@ import { toast } from "sonner";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Markdown } from "@/components/thread/markdown";
 import { WorkingCard, WorkingRoom, type WorkingRoomItem } from "@/components/thread/working-card";
-import { ActionSheetDialog } from "@/components/ui/action-sheet-dialog";
 import { DsContextMenu } from "@/components/ui/context-menu";
 import {
+  ActionSheetDialog,
   applyAtMention,
   BotCallCardList,
   type BotMentionCandidate,
   BotMentionPopup,
+  Button,
   DecisionRecommendationBadge,
   DecisionRoomCardEvidence,
   extractAtMentionQuery,
@@ -4665,14 +4666,15 @@ export function BotWorkspace({
                             title="답장할 봇 선택"
                             description="그룹 멤버 모두가 대화를 봅니다. 선택한 봇에게 답장을 요청합니다."
                             footer={
-                              <button
+                              <Button
                                 type="button"
+                                variant="secondary"
+                                size="sm"
                                 data-testid="room-reply-cancel-btn"
                                 onClick={() => setRoomReplyMenuOpen(false)}
-                                className="rounded-[var(--r-md,9px)] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-[var(--s3u)] py-[var(--s2u)] text-xs font-medium text-foreground"
                               >
                                 취소
-                              </button>
+                              </Button>
                             }
                           >
                             <fieldset

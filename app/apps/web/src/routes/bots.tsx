@@ -84,8 +84,7 @@ import { BotPackInstallerModal } from "@/components/bots/p45-pages/BotPackInstal
 import { BotPagesViewer, PreviewBlobLru } from "@/components/bots/p45-pages/BotPagesViewer";
 import { usePagePreview } from "@/components/bots/p45-pages/use-page-preview";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
-import { ActionSheetDialog } from "@/components/ui/action-sheet-dialog";
-import { Button } from "@/components/ui/design-system";
+import { ActionSheetDialog, Button } from "@/components/ui/design-system";
 import { useI18n } from "@/lib/i18n";
 import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
@@ -1431,6 +1430,7 @@ function ScopedBotsPage({
         result.room,
         ...prev.filter((item) => item.roomId !== result.room.roomId),
       ]);
+      selectedRoomIdRef.current = result.room.roomId;
       setSelectedRoomId(result.room.roomId);
       void loadRoomDetailRef.current(result.room.roomId);
       triggerRefresh();
@@ -1805,26 +1805,28 @@ function ScopedBotsPage({
           description="두 명 이상 선택하세요. 참여한 봇은 그룹의 모든 메시지를 볼 수 있어요."
           footer={
             <>
-              <button
+              <Button
                 type="button"
+                variant="secondary"
+                size="sm"
                 data-testid="room-create-cancel-btn"
                 onClick={() => {
                   setRoomCreateError(null);
                   setRoomCreateOpen(false);
                 }}
-                className="rounded-[var(--r-md,9px)] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-[var(--s3u)] py-[var(--s2u)] text-xs font-medium text-foreground"
               >
                 취소
-              </button>
-              <button
+              </Button>
+              <Button
                 type="submit"
+                variant="default"
+                size="sm"
                 form="room-create-sheet-form"
                 data-testid="room-create-submit-btn"
                 disabled={roomCreateBusy || !roomCreateName.trim() || roomCreateMembers.length < 2}
-                className="rounded-[var(--r-md,9px)] border-0 bg-[var(--action,var(--foreground))] px-[var(--s3u)] py-[var(--s2u)] text-xs font-semibold text-[var(--action-ink,var(--background))] disabled:opacity-45"
               >
                 {roomCreateBusy ? "만드는 중..." : "그룹 만들기"}
-              </button>
+              </Button>
             </>
           }
         >
@@ -1840,7 +1842,7 @@ function ScopedBotsPage({
               <div
                 role="alert"
                 data-testid="room-create-error"
-                className="rounded-[var(--r-md,9px)] border border-destructive/40 bg-destructive/10 px-[var(--s3u)] py-[var(--s2u)] text-xs text-destructive"
+                className="rounded-[var(--r-md)] border border-destructive/40 bg-destructive/10 px-[var(--s3u)] py-[var(--s2u)] text-xs text-destructive"
               >
                 {roomCreateError}
               </div>
@@ -1855,7 +1857,7 @@ function ScopedBotsPage({
                 value={roomCreateName}
                 onChange={(event) => setRoomCreateName(event.target.value)}
                 placeholder="예시 · 배포 점검"
-                className="h-10 rounded-[var(--r-md,9px)] border border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--panel))] px-[var(--s3u)] text-sm text-foreground outline-none focus:border-[var(--ring)]"
+                className="h-10 rounded-[var(--r-md)] border border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--panel))] px-[var(--s3u)] text-sm text-foreground outline-none focus:border-[var(--ring)]"
               />
             </label>
             <div className="flex flex-col gap-[var(--s2u)] text-xs">
@@ -1869,14 +1871,15 @@ function ScopedBotsPage({
                   {roomCreateMembers.length}명 선택
                 </span>
               </div>
-              <div className="flex max-h-48 flex-col gap-[var(--s1u)] overflow-y-auto rounded-[var(--r-md,9px)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-[var(--s2u)]">
+              <div className="flex max-h-48 flex-col gap-[var(--s1u)] overflow-y-auto rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-[var(--s2u)]">
                 {bots.map((bot) => {
                   const checked = roomCreateMembers.includes(bot.botId);
                   return (
                     <label
                       key={bot.botId}
                       data-testid={`room-member-option-${bot.botId}`}
-                      className="flex cursor-pointer items-center gap-[var(--s2u)] rounded-[var(--r-sm,7px)] px-[var(--s2u)] py-[var(--s1u)] hover:bg-[var(--s2)]"
+                      data-touch-target="true"
+                      className="flex cursor-pointer items-center gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s2u)] py-[var(--s1u)] hover:bg-[var(--s2)]"
                     >
                       <input
                         type="checkbox"

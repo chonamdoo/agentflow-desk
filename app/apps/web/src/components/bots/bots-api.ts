@@ -1818,7 +1818,7 @@ export async function postCreateBotRoom(
     const body = readRecord(await res.json().catch(() => null));
     const roomSource = readRecord(body?.room) ?? (body?.roomId ? body : null);
     const room = roomSource ? normalizeRoomSummary(roomSource) : null;
-    if (!room) {
+    if (!room?.roomId) {
       return { ok: false, error: "그룹 응답 형식이 올바르지 않습니다." };
     }
     return { ok: true, room };
