@@ -1,4 +1,4 @@
-import type { FollowupSuggestion, ItemOf, UserInputInit } from "@codeden/contracts";
+import type { FollowupSuggestion, ItemOf, MaterialRef, UserInputInit } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { MessageCircleQuestion, Sparkles, X } from "lucide-react";
@@ -125,10 +125,13 @@ export function ThreadView({
   pinnedBanner,
   beforeSend,
   onSendSuccess,
+  onSendError,
+  materialRef,
   checkInterceptSend,
   onInterceptBlocked,
   onInterceptSend,
   interceptSending,
+  deferClearOnIntercept,
 }: {
   sessionId: string;
   empty?: React.ReactNode;
@@ -138,10 +141,13 @@ export function ThreadView({
   pinnedBanner?: React.ReactNode;
   beforeSend?: (input: UserInputInit) => Promise<boolean>;
   onSendSuccess?: (projectId: string | null) => void;
+  onSendError?: (error: unknown) => void;
+  materialRef?: MaterialRef | null;
   checkInterceptSend?: (input: UserInputInit) => HomeProjectInterceptDecision;
   onInterceptBlocked?: (targetLabel: string, content: string, message: string) => void;
   onInterceptSend?: (input: UserInputInit) => Promise<unknown>;
   interceptSending?: boolean;
+  deferClearOnIntercept?: boolean;
 }) {
   const navigate = useNavigate();
   // An older archived session isn't in the snapshot: it is fetched by id.
@@ -320,10 +326,13 @@ export function ThreadView({
                 extraOptions={composerExtraOptions}
                 beforeSend={beforeSend}
                 onSendSuccess={onSendSuccess}
+                onSendError={onSendError}
+                materialRef={materialRef}
                 checkInterceptSend={checkInterceptSend}
                 onInterceptBlocked={onInterceptBlocked}
                 onInterceptSend={onInterceptSend}
                 interceptSending={interceptSending}
+                deferClearOnIntercept={deferClearOnIntercept}
                 onMessageSent={() => setScrollSignal((n) => n + 1)}
                 pinnedBanner={
                   pinnedQuestion || pinnedBanner ? (
