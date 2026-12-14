@@ -359,7 +359,7 @@ export function AfCardRow({
               });
             }}
             className={cn(
-              "chip ds-press t-3xs inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-[var(--s3u)] py-1 pl-2.5 pr-[var(--s3u)] font-mono focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ember)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--s1)] max-md:gap-1.5 md:min-h-8",
+              "chip t-3xs inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-[var(--s3u)] py-1 pl-2.5 pr-[var(--s3u)] font-mono transition-[background-color,color,box-shadow] duration-[var(--dur-1)] ease-[var(--e-out)] transform-none hover:transform-none active:transform-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ember)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--s1)] max-md:gap-1.5 md:min-h-8",
               isSelected &&
                 "text-[var(--fg)] [box-shadow:inset_0_0_0_1px_color-mix(in_oklch,var(--ember)_48%,transparent)]",
             )}

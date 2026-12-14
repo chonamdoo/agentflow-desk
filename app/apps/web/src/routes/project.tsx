@@ -577,9 +577,9 @@ export function ProjectPage({
     const currentTop = scrollEl?.scrollTop ?? 0;
     if (!drawerOpen) {
       drawerOpenScrollTopRef.current = currentTop;
+      savedScrollTopRef.current = currentTop;
+      setWorkScrollTop(effectiveAfProjId, currentTop);
     }
-    savedScrollTopRef.current = currentTop;
-    setWorkScrollTop(effectiveAfProjId, currentTop);
     const activeEl =
       trigger?.element ??
       (document.activeElement instanceof HTMLElement ? document.activeElement : null);

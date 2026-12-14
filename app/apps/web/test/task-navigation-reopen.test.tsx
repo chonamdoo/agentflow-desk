@@ -1020,4 +1020,118 @@ describe("Direct ?tab=github route entry and read-only issue/PR navigation (G1)"
     flushOneFrame();
     expect(scrollBox.scrollTop).toBe(6100);
   });
+
+  it("keeps run-button geometry transform-free and preserves exact 5871 scrollTop across Escape -> rep2 topbar -> rep3 topbar and in-drawer run switch", async () => {
+    const fixture = makeTaskFixture(PROJ_A, 120);
+    const snapshot = await buildSnapshot([fixture]);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+        return Response.json({ code: 0, stdout: "", stderr: "", timedOut: false });
+      }),
+    );
+
+    const rafQueue: Array<{ id: number; cb: FrameRequestCallback; cancelled: boolean }> = [];
+    let nextRafId = 1;
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      const id = nextRafId;
+      nextRafId += 1;
+      rafQueue.push({ id, cb, cancelled: false });
+      return id;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+      const entry = rafQueue.find((item) => item.id === id);
+      if (entry) entry.cancelled = true;
+    });
+    const flushOneFrame = () => {
+      const batch = rafQueue.splice(0, rafQueue.length);
+      for (const item of batch) {
+        if (!item.cancelled) {
+          item.cb(16);
+        }
+      }
+    };
+
+    renderProjectHarness(createHttpClient("http://desk"));
+
+    const runBtn047 = await screen.findByTestId("af-card-select-run-047");
+    const runBtn048 = screen.getByTestId("af-card-select-run-048");
+    const scrollBox = screen.getByTestId("project-work-scroll");
+    const topToggle = screen.getByTestId("project-work-drawer-toggle");
+
+    const runBtnClasses = runBtn047.className.split(/\s+/);
+    expect(runBtnClasses).toContain("chip");
+    expect(runBtnClasses).not.toContain("ds-press");
+    expect(runBtnClasses).toContain("transform-none");
+    expect(runBtnClasses).toContain("hover:transform-none");
+    expect(runBtnClasses).toContain("active:transform-none");
+    expect(runBtnClasses).toContain("transition-[background-color,color,box-shadow]");
+    expect(runBtnClasses).toContain("pr-[var(--s3u)]");
+    expect(runBtnClasses).toContain("min-h-11");
+    expect(runBtnClasses).toContain("md:min-h-8");
+
+    const focusSpy = vi.spyOn(runBtn047, "focus");
+
+    scrollBox.scrollTop = 5871;
+    fireEvent.scroll(scrollBox);
+
+    const runCycle = async (closeVia: "Escape" | "topbar") => {
+      fireEvent.click(runBtn047);
+      expect(await screen.findByTestId("project-work-drawer")).toBeTruthy();
+      scrollBox.scrollTop = 6797;
+      fireEvent.scroll(scrollBox);
+      expect(useAfTaskNavStore.getState().byProject[PROJ_A]?.scrollTop).toBe(5871);
+
+      if (closeVia === "Escape") {
+        fireEvent.keyDown(document, { key: "Escape" });
+      } else {
+        fireEvent.click(topToggle);
+      }
+
+      expect(screen.queryByTestId("project-work-drawer")).toBeNull();
+      expect(scrollBox.style.overflowAnchor).toBe("none");
+      expect(Math.abs(scrollBox.scrollTop - 5871)).toBeLessThan(1);
+      expect(document.activeElement).toBe(runBtn047);
+
+      flushOneFrame();
+      scrollBox.scrollTop = 5429;
+      flushOneFrame();
+
+      expect(Math.abs(scrollBox.scrollTop - 5871)).toBeLessThan(1);
+      expect(scrollBox.style.overflowAnchor).toBe("");
+      expect(document.activeElement).toBe(runBtn047);
+
+      fireEvent.click(runBtn047);
+      expect(await screen.findByTestId("project-work-drawer")).toBeTruthy();
+      scrollBox.scrollTop = 6797;
+      fireEvent.scroll(scrollBox);
+      fireEvent.click(screen.getByTestId("af-run-panel-close"));
+      flushOneFrame();
+      flushOneFrame();
+      expect(Math.abs(scrollBox.scrollTop - 5871)).toBeLessThan(1);
+    };
+
+    await runCycle("Escape");
+    await runCycle("topbar");
+    await runCycle("topbar");
+
+    expect(focusSpy).toHaveBeenCalled();
+    for (const call of focusSpy.mock.calls) {
+      expect(call[0]).toEqual({ preventScroll: true });
+    }
+
+    fireEvent.click(runBtn047);
+    expect(await screen.findByTestId("project-work-drawer")).toBeTruthy();
+    scrollBox.scrollTop = 6797;
+    fireEvent.scroll(scrollBox);
+    fireEvent.click(runBtn048);
+    expect(within(screen.getByTestId("project-work-drawer")).getByText("Run 048")).toBeTruthy();
+    expect(useAfTaskNavStore.getState().byProject[PROJ_A]?.scrollTop).toBe(5871);
+    fireEvent.click(topToggle);
+    flushOneFrame();
+    flushOneFrame();
+    expect(Math.abs(scrollBox.scrollTop - 5871)).toBeLessThan(1);
+    expect(document.activeElement).toBe(runBtn048);
+  });
 });
