@@ -166,6 +166,14 @@
 | Web (전역 자동 압축) | `testid:global-compaction-input`, `testid:global-compaction-apply`, `testid:global-compaction-clear` | 설정 일반 섹션(`sections-core.tsx`) | `testid:global-compaction-input`에 1–100% 정수를 입력하고 `testid:global-compaction-apply`로 전역 자동 압축 임계값을 저장한다(유효 범위 밖 입력 시 비활성). `testid:global-compaction-clear`를 클릭하면 전역 임계값을 `null`로 비워 프로바이더 기본 압축 정책에 위임한다(이미 미설정 상태에서는 비활성). |
 | Web (예약 일정 재시도) | `testid:schedules-retry` | `/schedules` 다가오는 예약 실행 조회 실패 상태 (`schedules.tsx`) | 오류 배너(`schedules-error`)의 `testid:schedules-retry`를 클릭해 예약 실행 목록을 읽기 전용으로 다시 조회한다(조회 진행 중 버튼 비활성). |
 
+### 6.2 웹 업데이트 안내 (Web Updates)
+
+사이드바 하단 알림 배지·축소 레일 아이콘과 설정 앱 업데이트 화면(`/settings/updates`)에서 웹 번들 버전과 서버 버전을 구분 표시하고, 자동 새로고침 없이 릴리스 노트와 초안·첨부 경고 포함 새로고침 안내를 제공하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web | `testid:sidebar-update-notice`, `testid:sidebar-rail-update-notice`, `testid:web-update-check-btn`, `testid:web-update-guide-btn`, `testid:web-update-later-btn`, `testid:web-update-notes-details`, `testid:web-update-notice-toggle`, `testid:web-refresh-guide-close`, `testid:web-refresh-guide-confirm` | 격리 로컬 서버, `/settings/updates` 진입 | 사이드바 `testid:sidebar-update-notice`(접힌 레일에서는 `testid:sidebar-rail-update-notice`) 클릭 → `testid:web-update-notes-details`로 릴리스 노트 확인 → `testid:web-update-guide-btn`으로 새로고침 안내 열고 작성 중인 초안·첨부 경고 확인 후 `testid:web-refresh-guide-confirm` 또는 `testid:web-refresh-guide-close`로 닫기(자동 새로고침·초안 손실 0건) → `testid:web-update-later-btn` 숨기기/취소, `testid:web-update-check-btn` 수동 확인·재시도, `testid:web-update-notice-toggle` 알림 켜기/끄기 동작 |
+
 ---
 
 ## 7. 시장 조사 봇·스킬·MCP 마켓플레이스 (Market Research Bot + Skills)
