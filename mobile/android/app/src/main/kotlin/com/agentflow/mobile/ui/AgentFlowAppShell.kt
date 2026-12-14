@@ -543,6 +543,15 @@ fun AgentFlowAppShell(
                         onSelectProjectTarget = briefingViewModel::selectProjectTarget,
                         onConfirmProjectCandidate = briefingViewModel::confirmProjectCandidate,
                         onDismissProjectRequestCard = briefingViewModel::dismissProjectRequestCard,
+                        onAddAttachment = briefingViewModel::addAttachment,
+                        onRemoveAttachment = briefingViewModel::removeAttachment,
+                        onAttachmentError = briefingViewModel::reportAttachmentError,
+                        onApplyStarter = briefingViewModel::applyStarter,
+                        onUndoStarter = briefingViewModel::undoStarter,
+                        onDismissUndo = briefingViewModel::dismissUndo,
+                        onChoiceSelected = { choice ->
+                            briefingViewModel.submitChoice(snapshot?.orchestratorSessionId, choice)
+                        },
                         onOpenProjectSession = { _, projectName, targetSessionId ->
                             push(
                                 AppDestination.ProjectSession(

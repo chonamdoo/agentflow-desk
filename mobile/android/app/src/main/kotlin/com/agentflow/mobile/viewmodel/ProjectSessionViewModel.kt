@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.domain.mvi.ComposerDraftSnapshot
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
@@ -106,6 +107,19 @@ class ProjectSessionViewModel internal constructor(
     private var loadGeneration: Long = 0L
     private var lastProgressTurnId: String? = null
     private val terminalTurnIds = ArrayDeque<String>()
+    private val draftsBySessionId = mutableMapOf<String, ComposerDraftSnapshot>()
+
+    private fun saveCurrentSessionDraft() {
+        val current = mutableState.value
+        val sid = current.sessionId.trim()
+        if (sid.isEmpty()) return
+        val snapshot = ComposerDraftSnapshot(text = current.inputText, attachments = current.attachments)
+        if (snapshot.hasContent) {
+            draftsBySessionId[sid] = snapshot
+        } else {
+            draftsBySessionId.remove(sid)
+        }
+    }
 
     fun openSession(
         sessionId: String,
@@ -124,6 +138,7 @@ class ProjectSessionViewModel internal constructor(
                 isConnectionLost = false,
             )
         } else {
+            saveCurrentSessionDraft()
             activeSendId = null
             loadGeneration += 1L
             expectActivePollsRemaining = 0
@@ -136,10 +151,13 @@ class ProjectSessionViewModel internal constructor(
             pollJobIsActiveMode = false
             realtimeJob?.cancel()
             realtimeJob = null
+            val restoredDraft = draftsBySessionId[sessionId] ?: ComposerDraftSnapshot()
             ProjectSessionUiState(
                 sessionId = sessionId,
                 projectName = projectName,
                 session = cachedSession,
+                inputText = restoredDraft.text,
+                attachments = restoredDraft.attachments,
                 isLoading = true,
                 turnStartedAtEpochMs = cachedSession?.takeIf { it.isActiveTurn }?.let { resolveTurnStartMs(it.updatedAtEpochMs) },
             )
@@ -284,6 +302,7 @@ class ProjectSessionViewModel internal constructor(
 
     fun editInput(text: String) {
         mutableState.value = mutableState.value.copy(inputText = text, errorMessage = null)
+        saveCurrentSessionDraft()
     }
 
     fun addAttachment(attachment: ChatAttachmentDraft) {
@@ -301,6 +320,7 @@ class ProjectSessionViewModel internal constructor(
             attachments = (current.attachments + attachment).toImmutableList(),
             errorMessage = null,
         )
+        saveCurrentSessionDraft()
     }
 
     fun removeAttachment(attachmentId: String) {
@@ -309,6 +329,7 @@ class ProjectSessionViewModel internal constructor(
             attachments = current.attachments.filterNot { it.id == attachmentId }.toImmutableList(),
             errorMessage = null,
         )
+        saveCurrentSessionDraft()
     }
 
     fun reportAttachmentError(message: String) {
@@ -399,6 +420,7 @@ class ProjectSessionViewModel internal constructor(
                             errorMessage = null,
                             isConnectionLost = false,
                         )
+                        saveCurrentSessionDraft()
                         if (visibleSessionId == sentSessionId) {
                             expectActivePollsRemaining = POST_SEND_EXPECT_ACTIVE_POLLS
                             loadInternal(
@@ -406,6 +428,11 @@ class ProjectSessionViewModel internal constructor(
                                 forcePoll = true,
                                 suppressFailureUi = mutableState.value.messages.isNotEmpty(),
                             )
+                        }
+                    } else if (!preservesDraft) {
+                        val saved = draftsBySessionId[sentSessionId]
+                        if (saved != null && saved.text.trim() == sentText) {
+                            draftsBySessionId.remove(sentSessionId)
                         }
                     }
                 }

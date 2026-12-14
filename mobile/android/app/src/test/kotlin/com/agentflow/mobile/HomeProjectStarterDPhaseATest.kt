@@ -1,0 +1,708 @@
+package com.agentflow.mobile
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.agui.AgUiStreamSignal
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.AgentHueSlot
+import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotChatSendResult
+import com.agentflow.mobile.core.model.BotChatThread
+import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.ChatAttachmentDraft
+import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.EstopState
+import com.agentflow.mobile.core.model.GenUiAllowedKind
+import com.agentflow.mobile.core.model.GenUiForbiddenKind
+import com.agentflow.mobile.core.model.GenUiGateResult
+import com.agentflow.mobile.core.model.GenUiPayload
+import com.agentflow.mobile.core.model.GenUiSelectOption
+import com.agentflow.mobile.core.model.GenUiSubmission
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ProjectSessionDetail
+import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.domain.mvi.BriefingReducer
+import com.agentflow.mobile.domain.mvi.BriefingUiState
+import com.agentflow.mobile.domain.mvi.HomeChatMessage
+import com.agentflow.mobile.domain.mvi.HomeChatRole
+import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.repository.BotChatRepository
+import com.agentflow.mobile.domain.repository.BotStreamRepository
+import com.agentflow.mobile.domain.repository.GenUiRepository
+import com.agentflow.mobile.domain.repository.HomeInstructionReceipt
+import com.agentflow.mobile.domain.repository.ProjectSessionRepository
+import com.agentflow.mobile.domain.repository.QuickInstructionRepository
+import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
+import com.agentflow.mobile.ui.components.measureTopBorderRingCoverage
+import com.agentflow.mobile.ui.screens.BriefingScreen
+import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
+import com.agentflow.mobile.ui.screens.resolveHomeComposerPermissionMode
+import com.agentflow.mobile.viewmodel.BotLiveViewModel
+import com.agentflow.mobile.viewmodel.BriefingViewModel
+import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
+class HomeProjectStarterDPhaseATest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private fun sampleHost(scope: String = MobileScope.MOBILE_STANDARD.wire) = HostProfile(
+        id = "host-1",
+        displayName = "Test Desk",
+        baseUrl = "http://127.0.0.1:41234",
+        transportKind = TailscaleTransportKind.LAN_FALLBACK,
+        scope = scope,
+    )
+
+    private fun sampleSnapshot(projects: List<RegisteredProject> = emptyList()) = DeskSnapshot(
+        serverVersion = "0.7.12",
+        generatedAt = "2026-12-14T00:00:00Z",
+        estop = EstopState(active = false),
+        bots = emptyList(),
+        approvals = emptyList(),
+        rooms = emptyList(),
+        boardCards = emptyList(),
+        notifications = emptyList(),
+        evidence = emptyList(),
+        projects = persistentListOf(*projects.toTypedArray()),
+        orchestratorSessionId = "sess-orch-1",
+    )
+
+    private fun sampleAttachment(id: String = "att-1", name: String = "draft-note.txt") = ChatAttachmentDraft(
+        id = id,
+        name = name,
+        mimeType = "text/plain",
+        dataBase64 = "bm90ZQ==",
+        sizeBytes = 4L,
+    )
+
+    @Test
+    fun homeStartShowsNeutralThreeRowSingleColumnListAndSeparatesLoadingState() {
+        var homeState by mutableStateOf(HomeUiState(activeHost = sampleHost(), snapshot = null))
+        var darkTheme by mutableStateOf(true)
+        val projects = listOf(
+            RegisteredProject(projectId = "p-1", name = "Alpha"),
+            RegisteredProject(projectId = "p-2", name = "Beta"),
+        )
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                Box(Modifier.width(360.dp).height(740.dp)) {
+                    BriefingScreen(
+                        home = homeState,
+                        state = BriefingUiState(sessionId = "sess-orch-1"),
+                        unreadCount = 0,
+                        pendingConfirmCount = 0,
+                        estopActive = false,
+                        nowMs = 1_765_000_000_000L,
+                        onEdit = {},
+                        onSend = {},
+                        onRetry = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenPairing = {},
+                        onOpenApprovals = {},
+                        activeScope = MobileScope.MOBILE_STANDARD.wire,
+                        projects = projects,
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithTag("home-loading-state").assertIsDisplayed()
+        composeRule.onAllNodesWithTag("home-starter-list").assertCountEquals(0)
+
+        homeState = HomeUiState(activeHost = sampleHost(), snapshot = sampleSnapshot(projects))
+        composeRule.waitForIdle()
+
+        for (isDark in listOf(true, false)) {
+            darkTheme = isDark
+            composeRule.waitForIdle()
+            composeRule.onAllNodesWithTag("home-loading-state").assertCountEquals(0)
+            composeRule.onNodeWithText("무엇을 도와드릴까요?").assertIsDisplayed()
+            composeRule.onNodeWithText("한 줄의 메모부터 함께 시작해요.").assertIsDisplayed()
+            composeRule.onNodeWithText("보내기 전에 내용을 고칠 수 있어요.").assertIsDisplayed()
+
+            val row1 = composeRule.onNodeWithTag("home-starter-row-polish-writing").assertIsDisplayed().getUnclippedBoundsInRoot()
+            val row2 = composeRule.onNodeWithTag("home-starter-row-organize-todos").assertIsDisplayed().getUnclippedBoundsInRoot()
+            val row3 = composeRule.onNodeWithTag("home-starter-row-continue-project").assertIsDisplayed().getUnclippedBoundsInRoot()
+
+            assertTrue(row2.top.value >= row1.bottom.value)
+            assertTrue(row3.top.value >= row2.bottom.value)
+            assertTrue(row1.right.value <= 360.5f)
+            assertTrue(row2.right.value <= 360.5f)
+            assertTrue(row3.right.value <= 360.5f)
+            assertTrue((row1.bottom - row1.top).value >= 48f)
+            assertTrue((row2.bottom - row2.top).value >= 48f)
+            assertTrue((row3.bottom - row3.top).value >= 48f)
+        }
+    }
+
+    @Test
+    fun starterTapInsertsIntoComposerWithZeroSendsAndPlacesCursorAtEnd() {
+        var state by mutableStateOf(BriefingUiState(sessionId = "sess-orch-1"))
+        var sendCount = 0
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(360.dp).height(740.dp)) {
+                    BriefingScreen(
+                        home = HomeUiState(activeHost = sampleHost(), snapshot = sampleSnapshot()),
+                        state = state,
+                        unreadCount = 0,
+                        pendingConfirmCount = 0,
+                        estopActive = false,
+                        nowMs = 1_765_000_000_000L,
+                        onEdit = { state = BriefingReducer.edit(state, it) },
+                        onSend = { sendCount += 1 },
+                        onRetry = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenPairing = {},
+                        onOpenApprovals = {},
+                        activeScope = MobileScope.MOBILE_STANDARD.wire,
+                        onApplyStarter = { prompt, mode ->
+                            state = BriefingReducer.applyStarter(state, prompt, mode)
+                        },
+                        onUndoStarter = { state = BriefingReducer.undoStarter(state) },
+                        onDismissUndo = { state = BriefingReducer.dismissUndo(state) },
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithTag("home-starter-row-polish-writing").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(0, sendCount)
+        assertTrue(state.input.isNotBlank())
+        assertFalse(state.isSending)
+        val selection = composeRule.onNodeWithTag("unified-composer-input")
+            .fetchSemanticsNode()
+            .config[SemanticsProperties.TextSelectionRange]
+        assertEquals(TextRange(state.input.length), selection)
+        composeRule.onNodeWithTag("home-starter-undo-banner").assertIsDisplayed()
+    }
+
+    @Test
+    fun continueProjectStarterOpensSearchableRealProjectPickerWithoutSending() {
+        val projects = listOf(
+            RegisteredProject(projectId = "p-1", name = "동네 산책 에세이"),
+            RegisteredProject(projectId = "p-2", name = "payment-api"),
+        )
+        var state by mutableStateOf(BriefingUiState(sessionId = "sess-orch-1"))
+        var sendCount = 0
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).height(740.dp)) {
+                    BriefingScreen(
+                        home = HomeUiState(activeHost = sampleHost(), snapshot = sampleSnapshot(projects)),
+                        state = state,
+                        unreadCount = 0,
+                        pendingConfirmCount = 0,
+                        estopActive = false,
+                        nowMs = 1_765_000_000_000L,
+                        onEdit = { state = BriefingReducer.edit(state, it) },
+                        onSend = { sendCount += 1 },
+                        onRetry = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenPairing = {},
+                        onOpenApprovals = {},
+                        activeScope = MobileScope.MOBILE_STANDARD.wire,
+                        projects = projects,
+                        onSelectProjectTarget = { id -> state = BriefingReducer.selectProjectTarget(state, id) },
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithTag("home-starter-row-continue-project").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("project-target-query").assertIsDisplayed().performTextReplacement("payment")
+        composeRule.onNodeWithText("payment-api").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(0, sendCount)
+        assertEquals("p-2", state.selectedProjectId)
+        composeRule.onNodeWithTag("home-starter-row-neutral-first-line").assertIsDisplayed()
+    }
+
+    @Test
+    fun projectSelectedUsesNeutralFallbackWithoutClassifyingByProjectName() {
+        val writingNamed = RegisteredProject(projectId = "p-w", name = "동네 산책 에세이")
+        val eventNamed = RegisteredProject(projectId = "p-e", name = "봄밤 낭독회")
+        val codeNamed = RegisteredProject(projectId = "p-c", name = "payment-api")
+
+        val writingItems = HomeBriefingHelpers.homeStartItems(writingNamed)
+        val eventItems = HomeBriefingHelpers.homeStartItems(eventNamed)
+        val codeItems = HomeBriefingHelpers.homeStartItems(codeNamed)
+
+        assertEquals(writingItems, eventItems)
+        assertEquals(eventItems, codeItems)
+        assertEquals(3, codeItems.size)
+    }
+
+    @Test
+    fun draftAndAttachmentProtectionDialogSupportsCancelAppendOverwriteAndUndoWithCursorAtEnd() {
+        val attachment = sampleAttachment()
+        val initialDraft = "  앞공백 메모\n둘째 줄  "
+        var state by mutableStateOf(
+            BriefingReducer.addAttachment(
+                BriefingReducer.edit(BriefingUiState(sessionId = "sess-orch-1"), initialDraft),
+                attachment,
+            ),
+        )
+        var sendCount = 0
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(360.dp).height(740.dp)) {
+                    BriefingScreen(
+                        home = HomeUiState(activeHost = sampleHost(), snapshot = sampleSnapshot()),
+                        state = state,
+                        unreadCount = 0,
+                        pendingConfirmCount = 0,
+                        estopActive = false,
+                        nowMs = 1_765_000_000_000L,
+                        onEdit = { state = BriefingReducer.edit(state, it) },
+                        onSend = { sendCount += 1 },
+                        onRetry = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenPairing = {},
+                        onOpenApprovals = {},
+                        activeScope = MobileScope.MOBILE_STANDARD.wire,
+                        onRemoveAttachment = { id -> state = BriefingReducer.removeAttachment(state, id) },
+                        onApplyStarter = { prompt, mode -> state = BriefingReducer.applyStarter(state, prompt, mode) },
+                        onUndoStarter = { state = BriefingReducer.undoStarter(state) },
+                        onDismissUndo = { state = BriefingReducer.dismissUndo(state) },
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithTag("home-starter-row-polish-writing").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("starter-conflict-dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("starter-conflict-draft-preview").assertIsDisplayed()
+        composeRule.onNodeWithText("첨부 파일 1개 유지됨").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("starter-conflict-cancel").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(initialDraft, state.input)
+        assertEquals(listOf(attachment), state.attachments)
+        assertEquals(0, sendCount)
+
+        composeRule.onNodeWithTag("home-starter-row-polish-writing").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("starter-conflict-append").performScrollTo().performClick()
+        composeRule.waitForIdle()
+
+        val expectedPrompt = "아래 메모를 읽는 사람이 이해하기 쉽게 자연스럽게 다듬어 주세요."
+        val expectedAppended = "$initialDraft\n$expectedPrompt"
+        assertEquals(expectedAppended, state.input)
+        assertEquals(listOf(attachment), state.attachments)
+        val appendSelection = composeRule.onNodeWithTag("unified-composer-input")
+            .fetchSemanticsNode()
+            .config[SemanticsProperties.TextSelectionRange]
+        assertEquals(TextRange(expectedAppended.length), appendSelection)
+
+        composeRule.onNodeWithTag("home-starter-undo-button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertEquals(initialDraft, state.input)
+        assertEquals(listOf(attachment), state.attachments)
+
+        composeRule.onNodeWithTag("home-starter-row-organize-todos").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("starter-conflict-overwrite").performScrollTo().performClick()
+        composeRule.waitForIdle()
+
+        val expectedTodoPrompt = "해야 할 일을 우선순위와 순서대로 정리해 주세요."
+        assertEquals(expectedTodoPrompt, state.input)
+        assertEquals(listOf(attachment), state.attachments)
+        val overwriteSelection = composeRule.onNodeWithTag("unified-composer-input")
+            .fetchSemanticsNode()
+            .config[SemanticsProperties.TextSelectionRange]
+        assertEquals(TextRange(expectedTodoPrompt.length), overwriteSelection)
+
+        composeRule.onNodeWithTag("home-starter-undo-button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(initialDraft, state.input)
+        assertEquals(listOf(attachment), state.attachments)
+        assertEquals(0, sendCount)
+    }
+
+    @Test
+    fun touchTargetsAndFontScale150StayAtLeast48dpWithoutHorizontalOverflow() {
+        val attachment = sampleAttachment()
+        val state = BriefingReducer.addAttachment(
+            BriefingReducer.edit(BriefingUiState(sessionId = "sess-orch-1"), "보낼 내용"),
+            attachment,
+        )
+        composeRule.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(baseDensity.density, fontScale = 1.5f)) {
+                AgentFlowTheme(darkTheme = false) {
+                    Box(Modifier.width(360.dp).height(740.dp)) {
+                        BriefingScreen(
+                            home = HomeUiState(activeHost = sampleHost(), snapshot = sampleSnapshot()),
+                            state = state,
+                            unreadCount = 0,
+                            pendingConfirmCount = 0,
+                            estopActive = false,
+                            nowMs = 1_765_000_000_000L,
+                            onEdit = {},
+                            onSend = {},
+                            onRetry = {},
+                            onOpenSettings = {},
+                            onOpenNotifications = {},
+                            onOpenHalt = {},
+                            onOpenPairing = {},
+                            onOpenApprovals = {},
+                            activeScope = MobileScope.MOBILE_STANDARD.wire,
+                            onRemoveAttachment = {},
+                        )
+                    }
+                }
+            }
+        }
+
+        val drawerBounds = composeRule.onNodeWithTag("home-drawer-button").getUnclippedBoundsInRoot()
+        assertTrue((drawerBounds.right - drawerBounds.left).value >= 48f)
+        assertTrue((drawerBounds.bottom - drawerBounds.top).value >= 48f)
+
+        val statusBounds = composeRule.onNodeWithTag("home-status-pill").getUnclippedBoundsInRoot()
+        assertTrue((statusBounds.bottom - statusBounds.top).value >= 48f)
+        assertTrue(statusBounds.right.value <= 360.5f)
+
+        val plusBounds = composeRule.onNodeWithContentDescription("빠른 동작").getUnclippedBoundsInRoot()
+        assertTrue((plusBounds.right - plusBounds.left).value >= 48f)
+        assertTrue((plusBounds.bottom - plusBounds.top).value >= 48f)
+
+        val sendBounds = composeRule.onNodeWithContentDescription("보내기").getUnclippedBoundsInRoot()
+        assertTrue((sendBounds.right - sendBounds.left).value >= 48f)
+        assertTrue((sendBounds.bottom - sendBounds.top).value >= 48f)
+        assertTrue(sendBounds.right.value <= 360.5f)
+
+        val removeBounds = composeRule.onNodeWithContentDescription("첨부 삭제").getUnclippedBoundsInRoot()
+        assertTrue((removeBounds.right - removeBounds.left).value >= 48f)
+        assertTrue((removeBounds.bottom - removeBounds.top).value >= 48f)
+
+        val starterBounds = composeRule.onNodeWithTag("home-starter-row-polish-writing")
+            .performScrollTo()
+            .getUnclippedBoundsInRoot()
+        assertTrue((starterBounds.bottom - starterBounds.top).value >= 48f)
+        assertTrue(starterBounds.right.value <= 360.5f)
+    }
+
+    @Test
+    fun homeConversationStreamRendersRealGenUiFrameAndDisablesReplayOnHistoricalMessages() {
+        val historicalBlock = GenUiGateResult.Allowed(
+            id = "blk-old",
+            botDisplayName = "홈 에이전트",
+            kind = GenUiAllowedKind.SELECT_LIST,
+            title = "이전 선택",
+            payload = GenUiPayload(
+                options = persistentListOf(GenUiSelectOption(id = "old-1", title = "과거 안")),
+            ),
+        )
+        val degradedBlock = GenUiGateResult.DegradedToProse(
+            id = "blk-deg",
+            botDisplayName = "홈 에이전트",
+            requestedType = "Tabs",
+            forbiddenKind = GenUiForbiddenKind.CUSTOM_HTML,
+            reasonKo = "허용되지 않은 형식",
+            plainText = "일반 글로 표시한 결과",
+        )
+        val latestBlock = GenUiGateResult.Allowed(
+            id = "blk-new",
+            botDisplayName = "홈 에이전트",
+            kind = GenUiAllowedKind.SELECT_LIST,
+            title = "최신 선택",
+            payload = GenUiPayload(
+                options = persistentListOf(GenUiSelectOption(id = "new-1", title = "최신 안")),
+            ),
+        )
+        val submittedChoices = mutableListOf<String>()
+        val state = BriefingUiState(
+            sessionId = "sess-orch-1",
+            messages = listOf(
+                HomeChatMessage(
+                    id = "m-1",
+                    role = HomeChatRole.ASSISTANT,
+                    text = "이전 안내",
+                    genuiBlocks = persistentListOf(historicalBlock, degradedBlock),
+                ),
+                HomeChatMessage(
+                    id = "m-2",
+                    role = HomeChatRole.ASSISTANT,
+                    text = "최신 안내",
+                    genuiBlocks = persistentListOf(latestBlock),
+                ),
+            ),
+        )
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).height(1100.dp)) {
+                    BriefingScreen(
+                        home = HomeUiState(activeHost = sampleHost(), snapshot = sampleSnapshot()),
+                        state = state,
+                        unreadCount = 0,
+                        pendingConfirmCount = 0,
+                        estopActive = false,
+                        nowMs = 1_765_000_000_000L,
+                        onEdit = {},
+                        onSend = {},
+                        onRetry = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenPairing = {},
+                        onOpenApprovals = {},
+                        activeScope = MobileScope.MOBILE_STANDARD.wire,
+                        onChoiceSelected = { submittedChoices += it },
+                    )
+                }
+            }
+        }
+
+        assertTrue(submittedChoices.isEmpty())
+        composeRule.onNodeWithText("일반 글로 표시한 결과").assertIsDisplayed()
+        composeRule.onNode(hasText("최신 안") and hasClickAction()).assertIsDisplayed().performClick()
+        composeRule.onAllNodesWithText("선택")[1].assertIsEnabled().performClick()
+        assertEquals(listOf("최신 안"), submittedChoices)
+        composeRule.onAllNodesWithText("선택")[0].assertIsNotEnabled()
+    }
+
+    @Test
+    fun composerPermissionModeAndFocusRingProtectionsArePreserved() {
+        assertEquals(
+            "읽기 전용",
+            resolveHomeComposerPermissionMode(writable = false, selectedProject = null).label,
+        )
+        assertEquals(
+            "읽기 전용",
+            resolveHomeComposerPermissionMode(
+                writable = true,
+                selectedProject = RegisteredProject("p1", "A", autonomy = "read_only"),
+            ).label,
+        )
+        assertEquals(
+            "승인 후 수정",
+            resolveHomeComposerPermissionMode(
+                writable = true,
+                selectedProject = RegisteredProject("p1", "A", autonomy = "supervised"),
+            ).label,
+        )
+        assertEquals(
+            "자동 수정",
+            resolveHomeComposerPermissionMode(
+                writable = true,
+                selectedProject = RegisteredProject("p1", "A", autonomy = "auto"),
+            ).label,
+        )
+        assertEquals(
+            "전체 허용",
+            resolveHomeComposerPermissionMode(
+                writable = true,
+                selectedProject = RegisteredProject("p1", "A", autonomy = "full"),
+            ).label,
+        )
+
+        val ringArgb = 0xFF8866FF.toInt()
+        val pixels = IntArray(40) { ringArgb }
+        val coverage = measureTopBorderRingCoverage(pixels = pixels, width = 20, height = 2, expectedRingArgb = ringArgb)
+        assertEquals(1.0f, coverage.ratio, 0.001f)
+    }
+
+    @Test
+    fun viewModelsIsolateDraftsAndAttachmentsAcrossHomeProjectsAndSessions() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val sentCalls = mutableListOf<String>()
+            val quickRepo = object : QuickInstructionRepository {
+                override suspend fun resolveSession(): Result<ProjectSessionSummary> =
+                    Result.success(ProjectSessionSummary("sess-home", "", "홈", "idle"))
+
+                override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
+                    Result.success(ProjectSessionDetail(ProjectSessionSummary(sessionId, "", "홈", "idle")))
+
+                override suspend fun send(
+                    sessionId: String?,
+                    text: String,
+                    selection: ChatModelOption?,
+                ): Result<HomeInstructionReceipt> {
+                    sentCalls += text
+                    return Result.success(HomeInstructionReceipt("running", "sess-home"))
+                }
+            }
+            val briefingVm = BriefingViewModel(quickRepo)
+            briefingVm.edit("홈 초안")
+            briefingVm.addAttachment(sampleAttachment("att-h", "h.txt"))
+            briefingVm.selectProjectTarget("proj-1")
+            assertEquals("", briefingVm.state.value.input)
+            assertTrue(briefingVm.state.value.attachments.isEmpty())
+
+            briefingVm.edit("프로젝트1 초안")
+            briefingVm.addAttachment(sampleAttachment("att-p1", "p1.txt"))
+            briefingVm.send("sess-home", listOf(RegisteredProject("proj-1", "Proj 1")))
+            runCurrent()
+            assertTrue(sentCalls.isEmpty())
+            assertTrue(briefingVm.state.value.resultIsError)
+            assertEquals("프로젝트1 초안", briefingVm.state.value.input)
+            assertEquals(1, briefingVm.state.value.attachments.size)
+
+            briefingVm.selectProjectTarget(null)
+            assertEquals("홈 초안", briefingVm.state.value.input)
+            assertEquals("att-h", briefingVm.state.value.attachments.single().id)
+
+            val sessionRepo = object : ProjectSessionRepository {
+                override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
+                    Result.success(ProjectSessionDetail(ProjectSessionSummary(sessionId, "p1", sessionId, "idle")))
+
+                override suspend fun sendMessage(
+                    sessionId: String,
+                    text: String,
+                    selection: ChatModelOption?,
+                ): Result<String> = Result.success("running")
+            }
+            val sessionVm = ProjectSessionViewModel(sessionRepo)
+            sessionVm.openSession("sess-a", "Proj A")
+            runCurrent()
+            sessionVm.editInput("세션 A 초안")
+            sessionVm.addAttachment(sampleAttachment("att-a", "a.txt"))
+
+            sessionVm.openSession("sess-b", "Proj B")
+            runCurrent()
+            assertEquals("", sessionVm.state.value.inputText)
+            assertTrue(sessionVm.state.value.attachments.isEmpty())
+            sessionVm.editInput("세션 B 초안")
+
+            sessionVm.openSession("sess-a", "Proj A")
+            runCurrent()
+            assertEquals("세션 A 초안", sessionVm.state.value.inputText)
+            assertEquals("att-a", sessionVm.state.value.attachments.single().id)
+            sessionVm.closeSession()
+            runCurrent()
+
+            val botVm = BotLiveViewModel(
+                observeBotLiveRun = ObserveBotLiveRunUseCase(
+                    object : BotStreamRepository {
+                        override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = emptyFlow()
+                    },
+                ),
+                genUi = object : GenUiRepository {
+                    override suspend fun submit(botId: String, blockId: String, values: Map<String, String>) =
+                        Result.failure<GenUiSubmission>(UnsupportedOperationException())
+                },
+                botChat = object : BotChatRepository {
+                    override suspend fun loadMessages(botId: String, conversationId: String?) =
+                        Result.success(BotChatThread())
+
+                    override suspend fun sendMessage(
+                        botId: String,
+                        prompt: String,
+                        conversationId: String?,
+                        selection: ChatModelOption?,
+                    ): Result<BotChatSendResult> =
+                        Result.success(BotChatSendResult(conversationId = conversationId ?: "conv-1"))
+                },
+            )
+            val botA = BotSummary(
+                botId = "bot-a",
+                slug = "bot-a",
+                displayName = "Bot A",
+                role = "helper",
+                cardState = CardState.IDLE,
+                characterState = BotCharacterState.IDLE,
+                hueSlot = AgentHueSlot.SLOT_1,
+                policyEpoch = 1,
+                activeRunId = null,
+                stateRaw = "idle",
+            )
+            val botB = botA.copy(botId = "bot-b", slug = "bot-b", displayName = "Bot B")
+
+            botVm.attach(botA)
+            runCurrent()
+            botVm.editChatInput("봇 A 초안")
+            botVm.addChatAttachment(sampleAttachment("att-ba", "ba.txt"))
+
+            botVm.attach(botB)
+            runCurrent()
+            assertEquals("", botVm.composerState.value.input)
+            assertTrue(botVm.composerState.value.attachments.isEmpty())
+            botVm.editChatInput("봇 B 초안")
+
+            botVm.attach(botA)
+            runCurrent()
+            assertEquals("봇 A 초안", botVm.composerState.value.input)
+            assertEquals("att-ba", botVm.composerState.value.attachments.single().id)
+            botVm.setVisible(botA.botId, false)
+            runCurrent()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+}

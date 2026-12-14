@@ -34,30 +34,88 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
+import kotlin.math.abs
+
+data class BorderRingCoverage(
+    val matchedColumns: Int,
+    val totalColumns: Int,
+) {
+    val ratio: Float
+        get() = if (totalColumns <= 0) 0f else matchedColumns.toFloat() / totalColumns.toFloat()
+}
+
+fun measureTopBorderRingCoverage(
+    pixels: IntArray,
+    width: Int,
+    height: Int,
+    expectedRingArgb: Int,
+    maxChannelDiff: Int = 32,
+    maxManhattanDiff: Int = 72,
+): BorderRingCoverage {
+    if (width <= 0 || height <= 0 || pixels.size < width * height) {
+        return BorderRingCoverage(matchedColumns = 0, totalColumns = 0)
+    }
+    val targetR = (expectedRingArgb shr 16) and 0xff
+    val targetG = (expectedRingArgb shr 8) and 0xff
+    val targetB = expectedRingArgb and 0xff
+    var matchedColumns = 0
+    for (x in 0 until width) {
+        var columnMatched = false
+        for (y in 0 until height) {
+            val pixel = pixels[y * width + x]
+            val dr = abs(((pixel shr 16) and 0xff) - targetR)
+            val dg = abs(((pixel shr 8) and 0xff) - targetG)
+            val db = abs((pixel and 0xff) - targetB)
+            if (
+                dr <= maxChannelDiff &&
+                dg <= maxChannelDiff &&
+                db <= maxChannelDiff &&
+                dr + dg + db <= maxManhattanDiff
+            ) {
+                columnMatched = true
+                break
+            }
+        }
+        if (columnMatched) {
+            matchedColumns += 1
+        }
+    }
+    return BorderRingCoverage(matchedColumns = matchedColumns, totalColumns = width)
+}
 
 internal enum class ComposerPrimaryActionMode {
     SENDING,
@@ -108,6 +166,8 @@ internal fun UnifiedChatComposer(
     onRemoveAttachment: ((String) -> Unit)? = null,
     errorBanner: (@Composable () -> Unit)? = null,
     focusRequester: FocusRequester? = null,
+    cursorToEndRevision: Int = 0,
+    headerContextSlot: (@Composable () -> Unit)? = null,
     leadingActionSlot: (@Composable RowScope.() -> Unit)? = null,
     footerSlot: (@Composable () -> Unit)? = null,
 ) {
@@ -116,7 +176,24 @@ internal fun UnifiedChatComposer(
         currentText = value,
         onEdit = onEdit,
     )
-    val cardShape = RoundedCornerShape(24.dp)
+    val cardShape = RoundedCornerShape(AgentFlowRadius.xxl)
+    var isInputFocused by remember { mutableStateOf(false) }
+    var textFieldValue by remember {
+        mutableStateOf(TextFieldValue(text = value, selection = TextRange(value.length)))
+    }
+    var appliedCursorRevision by remember { mutableIntStateOf(cursorToEndRevision) }
+    if (value != textFieldValue.text || cursorToEndRevision != appliedCursorRevision) {
+        textFieldValue = TextFieldValue(
+            text = value,
+            selection = TextRange(value.length),
+        )
+        appliedCursorRevision = cursorToEndRevision
+    }
+    LaunchedEffect(cursorToEndRevision, value) {
+        if (textFieldValue.text == value && textFieldValue.selection != TextRange(value.length) && cursorToEndRevision > 0 && appliedCursorRevision == cursorToEndRevision) {
+            textFieldValue = textFieldValue.copy(selection = TextRange(value.length))
+        }
+    }
     val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.55f) else tokens.fg.copy(alpha = 0.14f)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
@@ -160,23 +237,40 @@ internal fun UnifiedChatComposer(
         )
         Column(
             modifier = Modifier
+                .testTag("unified-composer-card")
                 .fillMaxWidth()
                 .shadow(
-                    elevation = 8.dp,
+                    elevation = AgentFlowSpacing.s2u,
                     shape = cardShape,
                     ambientColor = shadowColor,
                     spotColor = shadowColor,
                 )
                 .clip(cardShape)
                 .background(tokens.s2, cardShape)
-                .innerTopHighlight(
-                    highlightColor = tokens.hl2,
-                    shape = cardShape,
-                    borderColor = tokens.line2,
+                .then(
+                    if (isInputFocused) {
+                        Modifier.border(
+                            width = 1.5.dp,
+                            color = tokens.ring,
+                            shape = cardShape,
+                        )
+                    } else {
+                        Modifier.innerTopHighlight(
+                            highlightColor = tokens.hl2,
+                            shape = cardShape,
+                            borderColor = tokens.line2,
+                        )
+                    },
                 )
-                .padding(start = 14.dp, end = 10.dp, top = 12.dp, bottom = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+                .padding(
+                    start = AgentFlowSpacing.s3u,
+                    end = AgentFlowSpacing.s3u,
+                    top = if (headerContextSlot != null) AgentFlowSpacing.s1u else AgentFlowSpacing.s3u,
+                    bottom = AgentFlowSpacing.s2u,
+                ),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
+            headerContextSlot?.invoke()
             VoiceListeningStrip(
                 visible = activeVoice.state.isListening,
                 onStop = activeVoice::stopListening,
@@ -187,7 +281,7 @@ internal fun UnifiedChatComposer(
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState())
                         .padding(vertical = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     attachments.forEach { attachment ->
@@ -201,8 +295,8 @@ internal fun UnifiedChatComposer(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 24.dp)
-                    .padding(end = 4.dp),
+                    .heightIn(min = AgentFlowSpacing.s6u)
+                    .padding(end = AgentFlowSpacing.s1u),
                 contentAlignment = Alignment.CenterStart,
             ) {
                 if (value.isEmpty()) {
@@ -210,21 +304,26 @@ internal fun UnifiedChatComposer(
                         text = placeholder,
                         style = MaterialTheme.typography.bodyMedium,
                         color = tokens.fg4,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
                 BasicTextField(
-                    value = value,
+                    value = textFieldValue,
                     onValueChange = { updated ->
-                        activeVoice.cancelForManualEdit()
-                        onEdit(updated)
+                        textFieldValue = updated
+                        if (updated.text != value) {
+                            activeVoice.cancelForManualEdit()
+                            onEdit(updated.text)
+                        }
                     },
                     modifier = Modifier
+                        .testTag("unified-composer-input")
                         .fillMaxWidth()
+                        .onFocusChanged { isInputFocused = it.isFocused }
                         .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = tokens.fg),
-                    cursorBrush = SolidColor(tokens.fg),
+                    cursorBrush = SolidColor(tokens.ring),
                     maxLines = 5,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(onSend = { if (canSend) handleSend() }),
@@ -293,7 +392,7 @@ internal fun UnifiedChatComposer(
                     }
                     Box(
                         modifier = Modifier
-                            .size(44.dp)
+                            .size(AgentFlowSpacing.s8u)
                             .graphicsLayer {
                                 scaleX = actionScale
                                 scaleY = actionScale
@@ -315,12 +414,18 @@ internal fun UnifiedChatComposer(
                                         onClickLabel = "보내기",
                                         onClick = handleSend,
                                     )
-                                    ComposerPrimaryActionMode.STOPPING -> Modifier.semantics {
+                                    ComposerPrimaryActionMode.STOPPING -> Modifier.semantics(mergeDescendants = true) {
                                         contentDescription = "멈추는 중…"
+                                        disabled()
                                     }
-                                    ComposerPrimaryActionMode.SENDING,
-                                    ComposerPrimaryActionMode.SEND_DISABLED,
-                                    -> Modifier
+                                    ComposerPrimaryActionMode.SENDING -> Modifier.semantics(mergeDescendants = true) {
+                                        contentDescription = "보내는 중…"
+                                        disabled()
+                                    }
+                                    ComposerPrimaryActionMode.SEND_DISABLED -> Modifier.semantics(mergeDescendants = true) {
+                                        contentDescription = "보내기, 입력 필요"
+                                        disabled()
+                                    }
                                 },
                             ),
                         contentAlignment = Alignment.Center,
@@ -362,7 +467,7 @@ internal fun UnifiedChatComposer(
                                 -> {
                                     Icon(
                                         imageVector = Icons.Rounded.ArrowUpward,
-                                        contentDescription = "보내기",
+                                        contentDescription = if (primaryAction == ComposerPrimaryActionMode.SEND_ENABLED) "보내기" else null,
                                         tint = actionFg,
                                         modifier = Modifier.size(18.dp),
                                     )
@@ -382,7 +487,7 @@ private fun PlusActionButton(onClick: () -> Unit) {
     val tokens = AgentFlowTokens.colors
     Box(
         modifier = Modifier
-            .size(44.dp)
+            .size(AgentFlowSpacing.s8u)
             .clip(CircleShape)
             .clickable(role = Role.Button, onClickLabel = "빠른 동작", onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -443,7 +548,7 @@ private fun ComposerAttachmentChip(
         if (onRemove != null) {
             Box(
                 modifier = Modifier
-                    .size(44.dp)
+                    .size(AgentFlowSpacing.s8u)
                     .clip(CircleShape)
                     .clickable(role = Role.Button, onClickLabel = "첨부 삭제", onClick = onRemove),
                 contentAlignment = Alignment.Center,

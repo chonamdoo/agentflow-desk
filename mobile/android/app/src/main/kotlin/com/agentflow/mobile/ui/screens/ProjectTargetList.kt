@@ -3,6 +3,7 @@ package com.agentflow.mobile.ui.screens
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
@@ -39,6 +40,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.RegisteredProject
 
@@ -55,7 +57,14 @@ internal fun SearchInput(
         onValueChange = onChange,
         label = { Text(label) },
         singleLine = true,
-        trailingIcon = if (query.isEmpty()) null else ({ TextButton({ onChange("") }) { Text("지우기") } }),
+        trailingIcon = if (query.isEmpty()) null else ({
+            TextButton(
+                onClick = { onChange("") },
+                modifier = Modifier.defaultMinSize(minWidth = AgentFlowSpacing.s8u, minHeight = AgentFlowSpacing.s8u),
+            ) {
+                Text("지우기")
+            }
+        }),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { onSearch?.invoke() ?: defaultKeyboardAction(ImeAction.Search) }),
         modifier = modifier.fillMaxWidth(),
@@ -97,6 +106,7 @@ internal fun ProjectTargetList(
         }
         Text(
             when {
+                projects.isEmpty() -> "연결된 프로젝트가 아직 없어요"
                 term.isEmpty() -> "프로젝트 ${projects.size}개"
                 matches.isEmpty() -> "검색 결과가 없습니다"
                 else -> "검색 결과 ${matches.size}개"
