@@ -248,7 +248,7 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         XCTAssertEqual(bState.draftsByBotId["bot-2"]?.text, "봇 2 초안")
         XCTAssertTrue(bState.draftsByBotId["bot-2"]?.attachments.isEmpty == true)
 
-        bState = botsReducer.reduce(state: bState, intent: .botDeleted("bot-1")).state
+        bState = botsReducer.reduce(state: bState, intent: .botDeleted(botId: "bot-1")).state
         XCTAssertNil(bState.draftsByBotId["bot-1"])
         XCTAssertEqual(bState.draftsByBotId["bot-2"]?.text, "봇 2 초안")
     }
