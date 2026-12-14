@@ -24,7 +24,7 @@ use tokio::sync::{Mutex, OnceCell, RwLock, watch};
 use install::{
     BinaryOrigin, CompatibilityState, InstallArtifactSource, InstallBinding, InstallLifecycleState,
     LspInstallCoordinator, LspLanguage, ManualInstallGuide, VerifiedHttpsArtifactSource,
-    discover_installed_binary, probe_server_host, verify_managed_binary_integrity,
+    discover_installed_binary, verify_managed_binary_integrity,
 };
 use jsonrpc::{
     DocumentPositionQuery, LspConnection, NormalizedDiagnostic, NormalizedLocation,
@@ -498,12 +498,7 @@ impl LspManager {
                     .binary_overrides
                     .get(&lang)
                     .map(|spec| spec.binary.as_path());
-                let report = probe_server_host(
-                    &self.data_dir,
-                    lang,
-                    self.config.path_override.as_ref(),
-                    override_bin,
-                );
+                let report = self.installs.discovery_report_for(lang, override_bin);
                 ServerDiscoverySnapshot {
                     language: lang,
                     server_name: lang.server_name().to_string(),

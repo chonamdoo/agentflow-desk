@@ -23,8 +23,8 @@ use af_desk_server::lsp_manager::install::{
 use af_desk_server::lsp_manager::process::SystemRssSampler;
 use af_desk_server::lsp_manager::{BinarySpec, LspError, LspManager, LspManagerConfig};
 use af_desk_server::providers::{
-    AccountRuntimeEnv, IsolationScope, LaunchTransport, ResolvedPermission, SupportedProvider,
-    TurnInstructions, TurnRequest,
+    AccountRuntimeEnv, IsolationScope, ResolvedPermission, SupportedProvider, TurnInstructions,
+    TurnRequest, TurnTransport,
 };
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
@@ -451,12 +451,20 @@ async fn ls2_discovery_compatibility_manual_guide_and_rediscover() {
     assert!(ra.compatibility_reason.is_some());
 
     let ts = probe_server_host(&data, LspLanguage::TypeScript, Some(&path_override), None);
-    assert_eq!(ts.compatibility, CompatibilityState::MissingRuntime);
+    assert_eq!(ts.compatibility, CompatibilityState::Incompatible);
+    assert_eq!(
+        ts.compatibility_reason.as_deref(),
+        Some("missing_runtime:node")
+    );
     assert_eq!(ts.required_runtime.as_deref(), Some("node"));
     assert!(!ts.runtime_available);
 
     let kt = probe_server_host(&data, LspLanguage::Kotlin, Some(&path_override), None);
-    assert_eq!(kt.compatibility, CompatibilityState::MissingRuntime);
+    assert_eq!(kt.compatibility, CompatibilityState::Incompatible);
+    assert_eq!(
+        kt.compatibility_reason.as_deref(),
+        Some("missing_runtime:java")
+    );
     assert_eq!(kt.required_runtime.as_deref(), Some("java"));
     assert!(!kt.runtime_available);
 
@@ -464,7 +472,11 @@ async fn ls2_discovery_compatibility_manual_guide_and_rediscover() {
     assert!(!swift_absent.installed);
     assert!(!swift_absent.direct_install_supported);
     assert!(!swift_absent.manual_guide.official_url.is_empty());
-    assert!(!swift_absent.manual_guide.steps.is_empty());
+    assert!(!swift_absent.manual_guide.recommended_command.is_empty());
+    assert_eq!(
+        swift_absent.manual_guide.rediscover_endpoint,
+        "/api/lsp/rediscover"
+    );
 
     let manual_coord = LspInstallCoordinator::new(
         data.clone(),
@@ -473,7 +485,7 @@ async fn ls2_discovery_compatibility_manual_guide_and_rediscover() {
         Arc::new(StrictOfflineRejectSource),
     );
     let manual_binding = InstallBinding {
-        owner: "local-desktop-owner".into(),
+        owner: "desktop_owner:local".into(),
         host: "host-ls2-manual".into(),
         root: fs::canonicalize(&data).unwrap().display().to_string(),
         policy_generation: 1,
@@ -526,7 +538,7 @@ async fn ls2_discovery_compatibility_manual_guide_and_rediscover() {
     for srv in servers {
         assert!(srv["compatibility"].is_string(), "{srv}");
         assert!(srv["manualGuide"]["officialUrl"].is_string(), "{srv}");
-        assert!(srv["directDownloadSupported"].is_boolean(), "{srv}");
+        assert!(srv["directInstallSupported"].is_boolean(), "{srv}");
     }
     assert!(
         !fixture.data.join("lsp").join("bin").exists(),
@@ -570,7 +582,8 @@ async fn ls2_verified_install_preserves_previous_version_on_corruption_cancel_an
     let v1_bytes = b"#!/bin/sh\necho rust-analyzer-v1\n".to_vec();
     let v1_sha = sha256_hex(&v1_bytes);
     let v2_corrupt_bytes = b"#!/bin/sh\necho CORRUPT_V2\n".to_vec();
-    let v2_expected_sha = sha256_hex(b"#!/bin/sh\necho EXPECTED_V2\n");
+    let v2_corrupt_len = v2_corrupt_bytes.len() as u64;
+    let v2_expected_sha = sha256_hex(b"#!/bin/sh\necho EXPECTED_2\n");
 
     let mut payloads = BTreeMap::new();
     payloads.insert("2026-01-01".to_string(), v1_bytes.clone());
@@ -586,7 +599,7 @@ async fn ls2_verified_install_preserves_previous_version_on_corruption_cancel_an
         source.clone(),
     );
     let binding = InstallBinding {
-        owner: "local-desktop-owner".into(),
+        owner: "desktop_owner:local".into(),
         host: "host-ls2".into(),
         root: fs::canonicalize(&data).unwrap().display().to_string(),
         policy_generation: 1,
@@ -633,7 +646,7 @@ async fn ls2_verified_install_preserves_previous_version_on_corruption_cancel_an
                     official_provider: "rust-lang".into(),
                     https_url: "https://github.com/rust-lang/rust-analyzer/releases/download/2026-02-01/rust-analyzer".into(),
                     sha256: v2_expected_sha,
-                    size_bytes: 32,
+                    size_bytes: v2_corrupt_len,
                 },
             },
         )
@@ -649,7 +662,7 @@ async fn ls2_verified_install_preserves_previous_version_on_corruption_cancel_an
         )
         .await
         .expect_err("corrupt v2 must fail");
-    assert_eq!(corrupt_err.code, "sha256_mismatch");
+    assert_eq!(corrupt_err.code, "checksum_mismatch");
     assert_eq!(
         coord.state_for(LspLanguage::Rust),
         InstallLifecycleState::Installed
@@ -769,7 +782,7 @@ async fn ls2_concurrent_install_deduplicates_to_single_download() {
         source,
     ));
     let binding = InstallBinding {
-        owner: "local-desktop-owner".into(),
+        owner: "desktop_owner:local".into(),
         host: "host-ls2-dedup".into(),
         root: fs::canonicalize(&data).unwrap().display().to_string(),
         policy_generation: 1,
@@ -899,7 +912,7 @@ async fn ls2_class_b_afdesk_lsp_bridge_readonly_allowlist_worktree_estop_and_pro
     cfg.binary_overrides.insert(
         LspLanguage::Rust,
         BinarySpec {
-            program: PathBuf::from("node"),
+            binary: PathBuf::from("node"),
             args: vec![fake_script.display().to_string()],
         },
     );
@@ -990,7 +1003,7 @@ async fn ls2_class_b_afdesk_lsp_bridge_readonly_allowlist_worktree_estop_and_pro
     assert!(claude_cfg_path.is_file());
 
     let account_env = AccountRuntimeEnv::default();
-    let instructions = TurnInstructions::default();
+    let instructions = TurnInstructions::empty();
 
     let claude_session = SupportedProvider::Claude.launch(&TurnRequest {
         prompt: "inspect symbols",
@@ -1013,14 +1026,16 @@ async fn ls2_class_b_afdesk_lsp_bridge_readonly_allowlist_worktree_estop_and_pro
         cwd: Some(&worktree),
     });
     match claude_session {
-        LaunchTransport::OneShot { spec, .. } => {
+        TurnTransport::OneShotCli { spawn, .. } => {
             assert!(
-                spec.args
+                spawn
+                    .args
                     .iter()
                     .any(|a| a == &claude_cfg_path.display().to_string())
             );
             assert!(
-                spec.args
+                spawn
+                    .args
                     .iter()
                     .any(|a| a.contains("mcp__afdesk_lsp__lsp_definition"))
             );
@@ -1049,8 +1064,13 @@ async fn ls2_class_b_afdesk_lsp_bridge_readonly_allowlist_worktree_estop_and_pro
         cwd: Some(&worktree),
     });
     match claude_af_worker {
-        LaunchTransport::OneShot { spec, .. } => {
-            assert!(!spec.args.iter().any(|a| a.contains(LSP_BRIDGE_SERVER_NAME)));
+        TurnTransport::OneShotCli { spawn, .. } => {
+            assert!(
+                !spawn
+                    .args
+                    .iter()
+                    .any(|a| a.contains(LSP_BRIDGE_SERVER_NAME))
+            );
         }
         other => panic!("expected claude one-shot, got {other:?}"),
     }
@@ -1076,14 +1096,15 @@ async fn ls2_class_b_afdesk_lsp_bridge_readonly_allowlist_worktree_estop_and_pro
         cwd: Some(&worktree),
     });
     match codex_session {
-        LaunchTransport::OneShot { spec, .. } => {
+        TurnTransport::OneShotCli { spawn, .. } => {
             assert!(
-                spec.args
+                spawn
+                    .args
                     .iter()
                     .any(|a| a.contains("mcp_servers.afdesk_lsp.url="))
             );
             assert_eq!(
-                spec.env.get(LSP_BRIDGE_TOKEN_ENV_VAR),
+                spawn.env.get(LSP_BRIDGE_TOKEN_ENV_VAR),
                 Some(&claude_bridge.attachment.token)
             );
         }
@@ -1111,7 +1132,7 @@ async fn ls2_class_b_afdesk_lsp_bridge_readonly_allowlist_worktree_estop_and_pro
         cwd: Some(&worktree),
     });
     match agy_session {
-        LaunchTransport::Acp { plan, .. } => {
+        TurnTransport::AcpSession { plan, .. } => {
             let lsp = plan
                 .lsp_bridge_mcp
                 .expect("agy session carries lsp_bridge_mcp");
@@ -1141,7 +1162,7 @@ async fn ls2_class_b_afdesk_lsp_bridge_readonly_allowlist_worktree_estop_and_pro
         cwd: Some(&worktree),
     });
     match agy_bot {
-        LaunchTransport::Acp { plan, .. } => {
+        TurnTransport::AcpSession { plan, .. } => {
             assert!(plan.lsp_bridge_mcp.is_none());
         }
         other => panic!("expected agy acp, got {other:?}"),

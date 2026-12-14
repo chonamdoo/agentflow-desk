@@ -367,6 +367,80 @@ fn probe_binary_compatibility(
     }
 }
 
+fn fast_stat_discovery_report(
+    language: LspLanguage,
+    path_override: Option<&OsString>,
+    discovered: Option<DiscoveredBinary>,
+) -> HostDiscoveryReport {
+    let manual_guide = language.manual_install_guide();
+    let required_runtime = language.required_runtime().map(ToString::to_string);
+    let runtime_available = check_host_runtime_available(language, path_override);
+    let direct_install_supported =
+        is_direct_install_supported_for_host(language, runtime_available);
+
+    if language == LspLanguage::Swift && cfg!(not(target_os = "macos")) {
+        return HostDiscoveryReport {
+            installed: false,
+            binary_path: None,
+            origin: None,
+            compatibility: CompatibilityState::UnsupportedPlatform,
+            compatibility_reason: Some("unsupported_platform:sourcekit_macos_only".to_string()),
+            detected_version: None,
+            required_runtime,
+            runtime_available: false,
+            direct_install_supported: false,
+            manual_guide,
+        };
+    }
+
+    if let Some(found) = discovered {
+        if matches!(language, LspLanguage::TypeScript | LspLanguage::Kotlin) && !runtime_available {
+            let missing_rt = if language == LspLanguage::TypeScript {
+                "missing_runtime:node"
+            } else {
+                "missing_runtime:java"
+            };
+            return HostDiscoveryReport {
+                installed: false,
+                binary_path: Some(found.path.display().to_string()),
+                origin: Some(found.origin),
+                compatibility: CompatibilityState::Incompatible,
+                compatibility_reason: Some(missing_rt.to_string()),
+                detected_version: None,
+                required_runtime,
+                runtime_available,
+                direct_install_supported: false,
+                manual_guide,
+            };
+        }
+        return HostDiscoveryReport {
+            installed: true,
+            binary_path: Some(found.path.display().to_string()),
+            origin: Some(found.origin),
+            compatibility: CompatibilityState::Compatible,
+            compatibility_reason: None,
+            detected_version: None,
+            required_runtime,
+            runtime_available,
+            direct_install_supported,
+            manual_guide,
+        };
+    }
+
+    HostDiscoveryReport {
+        installed: false,
+        binary_path: None,
+        origin: None,
+        compatibility: CompatibilityState::NotInstalled,
+        compatibility_reason: None,
+        detected_version: None,
+        required_runtime,
+        runtime_available,
+        direct_install_supported,
+        manual_guide,
+    }
+}
+
 pub fn probe_server_host(
     data_dir: &Path,
     language: LspLanguage,
@@ -1020,6 +1094,7 @@ pub struct LspInstallCoordinator {
     in_progress_servers: Mutex<HashSet<LspLanguage>>,
     states: Mutex<BTreeMap<LspLanguage, InstallLifecycleState>>,
     last_errors: Mutex<BTreeMap<LspLanguage, String>>,
+    discovery_cache: Mutex<BTreeMap<LspLanguage, HostDiscoveryReport>>,
     source: Arc<dyn InstallArtifactSource>,
 }
 
@@ -1040,6 +1115,7 @@ impl LspInstallCoordinator {
             in_progress_servers: Mutex::new(HashSet::new()),
             states: Mutex::new(BTreeMap::new()),
             last_errors: Mutex::new(BTreeMap::new()),
+            discovery_cache: Mutex::new(BTreeMap::new()),
             source,
         }
     }
@@ -1052,13 +1128,50 @@ impl LspInstallCoordinator {
             .cloned()
     }
 
+    pub fn discovery_report_for(
+        &self,
+        language: LspLanguage,
+        override_binary: Option<&Path>,
+    ) -> HostDiscoveryReport {
+        if override_binary.is_some() {
+            return probe_server_host(
+                &self.data_dir,
+                language,
+                self.path_override.as_ref(),
+                override_binary,
+            );
+        }
+        let discovered =
+            discover_installed_binary(&self.data_dir, language, self.path_override.as_ref());
+        let current_bin = discovered.as_ref().map(|d| d.path.display().to_string());
+        if let Some(cached) = self
+            .discovery_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&language)
+            .cloned()
+            && cached.binary_path == current_bin
+        {
+            return cached;
+        }
+        fast_stat_discovery_report(language, self.path_override.as_ref(), discovered)
+    }
+
     pub fn rediscover_all(&self) {
         self.last_errors
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        let mut cache = self
+            .discovery_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.clear();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         for &lang in LspLanguage::all() {
+            let report = probe_server_host(&self.data_dir, lang, self.path_override.as_ref(), None);
+            let installed = report.installed;
+            cache.insert(lang, report);
             let current = states.get(&lang).copied();
             if matches!(
                 current,
@@ -1066,8 +1179,7 @@ impl LspInstallCoordinator {
             ) {
                 continue;
             }
-            let report = probe_server_host(&self.data_dir, lang, self.path_override.as_ref(), None);
-            if report.installed {
+            if installed {
                 states.insert(lang, InstallLifecycleState::Installed);
             } else {
                 states.remove(&lang);
@@ -1322,6 +1434,10 @@ impl LspInstallCoordinator {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&intent.language);
+                self.discovery_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&intent.language);
                 self.set_state(intent.language, InstallLifecycleState::Installed);
             }
             Err(err) if err.code == "install_cancelled" => {
@@ -1373,6 +1489,10 @@ impl LspInstallCoordinator {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(language, msg);
         }
+        self.discovery_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&language);
         if find_managed_binary(&self.data_dir, language).is_some() {
             self.set_state(language, InstallLifecycleState::Installed);
         } else {
@@ -1532,6 +1652,18 @@ impl LspInstallCoordinator {
                     return Err(err);
                 }
             };
+
+        let target_rel = intent
+            .target_path
+            .strip_prefix(parent)
+            .unwrap_or_else(|_| Path::new(&intent.server_name));
+        let partial_is_symlink = fs::symlink_metadata(&partial)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true);
+        if let Err(err) = validate_archive_entry_path(target_rel, partial_is_symlink, actual_len) {
+            cleanup_failed_install(&partial, &pin_partial, parent);
+            return Err(err);
+        }
 
         if let Ok(existing_meta) = fs::symlink_metadata(&intent.target_path)
             && existing_meta.file_type().is_symlink()
