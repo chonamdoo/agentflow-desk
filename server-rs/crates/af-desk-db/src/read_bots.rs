@@ -277,7 +277,7 @@ const BOT_SELECT: &str = "SELECT bot_id, slug, display_name, kind, role, soul_sh
         (SELECT value FROM desk_flags WHERE key = 'bot_pref:' || bot_id)
     ) FROM bots";
 
-fn bot_execution_mode(raw: Option<&str>) -> &'static str {
+pub(crate) fn bot_execution_mode(raw: Option<&str>) -> &'static str {
     match raw {
         Some(REWRITE_AND_EXECUTE) => REWRITE_AND_EXECUTE,
         _ => SINGLE_PASS,
@@ -1612,7 +1612,8 @@ impl DeskDb {
                 "SELECT c.watch_id, c.bot_id, COALESCE(b.display_name, c.bot_id), b.avatar_seed, \
                  COALESCE(b.role, ''), c.routine_id, c.watermark_json, c.watch_disabled, \
                  c.updated_at, COALESCE(s.state, CASE WHEN c.watch_disabled = 1 THEN 'paused' ELSE 'enabled' END), \
-                 (SELECT value FROM desk_flags WHERE key = 'bot_exec_mode:' || c.bot_id) \
+                 (SELECT value FROM desk_flags WHERE key = 'bot_exec_mode:' || c.bot_id), \
+                 COALESCE(b.state, 'active') \
                  FROM bot_watch_cursors c \
                  INNER JOIN bots b ON b.bot_id = c.bot_id \
                  LEFT JOIN trigger_routine_state s ON s.routine_id = c.routine_id \
@@ -1627,6 +1628,7 @@ impl DeskDb {
                     let disabled = r.get::<_, i64>(7)? != 0;
                     let state: String = r.get(9)?;
                     let bot_exec_mode = bot_execution_mode(r.get::<_, Option<String>>(10)?.as_deref());
+                    let bot_state: String = r.get(11)?;
                     let deep_drill = resolve_effective_routine_deep_drill(&meta, bot_exec_mode);
                     Ok(json!({
                         "watchId": r.get::<_, String>(0)?,
@@ -1634,6 +1636,7 @@ impl DeskDb {
                         "botName": r.get::<_, String>(2)?,
                         "botAvatarKey": r.get::<_, Option<String>>(3)?,
                         "botRole": r.get::<_, String>(4)?,
+                        "botState": bot_state,
                         "routineId": r.get::<_, String>(5)?,
                         "state": state,
                         "paused": disabled || state == "paused",
@@ -2662,7 +2665,7 @@ fn collect_mcp_entries_from_json(
     }
 }
 
-fn resolve_effective_routine_deep_drill(meta: &Value, bot_exec_mode: &str) -> bool {
+pub(crate) fn resolve_effective_routine_deep_drill(meta: &Value, bot_exec_mode: &str) -> bool {
     if let Some(explicit) = meta.get("deepDrill").and_then(Value::as_bool) {
         return explicit;
     }
