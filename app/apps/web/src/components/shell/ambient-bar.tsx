@@ -455,6 +455,11 @@ function localIsoDate(now = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
+export function msUntilNextLocalMidnight(now: Date = new Date()): number {
+  const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 0);
+  return Math.max(50, nextMidnight.getTime() - now.getTime() + 50);
+}
+
 export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boolean } = {}) {
   const socket = useConnectionStore((s) => s.socket);
   const client = useClient();
@@ -467,10 +472,36 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
   const [todayIso, setTodayIso] = useState(() => localIsoDate());
 
   useEffect(() => {
+    let cancelled = false;
+    let midnightTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearMidnightTimer = () => {
+      if (midnightTimer !== null) {
+        clearTimeout(midnightTimer);
+        midnightTimer = null;
+      }
+    };
+
+    const scheduleNextMidnight = () => {
+      clearMidnightTimer();
+      if (cancelled) return;
+      midnightTimer = setTimeout(() => {
+        midnightTimer = null;
+        if (cancelled) return;
+        const nextIso = localIsoDate();
+        setTodayIso((prev) => (prev === nextIso ? prev : nextIso));
+        scheduleNextMidnight();
+      }, msUntilNextLocalMidnight());
+    };
+
     const syncToday = () => {
       const nextIso = localIsoDate();
       setTodayIso((prev) => (prev === nextIso ? prev : nextIso));
+      scheduleNextMidnight();
     };
+
+    scheduleNextMidnight();
+
     const offLive = onLiveEvent((env) => {
       if (isAgentEnvelope(env)) {
         if (env.payload.type === "turn.completed" || env.payload.type === "usage.updated") {
@@ -495,6 +526,8 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
     window.addEventListener("focus", syncToday);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
+      cancelled = true;
+      clearMidnightTimer();
       offLive();
       window.removeEventListener("focus", syncToday);
       document.removeEventListener("visibilitychange", onVisible);

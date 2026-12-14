@@ -2,7 +2,11 @@ import type { EventEnvelope } from "@codeden/contracts";
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { StartComposer } from "@/components/orchestration/role-chat";
-import { AmbientStatusFooter, AmbientTopBar } from "@/components/shell/ambient-bar";
+import {
+  AmbientStatusFooter,
+  AmbientTopBar,
+  msUntilNextLocalMidnight,
+} from "@/components/shell/ambient-bar";
 import { resolveShellRoute } from "@/components/shell/shell-routes";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
 import { mockUsageApi } from "@/components/usage/mock-data";
@@ -30,6 +34,7 @@ vi.mock("@/lib/realtime", async () => {
 afterEach(() => {
   cleanup();
   liveListeners.clear();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   useLocaleStore.getState().setLanguage("en");
 });
@@ -206,6 +211,85 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
     });
     expect(errorLink.textContent).toContain("Today —");
     expect(errorLink.textContent).not.toContain("$0.00");
+  });
+
+  it("rolls over today usage across continuous active midnight (23:59:55 + 125s), second midnight, focus return, DST helper, and cleans up timer on unmount", async () => {
+    const baseLimits = await mockUsageApi.limits();
+    const baseReport = await mockUsageApi.report({ from: "2026-12-14", to: "2026-12-14" });
+
+    vi.useFakeTimers();
+    const start = new Date(2026, 11, 14, 23, 59, 55, 0);
+    vi.setSystemTime(start);
+
+    expect(msUntilNextLocalMidnight(start)).toBe(5_050);
+    const localNextDay = new Date(2026, 2, 9, 0, 0, 0, 0);
+    const dstSample = new Date(2026, 2, 8, 0, 30, 0, 0);
+    expect(msUntilNextLocalMidnight(dstSample)).toBe(
+      Math.max(50, localNextDay.getTime() - dstSample.getTime() + 50),
+    );
+
+    vi.spyOn(mockUsageApi, "limits").mockResolvedValue({ ...baseLimits, windows: [] });
+    const queriedDates: Array<{ from?: string; to?: string }> = [];
+    vi.spyOn(mockUsageApi, "report").mockImplementation(async (params) => {
+      queriedDates.push({ from: params?.from, to: params?.to });
+      const dayNum = Number(params?.from?.slice(-2) ?? "14");
+      return {
+        ...baseReport,
+        totals: { ...baseReport.totals, turns: dayNum, costUsd: dayNum / 10 },
+      };
+    });
+
+    useConnectionStore.setState({ socket: "open" });
+    const { unmount } = renderWithClient(
+      <AmbientStatusFooter enableLiveQuota />,
+      createMockClient(),
+      { withRouter: true },
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(queriedDates.at(-1)).toEqual({ from: "2026-12-14", to: "2026-12-14" });
+    expect(screen.getByTestId("statusbar-today").textContent).toContain("Today 14 · $1.40");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(125_000);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(queriedDates.at(-1)).toEqual({ from: "2026-12-15", to: "2026-12-15" });
+    expect(screen.getByTestId("statusbar-today").textContent).toContain("Today 15 · $1.50");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000 + 5_000);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(queriedDates.at(-1)).toEqual({ from: "2026-12-16", to: "2026-12-16" });
+    expect(screen.getByTestId("statusbar-today").textContent).toContain("Today 16 · $1.60");
+
+    vi.setSystemTime(new Date(2026, 11, 17, 23, 59, 50, 0));
+    await act(async () => {
+      fireEvent.focus(window);
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(queriedDates.at(-1)).toEqual({ from: "2026-12-17", to: "2026-12-17" });
+    expect(screen.getByTestId("statusbar-today").textContent).toContain("Today 17 · $1.70");
+
+    const countBeforeUnmount = queriedDates.length;
+    unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    expect(queriedDates.length).toBe(countBeforeUnmount);
   });
 
   it("auto-focuses Home orchestrator StartComposer on desktop initial mount", async () => {
