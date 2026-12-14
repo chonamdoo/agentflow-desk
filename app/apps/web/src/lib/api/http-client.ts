@@ -53,6 +53,8 @@ import {
   SlashCommandList,
   Snapshot,
   SpeechSummaryResponse,
+  StarterIssueRevalidationResponse,
+  StarterIssuesListResponse,
   StartSessionResponse,
   StartSideChatResponse,
   ToolOutputResponse,
@@ -245,6 +247,25 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
               })
               .parse(v).providers.allowlist,
         ),
+    },
+    starterIssues: {
+      list: (projectId, opts = {}) => {
+        const params = new URLSearchParams();
+        if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+        const qs = params.size ? `?${params}` : "";
+        return get(`/projects/${enc(projectId)}/starter-issues${qs}`, (v) =>
+          StarterIssuesListResponse.parse(v),
+        );
+      },
+      revalidate: (projectId, issueNumber, opts = {}) => {
+        const params = new URLSearchParams();
+        if (opts.repo) params.set("repo", opts.repo);
+        if (opts.forSend !== undefined) params.set("forSend", opts.forSend ? "true" : "false");
+        const qs = params.size ? `?${params}` : "";
+        return get(`/projects/${enc(projectId)}/starter-issues/${issueNumber}${qs}`, (v) =>
+          StarterIssueRevalidationResponse.parse(v),
+        );
+      },
     },
     async stopSession(id) {
       const response = await http.raw("POST", `/sessions/${enc(id)}/stop`);

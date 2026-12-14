@@ -2,10 +2,25 @@ import type { enPages } from "./en-pages";
 
 export const koPages: Record<keyof typeof enPages, string> = {
   "home.readonlyBadge": "읽기 전용 홈",
-  "home.heading": "무엇을 만들어 볼까요?",
-  "home.subtitle": "프로젝트 진행 상황, 미완료 작업, 최근 실행 결과를 물어보세요.",
-  "home.subtitleEmpty":
-    "아직 등록된 프로젝트가 없습니다. 아래에서 프로젝트 폴더를 추가하거나, 이곳에서 읽기 전용 대화로 작업 계획을 세우고 사용법을 물어보세요.",
+  "home.heading": "무엇을 도와드릴까요?",
+  "home.subtitle": "한 줄의 메모부터 함께 시작해요.",
+  "home.subtitleEmpty": "한 줄의 메모부터 함께 시작해요.",
+  "home.hint": "보내기 전에 내용을 고칠 수 있어요.",
+  "home.starterWriting": "글 다듬기",
+  "home.starterWritingDraft":
+    "아래 메모를 읽고 핵심이 잘 드러나게 자연스럽게 다듬어 줘. 보내기 전에 내가 확인할 수 있게 초안으로만 보여 줘.",
+  "home.starterTodo": "할 일 정리하기",
+  "home.starterTodoDraft":
+    "다음에 할 일을 우선순위와 순서대로 정리해 줘. 먼저 확인할 점도 함께 적어 줘.",
+  "home.starterResumeProject": "프로젝트 이어가기",
+  "home.projectPickerTitle": "프로젝트 이어가기",
+  "home.projectPickerSubtitle":
+    "열어 볼 프로젝트를 고르세요. 선택해도 메시지가 바로 전송되지 않아요.",
+  "home.projectPickerSearchPlaceholder": "프로젝트 이름 또는 경로 검색",
+  "home.projectPickerEmpty": "아직 연결된 프로젝트가 없어요.",
+  "home.projectPickerNoMatch": "검색어와 일치하는 프로젝트가 없어요.",
+  "home.projectPickerCount": "{count}개 프로젝트",
+  "home.projectPickerClose": "닫기",
   "home.suggestion1": "내 프로젝트들에서 지금 어떤 작업이 진행 중인가요?",
   "home.suggestion2": "프로젝트의 미완료 항목과 확인이 필요한 작업을 정리해 주세요",
   "home.suggestion3": "최근 실행 기록과 QA 상태, 검증 결과를 요약해 주세요",
@@ -19,11 +34,16 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "home.kbdPalette": "명령 팔레트",
   "home.kbdSkills": "명령 및 스킬",
   "pm.title": "{name}",
-  "pm.subtitle":
-    "{name}의 진행 상황을 묻고 작업을 맡겨 보세요. 진행 중인 변경과 PR은 작업 · PR 탭에서 함께 추적됩니다.",
-  "pm.suggestion1": "이 프로젝트에서 지금 실행 중인 작업이 무엇인가요?",
-  "pm.suggestion2": "열린 이슈를 분류하고 바로 진행 가능한 항목을 알려 주세요",
-  "pm.suggestion3": "확인이 필요한 풀 리퀘스트가 어떤 것인가요?",
+  "pm.subtitle": "{name}에서 지금 읽을 수 있는 자료나 일반 예시로 바로 시작해요.",
+  "pm.hint": "보내기 전에 내용을 고칠 수 있어요.",
+  "pm.suggestion1": "글 다듬기",
+  "pm.suggestion1Draft":
+    "이 프로젝트에서 정리할 글을 자연스럽게 다듬어 줘. 원본을 바꾸지 말고 수정 제안만 먼저 보여 줘.",
+  "pm.suggestion2": "할 일 정리하기",
+  "pm.suggestion2Draft":
+    "다음에 할 일을 정리해 줘. 지금 확인해야 할 순서와 빠진 점을 먼저 알려 줘.",
+  "pm.suggestion3": "현재 상태 정리하기",
+  "pm.suggestion3Draft": "지금까지 확인된 내용과 아직 결정이 필요한 항목을 간단히 정리해 줘.",
   "pm.suggestion4": "다음 작업을 계획하고 코딩 작업을 시작해 주세요",
   "role.orchestrator": "홈",
   "role.pm": "프로젝트 대화",

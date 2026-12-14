@@ -116,7 +116,7 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     };
     renderWithClient(<HomePage />, client, { withRouter: true });
     expect(await screen.findByTestId("orchestrator-readonly-badge")).toBeTruthy();
-    expect(screen.getByText("What should we build?")).toBeTruthy();
+    expect(screen.getByText("How can I help?")).toBeTruthy();
   });
 
   it("renders InboxEntry provenance and unverified agent prose treatment for message items", async () => {

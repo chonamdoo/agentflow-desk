@@ -18,14 +18,23 @@ import {
 } from "../src/a2ui";
 
 describe("A2UI v1.0 finalized protocol & catalog contract", () => {
-  it("locks spec version 1.0, 16 standard + ProgressBar allowed components, and rejects Tabs/Modal", () => {
+  it("locks spec version 1.0, 17 core components, and CONTRACTS §37 6-component denylist", () => {
     expect(A2UI_SPEC_VERSION).toBe("1.0");
+    expect(A2UI_ALLOWED_COMPONENTS).toHaveLength(17);
     expect(A2UI_ALLOWED_COMPONENTS).toContain("ProgressBar");
     expect(A2UI_ALLOWED_COMPONENTS).toContain("ChoicePicker");
     expect(A2UI_ALLOWED_COMPONENTS).toContain("Video");
-    expect(A2UI_REJECTED_CATALOG_COMPONENTS).toEqual(["Tabs", "Modal"]);
-    expect(A2UI_ALLOWED_COMPONENTS).not.toContain("Tabs");
-    expect(A2UI_ALLOWED_COMPONENTS).not.toContain("Modal");
+    expect(A2UI_REJECTED_CATALOG_COMPONENTS).toEqual([
+      "Tabs",
+      "Modal",
+      "Map",
+      "Favicon",
+      "LinkCard",
+      "Citation",
+    ]);
+    for (const rejected of A2UI_REJECTED_CATALOG_COMPONENTS) {
+      expect(A2UI_ALLOWED_COMPONENTS).not.toContain(rejected);
+    }
   });
 
   it("resolves and immutably updates RFC 6901 JSON Pointer bindings while blocking prototype pollution", () => {
@@ -166,6 +175,47 @@ describe("A2UI v1.0 finalized protocol & catalog contract", () => {
     const rModal = validateAndClassifyA2UiSurface(modalSurface);
     expect(rModal.ok).toBe(false);
     if (!rModal.ok) expect(rModal.code).toBe("rejected_catalog_component");
+
+    for (const denied of ["Map", "Favicon", "LinkCard", "Citation", "linkcard", "map"]) {
+      const deniedSurface = {
+        surfaceId: `bad_${denied.toLowerCase()}`,
+        root: "root",
+        components: [
+          { id: "root", component: "Card", child: "denied_node" },
+          { id: "denied_node", component: denied, text: "차단 대상" },
+        ],
+        dataModel: {},
+      };
+      const result = validateAndClassifyA2UiSurface(deniedSurface);
+      expect(result.ok, denied).toBe(false);
+      if (!result.ok) expect(result.code, denied).toBe("rejected_catalog_component");
+    }
+
+    const bundledCreateSurface = [
+      {
+        version: "1.0",
+        createSurface: {
+          surfaceId: "surf_bundled",
+          root: "root",
+          kind: "toggle_group",
+          components: [
+            { id: "root", component: "Card", child: "col" },
+            { id: "col", component: "Column", children: ["title", "row1"] },
+            { id: "title", component: "Text", text: "체크리스트" },
+            { id: "row1", component: "Row", children: ["lbl1", "chk1"] },
+            { id: "lbl1", component: "Text", text: "초안 검토" },
+            { id: "chk1", component: "CheckBox", label: "초안 검토", value: { "@path": "/done" } },
+          ],
+          dataModel: { done: true },
+        },
+      },
+    ];
+    const bundledResult = validateAndClassifyA2UiSurface(bundledCreateSurface);
+    expect(bundledResult.ok).toBe(true);
+    if (bundledResult.ok) {
+      expect(bundledResult.block.kind).toBe("toggle_group");
+      expect(bundledResult.block.toggles[0]?.enabled).toBe(true);
+    }
 
     const nonCatalogComp = {
       surfaceId: "bad_custom",

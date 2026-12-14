@@ -4062,7 +4062,7 @@ export function BotWorkspace({
                         </div>
                       ) : null}
                       <div className="mt-2.5 flex min-w-0 items-center justify-between gap-2 rounded-b-[15px] border-t border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))]/35 px-3.5 py-2">
-                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
                           <button
                             type="button"
                             data-testid="room-attach-btn"
@@ -4074,6 +4074,22 @@ export function BotWorkspace({
                           >
                             <Plus className="size-3.5" />
                           </button>
+                          {activeRoomMembers.length > 0 ? (
+                            <span
+                              data-testid="room-audience-pill"
+                              className="inline-flex max-w-full min-w-0 items-center rounded-full border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1 text-[11px] font-medium text-[var(--fg3,var(--muted-foreground))]"
+                              title={activeRoomMembers
+                                .map((member) => botsById.get(member.botId)?.name ?? member.botId)
+                                .join(", ")}
+                            >
+                              <span className="truncate">
+                                공개:{" "}
+                                {activeRoomMembers
+                                  .map((member) => botsById.get(member.botId)?.name ?? member.botId)
+                                  .join(", ")}
+                              </span>
+                            </span>
+                          ) : null}
                           <div className="relative min-w-0 max-w-full flex-1">
                             <button
                               type="button"

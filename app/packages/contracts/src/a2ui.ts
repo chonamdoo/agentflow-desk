@@ -40,7 +40,14 @@ export const A2UI_STANDARD_CATALOG_DISPLAY = [
   "AudioPlayer",
   "Divider",
 ] as const;
-export const A2UI_REJECTED_CATALOG_COMPONENTS = ["Tabs", "Modal"] as const;
+export const A2UI_REJECTED_CATALOG_COMPONENTS = [
+  "Tabs",
+  "Modal",
+  "Map",
+  "Favicon",
+  "LinkCard",
+  "Citation",
+] as const;
 export const A2UI_EXTENSION_CATALOG_COMPONENTS = ["ProgressBar"] as const;
 
 export const A2UI_STANDARD_CATALOG_ALLOWED = [
@@ -102,6 +109,9 @@ const A2UI_FORBIDDEN_COMPONENT_NAMES = new Set([
 
 const ALLOWED_COMPONENT_SET = new Set<string>(A2UI_ALLOWED_COMPONENTS);
 const REJECTED_CATALOG_SET = new Set<string>(A2UI_REJECTED_CATALOG_COMPONENTS);
+const REJECTED_CATALOG_LOWER_SET = new Set<string>(
+  A2UI_REJECTED_CATALOG_COMPONENTS.map((name) => name.toLowerCase()),
+);
 const UNSAFE_POINTER_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
 const JSON_POINTER_RE = /^(?:\/(?:[^~/]|~[01])*)*$/;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
@@ -573,6 +583,22 @@ export function reduceA2UiMessages(messages: readonly unknown[]): {
       }
       if (typeof env.payload.kind === "string") {
         state.kindHint = env.payload.kind;
+      }
+      if (Array.isArray(env.payload.components)) {
+        for (const rawNode of env.payload.components) {
+          const node = normalizeA2UiComponentNode(rawNode);
+          if (node) state.components.set(node.id, node);
+        }
+      }
+      if (
+        env.payload.dataModel &&
+        typeof env.payload.dataModel === "object" &&
+        !Array.isArray(env.payload.dataModel)
+      ) {
+        state.dataModel = {
+          ...state.dataModel,
+          ...(env.payload.dataModel as Record<string, unknown>),
+        };
       }
     } else if (env.kind === "updateComponents") {
       const list = Array.isArray(env.payload.components) ? env.payload.components : [];
@@ -1354,7 +1380,10 @@ export function validateAndClassifyA2UiSurface(raw: unknown): A2UiValidationResu
   const byId = new Map<string, A2UiComponentNode>();
 
   for (const node of surface.components) {
-    if (REJECTED_CATALOG_SET.has(node.component)) {
+    if (
+      REJECTED_CATALOG_SET.has(node.component) ||
+      REJECTED_CATALOG_LOWER_SET.has(node.component.toLowerCase())
+    ) {
       return {
         ok: false,
         code: "rejected_catalog_component",

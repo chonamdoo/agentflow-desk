@@ -1,172 +1,480 @@
-import { capabilityState } from "@codeden/contracts";
-import { Link } from "@tanstack/react-router";
+import type { Project } from "@codeden/contracts";
+import { useRouter } from "@tanstack/react-router";
 import {
-  type Bot,
-  ClipboardCheck,
-  Compass,
+  ArrowRight,
+  FolderOpen,
   FolderPlus,
-  GitPullRequest,
   ListChecks,
-  Lock,
-  ShieldCheck,
-  Sparkles,
+  type LucideIcon,
+  PenLine,
+  RotateCcw,
+  Search,
 } from "lucide-react";
+import { useMemo, useRef, useState } from "react";
 import { RoleChat } from "@/components/orchestration/role-chat";
+import { RequestExample, RequestHeading } from "@/components/request-example";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
-import { BotCharacter, Kbd } from "@/components/ui/design-system";
-import { type MessageKey, useI18n } from "@/lib/i18n";
-import { useSnapshotData } from "@/lib/queries";
-import { formatCombo, shortcut } from "@/lib/shortcuts";
-import { useComposerStore } from "@/stores/composer";
+import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { useI18n } from "@/lib/i18n";
+import {
+  applySuggestionDraftText,
+  attachmentIdsOf,
+  getStarterCopy,
+  hasExistingDraftContent,
+  sameAttachmentIds,
+} from "@/lib/new-session-starters";
+import { useSnapshot } from "@/lib/queries";
+import { getDraft, useComposerStore } from "@/stores/composer";
 import { useUiStore } from "@/stores/ui";
 
-const activeSuggestionKeys: { icon: typeof Bot; key: MessageKey }[] = [
-  { icon: Sparkles, key: "home.suggestion1" },
-  { icon: ListChecks, key: "home.suggestion2" },
-  { icon: ClipboardCheck, key: "home.suggestion3" },
-];
+export interface SuggestionItem {
+  readonly icon: LucideIcon | string;
+  readonly text: string;
+  readonly draft?: string;
+  readonly summary?: string;
+  readonly testId?: string;
+  readonly onAction?: (triggerEl: HTMLButtonElement | null) => void;
+}
 
-const emptySuggestionKeys: { icon: typeof Bot; key: MessageKey }[] = [
-  { icon: Sparkles, key: "home.emptySuggestion1" },
-  { icon: Compass, key: "home.emptySuggestion2" },
-  { icon: ShieldCheck, key: "home.emptySuggestion3" },
-  { icon: ListChecks, key: "home.emptySuggestion4" },
-];
+interface PendingSuggestionChoice {
+  readonly prompt: string;
+  readonly hasText: boolean;
+  readonly existingText: string;
+  readonly attachmentCount: number;
+  readonly triggerEl: HTMLButtonElement | null;
+}
 
-/** Suggestions that fill the composer; shared by the orchestrator and PM empty states. */
+interface SuggestionUndoSnapshot {
+  readonly draftKey: string;
+  readonly previousText: string;
+  readonly appliedText: string;
+  readonly appliedAttachmentIds: readonly string[];
+}
+
 export function SuggestionGrid({
   draftKey,
   items,
+  isComposing = false,
+  onAfterApply,
 }: {
   draftKey: string;
-  items: { icon: typeof Bot; text: string }[];
+  items: readonly SuggestionItem[];
+  isComposing?: boolean;
+  onAfterApply?: () => void;
 }) {
-  const setText = useComposerStore((s) => s.setText);
-  const focus = useComposerStore((s) => s.focus);
-  return (
-    <div className="relative mt-8 grid w-full max-w-2xl grid-cols-1 gap-2.5 sm:grid-cols-2">
-      {items.map((s) => (
-        <button
-          key={s.text}
-          type="button"
-          onClick={() => {
-            setText(draftKey, s.text);
-            focus();
-          }}
-          className="flex items-center gap-3 rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-4 py-3.5 text-left text-[12.5px] font-medium text-foreground/90 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),var(--lift-1,0_1px_2px_oklch(0_0_0/22%))] transition-[background-color,transform,box-shadow] hover:-translate-y-px hover:bg-[var(--s2,var(--accent))] hover:text-foreground"
-        >
-          <s.icon className="size-4 shrink-0 text-[var(--fg3,var(--muted-foreground))]" />
-          <span>{s.text}</span>
-        </button>
-      ))}
-    </div>
-  );
-}
+  const { lang } = useI18n();
+  const copy = getStarterCopy(lang);
+  const [pendingChoice, setPendingChoice] = useState<PendingSuggestionChoice | null>(null);
+  const [undoSnapshot, setUndoSnapshot] = useState<SuggestionUndoSnapshot | null>(null);
+  const closeReasonRef = useRef<"confirm" | "cancel" | null>(null);
+  const draft = useComposerStore((s) => getDraft(s, draftKey));
 
-function ProjectsStrip() {
-  const projects = useSnapshotData((s) => s.projects, []);
-  const setAddProject = useUiStore((s) => s.setAddProjectOpen);
-  const { t } = useI18n();
-  return (
-    <div className="relative mt-6 flex max-w-2xl flex-wrap items-center justify-center gap-2">
-      {projects.map((p) => (
-        <Link
-          key={p.id}
-          to="/projects/$projectId"
-          params={{ projectId: p.id }}
-          className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--s2,var(--secondary))] px-3 text-2xs font-medium text-foreground/85 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))] transition-colors hover:bg-[var(--s3,var(--accent))] hover:text-foreground"
-        >
-          <ProjectTile project={p} /> {p.name}
-        </Link>
-      ))}
-      <button
-        type="button"
-        onClick={() => setAddProject(true)}
-        className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md,9px)] bg-[var(--s2,var(--secondary))] px-3 text-2xs font-semibold text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line-2,var(--border))] transition-colors hover:bg-[var(--s3,var(--accent))]"
-      >
-        <FolderPlus className="size-3.5 text-muted-foreground" /> {t("home.addProject")}
-      </button>
-    </div>
-  );
-}
+  const canUndo =
+    !isComposing &&
+    undoSnapshot !== null &&
+    undoSnapshot.draftKey === draftKey &&
+    draft.text === undoSnapshot.appliedText &&
+    sameAttachmentIds(draft.attachments, undoSnapshot.appliedAttachmentIds);
 
-function OrchestratorEmpty({ draftKey }: { draftKey: string }) {
-  const { t } = useI18n();
-  const projects = useSnapshotData((s) => s.projects, []);
-  const capabilities = useSnapshotData((s) => s.capabilities, undefined);
-  const hasProjects = projects.length > 0;
-  const githubSyncAvailable = capabilityState(capabilities, "github.sync").state === "available";
-  const resolvedKeys = hasProjects
-    ? [
-        ...activeSuggestionKeys,
-        githubSyncAvailable
-          ? { icon: GitPullRequest, key: "home.suggestion4Github" as const }
-          : { icon: Compass, key: "home.suggestion4" as const },
-      ]
-    : emptySuggestionKeys;
-  const suggestions = resolvedKeys.map((s) => ({ icon: s.icon, text: t(s.key) }));
+  const restoreTriggerFocus = (triggerEl: HTMLButtonElement | null) => {
+    if (!triggerEl) return;
+    requestAnimationFrame(() => {
+      if (triggerEl.isConnected) triggerEl.focus();
+    });
+  };
+
+  const applyDraftNow = (prompt: string, mode: "fill" | "append" | "replace") => {
+    if (isComposing) return;
+    const store = useComposerStore.getState();
+    const liveDraft = getDraft(store, draftKey);
+    const nextText = applySuggestionDraftText(liveDraft.text, prompt, mode);
+    if (mode === "append" || mode === "replace") {
+      setUndoSnapshot({
+        draftKey,
+        previousText: liveDraft.text,
+        appliedText: nextText,
+        appliedAttachmentIds: attachmentIdsOf(liveDraft),
+      });
+    } else {
+      setUndoSnapshot(null);
+    }
+    store.setText(draftKey, nextText);
+    onAfterApply?.();
+    store.focus();
+  };
+
+  const handleSelect = (item: SuggestionItem, triggerEl: HTMLButtonElement | null) => {
+    if (item.onAction) {
+      item.onAction(triggerEl);
+      return;
+    }
+    if (isComposing) return;
+    const prompt = item.draft ?? item.text;
+    const store = useComposerStore.getState();
+    const liveDraft = getDraft(store, draftKey);
+    if (hasExistingDraftContent(liveDraft)) {
+      closeReasonRef.current = null;
+      setPendingChoice({
+        prompt,
+        hasText: liveDraft.text.length > 0,
+        existingText: liveDraft.text,
+        attachmentCount: liveDraft.attachments.length,
+        triggerEl,
+      });
+      return;
+    }
+    applyDraftNow(prompt, "fill");
+  };
+
+  const handleConfirmPending = (mode: "append" | "replace") => {
+    closeReasonRef.current = "confirm";
+    const choice = pendingChoice;
+    setPendingChoice(null);
+    if (!choice) return;
+    applyDraftNow(choice.prompt, mode);
+  };
+
+  const handleCancelPending = () => {
+    if (closeReasonRef.current !== null) return;
+    closeReasonRef.current = "cancel";
+    const triggerEl = pendingChoice?.triggerEl ?? null;
+    setPendingChoice(null);
+    restoreTriggerFocus(triggerEl);
+  };
+
+  const handleUndo = () => {
+    if (!undoSnapshot || isComposing) return;
+    const store = useComposerStore.getState();
+    const liveDraft = getDraft(store, draftKey);
+    if (
+      undoSnapshot.draftKey !== draftKey ||
+      liveDraft.text !== undoSnapshot.appliedText ||
+      !sameAttachmentIds(liveDraft.attachments, undoSnapshot.appliedAttachmentIds)
+    ) {
+      setUndoSnapshot(null);
+      return;
+    }
+    store.setText(draftKey, undoSnapshot.previousText);
+    store.focus();
+    setUndoSnapshot(null);
+  };
+
   return (
-    <div className="relative flex min-h-full flex-1 flex-col items-center justify-center px-6 pt-10 pb-12">
-      <div
-        aria-hidden
-        className="pointer-events-none absolute inset-x-0 top-0 h-80 opacity-70"
-        style={{
-          background:
-            "radial-gradient(45% 80% at 32% 0%, color-mix(in oklch, var(--ember, var(--primary)) 22%, transparent), transparent 72%), radial-gradient(45% 80% at 74% 8%, color-mix(in oklch, var(--running, var(--status-running)) 14%, transparent), transparent 72%)",
+    <>
+      {canUndo && (
+        <div
+          role="status"
+          data-testid="starter-undo-banner"
+          className="mt-[var(--s4u)] flex flex-wrap items-center justify-between gap-[var(--s2u)] rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s2)] px-[var(--s4u)] py-[var(--s3u)] text-left text-xs text-[var(--fg2)]"
+        >
+          <span>{copy.undoAppliedNotice}</span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="starter-undo-replace"
+            className="h-11 min-h-11"
+            onClick={handleUndo}
+          >
+            <RotateCcw className="size-3.5" />
+            {copy.undoReplace}
+          </Button>
+        </div>
+      )}
+      <div className="request-grid" data-testid="starter-grid">
+        {items.map((item) => (
+          <RequestExample
+            key={item.testId ?? item.text}
+            icon={item.icon}
+            summary={item.summary}
+            data-testid={item.testId}
+            onClick={(event) => handleSelect(item, event.currentTarget)}
+          >
+            {item.text}
+          </RequestExample>
+        ))}
+      </div>
+      <StarterOverwriteDialog
+        open={pendingChoice !== null}
+        copy={copy}
+        lang={lang}
+        hasText={Boolean(pendingChoice?.hasText)}
+        existingText={pendingChoice?.existingText ?? ""}
+        attachmentCount={pendingChoice?.attachmentCount ?? 0}
+        onOpenChange={(open) => {
+          if (!open && closeReasonRef.current === null) {
+            handleCancelPending();
+          }
         }}
+        onCloseAutoFocus={(event) => {
+          if (closeReasonRef.current === "confirm") {
+            event.preventDefault();
+            useComposerStore.getState().focus();
+          }
+          closeReasonRef.current = null;
+        }}
+        onAppend={() => handleConfirmPending("append")}
+        onReplace={() => handleConfirmPending("replace")}
+        onKeep={handleCancelPending}
       />
-      <div className="relative mb-5 flex size-[72px] items-center justify-center rounded-[var(--r-xl,16px)] bg-[var(--s2,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border)),var(--lift-2,0_6px_18px_-6px_oklch(0_0_0/42%))]">
-        <BotCharacter
-          silhouette="hex"
-          state="IDLE"
-          hueIndex={7}
-          ground="s2"
-          size={40}
-          showPip={false}
-        />
-      </div>
-      <span
-        data-testid="orchestrator-readonly-badge"
-        className="relative mb-3 inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-3xs font-semibold"
-        style={{
-          color: "var(--human, var(--status-running))",
-          background: "color-mix(in oklch, var(--human, var(--status-running)) 13%, transparent)",
-          boxShadow:
-            "inset 0 0 0 1px color-mix(in oklch, var(--human, var(--status-running)) 28%, transparent)",
+    </>
+  );
+}
+
+function ProjectResumePickerDialog({
+  open,
+  projects,
+  onOpenChange,
+  onAddProject,
+  onSelectProject,
+  triggerRef,
+}: {
+  readonly open: boolean;
+  readonly projects: readonly Project[];
+  readonly onOpenChange: (open: boolean) => void;
+  readonly onAddProject: () => void;
+  readonly onSelectProject: (projectId: string) => void;
+  readonly triggerRef: React.RefObject<HTMLButtonElement | null>;
+}) {
+  const { t } = useI18n();
+  const [query, setQuery] = useState("");
+  const activeProjects = useMemo(() => projects.filter((p) => !p.archivedAt), [projects]);
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return activeProjects;
+    return activeProjects.filter(
+      (p) => p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q),
+    );
+  }, [activeProjects, query]);
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      setQuery("");
+    }
+    onOpenChange(nextOpen);
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={handleOpenChange}>
+      <DialogContent
+        data-testid="home-project-picker-dialog"
+        className="sm:max-w-lg"
+        onCloseAutoFocus={(event) => {
+          const trigger = triggerRef.current;
+          if (trigger?.isConnected) {
+            event.preventDefault();
+            trigger.focus();
+          }
         }}
       >
-        <Lock className="size-3" />
-        <span>{t("home.readonlyBadge")}</span>
-      </span>
-      <h2 className="relative text-[27px] leading-[34px] font-bold tracking-[-0.024em] text-foreground">
-        {t("home.heading")}
-      </h2>
-      <p className="relative mt-2.5 max-w-md text-center text-[14px] leading-[22px] text-muted-foreground">
-        {t(hasProjects ? "home.subtitle" : "home.subtitleEmpty")}
-      </p>
-      <SuggestionGrid draftKey={draftKey} items={suggestions} />
-      <ProjectsStrip />
-      <div className="relative mt-6 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-3xs text-[var(--fg4,var(--muted-foreground))]">
-        <span className="inline-flex items-center gap-1.5">
-          <Kbd>{formatCombo(shortcut("palette").combo)}</Kbd>
-          <span>{t("home.kbdPalette")}</span>
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <Kbd>/</Kbd>
-          <span>{t("home.kbdSkills")}</span>
+        <DialogHeader>
+          <DialogTitle>{t("home.projectPickerTitle")}</DialogTitle>
+          <DialogDescription>{t("home.projectPickerSubtitle")}</DialogDescription>
+        </DialogHeader>
+        {activeProjects.length > 0 ? (
+          <>
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-[var(--fg3)]" />
+              <Input
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={t("home.projectPickerSearchPlaceholder")}
+                aria-label={t("home.projectPickerSearchPlaceholder")}
+                data-testid="home-project-picker-search"
+                className="min-h-11 pl-9"
+              />
+            </div>
+            <div className="flex items-center justify-between text-xs text-[var(--fg3)]">
+              <span data-testid="home-project-picker-count">
+                {t("home.projectPickerCount", { count: filtered.length })}
+              </span>
+            </div>
+            <div
+              data-testid="home-project-picker-list"
+              className="flex max-h-72 flex-col gap-1 overflow-y-auto pr-1 scroll-thin"
+            >
+              {filtered.length > 0 ? (
+                filtered.map((project) => (
+                  <button
+                    key={project.id}
+                    type="button"
+                    data-testid={`home-project-picker-item-${project.id}`}
+                    onClick={() => {
+                      handleOpenChange(false);
+                      onSelectProject(project.id);
+                    }}
+                    className="flex min-h-11 w-full items-center gap-3 rounded-[var(--r-lg)] border border-transparent px-3 py-2 text-left transition-colors hover:border-[var(--line)] hover:bg-[var(--s2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
+                  >
+                    <ProjectTile project={project} />
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span className="truncate text-sm font-medium text-[var(--fg)]">
+                        {project.name}
+                      </span>
+                      <span className="truncate font-mono text-3xs text-[var(--fg3)]">
+                        {project.path}
+                      </span>
+                    </span>
+                    <ArrowRight className="size-4 shrink-0 text-[var(--fg3)]" />
+                  </button>
+                ))
+              ) : (
+                <p
+                  data-testid="home-project-picker-no-match"
+                  className="py-6 text-center text-xs text-[var(--fg3)]"
+                >
+                  {t("home.projectPickerNoMatch")}
+                </p>
+              )}
+            </div>
+          </>
+        ) : (
+          <div
+            data-testid="home-project-picker-empty"
+            className="flex flex-col items-center gap-3 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s2)] px-4 py-6 text-center"
+          >
+            <p className="text-xs text-[var(--fg3)]">{t("home.projectPickerEmpty")}</p>
+            <Button
+              type="button"
+              variant="secondary"
+              className="min-h-11"
+              onClick={() => {
+                handleOpenChange(false);
+                onAddProject();
+              }}
+            >
+              <FolderPlus className="size-4" />
+              {t("home.addProject")}
+            </Button>
+          </div>
+        )}
+        <DialogFooter>
+          {activeProjects.length > 0 && (
+            <Button
+              type="button"
+              variant="outline"
+              className="min-h-11"
+              onClick={() => {
+                handleOpenChange(false);
+                onAddProject();
+              }}
+            >
+              <FolderPlus className="size-4" />
+              {t("home.addProject")}
+            </Button>
+          )}
+          <Button
+            type="button"
+            variant="ghost"
+            className="min-h-11"
+            onClick={() => handleOpenChange(false)}
+          >
+            {t("home.projectPickerClose")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function OrchestratorEmpty({ draftKey, isComposing }: { draftKey: string; isComposing: boolean }) {
+  const setAddProject = useUiStore((s) => s.setAddProjectOpen);
+  const router = useRouter({ warn: false });
+  const { t } = useI18n();
+  const { data: snapshot } = useSnapshot();
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const pickerTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const isLoading = snapshot === undefined;
+  const projects = snapshot?.projects ?? [];
+
+  const suggestions: readonly SuggestionItem[] = [
+    {
+      icon: PenLine,
+      text: t("home.starterWriting"),
+      draft: t("home.starterWritingDraft"),
+      testId: "home-starter-writing",
+    },
+    {
+      icon: ListChecks,
+      text: t("home.starterTodo"),
+      draft: t("home.starterTodoDraft"),
+      testId: "home-starter-todo",
+    },
+    {
+      icon: FolderOpen,
+      text: t("home.starterResumeProject"),
+      testId: "home-starter-resume-project",
+      onAction: (triggerEl) => {
+        pickerTriggerRef.current = triggerEl;
+        setPickerOpen(true);
+      },
+    },
+  ];
+
+  const handleSelectProject = (projectId: string) => {
+    if (router) {
+      void router.navigate({ to: "/projects/$projectId", params: { projectId } });
+    }
+  };
+
+  return (
+    <div className="my-auto w-full px-4 py-6 sm:px-6">
+      <div className="request-guide" data-testid="home-d-guide">
+        <RequestHeading title={t("home.heading")} subtitle={t("home.subtitle")} />
+        {isLoading ? (
+          <div
+            role="status"
+            aria-busy="true"
+            data-testid="home-starters-loading"
+            className="request-grid"
+          >
+            <div className="min-h-[112px] animate-pulse rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)]" />
+            <div className="min-h-[112px] animate-pulse rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)]" />
+            <div className="min-h-[112px] animate-pulse rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)]" />
+          </div>
+        ) : (
+          <>
+            <SuggestionGrid draftKey={draftKey} items={suggestions} isComposing={isComposing} />
+            <p className="request-hint" data-testid="home-edit-before-send-hint">
+              {t("home.hint")}
+            </p>
+          </>
+        )}
+        <span data-testid="orchestrator-readonly-badge" className="sr-only">
+          {t("home.readonlyBadge")}
         </span>
       </div>
+      <ProjectResumePickerDialog
+        open={pickerOpen}
+        projects={projects}
+        onOpenChange={setPickerOpen}
+        onAddProject={() => setAddProject(true)}
+        onSelectProject={handleSelectProject}
+        triggerRef={pickerTriggerRef}
+      />
     </div>
   );
 }
 
-/** The orchestrator chat, pinned at the top of the sidebar (§8.1). */
 export function HomePage() {
   return (
     <RoleChat
       kind="orchestrator"
       projectId={null}
-      empty={(draftKey) => <OrchestratorEmpty draftKey={draftKey} />}
+      hideDesktopHeader
+      empty={(draftKey, isComposing) => (
+        <OrchestratorEmpty draftKey={draftKey} isComposing={isComposing} />
+      )}
     />
   );
 }
