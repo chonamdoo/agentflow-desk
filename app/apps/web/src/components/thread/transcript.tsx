@@ -196,11 +196,11 @@ export function Transcript({
   }, [scrollToBottomSignal]);
 
   return (
-    <div className={cn("relative min-h-0 flex-1", className)}>
+    <div className={cn("relative flex min-h-0 flex-1 flex-col", className)}>
       <div
         ref={scrollRef}
         data-testid="transcript-scroll"
-        className="h-full overflow-y-auto scroll-thin [scrollbar-gutter:stable]"
+        className="min-h-0 flex-1 overflow-y-auto scroll-thin [scrollbar-gutter:stable]"
         onScroll={(e) => {
           const el = e.currentTarget;
           const bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
@@ -281,17 +281,23 @@ export function Transcript({
         </div>
       </div>
       {!atBottom && (
-        <Button
-          size="xs"
-          variant="secondary"
-          className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full border border-border shadow-md"
-          onClick={() => {
-            stick.current = true;
-            scrollToEnd(true);
-          }}
+        <div
+          data-testid="transcript-latest-bar"
+          className="flex shrink-0 justify-center border-t border-[var(--line,var(--border))] bg-[var(--bg,var(--background))] px-[var(--s3u)] py-[var(--s1_5u)]"
         >
-          <ArrowDown /> Latest
-        </Button>
+          <Button
+            size="xs"
+            variant="secondary"
+            data-testid="transcript-latest-btn"
+            className="rounded-full border border-[var(--line,var(--border))] shadow-[var(--lift-1)]"
+            onClick={() => {
+              stick.current = true;
+              scrollToEnd(true);
+            }}
+          >
+            <ArrowDown /> Latest
+          </Button>
+        </div>
       )}
     </div>
   );

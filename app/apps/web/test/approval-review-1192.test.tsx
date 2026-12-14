@@ -1,4 +1,10 @@
-import type { InboxItem, ItemOf, Snapshot } from "@codeden/contracts";
+import {
+  type InboxItem,
+  type ItemOf,
+  type SessionToolApprovalRecord,
+  SessionToolApprovalRecordSchema,
+  type Snapshot,
+} from "@codeden/contracts";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,12 +12,14 @@ import {
   ApprovalReviewDetail,
   buildApprovalScopeKey,
   dedupeApprovalInboxItems,
+  extractApprovalEvidence,
   isDistinctFileVersion,
   prioritizeActionableItems,
   resolveSafeApprovalTarget,
   shouldDeferSuggestionsForDraft,
 } from "@/components/inbox/approval-review-detail";
 import { ApprovalCard } from "@/components/thread/cards/approval-card";
+import { toApprovalRequestItem } from "@/components/thread/session-tool-approvals";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
@@ -370,5 +378,97 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
     );
     fireEvent.click(screen.getByTestId("approval-review-fallback-btn"));
     expect(onFallback).toHaveBeenCalledWith("ambiguous_identifier");
+  });
+
+  it("maps live session_tool_approvals: blocks Edit without file version (actionHash != version) while allowing Bash approve via onDecide", async () => {
+    const hash64 = "a".repeat(64);
+    const editRec: SessionToolApprovalRecord = SessionToolApprovalRecordSchema.parse({
+      approvalId: "tapp-edit-1",
+      sessionId: "sess-1",
+      turnId: "turn-1",
+      provider: "claude",
+      requestId: "req-edit-1",
+      toolName: "Edit",
+      toolInput: {
+        file_path: "docs/approval-guide.md",
+        old_string: "before",
+        new_string: "after",
+        diff: "@@ -1 +1 @@\n-before\n+after",
+      },
+      riskLevel: "medium",
+      mobileApprovable: true,
+      actionHash: hash64,
+      status: "pending",
+      decision: null,
+      decisionReason: null,
+      decidedBy: null,
+      createdAt: "2026-12-14T10:00:00Z",
+      expiresAt: "2026-12-14T10:02:00Z",
+      decidedAt: null,
+      consumedAt: null,
+    });
+    const bashRec: SessionToolApprovalRecord = SessionToolApprovalRecordSchema.parse({
+      ...editRec,
+      approvalId: "tapp-bash-1",
+      requestId: "req-bash-1",
+      toolName: "Bash",
+      toolInput: { command: "git status --short" },
+      riskLevel: "high",
+      mobileApprovable: false,
+    });
+
+    const editItem = toApprovalRequestItem(editRec);
+    expect(editItem.action).toBe("file_change");
+    expect(editItem.paths).toEqual(["docs/approval-guide.md"]);
+    const editEv = extractApprovalEvidence(editItem, { actionHash: editRec.actionHash });
+    expect(editEv.hasConfirmedFileVersion).toBe(false);
+    expect(editEv.approvalBlockedReason).toContain("actionHash");
+
+    const bashItem = toApprovalRequestItem(bashRec);
+    expect(bashItem.action).toBe("command");
+    expect(bashItem.command).toBe("git status --short");
+    const bashEv = extractApprovalEvidence(bashItem, { actionHash: bashRec.actionHash });
+    expect(bashEv.approvalBlockedReason).toBeNull();
+
+    const onDecide = vi.fn().mockResolvedValue({ ok: true });
+    renderWithClient(
+      <>
+        <ApprovalCard
+          item={editItem}
+          sessionId="sess-1"
+          approvalId={editRec.approvalId}
+          actionHash={editRec.actionHash}
+          onDecide={onDecide}
+        />
+        <ApprovalCard
+          item={bashItem}
+          sessionId="sess-1"
+          approvalId={bashRec.approvalId}
+          actionHash={bashRec.actionHash}
+          onDecide={onDecide}
+        />
+      </>,
+    );
+
+    const editCard = screen.getByTestId("approval-card-req-edit-1");
+    expect(editCard.getAttribute("data-approval-id")).toBe("tapp-edit-1");
+    const editApprove = editCard.querySelector(
+      '[data-testid="approval-allow-once-btn"]',
+    ) as HTMLButtonElement;
+    expect(editApprove.disabled).toBe(true);
+    const editDeny = editCard.querySelector(
+      '[data-testid="approval-deny-btn"]',
+    ) as HTMLButtonElement;
+    expect(editDeny.disabled).toBe(false);
+    fireEvent.click(editDeny);
+    await waitFor(() => expect(onDecide).toHaveBeenCalledWith("deny"));
+
+    const bashCard = screen.getByTestId("approval-card-req-bash-1");
+    const bashApprove = bashCard.querySelector(
+      '[data-testid="approval-allow-once-btn"]',
+    ) as HTMLButtonElement;
+    expect(bashApprove.disabled).toBe(false);
+    fireEvent.click(bashApprove);
+    await waitFor(() => expect(onDecide).toHaveBeenCalledWith("allow_once"));
   });
 });

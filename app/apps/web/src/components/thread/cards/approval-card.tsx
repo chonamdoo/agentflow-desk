@@ -60,18 +60,24 @@ export function ApprovalCard({
   compact = false,
   plan,
   revision,
+  approvalId,
+  actionHash,
   disconnected,
   requireConfirmDialog = false,
   onRevisionDraftReady,
+  onDecide,
 }: {
   item: ItemOf<"approval_request">;
   sessionId: string;
   compact?: boolean;
   plan?: string;
   revision?: string | number | null;
+  approvalId?: string;
+  actionHash?: string | null;
   disconnected?: boolean;
   requireConfirmDialog?: boolean;
   onRevisionDraftReady?: (sessionId: string) => void;
+  onDecide?: (decision: ApprovalDecision) => Promise<unknown>;
 }) {
   if (item.action === "plan") {
     return <PlanApprovalCard item={item} sessionId={sessionId} compact={compact} plan={plan} />;
@@ -82,9 +88,12 @@ export function ApprovalCard({
       sessionId={sessionId}
       compact={compact}
       revision={revision}
+      approvalId={approvalId}
+      actionHash={actionHash}
       disconnected={disconnected}
       requireConfirmDialog={requireConfirmDialog}
       onRevisionDraftReady={onRevisionDraftReady}
+      onDecide={onDecide}
     />
   );
 }
@@ -94,17 +103,23 @@ function ActionApprovalCard({
   sessionId,
   compact,
   revision,
+  approvalId,
+  actionHash,
   disconnected: disconnectedProp,
   requireConfirmDialog,
   onRevisionDraftReady,
+  onDecide,
 }: {
   item: ItemOf<"approval_request">;
   sessionId: string;
   compact: boolean;
   revision?: string | number | null;
+  approvalId?: string;
+  actionHash?: string | null;
   disconnected?: boolean;
   requireConfirmDialog: boolean;
   onRevisionDraftReady?: (sessionId: string) => void;
+  onDecide?: (decision: ApprovalDecision) => Promise<unknown>;
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
@@ -147,6 +162,7 @@ function ActionApprovalCard({
     session,
     projectName: project?.name ?? null,
     revision,
+    actionHash,
     disconnected,
     requireStrictEvidence: requireConfirmDialog,
   });
@@ -159,10 +175,12 @@ function ActionApprovalCard({
       readonly targetSessionId: string;
       readonly targetRequestId: string;
     }) =>
-      client.respond(vars.targetSessionId, vars.targetRequestId, {
-        kind: "approval",
-        decision: vars.decision,
-      }),
+      onDecide
+        ? onDecide(vars.decision)
+        : client.respond(vars.targetSessionId, vars.targetRequestId, {
+            kind: "approval",
+            decision: vars.decision,
+          }),
     onSuccess: (_data, vars) => {
       const nextStatus = vars.decision === "deny" ? "dismissed" : "resolved";
       setLifecyclePhase(vars.decision === "deny" ? "denied" : "approved");
@@ -234,6 +252,7 @@ function ActionApprovalCard({
     return (
       <div
         data-testid={`approval-card-settled-${item.requestId}`}
+        data-approval-id={approvalId}
         className="flex items-center gap-[var(--s2u)] rounded-lg border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/60 px-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-ui)] text-[var(--fg3,var(--muted-foreground))]"
       >
         <Icon
@@ -260,6 +279,7 @@ function ActionApprovalCard({
   return (
     <div
       data-testid={`approval-card-${item.requestId}`}
+      data-approval-id={approvalId}
       className="ds-amber-rim ds-card-enter overflow-hidden rounded-[var(--r-xl,16px)] bg-[var(--s1,var(--card))]"
     >
       <div className="flex flex-wrap items-center gap-[var(--s2u)] border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_22%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-[var(--s3_5u)] py-[var(--s2u)]">
@@ -407,6 +427,7 @@ function ActionApprovalCard({
               size="sm"
               variant="ghost"
               disabled={busy}
+              data-testid="approval-deny-btn"
               className="text-muted-foreground hover:text-status-failed"
               onClick={() => submitDecision("deny")}
             >

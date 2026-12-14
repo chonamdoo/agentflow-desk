@@ -81,6 +81,7 @@ export * from "./skills-sync";
 export * from "./slash-commands";
 export * from "./starter-issues";
 export * from "./token-saver";
+export * from "./tool-approvals";
 export * from "./tool-output";
 export * from "./updates";
 export * from "./usage";

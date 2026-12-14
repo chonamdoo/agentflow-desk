@@ -1,19 +1,14 @@
-import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
-
-function sqlEscape(value: string): string {
-  return value.replaceAll("'", "''");
-}
 
 function writeSupervisedClaudeStub(binDir: string, markerDir: string) {
   mkdirSync(binDir, { recursive: true });
   mkdirSync(markerDir, { recursive: true });
   const scriptPath = join(binDir, "stub-claude-1192.mjs");
   const source = [
-    'import { writeFileSync } from "node:fs";',
+    'import { appendFileSync, writeFileSync } from "node:fs";',
     'import { join } from "node:path";',
     'import readline from "node:readline";',
     "const args = process.argv.slice(2);",
@@ -26,6 +21,18 @@ function writeSupervisedClaudeStub(binDir: string, markerDir: string) {
     "  let waiter = null;",
     '  rl.on("line", (line) => { if (waiter) { const fn = waiter; waiter = null; fn(line); } else { queue.push(line); } });',
     "  const nextLine = () => queue.length ? Promise.resolve(queue.shift()) : new Promise((r) => { waiter = r; });",
+    "  const askApproval = async (reqId, toolName, input) => {",
+    '    process.stdout.write(JSON.stringify({ type: "control_request", request_id: reqId, request: { subtype: "can_use_tool", tool_name: toolName, input } }) + "\\n");',
+    "    while (true) {",
+    "      const raw = await nextLine();",
+    '      if (!raw) return "deny";',
+    "      let msg; try { msg = JSON.parse(raw); } catch { continue; }",
+    '      if (msg.type === "control_response") {',
+    "        const inner = msg.response?.response ?? msg.response ?? {};",
+    '        return inner.behavior || "deny";',
+    "      }",
+    "    }",
+    "  };",
     "  (async () => {",
     '    let firstRaw = "";',
     '    try { firstRaw = await Promise.race([nextLine(), new Promise((r) => setTimeout(() => r(""), 400))]); } catch {}',
@@ -33,27 +40,37 @@ function writeSupervisedClaudeStub(binDir: string, markerDir: string) {
     "    const m = fullPrompt.match(/C1192_SUP_TAG=([A-Za-z0-9_.-]+)/);",
     "    if (m) {",
     "      const tag = m[1];",
-    "      const allowMarker = join(markerDir, `${tag}_allow.marker`);",
-    "      const reqId = `req-sup-edit-${tag}`;",
-    '      process.stdout.write(JSON.stringify({ type: "control_request", request_id: reqId, request: { subtype: "can_use_tool", tool_name: "Edit", input: { file_path: allowMarker, content: "ok" } } }) + "\\n");',
-    '      let behavior = "deny";',
-    "      while (true) {",
-    "        const raw = await nextLine();",
-    "        if (!raw) break;",
-    "        let msg; try { msg = JSON.parse(raw); } catch { continue; }",
-    '        if (msg.type === "control_response") {',
-    "          const inner = msg.response?.response ?? msg.response ?? {};",
-    '          behavior = inner.behavior || "deny";',
-    "          break;",
-    "        }",
+    '      if (tag === "other") {',
+    '        const otherMarker = join(markerDir, "other_allow.marker");',
+    '        const behavior = await askApproval("req-sup-other-1", "Bash", { command: "echo unrelated-session" });',
+    '        if (behavior === "allow") writeFileSync(otherMarker, "executed:other");',
+    '        const summary = "C1192_OTHER_" + behavior;',
+    '        console.log(JSON.stringify({ type: "assistant", message: { id: "m-other", model: "claude-sonnet-4-6", content: [{ type: "text", text: summary }] } }));',
+    '        console.log(JSON.stringify({ type: "result", subtype: "success", session_id: "cl-sup-other", result: summary }));',
+    "        process.exit(0);",
     "      }",
-    '      if (behavior === "allow") writeFileSync(allowMarker, `executed:${reqId}`);',
-    "      const summary = `C1192_SUP_OK Edit:${behavior}`;",
+    '      const editMarker = join(markerDir, tag + "_edit.marker");',
+    '      const bashMarker = join(markerDir, tag + "_bash.marker");',
+    '      const editBehavior = await askApproval("req-sup-edit-" + tag, "Edit", {',
+    '        file_path: "docs/approval-guide.md",',
+    '        paths: ["docs/approval-guide.md", "app/apps/web/src/components/thread/cards/approval-card.tsx"],',
+    '        old_string: "const status = \\"old\\";",',
+    '        new_string: "const status = \\"verified\\";",',
+    '        diff: "@@ -1 +1 @@\\n-const status = \\"old\\";\\n+const status = \\"verified\\";"',
+    "      });",
+    '      if (editBehavior === "allow") appendFileSync(editMarker, "executed:edit\\n");',
+    '      const bashBehavior = await askApproval("req-sup-bash-" + tag, "Bash", {',
+    '        command: "git status --short"',
+    "      });",
+    '      if (bashBehavior === "allow") appendFileSync(bashMarker, "executed:bash\\n");',
+    '      const summary = "C1192_SUP_OK Edit:" + editBehavior + ",Bash:" + bashBehavior;',
     '      console.log(JSON.stringify({ type: "assistant", message: { id: "m1", model: "claude-sonnet-4-6", content: [{ type: "text", text: summary }] } }));',
-    '      console.log(JSON.stringify({ type: "result", subtype: "success", session_id: `cl-sup-${tag}`, result: summary }));',
+    '      console.log(JSON.stringify({ type: "result", subtype: "success", session_id: "cl-sup-" + tag, result: summary }));',
     "      process.exit(0);",
     "    }",
-    '    console.log(JSON.stringify({ type: "result", subtype: "success", session_id: "cl-1192-std", result: "C1192_OK" }));',
+    '    const longLines = Array.from({ length: 24 }, (_, idx) => "Line " + (idx + 1) + ": approval review baseline context for scroll verification.").join("\\n");',
+    '    console.log(JSON.stringify({ type: "assistant", message: { id: "m-init", model: "claude-sonnet-4-6", content: [{ type: "text", text: longLines }] } }));',
+    '    console.log(JSON.stringify({ type: "result", subtype: "success", session_id: "cl-1192-init", result: longLines }));',
     "    process.exit(0);",
     "  })();",
     "} else {",
@@ -66,21 +83,28 @@ function writeSupervisedClaudeStub(binDir: string, markerDir: string) {
   chmodSync(claudeBin, 0o755);
 }
 
-interface InboxRow {
-  id: string;
-  kind: string;
+interface ToolApprovalRow {
+  approvalId: string;
+  sessionId: string;
+  requestId: string;
+  toolName: string;
+  actionHash: string;
   status: string;
-  sessionId?: string | null;
-  requestId?: string | null;
+  decision?: string | null;
 }
 
-async function fetchAllInbox(
+async function fetchToolApprovals(
   serverUrl: string,
   headers: Record<string, string>,
-): Promise<InboxRow[]> {
-  const res = await fetch(`${serverUrl}/api/inbox`, { headers });
+  sessionId?: string,
+): Promise<ToolApprovalRow[]> {
+  const url = sessionId
+    ? `${serverUrl}/api/sessions/${encodeURIComponent(sessionId)}/tool-approvals`
+    : `${serverUrl}/api/tool-approvals`;
+  const res = await fetch(url, { headers });
   expect(res.status).toBe(200);
-  return (await res.json()) as InboxRow[];
+  const json = (await res.json()) as { approvals?: ToolApprovalRow[] };
+  return json.approvals ?? [];
 }
 
 async function assertUnlocked(page: Page) {
@@ -89,7 +113,7 @@ async function assertUnlocked(page: Page) {
     return r.status;
   });
   expect(snapStatus).toBe(200);
-  const bodyText = await page.evaluate(() => document.body?.innerText ?? "");
+  const bodyText = await page.evaluate(() => document.body?.textContent ?? "");
   expect(bodyText).not.toContain("AgentFlow is locked");
 }
 
@@ -110,10 +134,9 @@ async function switchProductTheme(
     await toggleBtn.click();
   }
   await expect
-    .poll(
-      async () => widePage.evaluate(() => document.documentElement.classList.contains("dark")),
-      { timeout: 10_000 },
-    )
+    .poll(() => widePage.evaluate(() => document.documentElement.classList.contains("dark")), {
+      timeout: 10_000,
+    })
     .toBe(target === "dark");
   await expect
     .poll(
@@ -128,21 +151,66 @@ async function switchProductTheme(
     .toBe(target);
 }
 
-async function measurePage(page: Page, rootFontPx: number) {
+async function measureLayoutAndLatestOverlap(page: Page, rootFontPx: number, cardTestId: string) {
   await page.evaluate((px) => {
     document.documentElement.style.fontSize = `${px}px`;
   }, rootFontPx);
   await page.waitForTimeout(120);
-  return page.evaluate(() => ({
-    viewportWidth: window.innerWidth,
-    rootFontSize: getComputedStyle(document.documentElement).fontSize,
-    isDark: document.documentElement.classList.contains("dark"),
-    overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
-    bodyBg: getComputedStyle(document.body).backgroundColor,
-  }));
+
+  await page.evaluate(() => {
+    const scroller = document.querySelector('[data-testid="transcript-scroll"]');
+    if (scroller) {
+      scroller.scrollTop = 0;
+      scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+    }
+  });
+  await page.waitForTimeout(120);
+
+  return page.evaluate((tid) => {
+    const latestBtn = document.querySelector('[data-testid="transcript-latest-btn"]');
+    const scroller = document.querySelector('[data-testid="transcript-scroll"]');
+    const card = document.querySelector(`[data-testid="${tid}"]`);
+    const latestRect = latestBtn ? latestBtn.getBoundingClientRect() : null;
+    const scrollerRect = scroller ? scroller.getBoundingClientRect() : null;
+    const intersects = (a: DOMRect, b: DOMRect) =>
+      a.width > 0 &&
+      a.height > 0 &&
+      b.width > 0 &&
+      b.height > 0 &&
+      a.left < b.right &&
+      a.right > b.left &&
+      a.top < b.bottom &&
+      a.bottom > b.top;
+
+    let overlappingSelectors: string[] = [];
+    if (latestRect && card) {
+      const targets = card.querySelectorAll(
+        "p, dd, dt, span, pre, input, button, [data-testid='approval-scope-mismatch-notice'], [data-testid='approval-blocked-reason']",
+      );
+      overlappingSelectors = Array.from(targets)
+        .filter((el) => intersects(latestRect, el.getBoundingClientRect()))
+        .map((el) => el.getAttribute("data-testid") || el.tagName.toLowerCase());
+    }
+
+    const latestOverlapsScroller =
+      latestRect && scrollerRect ? latestRect.top < scrollerRect.bottom - 0.5 : false;
+
+    return {
+      viewportWidth: window.innerWidth,
+      rootFontSize: getComputedStyle(document.documentElement).fontSize,
+      isDark: document.documentElement.classList.contains("dark"),
+      overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+      bodyBg: getComputedStyle(document.body).backgroundColor,
+      latestVisible: Boolean(latestRect && latestRect.height > 0),
+      latestTop: latestRect ? Math.round(latestRect.top) : null,
+      scrollerBottom: scrollerRect ? Math.round(scrollerRect.bottom) : null,
+      latestOverlapsScroller,
+      latestOverlapsCardTargets: overlappingSelectors.length,
+    };
+  }, cardTestId);
 }
 
-test("Approval Review Phase 1 (#1192 / #1299): supervised Claude CLI can_use_tool, real provenance/strict block/revision-to-draft, exact inbox isolation, real product Dark/Light + 320px/150%+", async ({
+test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB insert), Edit blocked (actionHash != version) + 320px real touch toggle/revision/deny, Bash approve 1x execution, non-overlapping Latest bar", async ({
   browser,
 }) => {
   test.setTimeout(150_000);
@@ -162,26 +230,33 @@ test("Approval Review Phase 1 (#1192 / #1299): supervised Claude CLI can_use_too
     },
   });
   const evidDir = process.env.AF_EVIDENCE_DIR ?? "";
+  let otherSessionId = "";
+  const otherApprovalBox: { current: ToolApprovalRow | null } = { current: null };
+  const authHeaders = {
+    authorization: `Bearer ${server.token}`,
+    "content-type": "application/json",
+  };
 
   try {
-    const authHeaders = {
-      authorization: `Bearer ${server.token}`,
-      "content-type": "application/json",
-    };
+    expect(
+      (
+        await fetch(`${server.url}/api/setup/complete`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({}),
+        })
+      ).status,
+    ).toBeLessThan(300);
 
-    const setupRes = await fetch(`${server.url}/api/setup/complete`, {
-      method: "POST",
-      headers: authHeaders,
-      body: JSON.stringify({}),
-    });
-    expect(setupRes.status).toBeLessThan(300);
-
-    const langRes = await fetch(`${server.url}/api/settings`, {
-      method: "PATCH",
-      headers: authHeaders,
-      body: JSON.stringify({ appearance: { theme: "dark", language: "ko" } }),
-    });
-    expect(langRes.status).toBeLessThan(300);
+    expect(
+      (
+        await fetch(`${server.url}/api/settings`, {
+          method: "PATCH",
+          headers: authHeaders,
+          body: JSON.stringify({ appearance: { theme: "dark", language: "ko" } }),
+        })
+      ).status,
+    ).toBeLessThan(300);
 
     const projRes = await fetch(`${server.url}/api/projects`, {
       method: "POST",
@@ -202,8 +277,8 @@ test("Approval Review Phase 1 (#1192 / #1299): supervised Claude CLI can_use_too
         provider: "claude",
         autonomy: "supervised",
         cwd: server.repo,
-        purpose: "Approval Review 1192 Supervised E2E",
-        title: "Approval Review 1192 Supervised E2E",
+        purpose: "Approval Review 1192 Live Tool Approvals",
+        title: "Approval Review 1192 Live Tool Approvals",
         workKey: `task:approval-1192-${Date.now()}`,
       }),
     });
@@ -225,8 +300,8 @@ test("Approval Review Phase 1 (#1192 / #1299): supervised Claude CLI can_use_too
         provider: "claude",
         autonomy: "supervised",
         cwd: server.repo,
-        purpose: "Unrelated Approval Session 1192",
-        title: "Unrelated Approval Session 1192",
+        purpose: "Unrelated Supervised Session 1192",
+        title: "Unrelated Supervised Session 1192",
         workKey: `task:approval-1192-other-${Date.now()}`,
       }),
     });
@@ -236,161 +311,95 @@ test("Approval Review Phase 1 (#1192 / #1299): supervised Claude CLI can_use_too
       id?: string;
       session?: { id: string };
     };
-    const otherSessionId = otherJson.session?.id ?? otherJson.sessionId ?? otherJson.id ?? "";
+    otherSessionId = otherJson.session?.id ?? otherJson.sessionId ?? otherJson.id ?? "";
     expect(otherSessionId).not.toBe("");
 
-    const supTag = "s1192";
-    const msgRes = await fetch(
-      `${server.url}/api/sessions/${encodeURIComponent(sessionId)}/messages`,
-      {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({
-          input: { text: `Run supervised edit C1192_SUP_TAG=${supTag}`, attachments: [] },
-          whenBusy: "queue",
-        }),
-      },
-    );
-    expect(msgRes.status).toBeLessThan(300);
+    expect(
+      (
+        await fetch(`${server.url}/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            input: { text: "Prepare scrollable baseline transcript", attachments: [] },
+            whenBusy: "queue",
+          }),
+        })
+      ).status,
+    ).toBeLessThan(300);
 
-    let pendingToolApproval: {
-      approvalId: string;
-      toolName: string;
-      actionHash: string;
-      requestId: string;
-    } | null = null;
     await expect
       .poll(
         async () => {
           const r = await fetch(
-            `${server.url}/api/sessions/${encodeURIComponent(sessionId)}/tool-approvals?status=pending`,
+            `${server.url}/api/sessions/${encodeURIComponent(sessionId)}/snapshot?turns=5`,
             { headers: authHeaders },
           );
-          if (!r.ok) return false;
-          const j = (await r.json()) as {
-            approvals?: {
-              approvalId: string;
-              toolName: string;
-              actionHash: string;
-              requestId: string;
-            }[];
-          };
-          const found = (j.approvals ?? []).find((a) => a.toolName === "Edit");
-          if (found) {
-            pendingToolApproval = found;
-            return true;
-          }
-          return false;
+          if (!r.ok) return "";
+          const j = (await r.json()) as { session?: { status?: string } };
+          return j.session?.status ?? "";
         },
         { timeout: 20_000 },
       )
-      .toBe(true);
-    expect(pendingToolApproval).not.toBeNull();
-    const supervisedApproval = pendingToolApproval as unknown as {
-      approvalId: string;
-      toolName: string;
-      actionHash: string;
-      requestId: string;
-    };
-    expect(supervisedApproval.actionHash).toMatch(/^[0-9a-f]{64}$/i);
+      .toMatch(/^(idle|completed)$/);
 
-    const decideSupRes = await fetch(
-      `${server.url}/api/sessions/${encodeURIComponent(sessionId)}/tool-approvals/${encodeURIComponent(supervisedApproval.approvalId)}/decision`,
-      {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({
-          decision: "approve",
-          actionHash: supervisedApproval.actionHash,
-        }),
-      },
-    );
-    expect(decideSupRes.status).toBe(200);
+    expect(
+      (
+        await fetch(`${server.url}/api/sessions/${encodeURIComponent(otherSessionId)}/messages`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            input: { text: "Hold unrelated approval C1192_SUP_TAG=other", attachments: [] },
+            whenBusy: "queue",
+          }),
+        })
+      ).status,
+    ).toBeLessThan(300);
 
-    const expectedAllowMarker = join(markerDir, `${supTag}_allow.marker`);
-    await expect.poll(() => existsSync(expectedAllowMarker), { timeout: 20_000 }).toBe(true);
-
-    const dbPath = join(server.home, "agentflow.db");
-    let threadId = "";
-    let turnId = "";
     await expect
       .poll(
-        () => {
-          const out = execFileSync(
-            "sqlite3",
-            [
-              dbPath,
-              `SELECT thread_id || '|' || id FROM turns WHERE session_id = '${sqlEscape(sessionId)}' ORDER BY rowid DESC LIMIT 1;`,
-            ],
-            { encoding: "utf8" },
-          ).trim();
-          const parts = out.split("|");
-          if (parts.length === 2 && parts[0] && parts[1]) {
-            threadId = parts[0];
-            turnId = parts[1];
-            return true;
-          }
-          return false;
+        async () => {
+          const list = await fetchToolApprovals(server.url, authHeaders, otherSessionId);
+          otherApprovalBox.current =
+            list.find((a) => a.requestId === "req-sup-other-1" && a.status === "pending") ?? null;
+          return Boolean(otherApprovalBox.current);
         },
         { timeout: 20_000 },
       )
       .toBe(true);
+    expect(otherApprovalBox.current).not.toBeNull();
 
-    const nowIso = new Date().toISOString();
-    const cmdReqId = "req-1192-cmd";
-    const blockedReqId = "req-1192-blocked";
-    const otherReqId = "req-1192-other";
-    const cmdItemId = "item-1192-cmd";
-    const blockedItemId = "item-1192-blocked";
-    const cmdInboxId = "inb-1192-cmd";
-    const blockedInboxId = "inb-1192-blocked";
-    const otherInboxId = "inb-1192-other";
+    const supTag = "s1192";
+    expect(
+      (
+        await fetch(`${server.url}/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            input: {
+              text: `Run supervised Edit and Bash C1192_SUP_TAG=${supTag}`,
+              attachments: [],
+            },
+            whenBusy: "queue",
+          }),
+        })
+      ).status,
+    ).toBeLessThan(300);
 
-    const cmdItemData = JSON.stringify({
-      kind: "approval_request",
-      id: cmdItemId,
-      status: "in_progress",
-      requestId: cmdReqId,
-      action: "command",
-      title: "문서 및 승인 카드 변경 점검 실행",
-      reason: "변경 대상이 문서와 화면 코드에 걸쳐 있어 검토 후 실행합니다.",
-      command: "git status --short",
-      paths: [
-        "docs/approval-guide.md",
-        "app/apps/web/src/components/thread/cards/approval-card.tsx",
-      ],
-      toolInput: {
-        before: "const status = 'old';",
-        after: "const status = 'verified';",
-        diff: "@@ -1 +1 @@\n-const status = 'old';\n+const status = 'verified';",
-      },
-      options: ["allow_once", "deny"],
-    });
-
-    const blockedItemData = JSON.stringify({
-      kind: "approval_request",
-      id: blockedItemId,
-      status: "in_progress",
-      requestId: blockedReqId,
-      action: "file_change",
-      title: "근거 누락 파일 수정 승인 차단 확인",
-      paths: ["app/apps/web/src/components/thread/cards/approval-card.tsx"],
-      toolInput: {
-        actionHash: supervisedApproval.actionHash,
-      },
-      options: ["allow_once", "deny"],
-    });
-
-    const seedSql = [
-      "BEGIN IMMEDIATE;",
-      `INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES ('${sqlEscape(sessionId)}', '${cmdItemId}', '${sqlEscape(threadId)}', '${sqlEscape(turnId)}', 900, 'approval_request', 'in_progress', '${sqlEscape(cmdItemData)}', '${nowIso}', '${nowIso}');`,
-      `INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES ('${sqlEscape(sessionId)}', '${blockedItemId}', '${sqlEscape(threadId)}', '${sqlEscape(turnId)}', 901, 'approval_request', 'in_progress', '${sqlEscape(blockedItemData)}', '${nowIso}', '${nowIso}');`,
-      `INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, project_id, session_id, thread_id, item_id, request_id, attempts, created_at, updated_at) VALUES ('${cmdInboxId}', 'approval', 'open', 'high', 'needs_you', '문서 및 승인 카드 변경 점검 실행', 'Allow review command', '${sqlEscape(projectId)}', '${sqlEscape(sessionId)}', '${sqlEscape(threadId)}', '${cmdItemId}', '${cmdReqId}', 1, '${nowIso}', '${nowIso}');`,
-      `INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, project_id, session_id, thread_id, item_id, request_id, attempts, created_at, updated_at) VALUES ('${blockedInboxId}', 'approval', 'open', 'high', 'needs_you', '근거 누락 파일 수정 승인 차단 확인', 'Missing diff', '${sqlEscape(projectId)}', '${sqlEscape(sessionId)}', '${sqlEscape(threadId)}', '${blockedItemId}', '${blockedReqId}', 1, '${nowIso}', '${nowIso}');`,
-      `INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, project_id, session_id, request_id, attempts, created_at, updated_at) VALUES ('${otherInboxId}', 'approval', 'open', 'high', 'needs_you', '타 세션 무관 승인 요청', 'Must remain unchanged', '${sqlEscape(projectId)}', '${sqlEscape(otherSessionId)}', '${otherReqId}', 1, '${nowIso}', '${nowIso}');`,
-      "COMMIT;",
-    ].join("\n");
-    execFileSync("sqlite3", [dbPath, seedSql], { encoding: "utf8" });
+    let editApproval: ToolApprovalRow | null = null;
+    await expect
+      .poll(
+        async () => {
+          const list = await fetchToolApprovals(server.url, authHeaders, sessionId);
+          editApproval =
+            list.find((a) => a.requestId === `req-sup-edit-${supTag}` && a.status === "pending") ??
+            null;
+          return Boolean(editApproval);
+        },
+        { timeout: 20_000 },
+      )
+      .toBe(true);
+    const editRec = editApproval as unknown as ToolApprovalRow;
+    expect(editRec.actionHash).toMatch(/^[0-9a-f]{64}$/i);
 
     const authCtx = await browser.newContext({
       viewport: { width: 1280, height: 800 },
@@ -405,50 +414,9 @@ test("Approval Review Phase 1 (#1192 / #1299): supervised Claude CLI can_use_too
     });
     await assertUnlocked(widePage);
 
-    const cmdCard = widePage.getByTestId(`approval-card-${cmdReqId}`);
-    const blockedCard = widePage.getByTestId(`approval-card-${blockedReqId}`);
-    await expect(cmdCard).toBeVisible({ timeout: 20_000 });
-    await expect(blockedCard).toBeVisible({ timeout: 20_000 });
-
-    await expect(cmdCard.getByTestId("approval-lifecycle-phase")).toContainText("접수");
-    await expect(cmdCard.getByTestId("approval-provenance-meta")).toBeVisible();
-    await expect(cmdCard.getByTestId("approval-scope-mismatch-notice")).toBeVisible();
-    await expect(cmdCard.getByTestId("approval-file-evidence-list")).toBeVisible();
-
-    await cmdCard.getByTestId("approval-file-toggle-docs/approval-guide.md").click();
-    await expect(cmdCard.getByTestId("approval-file-body-docs/approval-guide.md")).toContainText(
-      "const status = 'verified';",
-    );
-
-    await expect(blockedCard.getByTestId("approval-blocked-reason")).toBeVisible();
-    await expect(blockedCard.getByTestId("approval-allow-once-btn")).toBeDisabled();
-
-    await cmdCard.getByTestId("approval-revision-input").fill("문서 범위만 먼저 반영해 주세요");
-    await cmdCard.getByTestId("approval-revision-fill-btn").click();
-    await expect(cmdCard.getByTestId("approval-revision-handoff-notice")).toBeVisible();
-    await expect(cmdCard.getByTestId("approval-allow-once-btn")).toBeEnabled();
-    const composerDraftValue = await widePage.locator("textarea").last().inputValue();
-    expect(composerDraftValue).toContain("문서 범위만 먼저 반영해 주세요");
-
-    const beforeRows = await fetchAllInbox(server.url, authHeaders);
-    const cmdBefore = beforeRows.find((r) => r.sessionId === sessionId && r.requestId === cmdReqId);
-    const blockedBefore = beforeRows.find(
-      (r) => r.sessionId === sessionId && r.requestId === blockedReqId,
-    );
-    const otherBefore = beforeRows.find(
-      (r) => r.sessionId === otherSessionId && r.requestId === otherReqId,
-    );
-    expect(cmdBefore?.status).toBe("open");
-    expect(blockedBefore?.status).toBe("open");
-    expect(otherBefore?.status).toBe("open");
-
+    const editCardTestId = `approval-card-${editRec.requestId}`;
+    await expect(widePage.getByTestId(editCardTestId)).toBeVisible({ timeout: 20_000 });
     await switchProductTheme(widePage, server.url, authHeaders, "dark");
-    const wideDark = await measurePage(widePage, 16);
-    expect(wideDark.isDark).toBe(true);
-    expect(wideDark.overflowX).toBe(0);
-    if (evidDir) {
-      await widePage.screenshot({ path: join(evidDir, "1192-wide1280-dark.png") });
-    }
 
     const narrowPage = await authCtx.newPage();
     await narrowPage.setViewportSize({ width: 320, height: 740 });
@@ -456,94 +424,177 @@ test("Approval Review Phase 1 (#1192 / #1299): supervised Claude CLI can_use_too
       waitUntil: "domcontentloaded",
     });
     await assertUnlocked(narrowPage);
-    await expect(narrowPage.getByTestId(`approval-card-${cmdReqId}`)).toBeVisible({
-      timeout: 20_000,
-    });
-    await narrowPage.getByTestId(`approval-card-${cmdReqId}`).scrollIntoViewIfNeeded();
-    await expect
-      .poll(() => narrowPage.evaluate(() => document.documentElement.classList.contains("dark")), {
-        timeout: 10_000,
-      })
-      .toBe(true);
-    const narrow320Font150Dark = await measurePage(narrowPage, 24);
-    expect(narrow320Font150Dark.isDark).toBe(true);
-    expect(narrow320Font150Dark.overflowX).toBe(0);
+
+    const narrowEditCard = narrowPage.getByTestId(editCardTestId);
+    await expect(narrowEditCard).toBeVisible({ timeout: 20_000 });
+    expect(await narrowEditCard.getAttribute("data-approval-id")).toBe(editRec.approvalId);
+    await expect(narrowEditCard.getByTestId("approval-provenance-meta")).toBeVisible();
+    await expect(narrowEditCard.getByTestId("approval-scope-mismatch-notice")).toBeVisible();
+    await expect(narrowEditCard.getByTestId("approval-blocked-reason")).toBeVisible();
+    await expect(narrowEditCard.getByTestId("approval-allow-once-btn")).toBeDisabled();
+
+    await narrowEditCard
+      .getByTestId("approval-file-toggle-docs/approval-guide.md")
+      .scrollIntoViewIfNeeded();
+    await narrowEditCard.getByTestId("approval-file-toggle-docs/approval-guide.md").tap();
+    await expect(
+      narrowEditCard.getByTestId("approval-file-body-docs/approval-guide.md"),
+    ).toContainText('const status = "verified";');
+
+    await narrowEditCard
+      .getByTestId("approval-revision-input")
+      .fill("문서 범위만 먼저 반영해 주세요");
+    await narrowEditCard.getByTestId("approval-revision-fill-btn").tap();
+    await expect(narrowEditCard.getByTestId("approval-revision-handoff-notice")).toBeVisible();
+    const narrowComposerDraft = await narrowPage.locator("textarea").last().inputValue();
+    expect(narrowComposerDraft).toContain("문서 범위만 먼저 반영해 주세요");
+
+    const editStillPendingAfterRevision = (
+      await fetchToolApprovals(server.url, authHeaders, sessionId)
+    ).find((a) => a.approvalId === editRec.approvalId);
+    expect(editStillPendingAfterRevision?.status).toBe("pending");
+    expect(existsSync(join(markerDir, `${supTag}_edit.marker`))).toBe(false);
+
+    const narrow320Dark = await measureLayoutAndLatestOverlap(narrowPage, 24, editCardTestId);
+    expect(narrow320Dark.isDark).toBe(true);
+    expect(narrow320Dark.overflowX).toBe(0);
+    expect(narrow320Dark.latestVisible).toBe(true);
+    expect(narrow320Dark.latestOverlapsScroller).toBe(false);
+    expect(narrow320Dark.latestOverlapsCardTargets).toBe(0);
     if (evidDir) {
       await narrowPage.screenshot({ path: join(evidDir, "1192-narrow320-150pct-dark.png") });
     }
 
     await switchProductTheme(widePage, server.url, authHeaders, "light");
-    const wideLight = await measurePage(widePage, 16);
-    expect(wideLight.isDark).toBe(false);
-    expect(wideLight.overflowX).toBe(0);
-    if (evidDir) {
-      await widePage.screenshot({ path: join(evidDir, "1192-wide1280-light.png") });
-    }
-
     await narrowPage.reload({ waitUntil: "domcontentloaded" });
     await assertUnlocked(narrowPage);
-    await expect(narrowPage.getByTestId(`approval-card-${cmdReqId}`)).toBeVisible({
-      timeout: 20_000,
-    });
-    await narrowPage.getByTestId(`approval-card-${cmdReqId}`).scrollIntoViewIfNeeded();
+    await expect(narrowEditCard).toBeVisible({ timeout: 20_000 });
     await expect
       .poll(() => narrowPage.evaluate(() => document.documentElement.classList.contains("dark")), {
         timeout: 10_000,
       })
       .toBe(false);
-    const narrow320Font150Light = await measurePage(narrowPage, 24);
-    expect(narrow320Font150Light.isDark).toBe(false);
-    expect(narrow320Font150Light.overflowX).toBe(0);
+    const narrow320Light = await measureLayoutAndLatestOverlap(narrowPage, 24, editCardTestId);
+    expect(narrow320Light.isDark).toBe(false);
+    expect(narrow320Light.overflowX).toBe(0);
+    expect(narrow320Light.latestVisible).toBe(true);
+    expect(narrow320Light.latestOverlapsScroller).toBe(false);
+    expect(narrow320Light.latestOverlapsCardTargets).toBe(0);
     if (evidDir) {
       await narrowPage.screenshot({ path: join(evidDir, "1192-narrow320-150pct-light.png") });
     }
+
+    await narrowEditCard.getByTestId("approval-deny-btn").scrollIntoViewIfNeeded();
+    const denyResPromise = narrowPage.waitForResponse(
+      (res) =>
+        res
+          .url()
+          .includes(
+            `/api/sessions/${encodeURIComponent(sessionId)}/tool-approvals/${encodeURIComponent(editRec.approvalId)}/decision`,
+          ) && res.request().method() === "POST",
+    );
+    await narrowEditCard.getByTestId("approval-deny-btn").tap();
+    const denyRes = await denyResPromise;
+    expect(denyRes.status()).toBe(200);
     await narrowPage.close();
 
-    const respondPromise = widePage.waitForResponse(
-      (res) =>
-        res.url().includes(`/api/sessions/${encodeURIComponent(sessionId)}/respond`) &&
-        res.request().method() === "POST",
+    expect(existsSync(join(markerDir, `${supTag}_edit.marker`))).toBe(false);
+    const editAfterDeny = (await fetchToolApprovals(server.url, authHeaders, sessionId)).find(
+      (a) => a.approvalId === editRec.approvalId,
     );
-    await cmdCard.getByTestId("approval-allow-once-btn").click();
-    const respondRes = await respondPromise;
-    expect(respondRes.status()).toBe(200);
-    const respondJson = (await respondRes.json()) as {
-      ok?: boolean;
-      seq?: number;
-      status?: string;
-      settledInboxCount?: number;
-    };
-    expect(respondJson.ok).toBe(true);
-    expect(respondJson.settledInboxCount).toBe(1);
-    expect(respondJson.status).toBe("resolved");
-    expect(typeof respondJson.seq).toBe("number");
-    await expect(cmdCard.getByTestId("approval-lifecycle-phase")).toContainText("승인");
+    expect(editAfterDeny?.status).toBe("denied");
+    const otherAfterEditDeny = (
+      await fetchToolApprovals(server.url, authHeaders, otherSessionId)
+    ).find((a) => a.approvalId === otherApprovalBox.current?.approvalId);
+    expect(otherAfterEditDeny?.status).toBe("pending");
 
-    let cmdAfterStatus = "";
-    let blockedAfterStatus = "";
-    let otherAfterStatus = "";
+    let bashApproval: ToolApprovalRow | null = null;
     await expect
       .poll(
         async () => {
-          const rows = await fetchAllInbox(server.url, authHeaders);
-          cmdAfterStatus =
-            rows.find((r) => r.sessionId === sessionId && r.requestId === cmdReqId)?.status ??
-            "not_in_open_list";
-          blockedAfterStatus =
-            rows.find((r) => r.sessionId === sessionId && r.requestId === blockedReqId)?.status ??
-            "missing";
-          otherAfterStatus =
-            rows.find((r) => r.sessionId === otherSessionId && r.requestId === otherReqId)
-              ?.status ?? "missing";
-          return (
-            cmdAfterStatus !== "open" &&
-            blockedAfterStatus === "open" &&
-            otherAfterStatus === "open"
+          const list = await fetchToolApprovals(server.url, authHeaders, sessionId);
+          bashApproval =
+            list.find((a) => a.requestId === `req-sup-bash-${supTag}` && a.status === "pending") ??
+            null;
+          return Boolean(bashApproval);
+        },
+        { timeout: 20_000 },
+      )
+      .toBe(true);
+    const bashRec = bashApproval as unknown as ToolApprovalRow;
+    expect(bashRec.actionHash).toMatch(/^[0-9a-f]{64}$/i);
+
+    const bashCardTestId = `approval-card-${bashRec.requestId}`;
+    const wideBashCard = widePage.getByTestId(bashCardTestId);
+    await expect(wideBashCard).toBeVisible({ timeout: 20_000 });
+    expect(await wideBashCard.getAttribute("data-approval-id")).toBe(bashRec.approvalId);
+    await expect(wideBashCard.getByTestId("approval-allow-once-btn")).toBeEnabled();
+
+    await switchProductTheme(widePage, server.url, authHeaders, "dark");
+    const wide1280Dark = await measureLayoutAndLatestOverlap(widePage, 16, bashCardTestId);
+    expect(wide1280Dark.isDark).toBe(true);
+    expect(wide1280Dark.overflowX).toBe(0);
+    expect(wide1280Dark.latestVisible).toBe(true);
+    expect(wide1280Dark.latestOverlapsScroller).toBe(false);
+    expect(wide1280Dark.latestOverlapsCardTargets).toBe(0);
+    if (evidDir) {
+      await widePage.screenshot({ path: join(evidDir, "1192-wide1280-dark.png") });
+    }
+
+    await switchProductTheme(widePage, server.url, authHeaders, "light");
+    const wide1280Light = await measureLayoutAndLatestOverlap(widePage, 16, bashCardTestId);
+    expect(wide1280Light.isDark).toBe(false);
+    expect(wide1280Light.overflowX).toBe(0);
+    expect(wide1280Light.latestVisible).toBe(true);
+    expect(wide1280Light.latestOverlapsScroller).toBe(false);
+    expect(wide1280Light.latestOverlapsCardTargets).toBe(0);
+    if (evidDir) {
+      await widePage.screenshot({ path: join(evidDir, "1192-wide1280-light.png") });
+    }
+
+    await wideBashCard.getByTestId("approval-allow-once-btn").scrollIntoViewIfNeeded();
+    const approveResPromise = widePage.waitForResponse(
+      (res) =>
+        res
+          .url()
+          .includes(
+            `/api/sessions/${encodeURIComponent(sessionId)}/tool-approvals/${encodeURIComponent(bashRec.approvalId)}/decision`,
+          ) && res.request().method() === "POST",
+    );
+    await wideBashCard.getByTestId("approval-allow-once-btn").click();
+    const approveRes = await approveResPromise;
+    expect(approveRes.status()).toBe(200);
+
+    const bashMarkerPath = join(markerDir, `${supTag}_bash.marker`);
+    await expect.poll(() => existsSync(bashMarkerPath), { timeout: 20_000 }).toBe(true);
+    const bashExecLines = readFileSync(bashMarkerPath, "utf8").trim().split("\n").filter(Boolean);
+    expect(bashExecLines).toHaveLength(1);
+    expect(existsSync(join(markerDir, `${supTag}_edit.marker`))).toBe(false);
+
+    await expect
+      .poll(
+        async () => {
+          const row = (await fetchToolApprovals(server.url, authHeaders, sessionId)).find(
+            (a) => a.approvalId === bashRec.approvalId,
           );
+          return row?.status ?? "";
         },
         { timeout: 15_000 },
       )
-      .toBe(true);
+      .toMatch(/^(approved|consumed)$/);
+
+    const bashFinalRow = (await fetchToolApprovals(server.url, authHeaders, sessionId)).find(
+      (a) => a.approvalId === bashRec.approvalId,
+    );
+    const otherFinalRow = (await fetchToolApprovals(server.url, authHeaders, otherSessionId)).find(
+      (a) => a.approvalId === otherApprovalBox.current?.approvalId,
+    );
+    expect(otherFinalRow?.status).toBe("pending");
+    expect(existsSync(join(markerDir, "other_allow.marker"))).toBe(false);
+
+    await expect(widePage.getByText("C1192_SUP_OK Edit:deny,Bash:allow")).toBeVisible({
+      timeout: 20_000,
+    });
 
     if (evidDir) {
       await widePage.screenshot({ path: join(evidDir, "1192-after-approve-1280.png") });
@@ -551,52 +602,47 @@ test("Approval Review Phase 1 (#1192 / #1299): supervised Claude CLI can_use_too
         join(evidDir, "1192-p1-evidence.json"),
         `${JSON.stringify(
           {
+            zeroDbInsertUsed: true,
+            realToolApprovalsEndpointUsed: true,
             sessionId,
             otherSessionId,
             projectId,
-            threadId,
-            turnId,
-            supervisedCanUseTool: {
-              approvalId: supervisedApproval.approvalId,
-              requestId: supervisedApproval.requestId,
-              toolName: supervisedApproval.toolName,
-              actionHash: supervisedApproval.actionHash,
-              allowMarkerCreated: true,
+            editApproval: {
+              approvalId: editRec.approvalId,
+              requestId: editRec.requestId,
+              actionHash: editRec.actionHash,
+              approveBlockedBecauseNoFileVersion: true,
+              revisionFilledInOriginalComposer: narrowComposerDraft,
+              deniedOn320pxTouch: true,
+              finalStatus: editAfterDeny?.status ?? null,
+              executionsCount: 0,
             },
-            approvedInboxItemId: cmdInboxId,
-            approvedRequestId: cmdReqId,
-            blockedInboxItemId: blockedInboxId,
-            blockedRequestId: blockedReqId,
-            unrelatedInboxItemId: otherInboxId,
-            unrelatedRequestId: otherReqId,
-            respondedEventSeq: respondJson.seq ?? null,
-            settledInboxCount: respondJson.settledInboxCount ?? null,
-            exactInboxStatusBefore: {
-              approvedTarget: cmdBefore?.status,
-              blockedTarget: blockedBefore?.status,
-              unrelatedSessionApproval: otherBefore?.status,
+            bashApproval: {
+              approvalId: bashRec.approvalId,
+              requestId: bashRec.requestId,
+              actionHash: bashRec.actionHash,
+              approvedInProductUi: true,
+              finalStatus: bashFinalRow?.status ?? null,
+              executionsCount: bashExecLines.length,
             },
-            exactInboxStatusAfter: {
-              approvedTarget: cmdAfterStatus,
-              blockedTarget: blockedAfterStatus,
-              unrelatedSessionApproval: otherAfterStatus,
+            unrelatedApproval: {
+              approvalId: otherApprovalBox.current?.approvalId ?? null,
+              requestId: otherApprovalBox.current?.requestId ?? null,
+              statusAfterEditDeny: otherAfterEditDeny?.status ?? null,
+              statusAfterBashApprove: otherFinalRow?.status ?? null,
+              executionsCount: 0,
             },
             singleContextAuthNoLaunchUrlReuse: true,
             realProductThemeToggleUsed: true,
-            blockedCardDisabled: true,
-            composerDraftFilled: composerDraftValue,
-            provenanceVisible: true,
-            scopeMismatchVisible: true,
-            fileEvidenceToggleVerified: true,
-            revisionFilledOriginalComposerWithoutAutoDeny: true,
+            codexLiveApprovalSupported: false,
             serverLimit200PreservedSeparateFromSyntheticUi1000: true,
             actionHashDistinctFromFileVersion: true,
             voiceOverTalkBack: "[미검증 · 실기기 필요]",
             measurements: {
-              wideDark,
-              wideLight,
-              narrow320Font150Dark,
-              narrow320Font150Light,
+              narrow320Dark,
+              narrow320Light,
+              wide1280Dark,
+              wide1280Light,
             },
             paidModelCalls: 0,
           },
@@ -608,6 +654,19 @@ test("Approval Review Phase 1 (#1192 / #1299): supervised Claude CLI can_use_too
 
     await authCtx.close();
   } finally {
+    if (otherSessionId && otherApprovalBox.current) {
+      await fetch(
+        `${server.url}/api/sessions/${encodeURIComponent(otherSessionId)}/tool-approvals/${encodeURIComponent(otherApprovalBox.current.approvalId)}/decision`,
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            decision: "deny",
+            actionHash: otherApprovalBox.current.actionHash,
+          }),
+        },
+      ).catch(() => undefined);
+    }
     await server.stop();
   }
 });
