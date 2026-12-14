@@ -125,11 +125,8 @@ import com.agentflow.mobile.domain.mvi.BotHistoryRequestBinding
 import com.agentflow.mobile.domain.mvi.filterMessagesForConversation
 import com.agentflow.mobile.domain.mvi.resolveBotHistoryTarget
 import kotlinx.serialization.json.JsonObject
-import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
-import java.io.IOException
-import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.SerializationException
 import kotlinx.coroutines.isActive
 import com.agentflow.mobile.domain.mvi.BotLiveReducer
