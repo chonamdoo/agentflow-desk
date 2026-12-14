@@ -21,9 +21,9 @@ import { renderWithClient } from "./utils";
 const PNG_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
-function pasteImage(target: HTMLElement) {
+function pasteImage(target: HTMLElement, name = "memo.png") {
   const bytes = Uint8Array.from(atob(PNG_B64), (c) => c.charCodeAt(0));
-  const file = new File([bytes], "memo.png", { type: "image/png" });
+  const file = new File([bytes], name, { type: "image/png" });
   fireEvent.paste(target, { clipboardData: { files: [file] } });
 }
 
@@ -1083,5 +1083,364 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
 
     expect(startSession).toHaveBeenCalledTimes(1);
     expect(resolveConflict).not.toHaveBeenCalled();
+  });
+
+  it("preserves intervening text edits and new attachments during StartComposer beforeSend on success and restores safely on failure", async () => {
+    const base = createMockClient();
+    let shouldFail = false;
+    const send = vi.fn(async (role, projectId, input) => {
+      if (shouldFail) {
+        throw new Error("pm start send failed");
+      }
+      return base.orchestration.send(role, projectId, input);
+    });
+    const pendingRevals: Array<
+      (value: {
+        valid: boolean;
+        status: "ok";
+        repo: string;
+        number: number;
+        syncedAt: string;
+        staleAfterSec: number;
+        item: StarterIssueItem;
+      }) => void
+    > = [];
+    const revalidate = vi.fn(
+      () =>
+        new Promise<{
+          valid: boolean;
+          status: "ok";
+          repo: string;
+          number: number;
+          syncedAt: string;
+          staleAfterSec: number;
+          item: StarterIssueItem;
+        }>((resolve) => {
+          pendingRevals.push(resolve);
+        }),
+    );
+    const client: CodeDenClient = {
+      ...base,
+      orchestration: { ...base.orchestration, send },
+      starterIssues: {
+        list: async () => ({
+          status: "ok",
+          repo: "acme/storefront",
+          syncedAt: "2026-12-14T00:05:00.000Z",
+          staleAfterSec: 900,
+          items: [SAMPLE_ISSUE],
+        }),
+        revalidate,
+      },
+      getSnapshot: async () => {
+        const snap = await base.getSnapshot();
+        return {
+          ...snap,
+          capabilities: makeCapabilities(true),
+          sessions: snap.sessions.filter((s) => s.role !== "pm"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+    };
+    const draftKey = roleDraftKey("pm", "p-storefront");
+
+    renderWithClient(<PmPage projectId="p-storefront" />, client, { withRouter: true });
+    expect(await screen.findByTestId("pm-starter-issue-card-918")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("pm-starter-issue-draft-918"));
+    const box = screen.getByRole("textbox", {
+      name: MESSAGES.ko["composer.messageAria"],
+    }) as HTMLTextAreaElement;
+    const initialText = box.value;
+    expect(initialText).toContain("#918");
+    pasteImage(box, "first.png");
+    await screen.findByRole("button", { name: "Remove first.png" });
+
+    shouldFail = true;
+    fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
+    await waitFor(() => expect(pendingRevals).toHaveLength(1));
+
+    pasteImage(box, "added-on-fail.png");
+    await screen.findByRole("button", { name: "Remove added-on-fail.png" });
+
+    await act(async () => {
+      pendingRevals.shift()?.({
+        valid: true,
+        status: "ok",
+        repo: "acme/storefront",
+        number: 918,
+        syncedAt: "2026-12-14T00:06:00.000Z",
+        staleAfterSec: 900,
+        item: SAMPLE_ISSUE,
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(box.value).toBe(initialText));
+    expect(
+      getDraft(useComposerStore.getState(), draftKey)
+        .attachments.map((a) => a.name)
+        .sort(),
+    ).toEqual(["added-on-fail.png", "first.png"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove added-on-fail.png" }));
+    await waitFor(() =>
+      expect(
+        getDraft(useComposerStore.getState(), draftKey).attachments.map((a) => a.name),
+      ).toEqual(["first.png"]),
+    );
+
+    shouldFail = true;
+    fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
+    await waitFor(() => expect(pendingRevals).toHaveLength(1));
+
+    fireEvent.change(box, { target: { value: "실패 시 유지할 수정본" } });
+    pasteImage(box, "keep-on-fail.png");
+    await screen.findByRole("button", { name: "Remove keep-on-fail.png" });
+
+    await act(async () => {
+      pendingRevals.shift()?.({
+        valid: true,
+        status: "ok",
+        repo: "acme/storefront",
+        number: 918,
+        syncedAt: "2026-12-14T00:06:01.000Z",
+        staleAfterSec: 900,
+        item: SAMPLE_ISSUE,
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(
+        getDraft(useComposerStore.getState(), draftKey).attachments.map((a) => a.name),
+      ).toEqual(["keep-on-fail.png"]),
+    );
+    expect(box.value).toBe("실패 시 유지할 수정본");
+
+    shouldFail = false;
+    fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
+    await waitFor(() => expect(pendingRevals).toHaveLength(1));
+
+    fireEvent.change(box, { target: { value: "검증 중 수정한 후속 메모" } });
+    pasteImage(box, "second.png");
+    await screen.findByRole("button", { name: "Remove second.png" });
+
+    await act(async () => {
+      pendingRevals.shift()?.({
+        valid: true,
+        status: "ok",
+        repo: "acme/storefront",
+        number: 918,
+        syncedAt: "2026-12-14T00:06:02.000Z",
+        staleAfterSec: 900,
+        item: SAMPLE_ISSUE,
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(3));
+    expect(send.mock.calls[2]?.[2]?.text).toBe("실패 시 유지할 수정본");
+    expect(send.mock.calls[2]?.[2]?.attachments).toHaveLength(1);
+    await waitFor(() => expect(screen.queryByTestId("pm-starter-issue-draft-pill")).toBeNull());
+    expect(box.value).toBe("검증 중 수정한 후속 메모");
+    expect(getDraft(useComposerStore.getState(), draftKey).attachments.map((a) => a.name)).toEqual([
+      "second.png",
+    ]);
+  });
+
+  it("preserves intervening text edits and new attachments during SessionComposer beforeSend on success and restores safely on failure", async () => {
+    const base = createMockClient();
+    let shouldFail = false;
+    const send = vi.fn(async (role, projectId, input, mode) => {
+      if (shouldFail) {
+        throw new Error("pm session send failed");
+      }
+      return base.orchestration.send(role, projectId, input, mode);
+    });
+    const pendingRevals: Array<
+      (value: {
+        valid: boolean;
+        status: "ok";
+        repo: string;
+        number: number;
+        syncedAt: string;
+        staleAfterSec: number;
+        item: StarterIssueItem;
+      }) => void
+    > = [];
+    const revalidate = vi.fn(
+      () =>
+        new Promise<{
+          valid: boolean;
+          status: "ok";
+          repo: string;
+          number: number;
+          syncedAt: string;
+          staleAfterSec: number;
+          item: StarterIssueItem;
+        }>((resolve) => {
+          pendingRevals.push(resolve);
+        }),
+    );
+    const baseSnap = await base.getSnapshot();
+    const templateSession = baseSnap.sessions[0];
+    if (!templateSession) throw new Error("expected mock session");
+    const emptyPmSession: Session = {
+      ...templateSession,
+      id: "s-pm-empty-before-send",
+      projectId: "p-storefront",
+      role: "pm",
+      rootThreadId: "t-pm-empty-before-send",
+      status: "idle",
+      archivedAt: null,
+    };
+    const client: CodeDenClient = {
+      ...base,
+      orchestration: { ...base.orchestration, send },
+      starterIssues: {
+        list: async () => ({
+          status: "ok",
+          repo: "acme/storefront",
+          syncedAt: "2026-12-14T00:05:00.000Z",
+          staleAfterSec: 900,
+          items: [SAMPLE_ISSUE],
+        }),
+        revalidate,
+      },
+      getSnapshot: async () => {
+        const snap = await base.getSnapshot();
+        return {
+          ...snap,
+          capabilities: makeCapabilities(true),
+          sessions: [emptyPmSession],
+          roleSessions: { orchestrator: null, pms: { "p-storefront": emptyPmSession.id } },
+        };
+      },
+      getSessionSnapshot: async () => ({
+        seq: 1,
+        session: emptyPmSession,
+        threads: [
+          {
+            id: "t-pm-empty-before-send",
+            sessionId: emptyPmSession.id,
+            parentThreadId: null,
+            parentItemId: null,
+            title: null,
+            agentType: null,
+            createdAt: emptyPmSession.createdAt,
+          },
+        ],
+        turns: [],
+        items: [],
+        earlierTurns: 0,
+      }),
+    };
+
+    renderWithClient(<PmPage projectId="p-storefront" />, client, { withRouter: true });
+    expect(await screen.findByTestId("pm-starter-issue-card-918")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("pm-starter-issue-draft-918"));
+    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+    const initialText = box.value;
+    expect(initialText).toContain("#918");
+    pasteImage(box, "session-first.png");
+    await screen.findByRole("button", { name: "Remove session-first.png" });
+
+    shouldFail = true;
+    fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
+    await waitFor(() => expect(pendingRevals).toHaveLength(1));
+
+    pasteImage(box, "session-added-on-fail.png");
+    await screen.findByRole("button", { name: "Remove session-added-on-fail.png" });
+
+    await act(async () => {
+      pendingRevals.shift()?.({
+        valid: true,
+        status: "ok",
+        repo: "acme/storefront",
+        number: 918,
+        syncedAt: "2026-12-14T00:06:00.000Z",
+        staleAfterSec: 900,
+        item: SAMPLE_ISSUE,
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(box.value).toBe(initialText));
+    expect(
+      getDraft(useComposerStore.getState(), emptyPmSession.id)
+        .attachments.map((a) => a.name)
+        .sort(),
+    ).toEqual(["session-added-on-fail.png", "session-first.png"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove session-added-on-fail.png" }));
+    await waitFor(() =>
+      expect(
+        getDraft(useComposerStore.getState(), emptyPmSession.id).attachments.map((a) => a.name),
+      ).toEqual(["session-first.png"]),
+    );
+
+    shouldFail = true;
+    fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
+    await waitFor(() => expect(pendingRevals).toHaveLength(1));
+
+    fireEvent.change(box, { target: { value: "세션 실패 시 유지할 수정본" } });
+    pasteImage(box, "session-keep-on-fail.png");
+    await screen.findByRole("button", { name: "Remove session-keep-on-fail.png" });
+
+    await act(async () => {
+      pendingRevals.shift()?.({
+        valid: true,
+        status: "ok",
+        repo: "acme/storefront",
+        number: 918,
+        syncedAt: "2026-12-14T00:06:01.000Z",
+        staleAfterSec: 900,
+        item: SAMPLE_ISSUE,
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(
+        getDraft(useComposerStore.getState(), emptyPmSession.id).attachments.map((a) => a.name),
+      ).toEqual(["session-keep-on-fail.png"]),
+    );
+    expect(box.value).toBe("세션 실패 시 유지할 수정본");
+
+    shouldFail = false;
+    fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
+    await waitFor(() => expect(pendingRevals).toHaveLength(1));
+
+    fireEvent.change(box, { target: { value: "세션 검증 중 수정한 후속 메모" } });
+    pasteImage(box, "session-second.png");
+    await screen.findByRole("button", { name: "Remove session-second.png" });
+
+    await act(async () => {
+      pendingRevals.shift()?.({
+        valid: true,
+        status: "ok",
+        repo: "acme/storefront",
+        number: 918,
+        syncedAt: "2026-12-14T00:06:02.000Z",
+        staleAfterSec: 900,
+        item: SAMPLE_ISSUE,
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(3));
+    expect(send.mock.calls[2]?.[2]?.text).toBe("세션 실패 시 유지할 수정본");
+    expect(send.mock.calls[2]?.[2]?.attachments).toHaveLength(1);
+    await waitFor(() => expect(screen.queryByTestId("pm-starter-issue-draft-pill")).toBeNull());
+    expect(box.value).toBe("세션 검증 중 수정한 후속 메모");
+    expect(
+      getDraft(useComposerStore.getState(), emptyPmSession.id).attachments.map((a) => a.name),
+    ).toEqual(["session-second.png"]);
   });
 });

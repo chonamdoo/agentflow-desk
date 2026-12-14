@@ -33,7 +33,7 @@ import {
 } from "@/lib/offline-guard";
 import { useProject, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { useViewport } from "@/lib/viewport";
-import { getDraft, useComposerStore } from "@/stores/composer";
+import { type ComposerAttachment, getDraft, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import {
   formatHomeProjectRequestError,
@@ -96,7 +96,7 @@ export function StartComposer({
     role === "orchestrator" ? (homeController ?? fallbackHomeController) : null;
   const key = roleDraftKey(role, projectId);
   const draft = useComposerStore((s) => getDraft(s, key));
-  const { setText, addAttachments, clear } = useComposerStore.getState();
+  const { setText, addAttachments, removeAttachment, clear } = useComposerStore.getState();
   const ref = useRef<HTMLTextAreaElement>(null);
   const sendTokenRef = useRef(0);
   const inFlightDraftKeysRef = useRef<Set<string>>(new Set());
@@ -122,17 +122,59 @@ export function StartComposer({
   );
   const activeItem = suggestions.items[suggestions.active];
   const [startedAt, setStartedAt] = useState<number | null>(null);
+  type ClearedDraftSnapshot = {
+    readonly draftKey: string;
+    readonly submittedText: string;
+    readonly removedAttachments: ComposerAttachment[];
+  };
+  const clearSubmittedDraft = (
+    targetDraftKey: string,
+    submittedText: string,
+    submittedAttachmentIds: readonly string[],
+  ): ClearedDraftSnapshot => {
+    const currentDraft = getDraft(useComposerStore.getState(), targetDraftKey);
+    const submittedIdSet = new Set(submittedAttachmentIds);
+    const textUnchanged = currentDraft.text === submittedText;
+    const removedAttachments = currentDraft.attachments.filter((attachment) =>
+      submittedIdSet.has(attachment.id),
+    );
+    const remainingCount = currentDraft.attachments.length - removedAttachments.length;
+    if (textUnchanged && remainingCount === 0) {
+      clear(targetDraftKey);
+    } else {
+      if (textUnchanged) {
+        setText(targetDraftKey, "");
+      }
+      for (const attachment of removedAttachments) {
+        removeAttachment(targetDraftKey, attachment.id);
+      }
+    }
+    return {
+      draftKey: targetDraftKey,
+      submittedText,
+      removedAttachments,
+    };
+  };
   const restoreFailedDraft = (
     targetDraftKey: string,
     fallbackText: string,
-    snapshotDraft: ReturnType<typeof getDraft> | undefined,
+    snapshot: ClearedDraftSnapshot | undefined,
   ) => {
     const live = getDraft(useComposerStore.getState(), targetDraftKey);
-    if (!live.text) {
-      setText(targetDraftKey, snapshotDraft?.text ?? fallbackText);
+    const canRestoreText = !live.text;
+    if (canRestoreText) {
+      const textToRestore = snapshot ? snapshot.submittedText : fallbackText;
+      if (textToRestore) {
+        setText(targetDraftKey, textToRestore);
+      }
     }
-    if (live.attachments.length === 0 && snapshotDraft?.attachments.length) {
-      addAttachments(targetDraftKey, snapshotDraft.attachments);
+    const removedAttachments = snapshot?.removedAttachments ?? [];
+    if (removedAttachments.length > 0 && (canRestoreText || live.attachments.length === 0)) {
+      const existingIds = new Set(live.attachments.map((attachment) => attachment.id));
+      const missing = removedAttachments.filter((attachment) => !existingIds.has(attachment.id));
+      if (missing.length > 0) {
+        addAttachments(targetDraftKey, missing);
+      }
     }
   };
   const send = useMutation({
@@ -147,17 +189,17 @@ export function StartComposer({
       draftKey: string;
       targetRole: OrchestrationRole;
       targetProjectId: string | null;
+      submittedText: string;
+      submittedAttachmentIds: readonly string[];
     }) => {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
       return client.orchestration.send(targetRole, targetProjectId, input);
     },
-    onMutate: ({ draftKey: targetDraftKey }) => {
-      const snapshotDraft = getDraft(useComposerStore.getState(), targetDraftKey);
+    onMutate: ({ draftKey: targetDraftKey, submittedText, submittedAttachmentIds }) => {
       setStartedAt(Date.now());
-      clear(targetDraftKey);
-      return { snapshot: snapshotDraft, draftKey: targetDraftKey };
+      return clearSubmittedDraft(targetDraftKey, submittedText, submittedAttachmentIds);
     },
     onSuccess: (_d, { targetProjectId }) => {
       onSendSuccessRef.current?.(targetProjectId);
@@ -166,8 +208,8 @@ export function StartComposer({
       inFlightDraftKeysRef.current.delete(targetDraftKey);
       setStartedAt(null);
     },
-    onError: (e, { input, draftKey: targetDraftKey }, context) => {
-      restoreFailedDraft(context?.draftKey ?? targetDraftKey, input.text, context?.snapshot);
+    onError: (e, { submittedText, draftKey: targetDraftKey }, context) => {
+      restoreFailedDraft(context?.draftKey ?? targetDraftKey, submittedText, context);
       toast.error(t("role.sendError"), { description: e.message });
     },
   });
@@ -180,6 +222,8 @@ export function StartComposer({
       input: UserInputInit;
       draftKey: string;
       targetProjectId: string | null;
+      submittedText: string;
+      submittedAttachmentIds: readonly string[];
     }) => {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
@@ -188,19 +232,16 @@ export function StartComposer({
         ? activeHomeController.sendTargeted(input)
         : Promise.resolve(null);
     },
-    onMutate: ({ draftKey: targetDraftKey }) => {
-      const snapshotDraft = getDraft(useComposerStore.getState(), targetDraftKey);
-      clear(targetDraftKey);
-      return { snapshot: snapshotDraft, draftKey: targetDraftKey };
-    },
+    onMutate: ({ draftKey: targetDraftKey, submittedText, submittedAttachmentIds }) =>
+      clearSubmittedDraft(targetDraftKey, submittedText, submittedAttachmentIds),
     onSuccess: (_d, { targetProjectId }) => {
       onSendSuccessRef.current?.(targetProjectId);
     },
     onSettled: (_d, _e, { draftKey: targetDraftKey }) => {
       inFlightDraftKeysRef.current.delete(targetDraftKey);
     },
-    onError: (e, { input, draftKey: targetDraftKey }, context) => {
-      restoreFailedDraft(context?.draftKey ?? targetDraftKey, input.text, context?.snapshot);
+    onError: (e, { submittedText, draftKey: targetDraftKey }, context) => {
+      restoreFailedDraft(context?.draftKey ?? targetDraftKey, submittedText, context);
       toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
     },
   });
@@ -221,8 +262,10 @@ export function StartComposer({
       toast.error(sideChatDisabledReason);
       return;
     }
+    const submittedText = draft.text;
+    const submittedAttachmentIds = draft.attachments.map((attachment) => attachment.id);
     const input: UserInputInit = {
-      text: draft.text.trim(),
+      text: submittedText.trim(),
       attachments: toInputAttachments(draft.attachments),
     };
     const decision = activeHomeController?.checkIntercept(input);
@@ -268,6 +311,8 @@ export function StartComposer({
         input,
         draftKey: targetDraftKey,
         targetProjectId: capturedProjectId,
+        submittedText,
+        submittedAttachmentIds,
       });
       return;
     }
@@ -276,6 +321,8 @@ export function StartComposer({
       draftKey: targetDraftKey,
       targetRole: capturedRole,
       targetProjectId: capturedProjectId,
+      submittedText,
+      submittedAttachmentIds,
     });
   };
   const pick = (insert: string) => {

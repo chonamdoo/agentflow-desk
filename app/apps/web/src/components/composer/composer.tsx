@@ -43,7 +43,7 @@ import { useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { sendToSession } from "@/lib/send-to-session";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
-import { getDraft, useComposerStore } from "@/stores/composer";
+import { type ComposerAttachment, getDraft, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -368,7 +368,7 @@ export function SessionComposer({
   const switchingAccount = useIsMutating({ mutationKey: ["session-account", session.id] }) > 0;
   const recovery = useAccountRecovery(session.id);
   const accountLocked = switchingAccount || recovery.data === true;
-  const { setText, addAttachments, clear } = useComposerStore.getState();
+  const { setText, addAttachments, removeAttachment, clear } = useComposerStore.getState();
   const openSideChat = useLayoutStore((s) => s.openSideChat);
   const hasCompletedReply = useTranscriptsStore((s) =>
     hasCompletedAssistantReply(s.byId[session.id]),
@@ -401,17 +401,61 @@ export function SessionComposer({
           ? t("composer.sideChatNested")
           : null;
 
+  type ClearedDraftSnapshot = {
+    readonly sessionId: string;
+    readonly submittedText: string;
+    readonly removedAttachments: ComposerAttachment[];
+  };
+
+  const clearSubmittedDraft = (
+    targetSessionId: string,
+    submittedText: string,
+    submittedAttachmentIds: readonly string[],
+  ): ClearedDraftSnapshot => {
+    const currentDraft = getDraft(useComposerStore.getState(), targetSessionId);
+    const submittedIdSet = new Set(submittedAttachmentIds);
+    const textUnchanged = currentDraft.text === submittedText;
+    const removedAttachments = currentDraft.attachments.filter((attachment) =>
+      submittedIdSet.has(attachment.id),
+    );
+    const remainingCount = currentDraft.attachments.length - removedAttachments.length;
+    if (textUnchanged && remainingCount === 0) {
+      clear(targetSessionId);
+    } else {
+      if (textUnchanged) {
+        setText(targetSessionId, "");
+      }
+      for (const attachment of removedAttachments) {
+        removeAttachment(targetSessionId, attachment.id);
+      }
+    }
+    return {
+      sessionId: targetSessionId,
+      submittedText,
+      removedAttachments,
+    };
+  };
+
   const restoreFailedDraft = (
     targetSessionId: string,
     fallbackText: string,
-    snapshot: ReturnType<typeof getDraft> | undefined,
+    snapshot: ClearedDraftSnapshot | undefined,
   ) => {
     const live = getDraft(useComposerStore.getState(), targetSessionId);
-    if (!live.text) {
-      setText(targetSessionId, snapshot?.text ?? fallbackText);
+    const canRestoreText = !live.text;
+    if (canRestoreText) {
+      const textToRestore = snapshot ? snapshot.submittedText : fallbackText;
+      if (textToRestore) {
+        setText(targetSessionId, textToRestore);
+      }
     }
-    if (live.attachments.length === 0 && snapshot?.attachments.length) {
-      addAttachments(targetSessionId, snapshot.attachments);
+    const removedAttachments = snapshot?.removedAttachments ?? [];
+    if (removedAttachments.length > 0 && (canRestoreText || live.attachments.length === 0)) {
+      const existingIds = new Set(live.attachments.map((attachment) => attachment.id));
+      const missing = removedAttachments.filter((attachment) => !existingIds.has(attachment.id));
+      if (missing.length > 0) {
+        addAttachments(targetSessionId, missing);
+      }
     }
   };
 
@@ -428,23 +472,22 @@ export function SessionComposer({
       sessionId: string;
       targetProjectId: string | null;
       targetSession: Session;
+      submittedText: string;
+      submittedAttachmentIds: readonly string[];
     }) => {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
       return sendToSession(client, targetSession, input, sendMode);
     },
-    onMutate: ({ sessionId: targetSessionId }) => {
-      const snapshot = getDraft(useComposerStore.getState(), targetSessionId);
-      clear(targetSessionId);
-      return { snapshot, sessionId: targetSessionId };
-    },
+    onMutate: ({ sessionId: targetSessionId, submittedText, submittedAttachmentIds }) =>
+      clearSubmittedDraft(targetSessionId, submittedText, submittedAttachmentIds),
     onSuccess: (_d, { sendMode, targetProjectId }) => {
       if (sendMode === "steer") toast(t("composer.sentToRunningTurn"));
       onSendSuccessRef.current?.(targetProjectId);
     },
-    onError: (e, { input, sessionId: targetSessionId }, context) => {
-      restoreFailedDraft(context?.sessionId ?? targetSessionId, input.text, context?.snapshot);
+    onError: (e, { submittedText, sessionId: targetSessionId }, context) => {
+      restoreFailedDraft(context?.sessionId ?? targetSessionId, submittedText, context);
       toast.error(t("role.sendError"), { description: e.message });
     },
     onSettled: (_d, _e, { sessionId: targetSessionId }) => {
@@ -460,22 +503,21 @@ export function SessionComposer({
       input: UserInputInit;
       sessionId: string;
       targetProjectId: string | null;
+      submittedText: string;
+      submittedAttachmentIds: readonly string[];
     }) => {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
       return onInterceptSend ? onInterceptSend(input) : Promise.resolve();
     },
-    onMutate: ({ sessionId: targetSessionId }) => {
-      const snapshot = getDraft(useComposerStore.getState(), targetSessionId);
-      clear(targetSessionId);
-      return { snapshot, sessionId: targetSessionId };
-    },
+    onMutate: ({ sessionId: targetSessionId, submittedText, submittedAttachmentIds }) =>
+      clearSubmittedDraft(targetSessionId, submittedText, submittedAttachmentIds),
     onSuccess: (_d, { targetProjectId }) => {
       onSendSuccessRef.current?.(targetProjectId);
     },
-    onError: (e, { input, sessionId: targetSessionId }, context) => {
-      restoreFailedDraft(context?.sessionId ?? targetSessionId, input.text, context?.snapshot);
+    onError: (e, { submittedText, sessionId: targetSessionId }, context) => {
+      restoreFailedDraft(context?.sessionId ?? targetSessionId, submittedText, context);
       toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
     },
     onSettled: (_d, _e, { sessionId: targetSessionId }) => {
@@ -556,6 +598,9 @@ export function SessionComposer({
       toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
       return;
     }
+    const submittedDraft = getDraft(useComposerStore.getState(), targetSessionId);
+    const submittedText = submittedDraft.text;
+    const submittedAttachmentIds = submittedDraft.attachments.map((attachment) => attachment.id);
     inFlightSendSessionsRef.current.add(targetSessionId);
     if (beforeSend) {
       const token = ++validateTokenRef.current;
@@ -588,6 +633,8 @@ export function SessionComposer({
         input,
         sessionId: targetSessionId,
         targetProjectId,
+        submittedText,
+        submittedAttachmentIds,
       });
       return;
     }
@@ -598,6 +645,8 @@ export function SessionComposer({
       sessionId: targetSessionId,
       targetProjectId,
       targetSession,
+      submittedText,
+      submittedAttachmentIds,
     });
   };
 
