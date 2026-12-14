@@ -145,14 +145,14 @@ public struct HomeStarterItem: Identifiable, Sendable, Equatable {
             title: "글 다듬기",
             systemImage: "pencil.line",
             trailingSystemImage: "arrow.up.right",
-            action: .fillPrompt("금요일 오후 3시로 회의가 바뀌었어. 팀에 보낼 공지로 다듬어 줘.")
+            action: .fillPrompt("아래 초안을 읽는 사람이 바로 이해할 수 있게 문장을 다듬어 줘.\n\n")
         ),
         HomeStarterItem(
             id: "organize-todos",
             title: "할 일 정리하기",
             systemImage: "checklist",
             trailingSystemImage: "arrow.up.right",
-            action: .fillPrompt("내일 회의 준비를 도와줘. 안건 정리, 자료 공유, 참석자 확인을 할 일로 만들어 줘.")
+            action: .fillPrompt("아래 메모에서 해야 할 일을 순서와 우선순위로 정리해 줘.\n\n")
         ),
         HomeStarterItem(
             id: "continue-project",

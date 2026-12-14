@@ -27,11 +27,15 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         XCTAssertEqual(items.map(\.title), ["글 다듬기", "할 일 정리하기", "프로젝트 이어가기"])
         if case .fillPrompt(let writePrompt) = items[0].action {
             XCTAssertFalse(writePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            XCTAssertTrue(writePrompt.hasSuffix("\n\n"))
+            XCTAssertTrue(writePrompt.contains("아래 초안을"))
         } else {
             XCTFail("Expected fillPrompt for first starter")
         }
         if case .fillPrompt(let todoPrompt) = items[1].action {
             XCTAssertFalse(todoPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            XCTAssertTrue(todoPrompt.hasSuffix("\n\n"))
+            XCTAssertTrue(todoPrompt.contains("아래 메모에서"))
         } else {
             XCTFail("Expected fillPrompt for second starter")
         }
@@ -50,7 +54,7 @@ final class HomeProjectStartPhaseATests: XCTestCase {
             }
         }
 
-        let prompt = "내일 회의 준비를 도와줘."
+        let prompt = "아래 메모에서 해야 할 일을 순서와 우선순위로 정리해 줘.\n\n"
         let resolution = HomeStarterDraftEngine.evaluateTap(
             prompt: prompt,
             target: .home,
@@ -80,7 +84,7 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         let reducer = OrchestratorReducer()
         let attachment = sampleAttachment(id: "att-1", name: "memo.txt")
         let originalText = "  앞 공백 유지\n둘째 줄  "
-        let starterPrompt = "금요일 오후 3시로 회의가 바뀌었어."
+        let starterPrompt = "아래 초안을 읽는 사람이 바로 이해할 수 있게 문장을 다듬어 줘.\n\n"
 
         var state = OrchestratorState()
         state = reducer.reduce(state: state, intent: .updateComposer(originalText)).state
@@ -293,7 +297,7 @@ final class HomeProjectStartPhaseATests: XCTestCase {
     func testOrchestratorReducerPreservesGenUiBlocksAndSubmitsChoiceWithoutClearingDraft() throws {
         let reducer = OrchestratorReducer()
         let genuiJson = #"""
-        [{"blockId":"home-choice-1","fenceIndex":0,"block":{"kind":"choice_list","title":"다음 단계 선택","options":[{"id":"opt-1","title":"첫 문단 다듬기"},{"id":"opt-2","title":"할 일 목록 만들기"}]}}]
+        [{"blockId":"home-choice-1","fenceIndex":0,"block":{"kind":"choice_list","title":"다음 단계 선택","options":[{"id":"opt-1","title":"초안 문장 다듬기"},{"id":"opt-2","title":"할 일 목록 만들기"}]}}]
         """#
         let loadedStart = reducer.reduce(state: OrchestratorState(), intent: .load).state
         let detail = ProjectSessionDetail(
@@ -320,20 +324,20 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         )
         XCTAssertEqual(blocks.count, 1)
         XCTAssertEqual(blocks[0].block.id, "home-choice-1")
-        XCTAssertEqual(blocks[0].block.options.map(\.title), ["첫 문단 다듬기", "할 일 목록 만들기"])
+        XCTAssertEqual(blocks[0].block.options.map(\.title), ["초안 문장 다듬기", "할 일 목록 만들기"])
 
         let withDraft = reducer.reduce(state: loaded, intent: .updateComposer("미리 쓰던 메모")).state
-        let choiceSubmitted = reducer.reduce(state: withDraft, intent: .submitChoice("첫 문단 다듬기"))
+        let choiceSubmitted = reducer.reduce(state: withDraft, intent: .submitChoice("초안 문장 다듬기"))
         XCTAssertEqual(choiceSubmitted.state.composerText, "미리 쓰던 메모")
         XCTAssertTrue(choiceSubmitted.state.activeSendIsChoice)
         XCTAssertEqual(
             choiceSubmitted.effects,
-            [.sendPrompt(text: "첫 문단 다듬기", model: nil, sendToken: 1)]
+            [.sendPrompt(text: "초안 문장 다듬기", model: nil, sendToken: 1)]
         )
 
         let accepted = reducer.reduce(
             state: choiceSubmitted.state,
-            intent: .promptAccepted(sessionId: "orch-1", status: "running", sentText: "첫 문단 다듬기", sendToken: 1)
+            intent: .promptAccepted(sessionId: "orch-1", status: "running", sentText: "초안 문장 다듬기", sendToken: 1)
         )
         XCTAssertEqual(accepted.state.confirmedChoiceCount, 1)
         XCTAssertFalse(accepted.state.activeSendIsChoice)

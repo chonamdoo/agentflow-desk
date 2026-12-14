@@ -162,18 +162,24 @@ public struct BriefingView: View {
                             focusComposerAfterTargetDismiss = false
                             choosingTarget = true
                         } label: {
-                            Label(needsTarget ? "받는 곳 다시 선택" : state.selectedProjectName ?? "홈 전체", systemImage: state.selectedProjectId == nil ? "house" : "folder")
-                                .multilineTextAlignment(.leading)
-                                .lineLimit(2)
-                            Image(systemName: "chevron.up.chevron.down")
+                            HStack(spacing: AgentFlowSpace.u1) {
+                                Label(needsTarget ? "받는 곳 다시 선택" : state.selectedProjectName ?? "홈 전체", systemImage: state.selectedProjectId == nil ? "house" : "folder")
+                                    .multilineTextAlignment(.leading)
+                                    .lineLimit(2)
+                                Image(systemName: "chevron.up.chevron.down")
+                            }
+                            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
-                        .frame(minHeight: 44)
                         .disabled(state.isSending)
                         .accessibilityFocused($targetButtonFocused)
                         .accessibilityIdentifier("home-project-target")
                         Spacer()
                         Button { searching = true } label: {
-                            Label("전체 검색", systemImage: "magnifyingglass").labelStyle(.iconOnly).frame(width: 44, height: 44)
+                            Label("전체 검색", systemImage: "magnifyingglass")
+                                .labelStyle(.iconOnly)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
                         .keyboardShortcut("k")
                     }
