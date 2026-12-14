@@ -6504,24 +6504,28 @@ impl DeskApp {
                 }
                 match picker {
                     ProjectPicker::Recipient if this.center_mode == CenterMode::Home => {
-                        let target = this.projects.iter().find(|p| p.id == id).map(|p| {
-                            ui_components::home_project_request::HomeProjectTarget {
-                                project_id: p.id.clone(),
-                                project_name: p.name.clone(),
-                                target_epoch: this.project_target_epochs.get(id).cloned(),
-                            }
-                        });
+                        let target = if id.is_empty() {
+                            None
+                        } else {
+                            this.home_project_request_state
+                                .candidate_target(id)
+                                .or_else(|| {
+                                    this.projects.iter().find(|p| p.id == id).map(|p| {
+                                        ui_components::home_project_request::HomeProjectTarget {
+                                            project_id: p.id.clone(),
+                                            project_name: p.name.clone(),
+                                            target_epoch: this.project_target_epochs.get(id).cloned(),
+                                        }
+                                    })
+                                })
+                        };
+                        let selected_pid = target.as_ref().map(|t| t.project_id.clone());
                         *this
                             .home_project_target_slot
                             .lock()
                             .expect("home_project_target") = target;
                         this.pending_target_suggestion = None;
-                        if matches!(
-                            this.home_project_request_state,
-                            ui_components::home_project_request::HomeProjectRequestUiState::Ambiguous { .. }
-                        ) {
-                            this.home_project_request_state.dismiss();
-                        }
+                        this.reconcile_home_target_change(selected_pid.as_deref(), cx);
                         this.sync_pre_send_readiness_slot();
                         this.pending_thread_focus = true;
                     }
@@ -7875,17 +7879,18 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::SelectHomeProjectTarget(target) => {
+                let target = target.map(|t| {
+                    self.home_project_request_state
+                        .candidate_target(&t.project_id)
+                        .unwrap_or(t)
+                });
+                let selected_pid = target.as_ref().map(|t| t.project_id.clone());
                 *self
                     .home_project_target_slot
                     .lock()
                     .expect("home_project_target") = target;
                 self.pending_target_suggestion = None;
-                if matches!(
-                    self.home_project_request_state,
-                    ui_components::home_project_request::HomeProjectRequestUiState::Ambiguous { .. }
-                ) {
-                    self.home_project_request_state.dismiss();
-                }
+                self.reconcile_home_target_change(selected_pid.as_deref(), cx);
                 self.sync_pre_send_readiness_slot();
                 cx.notify();
             }
@@ -14902,6 +14907,27 @@ impl DeskApp {
         }
     }
 
+    fn reconcile_home_target_change(
+        &mut self,
+        next_project_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(restored) = self
+            .home_project_request_state
+            .reconcile_target_change(next_project_id)
+        {
+            self.thread_pane.update(cx, |pane, cx| {
+                if pane.composer.text().trim().is_empty() && pane.pending_attachments.is_empty() {
+                    project_home_starters::set_composer_text_cursor_end(
+                        &mut pane.composer,
+                        &restored,
+                    );
+                    cx.notify();
+                }
+            });
+        }
+    }
+
     fn apply_target_suggestion(&mut self, cx: &mut Context<Self>) {
         let Some(suggestion) = self.pending_target_suggestion.take() else {
             return;
@@ -14909,6 +14935,7 @@ impl DeskApp {
         if !suggestion.is_active() {
             return;
         }
+        let mut reconciled_project_id: Option<String> = None;
         match suggestion.suggested_target {
             project_home_confirm::PreSendTargetKind::HomeGeneral => {
                 *self
@@ -14917,31 +14944,36 @@ impl DeskApp {
                     .expect("home_project_target") = None;
             }
             project_home_confirm::PreSendTargetKind::ProjectPm { project_id, .. } => {
-                if let Some(project) = self.projects.iter().find(|p| p.id == project_id) {
+                if let Some(target) = self
+                    .home_project_request_state
+                    .candidate_target(&project_id)
+                    .or_else(|| {
+                        self.projects.iter().find(|p| p.id == project_id).map(|p| {
+                            ui_components::home_project_request::HomeProjectTarget {
+                                project_id: p.id.clone(),
+                                project_name: p.name.clone(),
+                                target_epoch: self.project_target_epochs.get(&p.id).cloned(),
+                            }
+                        })
+                    })
+                {
+                    reconciled_project_id = Some(target.project_id.clone());
                     *self
                         .home_project_target_slot
                         .lock()
-                        .expect("home_project_target") =
-                        Some(ui_components::home_project_request::HomeProjectTarget {
-                            project_id: project.id.clone(),
-                            project_name: project.name.clone(),
-                            target_epoch: self.project_target_epochs.get(&project.id).cloned(),
-                        });
+                        .expect("home_project_target") = Some(target);
                 }
             }
             project_home_confirm::PreSendTargetKind::PersonalBot { bot_id } => {
+                self.reconcile_home_target_change(None, cx);
                 let _ = self.backend.ui_tx.try_send(BackendMsg::SelectBot(bot_id));
             }
             project_home_confirm::PreSendTargetKind::GroupRoom { room_id } => {
+                self.reconcile_home_target_change(None, cx);
                 let _ = self.backend.ui_tx.try_send(BackendMsg::SelectRoom(room_id));
             }
         }
-        if matches!(
-            self.home_project_request_state,
-            ui_components::home_project_request::HomeProjectRequestUiState::Ambiguous { .. }
-        ) {
-            self.home_project_request_state.dismiss();
-        }
+        self.reconcile_home_target_change(reconciled_project_id.as_deref(), cx);
         self.sync_pre_send_readiness_slot();
         self.pending_thread_focus = true;
         cx.notify();
@@ -15391,12 +15423,7 @@ impl DeskApp {
                             .lock()
                             .expect("home_project_target") = None;
                         this.pending_target_suggestion = None;
-                        if matches!(
-                            this.home_project_request_state,
-                            ui_components::home_project_request::HomeProjectRequestUiState::Ambiguous { .. }
-                        ) {
-                            this.home_project_request_state.dismiss();
-                        }
+                        this.reconcile_home_target_change(None, cx);
                         this.sync_pre_send_readiness_slot();
                         cx.notify();
                     });

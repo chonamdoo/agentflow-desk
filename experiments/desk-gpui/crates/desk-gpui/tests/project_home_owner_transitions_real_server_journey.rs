@@ -20,7 +20,7 @@ use crate::icons::DeskAssets;
 use crate::project_home_confirm::PreSendReadiness;
 use crate::project_home_starters::{StarterAction, StarterResolutionMode, home_starter_cards};
 use crate::thread_pane::can_interrupt_session;
-use crate::ui_components::home_project_request::HomeProjectTarget;
+use crate::ui_components::home_project_request::{HomeProjectRequestUiState, HomeProjectTarget};
 use crate::{CenterMode, DeskApp, build_app_keybindings};
 
 struct TempDirGuard(PathBuf);
@@ -1526,6 +1526,241 @@ pub fn run() {
                     .collect();
                 assert_eq!(live_project_sessions, vec![session_b_flow.as_str()]);
 
+                app_entity
+                    .update(cx, |app, cx| {
+                        *app.home_project_target_slot
+                            .lock()
+                            .expect("home_project_target") = None;
+                        app.pending_target_suggestion = None;
+                        app.home_project_request_state.dismiss();
+                        app.sync_pre_send_readiness_slot();
+                        app.thread_pane.update(cx, |pane, cx| {
+                            pane.composer.clear();
+                            pane.pending_attachments.clear();
+                            pane.composer
+                                .replace_text_in_range(None, "/pm ambiguous-missing 배포 상태 확인해 줘");
+                            pane.trigger_send(cx);
+                        });
+                    })
+                    .expect("send real ambiguous home project request");
+                wait_for_ui(cx, &app_entity, "real server AmbiguousProjectTarget", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            matches!(
+                                app.home_project_request_state,
+                                HomeProjectRequestUiState::Ambiguous { .. }
+                            ) && app.pending_target_suggestion.is_some()
+                        })
+                        .expect("read ambiguous home project state")
+                })
+                .await;
+                let (ambig_binding_id, ambig_content, ambig_cand_id, ambig_cand_epoch) = app_entity
+                    .read_with(cx, |app, _| match &app.home_project_request_state {
+                        HomeProjectRequestUiState::Ambiguous {
+                            binding_id,
+                            content,
+                            candidates,
+                            confirming_project_id,
+                            ..
+                        } => {
+                            assert!(confirming_project_id.is_none());
+                            let first = candidates.first().expect("ambiguous candidate");
+                            (
+                                binding_id.clone(),
+                                content.clone(),
+                                first.project_id.clone(),
+                                first.target_epoch.clone(),
+                            )
+                        }
+                        other => panic!("expected Ambiguous state, got {other:?}"),
+                    })
+                    .expect("read ambiguous details");
+                assert_eq!(ambig_content, "배포 상태 확인해 줘");
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.apply_target_suggestion(cx);
+                        app.apply_target_suggestion(cx);
+                    })
+                    .expect("apply target suggestion twice without auto-send");
+                settle_and_draw(cx, any_win).await;
+                app_entity
+                    .read_with(cx, |app, _| {
+                        assert!(app.pending_target_suggestion.is_none());
+                        let target_slot = app
+                            .home_project_target_slot
+                            .lock()
+                            .expect("home_project_target")
+                            .clone()
+                            .expect("suggested target applied");
+                        assert_eq!(target_slot.project_id, ambig_cand_id);
+                        assert_eq!(target_slot.target_epoch.as_deref(), Some(ambig_cand_epoch.as_str()));
+                        match &app.home_project_request_state {
+                            HomeProjectRequestUiState::Ambiguous {
+                                binding_id,
+                                content,
+                                confirming_project_id,
+                                ..
+                            } => {
+                                assert_eq!(binding_id, &ambig_binding_id);
+                                assert_eq!(content, "배포 상태 확인해 줘");
+                                assert!(
+                                    confirming_project_id.is_none(),
+                                    "apply_target_suggestion must never auto-send"
+                                );
+                            }
+                            other => panic!("Ambiguous must be preserved until explicit confirm, got {other:?}"),
+                        }
+                    })
+                    .expect("assert ambiguous preserved after apply_target_suggestion");
+
+                let _ = ui_tx_flow.try_send(BackendMsg::ConfirmHomeProjectCandidate(
+                    ambig_cand_id.clone(),
+                ));
+                let _ = ui_tx_flow.try_send(BackendMsg::ConfirmHomeProjectCandidate(
+                    ambig_cand_id.clone(),
+                ));
+                wait_for_ui(cx, &app_entity, "explicit confirm Delivered", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            matches!(
+                                app.home_project_request_state,
+                                HomeProjectRequestUiState::Delivered { .. }
+                            )
+                        })
+                        .expect("read delivered state")
+                })
+                .await;
+                app_entity
+                    .read_with(cx, |app, _| match &app.home_project_request_state {
+                        HomeProjectRequestUiState::Delivered {
+                            binding_id,
+                            project_id,
+                            content,
+                            ..
+                        } => {
+                            assert_eq!(binding_id, &ambig_binding_id);
+                            assert_eq!(project_id, &ambig_cand_id);
+                            assert_eq!(content, "배포 상태 확인해 줘");
+                        }
+                        other => panic!("expected Delivered after explicit confirm, got {other:?}"),
+                    })
+                    .expect("verify delivered payload");
+                let _ = ui_tx_flow.try_send(BackendMsg::ConfirmHomeProjectCandidate(
+                    ambig_cand_id.clone(),
+                ));
+                settle_and_draw(cx, any_win).await;
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        *app.home_project_target_slot
+                            .lock()
+                            .expect("home_project_target") = None;
+                        app.sync_pre_send_readiness_slot();
+                        app.thread_pane.update(cx, |pane, cx| {
+                            pane.composer.clear();
+                            pane.composer
+                                .replace_text_in_range(None, "/pm ambiguous-detach 두 번째 요청 보존");
+                            pane.trigger_send(cx);
+                        });
+                    })
+                    .expect("send 2nd ambiguous request for detach restore");
+                wait_for_ui(cx, &app_entity, "2nd Ambiguous before detach", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            matches!(
+                                app.home_project_request_state,
+                                HomeProjectRequestUiState::Ambiguous { .. }
+                            )
+                        })
+                        .expect("read 2nd ambiguous")
+                })
+                .await;
+                let _ = ui_tx_flow.try_send(BackendMsg::SelectHomeProjectTarget(None));
+                wait_for_ui(cx, &app_entity, "detach restores content to empty composer", |cx| {
+                    app_entity
+                        .read_with(cx, |app, cx| {
+                            app.home_project_request_state == HomeProjectRequestUiState::Idle
+                                && app.thread_pane.read(cx).composer.text() == "두 번째 요청 보존"
+                        })
+                        .expect("read detach restore")
+                })
+                .await;
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.thread_pane.update(cx, |pane, cx| {
+                            pane.composer.clear();
+                            pane.composer
+                                .replace_text_in_range(None, "/pm ambiguous-new-draft 세 번째 요청");
+                            pane.trigger_send(cx);
+                        });
+                    })
+                    .expect("send 3rd ambiguous request for new-draft protection");
+                wait_for_ui(cx, &app_entity, "3rd Ambiguous before new draft", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            matches!(
+                                app.home_project_request_state,
+                                HomeProjectRequestUiState::Ambiguous { .. }
+                            )
+                        })
+                        .expect("read 3rd ambiguous")
+                })
+                .await;
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.thread_pane.update(cx, |pane, _| {
+                            pane.composer.replace_text_in_range(None, "사용자 새 초안");
+                        });
+                    })
+                    .expect("type new draft before detach");
+                let _ = ui_tx_flow.try_send(BackendMsg::SelectHomeProjectTarget(None));
+                wait_for_ui(cx, &app_entity, "detach keeps user new draft intact", |cx| {
+                    app_entity
+                        .read_with(cx, |app, cx| {
+                            app.home_project_request_state == HomeProjectRequestUiState::Idle
+                                && app.thread_pane.read(cx).composer.text() == "사용자 새 초안"
+                        })
+                        .expect("read new draft preserved")
+                })
+                .await;
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.thread_pane.update(cx, |pane, cx| {
+                            pane.composer.clear();
+                            pane.composer
+                                .replace_text_in_range(None, "/pm ambiguous-cancel 취소할 요청");
+                            pane.trigger_send(cx);
+                        });
+                    })
+                    .expect("send 4th ambiguous request for cancel");
+                wait_for_ui(cx, &app_entity, "4th Ambiguous before cancel", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            matches!(
+                                app.home_project_request_state,
+                                HomeProjectRequestUiState::Ambiguous { .. }
+                            )
+                        })
+                        .expect("read 4th ambiguous")
+                })
+                .await;
+                let _ = ui_tx_flow.try_send(BackendMsg::DismissHomeProjectRequest);
+                wait_for_ui(cx, &app_entity, "explicit cancel clears ambiguous", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.home_project_request_state == HomeProjectRequestUiState::Idle
+                                && app.pending_target_suggestion.is_none()
+                        })
+                        .expect("read cancel cleared")
+                })
+                .await;
+                println!(
+                    "AMBIGUOUS_PROPOSAL_CONFIRM_E2E_VERIFIED binding_id={ambig_binding_id} project_id={ambig_cand_id} auto_send=false detach_restore=true new_draft_preserved=true cancel_cleared=true"
+                );
+
                 backend_flow.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {
                     drop(guard.take());
@@ -1537,7 +1772,7 @@ pub fn run() {
                     drop(guard.take());
                 }
                 println!(
-                    "project_home_owner_transitions_real_server_journey: PASSED l2_late_attach=true home_bot_home=true same_project_ab=true s1_archive_bypass=true bots_panel_bypasses=true handoff_preserved=true bot_room_bot_roundtrip=true inflight_send_next_draft_reconnect=true cross_server_isolation=true remove_bot_and_none_owner=true reset_composer_drafts=true starter_protection_undo=true pre_send_readiness_block=true"
+                    "project_home_owner_transitions_real_server_journey: PASSED l2_late_attach=true home_bot_home=true same_project_ab=true s1_archive_bypass=true bots_panel_bypasses=true handoff_preserved=true bot_room_bot_roundtrip=true inflight_send_next_draft_reconnect=true cross_server_isolation=true remove_bot_and_none_owner=true reset_composer_drafts=true starter_protection_undo=true pre_send_readiness_block=true ambiguous_proposal_confirm=true"
                 );
                 std::process::exit(0);
             })
