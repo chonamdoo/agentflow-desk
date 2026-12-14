@@ -60,7 +60,7 @@ public struct ProjectSessionView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                     if !projectName.isEmpty {
                         Text(projectName)
                             .font(AgentFlowFont.xxs.weight(.semibold))
@@ -262,13 +262,13 @@ public struct ProjectSessionView: View {
     private func messageCard(_ message: ProjectSessionMessage, palette: AgentFlowPalette, canChoose: Bool) -> some View {
         if message.role == .user {
             HStack {
-                Spacer(minLength: 32)
+                Spacer(minLength: AgentFlowSpace.u7)
                 Text(message.content)
                     .font(AgentFlowFont.ui)
                     .foregroundStyle(palette.fg)
                     .textSelection(.enabled)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, AgentFlowSpace.u3_5)
+                    .padding(.vertical, AgentFlowSpace.u2_5)
                     .background(
                         RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
                             .fill(palette.s2)
@@ -283,7 +283,7 @@ public struct ProjectSessionView: View {
         } else {
             let coreBlocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
             let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(coreBlocks.map(\.fenceIndex)))
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                 HStack {
                     Text("어시스턴트")
                         .font(AgentFlowFont.monoXxs)
@@ -300,7 +300,7 @@ public struct ProjectSessionView: View {
                             text,
                             font: AgentFlowFont.ui,
                             color: palette.fg,
-                            lineSpacing: 4
+                            lineSpacing: AgentFlowSpace.u1
                         )
                         .textSelection(.enabled)
                     case .fence(let fenceIndex):
