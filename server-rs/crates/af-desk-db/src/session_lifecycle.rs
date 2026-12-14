@@ -387,6 +387,7 @@ impl DeskDb {
                 if let Some(existing) =
                     find_active_session_by_work_key(tx, Some(pid), &work_key)?
                 {
+                    let existing_val = serialize_session_record_value(&existing)?;
                     let open_ids = find_open_triage_item_ids(tx, pid, issue_number)?;
                     let summary = already_running_summary(&existing);
                     let resolution = json!({
@@ -416,7 +417,7 @@ impl DeskDb {
                         json!({
                             "status": "already_running",
                             "workKey": work_key,
-                            "existing": existing,
+                            "existing": existing_val,
                             "settledCount": settled_count,
                         }),
                         seq,
@@ -450,6 +451,7 @@ impl DeskDb {
                         status,
                     );
                     let (session, seq) = create_session_on_conn(tx, &session_input)?;
+                    let session_val = serialize_session_record_value(&session)?;
                     let open_ids = find_open_triage_item_ids(tx, pid, issue_number)?;
                     for item_id in &open_ids {
                         let res = json!({
@@ -464,11 +466,11 @@ impl DeskDb {
                         json!({
                             "status": "started",
                             "workKey": work_key,
-                            "session": session,
+                            "session": session_val.clone(),
                             "start": {
                                 "status": "started",
                                 "sessionId": session.id,
-                                "session": session,
+                                "session": session_val,
                             },
                         }),
                         seq,
@@ -611,6 +613,7 @@ impl DeskDb {
                     && let Some(existing) =
                         find_active_session_by_work_key(tx, item.project_id.as_deref(), &work_key)?
                 {
+                    let existing_val = serialize_session_record_value(&existing)?;
                     let summary = already_running_summary(&existing);
                     let resolution = json!({
                         "by": "codeden",
@@ -626,7 +629,7 @@ impl DeskDb {
                             "item": settled_item,
                             "start": {
                                 "status": "conflict",
-                                "existing": existing,
+                                "existing": existing_val,
                             },
                         }),
                         seq,
@@ -678,6 +681,7 @@ impl DeskDb {
                                 message: "No active session found to join".to_string(),
                             });
                         };
+                        let existing_val = serialize_session_record_value(&existing)?;
                         let resolution = json!({
                             "decision": "join",
                             "workKey": work_key,
@@ -694,7 +698,7 @@ impl DeskDb {
                                 "start": {
                                     "status": "joined",
                                     "sessionId": existing.id,
-                                    "session": existing,
+                                    "session": existing_val,
                                 },
                             }),
                             seq,
@@ -760,6 +764,7 @@ impl DeskDb {
                     session_status,
                 );
                 let (session, _) = create_session_on_conn(tx, &session_input)?;
+                let session_val = serialize_session_record_value(&session)?;
                 let resolution = if let Some(reason) = force_reason {
                     json!({
                         "decision": "force",
@@ -787,7 +792,7 @@ impl DeskDb {
                         "start": {
                             "status": start_status,
                             "sessionId": session.id,
-                            "session": session,
+                            "session": session_val,
                         },
                     }),
                     seq,
@@ -1127,5 +1132,140 @@ mod tests {
         assert_eq!(normal.id, "s-normal-run");
         assert_eq!(normal.status, "idle");
         assert!(seq > 0);
+    }
+
+    #[test]
+    fn triage_lifecycle_rejects_legacy_role_work_key_before_writes_without_poisoning_db() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+                 VALUES ('p-triage', 'local', 'Triage', 'triage', '/tmp/triage', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, title, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+                 VALUES ('s-legacy-issue', 'p-triage', 'coder', '{\"kind\":\"user\"}', 'Fix #88', 'Fix #88', 'issue:88', '{\"kind\":\"repo\"}', 'claude', 'auto', 'running', '/tmp/triage', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, project_id, issue, attempts, created_at, updated_at, resolved_at, resolution)
+                 VALUES ('triage:p-triage:88', 'triage', 'open', 'normal', 'automation', 'Should I take this on? #88', 'Check legacy', 'p-triage', '{\"number\":88,\"title\":\"Legacy issue\"}', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL, NULL)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, title, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+                 VALUES ('s-normal-issue', 'p-triage', 'agent', '{\"kind\":\"user\"}', 'Fix #89', 'Fix #89', 'issue:89', '{\"kind\":\"repo\"}', 'claude', 'auto', 'running', '/tmp/triage', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, project_id, issue, attempts, created_at, updated_at, resolved_at, resolution)
+                 VALUES ('triage:p-triage:89', 'triage', 'open', 'normal', 'automation', 'Should I take this on? #89', 'Check normal', 'p-triage', '{\"number\":89,\"title\":\"Normal issue\"}', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL, NULL)",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed triage lifecycle fixtures");
+
+        let report_err = db
+            .report_triage_ready("p-triage", 88, "Legacy issue", &json!({ "summary": "dup" }))
+            .expect_err("report_triage_ready must reject legacy-role active work_key");
+        assert!(matches!(
+            report_err,
+            DbError::InvalidInput {
+                code: "invalid_session_role",
+                ..
+            }
+        ));
+
+        let accept_conflict_err = db
+            .accept_triage_inbox_item("triage:p-triage:88", &json!({}))
+            .expect_err(
+                "accept_triage_inbox_item conflict branch must reject legacy-role work_key",
+            );
+        assert!(matches!(
+            accept_conflict_err,
+            DbError::InvalidInput {
+                code: "invalid_session_role",
+                ..
+            }
+        ));
+
+        let accept_join_by_id_err = db
+            .accept_triage_inbox_item(
+                "triage:p-triage:88",
+                &json!({ "conflict": { "action": "join", "sessionId": "s-legacy-issue" } }),
+            )
+            .expect_err("accept_triage_inbox_item join by id must reject legacy-role work_key");
+        assert!(matches!(
+            accept_join_by_id_err,
+            DbError::InvalidInput {
+                code: "invalid_session_role",
+                ..
+            }
+        ));
+
+        let accept_join_by_key_err = db
+            .accept_triage_inbox_item(
+                "triage:p-triage:88",
+                &json!({ "conflict": { "action": "join" } }),
+            )
+            .expect_err(
+                "accept_triage_inbox_item join by work_key must reject legacy-role work_key",
+            );
+        assert!(matches!(
+            accept_join_by_key_err,
+            DbError::InvalidInput {
+                code: "invalid_session_role",
+                ..
+            }
+        ));
+
+        db.with_conn(|conn| {
+            let (status, resolved_at, resolution): (String, Option<String>, Option<String>) = conn
+                .query_row(
+                    "SELECT status, resolved_at, resolution FROM inbox_items WHERE id = 'triage:p-triage:88'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+            let ev_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM events",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(status, "open");
+            assert!(resolved_at.is_none());
+            assert!(resolution.is_none());
+            assert_eq!(ev_count, 0);
+            Ok(())
+        })
+        .expect("verify zero partial writes and healthy db mutex");
+
+        let (conflict_res, seq_conflict) = db
+            .accept_triage_inbox_item("triage:p-triage:89", &json!({}))
+            .expect("normal triage conflict accept must succeed after legacy rejection");
+        assert_eq!(conflict_res["start"]["status"], "conflict");
+        assert_eq!(conflict_res["start"]["existing"]["id"], "s-normal-issue");
+        assert_eq!(conflict_res["start"]["existing"]["role"], "agent");
+        assert!(seq_conflict > 0);
+
+        let (join_res, seq_join) = db
+            .accept_triage_inbox_item(
+                "triage:p-triage:89",
+                &json!({ "conflict": { "action": "join", "sessionId": "s-normal-issue" } }),
+            )
+            .expect("normal triage join must succeed after legacy rejection");
+        assert_eq!(join_res["start"]["status"], "joined");
+        assert_eq!(join_res["start"]["session"]["id"], "s-normal-issue");
+        assert_eq!(join_res["start"]["session"]["role"], "agent");
+        assert!(seq_join > seq_conflict);
+
+        let (report_ok, seq_report) = db
+            .report_triage_ready("p-triage", 89, "Normal issue", &json!({ "summary": "dup" }))
+            .expect("normal report_triage_ready must succeed after legacy rejection");
+        assert_eq!(report_ok["status"], "already_running");
+        assert_eq!(report_ok["existing"]["id"], "s-normal-issue");
+        assert_eq!(report_ok["existing"]["role"], "agent");
+        assert!(seq_report > seq_join);
     }
 }
