@@ -30,10 +30,12 @@ import { Markdown } from "@/components/thread/markdown";
 import { WorkingCard, WorkingRoom, type WorkingRoomItem } from "@/components/thread/working-card";
 import { DsContextMenu } from "@/components/ui/context-menu";
 import {
+  ActionSheetDialog,
   applyAtMention,
   BotCallCardList,
   type BotMentionCandidate,
   BotMentionPopup,
+  Button,
   DecisionRecommendationBadge,
   DecisionRoomCardEvidence,
   extractAtMentionQuery,
@@ -1051,6 +1053,7 @@ export function BotWorkspace({
   const runPromptRef = useRef<HTMLTextAreaElement>(null);
   const roomPromptRef = useRef<HTMLTextAreaElement>(null);
   const roomFileInputRef = useRef<HTMLInputElement>(null);
+  const roomReplyTriggerRef = useRef<HTMLButtonElement>(null);
   const botRunsListRef = useRef<HTMLDivElement>(null);
   const botScrollStickRef = useRef(true);
   const selectionRafRef = useRef<number | null>(null);
@@ -1688,7 +1691,6 @@ export function BotWorkspace({
       [roomId]: nextTarget,
     }));
     setRoomReplyMenuOpen(false);
-    roomPromptRef.current?.focus();
   };
 
   const handleAttachRoomFiles = async (roomId: string, files: File[]) => {
@@ -3575,26 +3577,38 @@ export function BotWorkspace({
                           testId="bot-chat-streaming-card"
                         />
                       </li>
-                    ) : runBusy || liveBotProgress ? (
+                    ) : liveBotProgress ? (
                       <li
-                        key={`working-${activeBot.botId}-${liveBotProgress?.messageId ?? "busy"}`}
-                        data-testid={liveBotProgress ? "bot-chat-progress" : "bot-chat-working"}
-                        data-progress-phase={liveBotProgress?.phase ?? "thinking"}
+                        key={`working-${activeBot.botId}-${liveBotProgress.messageId ?? "busy"}`}
+                        data-testid="bot-chat-progress"
+                        data-progress-phase={liveBotProgress.phase ?? "thinking"}
                         className="flex flex-col"
                       >
                         <WorkingCard
                           bot={{ id: activeBot.botId, name: activeBot.name }}
                           stage={
-                            liveBotProgress?.phase === "pass2" || liveBotProgress?.hasOutput
+                            liveBotProgress.phase === "pass2" || liveBotProgress.hasOutput
                               ? "writing"
                               : "thinking"
                           }
-                          startedAt={
-                            liveBotProgress?.startedAt ?? runBusyStartedAt ?? roomStartedAt
-                          }
-                          lastActivityAt={liveBotProgress?.updatedAt}
-                          liveText={liveBotProgress?.label}
-                          statusText={liveBotProgress?.label}
+                          startedAt={liveBotProgress.startedAt ?? runBusyStartedAt ?? roomStartedAt}
+                          lastActivityAt={liveBotProgress.updatedAt}
+                          liveText={liveBotProgress.label}
+                          statusText={liveBotProgress.label}
+                          testId="bot-chat-working-card"
+                        />
+                      </li>
+                    ) : runBusy ? (
+                      <li
+                        key={`working-${activeBot.botId}-busy`}
+                        data-testid="bot-chat-working"
+                        data-progress-phase="thinking"
+                        className="flex flex-col"
+                      >
+                        <WorkingCard
+                          bot={{ id: activeBot.botId, name: activeBot.name }}
+                          stage="thinking"
+                          startedAt={runBusyStartedAt ?? roomStartedAt}
                           testId="bot-chat-working-card"
                         />
                       </li>
@@ -4644,59 +4658,103 @@ export function BotWorkspace({
                         ) : null}
                         <div className="relative min-w-24 flex-1">
                           <button
+                            ref={roomReplyTriggerRef}
                             type="button"
                             data-testid="room-reply-target-pill"
-                            aria-haspopup="menu"
-                            aria-expanded={roomReplyMenuOpen}
+                            aria-haspopup="dialog"
+                            aria-expanded={roomReplyMenuOpen && !draftLocked}
                             disabled={draftLocked}
                             onClick={() => setRoomReplyMenuOpen((open) => !open)}
-                            className="flex max-w-full min-w-0 items-center gap-1 rounded-2xl border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--s3,var(--accent))] disabled:opacity-45"
+                            className="flex max-w-full min-w-0 items-center gap-[var(--s1u)] rounded-2xl border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-[var(--s2_5u)] py-[var(--s1u)] text-[var(--t-3xs)] font-medium text-foreground transition-colors hover:bg-[var(--s3,var(--accent))] disabled:opacity-45"
                           >
-                            <span className="min-w-0 text-left break-all">
-                              {replyTargetLabel}
-                            </span>
+                            <span className="min-w-0 text-left break-all">{replyTargetLabel}</span>
                             <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
                           </button>
-                          {roomReplyMenuOpen && !draftLocked ? (
-                            <div
-                              role="menu"
-                              data-testid="room-reply-target-menu"
-                              className="absolute bottom-full left-0 z-30 mb-1.5 w-max min-w-[min(180px,100%)] max-w-[min(18rem,calc(100cqw-3.25rem))] rounded-[11px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-1 shadow-[var(--lift-2)] @sm:max-w-[min(18rem,calc(50cqw-3.75rem))]"
+                          <ActionSheetDialog
+                            open={roomReplyMenuOpen && !draftLocked}
+                            onOpenChange={setRoomReplyMenuOpen}
+                            returnFocusTo={roomReplyTriggerRef}
+                            testId="room-reply-target-menu"
+                            title="답장할 봇 선택"
+                            description="그룹 멤버 모두가 대화를 봅니다. 선택한 봇에게 답장을 요청합니다."
+                            footer={
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                data-testid="room-reply-cancel-btn"
+                                onClick={() => setRoomReplyMenuOpen(false)}
+                              >
+                                취소
+                              </Button>
+                            }
+                          >
+                            <fieldset
+                              aria-label="답장할 봇 선택"
+                              className="m-0 flex flex-col gap-[var(--s2u)] border-0 p-0"
+                              onKeyDown={(event) => {
+                                if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+                                const buttons = Array.from(
+                                  event.currentTarget.querySelectorAll<HTMLButtonElement>(
+                                    'button[data-reply-option="true"]',
+                                  ),
+                                );
+                                if (buttons.length === 0) return;
+                                const currentIdx = buttons.indexOf(
+                                  document.activeElement as HTMLButtonElement,
+                                );
+                                event.preventDefault();
+                                const nextIdx =
+                                  event.key === "ArrowDown"
+                                    ? (currentIdx + 1) % buttons.length
+                                    : (currentIdx - 1 + buttons.length) % buttons.length;
+                                buttons[nextIdx]?.focus();
+                              }}
                             >
                               <button
                                 type="button"
-                                role="menuitemradio"
-                                aria-checked={!staleTarget && activeRoomReplyTarget === null}
+                                data-reply-option="true"
+                                aria-pressed={!staleTarget && activeRoomReplyTarget === null}
                                 data-testid="room-reply-option-auto"
                                 onClick={() => handleRoomReplyTargetChange(draftKey, null)}
-                                className={`flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
+                                className={`flex min-h-11 w-full items-center justify-between rounded-[var(--r-lg)] border px-[var(--s3u)] py-[var(--s2u)] text-left text-xs transition-colors ${
                                   !staleTarget && activeRoomReplyTarget === null
-                                    ? "bg-[var(--s3,var(--accent))] font-semibold text-foreground"
-                                    : "text-foreground/90 hover:bg-[var(--s2,var(--secondary))]"
+                                    ? "border-[var(--ring,var(--border))] bg-[var(--s3,var(--accent))] font-semibold text-foreground"
+                                    : "border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-foreground/90 hover:bg-[var(--s3,var(--accent))]"
                                 }`}
                               >
                                 <span>자동 (기본)</span>
+                                {!staleTarget && activeRoomReplyTarget === null ? (
+                                  <span className="text-[var(--t-3xs)] text-muted-foreground">
+                                    선택됨
+                                  </span>
+                                ) : null}
                               </button>
                               <button
                                 type="button"
-                                role="menuitemradio"
-                                aria-checked={activeRoomReplyTarget?.mode === "all"}
+                                data-reply-option="true"
+                                aria-pressed={activeRoomReplyTarget?.mode === "all"}
                                 data-testid="room-reply-option-all"
                                 onClick={() =>
                                   handleRoomReplyTargetChange(draftKey, { mode: "all" })
                                 }
-                                className={`flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
+                                className={`flex min-h-11 w-full items-center justify-between rounded-[var(--r-lg)] border px-[var(--s3u)] py-[var(--s2u)] text-left text-xs transition-colors ${
                                   activeRoomReplyTarget?.mode === "all"
-                                    ? "bg-[var(--s3,var(--accent))] font-semibold text-foreground"
-                                    : "text-foreground/90 hover:bg-[var(--s2,var(--secondary))]"
+                                    ? "border-[var(--ring,var(--border))] bg-[var(--s3,var(--accent))] font-semibold text-foreground"
+                                    : "border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-foreground/90 hover:bg-[var(--s3,var(--accent))]"
                                 }`}
                               >
                                 <span>모든 봇</span>
+                                {activeRoomReplyTarget?.mode === "all" ? (
+                                  <span className="text-[var(--t-3xs)] text-muted-foreground">
+                                    선택됨
+                                  </span>
+                                ) : null}
                               </button>
                               {activeRoomMembers.length > 0 ? (
                                 <div
                                   data-testid="room-reply-target-members"
-                                  className="mt-1 max-h-64 overflow-y-auto border-t border-[var(--line-2,var(--border))] pt-1"
+                                  className="mt-[var(--s1u)] flex max-h-64 flex-col gap-[var(--s2u)] overflow-y-auto border-t border-[var(--line-2,var(--border))] pt-[var(--s3u)]"
                                 >
                                   {activeRoomMembers.map((member) => {
                                     const isSelected =
@@ -4706,8 +4764,8 @@ export function BotWorkspace({
                                       <button
                                         key={member.botId}
                                         type="button"
-                                        role="menuitemradio"
-                                        aria-checked={isSelected}
+                                        data-reply-option="true"
+                                        aria-pressed={isSelected}
                                         data-testid={`room-reply-option-bot-${member.botId}`}
                                         onClick={() =>
                                           handleRoomReplyTargetChange(draftKey, {
@@ -4715,20 +4773,25 @@ export function BotWorkspace({
                                             botId: member.botId,
                                           })
                                         }
-                                        className={`flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
+                                        className={`flex min-h-11 w-full items-center justify-between rounded-[var(--r-lg)] border px-[var(--s3u)] py-[var(--s2u)] text-left text-xs transition-colors ${
                                           isSelected
-                                            ? "bg-[var(--s3,var(--accent))] font-semibold text-foreground"
-                                            : "text-foreground/90 hover:bg-[var(--s2,var(--secondary))]"
+                                            ? "border-[var(--ring,var(--border))] bg-[var(--s3,var(--accent))] font-semibold text-foreground"
+                                            : "border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-foreground/90 hover:bg-[var(--s3,var(--accent))]"
                                         }`}
                                       >
                                         <span className="min-w-0 wrap-anywhere">{member.name}</span>
+                                        {isSelected ? (
+                                          <span className="shrink-0 text-[var(--t-3xs)] text-muted-foreground">
+                                            선택됨
+                                          </span>
+                                        ) : null}
                                       </button>
                                     );
                                   })}
                                 </div>
                               ) : null}
-                            </div>
-                          ) : null}
+                            </fieldset>
+                          </ActionSheetDialog>
                         </div>
                         {!pendingRetry &&
                         responding &&

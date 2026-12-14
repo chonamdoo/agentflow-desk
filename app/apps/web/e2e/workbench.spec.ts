@@ -53,6 +53,58 @@ test.afterAll(async () => {
   await new Promise<void>((resolve) => site.close(() => resolve()));
 });
 
+test("the Files panel finds names and opened text, and attaches once without sending", async ({
+  page,
+}) => {
+  await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+  const project = await projectId(page);
+  const started = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
+    projectId: project,
+    role: "agent",
+    provider: "claude",
+    purpose: "Files panel draft",
+    workKey: `task:e2e-files-${Date.now()}`,
+  });
+  expect(started.status).toBe("started");
+  const id = started.sessionId;
+  try {
+    await page.goto(`${new URL(env("CODEDEN_E2E_URL")).origin}/sessions/${id}`);
+    await expect(page.getByText("No messages yet")).toBeVisible();
+    const sends: string[] = [];
+    page.on("request", (request) => {
+      if (request.method() !== "POST") return;
+      const path = new URL(request.url()).pathname;
+      if (/^\/api\/sessions(?:\/[^/]+\/messages)?$/.test(path)) sends.push(path);
+    });
+    const draft = page.getByLabel(/^(Message|메시지)$/);
+    await expect(draft).toBeEditable();
+    await draft.fill("Use the attached manifest");
+    await page.keyboard.press("Alt+2");
+    const search = page.getByRole("textbox", { name: "파일 찾기" });
+    await expect(search).toBeVisible();
+    await search.fill("package.json");
+    const tree = page.getByTestId("files-tree");
+    await expect(tree.getByText("README.md", { exact: true })).toHaveCount(0);
+    await tree.getByText("package.json", { exact: true }).click();
+    const attach = page.getByRole("button", { name: "package.json 첨부" });
+    await expect(attach).toBeVisible();
+    await search.fill("demo-repo");
+    await expect(page.getByText("열린 파일 내용 · 1줄 일치")).toBeVisible();
+    await attach.click();
+    const remove = page.getByRole("button", { name: "Remove package.json" });
+    await expect(remove).toBeVisible();
+    await attach.click();
+    await expect(page.getByText("같은 파일이 이미 첨부되어 있습니다.")).toBeVisible();
+    await expect(remove).toHaveCount(1);
+    await expect(draft).toHaveValue("Use the attached manifest");
+    await remove.click();
+    await expect(remove).toHaveCount(0);
+    expect(sends).toEqual([]);
+  } finally {
+    await api(page, "POST", `/sessions/${id}/stop`);
+  }
+});
+
 test("the browser panel streams a page the session's browser opened", async ({ page }) => {
   await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
   const project = await projectId(page);

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod comments;
+pub mod common_tokens;
 pub mod dead_write;
 pub mod design_values;
 pub mod diff;

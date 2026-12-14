@@ -34,6 +34,7 @@ pub mod host_adopt;
 pub mod host_cli;
 pub mod http1;
 pub mod lock;
+pub mod lsp_manager;
 pub mod mcp_contract;
 pub mod mcp_marketplace_runtime;
 pub mod mcp_schema_compat;

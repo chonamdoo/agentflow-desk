@@ -136,6 +136,7 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
     await expect(page).toHaveURL(new RegExp(`/bots/${botId}`));
     const returnedProgress = page.getByTestId("bot-chat-progress");
     await expect(returnedProgress).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("bot-chat-working")).toHaveCount(0);
     await expect(returnedProgress).toHaveAttribute("data-progress-phase", /.+/);
     await expect(returnedProgress).toContainText(/응답 생성|진행 중|작업 폴더/);
     await expect(returnedProgress).toContainText(/\d+(초|s)|\d+:\d+/);
@@ -148,6 +149,7 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
       timeout: 20_000,
     });
     await expect(page.getByTestId("bot-chat-progress")).toBeHidden();
+    await expect(page.getByTestId("bot-chat-working")).toBeHidden();
 
     const firstAssistant = page
       .locator('[data-testid^="bot-chat-msg-"][data-message-role="assistant"]')
