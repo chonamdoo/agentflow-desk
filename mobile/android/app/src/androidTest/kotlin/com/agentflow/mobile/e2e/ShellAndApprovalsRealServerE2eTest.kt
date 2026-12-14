@@ -26,10 +26,11 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
-import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.espresso.Espresso
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import com.agentflow.mobile.MainActivity
 import java.net.HttpURLConnection
 import java.net.URL
@@ -52,205 +53,229 @@ class ShellAndApprovalsRealServerE2eTest {
         require(ctrlUrl.isNotEmpty()) { "Missing instrumentation argument 'afdesk_proxy_ctrl_url'" }
 
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
+        val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        }
 
         postControl(ctrlUrl, "/__test_ctrl/restore")
         postControl(ctrlUrl, "/__test_ctrl/theme?mode=dark")
         try {
-            ActivityScenario.launch<MainActivity>(launchIntent).use {
-                logSafeScreen("after_launch")
-                completeInitialPairing()
-                logSafeScreen("after_pairing_home")
+            context.startActivity(launchIntent)
+            logSafeScreen("after_launch")
+            completeInitialPairing()
+            logSafeScreen("after_pairing_home")
 
-                assertTrue(
-                    "All 4 bottom tabs must appear after pairing",
-                    waitForNode("홈", 20_000L) &&
-                        waitForNode("확인", 20_000L) &&
-                        waitForNode("프로젝트", 20_000L) &&
-                        waitForNode("봇", 20_000L),
-                )
-                composeRule.onAllNodesWithText("홈").onFirst().assertIsSelected()
-                Thread.sleep(600L)
-                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-home")
+            assertTrue(
+                "All 4 bottom tabs must appear after pairing",
+                waitForNode("홈", 20_000L) &&
+                    waitForNode("확인", 20_000L) &&
+                    waitForNode("프로젝트", 20_000L) &&
+                    waitForNode("봇", 20_000L),
+            )
+            assertTrue(
+                "Home screen must show live connected status ('연결됨') before capture",
+                waitForCondition(20_000L) {
+                    hasAnyNodeWithText("연결됨") &&
+                        !hasAnyNodeWithText("재연결 필요") &&
+                        !hasAnyNodeWithText("기기 다시 연결")
+                },
+            )
+            composeRule.onAllNodesWithText("홈").onFirst().assertIsSelected()
+            Thread.sleep(600L)
+            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-home")
 
-                composeRule.onAllNodesWithText("확인").onFirst().performClick()
-                composeRule.waitForIdle()
-                assertTrue(
-                    "Authoritative empty approvals must render '확인 0' and '확인할 항목이 없습니다'",
-                    waitForCondition(20_000L) {
-                        hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
-                    },
-                )
-                assertTrue(
-                    "Unified top bar must exist on 확인 tab",
-                    composeRule.onAllNodesWithTag("agentflow-top-bar").fetchSemanticsNodes().isNotEmpty(),
-                )
-                Thread.sleep(500L)
-                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-confirm-empty")
+            composeRule.onAllNodesWithText("확인").onFirst().performClick()
+            composeRule.waitForIdle()
+            assertTrue(
+                "Authoritative empty approvals must render '확인 0' and '확인할 항목이 없습니다'",
+                waitForCondition(20_000L) {
+                    hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
+                },
+            )
+            assertTrue(
+                "Unified top bar must exist on 확인 tab",
+                composeRule.onAllNodesWithTag("agentflow-top-bar").fetchSemanticsNodes().isNotEmpty(),
+            )
+            Thread.sleep(500L)
+            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-confirm-empty")
 
-                composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
-                composeRule.waitForIdle()
-                assertTrue("프로젝트 tab must load top bar", waitForCondition(15_000L) { hasAnyNodeWithText("프로젝트") })
-                Thread.sleep(500L)
-                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-projects")
+            composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
+            composeRule.waitForIdle()
+            assertTrue("프로젝트 tab must load top bar", waitForCondition(15_000L) { hasAnyNodeWithText("프로젝트") })
+            Thread.sleep(500L)
+            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-projects")
 
-                composeRule.onAllNodesWithText("봇").onFirst().performClick()
-                composeRule.waitForIdle()
-                assertTrue("봇 tab must load top bar", waitForCondition(15_000L) { hasAnyNodeWithText("봇") })
-                Thread.sleep(500L)
-                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-bots")
+            composeRule.onAllNodesWithText("봇").onFirst().performClick()
+            composeRule.waitForIdle()
+            assertTrue("봇 tab must load top bar", waitForCondition(15_000L) { hasAnyNodeWithText("봇") })
+            Thread.sleep(500L)
+            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-bots")
 
-                postControl(ctrlUrl, "/__test_ctrl/error500")
-                composeRule.onAllNodesWithText("확인").onFirst().performClick()
-                composeRule.waitForIdle()
-                assertTrue(
-                    "HTTP 500 on /api/bots/approvals must render error card and NEVER collapse to empty",
-                    waitForCondition(25_000L) {
-                        hasAnyNodeWithText("승인 요청을 불러오지 못했습니다") && hasAnyNodeWithText("다시 시도")
-                    },
-                )
-                composeRule.onAllNodesWithText("확인 0").assertCountEquals(0)
-                composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
-                assertNoRawErrorLeaks()
-                Thread.sleep(400L)
-                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-confirm-error500")
+            postControl(ctrlUrl, "/__test_ctrl/error500")
+            composeRule.onAllNodesWithText("확인").onFirst().performClick()
+            composeRule.waitForIdle()
+            assertTrue(
+                "HTTP 500 on /api/bots/approvals must render error card and NEVER collapse to empty",
+                waitForCondition(25_000L) {
+                    hasAnyNodeWithText("승인 요청을 불러오지 못했습니다") && hasAnyNodeWithText("다시 시도")
+                },
+            )
+            composeRule.onAllNodesWithText("확인 0").assertCountEquals(0)
+            composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
+            assertNoRawErrorLeaks()
+            Thread.sleep(400L)
+            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-confirm-error500")
 
-                postControl(ctrlUrl, "/__test_ctrl/restore")
-                scrollToAndClick("다시 시도")
-                assertTrue(
-                    "Retry after 500 must recover to authoritative empty list",
-                    waitForCondition(25_000L) {
-                        hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
-                    },
-                )
+            postControl(ctrlUrl, "/__test_ctrl/restore")
+            scrollToAndClick("다시 시도")
+            assertTrue(
+                "Retry after 500 must recover to authoritative empty list",
+                waitForCondition(25_000L) {
+                    hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
+                },
+            )
 
-                postControl(ctrlUrl, "/__test_ctrl/cut")
-                composeRule.onAllNodesWithText("홈").onFirst().performClick()
-                composeRule.waitForIdle()
-                composeRule.onAllNodesWithText("확인").onFirst().performClick()
-                composeRule.waitForIdle()
-                assertTrue(
-                    "Network outage must show localized error with retry and NEVER collapse to empty",
-                    waitForCondition(25_000L) {
-                        hasAnyNodeWithText("최신 상태를 받지 못했습니다") &&
-                            hasSubstringNode("호스트에 연결할 수 없습니다") &&
-                            hasAnyNodeWithText("다시 시도")
-                    },
-                )
-                composeRule.onAllNodesWithText("확인 0").assertCountEquals(0)
-                composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
-                assertNoRawErrorLeaks()
-                Thread.sleep(400L)
-                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-confirm-offline")
+            postControl(ctrlUrl, "/__test_ctrl/cut")
+            composeRule.onAllNodesWithText("홈").onFirst().performClick()
+            composeRule.waitForIdle()
+            composeRule.onAllNodesWithText("확인").onFirst().performClick()
+            composeRule.waitForIdle()
+            assertTrue(
+                "Network outage must show localized error with retry and NEVER collapse to empty",
+                waitForCondition(25_000L) {
+                    hasAnyNodeWithText("최신 상태를 받지 못했습니다") &&
+                        hasSubstringNode("호스트에 연결할 수 없습니다") &&
+                        hasAnyNodeWithText("다시 시도")
+                },
+            )
+            composeRule.onAllNodesWithText("확인 0").assertCountEquals(0)
+            composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
+            assertNoRawErrorLeaks()
+            Thread.sleep(400L)
+            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-confirm-offline")
 
-                postControl(ctrlUrl, "/__test_ctrl/restore")
-                scrollToAndClick("다시 시도")
-                assertTrue(
-                    "Retry after outage must recover cleanly",
-                    waitForCondition(25_000L) {
-                        hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
-                    },
-                )
+            postControl(ctrlUrl, "/__test_ctrl/restore")
+            scrollToAndClick("다시 시도")
+            assertTrue(
+                "Retry after outage must recover cleanly",
+                waitForCondition(25_000L) {
+                    hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
+                },
+            )
 
-                postControl(ctrlUrl, "/__test_ctrl/create_approvals")
-                composeRule.onAllNodesWithText("홈").onFirst().performClick()
-                composeRule.waitForIdle()
-                composeRule.onAllNodesWithText("확인").onFirst().performClick()
-                composeRule.waitForIdle()
-                assertTrue(
-                    "Real pending approvals must appear with count 2",
-                    waitForCondition(25_000L) {
-                        hasAnyNodeWithText("확인 2") && hasSubstringNode("docs.reject")
-                    },
-                )
-                Thread.sleep(500L)
-                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-confirm-pending2")
+            postControl(ctrlUrl, "/__test_ctrl/create_approvals")
+            composeRule.onAllNodesWithText("홈").onFirst().performClick()
+            composeRule.waitForIdle()
+            composeRule.onAllNodesWithText("확인").onFirst().performClick()
+            composeRule.waitForIdle()
+            assertTrue(
+                "Real pending approvals must appear with count 2",
+                waitForCondition(25_000L) {
+                    hasAnyNodeWithText("확인 2") && hasSubstringNode("docs.reject")
+                },
+            )
+            Thread.sleep(500L)
+            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-confirm-pending2")
 
-                scrollToAndClickSubstring("docs.reject")
-                assertTrue(
-                    "Approval detail must display confirm title and reject button",
-                    waitForCondition(15_000L) {
-                        hasAnyNodeWithText("확인 요청") && hasAnyNodeWithText("거절")
-                    },
-                )
-                Thread.sleep(400L)
-                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-approval-detail")
+            scrollToAndClickSubstring("docs.reject")
+            assertTrue(
+                "Approval detail must display confirm title and reject button",
+                waitForCondition(15_000L) {
+                    hasAnyNodeWithText("확인 요청") && hasAnyNodeWithText("거절")
+                },
+            )
+            Thread.sleep(400L)
+            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-approval-detail")
 
-                scrollToAndClick("거절")
-                assertTrue(
-                    "Reject reason input and submit button must appear",
-                    waitForCondition(10_000L) { hasAnyNodeWithText("거절 보내기") },
-                )
-                composeRule.onAllNodes(hasSetTextAction()).onFirst().performTextInput("CI 검증 후 재시도 필요")
-                composeRule.waitForIdle()
-                scrollToAndClick("거절 보내기")
-                assertTrue(
-                    "Rejected approval must leave pending state",
-                    waitForCondition(25_000L) {
-                        hasAnyNodeWithText("이 확인 요청은 더 이상 대기 중이 아닙니다") || hasSubstringNode("거절")
-                    },
-                )
-                Espresso.pressBack()
-                composeRule.waitForIdle()
-                assertTrue(
-                    "After rejecting 1 of 2 approvals, count must drop to 확인 1",
-                    waitForCondition(25_000L) {
-                        hasAnyNodeWithText("확인 1") && hasSubstringNode("docs.approve")
-                    },
-                )
+            scrollToAndClick("거절")
+            assertTrue(
+                "Reject reason input and submit button must appear",
+                waitForCondition(10_000L) { hasAnyNodeWithText("거절 보내기") },
+            )
+            composeRule.onAllNodes(hasSetTextAction()).onFirst().performTextInput("CI 검증 후 재시도 필요")
+            composeRule.waitForIdle()
+            scrollToAndClick("거절 보내기")
+            assertTrue(
+                "Rejected approval must leave pending state",
+                waitForCondition(25_000L) {
+                    hasAnyNodeWithText("이 확인 요청은 더 이상 대기 중이 아닙니다") || hasSubstringNode("거절")
+                },
+            )
+            Espresso.pressBack()
+            composeRule.waitForIdle()
+            assertTrue(
+                "After rejecting 1 of 2 approvals, count must drop to 확인 1",
+                waitForCondition(25_000L) {
+                    hasAnyNodeWithText("확인 1") && hasSubstringNode("docs.approve")
+                },
+            )
 
-                scrollToAndClickSubstring("docs.approve")
-                assertTrue(
-                    "Second approval detail must display 승인 button",
-                    waitForCondition(15_000L) { hasAnyNodeWithText("승인") },
-                )
-                scrollToAndClick("승인")
-                assertTrue(
-                    "Approved card must settle from authoritative snapshot",
-                    waitForCondition(25_000L) {
-                        hasAnyNodeWithText("이 확인 요청은 더 이상 대기 중이 아닙니다")
-                    },
-                )
-                Espresso.pressBack()
-                composeRule.waitForIdle()
-                assertTrue(
-                    "After resolving both approvals, count must return to 확인 0 and empty state",
-                    waitForCondition(25_000L) {
-                        hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
-                    },
-                )
+            scrollToAndClickSubstring("docs.approve")
+            assertTrue(
+                "Second approval detail must display 승인 button",
+                waitForCondition(15_000L) { hasAnyNodeWithText("승인") },
+            )
+            scrollToAndClick("승인")
+            assertTrue(
+                "Approved card must settle from authoritative snapshot",
+                waitForCondition(25_000L) {
+                    hasAnyNodeWithText("이 확인 요청은 더 이상 대기 중이 아닙니다")
+                },
+            )
+            Espresso.pressBack()
+            composeRule.waitForIdle()
+            assertTrue(
+                "After resolving both approvals, count must return to 확인 0 and empty state",
+                waitForCondition(25_000L) {
+                    hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
+                },
+            )
 
-                postControl(ctrlUrl, "/__test_ctrl/theme?mode=light")
-                assertTrue("Bottom tabs must remain ready after light theme switch", waitForNode("홈", 20_000L))
-                Thread.sleep(600L)
-                composeRule.waitForIdle()
+            postControl(ctrlUrl, "/__test_ctrl/theme?mode=light")
+            assertTrue("Bottom tabs must remain ready after light theme switch", waitForNode("홈", 20_000L))
+            Thread.sleep(600L)
+            composeRule.waitForIdle()
 
-                composeRule.onAllNodesWithText("홈").onFirst().performClick()
-                composeRule.waitForIdle()
-                Thread.sleep(600L)
-                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-home")
+            composeRule.onAllNodesWithText("홈").onFirst().performClick()
+            composeRule.waitForIdle()
+            assertTrue(
+                "Light Home screen must show live connected status ('연결됨') before capture",
+                waitForCondition(20_000L) {
+                    hasAnyNodeWithText("연결됨") &&
+                        !hasAnyNodeWithText("재연결 필요") &&
+                        !hasAnyNodeWithText("기기 다시 연결")
+                },
+            )
+            Thread.sleep(600L)
+            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-home")
 
-                composeRule.onAllNodesWithText("확인").onFirst().performClick()
-                composeRule.waitForIdle()
-                assertTrue(
-                    "Light theme 확인 tab must preserve empty state",
-                    waitForCondition(15_000L) { hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다") },
-                )
-                Thread.sleep(500L)
-                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-confirm-empty")
+            composeRule.onAllNodesWithText("확인").onFirst().performClick()
+            composeRule.waitForIdle()
+            assertTrue(
+                "Light theme 확인 tab must preserve empty state",
+                waitForCondition(15_000L) { hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다") },
+            )
+            Thread.sleep(500L)
+            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-confirm-empty")
 
-                composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
-                composeRule.waitForIdle()
-                Thread.sleep(500L)
-                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-projects")
+            composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
+            composeRule.waitForIdle()
+            Thread.sleep(500L)
+            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-projects")
 
-                composeRule.onAllNodesWithText("봇").onFirst().performClick()
-                composeRule.waitForIdle()
-                Thread.sleep(500L)
-                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-bots")
-            }
+            composeRule.onAllNodesWithText("봇").onFirst().performClick()
+            composeRule.waitForIdle()
+            Thread.sleep(500L)
+            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-bots")
         } finally {
             runCatching { postControl(ctrlUrl, "/__test_ctrl/restore") }
+            runCatching {
+                InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                    ActivityLifecycleMonitorRegistry.getInstance()
+                        .getActivitiesInStage(Stage.RESUMED)
+                        .forEach { it.finish() }
+                }
+            }
         }
     }
 
