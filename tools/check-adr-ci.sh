@@ -168,6 +168,8 @@ SERVER_TEST_TARGETS=(
   "session_role_policy_e2e"
   "provider_contract_n02_e2e"
   "c48_project_agents_hooks_compaction_e2e"
+  "lsp_manager_ls1_e2e"
+  "incidents_c36_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(
