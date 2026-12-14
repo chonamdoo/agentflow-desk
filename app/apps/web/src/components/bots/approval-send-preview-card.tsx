@@ -25,7 +25,7 @@ export function ApprovalSendPreviewCard({ preview, cardId }: ApprovalSendPreview
       className="authority rounded-[12px] bg-[var(--s2,var(--secondary))] p-3 text-xs"
       style={{
         boxShadow:
-          "inset 0 1px 0 var(--hl, oklch(1 0 0 / 7%)), inset 0 0 0 1px color-mix(in oklch, var(--fg, var(--foreground)) 20%, transparent)",
+          "inset 0 1px 0 var(--hl), inset 0 0 0 1px color-mix(in oklch, var(--fg) 20%, transparent)",
       }}
     >
       <p className="mb-2 flex items-center gap-1.5 text-[10px] leading-[13px] font-bold tracking-[0.1em] text-foreground/85 uppercase">

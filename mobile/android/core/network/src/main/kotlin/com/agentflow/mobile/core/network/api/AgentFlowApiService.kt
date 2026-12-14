@@ -97,10 +97,14 @@ import com.agentflow.mobile.core.network.dto.HillClimbRunsResponseDto
 import com.agentflow.mobile.core.network.dto.OncallReproPlanEnvelopeDto
 import com.agentflow.mobile.core.network.dto.OncallReproRunsResponseDto
 import com.agentflow.mobile.core.network.dto.ProviderAccountsResponseDto
+import com.agentflow.mobile.core.network.dto.ProviderCliUpdateStatusDto
 import com.agentflow.mobile.core.network.dto.QaNodesResponseDto
 import com.agentflow.mobile.core.network.dto.QaRequestDto
 import com.agentflow.mobile.core.network.dto.QaRequestsResponseDto
 import com.agentflow.mobile.core.network.dto.ResolveInboxRequestDto
+import com.agentflow.mobile.core.network.dto.ServerUpdateInstallRequestDto
+import com.agentflow.mobile.core.network.dto.ServerUpdateStatusDto
+import com.agentflow.mobile.core.network.dto.SetupStatusResponseDto
 import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.dto.TicketDispatchResponseDto
@@ -621,4 +625,40 @@ interface AgentFlowApiService {
 
     @GET("/api/provider-accounts")
     suspend fun getProviderAccounts(): Response<ProviderAccountsResponseDto>
+
+    @GET("/api/updates")
+    suspend fun getServerUpdates(
+        @Query("refresh") refresh: Int? = null,
+    ): Response<ServerUpdateStatusDto>
+
+    @POST("/api/updates/install")
+    suspend fun installServerUpdate(
+        @Body request: ServerUpdateInstallRequestDto = ServerUpdateInstallRequestDto(),
+    ): Response<ServerUpdateStatusDto>
+
+    @POST("/api/updates/restart")
+    suspend fun restartServerUpdate(
+        @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<ServerUpdateStatusDto>
+
+    @POST("/api/updates/rollback")
+    suspend fun rollbackServerUpdate(
+        @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<ServerUpdateStatusDto>
+
+    @GET("/api/setup/status")
+    suspend fun getSetupStatus(
+        @Query("refresh") refresh: Int? = null,
+    ): Response<SetupStatusResponseDto>
+
+    @GET("/api/providers/{providerId}/update")
+    suspend fun getProviderCliUpdate(
+        @Path("providerId") providerId: String,
+    ): Response<ProviderCliUpdateStatusDto>
+
+    @POST("/api/providers/{providerId}/update")
+    suspend fun triggerProviderCliUpdate(
+        @Path("providerId") providerId: String,
+        @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<ProviderCliUpdateStatusDto>
 }

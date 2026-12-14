@@ -8,6 +8,7 @@ import {
   AfStartReceipt,
   type AfState,
   ArchivedSessionsPage,
+  BotResultChecklistResponse,
   CloneProjectResponse,
   CompactSessionResponse,
   CreateProjectResponse,
@@ -27,8 +28,11 @@ import {
   HostResumeResponse,
   HostStatusResponse,
   InboxItem,
+  PatchBotResultChecklistItemRequest,
   Project,
   ProjectChecksResponse,
+  ProjectMaterialPreviewResponse,
+  ProjectMaterialsListResponse,
   PromoteSessionResponse,
   ProviderCliUpdateStatus,
   ProviderCliUpdateTriggerResponse,
@@ -217,8 +221,12 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     },
     getToolOutput: (id, itemId) =>
       get(`/sessions/${enc(id)}/items/${enc(itemId)}/output`, (v) => ToolOutputResponse.parse(v)),
-    async sendMessage(id, input, mode) {
-      const body: SendMessageRequestInit = { input, whenBusy: whenBusy[mode] };
+    async sendMessage(id, input, mode, opts) {
+      const body: SendMessageRequestInit = {
+        input,
+        whenBusy: whenBusy[mode],
+        ...(opts?.materialRef ? { materialRef: opts.materialRef } : {}),
+      };
       await post(`/sessions/${enc(id)}/messages`, body);
     },
     async interrupt(id) {
@@ -269,6 +277,38 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
           StarterIssueRevalidationResponse.parse(v),
         );
       },
+    },
+    projectMaterials: {
+      list: (projectId, opts = {}) => {
+        const params = new URLSearchParams();
+        if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+        if (opts.q !== undefined && opts.q.trim().length > 0) params.set("q", opts.q.trim());
+        const qs = params.size ? `?${params}` : "";
+        return get(`/projects/${enc(projectId)}/materials${qs}`, (v) =>
+          ProjectMaterialsListResponse.parse(v),
+        );
+      },
+      preview: (projectId, materialId, opts = {}) => {
+        const params = new URLSearchParams();
+        if (opts.forSend !== undefined) params.set("forSend", opts.forSend ? "true" : "false");
+        const qs = params.size ? `?${params}` : "";
+        return get(`/projects/${enc(projectId)}/materials/${enc(materialId)}${qs}`, (v) =>
+          ProjectMaterialPreviewResponse.parse(v),
+        );
+      },
+    },
+    botResultChecklists: {
+      get: (botId, blockId) =>
+        get(`/bots/${enc(botId)}/result-checklists/${enc(blockId)}`, (v) =>
+          BotResultChecklistResponse.parse(v),
+        ),
+      patchItem: (botId, blockId, itemId, body) =>
+        call(
+          "PATCH",
+          `/bots/${enc(botId)}/result-checklists/${enc(blockId)}/items/${enc(itemId)}`,
+          PatchBotResultChecklistItemRequest.parse(body),
+          (v) => BotResultChecklistResponse.parse(v),
+        ),
     },
     async stopSession(id) {
       const response = await http.raw("POST", `/sessions/${enc(id)}/stop`);
@@ -546,10 +586,17 @@ async function fetchStart(http: Fetcher, input: unknown): Promise<StartSessionRe
   const json: unknown = await res.json().catch(() => null);
   const parsed = StartSessionResponse.safeParse(json);
   if (parsed.success && (res.ok || parsed.data.status === "conflict")) return parsed.data;
-  const error = (json as { error?: { code?: string; message?: string } } | null)?.error;
+  const errObj =
+    json && typeof json === "object" && !Array.isArray(json)
+      ? (json as { error?: string | { code?: string; message?: string } }).error
+      : undefined;
+  const errCode = typeof errObj === "string" ? errObj : errObj?.code;
+  const message =
+    (typeof errObj === "string" ? errObj : errObj?.message) ??
+    `Couldn't start the session (${res.status})`;
   throw new ApiRequestError(
     res.status,
-    error?.code ?? "invalid_start_response",
-    error?.message ?? `Couldn't start the session (${res.status})`,
+    errCode ?? (res.status === 404 ? "not_found" : "invalid_start_response"),
+    message,
   );
 }

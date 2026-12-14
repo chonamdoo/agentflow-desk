@@ -22,6 +22,10 @@ import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.AccountFailoverSnapshot
 import com.agentflow.mobile.core.model.AfActionRef
+import com.agentflow.mobile.core.model.CliProviderId
+import com.agentflow.mobile.core.model.HostUpdatesOverview
+import com.agentflow.mobile.core.model.ProviderCliToolStatus
+import com.agentflow.mobile.core.model.ServerDeskUpdateStatus
 import com.agentflow.mobile.core.model.DeviceOverview
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.EvidenceImage
@@ -447,4 +451,15 @@ interface AccountFailoverRepository {
         autoSwitchOnLimit: Boolean? = null,
         backupAccountIds: List<String>? = null,
     ): Result<ImmutableMap<AccountFailoverProvider, ProviderFailoverPolicyData>>
+}
+
+interface UpdatesRepository {
+    suspend fun loadOverview(refresh: Boolean = false): Result<HostUpdatesOverview>
+    suspend fun installServerUpdate(
+        version: String? = null,
+        restart: Boolean? = null,
+    ): Result<ServerDeskUpdateStatus>
+    suspend fun restartServerUpdate(): Result<ServerDeskUpdateStatus>
+    suspend fun rollbackServerUpdate(): Result<ServerDeskUpdateStatus>
+    suspend fun triggerProviderCliUpdate(provider: CliProviderId): Result<ProviderCliToolStatus>
 }

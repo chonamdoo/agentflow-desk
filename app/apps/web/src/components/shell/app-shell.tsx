@@ -13,16 +13,22 @@ import { hasRightPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
 import { cn } from "@/lib/utils";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
-import { RIGHT, resolveRightPanelLayout, SIDEBAR, useLayoutStore } from "@/stores/layout";
+import {
+  RIGHT,
+  resolveRightPanelLayout,
+  resolveSidebarWidth,
+  useLayoutStore,
+} from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import { AmbientStatusFooter, AmbientTopBar } from "./ambient-bar";
 import { CommandPalette } from "./command-palette";
 import { FirstRunAfBanner } from "./first-run-af-banner";
 import { HostDisconnectBanner, HostModeBanner } from "./host-mode-banner";
 import { LiveEffects } from "./live-effects";
-import { MobileNavDrawer } from "./mobile-nav";
+import { MobileBottomNav, MobileNavDrawer } from "./mobile-nav";
 import { RemoteDisconnectBanner, useRemoteDisconnect } from "./remote-disconnect-banner";
 import { ResizeHandle } from "./resize-handle";
+import { useShellChromeMode } from "./shell-routes";
 import { ShortcutsDialog, useGlobalShortcuts } from "./shortcuts";
 import { Sidebar } from "./sidebar/sidebar";
 import { SidebarRail } from "./sidebar/sidebar-rail";
@@ -61,8 +67,11 @@ export function AppShell() {
   const viewportWidth = useWindowWidth();
   const setNavOpen = useUiStore((s) => s.setNavOpen);
   const sessionId = useCurrentSessionId();
-  // Every agent session has the panel, in a worktree or in place (#409).
-  const hasWorkbench = hasRightPanel(useSession(sessionId));
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const isSettingsRoute = pathname === "/settings" || pathname.startsWith("/settings/");
+  const currentSession = useSession(sessionId);
+  const shellChrome = useShellChromeMode(currentSession);
+  const hasWorkbench = hasRightPanel(currentSession);
   const hasSideChat = Boolean(sessionId && layout.sideChat?.parentSessionId === sessionId);
   useEffect(() => {
     layout.setActiveRightSessionId(sessionId ?? null);
@@ -70,13 +79,14 @@ export function AppShell() {
   useRightPanelAutoOpen(sessionId, hasWorkbench);
   useGlobalShortcuts();
   useFirstRunRedirect();
-  const inlineSidebar = !viewport.drawerNav;
+  const inlineSidebar = !viewport.drawerNav && !isSettingsRoute;
   const collapsed = viewport.railNav || layout.sidebarCollapsed;
+  const sidebarWidth = resolveSidebarWidth(layout.sidebarWidth, viewportWidth);
   const rightPanelLayout = resolveRightPanelLayout({
     viewportWidth,
     inlineSidebar,
     sidebarCollapsed: collapsed,
-    sidebarWidth: layout.sidebarWidth,
+    sidebarWidth,
     requestedRightWidth: layout.rightWidth,
     sheetPanels: viewport.sheetPanels,
   });
@@ -85,10 +95,21 @@ export function AppShell() {
   const remoteDisconnect = useRemoteDisconnect();
   const isDisconnected = Boolean(remoteDisconnect);
 
+  const effectiveBottomChrome =
+    isSettingsRoute && shellChrome.bottomChrome === "desktop-footer"
+      ? "route-footer"
+      : shellChrome.bottomChrome;
+
   return (
-    <div className="flex h-dvh overflow-hidden bg-background text-foreground">
-      {inlineSidebar && (
+    <div
+      data-e810-shell="true"
+      data-shell-chrome={effectiveBottomChrome}
+      data-settings-shell={isSettingsRoute ? "true" : undefined}
+      className="flex h-dvh overflow-hidden bg-[var(--bg)] text-[var(--fg)]"
+    >
+      {inlineSidebar ? (
         <div
+          key="shell-sidebar"
           inert={isDisconnected || undefined}
           aria-disabled={isDisconnected || undefined}
           className={cn("flex shrink-0", isDisconnected && "pointer-events-none opacity-60")}
@@ -96,24 +117,28 @@ export function AppShell() {
           {collapsed ? (
             <SidebarRail onExpand={viewport.railNav ? () => setNavOpen(true) : undefined} />
           ) : (
-            <Sidebar width={layout.sidebarWidth} />
+            <Sidebar width={sidebarWidth} />
           )}
         </div>
-      )}
+      ) : null}
       {!inlineSidebar ? null : !collapsed ? (
         <ResizeHandle
+          key="shell-sidebar-resize"
           label="Resize sidebar"
-          value={layout.sidebarWidth}
+          value={sidebarWidth}
           direction={1}
           onResize={layout.setSidebarWidth}
-          onReset={() => layout.setSidebarWidth(SIDEBAR.default)}
-          className="bg-sidebar-border"
+          onReset={() => layout.setSidebarWidth(null)}
+          className="-ml-[var(--shell-stroke)] bg-sidebar-border"
         />
       ) : (
-        <div className="w-px shrink-0 bg-sidebar-border" />
+        <div key="shell-sidebar-divider" className="w-px shrink-0 bg-sidebar-border" />
       )}
 
-      <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <main
+        key="shell-main"
+        className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+      >
         <RemoteDisconnectBanner disconnect={remoteDisconnect} />
         <div
           inert={isDisconnected || undefined}
@@ -124,17 +149,24 @@ export function AppShell() {
             isDisconnected && "pointer-events-none opacity-60",
           )}
         >
-          <AmbientTopBar />
+          {shellChrome.isPhone || isSettingsRoute ? null : <AmbientTopBar key="shell-top-bar" />}
           <HostDisconnectBanner />
           <HostModeBanner />
           <FirstRunAfBanner />
           <UpdateBanner />
           <AfHoldBanner globalOnly />
           <AfUnregisteredScopesBanner />
-          <div className="flex min-h-0 flex-1 flex-col">
+          <div key="shell-outlet" className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <Outlet />
           </div>
-          <AmbientStatusFooter />
+          {effectiveBottomChrome === "desktop-footer" ? (
+            <AmbientStatusFooter key="shell-desktop-footer" />
+          ) : effectiveBottomChrome === "phone-tabs" ? (
+            <MobileBottomNav
+              key="shell-mobile-bottom-nav"
+              activeTab={shellChrome.route.mobileTab}
+            />
+          ) : null}
         </div>
       </main>
 

@@ -8,6 +8,7 @@ pub mod bot_dashboard;
 pub mod bot_genui;
 pub mod bot_home_skills;
 pub mod bot_policy;
+pub mod bot_result_checklists;
 pub mod bot_skill_health;
 pub mod bot_skills_tone;
 pub mod bot_templates;
@@ -17,6 +18,7 @@ pub mod channel_pairings;
 pub mod channel_tickets;
 pub mod connectors;
 pub mod conversation_quotes;
+pub mod conversation_recall;
 pub mod decision_metrics;
 pub mod derived_sessions;
 pub mod doctor_probe;
@@ -69,6 +71,12 @@ pub use af_delegations::{
 pub use bot_approvals::{
     AttachPendingApprovalMetaInput, BotApprovalCardsResult, DenyBotApprovalInput,
 };
+pub use bot_result_checklists::{
+    BotResultChecklistItemRecord, BotResultChecklistResponse,
+    ERR_CHECKLIST_APPROVAL_BLOCK_CONFLICT, ERR_CHECKLIST_CONVERSATION_MISMATCH,
+    ERR_INVALID_CHECKLIST_INPUT, MAX_CHECKLIST_ID_LEN, MAX_CHECKLIST_ITEMS_PER_BLOCK,
+    UpsertBotResultChecklistItemInput, is_valid_checklist_id,
+};
 pub use bot_skill_health::{
     BOT_SKILL_HEALTH_SCHEMA_VERSION, BotHealthEntry, BotHealthStatus, BotSkillHealthSummary,
     BotSkillHealthTotals, DEFAULT_HEALTH_WINDOW_DAYS, MAX_HEALTH_WINDOW_DAYS,
@@ -110,12 +118,15 @@ pub use models::*;
 pub use pm_swarm::{
     BindingStatus, ConsumedHomeBinding, HomeTargetBinding, NewHomeTargetBinding, NewPmSwarmSlice,
     PmSwarmNote, PmSwarmPlan, PmSwarmSlice, RoleTurnGuard, SliceMode, SliceProvenance, SliceState,
+    plan_slice_request_id, slice_attempt_for_plan, slice_ref_for_plan,
 };
 pub use project_brief_read::{
     ProjectQaReadAccess, ScopedOpenInboxItem, ScopedProjectQaBrief, ScopedProjectQaOutcome,
     SealedAfRunReceiptInfo, resolve_bot_project_readable_ids,
 };
-pub use projection::{ProjectionPrShaLookup, ProjectionReader};
+pub use projection::{
+    ProjectedNeedsYouRun, ProjectionPrShaLookup, ProjectionReader, state_roots_differ,
+};
 pub use projection_writer::{ProjectionApplyReport, ProjectionWriter};
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
 pub use rusqlite;

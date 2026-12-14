@@ -1,4 +1,4 @@
-import type { FollowupSuggestion, ItemOf, UserInputInit } from "@codeden/contracts";
+import type { FollowupSuggestion, ItemOf, MaterialRef, UserInputInit } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { MessageCircleQuestion, Sparkles, X } from "lucide-react";
@@ -35,6 +35,7 @@ import { useTranscriptsStore } from "@/stores/transcripts";
 import { FirstMessage } from "./first-message";
 import { McpNotice } from "./mcp-notice";
 import { QueuedMessages } from "./queued-messages";
+import { SessionToolApprovalsList } from "./session-tool-approvals";
 import { ThreadHeader } from "./thread-header";
 import { Transcript } from "./transcript";
 
@@ -125,10 +126,13 @@ export function ThreadView({
   pinnedBanner,
   beforeSend,
   onSendSuccess,
+  onSendError,
+  materialRef,
   checkInterceptSend,
   onInterceptBlocked,
   onInterceptSend,
   interceptSending,
+  deferClearOnIntercept,
 }: {
   sessionId: string;
   empty?: React.ReactNode;
@@ -138,10 +142,13 @@ export function ThreadView({
   pinnedBanner?: React.ReactNode;
   beforeSend?: (input: UserInputInit) => Promise<boolean>;
   onSendSuccess?: (projectId: string | null) => void;
+  onSendError?: (error: unknown) => void;
+  materialRef?: MaterialRef | null;
   checkInterceptSend?: (input: UserInputInit) => HomeProjectInterceptDecision;
   onInterceptBlocked?: (targetLabel: string, content: string, message: string) => void;
   onInterceptSend?: (input: UserInputInit) => Promise<unknown>;
   interceptSending?: boolean;
+  deferClearOnIntercept?: boolean;
 }) {
   const navigate = useNavigate();
   // An older archived session isn't in the snapshot: it is fetched by id.
@@ -235,6 +242,7 @@ export function ThreadView({
   return (
     <div
       className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin"
+      data-composer-surface={session.role === "orchestrator" ? "home" : "session"}
       data-retained-transcripts={retainedTranscriptCount}
     >
       <ThreadHeader session={session} running={running} />
@@ -262,9 +270,17 @@ export function ThreadView({
           showTimestamps={session.role === "pm" || session.role === "orchestrator"}
           scrollToBottomSignal={history ? undefined : scrollSignal}
           contentClassName="pb-12"
+          footer={history ? undefined : <SessionToolApprovalsList sessionId={sessionId} />}
         />
       ) : firstMessage ? (
-        <FirstMessage input={firstMessage} status={session.status} />
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin">
+          <FirstMessage input={firstMessage} status={session.status} />
+          {!history ? (
+            <div className="mx-auto w-full max-w-[808px] px-[var(--s6u)] pb-[var(--s6u)]">
+              <SessionToolApprovalsList sessionId={sessionId} />
+            </div>
+          ) : null}
+        </div>
       ) : isLoading || !transcript || !threadId ? (
         <div className="flex-1">
           <TranscriptSkeleton />
@@ -272,6 +288,11 @@ export function ThreadView({
       ) : (
         <div className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-10 scroll-thin">
           {empty}
+          {!history ? (
+            <div className="mx-auto w-full max-w-[808px] px-[var(--s6u)] pb-[var(--s6u)]">
+              <SessionToolApprovalsList sessionId={sessionId} />
+            </div>
+          ) : null}
         </div>
       )}
       {!history &&
@@ -319,10 +340,13 @@ export function ThreadView({
                 extraOptions={composerExtraOptions}
                 beforeSend={beforeSend}
                 onSendSuccess={onSendSuccess}
+                onSendError={onSendError}
+                materialRef={materialRef}
                 checkInterceptSend={checkInterceptSend}
                 onInterceptBlocked={onInterceptBlocked}
                 onInterceptSend={onInterceptSend}
                 interceptSending={interceptSending}
+                deferClearOnIntercept={deferClearOnIntercept}
                 onMessageSent={() => setScrollSignal((n) => n + 1)}
                 pinnedBanner={
                   pinnedQuestion || pinnedBanner ? (

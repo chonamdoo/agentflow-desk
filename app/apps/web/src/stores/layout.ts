@@ -1,11 +1,20 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
-export type RightTab = "diff" | "files" | "browser" | "github" | "details" | "thread" | "side-chat";
+export type RightTab =
+  | "diff"
+  | "files"
+  | "work-items"
+  | "browser"
+  | "github"
+  | "details"
+  | "thread"
+  | "side-chat";
 
 const PERSISTABLE_RIGHT_TABS: ReadonlySet<RightTab> = new Set([
   "diff",
   "files",
+  "work-items",
   "browser",
   "github",
   "details",
@@ -13,11 +22,15 @@ const PERSISTABLE_RIGHT_TABS: ReadonlySet<RightTab> = new Set([
   "side-chat",
 ]);
 
-export const SIDEBAR = { min: 220, max: 420, default: 268, rail: 56 } as const;
+export const SIDEBAR = { min: 220, max: 420, rail: 56 } as const;
 export const RIGHT = { min: 340, max: 900, default: 460 } as const;
 const MIN_CHAT_WIDTH = 320;
 
 const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
+
+export function resolveSidebarWidth(saved: number | null, viewportWidth: number) {
+  return saved ?? clamp(viewportWidth * 0.18, 224, 258);
+}
 
 export type RightPanelLayout =
   | { mode: "sheet" }
@@ -34,12 +47,16 @@ export function resolveRightPanelLayout({
   viewportWidth: number;
   inlineSidebar: boolean;
   sidebarCollapsed: boolean;
-  sidebarWidth: number;
+  sidebarWidth: number | null;
   requestedRightWidth: number;
   sheetPanels: boolean;
 }): RightPanelLayout {
   if (sheetPanels) return { mode: "sheet" };
-  const effectiveSidebarWidth = !inlineSidebar ? 0 : sidebarCollapsed ? SIDEBAR.rail : sidebarWidth;
+  const effectiveSidebarWidth = !inlineSidebar
+    ? 0
+    : sidebarCollapsed
+      ? SIDEBAR.rail
+      : resolveSidebarWidth(sidebarWidth, viewportWidth);
   if (viewportWidth > 0) {
     const maxInlineWidth = Math.floor(viewportWidth - effectiveSidebarWidth - MIN_CHAT_WIDTH);
     if (maxInlineWidth < RIGHT.min) return { mode: "sheet" };
@@ -58,7 +75,7 @@ export function resolveRightPanelLayout({
 }
 
 interface LayoutState {
-  sidebarWidth: number;
+  sidebarWidth: number | null;
   sidebarCollapsed: boolean;
   rightOpen: boolean;
   /**
@@ -77,7 +94,7 @@ interface LayoutState {
   expandedProjects: Record<string, boolean>;
   activeRightSessionId: string | null;
   dismissedRightForSession: Record<string, boolean>;
-  setSidebarWidth: (w: number) => void;
+  setSidebarWidth: (w: number | null) => void;
   toggleSidebar: () => void;
   setRightWidth: (w: number) => void;
   setActiveRightSessionId: (sessionId: string | null) => void;
@@ -92,9 +109,9 @@ interface LayoutState {
 
 /** Shell layout: panel sizes, open state and tabs. Persisted per browser. */
 export const useLayoutStore = create<LayoutState>()(
-  persist(
+  persist<LayoutState, [], [], Partial<LayoutState>>(
     (set) => ({
-      sidebarWidth: SIDEBAR.default,
+      sidebarWidth: null,
       sidebarCollapsed: false,
       rightOpen: true,
       rightSheetOpen: false,
@@ -105,7 +122,8 @@ export const useLayoutStore = create<LayoutState>()(
       expandedProjects: { "p-storefront": true, "p-billing": true },
       activeRightSessionId: null,
       dismissedRightForSession: {},
-      setSidebarWidth: (w) => set({ sidebarWidth: clamp(w, SIDEBAR.min, SIDEBAR.max) }),
+      setSidebarWidth: (w) =>
+        set({ sidebarWidth: w === null ? null : clamp(w, SIDEBAR.min, SIDEBAR.max) }),
       toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
       setRightWidth: (w) => set({ rightWidth: clamp(w, RIGHT.min, RIGHT.max) }),
       setActiveRightSessionId: (sessionId) =>
@@ -158,6 +176,14 @@ export const useLayoutStore = create<LayoutState>()(
     }),
     {
       name: "codeden.layout",
+      version: 1,
+      migrate: (state, version) => {
+        const layout = state as Partial<LayoutState> | null;
+        if (version === 0 && layout?.sidebarWidth === 268) {
+          return { ...layout, sidebarWidth: null };
+        }
+        return layout ?? {};
+      },
       partialize: ({
         childThread: _c,
         sideChat: _sc,
@@ -171,6 +197,11 @@ export const useLayoutStore = create<LayoutState>()(
         }
         const raw = persistedState as Record<string, unknown>;
         const { drawerOpen: _drawerOpen, drawerHeight: _drawerHeight, ...rest } = raw;
+        const width = rest.sidebarWidth;
+        const sidebarWidth =
+          typeof width === "number" && Number.isFinite(width) && width > 0
+            ? clamp(width, SIDEBAR.min, SIDEBAR.max)
+            : null;
         const candidateTab = rest.rightTab;
         const rightTab: RightTab =
           typeof candidateTab === "string" && PERSISTABLE_RIGHT_TABS.has(candidateTab as RightTab)
@@ -179,6 +210,7 @@ export const useLayoutStore = create<LayoutState>()(
         return {
           ...currentState,
           ...(rest as Partial<LayoutState>),
+          sidebarWidth,
           rightTab,
         };
       },

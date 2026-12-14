@@ -1946,6 +1946,19 @@ pub(crate) fn create_bot_on_tx(
     if let Some(ref host_id) = exec_host_id {
         validate_bot_exec_host_assignment_on_conn(tx, host_id)?;
     }
+    let bot_exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM bots WHERE bot_id = ?1 LIMIT 1",
+            [&bot_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if bot_exists.is_some() {
+        return Err(DbError::Conflict {
+            code: "bot_already_exists",
+            message: format!("Bot {bot_id} already exists"),
+        });
+    }
     let display_name = unique_bot_display_name(tx, &requested_display_name)?;
     let slug = unique_bot_slug(tx, &requested_slug)?;
     let soul_sha = ensure_sha256(
@@ -1984,7 +1997,8 @@ pub(crate) fn create_bot_on_tx(
             input.get("originTemplateId").and_then(Value::as_str),
             avatar_seed
         ],
-    )?;
+    )
+    .map_err(|err| insert_bot_conflict(err, &bot_id, &slug))?;
     tx.execute(
         "INSERT INTO bot_memory_generation_floors (bot_id, min_generation, updated_at) \
          VALUES (?1, ?2, ?3) \
@@ -2135,9 +2149,12 @@ impl DeskDb {
         })
     }
 
-    /// Toggles Desk emergency stop and monotonically increments `estop_epoch` within the same write transaction.
-    pub fn set_estop(&self, enabled: bool) -> Result<Value, DbError> {
+    pub fn set_estop_with_expired_approvals(
+        &self,
+        enabled: bool,
+    ) -> Result<(Value, Vec<String>), DbError> {
         let now = now_millis();
+        let now_rfc = chrono::Utc::now().to_rfc3339();
         let val = if enabled { "true" } else { "false" };
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -2152,21 +2169,54 @@ impl DeskDb {
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                     params![next_epoch.to_string(), now],
                 )?;
+                let mut expired_tool_approval_ids = Vec::new();
                 if enabled {
-                    let _ = tx.execute(
+                    tx.execute(
                         "UPDATE bots SET state = 'estopped', updated_at = ?1 WHERE state = 'active'",
                         [now],
-                    );
-                    let _ = tx.execute(
+                    )?;
+                    tx.execute(
                         "UPDATE bot_runs SET state = 'ESTOPPED', updated_at = ?1, finished_at = COALESCE(finished_at, ?1) \
                          WHERE state IN ('QUEUED','PRECHECK','RUNNING','WAITING_APPROVAL','WAITING_HUMAN_WALL','WAITING_DELEGATION')",
                         [now],
-                    );
+                    )?;
+                    tx.execute(
+                        "UPDATE bot_approvals SET status = 'void' WHERE status IN ('pending', 'approved')",
+                        [],
+                    )?;
+                    tx.execute(
+                        "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?1 WHERE status = 'waiting'",
+                        [now],
+                    )?;
+                    tx.execute(
+                        "UPDATE outbound_send_approvals SET status = 'rejected' WHERE status = 'pending'",
+                        [],
+                    )?;
+                    let expired_rows =
+                        crate::session_tool_approvals::expire_pending_session_tool_approvals_on_conn(
+                            tx,
+                            true,
+                            "estop_active",
+                            &now_rfc,
+                        )?;
+                    for rec in &expired_rows {
+                        let payload =
+                            crate::session_tool_approvals::session_tool_approval_resolved_event_payload(
+                                rec,
+                            );
+                        append_event_on_conn(
+                            tx,
+                            Some(&rec.session_id),
+                            "session.tool_approval.resolved",
+                            &payload,
+                        )?;
+                        expired_tool_approval_ids.push(rec.approval_id.clone());
+                    }
                 } else {
-                    let _ = tx.execute(
+                    tx.execute(
                         "UPDATE bots SET state = 'active', updated_at = ?1 WHERE state = 'estopped'",
                         [now],
-                    );
+                    )?;
                 }
                 let seq = append_event_on_conn(
                     tx,
@@ -2185,16 +2235,25 @@ impl DeskDb {
                         estop: Some(enabled),
                     },
                 )?;
-                Ok(json!({
-                    "ok": true,
-                    "estop": enabled,
-                    "active": enabled,
-                    "estopEpoch": next_epoch,
-                    "updatedAt": now,
-                    "seq": seq,
-                }))
+                Ok((
+                    json!({
+                        "ok": true,
+                        "estop": enabled,
+                        "active": enabled,
+                        "estopEpoch": next_epoch,
+                        "updatedAt": now,
+                        "seq": seq,
+                    }),
+                    expired_tool_approval_ids,
+                ))
             })
         })
+    }
+
+    /// Toggles Desk emergency stop and monotonically increments `estop_epoch` within the same write transaction.
+    pub fn set_estop(&self, enabled: bool) -> Result<Value, DbError> {
+        self.set_estop_with_expired_approvals(enabled)
+            .map(|(v, _)| v)
     }
 
     pub fn create_bot(&self, input: &Value) -> Result<Value, DbError> {
@@ -2334,6 +2393,12 @@ impl DeskDb {
         let wants_workspace_write = settings.write_mode == Some(Some("workspace_write"));
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if state == "active" && is_estop_on_conn(tx)? {
+                    return Err(DbError::Forbidden {
+                        code: "estop_active",
+                        message: "Desk emergency stop is active.".to_string(),
+                    });
+                }
                 if exec_host_patch.is_some()
                     && let Some(ref host_id) = exec_host_id
                 {
@@ -2376,6 +2441,13 @@ impl DeskDb {
                     "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
                     [&bid],
                 )?;
+                if state != "active" {
+                    tx.execute(
+                        "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?2 \
+                         WHERE bot_id = ?1 AND status = 'waiting'",
+                        params![bid, now],
+                    )?;
+                }
                 settings.persist(tx, &bid, now)?;
                 let touches_write_mode =
                     patch.get("writeMode").is_some() || patch.get("write_mode").is_some();
@@ -2532,11 +2604,42 @@ impl DeskDb {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let explicit_deep_drill = input.get("deepDrill").and_then(Value::as_bool);
         let now = now_millis();
         let step_id = new_uuid();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
+                let tx_bot = get_bot_on_conn(tx, &bid)?;
+                let tx_bot_state = tx_bot
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("active");
+                if tx_bot_state == "archived" {
+                    return Err(DbError::Conflict {
+                        code: "bot_archived",
+                        message: format!("Bot {bid} is archived"),
+                    });
+                }
+                if let Some(reason) =
+                    af_protocol::policy::stop_decision(&af_protocol::policy::StopInput {
+                        host_mode: af_protocol::HostMode::Normal,
+                        estop: tx_bot_state.eq_ignore_ascii_case("estopped"),
+                        scope_paused: tx_bot_state.eq_ignore_ascii_case("paused"),
+                        project_paused: false,
+                    })
+                {
+                    return Err(match reason {
+                        af_protocol::policy::PolicyDenyReason::EstopActive => DbError::Forbidden {
+                            code: reason.as_str(),
+                            message: format!("Bot {bid} is estopped"),
+                        },
+                        _ => DbError::Conflict {
+                            code: reason.as_str(),
+                            message: format!("Bot {bid} is paused"),
+                        },
+                    });
+                }
                 ensure_bot_exec_host_local_ready_on_conn(tx, &bid)?;
                 let mut effective_state = initial_state.clone();
                 let mut resolved_routine_id = routine_id.clone();
@@ -2708,6 +2811,21 @@ impl DeskDb {
                 )?;
                 append_event_on_conn(tx, None, "bot.run.created", &event_payload)?;
                 if resolved_routine_id.is_some() {
+                    if effective_state == "QUEUED" {
+                        let saved_input = json!({
+                            "prompt": prompt,
+                            "deepDrill": explicit_deep_drill,
+                            "workflowId": resolved_workflow_id,
+                            "triggerSource": trigger_source,
+                        });
+                        if let Ok(encoded) = serde_json::to_string(&saved_input) {
+                            tx.execute(
+                                "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                                params![format!("routine_run_input:{run_id}"), encoded, now],
+                            )?;
+                        }
+                    }
                     let schedule_action = if effective_state == "QUEUED" {
                         "routine_run_queued"
                     } else {
@@ -6220,6 +6338,91 @@ impl DeskDb {
         })
     }
 
+    pub fn get_first_chat_routine_status(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+    ) -> Result<(bool, bool), DbError> {
+        let pending = self.has_pending_first_chat_trigger(bot_id, routine_id)?;
+        let triggered = self.with_conn(|conn| {
+            let Some((_, wm, _, baseline_recorded)) =
+                load_routine_cursor_meta_on_conn(conn, bot_id, routine_id)?
+            else {
+                return Ok(false);
+            };
+            Ok(baseline_recorded != 0
+                || wm.get("firstChatTriggeredAt").is_some_and(|v| !v.is_null()))
+        })?;
+        Ok((pending, triggered))
+    }
+
+    pub fn reconcile_orphaned_bot_routine_runs_on_boot(&self) -> Result<usize, DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut stmt = tx.prepare(
+                    "SELECT run_id, bot_id, routine_id FROM bot_runs \
+                     WHERE routine_id IS NOT NULL AND finished_at IS NULL \
+                       AND state IN ('RUNNING', 'WAITING_APPROVAL')",
+                )?;
+                let orphaned: Vec<(String, String, String)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                let mut count = 0usize;
+                for (run_id, bot_id, routine_id) in orphaned {
+                    let changed = tx.execute(
+                        "UPDATE bot_runs SET state = 'FAILED', finished_at = ?2, updated_at = ?2 \
+                         WHERE run_id = ?1 AND finished_at IS NULL",
+                        params![run_id, now],
+                    )?;
+                    if changed > 0 {
+                        count += 1;
+                        tx.execute(
+                            "UPDATE bot_approvals SET status = 'void' \
+                             WHERE bot_id = ?1 AND run_id = ?2 AND status = 'pending'",
+                            params![bot_id, run_id],
+                        )?;
+                        tx.execute(
+                            "DELETE FROM desk_flags WHERE key = ?1",
+                            params![format!("routine_run_input:{run_id}")],
+                        )?;
+                        tx.execute(
+                            "UPDATE workflow_runs SET status = 'FAILED', updated_at = ?3 \
+                             WHERE bot_id = ?1 AND json_extract(state_json, '$.botRunId') = ?2 \
+                               AND status IN ('RUNNING', 'PENDING')",
+                            params![bot_id, run_id, now],
+                        )?;
+                        append_bot_run_event_on_conn(
+                            tx,
+                            &run_id,
+                            "bot.run.failed",
+                            &json!({
+                                "runId": run_id,
+                                "botId": bot_id,
+                                "routineId": routine_id,
+                                "reason": "interrupted_by_restart"
+                            }),
+                            Some(now),
+                        )?;
+                        append_schedule_updated_on_conn(
+                            tx,
+                            &ScheduleUpdatedEvent {
+                                action: "routine_run_failed",
+                                bot_id: Some(&bot_id),
+                                routine_id: Some(&routine_id),
+                                run_id: Some(&run_id),
+                                paused: None,
+                                estop: None,
+                            },
+                        )?;
+                    }
+                }
+                Ok(count)
+            })
+        })
+    }
+
     pub fn try_promote_queued_bot_run(
         &self,
         bot_id: &str,
@@ -6232,7 +6435,7 @@ impl DeskDb {
                 ensure_not_estopped_on_conn(tx)?;
                 let bot = get_bot_on_conn(tx, bot_id)?;
                 let bot_state = bot.get("state").and_then(Value::as_str).unwrap_or("active");
-                if bot_state == "estopped" || bot_state == "archived" {
+                if bot_state != "active" {
                     return Ok(false);
                 }
                 let Some((canonical_rid, _, watch_disabled, _)) =
@@ -6240,7 +6443,8 @@ impl DeskDb {
                 else {
                     return Ok(false);
                 };
-                if watch_disabled {
+                if watch_disabled || is_trigger_routine_paused_on_conn(tx, bot_id, &canonical_rid)?
+                {
                     return Ok(false);
                 }
                 let active_exists: Option<String> = tx
@@ -6290,7 +6494,7 @@ impl DeskDb {
                      WHERE r.routine_id IS NOT NULL \
                        AND r.finished_at IS NULL \
                        AND r.state = 'QUEUED' \
-                       AND b.state NOT IN ('archived', 'estopped') \
+                       AND b.state = 'active' \
                        AND NOT EXISTS ( \
                            SELECT 1 FROM bot_runs a \
                            WHERE a.bot_id = r.bot_id AND a.routine_id = r.routine_id \
@@ -6314,22 +6518,141 @@ impl DeskDb {
                     else {
                         continue;
                     };
-                    if watch_disabled {
+                    if watch_disabled
+                        || is_trigger_routine_paused_on_conn(tx, &bot_id, &canonical_rid)?
+                    {
                         continue;
                     }
                     if !promote_queued_run_on_conn(tx, &bot_id, &canonical_rid, &run_id, now)? {
                         continue;
                     }
+                    let workflow_run_id: Option<String> = tx
+                        .query_row(
+                            "SELECT workflow_run_id FROM workflow_runs \
+                             WHERE bot_id = ?1 AND json_extract(state_json, '$.botRunId') = ?2 LIMIT 1",
+                            params![bot_id, run_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
                     let meta = wm.get("routineMeta").cloned().unwrap_or_else(|| json!({}));
                     promoted.push(json!({
                         "runId": run_id,
                         "botId": bot_id,
                         "routineId": canonical_rid,
+                        "workflowRunId": workflow_run_id,
                         "meta": meta,
                     }));
                 }
                 Ok(promoted)
             })
+        })
+    }
+
+    pub fn list_ready_queued_routine_runs_excluding(
+        &self,
+        excluded_run_ids: &HashSet<String>,
+    ) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            if ensure_not_estopped_on_conn(conn).is_err() {
+                return Ok(Vec::new());
+            }
+            let mut stmt = conn.prepare(
+                "SELECT r.run_id, r.bot_id, r.routine_id \
+                 FROM bot_runs r \
+                 INNER JOIN bots b ON b.bot_id = r.bot_id \
+                 WHERE r.routine_id IS NOT NULL \
+                   AND r.finished_at IS NULL \
+                   AND r.state = 'QUEUED' \
+                   AND b.state = 'active' \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM bot_runs a \
+                       WHERE a.bot_id = r.bot_id AND a.routine_id = r.routine_id \
+                         AND a.finished_at IS NULL \
+                         AND a.state IN ('RUNNING', 'WAITING_APPROVAL') \
+                   ) \
+                 ORDER BY r.created_at ASC, r.rowid ASC",
+            )?;
+            let candidates: Vec<(String, String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            let mut ready = Vec::new();
+            let mut seen_routines: HashSet<(String, String)> = HashSet::new();
+            for (run_id, bot_id, routine_id) in candidates {
+                if excluded_run_ids.contains(&run_id) {
+                    continue;
+                }
+                if !seen_routines.insert((bot_id.clone(), routine_id.clone())) {
+                    continue;
+                }
+                let Some((canonical_rid, wm, watch_disabled, _)) =
+                    load_routine_cursor_meta_on_conn(conn, &bot_id, &routine_id)?
+                else {
+                    continue;
+                };
+                if watch_disabled
+                    || is_trigger_routine_paused_on_conn(conn, &bot_id, &canonical_rid)?
+                {
+                    continue;
+                }
+                let workflow_run_id: Option<String> = conn
+                    .query_row(
+                        "SELECT workflow_run_id FROM workflow_runs \
+                         WHERE bot_id = ?1 AND json_extract(state_json, '$.botRunId') = ?2 LIMIT 1",
+                        params![bot_id, run_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let meta = wm.get("routineMeta").cloned().unwrap_or_else(|| json!({}));
+                let raw_exec_mode =
+                    crate::read_bots::bot_flag_on_conn(conn, "bot_exec_mode", &bot_id)?;
+                let bot_exec_mode = crate::read_bots::bot_execution_mode(raw_exec_mode.as_deref());
+                let fallback_deep_drill =
+                    crate::read_bots::resolve_effective_routine_deep_drill(&meta, bot_exec_mode);
+                let saved_input: Value = conn
+                    .query_row(
+                        "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+                        params![format!("routine_run_input:{run_id}")],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .unwrap_or_else(|| json!({}));
+                let queued_prompt = saved_input
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let deep_drill = saved_input
+                    .get("deepDrill")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(fallback_deep_drill);
+                let queued_workflow_id = saved_input
+                    .get("workflowId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let trigger_source = saved_input
+                    .get("triggerSource")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                ready.push(json!({
+                    "runId": run_id,
+                    "botId": bot_id,
+                    "routineId": canonical_rid,
+                    "workflowRunId": workflow_run_id,
+                    "meta": meta,
+                    "deepDrill": deep_drill,
+                    "queuedPrompt": queued_prompt,
+                    "queuedWorkflowId": queued_workflow_id,
+                    "triggerSource": trigger_source,
+                }));
+            }
+            Ok(ready)
         })
     }
 
@@ -8620,6 +8943,50 @@ fn unique_bot_slug(conn: &Connection, requested: &str) -> Result<String, DbError
     Ok(deduplicate_bot_label(requested, &existing, "-"))
 }
 
+fn insert_bot_conflict(err: rusqlite::Error, bot_id: &str, slug: &str) -> DbError {
+    match err {
+        rusqlite::Error::SqliteFailure(e, ref msg)
+            if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+                || (e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                    && msg.as_deref().is_some_and(|m| m.contains("bots.bot_id"))) =>
+        {
+            DbError::Conflict {
+                code: "bot_already_exists",
+                message: format!("Bot {bot_id} already exists"),
+            }
+        }
+        rusqlite::Error::SqliteFailure(e, ref msg)
+            if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                && msg.as_deref().is_some_and(|m| m.contains("bots.slug")) =>
+        {
+            DbError::Conflict {
+                code: "bot_slug_already_exists",
+                message: format!("Bot slug {slug} already exists"),
+            }
+        }
+        rusqlite::Error::SqliteFailure(e, ref msg)
+            if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                && msg
+                    .as_deref()
+                    .is_some_and(|m| m.contains("bots.kind") || m.contains("bots_one_primary")) =>
+        {
+            DbError::Conflict {
+                code: "primary_bot_already_exists",
+                message: "An active primary bot already exists".to_string(),
+            }
+        }
+        rusqlite::Error::SqliteFailure(e, _)
+            if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+        {
+            DbError::Conflict {
+                code: "bot_conflict",
+                message: "Bot conflicts with an existing bot".to_string(),
+            }
+        }
+        other => other.into(),
+    }
+}
+
 fn normalize_terminal_bot_run_state(raw: &str) -> Result<&'static str, DbError> {
     match raw.trim().to_ascii_uppercase().as_str() {
         "DONE" | "COMPLETED" => Ok("DONE"),
@@ -8837,6 +9204,24 @@ fn finalize_linked_workflow_runs_on_conn(
     Ok(())
 }
 
+fn is_trigger_routine_paused_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+    routine_id: &str,
+) -> Result<bool, DbError> {
+    let state: Option<String> = conn
+        .query_row(
+            "SELECT state FROM trigger_routine_state \
+             WHERE routine_id = ?1 AND (bot_id = ?2 OR bot_id IS NULL) LIMIT 1",
+            params![routine_id, bot_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(state
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("paused")))
+}
+
 fn promote_queued_run_on_conn(
     conn: &Connection,
     bot_id: &str,
@@ -8852,6 +9237,10 @@ fn promote_queued_run_on_conn(
     if changed == 0 {
         return Ok(false);
     }
+    conn.execute(
+        "DELETE FROM desk_flags WHERE key = ?1",
+        params![format!("routine_run_input:{run_id}")],
+    )?;
     conn.execute(
         "UPDATE bot_run_steps SET state = 'gated', started_at = ?2 \
          WHERE run_id = ?1 AND state = 'planned'",
@@ -8882,7 +9271,8 @@ mod bot_name_dedup_tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use serde_json::json;
+    use rusqlite::params;
+    use serde_json::{Value, json};
 
     use crate::{BotMessagePhase, DeskDb};
 
@@ -10606,6 +10996,512 @@ mod bot_name_dedup_tests {
                 .expect("local alias ready"),
             "local-box-2"
         );
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn set_estop_rolls_back_atomically_on_injected_trigger_failure_and_expires_non_af_atomically_after_drop()
+     {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open memory db");
+        let bot = db
+            .create_bot(&json!({ "displayName": "Atomic Estop Bot", "role": "ops" }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("bot id").to_string();
+        let run = db
+            .create_bot_run(&bot_id, &json!({ "domain": "custom", "prompt": "atomic" }))
+            .expect("create run");
+        let run_id = run["runId"].as_str().expect("run id").to_string();
+        let approval = db
+            .create_bot_approval(&bot_id, &run_id, "step-atomic", "write_external", None)
+            .expect("create bot approval");
+        let approval_id = approval["approvalId"]
+            .as_str()
+            .expect("approval id")
+            .to_string();
+        let payload_sha = approval["payloadSha256"]
+            .as_str()
+            .expect("payload sha")
+            .to_string();
+        let policy_epoch = approval["policyEpoch"].as_i64().expect("epoch");
+        db.attach_pending_approval_meta(&crate::bot_approvals::AttachPendingApprovalMetaInput {
+            approval_id: &approval_id,
+            bot_id: &bot_id,
+            run_id: &run_id,
+            action_id: "step-atomic",
+            action_class: "write_external",
+            payload_sha256: &payload_sha,
+            policy_epoch,
+            tool_name: Some("write_external"),
+            target: Some("ext-atomic"),
+            question_options: &[],
+            prompt: Some("approve atomic write"),
+        })
+        .expect("attach pending action");
+
+        let conn_rec = db
+            .upsert_connector(&json!({
+                "id": "conn-atomic-estop",
+                "kind": "slack",
+                "label": "atomic-slack",
+                "transportMode": "webhook"
+            }))
+            .expect("upsert connector");
+        let conn_id = conn_rec["id"].as_str().expect("conn id").to_string();
+        db.upsert_bot_channel_binding(&bot_id, &conn_id, "send_with_approval", true, &json!({}))
+            .expect("bind bot channel");
+        let (outbound_rec, _) = db
+            .create_outbound_send_approval(&crate::connectors::CreateOutboundSendApprovalInput {
+                bot_id: bot_id.clone(),
+                run_id: run_id.clone(),
+                action_id: Some("send-atomic-1".to_string()),
+                action_class: "send".to_string(),
+                preview: crate::connectors::OutboundSendPreviewData {
+                    connector_id: conn_id,
+                    kind: "slack".to_string(),
+                    account_label: "atomic-slack".to_string(),
+                    recipients_or_target: vec!["#ops".to_string()],
+                    subject: None,
+                    body_preview: "atomic rollback check".to_string(),
+                    attachment_count: 0,
+                    attachment_sha256s: Vec::new(),
+                    thread_id: None,
+                },
+                ttl_ms: Some(300_000),
+            })
+            .expect("create outbound approval");
+
+        let (normal_sess, _) = db
+            .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
+            .expect("create normal session");
+        let (af_sess, _) = db
+            .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
+            .expect("create af session");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE sessions SET af_run = 'run-atomic-af-1' WHERE id = ?1",
+                params![af_sess.id],
+            )?;
+            Ok(())
+        })
+        .expect("bind af_run");
+
+        let now_utc = chrono::Utc::now();
+        let created_at = now_utc.to_rfc3339();
+        let expires_at = (now_utc + chrono::Duration::seconds(300)).to_rfc3339();
+        let normal_hash = crate::compute_tool_action_hash(
+            &normal_sess.id,
+            "turn-n",
+            "claude",
+            "req-n",
+            "Bash",
+            &json!({ "command": "echo n" }),
+        );
+        let af_hash = crate::compute_tool_action_hash(
+            &af_sess.id,
+            "turn-a",
+            "claude",
+            "req-a",
+            "Edit",
+            &json!({ "file_path": "src/lib.rs" }),
+        );
+        db.create_session_tool_approval(&crate::CreateSessionToolApprovalInput {
+            approval_id: "tapp-atomic-normal",
+            session_id: &normal_sess.id,
+            turn_id: "turn-n",
+            provider: "claude",
+            request_id: "req-n",
+            tool_name: "Bash",
+            tool_input: &json!({ "command": "echo n" }),
+            risk_level: crate::ToolApprovalRiskLevel::High,
+            action_hash: &normal_hash,
+            created_at: &created_at,
+            expires_at: &expires_at,
+        })
+        .expect("create normal tool approval");
+        db.create_session_tool_approval(&crate::CreateSessionToolApprovalInput {
+            approval_id: "tapp-atomic-af",
+            session_id: &af_sess.id,
+            turn_id: "turn-a",
+            provider: "claude",
+            request_id: "req-a",
+            tool_name: "Edit",
+            tool_input: &json!({ "file_path": "src/lib.rs" }),
+            risk_level: crate::ToolApprovalRiskLevel::Medium,
+            action_hash: &af_hash,
+            created_at: &created_at,
+            expires_at: &expires_at,
+        })
+        .expect("create af tool approval");
+
+        let (estop_before, _, epoch_before) = db.get_estop_state().expect("estop before");
+        assert!(!estop_before);
+
+        db.with_write_tx(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER fail_estop_outbound_update \
+                 BEFORE UPDATE ON outbound_send_approvals \
+                 BEGIN SELECT RAISE(ABORT, 'injected_estop_failure'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("install abort trigger");
+
+        let err = db
+            .set_estop_with_expired_approvals(true)
+            .expect_err("injected trigger failure must abort atomic estop tx");
+        assert!(format!("{err}").contains("injected_estop_failure"));
+
+        let (estop_after_fail, _, epoch_after_fail) =
+            db.get_estop_state().expect("estop after rollback");
+        assert!(!estop_after_fail);
+        assert_eq!(epoch_after_fail, epoch_before);
+        assert_eq!(
+            db.get_bot(&bot_id)
+                .expect("bot")
+                .get("state")
+                .and_then(Value::as_str),
+            Some("active")
+        );
+        assert_eq!(
+            db.get_session_tool_approval("tapp-atomic-normal")
+                .expect("normal tapp")
+                .expect("exists")
+                .status,
+            crate::TOOL_APPROVAL_STATUS_PENDING
+        );
+        assert_eq!(
+            db.get_session_tool_approval("tapp-atomic-af")
+                .expect("af tapp")
+                .expect("exists")
+                .status,
+            crate::TOOL_APPROVAL_STATUS_PENDING
+        );
+        let (ba_st, bpa_st, osa_st): (String, String, String) = db
+            .with_conn(|conn| {
+                let ba: String = conn.query_row(
+                    "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                    [&approval_id],
+                    |r| r.get(0),
+                )?;
+                let bpa: String = conn.query_row(
+                    "SELECT status FROM bot_pending_actions WHERE approval_id = ?1",
+                    [&approval_id],
+                    |r| r.get(0),
+                )?;
+                let osa: String = conn.query_row(
+                    "SELECT status FROM outbound_send_approvals WHERE approval_id = ?1",
+                    [&outbound_rec.approval_id],
+                    |r| r.get(0),
+                )?;
+                Ok((ba, bpa, osa))
+            })
+            .expect("query statuses after rollback");
+        assert_eq!(ba_st, "pending");
+        assert_eq!(bpa_st, "waiting");
+        assert_eq!(osa_st, "pending");
+
+        db.with_write_tx(|tx| {
+            tx.execute_batch("DROP TRIGGER fail_estop_outbound_update;")?;
+            Ok(())
+        })
+        .expect("drop abort trigger");
+
+        let (res, expired_ids) = db
+            .set_estop_with_expired_approvals(true)
+            .expect("atomic estop commit succeeds after dropping trigger");
+        assert_eq!(res["estop"], true);
+        assert_eq!(res["estopEpoch"], epoch_before + 1);
+        assert_eq!(expired_ids, vec!["tapp-atomic-normal".to_string()]);
+
+        let (estop_after_ok, _, epoch_after_ok) = db.get_estop_state().expect("estop after commit");
+        assert!(estop_after_ok);
+        assert_eq!(epoch_after_ok, epoch_before + 1);
+        assert_eq!(
+            db.get_session_tool_approval("tapp-atomic-normal")
+                .expect("normal tapp after")
+                .expect("exists")
+                .status,
+            crate::TOOL_APPROVAL_STATUS_EXPIRED
+        );
+        assert_eq!(
+            db.get_session_tool_approval("tapp-atomic-af")
+                .expect("af tapp after")
+                .expect("exists")
+                .status,
+            crate::TOOL_APPROVAL_STATUS_PENDING
+        );
+        let (ba_st2, bpa_st2, osa_st2): (String, String, String) = db
+            .with_conn(|conn| {
+                let ba: String = conn.query_row(
+                    "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                    [&approval_id],
+                    |r| r.get(0),
+                )?;
+                let bpa: String = conn.query_row(
+                    "SELECT status FROM bot_pending_actions WHERE approval_id = ?1",
+                    [&approval_id],
+                    |r| r.get(0),
+                )?;
+                let osa: String = conn.query_row(
+                    "SELECT status FROM outbound_send_approvals WHERE approval_id = ?1",
+                    [&outbound_rec.approval_id],
+                    |r| r.get(0),
+                )?;
+                Ok((ba, bpa, osa))
+            })
+            .expect("query statuses after commit");
+        assert_eq!(ba_st2, "void");
+        assert_eq!(bpa_st2, "denied");
+        assert_eq!(osa_st2, "rejected");
+    }
+
+    #[test]
+    fn update_bot_pause_rolls_back_atomically_on_pending_action_trigger_failure() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open memory db");
+        let bot = db
+            .create_bot(&json!({ "displayName": "Pause Rollback Bot", "role": "ops" }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("bot id").to_string();
+        let run = db
+            .create_bot_run(&bot_id, &json!({ "domain": "custom", "prompt": "pause" }))
+            .expect("create run");
+        let run_id = run["runId"].as_str().expect("run id").to_string();
+        let approval = db
+            .create_bot_approval(&bot_id, &run_id, "step-pause", "write_external", None)
+            .expect("create approval");
+        let approval_id = approval["approvalId"]
+            .as_str()
+            .expect("approval id")
+            .to_string();
+        let payload_sha = approval["payloadSha256"]
+            .as_str()
+            .expect("payload sha")
+            .to_string();
+        let policy_epoch = approval["policyEpoch"].as_i64().expect("epoch");
+        db.attach_pending_approval_meta(&crate::bot_approvals::AttachPendingApprovalMetaInput {
+            approval_id: &approval_id,
+            bot_id: &bot_id,
+            run_id: &run_id,
+            action_id: "step-pause",
+            action_class: "write_external",
+            payload_sha256: &payload_sha,
+            policy_epoch,
+            tool_name: Some("write_external"),
+            target: Some("ext-pause"),
+            question_options: &[],
+            prompt: Some("approve pause write"),
+        })
+        .expect("attach pending action");
+
+        db.with_write_tx(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER fail_pause_pending_action_update \
+                 BEFORE UPDATE ON bot_pending_actions \
+                 BEGIN SELECT RAISE(ABORT, 'injected_pause_failure'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("install pause trigger");
+
+        let err = db
+            .update_bot(&bot_id, &json!({ "state": "paused" }))
+            .expect_err("pause must fail and roll back when bot_pending_actions update fails");
+        assert!(format!("{err}").contains("injected_pause_failure"));
+        assert_eq!(
+            db.get_bot(&bot_id)
+                .expect("bot")
+                .get("state")
+                .and_then(Value::as_str),
+            Some("active")
+        );
+        let ba_st: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                    [&approval_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("query bot_approvals");
+        assert_eq!(ba_st, "pending");
+    }
+
+    #[test]
+    fn duplicate_explicit_bot_id_returns_conflict_without_sqlite_leak() {
+        let dir = std::env::temp_dir().join(format!("af-dup-bot-id-{}", super::new_uuid()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let db = DeskDb::open(
+            &dir.join("desk.db"),
+            Some(&crate::test_support::migrations_dir()),
+        )
+        .expect("open db");
+
+        let created = db
+            .create_bot(&json!({
+                "botId": "c09-dup-bot",
+                "slug": "c09-dup-bot",
+                "displayName": "C09 First"
+            }))
+            .expect("create initial bot");
+        assert_eq!(created["botId"], "c09-dup-bot");
+
+        let active_err = db
+            .create_bot(&json!({
+                "botId": "c09-dup-bot",
+                "slug": "c09-dup-bot-other",
+                "displayName": "C09 Second"
+            }))
+            .expect_err("duplicate active botId must return Conflict");
+        match active_err {
+            crate::DbError::Conflict { code, message } => {
+                assert_eq!(code, "bot_already_exists");
+                assert!(!message.contains("UNIQUE"));
+                assert!(!message.contains("SQLite"));
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+        assert_eq!(db.list_bots().expect("list bots").len(), 1);
+
+        db.archive_bot("c09-dup-bot").expect("archive bot");
+        let archived_err = db
+            .create_bot(&json!({
+                "botId": "c09-dup-bot",
+                "slug": "c09-dup-bot-recreate",
+                "displayName": "C09 Recreate"
+            }))
+            .expect_err("duplicate archived botId must return Conflict");
+        assert!(matches!(
+            archived_err,
+            crate::DbError::Conflict {
+                code: "bot_already_exists",
+                ..
+            }
+        ));
+
+        let auto_a = db
+            .create_bot(&json!({ "slug": "auto-dup", "displayName": "Auto Dup" }))
+            .expect("auto bot a");
+        let auto_b = db
+            .create_bot(&json!({ "slug": "auto-dup", "displayName": "Auto Dup" }))
+            .expect("auto bot b");
+        assert_ne!(auto_a["botId"], auto_b["botId"]);
+        assert_eq!(auto_b["slug"], "auto-dup-2");
+
+        let pk_mapped = super::insert_bot_conflict(
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::ConstraintViolation,
+                    extended_code: rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY,
+                },
+                Some("UNIQUE constraint failed: bots.bot_id".to_string()),
+            ),
+            "bot-x",
+            "slug-x",
+        );
+        assert!(matches!(
+            pk_mapped,
+            crate::DbError::Conflict {
+                code: "bot_already_exists",
+                ..
+            }
+        ));
+        let slug_mapped = super::insert_bot_conflict(
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::ConstraintViolation,
+                    extended_code: rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE,
+                },
+                Some("UNIQUE constraint failed: bots.slug".to_string()),
+            ),
+            "bot-y",
+            "slug-y",
+        );
+        assert!(matches!(
+            slug_mapped,
+            crate::DbError::Conflict {
+                code: "bot_slug_already_exists",
+                ..
+            }
+        ));
+
+        db.create_bot(&json!({
+            "botId": "c09-primary-1",
+            "slug": "c09-primary-1",
+            "displayName": "Primary One",
+            "kind": "primary"
+        }))
+        .expect("create first active primary bot");
+        let second_primary_err = db
+            .create_bot(&json!({
+                "botId": "c09-primary-2",
+                "slug": "c09-primary-2",
+                "displayName": "Primary Two",
+                "kind": "primary"
+            }))
+            .expect_err("second active primary bot must return Conflict");
+        match second_primary_err {
+            crate::DbError::Conflict { code, message } => {
+                assert_eq!(code, "primary_bot_already_exists");
+                assert!(!message.contains("UNIQUE"));
+                assert!(!message.contains("SQLite"));
+                assert!(!message.contains("bots.kind"));
+            }
+            other => panic!("expected primary_bot_already_exists, got {other:?}"),
+        }
+
+        db.archive_bot("c09-primary-1")
+            .expect("archive first primary bot");
+        let replacement_primary = db
+            .create_bot(&json!({
+                "botId": "c09-primary-3",
+                "slug": "c09-primary-3",
+                "displayName": "Primary Replacement",
+                "kind": "primary"
+            }))
+            .expect("recreating active primary bot after archiving prior primary must succeed");
+        assert_eq!(replacement_primary["botId"], "c09-primary-3");
+        assert_eq!(replacement_primary["kind"], "primary");
+
+        let primary_mapped = super::insert_bot_conflict(
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::ConstraintViolation,
+                    extended_code: rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE,
+                },
+                Some("UNIQUE constraint failed: bots.kind".to_string()),
+            ),
+            "bot-p",
+            "slug-p",
+        );
+        assert!(matches!(
+            primary_mapped,
+            crate::DbError::Conflict {
+                code: "primary_bot_already_exists",
+                ..
+            }
+        ));
+        let generic_mapped = super::insert_bot_conflict(
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::ConstraintViolation,
+                    extended_code: rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE,
+                },
+                Some("UNIQUE constraint failed: bots.future_unique_col".to_string()),
+            ),
+            "bot-z",
+            "slug-z",
+        );
+        assert!(matches!(
+            generic_mapped,
+            crate::DbError::Conflict {
+                code: "bot_conflict",
+                ..
+            }
+        ));
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup temp dir");

@@ -56,6 +56,7 @@ const IncidentsPage = lazyRouteComponent(() => import("@/routes/incidents"), "In
 const NewSessionPage = lazyRouteComponent(() => import("@/routes/new-session"), "NewSessionPage");
 const ProjectPage = lazyRouteComponent(() => import("@/routes/project"), "ProjectPage");
 const ReportsPage = lazyRouteComponent(() => import("@/routes/reports"), "ReportsPage");
+const SchedulesPage = lazyRouteComponent(() => import("@/routes/schedules"), "SchedulesPage");
 const SearchPage = lazyRouteComponent(() => import("@/routes/search"), "SearchPage");
 const SessionPage = lazyRouteComponent(() => import("@/routes/session"), "SessionPage");
 const SettingsPage = lazyRouteComponent(() => import("@/routes/settings"), "SettingsPage");
@@ -278,7 +279,7 @@ const visionRoute = createRoute({
   path: "/projects/$projectId/vision",
   component: withPage(VisionPage, function Vision() {
     const { projectId } = visionRoute.useParams();
-    return <VisionPage projectId={projectId} />;
+    return <VisionPage key={projectId} projectId={projectId} />;
   }),
 });
 
@@ -392,6 +393,7 @@ const routeTree = rootRoute.addChildren([
     botDetailRoute,
     healthStudioRoute,
     createRoute({ getParentRoute: () => shell, path: "/channels", component: ChannelsPage }),
+    createRoute({ getParentRoute: () => shell, path: "/schedules", component: SchedulesPage }),
     createRoute({
       getParentRoute: () => shell,
       path: "/settings/connections",

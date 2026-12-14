@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { ParsedVision, parseProtectedAreas, parseVision } from "../src";
+import {
+  ParsedVision,
+  PutVisionRequest,
+  PutVisionResponse,
+  parseProtectedAreas,
+  parseVision,
+  VisionResponse,
+} from "../src";
 
 describe("vision parsing (§10.1)", () => {
   it("reads sections and splits protected areas into globs and topics", () => {
@@ -32,5 +39,43 @@ describe("vision parsing (§10.1)", () => {
       globs: ["src/secrets/*", "**/migrations/**", "**/*migration*.*"],
       topics: ["data migrations"],
     });
+  });
+
+  it("validates VisionResponse and conditional PutVision contracts with rev", () => {
+    const rev =
+      "v1:boot12345678:1:1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const getDoc = VisionResponse.parse({
+      projectId: "proj-1",
+      path: ".agent-flow/VISION.md",
+      exists: true,
+      vision: "# Vision\n",
+      rev,
+    });
+    expect(getDoc.rev).toBe(rev);
+    expect(
+      VisionResponse.safeParse({
+        projectId: "proj-1",
+        path: ".agent-flow/VISION.md",
+        exists: true,
+        vision: "# Vision\n",
+      }).success,
+    ).toBe(false);
+
+    const putReq = PutVisionRequest.parse({
+      vision: "# Updated\n",
+      expectedRev: rev,
+    });
+    expect(putReq.expectedRev).toBe(rev);
+
+    const putRes = PutVisionResponse.parse({
+      ok: true,
+      projectId: "proj-1",
+      path: ".agent-flow/VISION.md",
+      exists: true,
+      vision: "# Updated\n",
+      rev,
+    });
+    expect(putRes.ok).toBe(true);
+    expect(putRes.exists).toBe(true);
   });
 });

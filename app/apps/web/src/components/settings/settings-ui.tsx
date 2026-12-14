@@ -7,10 +7,12 @@ import {
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { t } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { getThemeRuntimeMeta, hydrateThemeFromServer } from "@/stores/theme";
 
 const fallback = defaultSettings();
 
@@ -25,16 +27,47 @@ export function useSettings(): {
   const queryClient = useQueryClient();
   const settings = useSnapshotData((s) => s.settings, fallback);
   const m = useMutation({
-    mutationFn: (patch: SettingsPatch) => client.updateSettings(patch),
-    onSuccess: (next) => {
-      queryClient.setQueryData<Snapshot>(snapshotKey, (s) => (s ? { ...s, settings: next } : s));
+    mutationFn: async ({
+      patch,
+      themeGeneration,
+    }: {
+      patch: SettingsPatch;
+      themeGeneration: number;
+    }) => {
+      const hasThemePatch = patch.appearance?.theme !== undefined;
+      const next = await client.updateSettings(patch);
+      return { next, hasThemePatch, themeGeneration };
+    },
+    onSuccess: ({ next, hasThemePatch, themeGeneration }) => {
+      const staleTheme = getThemeRuntimeMeta().choiceGeneration !== themeGeneration;
+      if (hasThemePatch && !staleTheme) {
+        hydrateThemeFromServer(next.appearance.theme, themeGeneration);
+      }
+      queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
+        if (!s) return s;
+        if (staleTheme) {
+          return {
+            ...s,
+            settings: {
+              ...next,
+              appearance: {
+                ...next.appearance,
+                theme: s.settings.appearance.theme,
+              },
+            },
+          };
+        }
+        return { ...s, settings: next };
+      });
     },
     onError: (e) => toast.error(t("settings.saveError"), { description: e.message }),
   });
   return {
     settings,
-    update: (patch) => m.mutate(patch),
-    updateAsync: (patch) => m.mutateAsync(patch),
+    update: (patch) => m.mutate({ patch, themeGeneration: getThemeRuntimeMeta().choiceGeneration }),
+    updateAsync: async (patch) =>
+      (await m.mutateAsync({ patch, themeGeneration: getThemeRuntimeMeta().choiceGeneration }))
+        .next,
     isPending: m.isPending,
   };
 }
@@ -113,17 +146,19 @@ export function Segmented<T extends string>({
       data-testid={testId}
     >
       {options.map((o) => (
-        <button
+        <Button
           key={o.value}
           type="button"
+          variant="unstyled"
+          size="unstyled"
           aria-pressed={value === o.value}
           disabled={o.disabled}
           title={o.title}
           onClick={() => onChange(o.value)}
-          className="ds-press hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:text-muted-foreground"
+          className="ds-press hover:text-foreground disabled:cursor-not-allowed disabled:opacity-[var(--op-muted)] disabled:hover:text-muted-foreground"
         >
           {o.label}
-        </button>
+        </Button>
       ))}
     </div>
   );

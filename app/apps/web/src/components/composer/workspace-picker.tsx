@@ -22,7 +22,7 @@ export function WorkspacePicker({ path }: { path: string }) {
           aria-label={t("composer.workspaceFallback")}
         >
           <FolderOpen className="size-3.5" />
-          {t("newSession.projectFolder")}
+          <span className="sr-only">{t("newSession.projectFolder")}</span>
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-80" data-testid="workspace-menu">

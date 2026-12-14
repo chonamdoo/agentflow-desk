@@ -955,3 +955,229 @@ fn home_relay_count_uses_numeric_turns_and_an_exact_turn_id() {
     assert_eq!(db.home_relay_count("home_%", 10).unwrap(), 3);
     assert_eq!(db.home_relay_count("home_%", 11).unwrap(), 4);
 }
+
+#[test]
+fn c53_prepare_batch_retry_cas_blocks_concurrent_duplicate_and_rejected_batch() {
+    assert_eq!(
+        af_desk_db::slice_ref_for_plan("plan-1", "plan-1:a"),
+        Some("a")
+    );
+    assert_eq!(
+        af_desk_db::slice_ref_for_plan("plan-1", "plan-1:a:retry-1"),
+        Some("a:retry-1")
+    );
+    assert_eq!(
+        af_desk_db::slice_ref_for_plan(
+            "plan-1",
+            &af_desk_db::plan_slice_request_id("plan-1", "a", 0)
+        ),
+        Some("a")
+    );
+    assert_eq!(
+        af_desk_db::slice_ref_for_plan(
+            "plan-1",
+            &af_desk_db::plan_slice_request_id("plan-1", "a:retry-1", 0)
+        ),
+        Some("a:retry-1")
+    );
+    assert_eq!(
+        af_desk_db::slice_attempt_for_plan(
+            "plan-1",
+            &af_desk_db::plan_slice_request_id("plan-1", "step:two", 3)
+        ),
+        Some(("step:two", 3))
+    );
+    assert_eq!(
+        af_desk_db::slice_attempt_for_plan(
+            "plan-1",
+            &af_desk_db::plan_slice_request_id("plan-1", "attempt-0:x", 1)
+        ),
+        Some(("attempt-0:x", 1))
+    );
+    assert_eq!(af_desk_db::slice_ref_for_plan("plan-1", "plan-2:a"), None);
+
+    let db = open_memory();
+    db.create_pm_plan_with_scoped_slices(
+        "proj-a",
+        "plan-rej",
+        "sha-rej",
+        "{}",
+        vec![
+            NewPmSwarmSlice {
+                mode: SliceMode::Plan,
+                plan_id: Some("plan-rej".to_string()),
+                plan_sha: Some("sha-rej".to_string()),
+                ..new_slice(
+                    "sr-1",
+                    &af_desk_db::plan_slice_request_id("plan-rej", "a", 0),
+                    0,
+                )
+            },
+            NewPmSwarmSlice {
+                mode: SliceMode::Plan,
+                plan_id: Some("plan-rej".to_string()),
+                plan_sha: Some("sha-rej".to_string()),
+                ..new_slice(
+                    "sr-2",
+                    &af_desk_db::plan_slice_request_id("plan-rej", "b", 0),
+                    0,
+                )
+            },
+        ],
+    )
+    .expect("create rejected plan");
+    db.decide_pm_batch("proj-a", "plan-rej", "sha-rej", false, |_, _| Ok(()))
+        .expect("reject batch");
+    let err = db
+        .prepare_pm_batch_retry(
+            "proj-a",
+            "plan-rej",
+            "sha-rej",
+            &[("b".to_string(), "sr-2".to_string())],
+            vec![NewPmSwarmSlice {
+                mode: SliceMode::Plan,
+                plan_id: Some("plan-rej".to_string()),
+                plan_sha: Some("sha-rej".to_string()),
+                ..new_slice(
+                    "sr-2-r1",
+                    &af_desk_db::plan_slice_request_id("plan-rej", "b", 1),
+                    0,
+                )
+            }],
+            |_, _| Ok(()),
+        )
+        .expect_err("rejected batch cannot retry");
+    assert_eq!(code_of(&err), "batch_rejected");
+
+    let path = temp_db_path("retry-cas");
+    let first = open_at(&path);
+    let second = open_at(&path);
+    first
+        .create_pm_plan_with_scoped_slices(
+            "proj-a",
+            "plan-1",
+            "sha-1",
+            "{}",
+            vec![
+                plan_slice("s1", &af_desk_db::plan_slice_request_id("plan-1", "a", 0)),
+                plan_slice("s2", &af_desk_db::plan_slice_request_id("plan-1", "b", 0)),
+            ],
+        )
+        .expect("create plan");
+    first
+        .decide_pm_batch("proj-a", "plan-1", "sha-1", true, |_, _| Ok(()))
+        .expect("approve");
+    first.claim_pm_swarm_slice_slot("s1").expect("claim s1");
+    first
+        .record_pm_swarm_slice_run("s1", "run-1")
+        .expect("record run-1");
+    let obs = first
+        .record_pm_swarm_slice_model_observation("s1", "match")
+        .expect("record observation");
+    assert_eq!(obs.model_observation_status, "match");
+    first
+        .transition_pm_swarm_slice("s2", SliceState::Approved, SliceState::Withdrawn)
+        .expect("withdraw s2");
+
+    let retry_req_id = af_desk_db::plan_slice_request_id("plan-1", "b", 1);
+    let barrier = Arc::new(Barrier::new(2));
+    let spawn = |handle: DeskDb, new_id: &'static str, req_id: String| {
+        let barrier = Arc::clone(&barrier);
+        thread::spawn(move || {
+            barrier.wait();
+            handle.prepare_pm_batch_retry(
+                "proj-a",
+                "plan-1",
+                "sha-1",
+                &[("b".to_string(), "s2".to_string())],
+                vec![plan_slice(new_id, &req_id)],
+                |_, _| Ok(()),
+            )
+        })
+    };
+    let results = [
+        spawn(first, "s2-retry-1", retry_req_id.clone()),
+        spawn(second, "s2-retry-2", retry_req_id.clone()),
+    ]
+    .into_iter()
+    .map(|h| h.join().expect("join"))
+    .collect::<Vec<_>>();
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    let loser = results
+        .iter()
+        .find_map(|r| r.as_ref().err())
+        .expect("loser");
+    assert_eq!(code_of(loser), "retry_already_in_progress");
+
+    let reopened = open_at(&path);
+    let all = reopened.list_pm_plan_slices("proj-a", "plan-1").unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[2].state, SliceState::Approved);
+    assert_eq!(all[2].request_id, retry_req_id);
+}
+
+#[test]
+fn c53_retry_suffix_slice_ref_stays_distinct_from_base_ref() {
+    let db = open_memory();
+    db.create_pm_plan_with_scoped_slices(
+        "proj-a",
+        "plan-collide",
+        "sha-collide",
+        "{}",
+        vec![
+            NewPmSwarmSlice {
+                mode: SliceMode::Plan,
+                plan_id: Some("plan-collide".to_string()),
+                plan_sha: Some("sha-collide".to_string()),
+                ..new_slice(
+                    "sa-0",
+                    &af_desk_db::plan_slice_request_id("plan-collide", "a", 0),
+                    0,
+                )
+            },
+            NewPmSwarmSlice {
+                mode: SliceMode::Plan,
+                plan_id: Some("plan-collide".to_string()),
+                plan_sha: Some("sha-collide".to_string()),
+                ..new_slice(
+                    "sa-r1-0",
+                    &af_desk_db::plan_slice_request_id("plan-collide", "a:retry-1", 0),
+                    0,
+                )
+            },
+        ],
+    )
+    .expect("create plan");
+    db.decide_pm_batch("proj-a", "plan-collide", "sha-collide", true, |_, _| Ok(()))
+        .expect("approve");
+    let retried = db
+        .prepare_pm_batch_retry(
+            "proj-a",
+            "plan-collide",
+            "sha-collide",
+            &[("a".to_string(), "sa-0".to_string())],
+            vec![NewPmSwarmSlice {
+                mode: SliceMode::Plan,
+                plan_id: Some("plan-collide".to_string()),
+                plan_sha: Some("sha-collide".to_string()),
+                ..new_slice(
+                    "sa-1",
+                    &af_desk_db::plan_slice_request_id("plan-collide", "a", 1),
+                    0,
+                )
+            }],
+            |_, _| Ok(()),
+        )
+        .expect("retry only a");
+    assert_eq!(retried.len(), 1);
+    assert_eq!(
+        af_desk_db::slice_attempt_for_plan("plan-collide", &retried[0].request_id),
+        Some(("a", 1))
+    );
+    let listed = db.list_pm_plan_slices("proj-a", "plan-collide").unwrap();
+    assert_eq!(listed.len(), 3);
+    assert_eq!(
+        af_desk_db::slice_attempt_for_plan("plan-collide", &listed[1].request_id),
+        Some(("a:retry-1", 0))
+    );
+}

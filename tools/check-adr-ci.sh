@@ -145,6 +145,7 @@ SERVER_TEST_TARGETS=(
   "dc3_grounding_wiring_e2e"
   "dc4_session_turn_origin"
   "dc4_decision_metrics_e2e"
+  "conversation_recall_cr1_e2e"
   "policy_shadow_e2e"
   "policy_stop_enforce_e2e"
   "policy_provider_model_enforce_e2e"
@@ -170,8 +171,14 @@ SERVER_TEST_TARGETS=(
   "provider_contract_n02_e2e"
   "c48_project_agents_hooks_compaction_e2e"
   "lsp_manager_ls1_e2e"
+  "lsp_manager_ls2_e2e"
   "incidents_c36_e2e"
   "bot_dashboard_n01_e2e"
+  "routine_boundaries_n03_e2e"
+  "c53_swarm_parallel_retry_e2e"
+  "review_quota_db_adapter"
+  "project_materials_e2e"
+  "review_entitlement_race"
 )
 
 SERVER_LIB_TEST_FILTERS=(

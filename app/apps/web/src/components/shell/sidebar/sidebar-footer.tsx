@@ -10,7 +10,7 @@ import { useI18n } from "@/lib/i18n";
 import { runnerStatusText } from "@/lib/runner-status";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
-import { resolveTheme, useThemeStore } from "@/stores/theme";
+import { useResolvedTheme, useThemeStore } from "@/stores/theme";
 import { useUiStore } from "@/stores/ui";
 
 function IconButton({
@@ -30,7 +30,7 @@ function IconButton({
         <Button
           variant="ghost"
           size="icon-sm"
-          className="shrink-0 text-muted-foreground"
+          className="size-8 pointer-coarse:size-[var(--sz-control-lg)] shrink-0 rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]"
           onClick={onClick}
           aria-label={label}
           data-testid={testId}
@@ -47,12 +47,11 @@ function IconButton({
 export function SidebarFooter({ compact = false }: { compact?: boolean }) {
   const runner = useConnectionStore((s) => s.runner);
   const socket = useConnectionStore((s) => s.socket);
-  const preference = useThemeStore((s) => s.preference);
-  const toggleTheme = useThemeStore((s) => s.toggle);
+  const setThemePreference = useThemeStore((s) => s.setPreference);
   const openShortcuts = useUiStore((s) => s.setShortcutsOpen);
   const { lang, setLanguage, t } = useI18n();
   const { update } = useSettings();
-  const dark = resolveTheme(preference) === "dark";
+  const dark = useResolvedTheme() === "dark";
 
   const { tone, label, detail } = runnerStatusText(socket, runner);
   const handleToggleLanguage = () => {
@@ -60,24 +59,27 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
     setLanguage(next);
     update({ appearance: { language: next } });
   };
+  const handleToggleTheme = () => {
+    const next = dark ? "light" : "dark";
+    setThemePreference(next);
+    update({ appearance: { theme: next } });
+  };
 
   return (
     <div
       className={cn(
-        "flex border-t border-sidebar-border p-2",
-        compact ? "flex-col items-center gap-1" : "items-center gap-0.5",
+        "flex border-t border-[var(--line)] px-2.5 py-1.5",
+        compact ? "flex-col items-center gap-1" : "min-h-[38px] items-center gap-0.5",
       )}
     >
       {!compact && (
         <div
-          className="flex min-w-0 flex-1 items-center gap-2 px-1.5 text-2xs text-muted-foreground"
+          className="flex min-w-0 flex-1 items-center gap-[var(--s2u)] px-[var(--s1_5u)] text-[length:var(--t-2xs)] text-[var(--fg3)]"
           role="status"
           title={detail}
         >
           <StatusDot tone={tone} />
-          <span className={runner?.responsive === false ? "min-w-0 wrap-break-word" : "truncate"}>
-            {label}
-          </span>
+          <span className="min-w-0 truncate whitespace-nowrap">{label}</span>
           {isMockMode && (
             <span className="rounded border border-border px-1 text-3xs tracking-wide text-muted-foreground/80 uppercase">
               mock
@@ -103,7 +105,7 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
       </IconButton>
       <IconButton
         label={dark ? t("footer.lightTheme") : t("footer.darkTheme")}
-        onClick={toggleTheme}
+        onClick={handleToggleTheme}
       >
         {dark ? <Sun /> : <Moon />}
       </IconButton>
@@ -113,7 +115,7 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
             <Button
               variant="ghost"
               size="icon-sm"
-              className="shrink-0 text-muted-foreground"
+              className="size-8 pointer-coarse:size-[var(--sz-control-lg)] shrink-0 rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]"
               aria-label={t("footer.settings")}
               asChild
             >

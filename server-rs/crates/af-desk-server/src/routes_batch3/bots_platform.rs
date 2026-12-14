@@ -2628,6 +2628,18 @@ async fn handle_rooms_route(
     let room_id = rid.to_string();
     match action {
         "messages" => {
+            if let Some(resp) = crate::conversation_recall::maybe_reject_room_quote_promotion(
+                ctx.db,
+                ctx.actor,
+                &room_id,
+                &body,
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+            .await
+            {
+                return Some(resp);
+            }
             let mut body = body;
             let Some(sender) = room_sender(ctx, &room_id) else {
                 return Some(ctx.err(
@@ -2644,6 +2656,46 @@ async fn handle_rooms_route(
                     "room_sender_changed",
                     "Room sender changed",
                 ));
+            }
+            let guard_ctx = ctx.as_material_guard();
+            let deep_drill = body
+                .get("deepDrill")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let reply_target_bot_id = body
+                .get("replyTarget")
+                .and_then(Value::as_object)
+                .filter(|rt| rt.get("mode").and_then(Value::as_str) == Some("bot"))
+                .and_then(|rt| rt.get("botId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let explicit_target_bot_id = body
+                .get("handoffToBotId")
+                .or_else(|| body.get("toBotId"))
+                .or_else(|| body.get("targetBotId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let body_project_id = body
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
+                &guard_ctx,
+                &body,
+                crate::project_materials::MaterialSendTarget::RoomMessage {
+                    room_id: &room_id,
+                    reply_target_bot_id,
+                    explicit_target_bot_id,
+                    deep_drill,
+                    body_project_id,
+                },
+            )
+            .await
+            {
+                return Some(*resp);
             }
             let key =
                 match af_desk_db::rooms::RoomSendKey::from_request(&sender.principal, &mut body) {
@@ -5246,6 +5298,25 @@ async fn handle_bot_subroute(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let guard_ctx = ctx.as_material_guard();
+            let body_project_id = raw_body
+                .get("projectId")
+                .or_else(|| raw_body.get("linkedProjectId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
+                &guard_ctx,
+                &raw_body,
+                crate::project_materials::MaterialSendTarget::BotMessage {
+                    bot_id: &bot_id,
+                    body_project_id,
+                },
+            )
+            .await
+            {
+                return Some(*resp);
+            }
             let data_dir_for_att = ctx.data_dir.to_path_buf();
             let bid_lookup = bot_id.clone();
             let canonical_bid = match run_db(ctx.db, move |db| {
@@ -6539,6 +6610,18 @@ async fn handle_bot_subroute(
             }
             Err(err) => db_error_response(err, &b1),
         });
+    }
+
+    if let Some(resp) =
+        crate::routes_batch3::bot_result_checklists::handle_bot_result_checklist_route(
+            bot_id.clone(),
+            tail,
+            method,
+            ctx,
+        )
+        .await
+    {
+        return Some(resp);
     }
 
     if let Some(resp) = crate::routes_batch3::bot_genui_skills::handle_bot_genui_route(

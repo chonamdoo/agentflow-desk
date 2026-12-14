@@ -42,6 +42,11 @@ import { QaResultEvent } from "./qa";
 import { PtyId } from "./runner/commands";
 import { RunnerDeletedPayload, RunnerRecordRef, RunnerRegisteredPayload } from "./runners";
 import { Settings } from "./settings";
+import {
+  SessionToolApprovalRequestedPayload,
+  SessionToolApprovalResolvedPayload,
+} from "./tool-approvals";
+import { SessionWorkItemsUpdatedPayload } from "./work-items";
 import { Checkpoint, QueuedMessage, SetupStep } from "./workbench";
 
 export const BotUpdatedPayload = z
@@ -798,6 +803,9 @@ const EventEnvelopeUnion = z.discriminatedUnion("type", [
   globalEvent("host.mode_changed", HostModeChangedPayload),
   globalEvent("qa.result", QaResultEvent),
   globalEvent("provider.failover", ProviderFailoverPayload),
+  globalEvent("session.work_items.updated", SessionWorkItemsUpdatedPayload),
+  globalEvent("session.tool_approval.requested", SessionToolApprovalRequestedPayload),
+  globalEvent("session.tool_approval.resolved", SessionToolApprovalResolvedPayload),
 ]);
 export const EventEnvelope = z.preprocess(normalizeLegacyEventEnvelope, EventEnvelopeUnion);
 export type EventEnvelope = z.infer<typeof EventEnvelope>;

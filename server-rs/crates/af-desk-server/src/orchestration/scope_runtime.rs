@@ -4,11 +4,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use af_desk_db::{DbError, DeskDb, PmSwarmSlice, SliceState};
+use af_desk_db::{DbError, DeskDb, PmSwarmSlice, SliceState, slice_ref_for_plan};
 use serde::Serialize;
 
 use crate::config::{AFDESK_HOME_ENV_VAR, resolve_user_home_resolution};
-use crate::features::af_cli::attach_plan::parse_all_board_snapshot;
+use crate::features::af_cli::attach_plan::{BoardSnapshot, parse_all_board_snapshot};
 use crate::features::af_cli::cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
 use crate::routes_batch1::run_db;
 use crate::swarm_scope_core::{
@@ -91,6 +91,9 @@ impl RunWorktreeResolver for AfBoardRunWorktrees {
             let mut map = BTreeMap::new();
             for project in &board.projects {
                 for run in &project.runs {
+                    if run.releases_lease() {
+                        continue;
+                    }
                     if let Some(worktree) = run.worktree.as_deref().filter(|w| !w.is_empty()) {
                         map.insert(run.run.clone(), PathBuf::from(worktree));
                     }
@@ -117,10 +120,17 @@ pub struct ProjectPlanScopeCheck {
     pub degraded: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectBoardScopeMeasurement {
+    pub status: ProjectScopeStatus,
+    pub dirty_by_run: BTreeMap<String, Vec<String>>,
+    pub released_run_ids: BTreeSet<String>,
+}
+
 fn slice_holds_lease(slice: &PmSwarmSlice) -> bool {
     matches!(
         slice.state,
-        SliceState::Approved | SliceState::Submitting | SliceState::Submitted
+        SliceState::Approved | SliceState::Submitting | SliceState::Submitted | SliceState::Unknown
     )
 }
 
@@ -130,9 +140,54 @@ fn parse_declared(raw: &str) -> Option<Vec<String>> {
 
 /// Builds the ACTIVE lease set (approved, submitting, submitted slices) from a project's slices.
 pub fn active_leases_from_slices(slices: &[PmSwarmSlice]) -> Vec<ActiveLease> {
+    active_leases_from_slices_excluding_runs(slices, &BTreeSet::new())
+}
+
+fn latest_slice_id_by_plan_ref(slices: &[PmSwarmSlice]) -> BTreeMap<(String, String), String> {
+    let mut latest = BTreeMap::new();
+    for slice in slices {
+        if let Some(plan_id) = slice.plan_id.as_deref()
+            && let Some(slice_ref) = slice_ref_for_plan(plan_id, &slice.request_id)
+        {
+            latest.insert(
+                (plan_id.to_string(), slice_ref.to_string()),
+                slice.slice_id.clone(),
+            );
+        }
+    }
+    latest
+}
+
+fn is_superseded_plan_slice(
+    slice: &PmSwarmSlice,
+    latest_by_ref: &BTreeMap<(String, String), String>,
+) -> bool {
+    let Some(plan_id) = slice.plan_id.as_deref() else {
+        return false;
+    };
+    let Some(slice_ref) = slice_ref_for_plan(plan_id, &slice.request_id) else {
+        return false;
+    };
+    latest_by_ref
+        .get(&(plan_id.to_string(), slice_ref.to_string()))
+        .is_some_and(|latest_id| latest_id != &slice.slice_id)
+}
+
+pub fn active_leases_from_slices_excluding_runs(
+    slices: &[PmSwarmSlice],
+    released_run_ids: &BTreeSet<String>,
+) -> Vec<ActiveLease> {
+    let latest_by_ref = latest_slice_id_by_plan_ref(slices);
     slices
         .iter()
         .filter(|slice| slice_holds_lease(slice))
+        .filter(|slice| !is_superseded_plan_slice(slice, &latest_by_ref))
+        .filter(|slice| {
+            !slice
+                .af_run_id
+                .as_deref()
+                .is_some_and(|run_id| released_run_ids.contains(run_id))
+        })
         .map(
             |slice| match parse_declared(&slice.declared_owned_paths_json) {
                 Some(paths) => ActiveLease {
@@ -151,6 +206,42 @@ pub fn active_leases_from_slices(slices: &[PmSwarmSlice]) -> Vec<ActiveLease> {
             },
         )
         .collect()
+}
+
+pub fn live_dirty_leases(dirty_by_run: &BTreeMap<String, Vec<String>>) -> Vec<ActiveLease> {
+    dirty_by_run
+        .iter()
+        .filter(|(_, paths)| !paths.is_empty())
+        .map(|(run_id, paths)| ActiveLease {
+            lease_id: format!("dirty:{run_id}"),
+            patterns: paths.clone(),
+            recovered_from_orphan: true,
+        })
+        .collect()
+}
+
+pub fn released_runs_from_board(board: &BoardSnapshot) -> BTreeSet<String> {
+    let mut released = BTreeSet::new();
+    for project in &board.projects {
+        for run in &project.runs {
+            if run.releases_lease() {
+                released.insert(run.run.clone());
+            }
+        }
+        for card in &project.cards {
+            if (card.card_state.eq_ignore_ascii_case("cancelled")
+                || card.card_state.eq_ignore_ascii_case("canceled")
+                || card.card_state.eq_ignore_ascii_case("aborted")
+                || card.card_state.eq_ignore_ascii_case("failed")
+                || card.card_state.eq_ignore_ascii_case("error")
+                || card.card_state.eq_ignore_ascii_case("merged"))
+                && let Some(run_id) = card.run.as_deref()
+            {
+                released.insert(run_id.to_string());
+            }
+        }
+    }
+    released
 }
 
 struct ScopeEntry {
@@ -349,6 +440,131 @@ pub async fn compute_project_scope_status_with(
         completion_withheld: !conflicts.is_empty(),
         conflicts,
         degraded: join_degraded(degraded),
+    })
+}
+
+pub async fn compute_project_scope_status_for_board(
+    db: &Arc<DeskDb>,
+    project_id: &str,
+    project_root: &Path,
+    board: Option<&BoardSnapshot>,
+    extra_excluded_runs: &BTreeSet<String>,
+) -> Result<ProjectBoardScopeMeasurement, DbError> {
+    let mut released_run_ids = board.map(released_runs_from_board).unwrap_or_default();
+    released_run_ids.extend(extra_excluded_runs.iter().cloned());
+
+    let listed_project = project_id.to_string();
+    let all_project_slices = run_db(db, move |db| db.list_pm_swarm_slices(&listed_project)).await?;
+    let latest_by_ref = latest_slice_id_by_plan_ref(&all_project_slices);
+    let active: Vec<PmSwarmSlice> = all_project_slices
+        .into_iter()
+        .filter(slice_holds_lease)
+        .filter(|slice| !is_superseded_plan_slice(slice, &latest_by_ref))
+        .filter(|slice| {
+            !slice
+                .af_run_id
+                .as_deref()
+                .is_some_and(|run_id| released_run_ids.contains(run_id))
+        })
+        .collect();
+    if active.is_empty() {
+        return Ok(ProjectBoardScopeMeasurement {
+            status: ProjectScopeStatus::default(),
+            dirty_by_run: BTreeMap::new(),
+            released_run_ids,
+        });
+    }
+
+    let mut degraded = BTreeSet::new();
+    let mut worktrees = BTreeMap::new();
+    match board {
+        Some(snapshot) => {
+            for project in &snapshot.projects {
+                for run in &project.runs {
+                    if released_run_ids.contains(&run.run) {
+                        continue;
+                    }
+                    if let Some(worktree) = run.worktree.as_deref().filter(|w| !w.is_empty()) {
+                        worktrees.insert(run.run.clone(), PathBuf::from(worktree));
+                    }
+                }
+            }
+        }
+        None => {
+            if active.iter().any(|slice| slice.af_run_id.is_some()) {
+                degraded.insert("af_board_unavailable".to_string());
+            }
+        }
+    }
+
+    let entries: Vec<ScopeEntry> = active
+        .iter()
+        .map(|slice| ScopeEntry {
+            slice_id: slice.slice_id.clone(),
+            run_id: slice.af_run_id.clone(),
+            declared: parse_declared(&slice.declared_owned_paths_json),
+            worktree: slice
+                .af_run_id
+                .as_ref()
+                .and_then(|run| worktrees.get(run).cloned()),
+        })
+        .collect();
+
+    let root = project_root.to_path_buf();
+    let measurement = match tokio::task::spawn_blocking(move || measure_scope(&root, entries)).await
+    {
+        Ok(measurement) => measurement,
+        Err(err) => {
+            degraded.insert(format!("scope_measure_failed:{err}"));
+            return Ok(ProjectBoardScopeMeasurement {
+                status: ProjectScopeStatus {
+                    completion_withheld: true,
+                    degraded: join_degraded(degraded),
+                    ..ProjectScopeStatus::default()
+                },
+                dirty_by_run: BTreeMap::new(),
+                released_run_ids,
+            });
+        }
+    };
+    degraded.extend(measurement.degraded);
+
+    let dirty_by_run: BTreeMap<String, Vec<String>> = measurement
+        .runs
+        .iter()
+        .map(|run| (run.run_id.clone(), run.dirty_paths.clone()))
+        .collect();
+    let frozen = default_frozen_for_tree(&measurement.tracked);
+    let drift_report = evaluate_runtime_overlaps(&measurement.runs, &frozen, &measurement.tracked);
+    let ownership_runs: Vec<ActiveRunScopeSnapshot> = measurement
+        .runs
+        .iter()
+        .map(|run| ActiveRunScopeSnapshot {
+            dirty_paths: run
+                .dirty_paths
+                .iter()
+                .filter(|path| find_protected_root_hit(path).is_none())
+                .cloned()
+                .collect(),
+            ..run.clone()
+        })
+        .collect();
+    let conflict_report = evaluate_runtime_overlaps(&ownership_runs, &frozen, &measurement.tracked);
+
+    let degraded_reason = join_degraded(degraded);
+    let conflicts = conflict_report.conflicts;
+    let scope_drift = drift_report.scope_drifts;
+    let completion_withheld =
+        !conflicts.is_empty() || !scope_drift.is_empty() || degraded_reason.is_some();
+    Ok(ProjectBoardScopeMeasurement {
+        status: ProjectScopeStatus {
+            scope_drift,
+            completion_withheld,
+            conflicts,
+            degraded: degraded_reason,
+        },
+        dirty_by_run,
+        released_run_ids,
     })
 }
 
@@ -838,5 +1054,73 @@ mod tests {
         let bad = leases.iter().find(|l| l.lease_id == "s-bad").expect("bad");
         assert!(bad.recovered_from_orphan);
         assert_eq!(bad.patterns, vec!["**".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn c53_unknown_slice_holds_lease_and_aborted_run_is_excluded_from_conflicts() {
+        let repo = TempRepo::init();
+        let wt_a = repo.add_worktree("wt-a");
+        let wt_b = repo.add_worktree("wt-b");
+        fs::write(wt_a.join("crates/a/src/lib.rs"), "pub fn f() { 1; }\n").expect("edit a");
+        fs::write(wt_b.join("crates/a/src/lib.rs"), "pub fn f() { 9; }\n").expect("edit b->a");
+        let db = test_db();
+        add_slice(&db, "s-unk", "[\"crates/b/**\"]", "unknown", None);
+        let check = plan_slices_scope_check_for_project_at_oid(
+            &db,
+            "p1",
+            &repo.main_dir,
+            &repo.base_oid,
+            &[candidate("c-overlap", "crates/b/src/**")],
+        )
+        .await
+        .expect("check");
+        assert!(!check.verdicts[0].accepted);
+        assert_eq!(check.verdicts[0].reason_code, Some("overlaps_active_lease"));
+
+        add_slice(&db, "sa", "[\"crates/a/**\"]", "submitted", Some("run-a"));
+        add_slice(&db, "sb", "[\"crates/b/**\"]", "submitted", Some("run-b"));
+        let board = BoardSnapshot {
+            projects: vec![crate::features::af_cli::attach_plan::BoardProject {
+                id: "p1".to_string(),
+                runs: vec![
+                    crate::features::af_cli::attach_plan::BoardRun {
+                        run: "run-a".to_string(),
+                        desired: Some("done".to_string()),
+                        card_state: Some("DONE".to_string()),
+                        worktree: Some(wt_a.display().to_string()),
+                        ..crate::features::af_cli::attach_plan::BoardRun::default()
+                    },
+                    crate::features::af_cli::attach_plan::BoardRun {
+                        run: "run-b".to_string(),
+                        desired: Some("aborted".to_string()),
+                        card_state: Some("CANCELLED".to_string()),
+                        worktree: Some(wt_b.display().to_string()),
+                        ..crate::features::af_cli::attach_plan::BoardRun::default()
+                    },
+                ],
+                ..crate::features::af_cli::attach_plan::BoardProject::default()
+            }],
+        };
+        let measured = compute_project_scope_status_for_board(
+            &db,
+            "p1",
+            &repo.main_dir,
+            Some(&board),
+            &BTreeSet::new(),
+        )
+        .await
+        .expect("measure");
+        assert!(measured.released_run_ids.contains("run-b"));
+        assert!(
+            measured.status.conflicts.is_empty(),
+            "{:?}",
+            measured.status
+        );
+        assert!(!measured.status.completion_withheld);
+        assert_eq!(
+            measured.dirty_by_run.get("run-a"),
+            Some(&vec!["crates/a/src/lib.rs".to_string()])
+        );
+        assert!(!measured.dirty_by_run.contains_key("run-b"));
     }
 }

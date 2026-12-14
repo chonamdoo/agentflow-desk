@@ -132,6 +132,7 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
     active: safeActive,
     setActive,
     dismiss: () => setDismissedAt(trigger?.start ?? null),
+    reopen: () => setDismissedAt(null),
     title:
       trigger?.kind === "mention" ? t("composer.filesTitle") : t("composer.commandsAndSkillsTitle"),
   };

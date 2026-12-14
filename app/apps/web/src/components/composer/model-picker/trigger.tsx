@@ -11,7 +11,6 @@ import { DEFAULT_MODEL_ID, modelName, type ResolvedModel, triggerText } from "./
 export const TRIGGER_CLASS =
   "h-7 gap-1.5 px-2 text-xs font-normal text-muted-foreground hover:text-foreground data-[state=open]:bg-accent data-[state=open]:text-foreground";
 
-/** The picker's button: provider mark, model, and the effort as bars plus its name. */
 export function PickerTrigger({
   providerId,
   accountLabel,
@@ -29,22 +28,40 @@ export function PickerTrigger({
   accountLabel?: string | null;
   provider: ProviderInfo | undefined;
   resolved: ResolvedModel;
-  /** Shown when the provider (and so the model) isn't known to the runner. */
   modelId: string | null;
   effort: ReasoningEffort | null;
   levels: ReasoningEffort[];
   placeholder: string;
   ready: boolean;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const localizeModelLabel = (raw: string): string => {
+    if (lang !== "ko") return raw;
+    if (raw === "Default (recommended)") return t("composer.model.defaultRecommended");
+    if (raw === "Default") return t("composer.model.defaultShort");
+    if (raw.startsWith("Default (") && raw.endsWith(")")) {
+      return t("composer.model.defaultWithName", { name: raw.slice("Default (".length, -1) });
+    }
+    return raw;
+  };
   const unlisted =
     modelId === null || modelId === DEFAULT_MODEL_ID
       ? `${providerId} · ${t("composer.defaultModel")}`
       : modelId;
-  const text = providerId ? (provider ? triggerText(provider, resolved) : unlisted) : placeholder;
+  const resolvedModelName = modelName(resolved);
+  const localizedModelName = resolvedModelName ? localizeModelLabel(resolvedModelName) : null;
+  const text = providerId
+    ? provider
+      ? localizedModelName
+        ? provider.models.length <= 1 && !resolved.missing
+          ? `${provider.displayName} · ${localizedModelName}`
+          : localizedModelName
+        : triggerText(provider, resolved)
+      : unlisted
+    : placeholder;
   const name = providerId
     ? provider
-      ? [provider.displayName, modelName(resolved)].filter(Boolean).join(" ")
+      ? [provider.displayName, localizedModelName].filter(Boolean).join(" ")
       : unlisted
     : placeholder;
   const effortName = effort && t(`composer.effort.${effort}`);
@@ -57,11 +74,11 @@ export function PickerTrigger({
     .join(", ");
   return (
     <Button
+      data-composer-picker="model"
       variant="ghost"
       size="sm"
       aria-label={t("composer.modelLabel", { name: title })}
       title={title}
-      // Shrinks in a narrow composer: the model name truncates before anything overflows.
       className={cn(TRIGGER_CLASS, "min-w-0 shrink", className)}
       {...props}
     >
@@ -84,7 +101,7 @@ export function PickerTrigger({
           {accountLabel}
         </span>
       )}
-      {effort && (
+      {effort && effortName && (
         <span className="flex shrink-0 items-center gap-1.5 pl-0.5">
           <EffortGlyph level={levels.indexOf(effort) + 1} of={levels.length} />
           {effortName}

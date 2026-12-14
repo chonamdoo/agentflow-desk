@@ -102,6 +102,7 @@ import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotApprovalItem
@@ -413,7 +414,7 @@ private fun ThreadBotRow(
     val tokens = AgentFlowTokens.colors
     DsCard(onClick = onClick) {
         Row(
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             BotAvatar(seed = bot.botId, state = bot.characterState, size = 44.dp)
@@ -720,9 +721,9 @@ fun BotThreadScreen(
                     .verticalScroll(rememberScrollState())
                     .navigationBarsPadding()
                     .imePadding()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 32.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .padding(horizontal = AgentFlowSpacing.s5u)
+                    .padding(bottom = AgentFlowSpacing.s7u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
                 ScreenTitle(sheetForm.title.ifBlank { "정보 입력" })
                 Text(
@@ -831,7 +832,7 @@ private fun BotThreadMessageList(
         conversationKey = bot?.botId,
         hasMessages = workingCard != null || timelineRows.isNotEmpty(),
         modifier = modifier.then(if (bot == null) Modifier.navigationBarsPadding() else Modifier),
-        bottomPadding = if (bot == null) 48.dp else 24.dp,
+        bottomPadding = if (bot == null) AgentFlowSpacing.s8u else AgentFlowSpacing.s6u,
     ) {
         item(key = "back", contentType = "back") { BackHeader(onBack = onBack, label = "봇") }
         if (bot == null) {
@@ -902,7 +903,7 @@ private fun BotThreadMessageList(
             val approvalId = (submitState as? FormSubmitState.Accepted)?.approvalId
                 ?: block.approvalId
                 ?: approvals.firstOrNull { it.actionId == "genui:${block.blockId}" }?.approvalId
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                 BandedFrame(botName = bot.displayName) {
                     val frameTitle = when (submitState) {
                         is FormSubmitState.Accepted -> "보낸 값"
@@ -1146,7 +1147,7 @@ private fun BotThreadMessageList(
                 DsCard(modifier = Modifier.testTag("mcp-row-${install.installId}")) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(
@@ -1333,7 +1334,7 @@ private fun BotThreadHeader(
     )
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             BotAvatar(seed = bot.identitySeed, state = bot.characterState, size = 48.dp, ground = tokens.bg)
@@ -1343,7 +1344,7 @@ private fun BotThreadHeader(
             }
         }
         FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             verticalArrangement = Arrangement.spacedBy(6.dp),
             itemVerticalAlignment = Alignment.CenterVertically,
         ) {
@@ -1359,7 +1360,7 @@ private fun BotThreadHeader(
         if (MobileScope.isMobileOwner(scope)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 SecondaryActionButton(
@@ -1471,7 +1472,7 @@ private fun WorkflowRunCard(
             } else {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
                     PrimaryActionButton(
                         label = "승인",
@@ -1753,8 +1754,8 @@ private fun InlineGenUiSubmitBar(
             .fillMaxWidth()
             .background(tokens.s1)
             .border(1.dp, tokens.line)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
         Text("보내면 승인 카드로 올라갑니다", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
         if (missing.isEmpty()) {
@@ -1891,8 +1892,8 @@ private fun BotChatComposerSlot(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             FilterPill(
@@ -1967,7 +1968,7 @@ private fun BotThreadInlineQaCard(
                 QaPlatform.IOS -> "iPhone 16 Sim"
             }
     }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
         DsCard(borderColorOverride = borderColor) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2088,7 +2089,7 @@ private fun BotThreadInlineQaCard(
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(platform.label, style = MaterialTheme.typography.bodyMedium, color = tokens.fg, modifier = Modifier.weight(1f))
@@ -2208,7 +2209,7 @@ private fun McpPreSendPreviewTray(
         modifier = Modifier
             .fillMaxWidth()
             .background(tokens.s1)
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Text(

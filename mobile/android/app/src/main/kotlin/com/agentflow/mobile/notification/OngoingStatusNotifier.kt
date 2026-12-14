@@ -9,18 +9,17 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.agentflow.mobile.MainActivity
 import com.agentflow.mobile.R
-import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.BoardCard
+import com.agentflow.mobile.core.model.BoardProjection
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
-/** Persistent notification: `AgentFlow · 3개 실행 중 · 사람 승인 2`. Counts come from the latest snapshot only. */
 @Singleton
 class OngoingStatusNotifier @Inject constructor(
     @ApplicationContext private val context: Context,
 ) {
-    fun update(cards: List<BoardCard>) = context.postNotificationIfPermitted(NOTIFICATION_ID) {
+    fun update(cards: List<BoardCard>): Boolean = context.postNotificationIfPermitted(NOTIFICATION_ID) {
         val counts = BoardProjection.ongoingCounts(cards)
         ensureChannel()
         val open = PendingIntentFactory.openApp(context)
@@ -30,6 +29,7 @@ class OngoingStatusNotifier @Inject constructor(
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setContentIntent(open)
             .build()
@@ -47,6 +47,7 @@ class OngoingStatusNotifier @Inject constructor(
                     NotificationChannel(CHANNEL_ID, "고정 알림", NotificationManager.IMPORTANCE_LOW).apply {
                         description = "실행 중인 작업과 사람 승인 대기 수를 보여 줍니다."
                         setShowBadge(false)
+                        lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
                     },
                 )
             }
