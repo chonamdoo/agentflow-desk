@@ -2122,7 +2122,14 @@ impl DeskDb {
                     });
                 }
                 if spot.get("issue").is_some_and(|v| !v.is_null()) {
-                    return Err(spot_check_publication_conflict("filed"));
+                    let sample_key = spot
+                        .get("sampledAt")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("");
+                    let existing =
+                        load_spot_check_publication_on_tx(tx, project_id, item_id, sample_key)?;
+                    return Err(spot_check_publication_conflict("filed", existing.as_ref()));
                 }
                 let normalized_note = SpotCheckVerdict::Problem
                     .validated_note(spot.get("note").and_then(Value::as_str))
@@ -2209,7 +2216,9 @@ impl DeskDb {
                         .get("issue")
                         .is_some_and(|v| !v.is_null())
                 {
-                    return Err(spot_check_publication_conflict("filed"));
+                    let existing =
+                        load_spot_check_publication_on_tx(tx, project_id, item_id, sample_key)?;
+                    return Err(spot_check_publication_conflict("filed", existing.as_ref()));
                 }
                 let now = now_iso();
                 let changed = tx.execute(
