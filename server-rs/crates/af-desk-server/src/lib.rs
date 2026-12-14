@@ -34,6 +34,7 @@ pub mod host_adopt;
 pub mod host_cli;
 pub mod http1;
 pub mod lock;
+pub mod lsp_manager;
 pub mod mcp_contract;
 pub mod mcp_marketplace_runtime;
 pub mod mcp_schema_compat;
@@ -77,6 +78,8 @@ pub mod static_web;
 pub mod storage_maintenance_task;
 pub mod swarm_scope_core;
 pub mod tailscale_serve;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod tool_approvals;
 pub mod triangulation;
 mod turn_files;

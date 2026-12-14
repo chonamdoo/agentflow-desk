@@ -136,7 +136,7 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
     const gallery = screen.getByTestId("bot-pack-gallery");
     expect(gallery.textContent).toContain("추천 봇 팩 (9)");
     expect(gallery.textContent).toContain("안전 모드 추가");
-    expect(screen.getByTestId("open-templates-gallery-btn").textContent).toBe("35개 템플릿 갤러리");
+    expect(screen.getByTestId("open-templates-gallery-btn").textContent).toBe("36개 템플릿 갤러리");
 
     for (const id of BUILTIN_BOT_PACK_IDS) {
       const card = screen.getByTestId(`scenario-pack-card-${id}`);
@@ -151,7 +151,7 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
     expect(gallery.textContent).toContain("Recommended bot packs (9)");
     expect(gallery.textContent).toContain("Safe mode install");
     expect(screen.getByTestId("open-templates-gallery-btn").textContent).toBe(
-      "35 template gallery",
+      "36 template gallery",
     );
     for (const id of BUILTIN_BOT_PACK_IDS) {
       const card = screen.getByTestId(`scenario-pack-card-${id}`);
@@ -346,6 +346,10 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
     const secondChip = screen.getByTestId("bot-starter-chip-1");
     expect(secondChip.textContent).toBe(translate("en", "bots.pack.coding_coordinator.starter2"));
     fireEvent.click(secondChip);
+    expect(textarea.value).toBe(translate("ko", "bots.pack.coding_coordinator.starter1"));
+    fireEvent.click(screen.getByTestId("starter-overwrite-keep"));
+    fireEvent.click(secondChip);
+    fireEvent.click(screen.getByTestId("starter-overwrite-replace"));
     expect(textarea.value).toBe(translate("en", "bots.pack.coding_coordinator.starter2"));
     expect(onRunBot).not.toHaveBeenCalled();
 

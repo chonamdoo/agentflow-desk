@@ -3136,6 +3136,12 @@ impl DeskDb {
         let aid = input.approval_id.to_string();
         let bid_input = input.bot_id.to_string();
         let dec = input.decision.to_string();
+        if !matches!(dec.as_str(), "approve" | "deny") {
+            return Err(DbError::InvalidInput {
+                code: "invalid_decision",
+                message: "decision must be 'approve' or 'deny'".to_string(),
+            });
+        }
         let rid = input.run_id.map(ToString::to_string);
         let sid = input.step_id.map(ToString::to_string);
         let exp_sha = input.expected_payload_sha256.map(ToString::to_string);
@@ -3890,6 +3896,23 @@ impl DeskDb {
         initial_assistant_content: Option<&str>,
         new_turn_admission: Result<(), DbError>,
     ) -> Result<Value, DbError> {
+        self.upsert_checked_bot_chat_turn_with_hook(
+            bot_id,
+            body,
+            initial_assistant_content,
+            new_turn_admission,
+            |_, _| Ok(()),
+        )
+    }
+
+    pub fn upsert_checked_bot_chat_turn_with_hook(
+        &self,
+        bot_id: &str,
+        body: &Value,
+        initial_assistant_content: Option<&str>,
+        new_turn_admission: Result<(), DbError>,
+        on_accept: impl FnOnce(&Connection, &str) -> Result<(), DbError>,
+    ) -> Result<Value, DbError> {
         let bot = self.get_bot(bot_id)?;
         let bid = bot
             .get("botId")
@@ -4016,6 +4039,7 @@ impl DeskDb {
                 {
                     observe_first_chat_on_conn(tx, &bid, now)?;
                 }
+                on_accept(tx, &conv_id)?;
                 Ok(build_bot_chat_turn_payload(BotChatTurnPayloadSpec {
                     bot_id: &bid,
                     conversation_id: &conv_id,
@@ -4413,7 +4437,12 @@ impl DeskDb {
     }
 
     pub fn upsert_bot_page(&self, bot_id: &str, body: &Value) -> Result<Value, DbError> {
-        let _ = self.get_bot(bot_id)?;
+        let bot = self.get_bot(bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id)
+            .to_string();
         let page_id = body
             .get("pageId")
             .and_then(Value::as_str)
@@ -4431,25 +4460,56 @@ impl DeskDb {
             .filter(|k| *k == "html_subset" || *k == "page_blocks_v1")
             .unwrap_or("page_blocks_v1")
             .to_string();
-        let sha = sha256_lower_hex(format!("{bot_id}:{page_id}:{title}").as_bytes());
         let now = now_millis();
+        let expires_at = body.get("expiresAt").and_then(Value::as_i64).or_else(|| {
+            body.get("ttlSeconds")
+                .and_then(Value::as_i64)
+                .filter(|s| *s > 0)
+                .map(|s| now.saturating_add(s.saturating_mul(1000)))
+        });
+        let sha = sha256_lower_hex(format!("{bid}:{page_id}:{title}:{source_kind}").as_bytes());
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let existing_owner: Option<String> = tx
+                    .query_row(
+                        "SELECT bot_id FROM bot_pages WHERE page_id = ?1 LIMIT 1",
+                        params![page_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(owner_bot) = existing_owner
+                    && owner_bot != bid
+                {
+                    return Err(DbError::Conflict {
+                        code: "page_id_owned_by_other_bot",
+                        message: "Page ID already belongs to another bot".to_string(),
+                    });
+                }
                 tx.execute(
                     "INSERT INTO bot_pages (page_id, bot_id, owner_id, title, source_kind, current_version, \
                      visibility, allowed_readers_json, bundle_path, compiled_sha256, source_sha256, \
-                     data_snapshot_sha256, assets_sha256, style_sha256, compiler_version, created_at, updated_at) \
-                     VALUES (?1, ?2, 'local-human', ?3, ?4, 1, 'private', '[]', ?5, ?6, ?6, ?6, ?6, ?6, 'v1', ?7, ?7) \
-                     ON CONFLICT(page_id) DO UPDATE SET title = excluded.title, current_version = current_version + 1, updated_at = excluded.updated_at",
-                    params![page_id, bot_id, title, source_kind, format!("pages/{page_id}"), sha, now],
+                     data_snapshot_sha256, assets_sha256, style_sha256, compiler_version, expires_at, created_at, updated_at) \
+                     VALUES (?1, ?2, 'local-human', ?3, ?4, 1, 'private', '[]', ?5, ?6, ?6, ?6, ?6, ?6, 'v1', ?7, ?8, ?8) \
+                     ON CONFLICT(page_id) DO UPDATE SET title = excluded.title, source_kind = excluded.source_kind, \
+                     expires_at = COALESCE(excluded.expires_at, bot_pages.expires_at), \
+                     current_version = current_version + 1, updated_at = excluded.updated_at",
+                    params![page_id, bid, title, source_kind, format!("pages/{page_id}"), sha, expires_at, now],
                 )?;
                 append_event_on_conn(
                     tx,
                     None,
                     "bot.page.updated",
-                    &json!({ "botId": bot_id, "pageId": page_id }),
+                    &json!({ "botId": bid, "pageId": page_id }),
                 )?;
-                Ok(json!({ "pageId": page_id, "botId": bot_id, "title": title, "sourceKind": source_kind, "visibility": "private" }))
+                Ok(json!({
+                    "pageId": page_id,
+                    "botId": bid,
+                    "title": title,
+                    "sourceKind": source_kind,
+                    "visibility": "private",
+                    "expiresAt": expires_at,
+                    "updatedAt": now
+                }))
             })
         })
     }
@@ -5146,13 +5206,19 @@ impl DeskDb {
     }
 
     pub fn revoke_bot_page(&self, bot_id: &str, page_id: &str) -> Result<Value, DbError> {
+        let bot = self.get_bot(bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id)
+            .to_string();
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let exists: Option<i64> = tx
                     .query_row(
                         "SELECT 1 FROM bot_pages WHERE page_id = ?1 AND bot_id = ?2 LIMIT 1",
-                        params![page_id, bot_id],
+                        params![page_id, bid],
                         |r| r.get(0),
                     )
                     .optional()?;
@@ -5167,18 +5233,18 @@ impl DeskDb {
                      SET visibility = 'private', approved_version = NULL, share_approval_id = NULL, \
                      share_approval_digest = NULL, revoked_at = COALESCE(revoked_at, ?1), updated_at = ?1 \
                      WHERE page_id = ?2 AND bot_id = ?3",
-                    params![now, page_id, bot_id],
+                    params![now, page_id, bid],
                 )?;
                 append_event_on_conn(
                     tx,
                     None,
                     "bot.page.revoked",
-                    &json!({ "botId": bot_id, "pageId": page_id, "revokedAt": now }),
+                    &json!({ "botId": bid, "pageId": page_id, "revokedAt": now }),
                 )?;
                 Ok(())
             })
         })?;
-        let page = self.get_bot_page(bot_id, page_id)?;
+        let page = self.get_bot_page(&bid, page_id)?;
         Ok(json!({ "ok": true, "revoked": true, "page": page }))
     }
 
@@ -6325,14 +6391,24 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn append_bot_memory_note(
         &self,
         input: AppendMemoryNoteInput<'_>,
+    ) -> Result<Value, DbError> {
+        self.append_bot_memory_note_with_source(input, None)
+    }
+
+    pub fn append_bot_memory_note_with_source(
+        &self,
+        input: AppendMemoryNoteInput<'_>,
+        source_ref: Option<&str>,
     ) -> Result<Value, DbError> {
         let bid = validate_memory_id(input.bot_id, "botId")?;
         let nid = validate_memory_id(input.note_id, "noteId")?;
         let title = validate_memory_title(input.title)?;
         let body = validate_memory_body(input.body)?;
+        let source_ref = validate_opt_memory_ref(source_ref, "sourceRef")?;
         let scope_ref = validate_opt_memory_ref(input.scope_ref, "scopeRef")?;
         if input.expires_at.is_some_and(|ts| ts < 0) {
             return Err(DbError::InvalidInput {
@@ -6399,13 +6475,14 @@ impl DeskDb {
                      (bot_id, note_id, rev, title, body, body_sha256, provenance, status, \
                       source_run_id, source_taint, source_ref, scope_ref, pinned, priority, \
                       expires_at, created_at, updated_at, expiry_notice_emitted) \
-                     VALUES (?1, ?2, 1, ?3, ?4, ?5, 'owner', 'active', NULL, 0, NULL, ?6, ?7, ?8, ?9, ?10, ?10, 0)",
+                     VALUES (?1, ?2, 1, ?3, ?4, ?5, 'owner', 'active', NULL, 0, ?6, ?7, ?8, ?9, ?10, ?11, ?11, 0)",
                     params![
                         resolved_bid,
                         nid,
                         title,
                         body,
                         body_sha,
+                        source_ref,
                         scope_ref,
                         i64::from(input.pinned),
                         input.priority,
@@ -6578,9 +6655,18 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_bot_memory_note(
         &self,
         input: UpdateMemoryNoteInput<'_>,
+    ) -> Result<Value, DbError> {
+        self.update_bot_memory_note_with_source(input, None)
+    }
+
+    pub fn update_bot_memory_note_with_source(
+        &self,
+        input: UpdateMemoryNoteInput<'_>,
+        source_ref: Option<&str>,
     ) -> Result<Value, DbError> {
         let bid = validate_memory_id(input.bot_id, "botId")?;
         let nid = validate_memory_id(input.note_id, "noteId")?;
@@ -6592,6 +6678,7 @@ impl DeskDb {
         }
         let title = validate_memory_title(input.title)?;
         let body = validate_memory_body(input.body)?;
+        let source_ref = validate_opt_memory_ref(source_ref, "sourceRef")?;
         let scope_ref = validate_opt_memory_ref(input.scope_ref, "scopeRef")?;
         if input.expires_at.is_some_and(|ts| ts < 0) {
             return Err(DbError::InvalidInput {
@@ -6664,8 +6751,8 @@ impl DeskDb {
                     "UPDATE p4_bot_memory_notes \
                      SET rev = rev + 1, title = ?4, body = ?5, body_sha256 = ?6, \
                      provenance = 'owner', status = 'active', source_run_id = NULL, \
-                     source_taint = 0, source_ref = NULL, scope_ref = ?7, pinned = ?8, \
-                     priority = ?9, expires_at = ?10, updated_at = ?11, expiry_notice_emitted = 0 \
+                     source_taint = 0, source_ref = ?7, scope_ref = ?8, pinned = ?9, \
+                     priority = ?10, expires_at = ?11, updated_at = ?12, expiry_notice_emitted = 0 \
                      WHERE bot_id = ?1 AND note_id = ?2 AND rev = ?3",
                     params![
                         resolved_bid,
@@ -6674,6 +6761,7 @@ impl DeskDb {
                         title,
                         body,
                         body_sha,
+                        source_ref,
                         scope_ref,
                         i64::from(input.pinned),
                         input.priority,
@@ -8054,9 +8142,18 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn persist_host_controlled_chat_turn(
         &self,
         input: HostChatTurnInput<'_>,
+    ) -> Result<Value, DbError> {
+        self.persist_host_controlled_chat_turn_with_hook(input, |_, _| Ok(()))
+    }
+
+    pub fn persist_host_controlled_chat_turn_with_hook(
+        &self,
+        input: HostChatTurnInput<'_>,
+        on_accept: impl FnOnce(&Connection, &str) -> Result<(), DbError>,
     ) -> Result<Value, DbError> {
         let bot = self.get_bot(input.bot_id)?;
         let bid = bot
@@ -8099,14 +8196,20 @@ impl DeskDb {
                 {
                     return Ok(dup_payload);
                 }
-                upsert_bot_conversation_with_floor_on_conn(
+                let changed = upsert_bot_conversation_with_floor_on_conn(
                     tx,
                     conversation_id,
                     &bid,
                     title,
                     now,
-                    false,
+                    true,
                 )?;
+                if changed == 0 {
+                    return Err(DbError::Conflict {
+                        code: "bot_conversation_mismatch",
+                        message: "Conversation belongs to a different bot".to_string(),
+                    });
+                }
                 let next_seq: i64 = tx.query_row(
                     "SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_chat_messages WHERE conversation_id = ?1",
                     [conversation_id],
@@ -8148,6 +8251,7 @@ impl DeskDb {
                     "bot.chat.message",
                     &json!({ "botId": bid, "conversationId": conversation_id, "messageId": user_mid }),
                 )?;
+                on_accept(tx, conversation_id)?;
                 Ok(build_bot_chat_turn_payload(BotChatTurnPayloadSpec {
                     bot_id: &bid,
                     conversation_id,

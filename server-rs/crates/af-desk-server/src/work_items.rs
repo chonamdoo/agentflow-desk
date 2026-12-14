@@ -463,25 +463,6 @@ fn open_status_priority_rank(status: &str) -> u8 {
     }
 }
 
-/// Converts open `SessionWorkItemRecord` rows into live `LiveOpenItemRef::WorkItem` entries ordered `in_progress`, `blocked`, then `open`.
-pub fn to_live_work_item_refs(items: &[SessionWorkItemRecord]) -> Vec<LiveOpenItemRef> {
-    let mut open_items: Vec<&SessionWorkItemRecord> = items
-        .iter()
-        .filter(|item| item.is_open_for_reinjection())
-        .collect();
-    open_items.sort_by_key(|item| open_status_priority_rank(&item.status));
-    open_items
-        .into_iter()
-        .map(|item| LiveOpenItemRef::WorkItem {
-            id: item.id.clone(),
-            origin_turn_seq: item.origin_turn_seq,
-            status: item.status.clone(),
-            title: item.title.clone(),
-            verbatim_constraint: item.verbatim_constraint.clone(),
-        })
-        .collect()
-}
-
 fn omitted_items_footer(omitted: usize) -> String {
     format!("\n... (+{omitted} more open work items)")
 }
@@ -946,7 +927,7 @@ fn parse_optional_string_array_field(
 /// Parsed single-item or atomic batch work-item upsert payload.
 #[derive(Debug, Clone)]
 pub enum UpsertWorkItemsPayload {
-    Single(UpsertSessionWorkItemInput),
+    Single(Box<UpsertSessionWorkItemInput>),
     Batch(Vec<UpsertSessionWorkItemInput>),
 }
 
@@ -1019,9 +1000,9 @@ pub fn parse_upsert_work_items_payload(body: &Value) -> Result<UpsertWorkItemsPa
             }
             Ok(UpsertWorkItemsPayload::Batch(inputs))
         }
-        Some(Value::Null) | None => Ok(UpsertWorkItemsPayload::Single(
+        Some(Value::Null) | None => Ok(UpsertWorkItemsPayload::Single(Box::new(
             parse_upsert_work_item_input(body)?,
-        )),
+        ))),
         Some(_) => Err(DbError::InvalidInput {
             code: "invalid_work_items_batch",
             message: "items must be an array of work item objects".to_string(),
@@ -1205,7 +1186,7 @@ pub async fn handle_session_work_items_route(
                 UpsertWorkItemsPayload::Single(input) => {
                     let sid_write = sid.clone();
                     let res = run_db(ctx.db, move |db| {
-                        let outcome = db.upsert_session_work_item(&sid_write, input)?;
+                        let outcome = db.upsert_session_work_item(&sid_write, *input)?;
                         let work_items = db.list_session_work_items(&sid_write)?;
                         Ok((outcome, work_items))
                     })
@@ -1904,7 +1885,7 @@ pub async fn execute_mcp_work_items_tool(
                     input.actor = WorkItemActor::AgentMcp;
                     let sid_w = sid.clone();
                     let res = run_db(db, move |d| {
-                        let outcome = d.upsert_session_work_item(&sid_w, input)?;
+                        let outcome = d.upsert_session_work_item(&sid_w, *input)?;
                         let work_items = d.list_session_work_items(&sid_w)?;
                         Ok((outcome, work_items))
                     })

@@ -1021,6 +1021,15 @@ impl DeskDb {
 
     pub fn list_bot_pages(&self, bot_id: &str) -> Result<Vec<Value>, DbError> {
         self.with_conn(|conn| {
+            let canonical_id = match get_bot_on_conn(conn, bot_id) {
+                Ok(bot) => bot
+                    .get("botId")
+                    .and_then(Value::as_str)
+                    .unwrap_or(bot_id)
+                    .to_string(),
+                Err(DbError::NotFound { .. }) => bot_id.to_string(),
+                Err(err) => return Err(err),
+            };
             let mut stmt = conn.prepare(
                 "SELECT page_id, bot_id, owner_id, title, source_kind, current_version, approved_version, \
                  visibility, allowed_readers_json, share_approval_id, share_approval_digest, bundle_path, \
@@ -1029,7 +1038,7 @@ impl DeskDb {
                  FROM bot_pages WHERE bot_id = ?1 ORDER BY updated_at DESC LIMIT 50",
             )?;
             let rows = stmt
-                .query_map([bot_id], row_to_bot_page_json)?
+                .query_map([canonical_id], row_to_bot_page_json)?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
@@ -1037,13 +1046,22 @@ impl DeskDb {
 
     pub fn get_bot_page(&self, bot_id: &str, page_id: &str) -> Result<Value, DbError> {
         self.with_conn(|conn| {
+            let canonical_id = match get_bot_on_conn(conn, bot_id) {
+                Ok(bot) => bot
+                    .get("botId")
+                    .and_then(Value::as_str)
+                    .unwrap_or(bot_id)
+                    .to_string(),
+                Err(DbError::NotFound { .. }) => bot_id.to_string(),
+                Err(err) => return Err(err),
+            };
             conn.query_row(
                 "SELECT page_id, bot_id, owner_id, title, source_kind, current_version, approved_version, \
                  visibility, allowed_readers_json, share_approval_id, share_approval_digest, bundle_path, \
                  compiled_sha256, source_sha256, data_snapshot_sha256, assets_sha256, style_sha256, \
                  compiler_version, expires_at, revoked_at, created_at, updated_at \
                  FROM bot_pages WHERE bot_id = ?1 AND page_id = ?2 LIMIT 1",
-                params![bot_id, page_id],
+                params![canonical_id, page_id],
                 row_to_bot_page_json,
             )
             .optional()?
@@ -1828,6 +1846,17 @@ impl DeskDb {
         now_override: Option<i64>,
         token_cap_override: Option<i64>,
     ) -> Result<Value, DbError> {
+        self.build_bot_memory_pack_scoped(bot_id, now_override, token_cap_override, None, &[])
+    }
+
+    pub fn build_bot_memory_pack_scoped(
+        &self,
+        bot_id: &str,
+        now_override: Option<i64>,
+        token_cap_override: Option<i64>,
+        allowed_scopes: Option<&std::collections::HashSet<String>>,
+        prior_units: &[crate::memory_scope::PriorInstructionUnit],
+    ) -> Result<Value, DbError> {
         let now = now_override.unwrap_or_else(now_millis);
         if now < 0 {
             return Err(DbError::InvalidInput {
@@ -1851,7 +1880,8 @@ impl DeskDb {
             };
             let effective_token_cap = token_cap_override.or(db_token_cap);
             let mut stmt = conn.prepare(
-                "SELECT n.note_id, n.rev, n.title, n.body, n.body_sha256, n.provenance, n.pinned, n.priority, n.updated_at \
+                "SELECT n.note_id, n.rev, n.title, n.body, n.body_sha256, n.provenance, \
+                 n.source_ref, n.scope_ref, n.pinned, n.priority, n.updated_at \
                  FROM p4_bot_memory_notes n \
                  LEFT JOIN bot_memory_tombstones t ON t.bot_id = n.bot_id AND t.note_id = n.note_id \
                  WHERE n.bot_id = ?1 AND t.note_id IS NULL \
@@ -1865,6 +1895,8 @@ impl DeskDb {
                 body: String,
                 body_sha256: String,
                 provenance: String,
+                source_ref: Option<String>,
+                scope_ref: Option<String>,
                 pinned: bool,
                 priority: i64,
                 updated_at: i64,
@@ -1878,12 +1910,18 @@ impl DeskDb {
                         body: r.get(3)?,
                         body_sha256: r.get(4)?,
                         provenance: r.get(5)?,
-                        pinned: r.get::<_, i64>(6)? != 0,
-                        priority: r.get(7)?,
-                        updated_at: r.get(8)?,
+                        source_ref: r.get(6)?,
+                        scope_ref: r.get(7)?,
+                        pinned: r.get::<_, i64>(8)? != 0,
+                        priority: r.get(9)?,
+                        updated_at: r.get(10)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
+
+            if let Some(allowed) = allowed_scopes {
+                candidates.retain(|c| c.scope_ref.as_ref().is_none_or(|s| allowed.contains(s)));
+            }
 
             candidates.sort_by(|a, b| {
                 b.pinned
@@ -1899,6 +1937,7 @@ impl DeskDb {
             let mut entries = String::new();
             let mut pack_seeds = Vec::new();
             let mut total_bytes = 0usize;
+            let mut deduper = crate::memory_scope::StructuredMemoryDeduper::new(prior_units);
 
             for MemoryCandidate {
                 note_id,
@@ -1907,6 +1946,8 @@ impl DeskDb {
                 body,
                 body_sha256: body_sha,
                 provenance,
+                source_ref,
+                scope_ref,
                 pinned,
                 priority,
                 updated_at,
@@ -1916,7 +1957,28 @@ impl DeskDb {
                     skipped.push(note_id);
                     continue;
                 }
-                let entry = format_memory_pack_entry(&note_id, &provenance, &title, &body);
+                let Some(prepared) =
+                    deduper.prepare_note(&crate::memory_scope::MemoryNoteCandidate {
+                        bot_id,
+                        note_id: &note_id,
+                        rev,
+                        title: &title,
+                        body: &body,
+                        body_sha256: &body_sha,
+                        provenance: &provenance,
+                        source_ref: source_ref.as_deref(),
+                        scope_ref: scope_ref.as_deref(),
+                    })
+                else {
+                    skipped.push(note_id);
+                    continue;
+                };
+                let entry = format_memory_pack_entry(
+                    &note_id,
+                    &provenance,
+                    &prepared.title,
+                    &prepared.body,
+                );
                 let entry_bytes = entry.len();
                 let next_entries_bytes = total_bytes + entry_bytes;
                 let next_wrapped_bytes =
@@ -1934,14 +1996,17 @@ impl DeskDb {
                 }
                 total_bytes = next_entries_bytes;
                 entries.push_str(&entry);
+                deduper.accept_note(&prepared);
                 pack_seeds.push(format!("{note_id}:{body_sha}"));
                 included.push(json!({
                     "noteId": note_id,
                     "rev": rev,
-                    "title": title,
-                    "body": body,
+                    "title": prepared.title,
+                    "body": prepared.body,
                     "bodySha256": body_sha,
                     "provenance": provenance,
+                    "sourceRef": source_ref,
+                    "scopeRef": scope_ref,
                     "pinned": pinned,
                     "priority": priority,
                     "updatedAt": updated_at,
@@ -2377,8 +2442,54 @@ impl DeskDb {
             if let Ok(raw) = fs::read_to_string(&cfg_path)
                 && let Ok(val) = serde_json::from_str::<Value>(&raw)
             {
-                let servers_val = val.get("servers").unwrap_or(&val);
-                collect_mcp_entries_from_json(servers_val, "user", bot_id, &mut seen_ids, &mut out);
+                let mut entry_user_names = HashSet::new();
+                if let Some(entries) = val.get("entries").and_then(Value::as_array) {
+                    let user_only: Vec<Value> = entries
+                        .iter()
+                        .filter(|item| item.get("scope").and_then(Value::as_str) == Some("user"))
+                        .filter_map(|item| {
+                            let name = item.get("name").and_then(Value::as_str)?;
+                            let provider = item
+                                .get("provider")
+                                .and_then(Value::as_str)
+                                .unwrap_or("claude");
+                            let spec = item.get("spec").and_then(Value::as_object)?;
+                            entry_user_names.insert(name.to_string());
+                            let mut flat = spec.clone();
+                            flat.insert(
+                                "id".to_string(),
+                                Value::String(format!("{provider}:user:{name}")),
+                            );
+                            flat.insert("name".to_string(), Value::String(name.to_string()));
+                            Some(Value::Object(flat))
+                        })
+                        .collect();
+                    if !user_only.is_empty() {
+                        collect_mcp_entries_from_json(
+                            &Value::Array(user_only),
+                            "user",
+                            bot_id,
+                            &mut seen_ids,
+                            &mut out,
+                        );
+                    }
+                }
+                if let Some(servers_map) = val.get("servers").and_then(Value::as_object) {
+                    let remaining: serde_json::Map<String, Value> = servers_map
+                        .iter()
+                        .filter(|(name, _)| !entry_user_names.contains(*name))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    if !remaining.is_empty() {
+                        collect_mcp_entries_from_json(
+                            &Value::Object(remaining),
+                            "user",
+                            bot_id,
+                            &mut seen_ids,
+                            &mut out,
+                        );
+                    }
+                }
             }
         }
 

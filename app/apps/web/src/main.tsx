@@ -8,6 +8,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider, createClient } from "@/lib/api";
 import { installClipboardFallback } from "@/lib/clipboard";
 import { notifyCopyFailed } from "@/lib/copy";
+import { syncDraftRevocation } from "@/lib/draft-revocation";
 import { platform } from "@/lib/platform";
 import { shouldRetryQuery } from "@/lib/query-retry";
 import { startRealtime } from "@/lib/realtime";
@@ -15,6 +16,7 @@ import { router } from "@/router";
 import { applyLocale, useLocaleStore } from "@/stores/locale";
 import { applyTheme, useThemeStore } from "@/stores/theme";
 import "./index.css";
+import "./touch-targets.css";
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -35,6 +37,7 @@ applyTheme(useThemeStore.getState().preference);
 useThemeStore.subscribe((s) => applyTheme(s.preference));
 applyLocale(useLocaleStore.getState().language);
 useLocaleStore.subscribe((s) => applyLocale(s.language));
+if (client.draftIdentity) syncDraftRevocation(client.draftIdentity.origin);
 startRealtime(client, queryClient);
 // Phones on the LAN use plain http, where browsers hide the Clipboard API; code block copy
 // buttons in rendered markdown call it directly.

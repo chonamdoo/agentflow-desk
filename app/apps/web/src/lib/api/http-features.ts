@@ -24,10 +24,12 @@ import {
   LoadedAgentConfig,
   LocalSttStatus,
   McpMarketplaceCatalogResponse,
+  McpMarketplaceInstallEnvelope,
   McpMarketplaceInstallsResponse,
-  McpMarketplaceInstallView,
   McpMarketplacePreviewResponse,
   McpMarketplaceRemoteRefreshResponse,
+  McpMarketplaceTestInstallEnvelope,
+  McpMarketplaceUninstallResponse,
   McpServerListResponse,
   McpServerTestResult,
   McpServerWriteResponse,
@@ -35,7 +37,6 @@ import {
   SttResponse,
   VoiceListResponse,
 } from "@codeden/contracts";
-import { z } from "zod";
 import { openBrowserSocket } from "./browser-channel";
 import type {
   AfCompositionsApi,
@@ -97,7 +98,6 @@ export function httpBrowserApi(http: Fetcher, wsBase: string): BrowserApi {
   };
 }
 
-/** `/api/agent-config/*` and `/api/sessions/:id/agent-config/loaded`. */
 export function httpAgentConfigApi(http: Fetcher): AgentConfigApi {
   const { get, post, call } = http;
   return {
@@ -137,21 +137,6 @@ export function httpAgentConfigApi(http: Fetcher): AgentConfigApi {
   };
 }
 
-const McpMarketplaceInstallEnvelope = z.object({
-  install: McpMarketplaceInstallView,
-});
-
-const McpMarketplaceTestInstallEnvelope = z.object({
-  install: McpMarketplaceInstallView,
-  result: McpServerTestResult,
-});
-
-const McpMarketplaceUninstallEnvelope = z.object({
-  uninstalled: z.literal(true),
-  installId: z.string(),
-});
-
-/** `/api/mcp-marketplace/*`. */
 export function httpMcpMarketplaceApi(http: Fetcher): McpMarketplaceApi {
   return {
     catalog: () =>
@@ -172,10 +157,18 @@ export function httpMcpMarketplaceApi(http: Fetcher): McpMarketplaceApi {
       http.call("PATCH", `/mcp-marketplace/installs/${enc(installId)}`, patch, (v) =>
         McpMarketplaceInstallEnvelope.parse(v),
       ),
-    uninstall: (installId) =>
-      http.call("DELETE", `/mcp-marketplace/installs/${enc(installId)}`, undefined, (v) =>
-        McpMarketplaceUninstallEnvelope.parse(v),
-      ),
+    uninstall: async (installId) => {
+      const res = await http.call(
+        "DELETE",
+        `/mcp-marketplace/installs/${enc(installId)}`,
+        undefined,
+        (v) => McpMarketplaceUninstallResponse.parse(v),
+      );
+      return {
+        uninstalled: true as const,
+        installId: "installId" in res && res.installId ? res.installId : installId,
+      };
+    },
     refreshRemote: (req) =>
       http.post("/mcp-marketplace/refresh-remote", req, (v) =>
         McpMarketplaceRemoteRefreshResponse.parse(v),

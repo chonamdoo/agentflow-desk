@@ -1,4 +1,4 @@
-import { Role } from "@codeden/contracts";
+import { TranscriptSearchRole } from "@codeden/contracts";
 import {
   type AsyncRouteComponent,
   createRootRoute,
@@ -131,8 +131,8 @@ const searchRoute = createRoute({
   // `archived=false` leaves out archived sessions (they are included by default).
   validateSearch: (
     s: Record<string, unknown>,
-  ): { q?: string; project?: string; role?: Role; archived?: false } => {
-    const role = Role.safeParse(s.role);
+  ): { q?: string; project?: string; role?: TranscriptSearchRole; archived?: false } => {
+    const role = TranscriptSearchRole.safeParse(s.role);
     return {
       ...(text(s.q) ? { q: text(s.q) } : {}),
       ...(text(s.project) ? { project: text(s.project) } : {}),

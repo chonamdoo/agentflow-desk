@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use std::time::Instant;
 
 use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use http::header::{
     ACCEPT, ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_ORIGIN, AUTHORIZATION,
     CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, REFERRER_POLICY, SET_COOKIE,
@@ -13,6 +14,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use subtle::ConstantTimeEq;
+use tokio::sync::watch;
 
 use crate::routes_wave0::json_error_opts;
 
@@ -138,6 +140,39 @@ pub struct VerifiedAttachSession {
     pub bound_origin: String,
     pub bound_host: String,
     pub expires_at: Instant,
+}
+
+pub(crate) struct SessionSubscription {
+    active: watch::Receiver<bool>,
+    expires_at: Instant,
+}
+
+impl SessionSubscription {
+    pub(crate) fn new(active: watch::Receiver<bool>, expires_at: Instant) -> Self {
+        Self { active, expires_at }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        *self.active.borrow() && self.expires_at > Instant::now()
+    }
+
+    pub(crate) fn guard<S: Stream + Unpin>(self, mut stream: S) -> impl Stream<Item = S::Item> {
+        let mut revoked = self.active.clone();
+        let deadline = tokio::time::Instant::from_std(self.expires_at);
+        futures_util::stream::poll_fn(move |cx| {
+            let active = self.active.borrow();
+            if !*active || self.expires_at <= Instant::now() {
+                return std::task::Poll::Ready(None);
+            }
+            stream.poll_next_unpin(cx)
+        })
+        .take_until(async move {
+            tokio::select! {
+                _ = revoked.wait_for(|active| !*active) => {}
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+        })
+    }
 }
 
 pub enum AuthDecision {
@@ -1003,6 +1038,7 @@ pub fn is_ssh_attach_denied_path(method: &Method, path: &str) -> bool {
         || matches_path_prefix(path, "/api/files")
         || matches_path_prefix(path, "/api/directories")
         || matches_path_prefix(path, "/api/fs")
+        || matches_path_prefix(path, "/api/lsp")
     {
         return true;
     }
@@ -1030,6 +1066,7 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         || matches_path_prefix(path, "/api/skills/sync/trust-key")
         || matches_path_prefix(path, "/api/bots/backups")
         || matches_path_prefix(path, "/api/studios/backup")
+        || matches_path_prefix(path, "/api/lsp")
         || is_provider_update_path(path)
     {
         return true;

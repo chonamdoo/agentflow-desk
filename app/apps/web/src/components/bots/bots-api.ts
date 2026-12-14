@@ -8,7 +8,6 @@ import {
 import type {
   ActionTicket,
   BotLibraryEntry,
-  CompiledPageBundle,
   ImportBundleFile,
   InstallIntentPreview,
   PackInstallPreview,
@@ -31,6 +30,7 @@ import type {
   WorkspaceLinkItem,
 } from "./bot-workspace";
 import { readEffectiveWriteScope } from "./bot-write-scope";
+import { type PagePreview, readPagePreview } from "./p45-pages/page-preview";
 
 export type { RoomActionKind, RoomReplyTarget };
 
@@ -117,6 +117,8 @@ export type CommitRoomCardResult =
     };
 
 export interface PostBotRoomMessagePayload {
+  readonly clientMessageId: string;
+  readonly roomSendScope?: string;
   readonly content: string;
   readonly replyTarget?: RoomReplyTarget;
   readonly sendMode?: "steer" | "stop_and_send" | "queue";
@@ -137,6 +139,7 @@ export type PostBotRoomMessageResult =
       readonly error: string;
       readonly statusCode?: number;
       readonly code?: string;
+      readonly launchState?: "unknown" | "reserved";
     };
 
 export interface BotsStatusPayload {
@@ -171,6 +174,44 @@ export interface BotApiSummaryRow {
   readonly execHostId?: string;
   readonly originTemplateId?: string | null;
   readonly avatarSeed?: string;
+}
+
+export interface BotMemoryNoteApiRow {
+  readonly noteId: string;
+  readonly title: string;
+  readonly provenance: string;
+  readonly status: string;
+  readonly expiresAt?: string | number | null;
+}
+
+function normalizeBotMemoryProvenance(
+  provenance: string,
+): "owner" | "bot_proposed" | "external" {
+  if (provenance === "owner") return "owner";
+  if (provenance === "bot_proposed" || provenance === "proposed") return "bot_proposed";
+  return "external";
+}
+
+function normalizeBotMemoryStatus(status: string): "active" | "pending" | "quarantined" {
+  if (status === "quarantined" || status === "rejected") return "quarantined";
+  if (status === "pending") return "pending";
+  return "active";
+}
+
+function normalizeBotMemoryNote(note: BotMemoryNoteApiRow): {
+  readonly noteId: string;
+  readonly title: string;
+  readonly provenance: "owner" | "bot_proposed" | "external";
+  readonly status: "active" | "pending" | "quarantined";
+  readonly expiresAt?: string | number | null;
+} {
+  return {
+    noteId: note.noteId,
+    title: note.title,
+    provenance: normalizeBotMemoryProvenance(note.provenance),
+    status: normalizeBotMemoryStatus(note.status),
+    ...(note.expiresAt !== undefined ? { expiresAt: note.expiresAt } : {}),
+  };
 }
 
 export interface BotDetailPayload {
@@ -394,8 +435,8 @@ export function filterActiveApiBots(rows: readonly BotApiSummaryRow[]): BotApiSu
   return rows.filter((row) => !isArchivedBotState(row.state));
 }
 
-export function mapBotStateToStatus(state: string): BotRosterItem["status"] {
-  const normalized = state.trim().toLowerCase();
+export function mapBotStateToStatus(state: string | null | undefined): BotRosterItem["status"] {
+  const normalized = typeof state === "string" ? state.trim().toLowerCase() : "";
   if (normalized === "paused" || normalized === "estopped") {
     return "paused";
   }
@@ -435,7 +476,7 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
     ),
     soulSha256: row.soulSha256 ?? "",
     modelLabel: "default",
-    harnessLabel: `tier-${row.execTier}`,
+    harnessLabel: `tier-${row.execTier ?? 0}`,
     currentRunId: null,
     ephemeralSessions: [],
     computerState: "idle",
@@ -493,20 +534,23 @@ export function mergeBotDetailIntoRosterItem(
       sessionId: sess.botId,
       title: sess.displayName,
     })),
-    memoryNotes: (detail.memoryNotes ?? []).map((note) => ({
-      noteId: note.noteId,
-      title: note.title,
-      provenance: note.provenance,
-      status: note.status,
-      ...(note.expiresAt !== null && note.expiresAt !== undefined
-        ? {
-            expiresAt:
-              typeof note.expiresAt === "number"
-                ? new Date(note.expiresAt).toISOString()
-                : note.expiresAt,
-          }
-        : {}),
-    })),
+    memoryNotes: (detail.memoryNotes ?? []).map((note) => {
+      const normalized = normalizeBotMemoryNote(note);
+      return {
+        noteId: normalized.noteId,
+        title: normalized.title,
+        provenance: normalized.provenance,
+        status: normalized.status,
+        ...(normalized.expiresAt !== null && normalized.expiresAt !== undefined
+          ? {
+              expiresAt:
+                typeof normalized.expiresAt === "number"
+                  ? new Date(normalized.expiresAt).toISOString()
+                  : normalized.expiresAt,
+            }
+          : {}),
+      };
+    }),
     guards: (detail.guards ?? []).map((g) => ({
       actionClass: g.guard,
       mode: g.mode,
@@ -743,14 +787,29 @@ export async function fetchBotScopedData(
   readonly library: BotLibraryEntry[] | null;
 }> {
   const encodedId = encodeURIComponent(botId);
-  const [detail, libraryRes] = await Promise.all([
+  const [detail, libraryRes, memoryRes] = await Promise.all([
     fetchJsonOptional<BotDetailPayload>(`/api/bots/${encodedId}`, signal),
     fetchJsonOptional<{ entries?: BotLibraryEntry[] }>(`/api/bots/${encodedId}/library`, signal),
+    fetchJsonOptional<{ notes?: BotMemoryNoteApiRow[]; items?: BotMemoryNoteApiRow[] }>(
+      `/api/bots/${encodedId}/memory`,
+      signal,
+    ),
   ]);
+
+  const rawMemoryNotes = Array.isArray(memoryRes?.notes)
+    ? memoryRes.notes
+    : Array.isArray(memoryRes?.items)
+      ? memoryRes.items
+      : null;
 
   const activeDetail =
     detail && typeof detail.bot?.botId === "string" && !isArchivedBotState(detail.bot.state)
-      ? detail
+      ? detail.memoryNotes === undefined && rawMemoryNotes !== null
+        ? {
+            ...detail,
+            memoryNotes: rawMemoryNotes.map(normalizeBotMemoryNote),
+          }
+        : detail
       : null;
 
   return {
@@ -762,20 +821,28 @@ export async function fetchBotScopedData(
 export async function fetchBotPageBundle(
   botId: string,
   pageId: string,
-): Promise<{ ok: true; bundle: CompiledPageBundle } | { ok: false; error: string }> {
+  signal?: AbortSignal,
+): Promise<{ ok: true; bundle: PagePreview } | { ok: false; error: string }> {
   try {
+    const requestedAt = { monotonic: performance.now(), wall: Date.now() };
     const res = await fetch(
       `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/pages/${encodeURIComponent(pageId)}/bundle`,
-      { credentials: "include" },
+      { credentials: "include", signal, cache: "no-store" },
     );
     if (!res.ok) {
       return { ok: false, error: await readApiErrorMessage(res, "Failed to load page bundle") };
     }
-    const payload = (await res.json()) as { bundle?: CompiledPageBundle };
-    if (!payload.bundle) {
-      return { ok: false, error: "Page bundle missing from response" };
+    const bundle = readPagePreview(
+      await res.json(),
+      botId,
+      pageId,
+      Date.parse(res.headers.get("date") ?? ""),
+      requestedAt,
+    );
+    if (!bundle) {
+      return { ok: false, error: "페이지 내용이나 접근 권한을 확인할 수 없습니다." };
     }
-    return { ok: true, bundle: payload.bundle };
+    return { ok: true, bundle };
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }
@@ -1547,20 +1614,30 @@ function readRecord(value: unknown): Record<string, unknown> | null {
 async function readApiErrorDetails(
   res: Response,
   fallback: string,
-): Promise<{ readonly message: string; readonly code: string | null }> {
+): Promise<{
+  readonly message: string;
+  readonly code: string | null;
+  readonly launchState: "unknown" | "reserved" | null;
+}> {
   const errBody = readRecord(await res.json().catch(() => null));
   const rawError = errBody?.error;
   if (typeof rawError === "string" && rawError.trim()) {
-    return { message: rawError.trim(), code: null };
+    return { message: rawError.trim(), code: null, launchState: null };
   }
   const errObj = readRecord(rawError);
   const code = readOptionalTrimmedString(errObj?.code) ?? readOptionalTrimmedString(errBody?.code);
+  const rawLaunchState =
+    readOptionalTrimmedString(errObj?.state) ??
+    readOptionalTrimmedString(errBody?.launchState) ??
+    readOptionalTrimmedString(errBody?.state);
+  const launchState =
+    rawLaunchState === "unknown" || rawLaunchState === "reserved" ? rawLaunchState : null;
   const msg =
     readOptionalTrimmedString(errObj?.message) ??
     readOptionalTrimmedString(errBody?.message) ??
     code ??
     `${fallback} (${res.status})`;
-  return { message: msg, code };
+  return { message: msg, code, launchState };
 }
 
 export function normalizeRoomMessageRow(raw: unknown, fallbackRoomId = ""): BotRoomMessageRow {
@@ -1638,6 +1715,9 @@ export function normalizeRoomSummary(raw: unknown): BotRoomSummary {
     roomId,
     name: readOptionalTrimmedString(obj.name) ?? roomId,
     memberCount,
+    ...(typeof obj.roomSendScope === "string" && /^[a-f0-9]{64}$/.test(obj.roomSendScope)
+      ? { roomSendScope: obj.roomSendScope }
+      : {}),
     ...(typeof obj.turnSeq === "number" && Number.isSafeInteger(obj.turnSeq)
       ? { turnSeq: obj.turnSeq }
       : {}),
@@ -1714,6 +1794,8 @@ export async function postBotRoomMessage(
         credentials: "include",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          clientMessageId: payload.clientMessageId,
+          ...(payload.roomSendScope ? { roomSendScope: payload.roomSendScope } : {}),
           content: payload.content,
           ...(payload.replyTarget ? { replyTarget: payload.replyTarget } : {}),
           sendMode: payload.sendMode ?? "steer",
@@ -1732,6 +1814,7 @@ export async function postBotRoomMessage(
         error: parsedErr.message,
         statusCode: res.status,
         ...(parsedErr.code ? { code: parsedErr.code } : {}),
+        ...(parsedErr.launchState ? { launchState: parsedErr.launchState } : {}),
       };
     }
     const body = readRecord(await res.json().catch(() => null));
@@ -1739,7 +1822,62 @@ export async function postBotRoomMessage(
     const room = roomSource ? normalizeRoomSummary(roomSource) : null;
     const messageSource = readRecord(body?.message);
     const message = messageSource ? normalizeRoomMessageRow(messageSource, roomId) : null;
+    if (!message && body?.queued !== true) {
+      return { ok: false, error: "전송 결과를 확인하지 못했어요." };
+    }
     return { ok: true, room, message, queued: body?.queued === true };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export interface CreateBotRoomPayload {
+  readonly name: string;
+  readonly memberBotIds: readonly string[];
+  readonly mode?: "pipeline" | "round_robin" | "broadcast";
+  readonly autoRun?: boolean;
+}
+
+export type CreateBotRoomResult =
+  | { readonly ok: true; readonly room: BotRoomSummary }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly statusCode?: number;
+      readonly code?: string;
+    };
+
+export async function postCreateBotRoom(
+  payload: CreateBotRoomPayload,
+): Promise<CreateBotRoomResult> {
+  try {
+    const res = await fetch(`${serverOrigin}/api/bots/rooms`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: payload.name.trim(),
+        memberBotIds: payload.memberBotIds,
+        mode: payload.mode ?? "pipeline",
+        autoRun: payload.autoRun ?? false,
+      }),
+    });
+    if (!res.ok) {
+      const parsedErr = await readApiErrorDetails(res, "그룹을 만들지 못했습니다.");
+      return {
+        ok: false,
+        error: parsedErr.message,
+        statusCode: res.status,
+        ...(parsedErr.code ? { code: parsedErr.code } : {}),
+      };
+    }
+    const body = readRecord(await res.json().catch(() => null));
+    const roomSource = readRecord(body?.room) ?? (body?.roomId ? body : null);
+    const room = roomSource ? normalizeRoomSummary(roomSource) : null;
+    if (!room?.roomId) {
+      return { ok: false, error: "그룹 응답 형식이 올바르지 않습니다." };
+    }
+    return { ok: true, room };
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }

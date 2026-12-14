@@ -5,6 +5,7 @@ import Foundation
 
 public actor RemoteProfileStore: ConnectionRepository {
     private let defaultsKey = "agentflow.remote.profiles.v1"
+    let roomOutbox: RoomOutbox
     private let activeKey = "agentflow.remote.activeProfileId.v1"
     private let tokenStore: any SecureTokenStore
     private let apiClient: AgentFlowAPIClient
@@ -20,6 +21,26 @@ public actor RemoteProfileStore: ConnectionRepository {
         self.tokenStore = tokenStore
         self.apiClient = apiClient
         self.vpnMonitor = vpnMonitor
+        self.roomOutbox = RoomOutbox()
+        if let data = UserDefaults.standard.data(forKey: defaultsKey),
+           let decoded = try? JSONDecoder().decode([RemoteHostProfile].self, from: data) {
+            self.profiles = decoded
+        } else {
+            self.profiles = []
+        }
+        self.activeId = UserDefaults.standard.string(forKey: activeKey)
+    }
+
+    init(
+        tokenStore: any SecureTokenStore,
+        apiClient: AgentFlowAPIClient,
+        vpnMonitor: TailscaleNetworkMonitor = TailscaleNetworkMonitor(),
+        roomOutbox: RoomOutbox
+    ) {
+        self.tokenStore = tokenStore
+        self.apiClient = apiClient
+        self.vpnMonitor = vpnMonitor
+        self.roomOutbox = roomOutbox
         if let data = UserDefaults.standard.data(forKey: defaultsKey),
            let decoded = try? JSONDecoder().decode([RemoteHostProfile].self, from: data) {
             self.profiles = decoded
@@ -40,11 +61,20 @@ public actor RemoteProfileStore: ConnectionRepository {
         return profiles.first
     }
 
+    func roomCredentials() throws -> (profile: RemoteHostProfile, token: String?) {
+        guard let profile = profiles.first(where: { $0.id == activeId }) ?? profiles.first else {
+            throw DomainError.noActiveProfile
+        }
+        return (profile, bearerToken(for: profile.id))
+    }
+
     public func bearerToken(for profileId: String) -> String? {
         tokenStore.loadToken(forKey: "token.\(profileId)")
     }
 
     public func saveProfile(_ profile: RemoteHostProfile, bearerToken: String?) async throws {
+        let oldProfile = profiles.first(where: { $0.id == profile.id })
+        let oldToken = self.bearerToken(for: profile.id)
         if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
             profiles[idx] = profile
         } else {
@@ -56,6 +86,11 @@ public actor RemoteProfileStore: ConnectionRepository {
         persist()
         if let bearerToken, !bearerToken.isEmpty {
             try tokenStore.saveToken(bearerToken, forKey: "token.\(profile.id)")
+        }
+        let tokenChanged = bearerToken.map { !$0.isEmpty && $0 != oldToken } ?? false
+        let routeChanged = oldProfile.map { $0.baseURL != profile.baseURL } ?? false
+        if let oldProfile, let oldToken, (tokenChanged || routeChanged) {
+            try? await roomOutbox.clear(owner: RoomDeliveryKey.owner(profile: oldProfile, token: oldToken))
         }
     }
 
@@ -69,12 +104,17 @@ public actor RemoteProfileStore: ConnectionRepository {
     }
 
     public func deleteProfile(id: String) async throws {
+        let previous = profiles.first { $0.id == id }
+        let token = bearerToken(for: id)
         profiles.removeAll { $0.id == id }
         tokenStore.deleteToken(forKey: "token.\(id)")
         if activeId == id {
             activeId = profiles.first?.id
         }
         persist()
+        if let previous, let token {
+            try? await roomOutbox.clear(owner: RoomDeliveryKey.owner(profile: previous, token: token))
+        }
     }
 
     public func checkHealth(profile: RemoteHostProfile) async throws -> ServerHealth {
@@ -213,14 +253,47 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
     }
 
     public func fetchRoomDetail(roomId: String) async throws -> RoomSummary {
-        let (profile, token) = try await activeContext()
+        try await loadRoom(roomId: roomId).room
+    }
+
+    public func loadRoom(roomId: String) async throws -> (room: RoomSummary, delivery: RoomDeliveryContext?) {
+        let (profile, token) = try await profileStore.roomCredentials()
         let encodedRoom = try encodedSegment(roomId, field: "roomId")
         let dto: RoomEnvelopeDTO = try await apiClient.get(
             baseURL: profile.baseURL,
             path: "/api/bots/rooms/\(encodedRoom)",
             bearerToken: token
         )
-        return SurfaceMapper.room(dto.room)
+        guard dto.room.roomId == roomId else { throw DomainError.invalidInput("다른 방의 응답이에요.") }
+        let current = try await profileStore.roomCredentials()
+        guard current.profile == profile, current.token == token else { throw DomainError.noActiveProfile }
+        let delivery = try dto.room.roomSendScope.map {
+            try RoomDeliveryKey(profile: profile, token: token, roomId: roomId, scope: $0).context
+        }
+        return (SurfaceMapper.room(dto.room), delivery)
+    }
+
+    private func deliveryKey(_ context: RoomDeliveryContext) async throws -> RoomDeliveryKey {
+        let (profile, token) = try await profileStore.roomCredentials()
+        let key = try RoomDeliveryKey(profile: profile, token: token, roomId: context.roomId, scope: context.scope)
+        guard key.context == context else { throw DomainError.noActiveProfile }
+        return key
+    }
+
+    public func isCurrentDelivery(_ context: RoomDeliveryContext) async -> Bool {
+        (try? await deliveryKey(context)) != nil
+    }
+
+    public func pendingRoomMessage(_ context: RoomDeliveryContext) async throws -> PendingRoomDelivery? {
+        let key = try await deliveryKey(context)
+        let pending = try await profileStore.roomOutbox.pending(key)
+        guard await isCurrentDelivery(context) else { throw DomainError.noActiveProfile }
+        return pending
+    }
+
+    public func discardRoomMessage(_ context: RoomDeliveryContext, record: PendingRoomDelivery) async throws {
+        let key = try await deliveryKey(context)
+        try await profileStore.roomOutbox.discard(key, record: record)
     }
 
     public func fetchRoomMessagesPage(
@@ -373,27 +446,124 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         deepDrill: Bool?,
         replyTarget: RoomReplyTarget?
     ) async throws -> RoomSummary {
-        let (profile, token) = try await activeContext()
-        if profile.scope == .readonly {
-            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화에 메시지를 보낼 수 없습니다.")
+        guard let context = try await loadRoom(roomId: roomId).delivery else {
+            throw DomainError.invalidInput("그룹 전송 내역을 확인할 수 없어요. 서버 버전을 확인해 주세요.")
         }
-        let encodedRoom = try encodedSegment(roomId, field: "roomId")
-        let dto: RoomEnvelopeDTO = try await apiClient.post(
+        let request = SendRoomMessageRequestDTO(
+            content: content,
+            roomSendScope: context.scope,
+            turnSeq: turnSeq,
+            toBotId: targetBotId,
+            attachments: attachments,
+            sendMode: sendMode?.rawValue,
+            resume: resume ? true : nil,
+            deepDrill: deepDrill,
+            replyTarget: replyTarget
+        )
+        return try await deliverRoomMessage(context, request: request)
+    }
+
+    private func reconcileRoomDelivery(
+        _ context: RoomDeliveryContext,
+        requestId: String
+    ) async throws -> RoomDeliveryReconciliation {
+        let (profile, token) = try await profileStore.roomCredentials()
+        guard let active = try? RoomDeliveryKey(profile: profile, token: token, roomId: context.roomId, scope: context.scope),
+              active.context == context else {
+            throw DomainError.noActiveProfile
+        }
+        let encodedRoom = try encodedSegment(context.roomId, field: "roomId")
+        let dto: RoomEnvelopeDTO = try await apiClient.get(
             baseURL: profile.baseURL,
-            path: "/api/bots/rooms/\(encodedRoom)/messages",
-            body: SendRoomMessageRequestDTO(
-                content: content,
-                turnSeq: turnSeq,
-                toBotId: targetBotId,
-                attachments: attachments,
-                sendMode: sendMode?.rawValue,
-                resume: resume ? true : nil,
-                deepDrill: deepDrill,
-                replyTarget: replyTarget
-            ),
+            path: "/api/bots/rooms/\(encodedRoom)",
             bearerToken: token
         )
-        return SurfaceMapper.room(dto.room)
+        guard dto.room.roomId == context.roomId else {
+            throw DomainError.invalidInput("다른 방의 응답이에요.")
+        }
+        let current = try await profileStore.roomCredentials()
+        guard current.profile == profile, current.token == token else {
+            throw DomainError.noActiveProfile
+        }
+        if let serverScope = dto.room.roomSendScope, serverScope != context.scope {
+            throw DomainError.serverRefused(
+                code: "room_sender_changed",
+                message: "발신 세션이 바뀌었어요. 대화방을 새로고침해 주세요."
+            )
+        }
+        let summary = SurfaceMapper.room(dto.room)
+        let heldStates: Set<String> = ["unknown", "reserved"]
+        let confirmedStates: Set<String> = ["accepted", "executed", "confirmed", "completed"]
+        let deliveryEntries: [RoomDeliveryStateDTO] =
+            (dto.room.activeQueueLaunch.map { [$0] } ?? []) + (dto.room.pendingDeliveries ?? [])
+        for entry in deliveryEntries {
+            if entry.clientMessageId == requestId || entry.requestId == requestId {
+                let rawState = (entry.state ?? entry.status ?? "").lowercased()
+                if heldStates.contains(rawState) {
+                    return .heldOnServer(state: rawState, room: summary)
+                }
+                if confirmedStates.contains(rawState) {
+                    return .confirmedOnServer(summary)
+                }
+            }
+        }
+        for queued in dto.room.queuedMessages ?? [] {
+            if queued.clientMessageId == requestId || queued.requestId == requestId {
+                let rawState = (queued.state ?? queued.status ?? "").lowercased()
+                if heldStates.contains(rawState) {
+                    return .heldOnServer(state: rawState, room: summary)
+                }
+                return .confirmedOnServer(summary)
+            }
+        }
+        for message in dto.room.messages ?? [] {
+            if message.clientMessageId == requestId || message.requestId == requestId {
+                return .confirmedOnServer(summary)
+            }
+        }
+        return .notObserved
+    }
+
+    public func deliverRoomMessage(
+        _ context: RoomDeliveryContext,
+        request: SendRoomMessageRequestDTO? = nil,
+        retry: PendingRoomDelivery? = nil
+    ) async throws -> RoomSummary {
+        let key = try await deliveryKey(context)
+        let encodedRoom = try encodedSegment(context.roomId, field: "roomId")
+        guard request?.roomSendScope == context.scope || (request == nil && retry != nil) else {
+            throw DomainError.invalidInput("이 대화방에서 보낼 수 없는 요청이에요.")
+        }
+        let reconcileHandler: (@Sendable (String) async throws -> RoomDeliveryReconciliation)?
+        if retry == nil {
+            reconcileHandler = nil
+        } else {
+            reconcileHandler = { @Sendable [self] requestId in
+                try await self.reconcileRoomDelivery(context, requestId: requestId)
+            }
+        }
+        return try await profileStore.roomOutbox.deliver(
+            key,
+            request: request,
+            retry: retry,
+            reconcile: reconcileHandler
+        ) { [self] body in
+            let (profile, token) = try await profileStore.roomCredentials()
+            guard let active = try? RoomDeliveryKey(profile: profile, token: token, roomId: context.roomId, scope: context.scope),
+                  active.context == context else { throw DomainError.noActiveProfile }
+            guard profile.scope != .readonly else {
+                throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화에 메시지를 보낼 수 없습니다.")
+            }
+            let dto: RoomEnvelopeDTO = try await apiClient.postEncoded(
+                baseURL: profile.baseURL,
+                path: "/api/bots/rooms/\(encodedRoom)/messages",
+                data: body,
+                bearerToken: token,
+                classifyRoomRefusal: true
+            )
+            guard dto.room.roomId == context.roomId else { throw DomainError.invalidInput("다른 방의 응답이에요.") }
+            return SurfaceMapper.room(dto.room)
+        }
     }
 
     public func stopRoom(roomId: String) async throws -> RoomSummary {
@@ -1332,19 +1502,27 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
     }
 
     public func sendOrchestratorPrompt(_ prompt: String, model: ComposerModel? = nil) async throws -> OrchestratorPromptReceipt {
+        try await sendOrchestratorPrompt(prompt, model: model, attachments: [])
+    }
+
+    public func sendOrchestratorPrompt(
+        _ prompt: String,
+        model: ComposerModel? = nil,
+        attachments: [ChatAttachmentDraft]
+    ) async throws -> OrchestratorPromptReceipt {
         let (profile, token) = try await activeContext()
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 대화에 메시지를 보낼 수 없습니다.")
         }
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+        guard !trimmed.isEmpty || !attachments.isEmpty else {
             throw DomainError.invalidInput("메시지를 입력하세요.")
         }
         let response: OrchestratorMessageResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/orchestration/orchestrator/messages",
             body: OrchestratorMessageRequestDTO(
-                input: OrchestratorInput(text: trimmed),
+                input: OrchestratorInput(text: trimmed, attachments: attachments),
                 whenBusy: "queue",
                 model: model
             ),
@@ -1353,6 +1531,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         return OrchestratorPromptReceipt(
             sessionId: response.sessionId,
             turnId: response.turnId,
+            itemId: response.itemId,
+            clientMessageId: response.clientMessageId,
             status: response.status ?? "sent"
         )
     }

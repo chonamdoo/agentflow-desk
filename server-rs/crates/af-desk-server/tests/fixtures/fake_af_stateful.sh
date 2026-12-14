@@ -21,7 +21,26 @@ printf '%sEND\n' "$record" >> "$st/calls.log"
 rmdir "$st/calls.lock"
 
 read_file() {
-  if [ -f "$1" ]; then cat "$1"; else printf '%s' "$2"; fi
+  if [ -f "$1" ]; then
+    val=$(cat "$1")
+    if [ -n "$val" ]; then
+      printf '%s' "$val"
+    else
+      printf '%s' "$2"
+    fi
+  else
+    printf '%s' "$2"
+  fi
+}
+
+write_atomic() {
+  tmp="${1}.tmp.$$"
+  printf '%s' "$2" > "$tmp" && mv -f "$tmp" "$1"
+}
+
+write_atomic_line() {
+  tmp="${1}.tmp.$$"
+  printf '%s\n' "$2" > "$tmp" && mv -f "$tmp" "$1"
 }
 
 card_state_of() {
@@ -97,7 +116,7 @@ join_json() {
 
 refuse_scope() {
   if [ -n "$status_file" ]; then
-    printf '{"scope":"refused","code":"%s"}\n' "$1" > "$status_file"
+    write_atomic_line "$status_file" "$(printf '{"scope":"refused","code":"%s"}' "$1")"
   fi
   printf 'af: %s\n' "$1" >&2
   exit "$2"
@@ -165,26 +184,26 @@ case "$cmd" in
       exit 78
     fi
     n=$(( $(read_file "$st/seq" 0) + 1 ))
-    printf '%s' "$n" > "$st/seq"
+    write_atomic "$st/seq" "$n"
     run=$(printf '0190a1b2-c3d4-7e5f-8a9b-%012d' "$n")
     [ -n "$request" ] || request=$(printf '0190a1b2-c3d4-4e5f-8a9b-%012d' "$n")
     [ -n "$origin" ] || origin="desk:$n"
     d="$st/runs/$run"
     mkdir -p "$d" "$st/wt/$run"
-    printf live > "$d/desired"
-    printf '%s' "$host" > "$d/host"
-    printf '%s' "$origin" > "$d/origin"
-    printf '%s' "$request" > "$d/request"
-    printf '%s' "$task" > "$d/task"
-    printf '%s' "${provider:-claude}" > "$d/provider"
+    write_atomic "$d/desired" "live"
+    write_atomic "$d/host" "$host"
+    write_atomic "$d/origin" "$origin"
+    write_atomic "$d/request" "$request"
+    write_atomic "$d/task" "$task"
+    write_atomic "$d/provider" "${provider:-claude}"
     if [ -n "$exec_args" ]; then
-      printf '%s' "$exec_args" > "$d/exec_args"
+      write_atomic "$d/exec_args" "$exec_args"
     else
-      : > "$d/exec_args"
+      write_atomic "$d/exec_args" ""
     fi
-    printf 1 > "$d/attempt_n"
-    printf 0 > "$d/turns"
-    printf '%s' "$st/wt/$run" > "$d/worktree"
+    write_atomic "$d/attempt_n" "1"
+    write_atomic "$d/turns" "0"
+    write_atomic "$d/worktree" "$st/wt/$run"
     printf '{"requested":"%s","origin":"%s","run":"%s"}\n' "$request" "$origin" "$run"
     printf '{"run":"%s","branch":"af/%s","worktree":"%s"}\n' "$run" "$run" "$st/wt/$run"
     exit 0
@@ -244,7 +263,7 @@ case "$cmd" in
       esac
     done
     if [ -n "$run" ] && [ -d "$st/runs/$run" ]; then
-      printf aborted > "$st/runs/$run/desired"
+      write_atomic "$st/runs/$run/desired" "aborted"
       if [ -f "$st/runs/$run/worker_pid" ]; then
         kill "$(cat "$st/runs/$run/worker_pid")" 2>/dev/null
       fi
@@ -308,7 +327,7 @@ case "$cmd" in
     if [ -f "$st/admit_immediate_exit" ]; then
       rc=$(cat "$st/admit_immediate_exit")
       if [ -n "$status_file" ]; then
-        printf '{"scope":"admitted","run":"%s","leaf":"worker-1","pid":%s}\n' "$run" "$$" > "$status_file"
+        write_atomic_line "$status_file" "$(printf '{"scope":"admitted","run":"%s","leaf":"worker-1","pid":%s}' "$run" "$$")"
       fi
       printf 'late admitted immediate exit\n' >&2
       rmdir "$d/lock" 2>/dev/null
@@ -329,7 +348,7 @@ case "$cmd" in
     wt=$(cat "$d/worktree")
     (while [ ! -f "$gate" ]; do sleep 0.01; done; cd "$wt" && exec "$@") &
     child=$!
-    printf '%s' "$child" > "$d/worker_pid"
+    write_atomic "$d/worker_pid" "$child"
     if [ "$(read_file "$d/desired" live)" != live ]; then
       kill "$child" 2>/dev/null
       wait "$child" 2>/dev/null
@@ -338,7 +357,7 @@ case "$cmd" in
       refuse_scope run_not_live 2
     fi
     if [ -n "$status_file" ]; then
-      printf '{"scope":"admitted","run":"%s","leaf":"worker-1","pid":%s}\n' "$run" "$$" > "$status_file"
+      write_atomic_line "$status_file" "$(printf '{"scope":"admitted","run":"%s","leaf":"worker-1","pid":%s}' "$run" "$$")"
     fi
     : > "$gate"
     wait "$child"
@@ -346,9 +365,9 @@ case "$cmd" in
     rm -f "$d/worker_pid" "$gate"
     if [ "$rc" -eq 0 ]; then
       turns=$(( $(read_file "$d/turns" 0) + 1 ))
-      printf '%s' "$turns" > "$d/turns"
+      write_atomic "$d/turns" "$turns"
       if [ "$(read_file "$d/desired" live)" = live ] && [ "$turns" -ge "$(read_file "$st/turns_to_done" 1)" ]; then
-        printf done > "$d/desired"
+        write_atomic "$d/desired" "done"
       fi
     fi
     rmdir "$d/lock" 2>/dev/null

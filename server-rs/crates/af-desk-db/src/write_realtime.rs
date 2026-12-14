@@ -400,12 +400,19 @@ impl DeskDb {
             )?;
             let rows = stmt.query_map(params![after_seq, up_to_seq, cap], |row| {
                 let raw_payload: String = row.get(3)?;
-                let payload =
+                let mut payload =
                     serde_json::from_str::<Value>(&raw_payload).unwrap_or_else(|_| json!({}));
+                let event_type: String = row.get(2)?;
+                if matches!(event_type.as_str(), "project.created" | "project.updated")
+                    && let Some(Value::String(slug)) = payload.pointer_mut("/project/slug")
+                    && let std::borrow::Cow::Owned(alias) = crate::models::wire_slug(slug)
+                {
+                    *slug = alias;
+                }
                 Ok(EventRecord {
                     seq: row.get(0)?,
                     session_id: row.get(1)?,
-                    event_type: row.get(2)?,
+                    event_type,
                     payload,
                     ts: row.get(4)?,
                 })

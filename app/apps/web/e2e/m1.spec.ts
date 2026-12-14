@@ -42,7 +42,7 @@ test("M1 flow with the Fake provider", async ({ page }) => {
       await expect(checklist.locator(`[data-check=${id}]`)).toBeVisible();
     }
     await page.getByRole("button", { name: "Skip setup" }).click();
-    await expect(page.getByText("What should we build?")).toBeVisible();
+    await expect(page.getByText("How can I help?")).toBeVisible();
   });
 
   await test.step("create a project from a temp git repo", async () => {

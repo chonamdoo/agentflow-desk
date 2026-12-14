@@ -1,5 +1,6 @@
 pub mod bot_approvals;
 pub mod bot_backups_onboarding;
+pub mod bot_dashboard;
 pub mod bot_genui_skills;
 pub mod bot_skills_tone;
 pub mod bot_templates;
@@ -128,6 +129,7 @@ pub struct Batch3State {
     pub orchestration: crate::orchestration::fleet_runtime::OrchestrationRuntime,
     pub estop_sweep: EstopSweepSignal,
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
+    pub page_expiry_anchors: Mutex<HashMap<String, (i64, i64, std::time::Instant)>>,
 }
 
 impl Batch3State {
@@ -187,6 +189,48 @@ impl Batch3State {
 
     pub fn subscribe_estop_sweep(&self) -> tokio::sync::watch::Receiver<u64> {
         self.estop_sweep.subscribe()
+    }
+
+    pub fn record_page_expiry_anchor(
+        &self,
+        page_id: &str,
+        recorded_wall_ms: i64,
+        expires_at_ms: i64,
+    ) {
+        let mut guard = self
+            .page_expiry_anchors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(
+            page_id.to_string(),
+            (recorded_wall_ms, expires_at_ms, std::time::Instant::now()),
+        );
+    }
+
+    pub fn is_page_expired_with_monotonic(
+        &self,
+        page_id: &str,
+        expires_at_ms: i64,
+        now_wall_ms: i64,
+    ) -> bool {
+        if now_wall_ms >= expires_at_ms {
+            return true;
+        }
+        let guard = self
+            .page_expiry_anchors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&(anchor_wall_ms, anchor_expires_ms, anchor_instant)) = guard.get(page_id)
+            && anchor_expires_ms == expires_at_ms
+        {
+            let wall_elapsed = now_wall_ms.saturating_sub(anchor_wall_ms).max(0);
+            let mono_elapsed =
+                i64::try_from(anchor_instant.elapsed().as_millis()).unwrap_or(i64::MAX);
+            let effective_elapsed = wall_elapsed.max(mono_elapsed);
+            let ttl_ms = expires_at_ms.saturating_sub(anchor_wall_ms);
+            return effective_elapsed >= ttl_ms;
+        }
+        false
     }
 
     /// Keeps the wake of a turn queued behind a running turn in memory so a later queue pick-up can restore it; a restart drops it (fail-closed).

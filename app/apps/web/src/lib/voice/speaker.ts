@@ -30,6 +30,8 @@ export function speakerName(
       return "Orchestrator";
     case "pm":
       return project ? `${project} project manager` : "Project manager";
+    case "worker":
+      return project ? `${project}, ${title ?? "Worker"}` : (title ?? "Worker");
     default:
       if (project && title) return `${project}, ${title}`;
       return project ? `${project} agent` : (title ?? "Agent");

@@ -1,0 +1,895 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, type Page, test } from "@playwright/test";
+import { type E2eServer, makeTempRepo, startE2eServer } from "./support/server";
+
+let server: E2eServer;
+
+const auth = () => ({ authorization: `Bearer ${server.token}` });
+
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const b of bytes) {
+    crc ^= b;
+    for (let i = 0; i < 8; i += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function buildStoredZip(
+  entries: ReadonlyArray<{ readonly path: string; readonly content: string }>,
+): Buffer {
+  const localChunks: Buffer[] = [];
+  const centralChunks: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBytes = Buffer.from(entry.path, "utf8");
+    const dataBytes = Buffer.from(entry.content, "utf8");
+    const crc = crc32(dataBytes);
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(dataBytes.length, 18);
+    localHeader.writeUInt32LE(dataBytes.length, 22);
+    localHeader.writeUInt16LE(nameBytes.length, 26);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(dataBytes.length, 20);
+    centralHeader.writeUInt32LE(dataBytes.length, 24);
+    centralHeader.writeUInt16LE(nameBytes.length, 28);
+    centralHeader.writeUInt32LE(offset, 42);
+
+    localChunks.push(localHeader, nameBytes, dataBytes);
+    centralChunks.push(centralHeader, nameBytes);
+    offset += localHeader.length + nameBytes.length + dataBytes.length;
+  }
+
+  const centralSize = centralChunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localChunks, ...centralChunks, eocd]);
+}
+
+async function authenticatePage(page: Page) {
+  await page.goto(server.launchUrl);
+  const res = await page.request.fetch(`${server.url}/api/setup/complete`, {
+    method: "POST",
+    headers: auth(),
+    data: {},
+  });
+  expect(res.status()).toBeLessThan(300);
+}
+
+async function createBot(page: Page, name: string, slug: string): Promise<string> {
+  const res = await page.request.fetch(`${server.url}/api/bots`, {
+    method: "POST",
+    headers: auth(),
+    data: {
+      displayName: name,
+      slug,
+      role: "engineer",
+      agentHarness: "claude",
+      model: "offline-model",
+      writeMode: "read_only",
+    },
+  });
+  expect(res.status()).toBe(201);
+  return ((await res.json()) as { bot: { botId: string } }).bot.botId;
+}
+
+async function pairDevice(
+  page: Page,
+  scope: "mobile:readonly" | "mobile:standard",
+  deviceName: string,
+): Promise<{
+  readonly sessionId: string;
+  readonly sessionToken: string;
+  readonly baseUrl: string;
+}> {
+  const issueRes = await page.request.fetch(`${server.url}/api/network/mobile-pair`, {
+    method: "POST",
+    headers: auth(),
+    data: { allowLoopback: true, scope },
+  });
+  expect(issueRes.status()).toBe(200);
+  const issued = (await issueRes.json()) as { code: string };
+  expect(issued.code).toBeTruthy();
+
+  const exchangeRes = await page.request.fetch(`${server.url}/api/auth/pair/exchange`, {
+    method: "POST",
+    data: { code: issued.code, deviceName, scope },
+  });
+  expect(exchangeRes.status()).toBe(200);
+  const exchanged = (await exchangeRes.json()) as {
+    sessionId: string;
+    sessionToken: string;
+    scope: string;
+    boundHost: string;
+  };
+  expect(exchanged.scope).toBe(scope);
+  return {
+    sessionId: exchanged.sessionId,
+    sessionToken: exchanged.sessionToken,
+    baseUrl: `http://${exchanged.boundHost}`,
+  };
+}
+
+interface ApprovalAuditRecord {
+  readonly approvalId: string;
+  readonly status: string;
+  readonly policyEpoch: number;
+  readonly payloadSha256: string;
+  readonly approvedAt: number | null;
+  readonly consumedAt: number | null;
+}
+
+async function fetchApprovalAudit(
+  page: Page,
+  botId: string,
+): Promise<ReadonlyArray<ApprovalAuditRecord>> {
+  const res = await page.request.fetch(`${server.url}/api/bots/${botId}/approvals`, {
+    headers: auth(),
+  });
+  expect(res.status()).toBe(200);
+  const body = (await res.json()) as { approvals?: ApprovalAuditRecord[] };
+  return body.approvals ?? [];
+}
+
+async function fetchApprovalRecord(
+  page: Page,
+  botId: string,
+  approvalId: string,
+): Promise<ApprovalAuditRecord> {
+  const rows = await fetchApprovalAudit(page, botId);
+  const found = rows.find((item) => item.approvalId === approvalId);
+  if (!found) {
+    throw new Error(`Approval ${approvalId} missing from audit log`);
+  }
+  return found;
+}
+
+async function createPendingApproval(
+  page: Page,
+  botId: string,
+  runId: string,
+  stepId: string,
+): Promise<{
+  readonly approvalId: string;
+  readonly payloadSha256: string;
+  readonly policyEpoch: number;
+}> {
+  const res = await page.request.fetch(`${server.url}/api/bots/${botId}/approvals`, {
+    method: "POST",
+    headers: auth(),
+    data: {
+      runId,
+      stepId,
+      actionClass: "write_external",
+      channel: "web_c32",
+    },
+  });
+  expect(res.status()).toBe(201);
+  const body = (await res.json()) as {
+    approvalId: string;
+    payloadSha256: string;
+    policyEpoch: number;
+  };
+  expect(body.approvalId).toBeTruthy();
+  return body;
+}
+
+async function ensurePinnedSkillsOpen(page: Page) {
+  await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+  const inspector = page.getByTestId("bot-inspector");
+  if (!(await inspector.isVisible())) {
+    await page.getByTestId("toggle-inspector-btn").click();
+  }
+  await expect(inspector).toBeVisible();
+  const disclosure = page.getByTestId("inspector-disclosure-skills");
+  await expect(disclosure).toBeVisible();
+  if ((await disclosure.getAttribute("open")) === null) {
+    await disclosure.locator("summary").click();
+  }
+  await expect(page.getByTestId("inspector-panel-skills")).toBeVisible();
+}
+
+async function mcpCall(
+  page: Page,
+  headers: Record<string, string>,
+  method: string,
+  params: Record<string, unknown>,
+  baseUrl = server.url,
+): Promise<{
+  readonly status: number;
+  readonly body: {
+    readonly error?: { readonly code?: number; readonly message?: string };
+    readonly result?: {
+      readonly isError?: boolean;
+      readonly content?: ReadonlyArray<{ readonly type?: string; readonly text?: string }>;
+      readonly structuredContent?: Record<string, unknown>;
+    };
+  };
+}> {
+  const res = await page.request.fetch(`${baseUrl}/mcp`, {
+    method: "POST",
+    headers: {
+      ...headers,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    },
+    data: {
+      jsonrpc: "2.0",
+      id: 1,
+      method,
+      params,
+    },
+  });
+  const text = await res.text();
+  let parsed: Record<string, unknown> = {};
+  try {
+    parsed = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    const dataLine = text
+      .split("\n")
+      .map((line) => line.trim())
+      .find((line) => line.startsWith("data:"));
+    if (dataLine) {
+      parsed = JSON.parse(dataLine.slice(5).trim()) as Record<string, unknown>;
+    }
+  }
+  return {
+    status: res.status(),
+    body: parsed as {
+      error?: { code?: number; message?: string };
+      result?: {
+        isError?: boolean;
+        content?: Array<{ type?: string; text?: string }>;
+        structuredContent?: Record<string, unknown>;
+      };
+    },
+  };
+}
+
+test.beforeAll(async () => {
+  server = await startE2eServer();
+});
+
+test.afterAll(async () => {
+  await server?.stop();
+});
+
+test("C32-1: 3-provider progressive discovery, unconditional Radix SPA project switch, and live feature_disabled sync state", async ({
+  page,
+}) => {
+  mkdirSync(join(server.userHome, ".claude", "skills", "claude-triage"), { recursive: true });
+  writeFileSync(
+    join(server.userHome, ".claude", "skills", "claude-triage", "SKILL.md"),
+    "---\nname: claude-triage\ndescription: Claude triage workflow\n---\n# Claude Triage\n",
+  );
+  mkdirSync(join(server.userHome, ".codex", "skills", "codex-review"), { recursive: true });
+  writeFileSync(
+    join(server.userHome, ".codex", "skills", "codex-review", "SKILL.md"),
+    "---\nname: codex-review\ndescription: Codex review workflow\n---\n# Codex Review\n",
+  );
+  mkdirSync(join(server.userHome, ".gemini", "antigravity-cli", "skills", "agy-plan"), {
+    recursive: true,
+  });
+  writeFileSync(
+    join(server.userHome, ".gemini", "antigravity-cli", "skills", "agy-plan", "SKILL.md"),
+    "---\nname: agy-plan\ndescription: AGY planning workflow\n---\n# AGY Plan\n",
+  );
+
+  const extraParent = realpathSync.native(mkdtempSync(join(tmpdir(), "af-c32-p2-")));
+  const p1Dir = join(extraParent, "alpha-parent");
+  const p2Dir = join(extraParent, "beta-parent");
+  mkdirSync(p1Dir, { recursive: true });
+  mkdirSync(p2Dir, { recursive: true });
+  const repo1 = makeTempRepo(p1Dir);
+  const repo2 = makeTempRepo(p2Dir);
+  mkdirSync(join(repo1, ".claude", "skills", "proj1-only"), { recursive: true });
+  writeFileSync(
+    join(repo1, ".claude", "skills", "proj1-only", "SKILL.md"),
+    "---\nname: proj1-only\ndescription: Project 1 scoped skill\n---\n# Proj1 Only\n",
+  );
+  mkdirSync(join(repo2, ".claude", "skills", "proj2-only"), { recursive: true });
+  writeFileSync(
+    join(repo2, ".claude", "skills", "proj2-only", "SKILL.md"),
+    "---\nname: proj2-only\ndescription: Project 2 scoped skill\n---\n# Proj2 Only\n",
+  );
+
+  try {
+    await authenticatePage(page);
+    const addP1 = await page.request.fetch(`${server.url}/api/projects`, {
+      method: "POST",
+      headers: auth(),
+      data: { name: "C32 Alpha Repo", path: repo1 },
+    });
+    expect(addP1.status()).toBeLessThan(300);
+    const addP2 = await page.request.fetch(`${server.url}/api/projects`, {
+      method: "POST",
+      headers: auth(),
+      data: { name: "C32 Beta Repo", path: repo2 },
+    });
+    expect(addP2.status()).toBeLessThan(300);
+
+    const fileBodyRequests: string[] = [];
+    page.on("request", (req) => {
+      const parsed = new URL(req.url());
+      if (parsed.pathname === "/api/agent-config/file" && req.method() === "GET") {
+        fileBodyRequests.push(req.url());
+      }
+    });
+
+    await page.goto(`${server.url}/agents?tab=skills&project=global`);
+    await page.evaluate(() => {
+      (window as unknown as { __c32SpaMarker?: string }).__c32SpaMarker = "alive";
+    });
+    await expect(page.getByText("claude-triage")).toBeVisible();
+    await expect(page.getByText("codex-review")).toBeVisible();
+    await expect(page.getByText("agy-plan")).toBeVisible();
+    await expect(page.getByText("목록에서 스킬을 선택하면 본문을 불러옵니다.")).toBeVisible();
+    expect(fileBodyRequests).toHaveLength(0);
+
+    await expect(page.getByTestId("skills-sync-panel")).toBeVisible();
+    await expect(page.getByTestId("skills-sync-state")).toContainText("빌드 미지원");
+    await expect(page.getByTestId("skills-sync-proposals-unsupported")).toContainText(
+      "feature_disabled",
+    );
+    await expect(page.getByTestId("skills-sync-run-btn")).toBeDisabled();
+
+    const projectCombobox = page.getByRole("combobox");
+    await expect(projectCombobox).toBeVisible();
+    await projectCombobox.click();
+    await page.getByRole("option", { name: "C32 Alpha Repo" }).click();
+    await expect(
+      page.locator('[data-config-path=".claude/skills/proj1-only/SKILL.md"]'),
+    ).toBeVisible();
+    await expect(
+      page.locator('[data-config-path=".claude/skills/proj2-only/SKILL.md"]'),
+    ).toHaveCount(0);
+    expect(fileBodyRequests).toHaveLength(0);
+
+    await page.locator('[data-config-path=".claude/skills/proj1-only/SKILL.md"]').click();
+    await expect.poll(() => fileBodyRequests.length).toBe(1);
+    expect(fileBodyRequests[0]).toContain("proj1-only");
+
+    await projectCombobox.click();
+    await page.getByRole("option", { name: "C32 Beta Repo" }).click();
+    await expect(
+      page.locator('[data-config-path=".claude/skills/proj2-only/SKILL.md"]'),
+    ).toBeVisible();
+    await expect(
+      page.locator('[data-config-path=".claude/skills/proj1-only/SKILL.md"]'),
+    ).toHaveCount(0);
+    await expect(page.getByText("목록에서 스킬을 선택하면 본문을 불러옵니다.")).toBeVisible();
+    expect(fileBodyRequests).toHaveLength(1);
+
+    await projectCombobox.click();
+    await page.getByRole("option", { name: "C32 Alpha Repo" }).click();
+    await expect(
+      page.locator('[data-config-path=".claude/skills/proj1-only/SKILL.md"]'),
+    ).toBeVisible();
+    await expect(page.getByText("목록에서 스킬을 선택하면 본문을 불러옵니다.")).toBeVisible();
+    expect(fileBodyRequests).toHaveLength(1);
+
+    const spaMarker = await page.evaluate(
+      () => (window as unknown as { __c32SpaMarker?: string }).__c32SpaMarker,
+    );
+    expect(spaMarker).toBe("alive");
+  } finally {
+    rmSync(extraParent, { recursive: true, force: true });
+  }
+});
+
+test("C32-2: 500 vs empty inspector, pin/sync/SPA switch, version invalidation, and deterministic two-tab concurrent approval race", async ({
+  browser,
+  page: pageOwner,
+}) => {
+  await authenticatePage(pageOwner);
+  const botA = await createBot(pageOwner, "Alpha Skill Bot", "alpha-skill-bot");
+  const botB = await createBot(pageOwner, "Beta Skill Bot", "beta-skill-bot");
+
+  const readonlyDevice = await pairDevice(pageOwner, "mobile:readonly", "Readonly Phone");
+  const standardDevice = await pairDevice(pageOwner, "mobile:standard", "Standard Tablet");
+  const readonlyAuth = { authorization: `Bearer ${readonlyDevice.sessionToken}` };
+  const standardAuth = { authorization: `Bearer ${standardDevice.sessionToken}` };
+
+  let injectSkills500 = true;
+  await pageOwner.route(`**/api/bots/${botA}/skills`, async (route) => {
+    if (injectSkills500 && route.request().method() === "GET") {
+      await route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: { code: "skills_db_unavailable", message: "forced 500 for counterexample 1" },
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await pageOwner.goto(`${server.url}/bots/${botA}`);
+  await ensurePinnedSkillsOpen(pageOwner);
+  await expect(pageOwner.getByTestId("bot-pinned-skills-error")).toContainText("HTTP 500");
+  await expect(pageOwner.getByTestId("bot-pinned-skills-error")).toContainText(
+    "skills_db_unavailable",
+  );
+  await expect(pageOwner.getByTestId("bot-pinned-skills-empty")).toHaveCount(0);
+
+  injectSkills500 = false;
+  await pageOwner.getByTestId("bot-skills-refresh-btn").click();
+  await expect(pageOwner.getByTestId("bot-pinned-skills-empty")).toBeVisible();
+  await expect(pageOwner.getByTestId("bot-pinned-skills-error")).toHaveCount(0);
+
+  const zipV1 = buildStoredZip([
+    {
+      path: "c32-release-check/SKILL.md",
+      content:
+        "---\nname: c32-release-check\nversion: 1.0.0\ndescription: Release gate v1\n---\n# Release Gate v1\nVerify checklist v1.\n",
+    },
+  ]);
+  await pageOwner.getByTestId("bot-skill-zip-input").setInputFiles({
+    name: "c32-release-check-v1.zip",
+    mimeType: "application/zip",
+    buffer: zipV1,
+  });
+  await pageOwner.getByTestId("bot-skill-import-btn").click();
+  await expect(pageOwner.getByTestId("bot-pinned-skill-c32-release-check")).toContainText("v1.0.0");
+
+  const device2Context = await browser.newContext();
+  const pageDevice2 = await device2Context.newPage();
+  const approvalContext1 = await browser.newContext();
+  const pageApproval1 = await approvalContext1.newPage();
+  const approvalContext2 = await browser.newContext();
+  const pageApproval2 = await approvalContext2.newPage();
+  let releaseTab2Execute: (() => void) | undefined;
+
+  try {
+    await authenticatePage(pageDevice2);
+    await pageDevice2.goto(`${server.url}/bots/${botA}`);
+    await ensurePinnedSkillsOpen(pageDevice2);
+    await expect(pageDevice2.getByTestId("bot-pinned-skill-c32-release-check")).toContainText(
+      "v1.0.0",
+    );
+
+    const readonlyWriteRes = await pageOwner.request.fetch(
+      `${readonlyDevice.baseUrl}/api/bots/${botA}/skills/import`,
+      {
+        method: "POST",
+        headers: readonlyAuth,
+        data: { zipBase64: zipV1.toString("base64"), fileName: "blocked.zip" },
+      },
+    );
+    expect(readonlyWriteRes.status()).toBe(403);
+
+    const standardWriteRes = await pageOwner.request.fetch(
+      `${standardDevice.baseUrl}/api/bots/${botA}/skills/import`,
+      {
+        method: "POST",
+        headers: standardAuth,
+        data: { zipBase64: zipV1.toString("base64"), fileName: "blocked.zip" },
+      },
+    );
+    expect(standardWriteRes.status()).toBe(403);
+
+    await pageOwner.locator(`a[href="/bots/${botB}"]`).first().click();
+    await expect(pageOwner).toHaveURL(new RegExp(`/bots/${botB}$`));
+    await ensurePinnedSkillsOpen(pageOwner);
+    await expect(pageOwner.getByTestId("bot-pinned-skills-empty")).toBeVisible();
+    await expect(pageOwner.getByTestId("bot-pinned-skill-c32-release-check")).toHaveCount(0);
+
+    await pageOwner.locator(`a[href="/bots/${botA}"]`).first().click();
+    await expect(pageOwner).toHaveURL(new RegExp(`/bots/${botA}$`));
+    await ensurePinnedSkillsOpen(pageOwner);
+    await expect(pageOwner.getByTestId("bot-pinned-skill-c32-release-check")).toContainText(
+      "v1.0.0",
+    );
+
+    await authenticatePage(pageApproval1);
+    await authenticatePage(pageApproval2);
+
+    const aprV1 = await createPendingApproval(pageOwner, botA, "run-c32-v1", "step-v1");
+    await pageApproval1.goto(`${server.url}/bots/${botA}`);
+    const cardV1 = pageApproval1.getByTestId(`bot-card-apr:${aprV1.approvalId}`);
+    await expect(cardV1).toBeVisible();
+
+    const zipV2 = buildStoredZip([
+      {
+        path: "c32-release-check/SKILL.md",
+        content:
+          "---\nname: c32-release-check\nversion: 2.0.0\ndescription: Release gate v2\n---\n# Release Gate v2\nVerify checklist v2.\n",
+      },
+    ]);
+    await pageOwner.getByTestId("bot-skill-zip-input").setInputFiles({
+      name: "c32-release-check-v2.zip",
+      mimeType: "application/zip",
+      buffer: zipV2,
+    });
+    await pageOwner.getByTestId("bot-skill-import-btn").click();
+    await expect(pageOwner.getByTestId("bot-pinned-skill-c32-release-check")).toContainText(
+      "v2.0.0",
+    );
+
+    const v1ExecRespPromise = pageApproval1.waitForResponse(
+      (res) =>
+        res.url().includes(`/api/bots/${botA}/approvals/${aprV1.approvalId}/execute`) &&
+        res.request().method() === "POST",
+    );
+    await cardV1.getByRole("button", { name: "Approve" }).click();
+    const v1ExecResp = await v1ExecRespPromise;
+    expect(v1ExecResp.status()).toBe(409);
+    await expect(pageApproval1.getByTestId("bots-dispatch-error")).toBeVisible();
+    await expect(cardV1).toHaveCount(0);
+    const v1Audit = await fetchApprovalRecord(pageOwner, botA, aprV1.approvalId);
+    expect(v1Audit.status).toBe("void");
+    expect(v1Audit.consumedAt).toBeNull();
+
+    const aprV2 = await createPendingApproval(pageOwner, botA, "run-c32-v2", "step-v2");
+    await pageApproval1.goto(`${server.url}/bots/${botA}`);
+    const cardV2 = pageApproval1.getByTestId(`bot-card-apr:${aprV2.approvalId}`);
+    await expect(cardV2).toBeVisible();
+    const v2ExecRespPromise = pageApproval1.waitForResponse(
+      (res) =>
+        res.url().includes(`/api/bots/${botA}/approvals/${aprV2.approvalId}/execute`) &&
+        res.request().method() === "POST",
+    );
+    await cardV2.getByRole("button", { name: "Approve" }).click();
+    const v2ExecResp = await v2ExecRespPromise;
+    expect(v2ExecResp.status()).toBe(200);
+    await expect(cardV2).toHaveCount(0);
+    const v2Audit = await fetchApprovalRecord(pageOwner, botA, aprV2.approvalId);
+    expect(v2Audit.status).toBe("consumed");
+    expect(v2Audit.consumedAt).not.toBeNull();
+
+    const aprV3 = await createPendingApproval(pageOwner, botA, "run-c32-v3", "step-v3");
+    await pageApproval1.goto(`${server.url}/bots/${botA}`);
+    const cardV3 = pageApproval1.getByTestId(`bot-card-apr:${aprV3.approvalId}`);
+    await expect(cardV3).toBeVisible();
+
+    await pageOwner.getByTestId("bot-unpin-skill-c32-release-check").click();
+    await expect(pageOwner.getByTestId("bot-pinned-skills-empty")).toBeVisible();
+
+    const promptInput = pageOwner.getByTestId("bot-run-prompt-input");
+    await promptInput.fill("/skills");
+    await pageOwner.getByTestId("bot-run-submit-btn").click();
+    const cmdPanel = pageOwner.getByTestId("bot-skills-panel");
+    await expect(cmdPanel).toBeVisible();
+    await expect(cmdPanel.getByTestId("bot-skills-panel-pinned-badge")).toHaveCount(0);
+
+    await pageDevice2.getByTestId("bot-skills-refresh-btn").click();
+    await expect(pageDevice2.getByTestId("bot-pinned-skills-empty")).toBeVisible();
+
+    const v3ExecRespPromise = pageApproval1.waitForResponse(
+      (res) =>
+        res.url().includes(`/api/bots/${botA}/approvals/${aprV3.approvalId}/execute`) &&
+        res.request().method() === "POST",
+    );
+    await cardV3.getByRole("button", { name: "Approve" }).click();
+    const v3ExecResp = await v3ExecRespPromise;
+    expect(v3ExecResp.status()).toBe(409);
+    await expect(pageApproval1.getByTestId("bots-dispatch-error")).toBeVisible();
+    await expect(cardV3).toHaveCount(0);
+    const v3Audit = await fetchApprovalRecord(pageOwner, botA, aprV3.approvalId);
+    expect(v3Audit.status).toBe("void");
+    expect(v3Audit.consumedAt).toBeNull();
+
+    const aprV4 = await createPendingApproval(pageOwner, botA, "run-c32-v4", "step-v4");
+    await pageApproval1.goto(`${server.url}/bots/${botA}`);
+    await pageApproval2.goto(`${server.url}/bots/${botA}`);
+    const cardV4Tab1 = pageApproval1.getByTestId(`bot-card-apr:${aprV4.approvalId}`);
+    const cardV4Tab2 = pageApproval2.getByTestId(`bot-card-apr:${aprV4.approvalId}`);
+    await expect(cardV4Tab1).toBeVisible();
+    await expect(cardV4Tab2).toBeVisible();
+
+    const readonlyDenyRes = await pageOwner.request.fetch(
+      `${readonlyDevice.baseUrl}/api/bots/${botA}/approvals/${aprV4.approvalId}/deny`,
+      { method: "POST", headers: readonlyAuth, data: { reason: "readonly attempt" } },
+    );
+    expect(readonlyDenyRes.status()).toBe(403);
+    expect((await fetchApprovalRecord(pageOwner, botA, aprV4.approvalId)).status).toBe("pending");
+
+    let notifyTab2Captured!: () => void;
+    const tab2ExecuteCaptured = new Promise<void>((resolve) => {
+      notifyTab2Captured = resolve;
+    });
+    const tab2ExecuteBarrier = new Promise<void>((resolve) => {
+      releaseTab2Execute = resolve;
+    });
+
+    await pageApproval2.route(
+      `**/api/bots/${botA}/approvals/${aprV4.approvalId}/execute`,
+      async (route) => {
+        notifyTab2Captured();
+        await tab2ExecuteBarrier;
+        await route.continue();
+      },
+    );
+
+    const tab2ExecuteRespPromise = pageApproval2.waitForResponse(
+      (res) =>
+        res.url().includes(`/api/bots/${botA}/approvals/${aprV4.approvalId}/execute`) &&
+        res.request().method() === "POST",
+    );
+    await cardV4Tab2.getByRole("button", { name: "Approve" }).click();
+    await tab2ExecuteCaptured;
+
+    const tab1DenyDispatchPromise = pageApproval1.waitForResponse(
+      (res) =>
+        res.url().includes("/api/bots/tickets/dispatch") && res.request().method() === "POST",
+    );
+    await cardV4Tab1.getByRole("button", { name: "Deny" }).click();
+    const tab1DenyResp = await tab1DenyDispatchPromise;
+    expect(tab1DenyResp.status()).toBe(200);
+    await expect(cardV4Tab1).toHaveCount(0);
+
+    const v4AuditAfterTab1Deny = await fetchApprovalRecord(pageOwner, botA, aprV4.approvalId);
+    expect(v4AuditAfterTab1Deny.status).toBe("denied");
+    expect(v4AuditAfterTab1Deny.consumedAt).toBeNull();
+
+    releaseTab2Execute?.();
+    const tab2ExecResp = await tab2ExecuteRespPromise;
+    expect(tab2ExecResp.status()).toBe(409);
+    await expect(pageApproval2.getByTestId("bots-dispatch-error")).toBeVisible();
+    await expect(cardV4Tab2).toHaveCount(0);
+
+    const v4AuditAfterRace = await fetchApprovalRecord(pageOwner, botA, aprV4.approvalId);
+    expect(v4AuditAfterRace.status).toBe("denied");
+    expect(v4AuditAfterRace.consumedAt).toBeNull();
+
+    const aprV5 = await createPendingApproval(pageOwner, botA, "run-c32-v5", "step-v5");
+    await pageApproval1.goto(`${server.url}/bots/${botA}`);
+    await pageApproval2.goto(`${server.url}/bots/${botA}`);
+    const cardV5Tab1 = pageApproval1.getByTestId(`bot-card-apr:${aprV5.approvalId}`);
+    const cardV5Tab2 = pageApproval2.getByTestId(`bot-card-apr:${aprV5.approvalId}`);
+    await expect(cardV5Tab1).toBeVisible();
+    await expect(cardV5Tab2).toBeVisible();
+
+    const tab1V5DenyPromise = pageApproval1.waitForResponse(
+      (res) =>
+        res.url().includes("/api/bots/tickets/dispatch") && res.request().method() === "POST",
+    );
+    await cardV5Tab1.getByRole("button", { name: "Deny" }).click();
+    expect((await tab1V5DenyPromise).status()).toBe(200);
+    await expect(cardV5Tab1).toHaveCount(0);
+    const v5Audit = await fetchApprovalRecord(pageOwner, botA, aprV5.approvalId);
+    expect(v5Audit.status).toBe("denied");
+    expect(v5Audit.consumedAt).toBeNull();
+
+    const tab2FocusSyncPromise = pageApproval2.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname === "/api/bots/approvals" && res.request().method() === "GET",
+    );
+    await pageApproval2.evaluate(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect((await tab2FocusSyncPromise).status()).toBe(200);
+    await expect(cardV5Tab2).toHaveCount(0);
+
+    const allAudits = await fetchApprovalAudit(pageOwner, botA);
+    const statusById = new Map(allAudits.map((row) => [row.approvalId, row.status]));
+    expect(statusById.get(aprV1.approvalId)).toBe("void");
+    expect(statusById.get(aprV2.approvalId)).toBe("consumed");
+    expect(statusById.get(aprV3.approvalId)).toBe("void");
+    expect(statusById.get(aprV4.approvalId)).toBe("denied");
+    expect(statusById.get(aprV5.approvalId)).toBe("denied");
+    expect(allAudits.filter((row) => row.status === "consumed")).toHaveLength(1);
+    expect(allAudits.filter((row) => row.consumedAt !== null)).toHaveLength(1);
+
+    const revokeRes = await pageOwner.request.fetch(
+      `${server.url}/api/network/devices/${standardDevice.sessionId}`,
+      { method: "DELETE", headers: auth() },
+    );
+    expect(revokeRes.status()).toBe(200);
+
+    const revokedRead = await pageOwner.request.fetch(
+      `${standardDevice.baseUrl}/api/bots/${botA}/skills`,
+      { headers: standardAuth },
+    );
+    expect(revokedRead.status()).toBe(401);
+
+    const revokedWrite = await pageOwner.request.fetch(
+      `${standardDevice.baseUrl}/api/bots/${botA}/skills/import`,
+      {
+        method: "POST",
+        headers: standardAuth,
+        data: { zipBase64: zipV2.toString("base64"), fileName: "revoked.zip" },
+      },
+    );
+    expect(revokedWrite.status()).toBe(401);
+
+    const ownerSkillsAfterRevoke = await pageOwner.request.fetch(
+      `${server.url}/api/bots/${botA}/skills`,
+      { headers: auth() },
+    );
+    expect(ownerSkillsAfterRevoke.status()).toBe(200);
+    expect(((await ownerSkillsAfterRevoke.json()) as { skills: unknown[] }).skills).toHaveLength(0);
+  } finally {
+    releaseTab2Execute?.();
+    await device2Context.close();
+    await approvalContext1.close();
+    await approvalContext2.close();
+  }
+});
+
+test("C32-3: HTTP vs MCP policy denial reason parity and zero side effects using real helperAvailable and activeSessions", async ({
+  page,
+}) => {
+  await authenticatePage(page);
+  const botId = await createBot(page, "Policy Parity Bot", "policy-parity-bot");
+  const readonlyDevice = await pairDevice(page, "mobile:readonly", "Parity Readonly Phone");
+  const readonlyAuth = { authorization: `Bearer ${readonlyDevice.sessionToken}` };
+
+  const zipV1 = buildStoredZip([
+    {
+      path: "parity-check/SKILL.md",
+      content:
+        "---\nname: parity-check\nversion: 1.0.0\ndescription: Parity verification\n---\n# Parity\n",
+    },
+  ]);
+  const importRes = await page.request.fetch(`${server.url}/api/bots/${botId}/skills/import`, {
+    method: "POST",
+    headers: auth(),
+    data: { zipBase64: zipV1.toString("base64"), fileName: "parity-check.zip" },
+  });
+  expect(importRes.status()).toBe(201);
+
+  const normalListRes = await page.request.fetch(`${server.url}/api/bots/${botId}/skills`, {
+    headers: auth(),
+  });
+  expect(normalListRes.status()).toBe(200);
+  const normalList = (await normalListRes.json()) as {
+    skills: Array<{ skillId: string; version: string | null; treeSha256: string }>;
+  };
+
+  const mcpList = await mcpCall(page, auth(), "tools/call", {
+    name: "desk.bots.skills.list",
+    arguments: { botId },
+  });
+  expect(mcpList.status).toBe(200);
+  expect(mcpList.body.error).toBeUndefined();
+  expect(mcpList.body.result?.isError).not.toBe(true);
+  const mcpParsed = JSON.parse(mcpList.body.result?.content?.[0]?.text ?? "{}") as {
+    skills?: Array<{ skillId: string; version: string | null; treeSha256: string }>;
+  };
+  expect(mcpParsed.skills?.map((s) => [s.skillId, s.version, s.treeSha256])).toEqual(
+    normalList.skills.map((s) => [s.skillId, s.version, s.treeSha256]),
+  );
+
+  const approvalsBefore = await fetchApprovalAudit(page, botId);
+
+  const computerStatusBeforeRes = await page.request.fetch(`${server.url}/api/computer/status`, {
+    headers: auth(),
+  });
+  expect(computerStatusBeforeRes.status()).toBe(200);
+  const computerStatusBefore = (await computerStatusBeforeRes.json()) as {
+    helperAvailable: boolean;
+    activeSessions: Array<{ botId: string }>;
+  };
+  expect(typeof computerStatusBefore.helperAvailable).toBe("boolean");
+
+  const httpBlockedClick = await page.request.fetch(
+    `${server.url}/api/bots/${botId}/computer/action`,
+    {
+      method: "POST",
+      headers: auth(),
+      data: {
+        method: "click",
+        params: { bundleId: "com.1password.1password", refId: "pw1" },
+      },
+    },
+  );
+  if (computerStatusBefore.helperAvailable) {
+    expect(httpBlockedClick.status()).toBe(200);
+    const httpBody = (await httpBlockedClick.json()) as {
+      status?: string;
+      reason?: string;
+      result?: unknown;
+    };
+    expect(httpBody.status).toBe("denied");
+    expect(httpBody.reason).toBe("blocked_app:com.1password.1password");
+    expect(httpBody.result).toBeUndefined();
+  } else {
+    expect(httpBlockedClick.status()).toBe(503);
+    const errBody = (await httpBlockedClick.json()) as {
+      error?: { code?: string; capability?: string; reason?: string };
+    };
+    expect(errBody.error?.code).toBe("capability_unavailable");
+    expect(errBody.error?.capability).toBe("bots.computer_control");
+    expect(["missing_dependency", "disabled", "unsupported_platform"]).toContain(
+      errBody.error?.reason,
+    );
+  }
+
+  const mcpBlockedClick = await mcpCall(page, auth(), "tools/call", {
+    name: "computer_click",
+    arguments: {
+      botId,
+      bundleId: "com.1password.1password",
+      refId: "pw1",
+    },
+  });
+  expect(mcpBlockedClick.status).toBe(200);
+  expect(mcpBlockedClick.body.error).toBeUndefined();
+  expect(mcpBlockedClick.body.result?.isError).toBe(true);
+  const mcpStructured = mcpBlockedClick.body.result?.structuredContent as
+    | { status?: string; reason?: string; result?: unknown }
+    | undefined;
+  expect(mcpStructured?.status).toBe("denied");
+  expect(mcpStructured?.reason).toBe("blocked_app:com.1password.1password");
+  expect(mcpStructured?.result).toBeUndefined();
+
+  const approvalsAfter = await fetchApprovalAudit(page, botId);
+  expect(approvalsAfter).toHaveLength(approvalsBefore.length);
+
+  const computerStatusAfterRes = await page.request.fetch(`${server.url}/api/computer/status`, {
+    headers: auth(),
+  });
+  expect(computerStatusAfterRes.status()).toBe(200);
+  const computerStatusAfter = (await computerStatusAfterRes.json()) as {
+    activeSessions: Array<{ botId: string }>;
+  };
+  expect(computerStatusAfter.activeSessions.filter((s) => s.botId === botId)).toHaveLength(0);
+
+  const httpEstopOn = await page.request.fetch(`${server.url}/api/bots/estop`, {
+    method: "POST",
+    headers: auth(),
+    data: { active: true, reason: "c32 parity check" },
+  });
+  expect(httpEstopOn.status()).toBe(200);
+  expect(((await httpEstopOn.json()) as { estop?: boolean }).estop).toBe(true);
+
+  const readonlyHttpEstopOff = await page.request.fetch(
+    `${readonlyDevice.baseUrl}/api/bots/estop`,
+    {
+      method: "POST",
+      headers: readonlyAuth,
+      data: { active: false },
+    },
+  );
+  expect(readonlyHttpEstopOff.status()).toBe(403);
+
+  const readonlyMcpEstopOff = await mcpCall(
+    page,
+    readonlyAuth,
+    "tools/call",
+    {
+      name: "desk.bots.estop",
+      arguments: { enabled: false },
+    },
+    readonlyDevice.baseUrl,
+  );
+  expect(readonlyMcpEstopOff.status).toBe(401);
+
+  const mcpEstopStatus = await mcpCall(page, auth(), "tools/call", {
+    name: "desk.bots.estop",
+    arguments: {},
+  });
+  expect(mcpEstopStatus.status).toBe(200);
+  const estopState = JSON.parse(mcpEstopStatus.body.result?.content?.[0]?.text ?? "{}") as {
+    estop?: boolean;
+  };
+  expect(estopState.estop).toBe(true);
+
+  const clearEstop = await page.request.fetch(`${server.url}/api/bots/estop`, {
+    method: "POST",
+    headers: auth(),
+    data: { active: false },
+  });
+  expect(clearEstop.status()).toBe(200);
+});
