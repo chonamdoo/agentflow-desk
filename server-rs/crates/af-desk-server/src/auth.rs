@@ -746,14 +746,27 @@ pub fn authorize_request_with_verifiers_and_mode(
                 .and_then(|verify| verify(bearer, &normalized_host))
         {
             if is_cds_denied_path(&parts.method, &decoded_path, &scope) {
-                let message = if scope == "qa:node" {
-                    "This endpoint is not permitted for a qa:node session."
+                let (code, message) = if scope == "qa:node" {
+                    (
+                        "forbidden",
+                        "This endpoint is not permitted for a qa:node session.",
+                    )
+                } else if scope == "mobile:readonly"
+                    && is_bot_result_checklist_mutation_path(&parts.method, &decoded_path)
+                {
+                    (
+                        "readonly_forbidden",
+                        "Read-only mobile sessions cannot modify bot result checklists.",
+                    )
                 } else {
-                    "This endpoint is not permitted for this mobile session."
+                    (
+                        "forbidden",
+                        "This endpoint is not permitted for this mobile session.",
+                    )
                 };
                 return AuthDecision::Respond(json_error_opts(
                     StatusCode::FORBIDDEN,
-                    "forbidden",
+                    code,
                     message,
                     raw_host_header,
                     skip_csp,
@@ -1120,6 +1133,18 @@ fn is_provider_update_path(path: &str) -> bool {
     };
     let mut parts = rest.split('/');
     matches!(parts.next(), Some(id) if !id.is_empty()) && matches!(parts.next(), Some("update"))
+}
+
+fn is_bot_result_checklist_mutation_path(method: &Method, path: &str) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD) {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/api/bots/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    matches!(parts.next(), Some(id) if !id.is_empty())
+        && matches!(parts.next(), Some("result-checklists"))
 }
 
 fn matches_path_prefix(path: &str, prefix: &str) -> bool {
@@ -2119,5 +2144,64 @@ mod cds_denied_path_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn issue_1194_materials_and_checklists_respect_remote_scopes_and_keep_fs_denied() {
+        let material_paths = [
+            "/api/projects/proj-1/materials",
+            "/api/projects/proj-1/materials/m1_ZG9jcy9kcmFmdC5tZA",
+        ];
+        for path in material_paths {
+            assert!(!is_ssh_attach_denied_path(&Method::GET, path));
+            assert!(!is_cds_denied_path(&Method::GET, path, "mobile:standard"));
+            assert!(!is_cds_denied_path(&Method::GET, path, "mobile:readonly"));
+            assert!(is_cds_denied_path(&Method::GET, path, "qa:node"));
+        }
+
+        let denied_fs_paths = [
+            "/api/files",
+            "/api/files/raw",
+            "/api/directories",
+            "/api/fs",
+            "/api/fs/list",
+        ];
+        for path in denied_fs_paths {
+            assert!(is_ssh_attach_denied_path(&Method::GET, path));
+            for scope in ["mobile:standard", "mobile:readonly", "qa:node"] {
+                assert!(is_cds_denied_path(&Method::GET, path, scope));
+            }
+        }
+
+        let checklist_get = "/api/bots/bot-1/result-checklists/blk-1";
+        let checklist_patch = "/api/bots/bot-1/result-checklists/blk-1/items/item-1";
+        assert!(!is_ssh_attach_denied_path(&Method::GET, checklist_get));
+        assert!(!is_ssh_attach_denied_path(&Method::PATCH, checklist_patch));
+        assert!(!is_cds_denied_path(
+            &Method::GET,
+            checklist_get,
+            "mobile:standard"
+        ));
+        assert!(!is_cds_denied_path(
+            &Method::GET,
+            checklist_get,
+            "mobile:readonly"
+        ));
+        assert!(!is_cds_denied_path(
+            &Method::PATCH,
+            checklist_patch,
+            "mobile:standard"
+        ));
+        assert!(is_cds_denied_path(
+            &Method::PATCH,
+            checklist_patch,
+            "mobile:readonly"
+        ));
+        assert!(is_cds_denied_path(&Method::GET, checklist_get, "qa:node"));
+        assert!(is_cds_denied_path(
+            &Method::PATCH,
+            checklist_patch,
+            "qa:node"
+        ));
     }
 }
