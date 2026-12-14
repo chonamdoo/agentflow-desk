@@ -708,6 +708,22 @@ fn should_attach_session_external_mcp(session: &SessionRecord) -> bool {
     }
 }
 
+fn should_attach_session_lsp_bridge(
+    session: &SessionRecord,
+    permission: ResolvedPermission,
+) -> bool {
+    if session.is_af_bound() {
+        return false;
+    }
+    match parse_session_mode_and_lens_from_record(session) {
+        Ok((mode, _)) => {
+            !mode.is_some_and(SessionModeKind::is_everyday)
+                && permission.allows_lsp_bridge(IsolationScope::Session)
+        }
+        Err(_) => false,
+    }
+}
+
 fn everyday_lens_label_and_guidance(lens: EverydayLens) -> (&'static str, &'static str) {
     match lens {
         EverydayLens::FreeBrainstorm => (
@@ -1667,6 +1683,7 @@ pub fn try_build_cli_turn_invocation(
         routing: None,
         readonly_mcp: None,
         session_work_items_mcp: None,
+        lsp_bridge_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],
@@ -8656,6 +8673,27 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
+        let session_lsp_bridge_mcp = if should_attach_session_lsp_bridge(&session, permission)
+            && let Some(lsp_manager) = state.lsp_manager()
+        {
+            let settings_val = read_settings_json(&data_dir);
+            crate::lsp_manager::bridge::maybe_prepare_session_lsp_bridge_mcp(
+                crate::lsp_manager::bridge::SessionLspBridgeInput {
+                    manager: &lsp_manager,
+                    data_dir: &data_dir,
+                    settings: Some(&settings_val),
+                    session_id: &session.id,
+                    project_id: session.project_id.as_deref(),
+                    worktree_root: &cli.cwd,
+                    provider,
+                    isolation: IsolationScope::Session,
+                    permission,
+                },
+            )
+            .await
+        } else {
+            None
+        };
         let pm_read_budget = crate::orchestration::pm_mcp::SharedReadBudget::default_turn();
         let mut session_readonly_mcp = if is_pm_or_orchestrator_role(&session.role) {
             crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_role_session(
@@ -8792,6 +8830,9 @@ pub fn spawn_session_turn_with_provenance(
                     .as_ref()
                     .map(|active| active.attachment.clone()),
                 session_work_items_mcp: session_work_items_mcp
+                    .as_ref()
+                    .map(|active| active.attachment.clone()),
+                lsp_bridge_mcp: session_lsp_bridge_mcp
                     .as_ref()
                     .map(|active| active.attachment.clone()),
                 skill_mcp: session_skill_mcp
@@ -9203,6 +9244,9 @@ pub fn spawn_session_turn_with_provenance(
                             session_work_items_mcp: session_work_items_mcp
                                 .as_ref()
                                 .map(|active| active.attachment.clone()),
+                            lsp_bridge_mcp: session_lsp_bridge_mcp
+                                .as_ref()
+                                .map(|active| active.attachment.clone()),
                             skill_mcp: session_skill_mcp
                                 .as_ref()
                                 .map(|active| active.attachment.clone()),
@@ -9340,6 +9384,9 @@ pub fn spawn_session_turn_with_provenance(
                         session_work_items_mcp: session_work_items_mcp
                             .as_ref()
                             .map(|active| active.attachment.clone()),
+                        lsp_bridge_mcp: session_lsp_bridge_mcp
+                            .as_ref()
+                            .map(|active| active.attachment.clone()),
                         skill_mcp: session_skill_mcp
                             .as_ref()
                             .map(|active| active.attachment.clone()),
@@ -9379,6 +9426,7 @@ pub fn spawn_session_turn_with_provenance(
             active_mcp.close().await;
         }
         drop(session_external_mcp);
+        drop(session_lsp_bridge_mcp);
         let mut files =
             std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner())).finish(false);
         let Some(mut outcome) = maybe_outcome else {
@@ -10851,6 +10899,28 @@ async fn execute_session_failover_attempt(
     } else {
         None
     };
+    let backup_lsp_bridge_mcp =
+        if should_attach_session_lsp_bridge(&attempt_session, attempt_permission)
+            && let Some(lsp_manager) = ctx.state.lsp_manager()
+        {
+            let settings_val = read_settings_json(ctx.data_dir);
+            crate::lsp_manager::bridge::maybe_prepare_session_lsp_bridge_mcp(
+                crate::lsp_manager::bridge::SessionLspBridgeInput {
+                    manager: &lsp_manager,
+                    data_dir: ctx.data_dir,
+                    settings: Some(&settings_val),
+                    session_id: &attempt_session.id,
+                    project_id: attempt_session.project_id.as_deref(),
+                    worktree_root: &ctx.cli.cwd,
+                    provider: ctx.provider,
+                    isolation: IsolationScope::Session,
+                    permission: attempt_permission,
+                },
+            )
+            .await
+        } else {
+            None
+        };
     let mut backup_readonly_mcp = if is_pm_or_orchestrator_role(&attempt_session.role) {
         crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_role_session(
             Arc::clone(ctx.db),
@@ -10907,6 +10977,9 @@ async fn execute_session_failover_attempt(
                 .as_ref()
                 .map(|active| active.attachment.clone()),
             session_work_items_mcp: mcp.as_ref().map(|active| active.attachment.clone()),
+            lsp_bridge_mcp: backup_lsp_bridge_mcp
+                .as_ref()
+                .map(|active| active.attachment.clone()),
             skill_mcp: backup_skill_mcp
                 .as_ref()
                 .map(|active| active.attachment.clone()),
@@ -11041,6 +11114,7 @@ async fn execute_session_failover_attempt(
         m.close().await;
     }
     drop(backup_external_mcp);
+    drop(backup_lsp_bridge_mcp);
     let backup_files =
         std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner())).finish(false);
     let Some(attempt_out) = maybe_out else {
@@ -12569,6 +12643,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -12661,6 +12736,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -12804,6 +12880,7 @@ done
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -12930,6 +13007,7 @@ done
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -12986,6 +13064,7 @@ done
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -13859,6 +13938,7 @@ exit 0\n",
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -14794,6 +14874,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -14824,6 +14905,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],

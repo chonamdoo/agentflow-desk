@@ -90,6 +90,8 @@ define_capability_ids!(
     ProjectsMaterials => "projects.materials",
     SessionsMaterialRefGuard => "sessions.material_ref_guard",
     BotsResultChecklists => "bots.result_checklists",
+    LspManager => "lsp.manager",
+    LspBridge => "lsp.bridge",
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
