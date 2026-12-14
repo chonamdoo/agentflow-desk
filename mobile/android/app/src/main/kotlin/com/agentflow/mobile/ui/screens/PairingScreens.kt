@@ -14,7 +14,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -130,11 +132,41 @@ fun PairingScreen(
     devices: com.agentflow.mobile.domain.mvi.Loadable<com.agentflow.mobile.core.model.DeviceOverview>,
     nowMs: Long,
     modifier: Modifier = Modifier,
+    installedAppVersion: String? = null,
+    availableAppVersion: String? = null,
+    onOpenAppUpdates: (() -> Unit)? = null,
 ) {
     val pending = state.pendingPairingConfirmation
     val clockMs by rememberPairingClock(state.pairingStep, nowMs)
     androidx.compose.runtime.LaunchedEffect(state.pairingStep) {
         if (state.pairingStep == PairingStep.DONE || state.pairingStep == PairingStep.PERMISSIONS) actions.onLoadDevices()
+    }
+    if (state.pairingStep == PairingStep.HOST_CONFIRM) {
+        val tokens = AgentFlowTokens.colors
+        val payload = pending?.payload
+        val code = pending?.comparisonCode
+        Column(
+            modifier = modifier
+                .fillMaxSize()
+                .background(tokens.bg),
+        ) {
+            ScreenList(
+                modifier = Modifier.weight(1f),
+                spacing = 10.dp,
+                bottomPadding = 12.dp,
+            ) {
+                item { BackHeader(onBack = actions.onClose, label = "뒤로") }
+                item { StepHeader(state.pairingStep, "호스트 확인") }
+                item { HostConfirmContent(payload, state, clockMs) }
+            }
+            if (payload != null) {
+                HostConfirmActionFooter(
+                    hasComparisonCode = code != null,
+                    actions = actions,
+                )
+            }
+        }
+        return
     }
     ScreenList(modifier = modifier) {
         item { BackHeader(onBack = actions.onClose, label = if (state.pairingStep == PairingStep.DONE) "닫기" else "뒤로") }
@@ -153,6 +185,15 @@ fun PairingScreen(
                 state.errorMessage?.let { item { NoticeBox("연결할 수 없습니다", it, tone = NoticeTone.DANGER) } }
                 item { LinkEntry(state, actions) }
                 item { ManualConnect(state, actions) }
+                if (onOpenAppUpdates != null && !installedAppVersion.isNullOrBlank()) {
+                    item {
+                        AppDeviceConnectionUpdateEntryRow(
+                            installedVersion = installedAppVersion,
+                            availableVersion = availableAppVersion,
+                            onOpenUpdates = onOpenAppUpdates,
+                        )
+                    }
+                }
             }
 
             PairingStep.QR_SUMMARY -> {
@@ -160,10 +201,7 @@ fun PairingScreen(
                 pending?.let { item { QrSummary(it.payload, state, actions, clockMs) } }
             }
 
-            PairingStep.HOST_CONFIRM -> {
-                item { StepHeader(state.pairingStep, "호스트 확인") }
-                item { HostConfirm(pending?.payload, state, actions, clockMs) }
-            }
+            PairingStep.HOST_CONFIRM -> Unit
 
             PairingStep.SCOPE -> {
                 item { StepHeader(state.pairingStep, "이 기기의 권한", "나중에 데스크톱에서만 바꿀 수 있습니다") }
@@ -191,6 +229,15 @@ fun PairingScreen(
             PairingStep.DONE -> {
                 item { PairedHeader(state.activeProfile, devices) }
                 item { DevicesSection(devices, nowMs, actions.onLoadDevices, actions.onRevokeCurrentDevice) }
+                if (onOpenAppUpdates != null && !installedAppVersion.isNullOrBlank()) {
+                    item {
+                        AppDeviceConnectionUpdateEntryRow(
+                            installedVersion = installedAppVersion,
+                            availableVersion = availableAppVersion,
+                            onOpenUpdates = onOpenAppUpdates,
+                        )
+                    }
+                }
                 item { PrimaryActionButton("홈으로", actions.onClose, Modifier.fillMaxWidth()) }
             }
 
@@ -391,42 +438,26 @@ private fun QrSummary(payload: PairingPayload, state: ConnectionUiState, actions
 }
 
 @Composable
-private fun HostConfirm(payload: PairingPayload?, state: ConnectionUiState, actions: PairingActions, nowMs: Long) {
+private fun HostConfirmContent(payload: PairingPayload?, state: ConnectionUiState, nowMs: Long) {
     val tokens = AgentFlowTokens.colors
     if (payload == null) return
     val preview = state.hostPreview
     val code = state.pendingPairingConfirmation?.comparisonCode
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        DsCard {
-            KeyValueRow("호스트", hostOf(payload))
-            KeyValueRow("네트워크", networkLabel(payload))
-            (preview?.environmentId ?: payload.environmentId)?.let { KeyValueRow("환경", it) }
-            if (preview != null) {
-                KeyValueRow("엔진", preview.afVersion?.let { "v${it.removePrefix("v")}" } ?: "호스트가 알려 주지 않음")
-            }
-            (preview?.serverVersion ?: payload.serverVersion)?.let { KeyValueRow("서버", "v${it.removePrefix("v")}") }
-            KeyValueRow("권한", PrimaryUiLabels.pairingPermissionKo(payload.scope))
-            if (payload.isExchangeCode) KeyValueRow("QR", PairingExpiryLabel.of(payload.expiresAtEpochMs, nowMs))
-        }
-        NoticeBox(
-            "내 Tailnet이 맞는지 확인하세요",
-            "이름이 비슷한 다른 호스트에 연결하면 승인 권한이 그쪽으로 넘어갑니다. Tailnet 이름과 기기 이름을 데스크톱 화면과 직접 대조해 주세요.",
-            tone = NoticeTone.WARN,
-        )
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (code != null) {
-            SectionLabel("데스크톱에 표시된 코드")
-            DsCard {
+            DsCard(contentPadding = 12) {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
+                    Text("데스크톱에 표시된 코드", style = MaterialTheme.typography.labelMedium, color = tokens.fg4)
                     Text(
                         code,
                         style = MaterialTheme.typography.displaySmall.copy(
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 30.sp,
+                            fontSize = 28.sp,
                             letterSpacing = 4.sp,
                         ),
                         color = tokens.fg,
@@ -434,12 +465,60 @@ private fun HostConfirm(payload: PairingPayload?, state: ConnectionUiState, acti
                     Text("두 화면의 코드가 같아야 합니다", style = MaterialTheme.typography.labelMedium, color = tokens.fg4)
                 }
             }
-            PrimaryActionButton("코드가 같습니다", actions.onCodesMatch, Modifier.fillMaxWidth())
         } else {
             NoticeBox("이 QR에는 비교할 코드가 없습니다", "호스트 주소가 데스크톱 화면과 같은지 직접 확인하세요.", tone = NoticeTone.WARN)
-            PrimaryActionButton("주소가 같습니다", actions.onCodesMatch, Modifier.fillMaxWidth())
         }
-        DangerActionButton("다릅니다, 중단", actions.onCodesDiffer, Modifier.fillMaxWidth())
+        DsCard(contentPadding = 12) {
+            KeyValueRow("호스트", hostOf(payload), labelWidth = 64)
+            KeyValueRow("네트워크", networkLabel(payload), labelWidth = 64)
+            (preview?.environmentId ?: payload.environmentId)?.let { KeyValueRow("환경", it, labelWidth = 64) }
+            preview?.afVersion?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                KeyValueRow("엔진", "v${it.removePrefix("v")}", labelWidth = 64)
+            }
+            preview?.serverVersion?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                KeyValueRow("서버", "v${it.removePrefix("v")}", labelWidth = 64)
+            }
+            KeyValueRow("권한", PrimaryUiLabels.pairingPermissionKo(payload.scope), labelWidth = 64)
+            if (payload.isExchangeCode) KeyValueRow("QR", PairingExpiryLabel.of(payload.expiresAtEpochMs, nowMs), labelWidth = 64)
+        }
+        NoticeBox(
+            "내 Tailnet이 맞는지 확인하세요",
+            "이름이 비슷한 다른 호스트에 연결하면 승인 권한이 그쪽으로 넘어갑니다. Tailnet 이름과 기기 이름을 데스크톱 화면과 직접 대조해 주세요.",
+            tone = NoticeTone.WARN,
+        )
+    }
+}
+
+@Composable
+private fun HostConfirmActionFooter(
+    hasComparisonCode: Boolean,
+    actions: PairingActions,
+) {
+    val tokens = AgentFlowTokens.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(tokens.bg)
+            .navigationBarsPadding(),
+    ) {
+        HorizontalDivider(thickness = 1.dp, color = tokens.line)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            PrimaryActionButton(
+                label = if (hasComparisonCode) "코드가 같습니다" else "주소가 같습니다",
+                onClick = actions.onCodesMatch,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            DangerActionButton(
+                label = "다릅니다, 중단",
+                onClick = actions.onCodesDiffer,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 }
 

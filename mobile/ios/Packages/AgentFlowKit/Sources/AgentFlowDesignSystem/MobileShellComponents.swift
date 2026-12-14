@@ -1,0 +1,139 @@
+import SwiftUI
+
+public struct AgentFlowCircleIconButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let systemName: String
+    private let accessibilityLabelText: String
+    private let accessibilityIdentifierText: String?
+    private let action: () -> Void
+
+    public init(
+        systemName: String,
+        accessibilityLabel: String,
+        accessibilityIdentifier: String? = nil,
+        action: @escaping () -> Void
+    ) {
+        self.systemName = systemName
+        self.accessibilityLabelText = accessibilityLabel
+        self.accessibilityIdentifierText = accessibilityIdentifier
+        self.action = action
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let button = Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(palette.fg)
+                .frame(width: 44, height: 44)
+                .background(Circle().fill(palette.s1))
+                .overlay(Circle().strokeBorder(palette.line, lineWidth: 1))
+                .contentShape(Circle())
+        }
+        .buttonStyle(TactilePillButtonStyle())
+        .accessibilityLabel(accessibilityLabelText)
+        if let accessibilityIdentifierText {
+            button.accessibilityIdentifier(accessibilityIdentifierText)
+        } else {
+            button
+        }
+    }
+}
+
+public struct AgentFlowMobileHeader<Leading: View, Trailing: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let title: String
+    private let subtitle: String?
+    private let subtitleIdentifier: String?
+    private let leading: Leading
+    private let trailing: Trailing
+
+    public init(
+        title: String,
+        subtitle: String? = nil,
+        subtitleIdentifier: String? = nil,
+        @ViewBuilder leading: () -> Leading,
+        @ViewBuilder trailing: () -> Trailing
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.subtitleIdentifier = subtitleIdentifier
+        self.leading = leading()
+        self.trailing = trailing()
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        HStack(spacing: 6) {
+            leading
+                .frame(minWidth: 44, alignment: .leading)
+            Spacer(minLength: 0)
+            VStack(spacing: 4) {
+                Text(title)
+                    .font(AgentFlowFont.title.weight(.bold))
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .accessibilityAddTraits(.isHeader)
+                if let subtitle, !subtitle.isEmpty {
+                    let subtitleText = Text(subtitle)
+                        .font(AgentFlowFont.xxxs.weight(.regular))
+                        .foregroundStyle(palette.fg3)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if let subtitleIdentifier {
+                        subtitleText.accessibilityIdentifier(subtitleIdentifier)
+                    } else {
+                        subtitleText
+                    }
+                }
+            }
+            .multilineTextAlignment(.center)
+            Spacer(minLength: 0)
+            trailing
+                .frame(minWidth: 44, alignment: .trailing)
+        }
+        .padding(.horizontal, AgentFlowLayout.headerHorizontalPadding)
+        .padding(.vertical, AgentFlowLayout.headerVerticalPadding)
+        .frame(minHeight: AgentFlowLayout.headerMinHeight)
+    }
+}
+
+public struct AgentFlowGroupedBox<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let content: Content
+
+    public init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            content
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(shape.fill(palette.s1))
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
+    }
+}
+
+public struct AgentFlowGroupedRowDivider: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let leadingInset: CGFloat
+
+    public init(leadingInset: CGFloat = 58) {
+        self.leadingInset = leadingInset
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        Rectangle()
+            .fill(palette.line)
+            .frame(height: 1)
+            .padding(.leading, leadingInset)
+            .accessibilityHidden(true)
+    }
+}

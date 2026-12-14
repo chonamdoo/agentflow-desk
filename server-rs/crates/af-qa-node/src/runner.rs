@@ -433,17 +433,16 @@ impl QaNodeRunner {
     async fn send_started_with_retry(
         &self,
         job: &ClaimedJob,
+        device_id: &str,
     ) -> Result<LeaseActionResponse, ClientError> {
         let mut last_err = None;
         for attempt_idx in 0..STARTED_RETRY_ATTEMPTS {
             match self
                 .client
                 .started(
-                    &job.request_id,
-                    &job.platform,
-                    job.attempt,
-                    &job.lease_id,
+                    job,
                     &self.config.node_id,
+                    device_id,
                     self.options.lease_ttl_ms,
                 )
                 .await
@@ -467,6 +466,9 @@ impl QaNodeRunner {
         job: ClaimedJob,
         probe_result: &DeviceProbeResult,
     ) -> Result<RunOnceOutcome, RunnerError> {
+        let selected_device = probe_result
+            .first_device_for(&job.platform)
+            .ok_or_else(|| ClientError::InvalidResponse("No device for claimed platform".into()))?;
         let app_qa_run_id = format_app_qa_run_id(&job.request_id, &job.platform, job.attempt);
         let reserved_entry = JournalEntry::new_reserved(
             job.request_id.clone(),
@@ -510,7 +512,10 @@ impl QaNodeRunner {
             }
         }
 
-        let start_resp = match self.send_started_with_retry(&job).await {
+        let start_resp = match self
+            .send_started_with_retry(&job, &selected_device.id)
+            .await
+        {
             Ok(resp) => resp,
             Err(err) if is_lease_abort_error(&err) => {
                 let _ = self
@@ -564,7 +569,6 @@ impl QaNodeRunner {
         let starting_entry = reserved_entry.with_starting(job.lease_id.clone());
         self.journal.update_atomic(&starting_entry)?;
 
-        let selected_device = probe_result.first_device_for(&job.platform);
         let run_dir = self.options.work_dir.join(&app_qa_run_id);
         let result_json_path = run_dir.join("summary.json");
         let job_ctx = QaJobContext {
@@ -578,9 +582,9 @@ impl QaNodeRunner {
             suite_id: job.suite_id.clone(),
             suite_version: job.suite_version.clone(),
             app_qa_run_id: app_qa_run_id.clone(),
-            device_id: selected_device.map(|d| d.id.clone()).unwrap_or_default(),
-            device_name: selected_device.map(|d| d.name.clone()).unwrap_or_default(),
-            os_version: selected_device.and_then(|d| d.os_version.clone()),
+            device_id: selected_device.id.clone(),
+            device_name: selected_device.name.clone(),
+            os_version: selected_device.os_version.clone(),
             required_test_ids: job.required_test_ids.clone(),
             result_json_path,
         };
@@ -672,6 +676,7 @@ impl QaNodeRunner {
                     let mut blocked_report = ReportAttemptRequest {
                         lease_id: job.lease_id.clone(),
                         node_id: self.config.node_id.clone(),
+                        af_run: Some(job.af_run.clone()),
                         verdict: QaVerdict::Blocked.as_str().to_string(),
                         code: Some(failure.code.clone()),
                         reason_code: Some(failure.code.clone()),
@@ -683,6 +688,7 @@ impl QaNodeRunner {
                         device_id: exec_output.device_id.clone(),
                         device_name: exec_output.device_name.clone(),
                         os_version: exec_output.os_version.clone(),
+                        devices: exec_output.devices.clone(),
                         required_test_ids: exec_output.required_test_ids.clone(),
                         tests: exec_output.tests.clone(),
                         failed_step: Some(format!("artifact_upload:{}", failure.artifact_id)),
@@ -721,6 +727,7 @@ impl QaNodeRunner {
         let mut report_req = ReportAttemptRequest {
             lease_id: job.lease_id.clone(),
             node_id: self.config.node_id.clone(),
+            af_run: Some(job.af_run.clone()),
             verdict: exec_output.verdict.as_str().to_string(),
             code: exec_output.code.clone(),
             reason_code: exec_output.code.clone(),
@@ -732,6 +739,7 @@ impl QaNodeRunner {
             device_id: exec_output.device_id.clone(),
             device_name: exec_output.device_name.clone(),
             os_version: exec_output.os_version.clone(),
+            devices: exec_output.devices.clone(),
             required_test_ids: exec_output.required_test_ids.clone(),
             tests: exec_output.tests.clone(),
             failed_step: exec_output.failed_step.clone(),
@@ -748,7 +756,12 @@ impl QaNodeRunner {
             .report(&job.request_id, &job.platform, job.attempt, &report_req)
             .await
         {
-            Ok(_) => {
+            Ok(response) => {
+                let verdict = response["verdict"].as_str().ok_or_else(|| {
+                    RunnerError::Client(ClientError::InvalidResponse(
+                        "QA report response is missing its verdict".to_string(),
+                    ))
+                })?;
                 let completed = reporting_entry.with_completed(job.lease_id.clone(), "reported");
                 self.journal.update_atomic(&completed)?;
                 Ok(RunOnceOutcome::Reported {
@@ -756,7 +769,7 @@ impl QaNodeRunner {
                     platform: job.platform,
                     attempt: job.attempt,
                     lease_id: job.lease_id,
-                    verdict: exec_output.verdict.as_str().to_string(),
+                    verdict: verdict.to_string(),
                     artifacts_uploaded: uploaded_count,
                 })
             }
@@ -780,6 +793,7 @@ fn build_interrupted_report(lease_id: &str, node_id: &str) -> ReportAttemptReque
     let mut req = ReportAttemptRequest {
         lease_id: lease_id.to_string(),
         node_id: node_id.to_string(),
+        af_run: None,
         verdict: QaVerdict::Blocked.as_str().to_string(),
         code: Some("interrupted".to_string()),
         reason_code: Some("interrupted".to_string()),
@@ -791,6 +805,7 @@ fn build_interrupted_report(lease_id: &str, node_id: &str) -> ReportAttemptReque
         device_id: None,
         device_name: None,
         os_version: None,
+        devices: Vec::new(),
         required_test_ids: Vec::new(),
         tests: Vec::new(),
         failed_step: Some("recovered_interrupted_attempt".to_string()),

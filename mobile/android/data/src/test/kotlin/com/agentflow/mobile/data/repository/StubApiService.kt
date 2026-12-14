@@ -88,6 +88,10 @@ import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
 import com.agentflow.mobile.core.network.dto.PushTokenResponseDto
 import com.agentflow.mobile.core.network.dto.RevokeDeviceResponseDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
+import com.agentflow.mobile.core.network.dto.ProviderCliUpdateStatusDto
+import com.agentflow.mobile.core.network.dto.ServerUpdateInstallRequestDto
+import com.agentflow.mobile.core.network.dto.ServerUpdateStatusDto
+import com.agentflow.mobile.core.network.dto.SetupStatusResponseDto
 import com.agentflow.mobile.core.network.dto.HostResumeResponseDto
 import com.agentflow.mobile.core.network.dto.HostStatusDto
 import com.agentflow.mobile.core.network.dto.McpInstallEnvelopeDto
@@ -120,7 +124,8 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getSnapshot(): Response<SnapshotResponseDto> = Response.success(SnapshotResponseDto())
     override suspend fun getBots(): Response<BotsListResponseDto> = Response.success(BotsListResponseDto())
     override suspend fun getBotsStatus(): Response<BotsStatusDto> = Response.success(BotsStatusDto())
-    override suspend fun getBotApprovals(): Response<BotApprovalsResponseDto> = Response.success(BotApprovalsResponseDto())
+    override suspend fun getBotApprovals(): Response<BotApprovalsResponseDto> =
+        Response.success(BotApprovalsResponseDto(approvals = emptyList()))
     override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
         Response.success(IssueBotTicketResponseDto(ticket = null))
     override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> =
@@ -216,6 +221,13 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getSettings(): Response<DeskSettingsDto> = unused()
     override suspend fun patchSettings(body: JsonObject): Response<DeskSettingsDto> = unused()
     override suspend fun getProviderAccounts(): Response<ProviderAccountsResponseDto> = unused()
+    override suspend fun getServerUpdates(refresh: Int?): Response<ServerUpdateStatusDto> = unused()
+    override suspend fun installServerUpdate(request: ServerUpdateInstallRequestDto): Response<ServerUpdateStatusDto> = unused()
+    override suspend fun restartServerUpdate(body: EmptyJsonBodyDto): Response<ServerUpdateStatusDto> = unused()
+    override suspend fun rollbackServerUpdate(body: EmptyJsonBodyDto): Response<ServerUpdateStatusDto> = unused()
+    override suspend fun getSetupStatus(refresh: Int?): Response<SetupStatusResponseDto> = unused()
+    override suspend fun getProviderCliUpdate(providerId: String): Response<ProviderCliUpdateStatusDto> = unused()
+    override suspend fun triggerProviderCliUpdate(providerId: String, body: EmptyJsonBodyDto): Response<ProviderCliUpdateStatusDto> = unused()
 
     private fun <T> unused(): T = throw UnsupportedOperationException("endpoint not used by this test")
 }

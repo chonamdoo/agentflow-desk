@@ -17106,7 +17106,7 @@ fn render_selectable_markdown_blocks(params: &SelectableMarkdownParams<'_>) -> g
 
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
-            MessageBlock::Prose(prose) => {
+            MessageBlock::Prose(prose) | MessageBlock::A2UiSentinel { raw: prose, .. } => {
                 let (styled, links) = render_inline_markdown_with_links(
                     &prose,
                     palette,
@@ -17281,7 +17281,7 @@ fn render_assistant_markdown_blocks_with_params(
 
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
-            MessageBlock::Prose(prose) => {
+            MessageBlock::Prose(prose) | MessageBlock::A2UiSentinel { raw: prose, .. } => {
                 let (styled, links) = render_inline_markdown_with_links(
                     &prose,
                     palette,

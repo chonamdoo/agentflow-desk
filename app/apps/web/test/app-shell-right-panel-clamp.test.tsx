@@ -103,7 +103,7 @@ async function renderShell(width: number) {
 beforeEach(() => {
   localStorage.clear();
   useLayoutStore.setState({
-    sidebarWidth: SIDEBAR.default,
+    sidebarWidth: null,
     sidebarCollapsed: false,
     rightOpen: true,
     rightSheetOpen: false,

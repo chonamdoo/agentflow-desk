@@ -141,7 +141,7 @@ public struct QaRequestListView: View {
                                     onOpenRequest(request)
                                 }
                             } label: {
-                                VStack(alignment: .leading, spacing: 6) {
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                                     HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
                                         VStack(alignment: .leading, spacing: 3) {
                                             Text(request.cardKey)
@@ -158,7 +158,7 @@ public struct QaRequestListView: View {
                                             KindTag("승인 대기")
                                         }
                                     }
-                                    HStack(spacing: 8) {
+                                    HStack(spacing: AgentFlowSpace.u2) {
                                         QaVerdictBadge(status: request.overallVerdict)
                                         Text(request.suiteId)
                                             .font(AgentFlowFont.monoXxs)
@@ -483,7 +483,7 @@ public struct QaResultDetailView: View {
             HStack(spacing: AgentFlowSpace.u2) {
                 Image(systemName: platform.symbolName)
                     .foregroundStyle(palette.fg3)
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                     Text(platform.displayName)
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
@@ -538,7 +538,7 @@ public struct QaResultDetailView: View {
                                 .foregroundStyle(palette.fg2)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        .padding(10)
+                        .padding(AgentFlowSpace.u2_5)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.refusal.opacity(0.11)))
                         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.refusal.opacity(0.32), lineWidth: 1))
@@ -652,7 +652,7 @@ public struct QaResultDetailView: View {
                         Image(systemName: "hand.raised")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(palette.needs)
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                             Text(check.titleKo)
                                 .font(AgentFlowFont.ui)
                                 .foregroundStyle(palette.fg)
@@ -687,7 +687,7 @@ public struct QaNodeOfflineBanner: View {
             Image(systemName: "wifi.slash")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(palette.fg3)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                 Text("QA 노드 오프라인")
                     .font(AgentFlowFont.xxs.weight(.semibold))
                     .foregroundStyle(palette.fg2)
@@ -727,7 +727,7 @@ public struct QaBindingChainRowView: View {
             ? "결속 사슬 여섯 고리 · 모두 일치"
             : (isBindingMismatch ? "결속 사슬 여섯 고리 · 불일치 (binding_mismatch)" : "결속 사슬 여섯 고리 · 대조 안 됨")
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            HStack(spacing: 6) {
+            HStack(spacing: AgentFlowSpace.u1_5) {
                 Image(systemName: chain.matched ? "link.badge.plus" : "exclamationmark.triangle")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(chain.matched ? palette.done : palette.failed)
@@ -737,10 +737,10 @@ public struct QaBindingChainRowView: View {
                 Spacer(minLength: 0)
             }
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
+                HStack(spacing: AgentFlowSpace.u1_5) {
                     ForEach(Array(links.enumerated()), id: \.element.id) { index, link in
                         let tint = linkColor(for: link.status, palette: palette)
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                             Text("\(link.index) \(link.titleKo)")
                                 .font(AgentFlowFont.xxxs.weight(.bold))
                                 .foregroundStyle(tint)
@@ -749,8 +749,8 @@ public struct QaBindingChainRowView: View {
                                 .foregroundStyle(link.status == .missing ? palette.fg4 : palette.fg2)
                                 .lineLimit(1)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
+                        .padding(.horizontal, AgentFlowSpace.u2)
+                        .padding(.vertical, AgentFlowSpace.u1_5)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(tint.opacity(0.11)))
                         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 1))
 
@@ -788,11 +788,11 @@ private struct QaDenyNotice: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: AgentFlowSpace.u2_5) {
             Image(systemName: icon)
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(palette.failed)
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                 Text(title)
                     .font(AgentFlowFont.xxs.weight(.bold))
                     .foregroundStyle(palette.fg)
@@ -832,7 +832,7 @@ private struct QaArtifactCardView: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let frameShape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
         let frameStroke = isFailureFrame ? palette.failed.opacity(0.52) : palette.line2
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
             Group {
                 switch phase {
                 case .loading:
@@ -848,17 +848,17 @@ private struct QaArtifactCardView: View {
                         .font(AgentFlowFont.monoXxs)
                         .foregroundStyle(palette.fg2)
                         .lineLimit(7)
-                        .padding(6)
+                        .padding(AgentFlowSpace.u1_5)
                         .frame(width: 92, height: 164, alignment: .topLeading)
                 case .failed(let message):
-                    VStack(spacing: 4) {
+                    VStack(spacing: AgentFlowSpace.u1) {
                         Image(systemName: "exclamationmark.triangle").foregroundStyle(palette.failed)
                         Text(message)
                             .font(AgentFlowFont.xxxs)
                             .foregroundStyle(palette.fg3)
                             .multilineTextAlignment(.center)
                     }
-                    .padding(6)
+                    .padding(AgentFlowSpace.u1_5)
                     .frame(width: 92, height: 164)
                 }
             }
@@ -915,7 +915,7 @@ public struct QaNodesSummaryCard: View {
         let isDark = colorScheme == .dark
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             ForEach(nodes) { node in
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                     HStack(spacing: AgentFlowSpace.u2) {
                         Circle()
                             .fill(node.online ? palette.done : palette.fg4)
@@ -929,9 +929,9 @@ public struct QaNodesSummaryCard: View {
                             .foregroundStyle(palette.badgeTextColor(for: node.online ? .done : .idle, isDark: isDark))
                     }
                     if !node.simulators.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                             ForEach(node.simulators) { sim in
-                                HStack(spacing: 6) {
+                                HStack(spacing: AgentFlowSpace.u1_5) {
                                     KindTag(sim.platformDisplayName)
                                     Text(sim.name)
                                         .font(AgentFlowFont.xxs)

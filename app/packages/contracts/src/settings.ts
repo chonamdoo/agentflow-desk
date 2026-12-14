@@ -208,13 +208,7 @@ function normalizeSetupSettings(value: unknown): unknown {
   };
 }
 
-export const RESPONSE_STYLE_PRESETS = [
-  "default",
-  "concise",
-  "friendly",
-  "custom",
-  "none",
-] as const;
+export const RESPONSE_STYLE_PRESETS = ["default", "concise", "friendly", "custom", "none"] as const;
 
 export const ResponseStylePreset = z.enum(RESPONSE_STYLE_PRESETS);
 export type ResponseStylePreset = z.infer<typeof ResponseStylePreset>;
@@ -512,6 +506,11 @@ const SettingsObject = z.object({
   mcp: z
     .object({
       remoteRegistryHosts: z.array(HttpEndpointHostSchema).default([]),
+    })
+    .prefault({}),
+  compaction: z
+    .object({
+      autoCompactThresholdPercent: z.int().min(1).max(100).nullable().default(null),
     })
     .prefault({}),
   responseStyle: ResponseStyleSettings.prefault({}),

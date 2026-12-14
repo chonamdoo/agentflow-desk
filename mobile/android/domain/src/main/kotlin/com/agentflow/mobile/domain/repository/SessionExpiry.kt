@@ -12,9 +12,16 @@ class SessionExpiry @Inject constructor() {
     private val mutableEpochs = MutableStateFlow<Map<String, Long>>(emptyMap())
     val epochs = mutableEpochs.asStateFlow()
 
-    fun isExpired(host: HostProfile): Boolean = epochs.value[host.id] == host.pairedAtEpochMs
+    fun isExpired(host: HostProfile): Boolean {
+        val expiredEpoch = epochs.value[host.id] ?: return false
+        return expiredEpoch >= host.pairedAtEpochMs
+    }
 
     fun expire(host: HostProfile) {
-        mutableEpochs.update { current -> current + (host.id to host.pairedAtEpochMs) }
+        mutableEpochs.update { current ->
+            val previous = current[host.id]
+            val next = if (previous == null) host.pairedAtEpochMs else maxOf(previous, host.pairedAtEpochMs)
+            current + (host.id to next)
+        }
     }
 }

@@ -311,6 +311,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.signOut": "로그아웃",
   "settings.network.thisDevice": "현재 기기",
   "settings.network.unknownAddress": "알 수 없는 주소",
+  "settings.network.unknownLastSeen": "미상",
   "settings.network.deviceMeta": "{address} · 최근 접속 {seen} · 로그인 {created}",
   "settings.network.onlyThisComputer": "이 컴퓨터에서만 동작합니다.",
   "settings.network.copyAddress": "주소 복사",

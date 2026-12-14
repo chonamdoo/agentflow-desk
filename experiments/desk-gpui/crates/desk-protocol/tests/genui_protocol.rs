@@ -1670,3 +1670,119 @@ fn room_card_grounding_skipped_only_is_present_and_zero_is_missing_evidence() {
         desk_protocol::RoomCardEvidenceState::MissingEvidence
     );
 }
+
+const OFFICIAL_EXPRESS_SAMPLE: &str = r#"
+<a2ui>
+  $/flight/number = "NH 105"
+  $/flight/gate = "B12"
+  $/flight/legs = [
+    ["ICN", "NRT"],
+    ["NRT", "SFO"]
+  ]
+  $/flight/meta = {
+    carrier: "ANA",
+    "cabin-class": "economy",
+    tags: ["on_time", "direct"],
+    metrics: { seatsLeft: 4, boarding: true, note: null }
+  }
+  $/selected = ""
+  header = Text($/flight/number, "h2")
+  root = Card(
+    Column([
+      header,
+      Text($/flight/gate, _, "bold"),
+      ChoicePicker(
+        [
+          { id: "window", label: "Window" },
+          { id: "aisle", label: "Aisle" }
+        ],
+        $/selected,
+        "Seat preference"
+      ),
+      Button(
+        Text("Board now"),
+        action=Event("check_in", {
+          flight: $/flight/number,
+          seat: $/selected,
+          legs: [["ICN", "NRT"], ["NRT", "SFO"]],
+          meta: { source: "inline_card", nested: { ok: true } }
+        }),
+        enabled=?required($/selected)
+      )
+    ])
+  )
+</a2ui>
+"#;
+
+fn collect_binding_nodes(value: &Value, out: &mut Vec<Value>) {
+    match value {
+        Value::Object(map) if map.contains_key("@call") || map.contains_key("@path") => {
+            out.push(value.clone());
+        }
+        Value::Object(map) => map.values().for_each(|v| collect_binding_nodes(v, out)),
+        Value::Array(items) => items.iter().for_each(|v| collect_binding_nodes(v, out)),
+        _ => {}
+    }
+}
+
+fn assert_same_evaluation(expr: &Value, dm: &Value) {
+    let server = af_protocol::evaluate_a2ui_expression(expr, dm);
+    let gpui = evaluate_a2ui_expression(expr, dm);
+    match (server, gpui) {
+        (Ok(a), Ok(b)) => assert_eq!(a, b, "value mismatch for {expr}"),
+        (Err(_), Err(_)) => {}
+        (a, b) => panic!("server/gpui disagree for {expr}: server={a:?} gpui={b:?}"),
+    }
+}
+
+#[test]
+fn gpui_evaluator_matches_server_on_official_express_sample_and_grammar_edges() {
+    let opts = af_protocol::A2UiCompileOptions::for_untrusted_model("flight-v1");
+    let compiled = af_protocol::compile_a2ui_express(OFFICIAL_EXPRESS_SAMPLE, &opts)
+        .expect("official Express sample compiles");
+
+    let mut nodes = Vec::new();
+    for component in &compiled.components {
+        for prop in component.props.values() {
+            collect_binding_nodes(prop, &mut nodes);
+        }
+    }
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n.get("@call") == Some(&json!("required"))),
+        "official sample must contribute the required() call"
+    );
+    assert!(
+        nodes.iter().filter(|n| n.get("@path").is_some()).count() >= 4,
+        "official sample must contribute path bindings"
+    );
+    for node in &nodes {
+        assert_same_evaluation(node, &compiled.data_model);
+    }
+
+    let selected = json!({ "flight": compiled.data_model["flight"].clone(), "selected": "aisle" });
+    for node in &nodes {
+        assert_same_evaluation(node, &selected);
+    }
+
+    let dm = json!({ "x": 1 });
+    let mut edges: Vec<Value> = vec![
+        json!({"@call":"eq","args":{"a":[{"@path":"/x"}],"b":[1]}}),
+        json!({"@call":"gt","args":{"a":"1.","b":0}}),
+        json!({"@call":"numeric","args":{"value":"abc","min":5,"max":1}}),
+        json!({"@call":"numeric","args":{"value":"abc","min":1,"max":5}}),
+        json!({"@call":"formatDate","args":{"value":"2026-12-13"}}),
+        json!({"@call":"formatString","args":{"value":"${bad name}"}}),
+        json!({"@call":"length","args":{"value":(0..33).collect::<Vec<i32>>(),"min":1}}),
+    ];
+    for literal in ["1.5", ".5", "+2", "1e3"] {
+        edges.push(json!({"@call":"gt","args":{"a":literal,"b":0}}));
+    }
+    for bad in ["+202-+5-+1", "2026-12-13T09:30.5Z", "2026-1 -13"] {
+        edges.push(json!({"@call":"formatDate","args":{"value":bad}}));
+    }
+    for edge in &edges {
+        assert_same_evaluation(edge, &dm);
+    }
+}

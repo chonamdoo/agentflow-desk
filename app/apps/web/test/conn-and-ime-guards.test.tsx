@@ -8,7 +8,7 @@ import { StartComposer } from "@/components/orchestration/role-chat";
 import { createMockClient } from "@/lib/api/mock";
 import { dispatchBotEvent } from "@/lib/realtime";
 import { BotsPage } from "@/routes/bots";
-import { useComposerStore } from "@/stores/composer";
+import { purgePersistedComposerDrafts, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
@@ -59,9 +59,11 @@ function BotsPageSwitchHarness() {
 function WorkspaceSwitchHarness({
   bots,
   onRunBot,
+  onToggleBotState,
 }: {
   bots: BotRosterItem[];
   onRunBot: (botId: string, prompt: string) => unknown;
+  onToggleBotState?: (botId: string, nextState: "active" | "paused") => void;
 }) {
   const [selected, setSelected] = useState("bot-a");
   return (
@@ -81,6 +83,7 @@ function WorkspaceSwitchHarness({
         afProjects={[]}
         onDispatchTicket={() => {}}
         onRunBot={onRunBot}
+        onToggleBotState={onToggleBotState}
       />
     </div>
   );
@@ -89,8 +92,8 @@ function WorkspaceSwitchHarness({
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
-  useComposerStore.setState({ drafts: {} });
-  useConnectionStore.setState({ socket: "connecting", auth: "unknown" });
+  useConnectionStore.setState(useConnectionStore.getInitialState());
+  purgePersistedComposerDrafts();
 });
 
 describe("Bug #14: Web BotsPage per-bot runBusy, prompt clear race, and ghost streaming bubble", () => {
@@ -369,6 +372,186 @@ describe("Bug #14: Web BotsPage per-bot runBusy, prompt clear race, and ghost st
       expect(screen.queryByTestId("bot-chat-streaming")).toBeNull();
       expect(screen.getByTestId("bot-chat-msg-m-2").textContent).toContain("완료된 서버 응답");
     });
+  });
+});
+
+describe("Direct bot prompt boundaries", () => {
+  const scope = {
+    origin: "https://desk.test",
+    hostEnvironmentId: "host-a",
+    accountScope: "owner-a",
+    deviceId: "device-a",
+  };
+
+  function renderBotPrompt() {
+    useConnectionStore.setState({ auth: "ok", draftScope: scope });
+    const bots = [
+      { ...makeBot("bot-a", "봇 A"), originTemplateId: "coding_coordinator" },
+      makeBot("bot-b", "봇 B"),
+    ];
+    const onRunBot = vi.fn();
+    const onToggleBotState = vi.fn();
+    renderWithClient(
+      <WorkspaceSwitchHarness
+        bots={bots}
+        onRunBot={onRunBot}
+        onToggleBotState={onToggleBotState}
+      />,
+    );
+    const input = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+    const submit = screen.getByTestId("bot-run-submit-btn") as HTMLButtonElement;
+    const form = screen.getByTestId("bot-run-form");
+    return { input, submit, form, onRunBot, onToggleBotState };
+  }
+
+  it.each([
+    { prompt: "direct request", lock: { checkingDrafts: true } },
+    { prompt: "/pause", lock: { checkingDrafts: true } },
+    { prompt: "/resume", lock: { hostMode: "quarantine" as const } },
+    { prompt: "/pause", lock: { hostMode: "adopting" as const } },
+    { prompt: "/status", lock: { hostMode: "boot-hold" as const } },
+    { prompt: "/resume", lock: { disconnected: true } },
+    { prompt: "/skills", lock: { disconnected: true } },
+  ])("blocks $prompt during $lock without consuming the prompt", ({ prompt, lock }) => {
+    const { input, submit, form, onRunBot, onToggleBotState } = renderBotPrompt();
+    const connected = useConnectionStore.getState();
+    fireEvent.change(input, { target: { value: prompt } });
+    act(() => useConnectionStore.setState(lock));
+    expect(submit.disabled).toBe(true);
+    fireEvent.submit(form);
+    expect(onRunBot).not.toHaveBeenCalled();
+    expect(onToggleBotState).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("bot-status-summary-panel")).toBeNull();
+    expect(screen.queryByTestId("bot-skills-panel")).toBeNull();
+    act(() => useConnectionStore.setState(connected));
+    expect(input.value).toBe(prompt);
+    expect(submit.disabled).toBe(false);
+  });
+
+  it("checks browser connectivity at submit even before the offline event arrives", () => {
+    const { input, form, onToggleBotState } = renderBotPrompt();
+    fireEvent.change(input, { target: { value: "/pause" } });
+    vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+    fireEvent.submit(form);
+    expect(onToggleBotState).not.toHaveBeenCalled();
+    expect(input.value).toBe("/pause");
+  });
+
+  it("hides the prompt and overwrite preview while verifying, then resumes only same-owner work", () => {
+    const { input } = renderBotPrompt();
+    fireEvent.change(input, { target: { value: "private prompt" } });
+    fireEvent.click(screen.getByTestId("bot-starter-chip-0"));
+    expect(screen.getByTestId("starter-overwrite-preview").textContent).toBe("private prompt");
+    act(() => useConnectionStore.setState({ checkingDrafts: true, draftScope: null }));
+    expect(input.disabled).toBe(true);
+    expect(input.value).toBe("");
+    expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
+    fireEvent.change(input, { target: { value: "blocked edit" } });
+    act(() => useConnectionStore.setState({ checkingDrafts: false, draftScope: { ...scope } }));
+    expect(input.value).toBe("private prompt");
+    expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
+  });
+
+  it("hides room drafts during verification and discards them when the owner changes", async () => {
+    useConnectionStore.setState({ auth: "ok", draftScope: scope });
+    const room = {
+      roomId: "shared-room",
+      name: "Group",
+      members: ["bot-a"],
+      memberCount: 1,
+      activeChainStatus: "idle" as const,
+      roomSendScope: "a".repeat(64),
+    };
+    const writes: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (init?.method === "POST" && url.endsWith("/messages")) writes.push(url);
+      if (url.endsWith("/api/bots/rooms")) return jsonResponse({ rooms: [room] });
+      if (url.endsWith("/api/bots/rooms/shared-room")) return jsonResponse({ room });
+      return jsonResponse({});
+    });
+    renderWithClient(
+      <BotsPage
+        routeRoomId={room.roomId}
+        initialRooms={[room]}
+        initialBots={[makeBot("bot-a", "봇 A")]}
+      />,
+    );
+    const input = () => screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+    const reply = () => screen.getByTestId("room-reply-target-pill");
+    await waitFor(() => expect(input().disabled).toBe(false));
+    fireEvent.change(input(), { target: { value: "owner A only" } });
+    fireEvent.change(screen.getByTestId("room-file-input"), {
+      target: { files: [new File(["private"], "owner-a.txt", { type: "text/plain" })] },
+    });
+    await screen.findByText("owner-a.txt");
+    fireEvent.click(reply());
+    fireEvent.click(screen.getByTestId("room-reply-option-all"));
+    fireEvent.click(reply());
+    expect(screen.getByTestId("room-reply-target-menu")).toBeTruthy();
+    act(() => useConnectionStore.setState({ checkingDrafts: true, draftScope: null }));
+    expect(input().disabled).toBe(true);
+    expect(input().value).toBe("");
+    expect(screen.queryByText("owner-a.txt")).toBeNull();
+    expect(screen.queryByTestId("room-reply-target-menu")).toBeNull();
+    expect(reply().textContent).toBe("답장: 자동");
+    fireEvent.change(input(), { target: { value: "blocked edit" } });
+    fireEvent.submit(screen.getByTestId("room-composer-form"));
+    act(() => useConnectionStore.setState({ checkingDrafts: false, draftScope: { ...scope } }));
+    expect(input().value).toBe("owner A only");
+    expect(screen.getByText("owner-a.txt")).toBeTruthy();
+    expect(reply().textContent).toContain("모든 봇");
+    act(() => useConnectionStore.setState({ draftScope: { ...scope, accountScope: "owner-b" } }));
+    await waitFor(() => expect(input().disabled).toBe(false));
+    expect(input().value).toBe("");
+    expect(screen.queryByText("owner-a.txt")).toBeNull();
+    expect(reply().textContent).toBe("답장: 자동");
+    expect(writes).toEqual([]);
+  });
+
+  it("discards all bots' local prompts and ignores a late failure after account replacement", async () => {
+    const { input, onRunBot } = renderBotPrompt();
+    const pending = Promise.withResolvers<boolean>();
+    onRunBot.mockReturnValueOnce(pending.promise);
+    fireEvent.change(input, { target: { value: "sent by owner A" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onRunBot).toHaveBeenCalledWith("bot-a", "sent by owner A");
+    fireEvent.click(screen.getByTestId("select-b"));
+    fireEvent.change(input, { target: { value: "unsent by owner A" } });
+    act(() => useConnectionStore.setState({ draftScope: { ...scope, accountScope: "owner-b" } }));
+    expect(input.value).toBe("");
+    await act(async () => {
+      pending.resolve(false);
+      await pending.promise;
+    });
+    fireEvent.click(screen.getByTestId("select-a"));
+    expect(input.value).toBe("");
+  });
+
+  it("recovers a failure held during identity checks and keeps offline edits for manual retry", async () => {
+    const { input, submit, onRunBot } = renderBotPrompt();
+    const pending = Promise.withResolvers<boolean>();
+    onRunBot.mockReturnValueOnce(pending.promise);
+    fireEvent.change(input, { target: { value: "  retry me  " } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(input.value).toBe("");
+    act(() => {
+      useConnectionStore.setState({ checkingDrafts: true, draftScope: null, disconnected: true });
+    });
+    await act(async () => {
+      pending.reject(new Error("connection lost"));
+    });
+    expect(input.value).toBe("");
+    act(() => useConnectionStore.setState({ checkingDrafts: false, draftScope: { ...scope } }));
+    expect(input.value).toBe("  retry me  ");
+    fireEvent.change(input, { target: { value: "offline edit" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onRunBot).toHaveBeenCalledTimes(1);
+    act(() => useConnectionStore.setState({ disconnected: false }));
+    expect(input.value).toBe("offline edit");
+    expect(onRunBot).toHaveBeenCalledTimes(1);
+    fireEvent.click(submit);
+    expect(onRunBot).toHaveBeenLastCalledWith("bot-a", "offline edit");
   });
 });
 

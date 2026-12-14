@@ -1,6 +1,6 @@
 import type { Role, UiLanguage } from "@codeden/contracts";
 import { AlertTriangle, CheckCircle2, CircleMinus } from "lucide-react";
-import type { CSSProperties } from "react";
+import { type CSSProperties, useState } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { NumberField } from "@/components/common/number-field";
 import { PickerFooterChoice } from "@/components/composer/model-picker/footer";
@@ -8,6 +8,7 @@ import { providerAvailability } from "@/components/composer/model-picker/logic";
 import { ModelPicker } from "@/components/composer/model-picker/model-picker";
 import { KillSwitchButton } from "@/components/factory/kill-switch";
 import { AUTONOMY } from "@/components/thread/autonomy";
+import { Button, Input } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useGlobalStopSetting } from "@/lib/factory";
@@ -39,12 +40,96 @@ function GlobalStopSettingRow() {
     <SettingRow
       label={t("settings.general.killSwitch")}
       help={t(
-        !state ? "settings.general.killSwitchUnknownHelp" :
-          state.killSwitch ? "settings.general.killSwitchOnHelp" : "settings.general.killSwitchOffHelp",
+        !state
+          ? "settings.general.killSwitchUnknownHelp"
+          : state.killSwitch
+            ? "settings.general.killSwitchOnHelp"
+            : "settings.general.killSwitchOffHelp",
       )}
     >
-      <KillSwitchButton scope="global" on={state?.killSwitch === true} revision={state?.killSwitchRevision} size="xs" />
+      <KillSwitchButton
+        scope="global"
+        on={state?.killSwitch === true}
+        revision={state?.killSwitchRevision}
+        size="xs"
+      />
     </SettingRow>
+  );
+}
+
+function parseCompactionThresholdPercent(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 1 || value > 100) return null;
+  return value;
+}
+
+function GlobalCompactionSettingRow() {
+  const { settings, update } = useSettings();
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
+  const current = settings.compaction?.autoCompactThresholdPercent ?? null;
+  const serverThreshold = current !== null ? String(current) : "50";
+  const [draftState, setDraftState] = useState<{ base: string; value: string }>({
+    base: serverThreshold,
+    value: serverThreshold,
+  });
+  const draft = draftState.base === serverThreshold ? draftState.value : serverThreshold;
+  const parsed = parseCompactionThresholdPercent(draft);
+  const valid = parsed !== null;
+  return (
+    <div data-testid="global-compaction-setting">
+      <SettingRow
+        label={isKo ? "자동 컨텍스트 압축" : "Auto-compact threshold"}
+        help={
+          current !== null
+            ? isKo
+              ? `컨텍스트가 ${current}%에 도달하면 자동 압축을 실행합니다. 세션별로 개별 덮어쓰기 또는 해제할 수 있습니다.`
+              : `Auto-compact sessions when context reaches ${current}%. Individual sessions can override or release.`
+            : isKo
+              ? "현재 프로바이더 기본 압축 정책에 위임 중입니다."
+              : "Currently delegated to each provider's default compaction policy."
+        }
+      >
+        <div className="flex flex-wrap items-center gap-(--s1_5u)">
+          <Input
+            type="number"
+            min={1}
+            max={100}
+            step={1}
+            aria-label={isKo ? "전역 자동 압축 임계값(%)" : "Global auto-compact threshold (%)"}
+            data-testid="global-compaction-input"
+            value={draft}
+            onChange={(e) => setDraftState({ base: serverThreshold, value: e.target.value })}
+            className="h-8 w-16 px-(--s2u) py-0 text-xs tabular-nums md:text-xs"
+          />
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            data-testid="global-compaction-apply"
+            disabled={!valid}
+            onClick={() => {
+              if (parsed === null) return;
+              update({ compaction: { autoCompactThresholdPercent: parsed } });
+            }}
+          >
+            {isKo ? "적용" : "Apply"}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            data-testid="global-compaction-clear"
+            disabled={current === null}
+            onClick={() => update({ compaction: { autoCompactThresholdPercent: null } })}
+          >
+            {isKo ? "해제" : "Reset"}
+          </Button>
+        </div>
+      </SettingRow>
+    </div>
   );
 }
 
@@ -137,6 +222,7 @@ export function GeneralSettings() {
             onCheckedChange={(v) => update({ sessions: { autoRetry: v } })}
           />
         </SettingRow>
+        <GlobalCompactionSettingRow />
       </SettingsSection>
       <ResponseStyleSettingsSection />
       <TokenSaverSettingsSection />
@@ -171,7 +257,7 @@ export function GeneralSettings() {
           label={t("settings.general.inactiveFor")}
           help={t("settings.general.inactiveForHelp")}
         >
-          <div className="flex items-baseline gap-2 text-xs text-muted-foreground">
+          <div className="flex items-baseline gap-[var(--s2u)] text-xs text-muted-foreground">
             <NumberField
               min={1}
               max={365}
@@ -193,7 +279,7 @@ export function GeneralSettings() {
         {afState?.state_root_mismatch && (
           <div
             data-testid="af-state-root-mismatch"
-            className="mx-4 mt-3.5 flex items-center gap-2 rounded-[var(--r-md,9px)] border border-[color-mix(in_oklch,var(--status-waiting)_35%,transparent)] bg-[color-mix(in_oklch,var(--status-waiting)_10%,transparent)] p-3 text-xs text-status-waiting"
+            className="mx-[var(--s4u)] mt-3.5 flex items-center gap-[var(--s2u)] rounded-[var(--r-md,9px)] border border-[color-mix(in_oklch,var(--status-waiting)_35%,transparent)] bg-[color-mix(in_oklch,var(--status-waiting)_10%,transparent)] p-[var(--s3u)] text-xs text-status-waiting"
           >
             <AlertTriangle className="size-4 shrink-0" />
             <span>
@@ -205,11 +291,11 @@ export function GeneralSettings() {
           label="상태 뿌리 경로"
           help="호스트 및 CLI가 참조하는 상태 저장소 디렉터리입니다 (읽기 전용)."
         >
-          <input
+          <Input
             readOnly
             data-testid="af-state-root"
             value={afState?.state_root ?? afState?.host_state_root ?? "설정되지 않음"}
-            className="in mono min-h-[30px] w-full text-muted-foreground outline-none sm:w-80"
+            className="mono h-auto min-h-[var(--sz-control-sm)] w-full text-muted-foreground outline-none sm:w-80"
           />
         </SettingRow>
       </SettingsSection>
@@ -217,7 +303,7 @@ export function GeneralSettings() {
   );
 }
 
-const roles: { role: Role; label: string; help: string }[] = [
+const roles: { role: Exclude<Role, "worker">; label: string; help: string }[] = [
   { role: "orchestrator", label: "Orchestrator", help: "Your front door across projects." },
   { role: "pm", label: "Project managers", help: "Triage, planning and follow-up per project." },
   { role: "agent", label: "Agent sessions", help: "Default for new coding sessions." },
@@ -305,7 +391,7 @@ export function ProviderSettings() {
           const auto = current.provider === "auto";
           return (
             <SettingRow key={role} label={label} help={help}>
-              <div className="rounded-lg border border-border px-1 py-0.5">
+              <div className="rounded-lg border border-border px-[var(--s1u)] py-0.5">
                 <ModelPicker
                   providers={enabledProviders}
                   align="end"
@@ -362,30 +448,39 @@ export function AutonomySettings() {
       title="Default permissions"
       description="From Read-only to Full, mapped onto each provider's native enforcement. Override per project, per session and per automation."
     >
-      <div className="grid gap-3 p-[17px] sm:grid-cols-2" data-testid="autonomy-cards">
+      <div
+        className="grid gap-[var(--s3u)] p-[var(--s4u)] sm:grid-cols-2"
+        data-testid="autonomy-cards"
+      >
         {(Object.keys(AUTONOMY) as (keyof typeof AUTONOMY)[]).map((level) => {
           const a = AUTONOMY[level];
           const active = settings.autonomy.default === level;
           return (
-            <button
+            <Button
               key={level}
               type="button"
+              variant="unstyled"
+              size="unstyled"
               aria-pressed={active}
               data-autonomy-level={level}
               onClick={() => update({ autonomy: { default: level } })}
-              className="pick transition-colors hover:bg-[var(--s2)]"
+              className="pick flex-col items-stretch justify-start whitespace-normal font-normal transition-colors hover:bg-[var(--s2)]"
             >
-              <span className="flex w-full items-center gap-2.5">
+              <span className="flex w-full items-center gap-[var(--s2_5u)]">
                 <a.icon
                   className={cn("ic size-[18px] shrink-0", active ? "text-[var(--ember)]" : a.tone)}
                   aria-hidden="true"
                 />
                 <span className="t-ui flex-1 font-semibold text-foreground">{a.label}</span>
-                {level === "auto" && <span className="chip t-3xs py-px px-2">recommended</span>}
+                {level === "auto" && (
+                  <span className="chip t-3xs py-[var(--s0_5u)] px-[var(--s2u)]">recommended</span>
+                )}
               </span>
-              <span className="t-2xs ink3 mt-2 block leading-relaxed">{a.description}</span>
-              <code className="t-3xs ink4 mono mt-2 block">{level}</code>
-            </button>
+              <span className="t-2xs ink3 mt-[var(--s2u)] block leading-relaxed">
+                {a.description}
+              </span>
+              <code className="t-3xs ink4 mono mt-[var(--s2u)] block">{level}</code>
+            </Button>
           );
         })}
       </div>
@@ -424,7 +519,7 @@ export function UtilitySettings() {
         description="One small, cheap model for side jobs. Runs through an installed provider, no extra API key. It also writes read-aloud TL;DRs, chosen in Voice."
       >
         <SettingRow label="Model">
-          <div className="rounded-lg border border-border px-1 py-0.5">
+          <div className="rounded-lg border border-border px-[var(--s1u)] py-0.5">
             <ModelPicker
               providers={providers}
               align="end"

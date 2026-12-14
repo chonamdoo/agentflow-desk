@@ -95,6 +95,55 @@ afterEach(() => {
 });
 
 describe("composer skill & command menu", () => {
+  it("replaces the existing command without duplicating its name or changing arguments", async () => {
+    const { box, onSend } = renderMainComposer();
+    fireEvent.change(box, { target: { value: "/compact Fix build" } });
+    fireEvent.click(screen.getByRole("button", { name: "/ Skills" }));
+    const list = await screen.findByRole("listbox");
+    fireEvent.mouseDown(await within(list).findByText("/compact"));
+    expect(box.value).toBe("/compact Fix build");
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("reopens a dismissed command menu through the Skills shortcut", async () => {
+    const { box, onSend } = renderMainComposer();
+    const shortcut = screen.getByRole("button", { name: "/ Skills" });
+    fireEvent.click(shortcut);
+    await screen.findByText("/compact");
+    fireEvent.keyDown(box, { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    fireEvent.click(shortcut);
+    expect(await screen.findByRole("listbox")).toBeTruthy();
+    expect(box.value).toBe("/");
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("keeps the first word of an ordinary draft when Skills is opened twice", async () => {
+    const { box, onSend } = renderMainComposer();
+    fireEvent.change(box, { target: { value: "Fix build" } });
+    const button = screen.getByRole("button", { name: "/ Skills" });
+    fireEvent.click(button);
+    await screen.findByRole("listbox");
+    fireEvent.keyDown(box, { key: "Escape" });
+    fireEvent.click(button);
+    const list = await screen.findByRole("listbox");
+    fireEvent.mouseDown(await within(list).findByText("/compact"));
+    expect(box.value).toBe("/compact Fix build");
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("dismisses and reopens an empty Skills menu without sending", async () => {
+    const { box, onSend } = renderMainComposer();
+    fireEvent.change(box, { target: { value: "/unavailable" } });
+    await screen.findByRole("listbox");
+    fireEvent.keyDown(box, { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "/ Skills" }));
+    expect(await screen.findByRole("listbox")).toBeTruthy();
+    expect(box.value).toBe("/unavailable");
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
   it("detects /skill: triggers and ranks skill: prefixed queries", () => {
     expect(detectTrigger("/skill:", 7)).toEqual({
       kind: "command",
@@ -169,6 +218,11 @@ describe("composer skill & command menu", () => {
       new Response(
         JSON.stringify({
           skills: [
+            {
+              skillId: "custom-triage",
+              name: "custom-triage",
+              description: "Custom bot triage skill",
+            },
             {
               skillId: "deploy-check",
               name: "deploy-check",

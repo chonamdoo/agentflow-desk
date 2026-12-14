@@ -22,6 +22,9 @@ pub mod channels_ops_real_server_journey;
 pub mod chat_scroll_reachability;
 #[path = "../composer_real_server_journey.rs"]
 pub mod composer_real_server_journey;
+#[cfg(unix)]
+#[path = "../ds3_spacing_real_server_journey.rs"]
+pub mod ds3_spacing_real_server_journey;
 #[path = "../evidence_decision_card_layout.rs"]
 pub mod evidence_decision_card_layout;
 #[cfg(unix)]
@@ -32,6 +35,9 @@ pub mod factory_worker_status;
 #[cfg(unix)]
 #[path = "../genui_thread_g57_real_server.rs"]
 pub mod genui_thread_g57_real_server;
+#[cfg(unix)]
+#[path = "../global_search_real_server_journey.rs"]
+pub mod global_search_real_server_journey;
 #[path = "../media_preview_layout.rs"]
 pub mod media_preview_layout;
 #[path = "../mention_bubble_layout.rs"]

@@ -166,8 +166,11 @@ impl Batch4State {
     pub fn publish_records(&self, records: &[EventRecord]) {
         for ev in records {
             self.last_broadcast_seq.fetch_max(ev.seq, Ordering::AcqRel);
-            let bot_id = ev
-                .payload
+            let mut payload = ev.payload.clone();
+            if !af_desk_db::models::normalize_session_event_payload(&ev.event_type, &mut payload) {
+                continue;
+            }
+            let bot_id = payload
                 .get("botId")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
@@ -176,7 +179,7 @@ impl Batch4State {
                 &ev.event_type,
                 bot_id,
                 ev.session_id.clone(),
-                ev.payload.clone(),
+                payload,
             );
         }
         let _ = self.db_notify_tx.send(());
@@ -221,18 +224,20 @@ pub async fn sync_db_events_and_notify(db: &Arc<DeskDb>, realtime: &Arc<Batch4St
         }
         let page_len = events.len();
         for ev in &events {
-            let bot_id = ev
-                .payload
-                .get("botId")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            realtime.publish_event(
-                ev.seq,
-                &ev.event_type,
-                bot_id,
-                ev.session_id.clone(),
-                ev.payload.clone(),
-            );
+            let mut payload = ev.payload.clone();
+            if af_desk_db::models::normalize_session_event_payload(&ev.event_type, &mut payload) {
+                let bot_id = payload
+                    .get("botId")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                realtime.publish_event(
+                    ev.seq,
+                    &ev.event_type,
+                    bot_id,
+                    ev.session_id.clone(),
+                    payload,
+                );
+            }
             scan = ev.seq;
             realtime.last_broadcast_seq.store(scan, Ordering::Release);
         }

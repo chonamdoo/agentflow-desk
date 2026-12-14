@@ -15,6 +15,10 @@ import { PatchDialog } from "./patch-dialog";
 
 const scopeChip = "chip px-2 py-px text-3xs capitalize";
 const providerLabel = { claude: "Claude Code", codex: "Codex", codeden: "AgentFlow" };
+const fullProviderLabel: Record<McpServerEntry["provider"], string> = {
+  ...providerLabel,
+  agy: "AGY",
+};
 
 const entryKey = (s: McpServerEntry) => `${s.provider}:${s.scope}:${s.projectId ?? ""}:${s.name}`;
 
@@ -30,8 +34,8 @@ export function McpServers({ projectId }: { projectId: string | null }) {
   const [diff, setDiff] = useState<AgentConfigDiff | undefined>();
   const [diffError, setDiffError] = useState<string | null>(null);
 
-  const target = (s: McpServerEntry) => ({
-    provider: s.provider === "codex" ? ("codex" as const) : ("claude" as const),
+  const target = (s: McpServerEntry): McpServerTarget => ({
+    provider: s.provider === "codex" ? "codex" : s.provider === "agy" ? "agy" : "claude",
     scope: s.scope,
     name: s.name,
     ...(s.projectId ? { projectId: s.projectId } : {}),
@@ -95,6 +99,7 @@ export function McpServers({ projectId }: { projectId: string | null }) {
         onOpenChange={(open) => !open && setDialog(null)}
         projectId={projectId}
         editing={dialog?.editing ?? null}
+        existingServers={servers}
         onSaved={() => void list.refetch()}
       />
       <PatchDialog
@@ -127,7 +132,14 @@ function McpServerRow({
   const test = useMcpTest();
   const running = test.state?.status === "running";
   return (
-    <div data-mcp={s.name} style={{ gridTemplateColumns: "minmax(0, 1fr)" }} className="lrow">
+    <div
+      data-mcp={s.name}
+      data-mcp-provider={s.provider}
+      data-mcp-scope={s.scope}
+      data-mcp-project={s.projectId ?? "global"}
+      style={{ gridTemplateColumns: "minmax(0, 1fr)" }}
+      className="lrow"
+    >
       <div className="flex items-center gap-3">
         <Plug className="size-4 shrink-0 text-fg4" />
         <div className="min-w-0 flex-1">
@@ -147,7 +159,7 @@ function McpServerRow({
         </div>
         <span className="flex items-center gap-1.5 text-2xs text-fg3">
           <ProviderMark provider={s.provider} className="size-5" />
-          <span className="hidden lg:inline">{providerLabel[s.provider]}</span>
+          <span className="hidden lg:inline">{fullProviderLabel[s.provider]}</span>
         </span>
         {s.provider !== "codeden" && (
           <div className="flex gap-1">

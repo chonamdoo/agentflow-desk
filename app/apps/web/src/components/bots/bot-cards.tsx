@@ -213,8 +213,8 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
           ? undefined
           : {
               boxShadow: needsHighlight
-                ? `inset 0 1px 0 var(--hl-2, oklch(1 0 0 / 10%)), inset 0 0 0 1px color-mix(in oklch, ${TONE_VARS[meta.tone]} 38%, transparent), var(--lift-2)`
-                : "inset 0 1px 0 var(--hl, oklch(1 0 0 / 7%)), inset 0 0 0 1px var(--line, var(--border)), var(--lift-1)",
+                ? `inset 0 1px 0 var(--hl-2), inset 0 0 0 1px color-mix(in oklch, ${TONE_VARS[meta.tone]} 38%, transparent), var(--lift-2)`
+                : "inset 0 1px 0 var(--hl), inset 0 0 0 1px var(--line), var(--lift-1)",
             }
       }
     >
@@ -249,7 +249,7 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
         className="authority rounded-[12px] bg-[var(--s2,var(--secondary))] p-3"
         style={{
           boxShadow:
-            "inset 0 1px 0 var(--hl, oklch(1 0 0 / 7%)), inset 0 0 0 1px color-mix(in oklch, var(--fg, var(--foreground)) 20%, transparent)",
+            "inset 0 1px 0 var(--hl), inset 0 0 0 1px color-mix(in oklch, var(--fg) 20%, transparent)",
         }}
       >
         <p className="mb-2 flex items-center gap-1.5 text-[10px] leading-[13px] font-bold tracking-[0.1em] text-foreground/80 uppercase">

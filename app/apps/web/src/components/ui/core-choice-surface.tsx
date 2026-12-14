@@ -229,7 +229,12 @@ export function CoreChoiceSurface({
   const canPick = selectable && !pending && !submitted;
   const showUnverified = view.heading.length > 0;
   return (
-    <GenUiFrame agentName="에이전트" data-genui-kind="choice_list" className="min-w-0 max-w-full">
+    <GenUiFrame
+      agentName="에이전트"
+      data-genui-kind="choice_list"
+      data-readonly={!selectable ? "true" : undefined}
+      className="min-w-0 max-w-full"
+    >
       <div data-slot="genui-choice-list" className="flex min-w-0 flex-col gap-1.5">
         {view.title && <p className="mb-1.5 break-words t-ui text-fg">{view.title}</p>}
         <DecisionCardHeader
@@ -247,20 +252,21 @@ export function CoreChoiceSurface({
               data-slot="genui-choice-item"
               className="flex min-w-0 flex-col gap-1.5"
             >
-              <button
+              <Button
                 type="button"
+                variant="ghost"
                 aria-pressed={active}
                 disabled={!canPick}
                 onClick={() => setSelected(option.id)}
                 className={cn(
-                  "flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-[var(--r-md)] border-0 px-3 py-2 text-left transition-colors disabled:cursor-default",
+                  "h-auto w-full min-w-0 cursor-pointer justify-start gap-[var(--s2_5u)] rounded-[var(--r-md)] border-0 px-[var(--s3u)] py-[var(--s2u)] text-left font-normal whitespace-normal transition-colors disabled:cursor-default",
                   active
                     ? "bg-s2 shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--genui-hue,var(--agent-2))_50%,transparent)]"
                     : "bg-transparent hover:bg-s2/60",
                 )}
               >
-                <span className="grid min-w-0 flex-1 gap-0.5">
-                  <span className="flex flex-wrap items-center gap-1.5">
+                <span className="grid min-w-0 flex-1 gap-[var(--s0_5u)]">
+                  <span className="flex flex-wrap items-center gap-[var(--s1_5u)]">
                     <span className="min-w-0 break-words t-2xs text-fg">{option.title}</span>
                     {recommended && <DecisionRecommendationBadge />}
                   </span>
@@ -268,9 +274,9 @@ export function CoreChoiceSurface({
                     <span className="break-words t-3xs text-fg4">{option.subtitle}</span>
                   )}
                 </span>
-              </button>
+              </Button>
               {(option.lines.length > 0 || option.chips.length > 0) && (
-                <div className="flex min-w-0 flex-col gap-1 pl-3">
+                <div className="flex min-w-0 flex-col gap-[var(--s1u)] pl-[var(--s3u)]">
                   {option.lines.map((line) => (
                     <p key={line} className="m-0 break-words t-ui text-fg2">
                       {line}
@@ -283,7 +289,7 @@ export function CoreChoiceSurface({
           );
         })}
         {view.recommendation && (
-          <div className="flex min-w-0 flex-col gap-1">
+          <div className="flex min-w-0 flex-col gap-[var(--s1u)]">
             <p className="m-0 break-words t-ui text-fg2">{view.recommendation}</p>
             {evidence.recommendation && <EvidenceList items={evidence.recommendation.evidence} />}
           </div>
@@ -308,7 +314,7 @@ export function CoreChoiceSurface({
           ))}
         <DecisionGroundingSkipped count={decision.skipped} />
         {view.options.length > 0 && (
-          <div className="flex min-w-0 flex-wrap items-center gap-2 pt-1">
+          <div className="flex min-w-0 flex-wrap items-center gap-[var(--s2u)] pt-[var(--s1u)]">
             <Button
               type="button"
               variant="action"

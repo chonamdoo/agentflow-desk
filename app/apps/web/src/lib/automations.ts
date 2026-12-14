@@ -24,6 +24,7 @@ const AUTOMATION_EVENTS = new Set<string>([
   "automation.deleted",
   "automation.updated",
   "automation_run.updated",
+  "schedule.updated",
   "settings.updated",
   "project.created",
   "project.updated",
