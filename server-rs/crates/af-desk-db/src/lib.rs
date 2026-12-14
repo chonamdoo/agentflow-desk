@@ -17,6 +17,7 @@ pub mod channel_pairings;
 pub mod channel_tickets;
 pub mod connectors;
 pub mod conversation_quotes;
+pub mod conversation_recall;
 pub mod decision_metrics;
 pub mod derived_sessions;
 pub mod doctor_probe;
