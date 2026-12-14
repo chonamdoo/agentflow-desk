@@ -102,7 +102,7 @@ fn open_test_db_with_session(
     let (session, _) = db
         .create_session(&json!({
             "projectId": project.id,
-            "role": "coding",
+            "role": "worker",
             "title": "skill-mcp test",
             "provider": provider,
             "permissionMode": "supervised",

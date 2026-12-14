@@ -16,7 +16,14 @@ import {
   Square,
   Zap,
 } from "lucide-react";
-import { type KeyboardEvent, type ReactNode, useId, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  type ReactNode,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
 import {
   formatHomeProjectRequestError,
@@ -91,11 +98,22 @@ export function Composer({
   const draft = useComposerStore((s) => getDraft(s, draftKey));
   const { setText } = useComposerStore.getState();
   const ref = useRef<HTMLTextAreaElement>(null);
+  const pendingCaretRef = useRef<{ text: string; caret: number } | null>(null);
   const [caret, setCaret] = useState(0);
   const [mode, setMode] = useState<Exclude<SendMode, "send">>("queue");
   const suggestions = useSuggestions(source, draft.text, caret);
   const listId = useId();
   const activeItem = suggestions.items[suggestions.active];
+
+  useLayoutEffect(() => {
+    const pending = pendingCaretRef.current;
+    if (!pending) return;
+    pendingCaretRef.current = null;
+    const el = ref.current;
+    if (el && el.value === pending.text) {
+      el.setSelectionRange(pending.caret, pending.caret);
+    }
+  }, [draft.text]);
 
   const canSend = canSendDraft(draft);
   const submit = (override?: SendMode) => {
@@ -106,11 +124,14 @@ export function Composer({
   const pick = (insert: string) => {
     if (!suggestions.trigger) return;
     const next = applyTrigger(draft.text, caret, suggestions.trigger, insert);
-    setText(draftKey, next.text);
-    requestAnimationFrame(() => {
+    if (next.text === draft.text) {
+      pendingCaretRef.current = null;
       ref.current?.setSelectionRange(next.caret, next.caret);
-      setCaret(next.caret);
-    });
+    } else {
+      pendingCaretRef.current = next;
+      setText(draftKey, next.text);
+    }
+    setCaret(next.caret);
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -254,7 +275,8 @@ function ExecutionLocationBar({ session }: { session: Session }) {
   const everyday = isEverydaySession(session);
   const worktreeName = session.worktreePath?.split(/[\\/]/).at(-1);
   const folderName = session.cwd?.split(/[\\/]/).at(-1);
-  const readOnly = session.role !== "agent" || session.autonomy === "read_only";
+  const readOnly =
+    session.role === "orchestrator" || session.role === "pm" || session.autonomy === "read_only";
   return (
     <div
       className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"

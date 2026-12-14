@@ -152,7 +152,7 @@ fn narrowed_supervised_permission(db: &DeskDb) -> ResolvedPermission {
     let (session, _) = db
         .create_session(&json!({
             "provider": "claude",
-            "role": "developer",
+            "role": "worker",
             "autonomy": "supervised"
         }))
         .expect("create developer session");
@@ -187,7 +187,7 @@ fn owner_interactive_supervised_permission(db: &DeskDb) -> ResolvedPermission {
     let (session, _) = db
         .create_session(&json!({
             "provider": "codex",
-            "role": "developer",
+            "role": "worker",
             "autonomy": "supervised"
         }))
         .expect("create codex session");
