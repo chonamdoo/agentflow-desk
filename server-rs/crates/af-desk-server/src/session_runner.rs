@@ -8186,10 +8186,10 @@ pub fn spawn_session_turn_with_provenance(
         )
         .await;
         let prepared_project_path = prepared_turn.project_path.clone();
-        let session_skill_mcp = prepared_turn.skill_mcp.clone();
+        let mut session_skill_mcp = prepared_turn.skill_mcp.clone();
         let mut persist_loaded_receipt = prepared_turn.persist_loaded_receipt;
         let mut loaded_receipt = prepared_turn.loaded_receipt;
-        let instructions = prepared_turn.instructions;
+        let mut instructions = prepared_turn.instructions;
         let mut prefix_sha256 = compute_static_prefix_sha256(instructions.as_deref());
         let mut token_saver_delivery = prepared_turn.token_saver_delivery;
         let mut response_style_delivery = prepared_turn.response_style_delivery;
@@ -8205,35 +8205,36 @@ pub fn spawn_session_turn_with_provenance(
             &prepared_turn.effective_prompt,
             work_items_block.as_deref(),
         );
-        let (handoff_context, handoff_floor_position) = match resolve_handoff_context_for_session(
-            &db,
-            &session,
-            &turn_id,
-            resume_decision.use_structured_handoff,
-        )
-        .await
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                let session_lock = state.session_lock(&session.id);
-                let _session_guard = session_lock.lock().await;
-                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+        let (mut handoff_context, handoff_floor_position) =
+            match resolve_handoff_context_for_session(
+                &db,
+                &session,
+                &turn_id,
+                resume_decision.use_structured_handoff,
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let session_lock = state.session_lock(&session.id);
+                    let _session_guard = session_lock.lock().await;
+                    if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                        return;
+                    }
+                    fail_turn_and_notify(
+                        &db,
+                        &realtime,
+                        &turn,
+                        "turn_context_failed",
+                        &err.to_string(),
+                        None,
+                        None,
+                    )
+                    .await;
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                     return;
                 }
-                fail_turn_and_notify(
-                    &db,
-                    &realtime,
-                    &turn,
-                    "turn_context_failed",
-                    &err.to_string(),
-                    None,
-                    None,
-                )
-                .await;
-                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
-                return;
-            }
-        };
+            };
         let mut anchor_seen_turn_ids = vec![turn_id.clone()];
         let mut anchor_floor_position = handoff_floor_position;
         if session.resume_token.is_some()
@@ -8246,7 +8247,7 @@ pub fn spawn_session_turn_with_provenance(
                 anchor_seen_turn_ids.extend(unseen.delta_turn_ids);
             }
         }
-        let base_unquoted_effective_prompt = effective_prompt.clone();
+        let mut base_unquoted_effective_prompt = effective_prompt.clone();
         if let Some(ref quote_block) = initial_quote_block {
             effective_prompt = crate::conversation_recall::prepend_one_shot_quote_block(
                 &effective_prompt,
@@ -8694,6 +8695,32 @@ pub fn spawn_session_turn_with_provenance(
                 stale_resume_cleared = true;
                 let mut reseed_session = session.clone();
                 reseed_session.resume_token = None;
+                let reseed_prepared = prepare_session_turn_context_for_permission(
+                    &db,
+                    &data_dir,
+                    &reseed_session,
+                    &preferred_cwd,
+                    &prompt,
+                    permission,
+                    crate::orchestration::fleet_runtime::home_counter_line(state.orchestration()),
+                )
+                .await;
+                instructions = reseed_prepared.instructions;
+                prefix_sha256 = compute_static_prefix_sha256(instructions.as_deref());
+                token_saver_delivery = reseed_prepared.token_saver_delivery;
+                response_style_delivery = reseed_prepared.response_style_delivery;
+                loaded_receipt = reseed_prepared.loaded_receipt;
+                persist_loaded_receipt = reseed_prepared.persist_loaded_receipt;
+                if let Some(reseed_mcp) = reseed_prepared.skill_mcp {
+                    session_skill_mcp = Some(reseed_mcp);
+                }
+                if let Some(staged_dir) = reseed_prepared.staged_skills_dir.as_ref()
+                    && !extra_readable_dirs
+                        .iter()
+                        .any(|existing| existing == staged_dir)
+                {
+                    extra_readable_dirs.push(staged_dir.clone());
+                }
                 let (reseed_work_items, reseed_wi_delivery) =
                     crate::work_items::build_open_work_items_block(
                         &db,
@@ -8704,9 +8731,10 @@ pub fn spawn_session_turn_with_provenance(
                     .await;
                 work_items_delivery = reseed_wi_delivery;
                 effective_prompt = crate::work_items::prepend_open_work_items_block(
-                    &prepared_turn.effective_prompt,
+                    &reseed_prepared.effective_prompt,
                     reseed_work_items.as_deref(),
                 );
+                base_unquoted_effective_prompt = effective_prompt.clone();
                 let reseed_quote_ready =
                     match crate::conversation_recall::build_turn_one_shot_quote_block(
                         &db,
@@ -8735,6 +8763,7 @@ pub fn spawn_session_turn_with_provenance(
                         resolve_handoff_context_for_session(&db, &reseed_session, &turn_id, true)
                             .await
                             .unwrap_or((None, 0));
+                    handoff_context = reseed_handoff;
                     anchor_seen_turn_ids = vec![turn_id.clone()];
                     anchor_floor_position = reseed_floor;
                     spawn_session_turn_shadow(SessionTurnShadowArgs {
@@ -8767,7 +8796,7 @@ pub fn spawn_session_turn_with_provenance(
                             model: effective_session_model.as_deref(),
                             effort: session.effort.as_deref(),
                             instructions: &instructions,
-                            handoff_context: reseed_handoff.as_deref(),
+                            handoff_context: handoff_context.as_deref(),
                             permission,
                             isolation: IsolationScope::Session,
                             account_env: &runtime_account_env,
@@ -8898,7 +8927,9 @@ pub fn spawn_session_turn_with_provenance(
                     Some(&data_dir),
                     &TurnRequest {
                         prompt: &effective_prompt,
-                        resume_token: session.resume_token.as_deref(),
+                        resume_token: (!stale_resume_cleared)
+                            .then_some(session.resume_token.as_deref())
+                            .flatten(),
                         model: effective_session_model.as_deref(),
                         effort: session.effort.as_deref(),
                         instructions: &instructions,
@@ -9274,11 +9305,11 @@ pub fn spawn_session_turn_with_provenance(
                 let delivered_resume_token = if has_one_shot_quotes {
                     None
                 } else {
-                    output
-                        .parsed
-                        .resume_token
-                        .as_deref()
-                        .or(session.resume_token.as_deref())
+                    output.parsed.resume_token.as_deref().or_else(|| {
+                        (!stale_resume_cleared)
+                            .then_some(session.resume_token.as_deref())
+                            .flatten()
+                    })
                 };
 
                 if let Some(ts_delivery) = token_saver_delivery {
