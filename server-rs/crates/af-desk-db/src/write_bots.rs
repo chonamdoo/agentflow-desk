@@ -6391,14 +6391,24 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn append_bot_memory_note(
         &self,
         input: AppendMemoryNoteInput<'_>,
+    ) -> Result<Value, DbError> {
+        self.append_bot_memory_note_with_source(input, None)
+    }
+
+    pub fn append_bot_memory_note_with_source(
+        &self,
+        input: AppendMemoryNoteInput<'_>,
+        source_ref: Option<&str>,
     ) -> Result<Value, DbError> {
         let bid = validate_memory_id(input.bot_id, "botId")?;
         let nid = validate_memory_id(input.note_id, "noteId")?;
         let title = validate_memory_title(input.title)?;
         let body = validate_memory_body(input.body)?;
+        let source_ref = validate_opt_memory_ref(source_ref, "sourceRef")?;
         let scope_ref = validate_opt_memory_ref(input.scope_ref, "scopeRef")?;
         if input.expires_at.is_some_and(|ts| ts < 0) {
             return Err(DbError::InvalidInput {
@@ -6465,13 +6475,14 @@ impl DeskDb {
                      (bot_id, note_id, rev, title, body, body_sha256, provenance, status, \
                       source_run_id, source_taint, source_ref, scope_ref, pinned, priority, \
                       expires_at, created_at, updated_at, expiry_notice_emitted) \
-                     VALUES (?1, ?2, 1, ?3, ?4, ?5, 'owner', 'active', NULL, 0, NULL, ?6, ?7, ?8, ?9, ?10, ?10, 0)",
+                     VALUES (?1, ?2, 1, ?3, ?4, ?5, 'owner', 'active', NULL, 0, ?6, ?7, ?8, ?9, ?10, ?11, ?11, 0)",
                     params![
                         resolved_bid,
                         nid,
                         title,
                         body,
                         body_sha,
+                        source_ref,
                         scope_ref,
                         i64::from(input.pinned),
                         input.priority,
@@ -6644,9 +6655,18 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_bot_memory_note(
         &self,
         input: UpdateMemoryNoteInput<'_>,
+    ) -> Result<Value, DbError> {
+        self.update_bot_memory_note_with_source(input, None)
+    }
+
+    pub fn update_bot_memory_note_with_source(
+        &self,
+        input: UpdateMemoryNoteInput<'_>,
+        source_ref: Option<&str>,
     ) -> Result<Value, DbError> {
         let bid = validate_memory_id(input.bot_id, "botId")?;
         let nid = validate_memory_id(input.note_id, "noteId")?;
@@ -6658,6 +6678,7 @@ impl DeskDb {
         }
         let title = validate_memory_title(input.title)?;
         let body = validate_memory_body(input.body)?;
+        let source_ref = validate_opt_memory_ref(source_ref, "sourceRef")?;
         let scope_ref = validate_opt_memory_ref(input.scope_ref, "scopeRef")?;
         if input.expires_at.is_some_and(|ts| ts < 0) {
             return Err(DbError::InvalidInput {
@@ -6730,8 +6751,8 @@ impl DeskDb {
                     "UPDATE p4_bot_memory_notes \
                      SET rev = rev + 1, title = ?4, body = ?5, body_sha256 = ?6, \
                      provenance = 'owner', status = 'active', source_run_id = NULL, \
-                     source_taint = 0, source_ref = NULL, scope_ref = ?7, pinned = ?8, \
-                     priority = ?9, expires_at = ?10, updated_at = ?11, expiry_notice_emitted = 0 \
+                     source_taint = 0, source_ref = ?7, scope_ref = ?8, pinned = ?9, \
+                     priority = ?10, expires_at = ?11, updated_at = ?12, expiry_notice_emitted = 0 \
                      WHERE bot_id = ?1 AND note_id = ?2 AND rev = ?3",
                     params![
                         resolved_bid,
@@ -6740,6 +6761,7 @@ impl DeskDb {
                         title,
                         body,
                         body_sha,
+                        source_ref,
                         scope_ref,
                         i64::from(input.pinned),
                         input.priority,

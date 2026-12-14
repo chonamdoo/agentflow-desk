@@ -5691,10 +5691,27 @@ async fn handle_bot_subroute(
                 .is_some_and(|v| v == "1" || v == "true");
             let as_pack = q.get("pack").is_some_and(|v| v == "1" || v == "true");
             let token_cap = q.get("tokenCap").and_then(|v| v.parse::<i64>().ok());
+            let scope_filter = q
+                .get("scopeRef")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
             let bid = bot_id.clone();
             if as_pack {
+                let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
-                    db.build_bot_memory_pack(&bid, None, token_cap)
+                    let allowed = scope_filter.map(|s| {
+                        let mut set = std::collections::HashSet::new();
+                        set.insert(s);
+                        set
+                    });
+                    let prior_units = load_bot_memory_pack_prior_units(&data_dir, db, &bid)?;
+                    db.build_bot_memory_pack_scoped(
+                        &bid,
+                        None,
+                        token_cap,
+                        allowed.as_ref(),
+                        &prior_units,
+                    )
                 })
                 .await;
                 return Some(match res {
@@ -5742,21 +5759,28 @@ async fn handle_bot_subroute(
             let pinned = body.get("pinned").and_then(Value::as_bool).unwrap_or(false);
             let priority = body.get("priority").and_then(Value::as_i64).unwrap_or(0);
             let expires_at = body.get("expiresAt").and_then(Value::as_i64);
+            let source_ref = body
+                .get("sourceRef")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
             let scope_ref = body
                 .get("scopeRef")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
             let res = run_db(ctx.db, move |db| {
-                db.append_bot_memory_note(AppendMemoryNoteInput {
-                    bot_id: &bot_id,
-                    note_id: &note_id,
-                    title: &title,
-                    body: &note_body,
-                    pinned,
-                    priority,
-                    expires_at,
-                    scope_ref: scope_ref.as_deref(),
-                })
+                db.append_bot_memory_note_with_source(
+                    AppendMemoryNoteInput {
+                        bot_id: &bot_id,
+                        note_id: &note_id,
+                        title: &title,
+                        body: &note_body,
+                        pinned,
+                        priority,
+                        expires_at,
+                        scope_ref: scope_ref.as_deref(),
+                    },
+                    source_ref.as_deref(),
+                )
             })
             .await;
             return Some(match res {
@@ -5768,9 +5792,20 @@ async fn handle_bot_subroute(
 
     if tail == "memory/pack" && *method == Method::GET {
         let token_cap = q.get("tokenCap").and_then(|v| v.parse::<i64>().ok());
+        let scope_filter = q
+            .get("scopeRef")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         let bid = bot_id.clone();
+        let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            db.build_bot_memory_pack(&bid, None, token_cap)
+            let allowed = scope_filter.map(|s| {
+                let mut set = std::collections::HashSet::new();
+                set.insert(s);
+                set
+            });
+            let prior_units = load_bot_memory_pack_prior_units(&data_dir, db, &bid)?;
+            db.build_bot_memory_pack_scoped(&bid, None, token_cap, allowed.as_ref(), &prior_units)
         })
         .await;
         return Some(match res {
@@ -5918,22 +5953,29 @@ async fn handle_bot_subroute(
                 let pinned = body.get("pinned").and_then(Value::as_bool).unwrap_or(false);
                 let priority = body.get("priority").and_then(Value::as_i64).unwrap_or(0);
                 let expires_at = body.get("expiresAt").and_then(Value::as_i64);
+                let source_ref = body
+                    .get("sourceRef")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
                 let scope_ref = body
                     .get("scopeRef")
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
                 let res = run_db(ctx.db, move |db| {
-                    db.update_bot_memory_note(UpdateMemoryNoteInput {
-                        bot_id: &bot_id,
-                        note_id: &nid,
-                        expected_rev,
-                        title: &title,
-                        body: &note_body,
-                        pinned,
-                        priority,
-                        expires_at,
-                        scope_ref: scope_ref.as_deref(),
-                    })
+                    db.update_bot_memory_note_with_source(
+                        UpdateMemoryNoteInput {
+                            bot_id: &bot_id,
+                            note_id: &nid,
+                            expected_rev,
+                            title: &title,
+                            body: &note_body,
+                            pinned,
+                            priority,
+                            expires_at,
+                            scope_ref: scope_ref.as_deref(),
+                        },
+                        source_ref.as_deref(),
+                    )
                 })
                 .await;
                 return Some(match res {
@@ -7059,6 +7101,39 @@ fn decode_routine_path_id(raw: &str) -> Result<String, &'static str> {
         return Err("Invalid routine id");
     }
     Ok(decoded)
+}
+
+fn load_bot_memory_pack_prior_units(
+    data_dir: &Path,
+    db: &af_desk_db::DeskDb,
+    bot_id: &str,
+) -> Result<Vec<af_desk_db::memory_scope::PriorInstructionUnit>, af_desk_db::DbError> {
+    let bot = db.get_bot(bot_id)?;
+    let canonical_id = bot["botId"].as_str().unwrap_or(bot_id);
+    let project_id = bot
+        .get("projectId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let project_dir = db.resolve_bot_project_dir(canonical_id)?;
+    let include_response_style = db.get_bot_tone_file(canonical_id)?.is_none();
+    let shared = crate::providers::EffectiveInstructions::load_for_bot_project(
+        data_dir,
+        project_dir.as_deref(),
+        project_id,
+        false,
+        include_response_style,
+    );
+    let mut deduper = af_desk_db::memory_scope::StructuredMemoryDeduper::new(shared.prior_units());
+    if let Some(raw_inst) = db.get_bot_effective_instructions_md(canonical_id)? {
+        let _ = deduper.dedup_instruction_document(
+            &raw_inst,
+            af_desk_db::memory_scope::MemorySourceKind::BotInstructions,
+            af_desk_db::memory_scope::MemorySubject::Bot(canonical_id.to_string()),
+            None,
+        );
+    }
+    Ok(deduper.prior_units().to_vec())
 }
 
 #[cfg(test)]

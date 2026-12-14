@@ -37,6 +37,11 @@ pub const RESPONSE_STYLE_SECTION_HEADER: &str = "[Response Style]";
 pub const RESPONSE_STYLE_SUPERSEDES_LINE: &str = "이 말투 지시가 이전 말투 지시를 대체한다.";
 pub const RESPONSE_STYLE_CLEARED_LINE: &str = "이전 말투 지시는 더 이상 적용하지 않는다.";
 
+pub const ACTIVE_INSTRUCTIONS_SECTION_HEADER: &str = "[Active Instructions]";
+pub const ACTIVE_INSTRUCTIONS_SUPERSEDES_LINE: &str = "이 지침이 이전 지침을 대체한다.";
+pub const ACTIVE_INSTRUCTIONS_CLEARED_LINE: &str =
+    "이전 추가 지침은 삭제되어 더 이상 적용하지 않는다.";
+
 pub const TOKEN_SAVER_SECTION_HEADER: &str = "[Token Saver]";
 
 pub const NO_COMMENT_POLICY_SECTION_HEADER: &str = "[Project Policy: No-Comments]";
@@ -1606,6 +1611,12 @@ pub fn load_active_token_saver(
     (level, resolve_token_saver_prompt(level))
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadedEffectiveInstructions {
+    pub rendered: Option<String>,
+    pub prior_units: Vec<af_desk_db::memory_scope::PriorInstructionUnit>,
+}
+
 pub fn load_effective_instructions(data_dir: &Path, project_dir: Option<&Path>) -> Option<String> {
     load_effective_instructions_with_options(data_dir, project_dir, false)
 }
@@ -1615,7 +1626,16 @@ pub fn load_effective_instructions_with_options(
     project_dir: Option<&Path>,
     no_comment_policy: bool,
 ) -> Option<String> {
-    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, false, true, None)
+    load_effective_instructions_structured_inner(
+        data_dir,
+        project_dir,
+        None,
+        no_comment_policy,
+        false,
+        true,
+        None,
+    )
+    .rendered
 }
 
 #[cfg(test)]
@@ -1624,18 +1644,29 @@ pub fn load_effective_instructions_outside_checkout(
     project_dir: Option<&Path>,
     no_comment_policy: bool,
 ) -> Option<String> {
-    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, true, true, None)
-}
-
-pub fn load_effective_instructions_for_bot(
-    data_dir: &Path,
-    project_dir: Option<&Path>,
-    outside_checkout: bool,
-    include_response_style: bool,
-) -> Option<String> {
-    load_effective_instructions_inner(
+    load_effective_instructions_structured_inner(
         data_dir,
         project_dir,
+        None,
+        no_comment_policy,
+        true,
+        true,
+        None,
+    )
+    .rendered
+}
+
+pub fn load_effective_instructions_structured_for_bot(
+    data_dir: &Path,
+    project_dir: Option<&Path>,
+    project_id: Option<&str>,
+    outside_checkout: bool,
+    include_response_style: bool,
+) -> LoadedEffectiveInstructions {
+    load_effective_instructions_structured_inner(
+        data_dir,
+        project_dir,
+        project_id,
         false,
         outside_checkout,
         include_response_style,
@@ -1643,6 +1674,7 @@ pub fn load_effective_instructions_for_bot(
     )
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn load_effective_instructions_for_session(
     data_dir: &Path,
     project_dir: Option<&Path>,
@@ -1651,9 +1683,48 @@ pub fn load_effective_instructions_for_session(
     role: &str,
     project_id: Option<&str>,
 ) -> Option<String> {
-    load_effective_instructions_inner(
+    load_effective_instructions_structured_inner(
         data_dir,
         project_dir,
+        project_id,
+        no_comment_policy,
+        outside_checkout,
+        true,
+        Some((role, project_id)),
+    )
+    .rendered
+}
+
+pub fn load_effective_instructions_structured_with_options(
+    data_dir: &Path,
+    project_dir: Option<&Path>,
+    project_id: Option<&str>,
+    no_comment_policy: bool,
+    outside_checkout: bool,
+) -> LoadedEffectiveInstructions {
+    load_effective_instructions_structured_inner(
+        data_dir,
+        project_dir,
+        project_id,
+        no_comment_policy,
+        outside_checkout,
+        true,
+        None,
+    )
+}
+
+pub fn load_effective_instructions_structured_for_session(
+    data_dir: &Path,
+    project_dir: Option<&Path>,
+    no_comment_policy: bool,
+    outside_checkout: bool,
+    role: &str,
+    project_id: Option<&str>,
+) -> LoadedEffectiveInstructions {
+    load_effective_instructions_structured_inner(
+        data_dir,
+        project_dir,
+        project_id,
         no_comment_policy,
         outside_checkout,
         true,
@@ -1661,62 +1732,128 @@ pub fn load_effective_instructions_for_session(
     )
 }
 
-fn load_effective_instructions_inner(
+pub fn load_core_instructions_for_session(
     data_dir: &Path,
     project_dir: Option<&Path>,
+    no_comment_policy: bool,
+    outside_checkout: bool,
+) -> Option<String> {
+    load_effective_instructions_structured_inner(
+        data_dir,
+        project_dir,
+        None,
+        no_comment_policy,
+        outside_checkout,
+        false,
+        None,
+    )
+    .rendered
+}
+
+fn load_effective_instructions_structured_inner(
+    data_dir: &Path,
+    project_dir: Option<&Path>,
+    project_scope_id: Option<&str>,
     no_comment_policy: bool,
     include_repo_instruction_files: bool,
     include_response_style: bool,
     token_saver_scope: Option<(&str, Option<&str>)>,
-) -> Option<String> {
+) -> LoadedEffectiveInstructions {
+    use af_desk_db::memory_scope::{
+        MemorySourceKind, MemorySubject, StructuredMemoryDeduper, prior_unit,
+    };
+
     let mut sections = Vec::new();
+    let mut deduper = StructuredMemoryDeduper::default();
+    let mut clean_style: Option<String> = None;
     if include_response_style {
         let (_, style_prompt) = load_active_response_style(data_dir);
         if let Some(style) = style_prompt {
             let trimmed = style.trim();
-            if !trimmed.is_empty() {
-                sections.push(format!("{RESPONSE_STYLE_SECTION_HEADER}\n{trimmed}"));
+            if let Some(clean) = deduper.dedup_instruction_document(
+                trimmed,
+                MemorySourceKind::ResponseStyle,
+                MemorySubject::Global,
+                None,
+            ) {
+                sections.push(format!("{RESPONSE_STYLE_SECTION_HEADER}\n{clean}"));
+                clean_style = Some(clean);
             }
         }
     }
     let global_path = global_instructions_path(data_dir);
     if let GuardedReadOutcome::Present(raw) =
         read_regular_utf8_guarded_outcome(&global_path, Some(data_dir))
+        && let Some(clean) = deduper.dedup_instruction_document(
+            raw.trim(),
+            MemorySourceKind::GlobalInstructions,
+            MemorySubject::Global,
+            None,
+        )
     {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            sections.push(format!("[Global Instructions]\n{trimmed}"));
+        if let Some(style) = clean_style.as_deref()
+            && let Some(synced_unit) = prior_unit(
+                MemorySourceKind::ManagedBlock,
+                MemorySubject::Global,
+                None,
+                &format!("{style}\n\n{clean}"),
+            )
+        {
+            deduper.register_prior_unit(synced_unit);
         }
+        sections.push(format!("[Global Instructions]\n{clean}"));
     }
     if let Some(proj_dir) = project_dir
         && !is_symlink_path(proj_dir).unwrap_or(true)
     {
+        let scope_label = project_scope_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| proj_dir.to_string_lossy().into_owned());
         let af_dir = proj_dir.join(".agent-flow");
         let project_path = project_instructions_path(proj_dir);
-        if let Some(raw) = read_regular_utf8_guarded(&project_path, Some(&af_dir)) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                sections.push(format!("[Project Instructions]\n{trimmed}"));
-            }
+        if let Some(raw) = read_regular_utf8_guarded(&project_path, Some(&af_dir))
+            && let Some(clean) = deduper.dedup_instruction_document(
+                raw.trim(),
+                MemorySourceKind::ProjectInstructions,
+                MemorySubject::Project(scope_label.clone()),
+                Some(scope_label.clone()),
+            )
+        {
+            sections.push(format!("[Project Instructions]\n{clean}"));
         }
         if include_repo_instruction_files {
             let agents_text =
-                read_regular_utf8_guarded(&proj_dir.join("AGENTS.md"), Some(proj_dir))
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
+                read_regular_utf8_guarded(&proj_dir.join("AGENTS.md"), Some(proj_dir)).and_then(
+                    |raw| {
+                        deduper.dedup_instruction_document(
+                            raw.trim(),
+                            MemorySourceKind::ProjectAgentsMd,
+                            MemorySubject::Project(scope_label.clone()),
+                            Some(scope_label.clone()),
+                        )
+                    },
+                );
             if let Some(ref agents) = agents_text {
                 sections.push(format!("[Project AGENTS.md]\n{agents}"));
             }
-            let claude_text =
-                read_regular_utf8_guarded(&proj_dir.join("CLAUDE.md"), Some(proj_dir))
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-            if let Some(claude) = claude_text {
+            let claude_raw = read_regular_utf8_guarded(&proj_dir.join("CLAUDE.md"), Some(proj_dir))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(claude) = claude_raw {
                 let delegates_to_agents = agents_text
                     .as_deref()
                     .is_some_and(|agents| claude == "@AGENTS.md" || claude == agents);
-                if !delegates_to_agents {
-                    sections.push(format!("[Project CLAUDE.md]\n{claude}"));
+                if !delegates_to_agents
+                    && let Some(clean) = deduper.dedup_instruction_document(
+                        &claude,
+                        MemorySourceKind::ProjectClaudeMd,
+                        MemorySubject::Project(scope_label.clone()),
+                        Some(scope_label),
+                    )
+                {
+                    sections.push(format!("[Project CLAUDE.md]\n{clean}"));
                 }
             }
         }
@@ -1729,10 +1866,14 @@ fn load_effective_instructions_inner(
     {
         sections.push(format!("{TOKEN_SAVER_SECTION_HEADER}\n{note}"));
     }
-    if sections.is_empty() {
+    let rendered = if sections.is_empty() {
         None
     } else {
         Some(sections.join("\n\n"))
+    };
+    LoadedEffectiveInstructions {
+        rendered,
+        prior_units: deduper.prior_units().to_vec(),
     }
 }
 
@@ -2168,8 +2309,7 @@ fn sync_single_cli_target(content: &str, home: &Path, target: &str) -> CliSyncTa
     }
 }
 
-pub const CLI_SYNC_MANAGED_START: &str = "<!-- agentflow-desk:managed:start -->";
-pub const CLI_SYNC_MANAGED_END: &str = "<!-- agentflow-desk:managed:end -->";
+pub use af_desk_db::memory_scope::{CLI_SYNC_MANAGED_END, CLI_SYNC_MANAGED_START};
 
 pub fn wrap_cli_sync_managed_section(content: &str) -> String {
     let trimmed = content.trim_end_matches('\n');
@@ -2799,6 +2939,7 @@ fn discover_native_skill_file_entries(
     let user_claude_skills = home.join(".claude").join("skills");
     let user_codex_skills = home.join(".codex").join("skills");
     let user_agy_skills = home.join(".gemini").join("antigravity-cli").join("skills");
+    let user_agy_config_skills = home.join(".gemini").join("config").join("skills");
     for (dir, root, provider, scope, pid, rel_prefix) in [
         (
             user_claude_skills.as_path(),
@@ -2823,6 +2964,14 @@ fn discover_native_skill_file_entries(
             "user",
             None,
             ".gemini/antigravity-cli/skills",
+        ),
+        (
+            user_agy_config_skills.as_path(),
+            "home",
+            SupportedProvider::Agy.id(),
+            "user",
+            None,
+            ".gemini/config/skills",
         ),
     ] {
         collect_native_skill_files(
@@ -3683,14 +3832,15 @@ pub fn discover_loaded_session_config_with_context(
 ) -> Value {
     let norm_provider = normalize_provider_filter(provider);
     let clean_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
-    let effective_cwd_path = session_cwd
+    let clean_session_cwd = session_cwd
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !af_desk_db::is_placeholder_session_cwd(s));
+    let effective_cwd_path = clean_session_cwd
         .map(PathBuf::from)
         .or_else(|| project_dir.map(Path::to_path_buf))
         .unwrap_or_else(|| home.to_path_buf());
     let effective_cwd = effective_cwd_path.display().to_string();
-    let hooks_project_dir = if session_cwd.is_some_and(|s| !s.trim().is_empty()) {
+    let hooks_project_dir = if clean_session_cwd.is_some() {
         Some(effective_cwd_path.as_path())
     } else {
         project_dir
@@ -4972,6 +5122,47 @@ mod tests {
             inline_section.contains("PINNED_RULE_END"),
             "owner_pin must not be starved by fair_share against auto-stack skills"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structured_effective_instructions_dedups_managed_global_without_corrupting_project_config() {
+        let root = temp_dir("structured-dedup-inst");
+        let data_dir = root.join("data");
+        let project_dir = root.join("project");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(project_dir.join(".agent-flow")).unwrap();
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"responseStyle":{"preset":"none","customText":""}}"#,
+        )
+        .unwrap();
+
+        let global_raw = "GLOBAL54\n\nPayment\ntimeout: 30s\nretry: 3\n";
+        let project_raw = format!(
+            "{CLI_SYNC_MANAGED_START}\nGLOBAL54\n\nPayment\ntimeout: 30s\nretry: 3\n{CLI_SYNC_MANAGED_END}\n\nNotification\ntimeout: 30s\n"
+        );
+        let global_path = global_instructions_path(&data_dir);
+        let project_path = project_instructions_path(&project_dir);
+        fs::write(&global_path, global_raw).unwrap();
+        fs::write(&project_path, &project_raw).unwrap();
+
+        let loaded = load_effective_instructions_structured_with_options(
+            &data_dir,
+            Some(&project_dir),
+            Some("proj-cfg"),
+            false,
+            false,
+        );
+        let rendered = loaded.rendered.expect("rendered instructions");
+        assert_eq!(rendered.matches("GLOBAL54").count(), 1);
+        assert_eq!(rendered.matches("Payment").count(), 1);
+        assert_eq!(rendered.matches("Notification").count(), 1);
+        assert_eq!(rendered.matches("timeout: 30s").count(), 2);
+        assert!(!rendered.contains("agentflow-desk:managed:"));
+        assert_eq!(fs::read_to_string(&global_path).unwrap(), global_raw);
+        assert_eq!(fs::read_to_string(&project_path).unwrap(), project_raw);
 
         let _ = fs::remove_dir_all(&root);
     }
