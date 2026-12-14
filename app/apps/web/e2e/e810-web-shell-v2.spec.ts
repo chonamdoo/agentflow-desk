@@ -230,6 +230,72 @@ test("e810 web shell v2: 639/640/767/768px transitions preserve textarea DOM nod
   });
 });
 
+test("composer keeps the draft and its attachment when reopening shortcuts and resizing", async ({
+  page,
+}) => {
+  await authenticateAndCompleteSetup(page);
+  const projectId = await ensureProject(page);
+  const created = await api<{ sessionId: string }>(page, "POST", "/sessions", {
+    projectId,
+    role: "agent",
+    provider: "codex",
+    purpose: "입력창 초안 검증",
+    workKey: `task:composer-reopen-${Date.now()}`,
+  });
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${created.sessionId}`);
+  const box = page.locator(".message-box");
+  const input = box.locator("textarea.message-body");
+  const submit = box.locator("[data-composer-submit]");
+  await input.focus();
+  await expect(box).toHaveCSS("outline-style", "solid");
+  await expect(input).toHaveCSS("outline-style", "none");
+  await expect(input).toHaveCSS("border-top-width", "0px");
+  await expect(box).toHaveCSS("row-gap", "8px");
+  await input.fill("초안 그대로");
+  await box.locator('input[type="file"]').setInputFiles({
+    name: "notes.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("유지"),
+  });
+  await expect(box.getByText("notes.txt", { exact: true })).toBeVisible();
+  await expect(submit).toBeEnabled();
+  const mention = box.getByRole("button", { name: /^@ / });
+  const skills = box.getByRole("button", { name: /^\/ / });
+  for (const [button, expected] of [
+    [mention, "초안 그대로 @"],
+    [skills, "/ 초안 그대로 @"],
+  ] as const) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await button.click();
+      await expect(input).toHaveAttribute("aria-expanded", "true");
+      await expect(input).toHaveValue(expected);
+      await input.press("Escape");
+      await expect(input).toHaveAttribute("aria-expanded", "false");
+    }
+  }
+  await expect(box.getByText("notes.txt", { exact: true })).toBeVisible();
+  const footer = box.locator(".message-footer");
+  const outer = await requireBox(box, "composer");
+  const strip = await requireBox(footer, "workspace");
+  expect(strip.y + strip.height).toBeCloseTo(outer.y + outer.height - 1, 1);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(input).toHaveValue("/ 초안 그대로 @");
+  await expect(submit).toHaveCSS("width", "44px");
+  await expect(submit).toHaveCSS("height", "44px");
+  for (const [lines, height] of [
+    [2, 48],
+    [4, 96],
+    [5, 96],
+  ] as const) {
+    await input.fill(Array(lines).fill("초안").join("\n"));
+    await expect(input).toHaveCSS("height", `${height}px`);
+    expect(await input.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(lines > 4);
+  }
+  await expect(box.getByText("notes.txt", { exact: true })).toBeVisible();
+  await page.screenshot({ path: test.info().outputPath("composer-390.png") });
+});
+
 test("e810 web shell v2: 0 bottom tabs on phone conversation/session/update routes and all 6 desktop route titles", async ({
   page,
 }) => {
