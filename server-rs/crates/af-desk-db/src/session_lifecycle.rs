@@ -1057,8 +1057,8 @@ mod tests {
                 [],
             )?;
             conn.execute(
-                "INSERT INTO turns (id, session_id, seq, kind, prompt, status, created_at)
-                 VALUES ('t-legacy-run', 's-legacy-run', 1, 'user', 'hi', 'running', '2026-12-01T00:00:00Z')",
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                 VALUES ('s-legacy-run', 't-legacy-run', 'main', 'running', '2026-12-01T00:00:00Z')",
                 [],
             )?;
             conn.execute(
@@ -1067,8 +1067,8 @@ mod tests {
                 [],
             )?;
             conn.execute(
-                "INSERT INTO turns (id, session_id, seq, kind, prompt, status, created_at)
-                 VALUES ('t-normal-run', 's-normal-run', 1, 'user', 'hi', 'running', '2026-12-01T00:00:00Z')",
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                 VALUES ('s-normal-run', 't-normal-run', 'main', 'running', '2026-12-01T00:00:00Z')",
                 [],
             )?;
             Ok(())

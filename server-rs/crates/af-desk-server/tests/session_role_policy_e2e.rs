@@ -911,18 +911,18 @@ async fn runner_lifecycle_rejects_legacy_role_before_writes_and_keeps_normal_ses
     fs::create_dir_all(&lock_home).expect("lock home");
     fs::create_dir_all(&repo_dir).expect("repo dir");
 
-    let srv = spawn_server(test_config(data_dir.clone(), lock_home))
+    let srv = spawn_server(test_config(data_dir.clone(), lock_home), None)
         .await
         .expect("spawn server");
-    let port = srv.addr.port();
+    let port = srv.port();
 
     let (st, proj, _) = http_req(
         port,
         Method::POST,
         "/api/projects",
         Some(json!({
-            "source": { "type": "local", "path": repo_dir.display().to_string() },
-            "name": "RunnerLifecycleLegacy"
+            "name": "RunnerLifecycleLegacy",
+            "path": repo_dir.display().to_string()
         })),
     )
     .await;
@@ -939,9 +939,8 @@ async fn runner_lifecycle_rejects_legacy_role_before_writes_and_keeps_normal_ses
         Some(json!({
             "projectId": project_id,
             "role": "agent",
-            "provider": "claude",
-            "autonomy": "ask",
-            "purpose": "Normal runner lifecycle regression"
+            "title": "Normal runner lifecycle regression",
+            "cwd": repo_dir.display().to_string()
         })),
     )
     .await;
@@ -966,8 +965,8 @@ async fn runner_lifecycle_rejects_legacy_role_before_writes_and_keeps_normal_ses
             af_desk_db::rusqlite::params![&project_id, repo_dir.display().to_string(), ts],
         )?;
         conn.execute(
-            "INSERT INTO turns (id, session_id, seq, kind, prompt, status, created_at)
-             VALUES ('legacy-runner-turn-1', 'legacy-runner-running', 1, 'user', 'hi', 'running', ?1)",
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at)
+             VALUES ('legacy-runner-running', 'legacy-runner-turn-1', 'main', 'running', ?1)",
             af_desk_db::rusqlite::params![ts],
         )?;
         conn.execute(
@@ -975,8 +974,8 @@ async fn runner_lifecycle_rejects_legacy_role_before_writes_and_keeps_normal_ses
             af_desk_db::rusqlite::params![&normal_id, ts],
         )?;
         conn.execute(
-            "INSERT INTO turns (id, session_id, seq, kind, prompt, status, created_at)
-             VALUES ('normal-runner-turn-1', ?1, 1, 'user', 'hi', 'running', ?2)",
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at)
+             VALUES (?1, 'normal-runner-turn-1', 'main', 'running', ?2)",
             af_desk_db::rusqlite::params![&normal_id, ts],
         )?;
         Ok(())
