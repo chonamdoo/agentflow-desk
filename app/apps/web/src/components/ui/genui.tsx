@@ -105,6 +105,8 @@ export interface GenUiChoiceListBlock extends Partial<CardEvidence> {
   blockId?: string;
   title?: string;
   titleExpr?: unknown;
+  submitLabel?: string;
+  actionName?: string;
   items?: readonly GenUiChoiceItem[];
   options?: readonly GenUiChoiceItem[];
   a2uiDataModel?: Readonly<Record<string, unknown>>;
@@ -281,6 +283,8 @@ function compiledA2UiToBlock(
         id,
         title: compiled.title,
         titleExpr: compiled.titleExpr,
+        submitLabel: compiled.submitLabel,
+        actionName: compiled.actionName,
         items: compiled.options.map((o) => ({
           id: o.id,
           label: o.title,
@@ -638,8 +642,12 @@ function isAllowedBlock(block: GenUiBlock): block is GenUiAllowedBlock {
   }
 }
 
-function safeSubmitLabel(requested: string | undefined, locale: "ko" | "en"): string {
-  const fallback = locale === "en" ? "Send to review" : "보내기";
+function safeSubmitLabel(
+  requested: string | undefined,
+  locale: "ko" | "en",
+  defaultLabel?: string,
+): string {
+  const fallback = defaultLabel ?? (locale === "en" ? "Send to review" : "보내기");
   const trimmed = requested?.trim();
   if (!trimmed || FORBIDDEN_APPROVAL_LABEL_RE.test(trimmed)) {
     return fallback;
@@ -721,11 +729,21 @@ export function GenUiFrame({
 function GenUiFormRenderer({
   block,
   locale,
+  readOnly = false,
+  pending = false,
+  submitted = false,
+  submitError = false,
+  submitNote,
   onSubmitReview,
   onA2UiAction,
 }: {
   block: GenUiFormBlock;
   locale: "ko" | "en";
+  readOnly?: boolean;
+  pending?: boolean;
+  submitted?: boolean;
+  submitError?: boolean;
+  submitNote?: string;
   onSubmitReview?: (submission: { blockId?: string; values: Record<string, string> }) => void;
   onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
 }) {
@@ -771,9 +789,11 @@ function GenUiFormRenderer({
   }
   const hasValidationErrors = fieldErrorsByKey.size > 0;
   const liveTitle = liveTitleOf(block.titleExpr, dataModel, block.title);
+  const controlsLocked = readOnly || pending || submitted;
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (controlsLocked) return;
     if (hasValidationErrors) {
       setSubmitAttempted(true);
       return;
@@ -830,11 +850,13 @@ function GenUiFormRenderer({
             <input
               type="text"
               name={key}
+              disabled={controlsLocked}
               required={field.required}
               placeholder={livePlaceholder}
               aria-invalid={showError ? true : undefined}
               value={values[key] ?? ""}
               onChange={(event) => {
+                if (controlsLocked) return;
                 const nextValue = event.target.value;
                 setTouchedFields((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
                 setValues((prev) => ({ ...prev, [key]: nextValue }));
@@ -854,14 +876,26 @@ function GenUiFormRenderer({
           </label>
         );
       })}
-      <div className="mt-1 flex items-center gap-3">
+      <div className="mt-1 flex flex-wrap items-center gap-3">
         <span className="flex-1 t-3xs text-fg4">
-          {block.reviewNote ??
+          {submitNote ??
+            block.reviewNote ??
             (locale === "en"
               ? "Submits to an approval card before executing"
               : "보내면 승인 카드로 올라갑니다")}
         </span>
-        <Button type="submit" variant="action" size="sm">
+        {pending && (
+          <span className="t-3xs text-fg3">{locale === "en" ? "Sending…" : "전송 중…"}</span>
+        )}
+        {submitted && <span className="t-3xs text-fg3">{locale === "en" ? "Sent" : "전송됨"}</span>}
+        {submitError && !pending && !submitted && (
+          <span role="alert" className="t-3xs text-status-failed">
+            {locale === "en"
+              ? "Failed to send. Please try again."
+              : "전송하지 못했습니다. 다시 시도해 주세요."}
+          </span>
+        )}
+        <Button type="submit" variant="action" size="sm" disabled={controlsLocked}>
           {safeSubmitLabel(block.submitLabel, locale)}
         </Button>
       </div>
@@ -871,11 +905,29 @@ function GenUiFormRenderer({
 
 function GenUiChoiceListRenderer({
   block,
+  locale,
+  readOnly = false,
+  confirmChoice = false,
+  pending = false,
+  submitted = false,
+  submitError = false,
   onSelectChoice,
+  onConfirmChoice,
   onA2UiAction,
 }: {
   block: GenUiChoiceListBlock;
+  locale: "ko" | "en";
+  readOnly?: boolean;
+  confirmChoice?: boolean;
+  pending?: boolean;
+  submitted?: boolean;
+  submitError?: boolean;
   onSelectChoice?: (choiceId: string, blockId?: string) => void;
+  onConfirmChoice?: (selection: {
+    readonly blockId?: string;
+    readonly choiceId: string;
+    readonly label: string;
+  }) => void;
   onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
 }) {
   const items = resolveChoiceItems(block);
@@ -903,6 +955,16 @@ function GenUiChoiceListRenderer({
     ...(block.a2uiDataModel ?? {}),
   }));
   const liveTitle = liveTitleOf(block.titleExpr, dataModel, block.title);
+  const controlsLocked = readOnly || pending || submitted;
+  const selectedItem = items.find((item) => item.id === selectedId);
+  const selectedLabel = selectedItem
+    ? selectedItem.label || selectedItem.title || cleanText(selectedItem.id)
+    : "";
+  const confirmLabel = safeSubmitLabel(
+    block.submitLabel,
+    locale,
+    locale === "en" ? "Select" : "선택",
+  );
 
   return (
     <div data-slot="genui-choice-list" className="flex flex-col gap-1.5">
@@ -923,13 +985,16 @@ function GenUiChoiceListRenderer({
           <button
             key={hasItemClaims ? undefined : itemKeys[idx]}
             type="button"
+            disabled={controlsLocked}
             aria-pressed={active}
             onClick={() => {
+              if (controlsLocked) return;
               setSelectedId(item.id);
               const nextModel = item.bindingPath
                 ? setJsonPointer(dataModel, item.bindingPath, item.id)
                 : dataModel;
               setDataModel(nextModel);
+              if (confirmChoice) return;
               onSelectChoice?.(item.id, resolvedBlockId);
               if (onA2UiAction) {
                 onA2UiAction(
@@ -943,7 +1008,7 @@ function GenUiChoiceListRenderer({
               }
             }}
             className={cn(
-              "flex w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-md)] border-0 px-3 py-2 text-left transition-colors",
+              "flex w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-md)] border-0 px-3 py-2 text-left transition-colors disabled:cursor-default",
               active
                 ? "bg-s2 shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--genui-hue,var(--agent-2))_50%,transparent)]"
                 : "bg-transparent hover:bg-s2/60",
@@ -985,6 +1050,50 @@ function GenUiChoiceListRenderer({
         optionLabelsById={optionLabelsById}
       />
       <DecisionGroundingSkipped count={skipped} />
+      {confirmChoice && items.length > 0 && (
+        <div className="flex min-w-0 flex-wrap items-center gap-2 pt-1">
+          <Button
+            type="button"
+            variant="action"
+            size="sm"
+            data-slot="genui-choice-confirm"
+            disabled={controlsLocked || !selectedItem || !selectedLabel}
+            onClick={() => {
+              if (controlsLocked || !selectedItem || !selectedLabel) return;
+              onConfirmChoice?.({
+                blockId: resolvedBlockId,
+                choiceId: selectedItem.id,
+                label: selectedLabel,
+              });
+              if (onA2UiAction) {
+                onA2UiAction(
+                  buildA2UiActionEvent({
+                    name: block.actionName ?? "genui.select_choice",
+                    surfaceId: resolvedBlockId ?? "default",
+                    sourceComponentId: selectedItem.id,
+                    context: { choiceId: selectedItem.id, dataModel },
+                  }),
+                );
+              }
+            }}
+          >
+            {confirmLabel}
+          </Button>
+          {pending && (
+            <span className="t-3xs text-fg3">{locale === "en" ? "Sending…" : "전송 중…"}</span>
+          )}
+          {submitted && (
+            <span className="t-3xs text-fg3">{locale === "en" ? "Sent" : "전송됨"}</span>
+          )}
+          {submitError && !pending && !submitted && (
+            <span role="alert" className="t-3xs text-status-failed">
+              {locale === "en"
+                ? "Failed to send. Please select again."
+                : "전송하지 못했습니다. 다시 선택해 주세요."}
+            </span>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -1122,11 +1231,13 @@ function GenUiPreviewCardRenderer({ block }: { block: GenUiPreviewCardBlock }) {
 function GenUiToggleGroupRenderer({
   block,
   locale,
+  readOnly = false,
   onToggle,
   onA2UiAction,
 }: {
   block: GenUiToggleGroupBlock;
   locale: "ko" | "en";
+  readOnly?: boolean;
   onToggle?: (toggleId: string, enabled: boolean, blockId?: string) => void;
   onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
 }) {
@@ -1163,10 +1274,12 @@ function GenUiToggleGroupRenderer({
             <button
               type="button"
               role="switch"
+              disabled={readOnly}
               aria-checked={checked}
               aria-label={item.label}
               className="genui-switch"
               onClick={() => {
+                if (readOnly) return;
                 const next = !checked;
                 setStates((prev) => ({ ...prev, [item.id]: next }));
                 const nextModel = item.bindingPath
@@ -1199,8 +1312,19 @@ export interface GenUiSurfaceProps
   block: GenUiBlock;
   hue?: string;
   locale?: "ko" | "en";
+  readOnly?: boolean;
+  confirmChoice?: boolean;
+  pending?: boolean;
+  submitted?: boolean;
+  submitError?: boolean;
+  submitNote?: string;
   onSubmitReview?: (submission: { blockId?: string; values: Record<string, string> }) => void;
   onSelectChoice?: (choiceId: string, blockId?: string) => void;
+  onConfirmChoice?: (selection: {
+    readonly blockId?: string;
+    readonly choiceId: string;
+    readonly label: string;
+  }) => void;
   onToggle?: (toggleId: string, enabled: boolean, blockId?: string) => void;
   onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
 }
@@ -1210,8 +1334,15 @@ export function GenUiSurface({
   block,
   hue,
   locale = "ko",
+  readOnly = false,
+  confirmChoice = false,
+  pending = false,
+  submitted = false,
+  submitError = false,
+  submitNote,
   onSubmitReview,
   onSelectChoice,
+  onConfirmChoice,
   onToggle,
   onA2UiAction,
   ...props
@@ -1229,6 +1360,7 @@ export function GenUiSurface({
         locale={locale}
         data-genui-kind={unknownBlock.kind}
         data-genui-fallback="true"
+        data-readonly={readOnly ? "true" : undefined}
         {...props}
       >
         <BotProse heading={heading} text={buildFallbackText(unknownBlock, locale)} />
@@ -1245,12 +1377,18 @@ export function GenUiSurface({
       live={live}
       locale={locale}
       data-genui-kind={block.kind}
+      data-readonly={readOnly ? "true" : undefined}
       {...props}
     >
       {block.kind === "form" && (
         <GenUiFormRenderer
           block={block}
           locale={locale}
+          readOnly={readOnly}
+          pending={pending}
+          submitted={submitted}
+          submitError={submitError}
+          submitNote={submitNote}
           onSubmitReview={onSubmitReview}
           onA2UiAction={onA2UiAction}
         />
@@ -1258,7 +1396,14 @@ export function GenUiSurface({
       {block.kind === "choice_list" && (
         <GenUiChoiceListRenderer
           block={block}
+          locale={locale}
+          readOnly={readOnly}
+          confirmChoice={confirmChoice}
+          pending={pending}
+          submitted={submitted}
+          submitError={submitError}
           onSelectChoice={onSelectChoice}
+          onConfirmChoice={onConfirmChoice}
           onA2UiAction={onA2UiAction}
         />
       )}
@@ -1271,6 +1416,7 @@ export function GenUiSurface({
         <GenUiToggleGroupRenderer
           block={block}
           locale={locale}
+          readOnly={readOnly}
           onToggle={onToggle}
           onA2UiAction={onA2UiAction}
         />

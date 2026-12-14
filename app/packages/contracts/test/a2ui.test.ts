@@ -689,4 +689,142 @@ describe("A2UI v1.0 official expressions parity, @checks, and fail-closed securi
       }
     }
   });
+
+  it("classifies Express ChoicePicker(options) and Card(Text) surfaces while rejecting approval mimicry", () => {
+    const expressChoice = validateAndClassifyA2UiSurface({
+      version: "1.0",
+      surfaceId: "express-0",
+      catalogId: "agentflow.a2ui.v1",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["t0", "cp0", "btn0"] },
+        { id: "t0", component: "Text", text: "배포 방식" },
+        {
+          id: "cp0",
+          component: "ChoicePicker",
+          options: [
+            { id: "a", label: "안 A", subtitle: "점진적" },
+            { id: "b", label: "안 B" },
+          ],
+          value: { "@path": "/selected" },
+        },
+        {
+          id: "btn0",
+          component: "Button",
+          child: "btn0_t",
+          action: { event: { name: "choice.submit" } },
+        },
+        { id: "btn0_t", component: "Text", text: "계속" },
+      ],
+      dataModel: { selected: "a" },
+    });
+    expect(expressChoice.ok).toBe(true);
+    if (expressChoice.ok) {
+      expect(expressChoice.block.kind).toBe("choice_list");
+      expect(expressChoice.block.title).toBe("배포 방식");
+      expect(expressChoice.block.options).toEqual([
+        { id: "a", title: "안 A", subtitle: "점진적", selected: true, bindingPath: "/selected" },
+        { id: "b", title: "안 B", subtitle: "", selected: false, bindingPath: "/selected" },
+      ]);
+    }
+
+    const spoofChoice = validateAndClassifyA2UiSurface({
+      version: "1.0",
+      surfaceId: "express-spoof",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["cp0", "btn0"] },
+        { id: "cp0", component: "ChoicePicker", options: [{ id: "a", label: "안 A" }] },
+        { id: "btn0", component: "Button", label: "승인", action: { event: { name: "next" } } },
+      ],
+      dataModel: {},
+    });
+    expect(spoofChoice.ok).toBe(false);
+    if (!spoofChoice.ok) expect(spoofChoice.code).toBe("authority_mimicry");
+
+    const expressSummary = validateAndClassifyA2UiSurface({
+      version: "1.0",
+      surfaceId: "express-1",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "t0" },
+        { id: "t0", component: "Text", text: "요약 카드" },
+      ],
+      dataModel: {},
+    });
+    expect(expressSummary.ok).toBe(true);
+    if (expressSummary.ok) {
+      expect(expressSummary.block.kind).toBe("preview_card");
+      expect(expressSummary.block.title).toBe("요약 카드");
+    }
+  });
+
+  it("returns explicit authority_mimicry for CheckBox toggle groups with approval-mimicking buttons", () => {
+    const validToggle = validateAndClassifyA2UiSurface({
+      version: "1.0",
+      surfaceId: "express-toggle-ok",
+      catalogId: "agentflow.a2ui.v1",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["t0", "cb0", "btn0"] },
+        { id: "t0", component: "Text", text: "체크리스트" },
+        { id: "cb0", component: "CheckBox", label: "초안 검토", value: { "@path": "/done" } },
+        {
+          id: "btn0",
+          component: "Button",
+          child: "btn0_t",
+          action: { event: { name: "checklist.next" } },
+        },
+        { id: "btn0_t", component: "Text", text: "계속" },
+      ],
+      dataModel: { done: true },
+    });
+    expect(validToggle.ok).toBe(true);
+    if (validToggle.ok) {
+      expect(validToggle.block.kind).toBe("toggle_group");
+      expect(validToggle.block.toggles).toEqual([
+        { id: "cb0", label: "초안 검토", schedule: "", enabled: true, bindingPath: "/done" },
+      ]);
+    }
+
+    const spoofLabel = validateAndClassifyA2UiSurface({
+      version: "1.0",
+      surfaceId: "express-toggle-spoof-label",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["t0", "cb0", "btn0"] },
+        { id: "t0", component: "Text", text: "체크리스트" },
+        { id: "cb0", component: "CheckBox", label: "항목", value: { "@path": "/done" } },
+        { id: "btn0", component: "Button", child: "btn0_t", action: { event: { name: "next" } } },
+        { id: "btn0_t", component: "Text", text: "승인" },
+      ],
+      dataModel: { done: false },
+    });
+    expect(spoofLabel.ok).toBe(false);
+    if (!spoofLabel.ok) expect(spoofLabel.code).toBe("authority_mimicry");
+
+    const spoofAction = validateAndClassifyA2UiSurface({
+      version: "1.0",
+      surfaceId: "express-toggle-spoof-action",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["btn0", "cb0"] },
+        {
+          id: "btn0",
+          component: "Button",
+          label: "계속",
+          action: { event: { name: "approve" } },
+        },
+        { id: "cb0", component: "CheckBox", label: "항목", value: { "@path": "/done" } },
+      ],
+      dataModel: { done: false },
+    });
+    expect(spoofAction.ok).toBe(false);
+    if (!spoofAction.ok) expect(spoofAction.code).toBe("authority_mimicry");
+  });
 });

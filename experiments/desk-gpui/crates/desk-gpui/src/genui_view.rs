@@ -1433,6 +1433,24 @@ pub fn resolve_inline_a2ui_block<'a>(
     }
 }
 
+pub fn resolve_host_inline_a2ui_block<'a>(
+    core_blocks: &'a [CoreInlineBlock],
+    fence_index: usize,
+) -> Option<ResolvedInlineA2UiBlock<'a>> {
+    let entry = core_blocks
+        .iter()
+        .find(|entry| entry.fence_index() == fence_index)?;
+    let block = entry.block.as_ref()?;
+    if matches!(block.kind, GenUiKind::Unsupported(_)) {
+        return None;
+    }
+    Some(ResolvedInlineA2UiBlock {
+        block: Cow::Borrowed(block),
+        choice_surface: entry.choice_surface.as_ref(),
+        provenance: BlockProvenance::HostStored,
+    })
+}
+
 pub fn parse_inline_a2ui_block(block_id: &str, raw_json: &str) -> Option<GenUiBlock> {
     let trimmed = raw_json.trim();
     if trimmed.is_empty() {
