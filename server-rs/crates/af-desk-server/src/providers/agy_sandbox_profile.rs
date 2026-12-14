@@ -848,6 +848,20 @@ fn build_seatbelt_profile_with_leader(
         }
         out.push_str(")\n");
     }
+    #[cfg(target_os = "macos")]
+    if let Ok(root) = crate::skill_mcp::sandbox_catalog_root()
+        && denied_paths.contains(&root)
+        && allowed_paths.iter().any(|p| is_sandbox_catalog(p, &root))
+    {
+        let raw = root
+            .to_str()
+            .ok_or_else(|| AgyPmSandboxError::InvalidPath {
+                field: "skill_catalog",
+                detail: "invalid temp path".to_string(),
+            })?;
+        let escaped = escape_seatbelt_string(raw, "skill_catalog")?;
+        out.push_str(&format!("(allow file-read-data (literal \"{escaped}\"))\n"));
+    }
     if !metadata_ancestors.is_empty() {
         out.push_str("(allow file-read-metadata\n");
         for ancestor in &metadata_ancestors {
@@ -983,6 +997,16 @@ fn legacy_desk_prefix() -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
     Some(prefix.to_ascii_lowercase())
+}
+
+#[cfg(target_os = "macos")]
+fn is_sandbox_catalog(dir: &Path, root: &Path) -> bool {
+    dir.parent() == Some(root)
+        && dir
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|s| s.strip_prefix("af-skill-mcp-"))
+            .is_some_and(|s| Uuid::parse_str(s).is_ok_and(|id| id.to_string() == s))
 }
 
 fn extract_skill_mcp_session_dirs(
@@ -1247,6 +1271,17 @@ pub fn collect_default_read_policy_for(
     ];
     let abs_cwd = absolute_path(cwd);
     let mut denied_read_paths = Vec::new();
+    #[cfg(target_os = "macos")]
+    let catalog_root =
+        crate::skill_mcp::sandbox_catalog_root().map_err(|e| AgyPmSandboxError::InvalidPath {
+            field: "skill_catalog",
+            detail: e.to_string(),
+        })?;
+    #[cfg(target_os = "macos")]
+    push_unique_path(
+        &mut denied_read_paths,
+        validate_denied_read_path(&catalog_root, true)?,
+    );
     let mut resolved_desk_dirs: Vec<PathBuf> = Vec::new();
     let mut home_dirs: Vec<PathBuf> = Vec::new();
 
@@ -1362,6 +1397,17 @@ pub fn collect_default_read_policy_for(
             &inputs.skill_mcp_args,
             inputs.skill_mcp_config_path.as_deref(),
         ) {
+            #[cfg(target_os = "macos")]
+            if let Some(resolved) = resolve_default_allowed_read_subpath(&candidate)
+                && is_sandbox_catalog(&resolved, &catalog_root)
+            {
+                push_checked_allowed_subpath(
+                    &mut allowed_read_subpaths,
+                    &resolved,
+                    &denied_read_paths,
+                );
+                continue;
+            }
             if let Some(resolved) = resolve_default_allowed_read_subpath(&candidate)
                 && resolved_desk_dirs.iter().any(|desk_dir| {
                     is_direct_child_with_prefix_ci(
