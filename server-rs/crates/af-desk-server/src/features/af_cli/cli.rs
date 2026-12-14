@@ -4513,7 +4513,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let owner = "desktop:owner";
+        let owner = "desktop_owner:test";
         let mode = crate::config::HostMode::Normal;
         let run_action = |action: &str, body: &serde_json::Value, tok: &str| {
             let (_, payload) =
@@ -4664,7 +4664,7 @@ mod tests {
             let (_, payload) =
                 crate::features::af_cli::incidents::execute_incident_action_with_token(
                     &dir,
-                    "desktop:owner",
+                    "desktop_owner:test",
                     crate::config::HostMode::Normal,
                     "report",
                     &json!({
