@@ -205,14 +205,20 @@ fun BriefingScreen(
     var showStarterProjectPicker by rememberSaveable { mutableStateOf(false) }
     var starterPickerOpener by remember { mutableStateOf<FocusRequester?>(null) }
     var restoreStarterPickerFocus by remember { mutableStateOf(false) }
+    var focusComposerAfterPicker by remember { mutableStateOf(false) }
     var pendingStarterConflict by remember { mutableStateOf<Pair<HomeStarterItem, FocusRequester>?>(null) }
     var restoreConflictFocusTarget by remember { mutableStateOf<FocusRequester?>(null) }
     val composerFocus = remember { FocusRequester() }
 
     LaunchedEffect(showStarterProjectPicker) {
-        if (!showStarterProjectPicker && restoreStarterPickerFocus) {
-            starterPickerOpener?.requestFocus()
-            restoreStarterPickerFocus = false
+        if (!showStarterProjectPicker) {
+            if (focusComposerAfterPicker) {
+                composerFocus.requestFocus()
+                focusComposerAfterPicker = false
+            } else if (restoreStarterPickerFocus) {
+                starterPickerOpener?.requestFocus()
+                restoreStarterPickerFocus = false
+            }
         }
     }
 
@@ -443,7 +449,7 @@ fun BriefingScreen(
                     showStarterProjectPicker = false
                     if (!state.isSending) {
                         onSelectProjectTarget(id)
-                        composerFocus.requestFocus()
+                        focusComposerAfterPicker = true
                     }
                 },
                 onDismiss = { showStarterProjectPicker = false },

@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -25,6 +26,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.unit.Density
@@ -278,7 +280,8 @@ class HomeProjectStarterDPhaseATest {
         composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("project-target-query").assertIsDisplayed().performTextReplacement("payment")
-        composeRule.onNodeWithText("payment-api").assertIsDisplayed().performClick()
+        composeRule.onNodeWithText("검색 결과 1개").assertIsDisplayed()
+        composeRule.onNodeWithText("payment-api").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitForIdle()
 
         assertEquals(0, sendCount)
