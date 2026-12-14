@@ -462,11 +462,15 @@ export function isSessionDirectlyFailed(
   );
 }
 
-export function hasLatestTurnFailed(turns: readonly Turn[]): boolean {
-  if (turns.length === 0) return false;
-  let latest = turns[0];
-  for (let i = 1; i < turns.length; i += 1) {
-    const candidate = turns[i];
+export function hasLatestTurnFailed(turns: readonly Turn[], rootThreadId?: string | null): boolean {
+  const scoped =
+    rootThreadId && rootThreadId.length > 0
+      ? turns.filter((turn) => turn.threadId === rootThreadId)
+      : turns;
+  if (scoped.length === 0) return false;
+  let latest = scoped[0];
+  for (let i = 1; i < scoped.length; i += 1) {
+    const candidate = scoped[i];
     if (!candidate || !latest) continue;
     const latestRow = latest.rowId ?? -1;
     const candidateRow = candidate.rowId ?? -1;

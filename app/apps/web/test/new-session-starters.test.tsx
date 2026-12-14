@@ -1061,29 +1061,61 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     });
 
     const baseGetSessionSnapshot = client.getSessionSnapshot.bind(client);
-    vi.spyOn(client, "getSessionSnapshot").mockImplementation(async (sessionId, query) => {
-      if (sessionId === idleAfterFailedTurn.id) {
-        return {
-          session: idleAfterFailedTurn,
-          threads: [],
-          turns: [
-            {
-              id: "turn-fail-1",
-              threadId: "thread-1",
-              sessionId: idleAfterFailedTurn.id,
-              status: "failed",
-              startedAt: "2026-12-14T15:59:00.000Z",
-              completedAt: "2026-12-14T16:00:00.000Z",
-              error: { code: "provider_error", message: "simulated fail" },
-            },
-          ],
-          items: [],
-          earlierTurns: 0,
-          seq: 1,
-        };
-      }
-      return baseGetSessionSnapshot(sessionId, query);
-    });
+    const snapshotSpy = vi
+      .spyOn(client, "getSessionSnapshot")
+      .mockImplementation(async (sessionId, query) => {
+        if (sessionId === idleAfterFailedTurn.id) {
+          return {
+            session: { ...idleAfterFailedTurn, rootThreadId: "thread-1" },
+            threads: [
+              {
+                id: "thread-1",
+                sessionId: idleAfterFailedTurn.id,
+                parentThreadId: null,
+                parentItemId: null,
+                title: null,
+                agentType: null,
+                createdAt: "2026-12-14T15:58:00.000Z",
+              },
+              {
+                id: "thread-sub-1",
+                sessionId: idleAfterFailedTurn.id,
+                parentThreadId: "thread-1",
+                parentItemId: "item-sub-1",
+                title: null,
+                agentType: "subagent",
+                createdAt: "2026-12-14T15:59:30.000Z",
+              },
+            ],
+            turns: [
+              {
+                id: "turn-fail-1",
+                threadId: "thread-1",
+                sessionId: idleAfterFailedTurn.id,
+                status: "failed",
+                startedAt: "2026-12-14T15:59:00.000Z",
+                completedAt: "2026-12-14T16:00:00.000Z",
+                error: { code: "provider_error", message: "simulated fail" },
+                rowId: 1,
+              },
+              {
+                id: "turn-subagent-ok",
+                threadId: "thread-sub-1",
+                sessionId: idleAfterFailedTurn.id,
+                status: "completed",
+                startedAt: "2026-12-14T16:00:01.000Z",
+                completedAt: "2026-12-14T16:00:02.000Z",
+                error: null,
+                rowId: 2,
+              },
+            ],
+            items: [],
+            earlierTurns: 0,
+            seq: 1,
+          };
+        }
+        return baseGetSessionSnapshot(sessionId, query);
+      });
 
     expect(
       hasLatestTurnFailed([
@@ -1110,10 +1142,70 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
       ]),
     ).toBe(false);
 
+    expect(
+      hasLatestTurnFailed(
+        [
+          {
+            id: "root-fail",
+            threadId: "th-root",
+            sessionId: "s1",
+            status: "failed",
+            startedAt: "2026-12-14T15:00:00.000Z",
+            completedAt: "2026-12-14T15:01:00.000Z",
+            error: null,
+            rowId: 1,
+          },
+          {
+            id: "subagent-ok",
+            threadId: "th-sub-1",
+            sessionId: "s1",
+            status: "completed",
+            startedAt: "2026-12-14T15:02:00.000Z",
+            completedAt: "2026-12-14T15:03:00.000Z",
+            error: null,
+            rowId: 2,
+          },
+        ],
+        "th-root",
+      ),
+    ).toBe(true);
+
+    expect(
+      hasLatestTurnFailed(
+        [
+          {
+            id: "root-ok",
+            threadId: "th-root",
+            sessionId: "s1",
+            status: "completed",
+            startedAt: "2026-12-14T15:00:00.000Z",
+            completedAt: "2026-12-14T15:01:00.000Z",
+            error: null,
+            rowId: 1,
+          },
+          {
+            id: "subagent-fail",
+            threadId: "th-sub-1",
+            sessionId: "s1",
+            status: "failed",
+            startedAt: "2026-12-14T15:02:00.000Z",
+            completedAt: "2026-12-14T15:03:00.000Z",
+            error: null,
+            rowId: 2,
+          },
+        ],
+        "th-root",
+      ),
+    ).toBe(false);
+
     renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
     const link = await screen.findByTestId("starter-last-failure-link");
     expect(link.getAttribute("data-session-id")).toBe("sess-local-idle-failed-turn");
     expect(link.textContent).toContain("실서버 턴 실패 세션");
+    expect(snapshotSpy).toHaveBeenCalledWith("sess-local-idle-failed-turn", {
+      turns: 1,
+      countEarlier: false,
+    });
     expect(startSession).not.toHaveBeenCalled();
   });
 

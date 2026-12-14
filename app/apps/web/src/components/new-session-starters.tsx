@@ -142,6 +142,8 @@ export function NewSessionStarters({
   const disconnected = useConnectionStore((s) => s.disconnected);
   const hostHeld = useConnectionStore((s) => s.hostMode !== "normal");
   const authLocked = useConnectionStore((s) => draftsLocked(s) || s.auth !== "ok");
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId ?? "");
+  const accountScope = useConnectionStore((s) => s.accountScope ?? "");
   const sessions = useSnapshotData((s) => s.sessions, []);
   const inbox = useSnapshotData((s) => s.inbox, []);
   const browserOnline = useBrowserOnline();
@@ -656,19 +658,26 @@ export function NewSessionStarters({
       latestAgentSession?.id ?? "",
       latestAgentSession?.updatedAt ?? "",
       draftEpoch,
+      hostInstanceId,
+      accountScope,
     ],
-    queryFn: () => client.getSessionSnapshot(latestAgentSession?.id ?? "", { turns: 1 }),
+    queryFn: () =>
+      client.getSessionSnapshot(latestAgentSession?.id ?? "", { turns: 1, countEarlier: false }),
     enabled: shouldProbeLatestTurn,
     staleTime: 30_000,
     retry: false,
   });
+  const latestRootThreadId =
+    latestTurnQuery.data?.session.rootThreadId ??
+    latestTurnQuery.data?.threads.find((thread) => thread.parentThreadId === null)?.id ??
+    null;
   const probedTurnFailed =
     shouldProbeLatestTurn &&
     latestTurnQuery.data !== undefined &&
     latestTurnQuery.data.session.id === latestAgentSession.id &&
     latestTurnQuery.data.session.projectId === project.id &&
     latestTurnQuery.data.session.updatedAt === latestAgentSession.updatedAt &&
-    hasLatestTurnFailed(latestTurnQuery.data.turns);
+    hasLatestTurnFailed(latestTurnQuery.data.turns, latestRootThreadId);
   const lastFailure =
     latestAgentSession && (directlyFailed || probedTurnFailed) ? latestAgentSession : null;
 
@@ -705,7 +714,7 @@ export function NewSessionStarters({
                 {lastFailure.title || lastFailure.purpose}
               </span>
             </span>
-            <span className="inline-flex shrink-0 items-center gap-[var(--s1u)] text-[length:var(--t-xs)] font-medium text-[var(--fg2)]">
+            <span className="inline-flex shrink-0 items-center gap-[var(--s1u)] text-[length:var(--t-2xs)] leading-[var(--lh-2xs)] font-medium text-[var(--fg2)]">
               <span>{copy.previousFailureAction}</span>
               <ArrowUpRight
                 className="size-[var(--sz-icon-sm)] shrink-0 text-[var(--fg3)]"
