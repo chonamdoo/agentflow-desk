@@ -408,6 +408,95 @@ async function expectNoHorizontalOverflow(page: Page, label: string) {
   expect(overflow, `${label} horizontal overflow`).toBeLessThanOrEqual(0);
 }
 
+async function closeDialogCleanly(page: Page, dialogTestId: string) {
+  const dialog = page.getByTestId(dialogTestId);
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+}
+
+async function expectWorkPaneInert(page: Page, expectedInert: boolean) {
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const scroll = document.querySelector('[data-testid="project-work-scroll"]');
+        const tabs = document.querySelector('[data-testid="project-work-section-tabs"]');
+        const scrollInert = scroll?.closest("[inert]") ?? null;
+        const tabsInert = tabs?.closest("[inert]") ?? null;
+        const scrollAriaHidden = scroll?.closest('[aria-hidden="true"]') ?? null;
+        const tabsAriaHidden = tabs?.closest('[aria-hidden="true"]') ?? null;
+        return {
+          hasElements: Boolean(scroll && tabs),
+          scrollCovered: Boolean(scrollInert && scrollAriaHidden),
+          tabsCovered: Boolean(tabsInert && tabsAriaHidden),
+          sameInertAncestor: Boolean(scrollInert && scrollInert === tabsInert),
+        };
+      }),
+    )
+    .toEqual({
+      hasElements: true,
+      scrollCovered: expectedInert,
+      tabsCovered: expectedInert,
+      sameInertAncestor: expectedInert,
+    });
+}
+
+type DrawerCloseMethod = "topbar" | "panel-x" | "Escape";
+
+async function closeWorkDrawer(page: Page, method: DrawerCloseMethod, narrow: boolean) {
+  if (method === "topbar") {
+    const btnTestId = narrow ? "project-work-drawer-topbar-close" : "project-work-drawer-toggle";
+    await page.getByTestId(btnTestId).click();
+    return;
+  }
+  if (method === "panel-x") {
+    await page.getByTestId("af-run-panel-close").click();
+    return;
+  }
+  await page.keyboard.press("Escape");
+}
+
+async function verifyTaskDetailReopenAcrossCloseMethods(
+  page: Page,
+  triggerTestId: string,
+  opts: { narrow: boolean; expectedRunId: string; expectedTitle: string },
+) {
+  const trigger = page.getByTestId(triggerTestId);
+  const drawer = page.getByTestId("project-work-drawer");
+  const closeMethods: DrawerCloseMethod[] = ["topbar", "panel-x", "Escape"];
+
+  await expect(trigger).toBeVisible();
+  await trigger.click();
+  await expect(drawer).toBeVisible();
+  await expect(drawer).toHaveAttribute("data-selected-run", opts.expectedRunId);
+  await expect(page.getByTestId("af-run-panel")).toContainText(`Run ${opts.expectedRunId}`);
+  await expect(page.getByTestId("af-run-panel-title")).toHaveText(opts.expectedTitle);
+
+  for (const method of closeMethods) {
+    if (opts.narrow) {
+      await expectWorkPaneInert(page, true);
+    }
+    await closeWorkDrawer(page, method, opts.narrow);
+    await expect(drawer).toHaveCount(0);
+    if (opts.narrow) {
+      await expectWorkPaneInert(page, false);
+    }
+    await expect(trigger).toBeFocused();
+
+    await trigger.click();
+    await expect(drawer).toBeVisible();
+    await expect(drawer).toHaveAttribute("data-selected-run", opts.expectedRunId);
+    await expect(page.getByTestId("af-run-panel")).toContainText(`Run ${opts.expectedRunId}`);
+  }
+
+  await closeWorkDrawer(page, "Escape", opts.narrow);
+  await expect(drawer).toHaveCount(0);
+  if (opts.narrow) {
+    await expectWorkPaneInert(page, false);
+  }
+  await expect(trigger).toBeFocused();
+}
+
 test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => {
   test.beforeAll(async ({ browser }) => {
     test.setTimeout(120_000);
@@ -494,42 +583,25 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     seedAfBoard();
     await openWorkPage(page, projectA.id);
 
-    const title047 = page.getByTestId("af-card-title-card:047");
-    const runBtn047 = page.getByTestId("af-card-select-run-047");
     const drawer = page.getByTestId("project-work-drawer");
+    await expect(page.getByTestId("project-work-section-tabs")).toBeVisible();
+    await expect(page.getByTestId("work-section-tab-tasks")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(page.getByTestId("af-card-list")).toBeVisible();
+    await expect(page.getByTestId("project-github")).toHaveCount(0);
 
-    await expect(title047).toBeVisible();
-    await title047.click();
-    await expect(drawer).toBeVisible();
-    await expect(drawer).toHaveAttribute("data-selected-run", "047");
-    await expect(page.getByTestId("af-run-panel")).toContainText("Run 047");
-    await expect(page.getByTestId("af-run-panel-title")).toHaveText("로그인 화면 검토");
-
-    await page.getByTestId("project-work-drawer-toggle").click();
-    await expect(drawer).toHaveCount(0);
-    await expect(title047).toBeFocused();
-
-    await runBtn047.click();
-    await expect(drawer).toBeVisible();
-    await expect(drawer).toHaveAttribute("data-selected-run", "047");
-
-    await page.getByTestId("af-run-panel-close").click();
-    await expect(drawer).toHaveCount(0);
-    await expect(runBtn047).toBeFocused();
-
-    await title047.click();
-    await expect(drawer).toBeVisible();
-    await expect(drawer).toHaveAttribute("data-selected-run", "047");
-
-    await page.keyboard.press("Escape");
-    await expect(drawer).toHaveCount(0);
-    await expect(title047).toBeFocused();
-
-    await title047.click();
-    await expect(drawer).toBeVisible();
-    await expect(drawer).toHaveAttribute("data-selected-run", "047");
-    await page.keyboard.press("Escape");
-    await expect(drawer).toHaveCount(0);
+    await verifyTaskDetailReopenAcrossCloseMethods(page, "af-card-title-card:047", {
+      narrow: false,
+      expectedRunId: "047",
+      expectedTitle: "로그인 화면 검토",
+    });
+    await verifyTaskDetailReopenAcrossCloseMethods(page, "af-card-select-run-047", {
+      narrow: false,
+      expectedRunId: "047",
+      expectedTitle: "로그인 화면 검토",
+    });
 
     const noRunCard = page.getByTestId("af-card-card:norun");
     const noRunTitle = page.getByTestId("af-card-title-card:norun");
@@ -543,8 +615,7 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await cancelledCard.getByTestId("af-action-restart").click();
     await expect(page.getByTestId("af-start-dialog")).toBeVisible();
     await expect(drawer).toHaveCount(0);
-    await page.keyboard.press("Escape");
-    await expect(page.getByTestId("af-start-dialog")).toHaveCount(0);
+    await closeDialogCleanly(page, "af-start-dialog");
     await expect(drawer).toHaveCount(0);
   });
 
@@ -608,7 +679,7 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await expect(page.getByTestId("af-task-count")).toHaveText("121");
   });
 
-  test("G1 & G4: Issues vs PRs split counts, #2001 search with 0 PRs ahead, #4001 PR search, 50-per-page pagination, and honest synced-scope notice", async ({
+  test("G1 & G4: Issues vs PRs split counts, label/assignee filters, PR title/author search, #2001/#4001 search, 50-per-page pagination, and honest synced-scope notice", async ({
     page,
   }) => {
     seedAfBoard();
@@ -619,12 +690,20 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
       "aria-selected",
       "true",
     );
+    await expect(page.getByTestId("work-section-count-tasks")).toHaveText("121");
     await expect(page.getByTestId("github-tab-issues-count")).toHaveText("100");
     await expect(page.getByTestId("github-tab-prs-count")).toHaveText("100");
+    await expect(page.getByTestId("af-card-list")).toBeVisible();
+    await expect(page.getByTestId("project-github")).toHaveCount(0);
 
     await page.getByTestId("github-tab-issues").click();
     const githubRoot = page.getByTestId("project-github");
     await expect(githubRoot).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("af-card-list")).toHaveCount(0);
+    await expect(page.getByTestId("work-section-tab-tasks")).toHaveAttribute(
+      "aria-selected",
+      "false",
+    );
     await expect(page.getByTestId("github-tab-issues")).toHaveAttribute("aria-selected", "true");
     await expect(page.getByTestId("github-tab-prs")).toHaveAttribute("aria-selected", "false");
 
@@ -646,6 +725,37 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await page.getByTestId("github-page-prev").click();
     await expect(page.getByTestId("github-page-range")).toHaveText("1–50 / 100");
 
+    const labelFilter = page.getByTestId("github-issue-label-filter");
+    await labelFilter.selectOption("bug");
+    await expect(page.getByTestId("github-issue-row")).toHaveCount(50);
+    await expect(scopeNotice).toContainText("50 matches in 100 synced issues");
+    await expect(page.getByTestId("github-issue-row").first()).toHaveAttribute(
+      "data-item-id",
+      "2100",
+    );
+
+    await page.getByTestId("issue-assignee-btn-2100").click();
+    const assigneeMenu = page.getByTestId("issue-assignee-menu-2100");
+    await expect(assigneeMenu).toBeVisible();
+    await assigneeMenu.getByRole("button", { name: "haneul" }).click();
+    await expect(page.getByTestId("github-assignee-chip")).toBeVisible();
+    await expect(page.getByTestId("github-assignee-chip")).toContainText("haneul");
+    await expect(page.getByTestId("github-issue-row")).toHaveCount(17);
+    await expect(scopeNotice).toContainText("17 matches in 100 synced issues");
+    const filteredIssueTexts = await page.getByTestId("github-issue-row").allTextContents();
+    expect(
+      filteredIssueTexts.every((text) => text.includes("haneul") && text.includes("bug")),
+    ).toBe(true);
+
+    await page.getByTestId("github-assignee-chip").click();
+    await expect(page.getByTestId("github-assignee-chip")).toHaveCount(0);
+    await expect(page.getByTestId("github-issue-row")).toHaveCount(50);
+    await expect(scopeNotice).toContainText("50 matches in 100 synced issues");
+
+    await labelFilter.selectOption("");
+    await expect(page.getByTestId("github-page-range")).toHaveText("1–50 / 100");
+    await expect(scopeNotice).toContainText("100 synced issues");
+
     const ghSearch = page.getByTestId("github-search-input");
     await ghSearch.fill("#2001");
     await expect(page.getByTestId("github-issue-row")).toHaveCount(1);
@@ -655,13 +765,14 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await page.getByTestId("issue-detail-open-2001").click();
     await expect(page.getByTestId("issue-detail-dialog")).toBeVisible();
     await expect(page.getByTestId("issue-details")).toHaveAttribute("data-issue-number", "2001");
-    await page.keyboard.press("Escape");
-    await expect(page.getByTestId("issue-detail-dialog")).toHaveCount(0);
+    await closeDialogCleanly(page, "issue-detail-dialog");
     await page.getByTestId("github-search-clear").click();
     await expect(page.getByTestId("github-issue-row")).toHaveCount(50);
 
     await page.getByTestId("github-tab-prs").click();
+    await expect(page.getByTestId("af-card-list")).toHaveCount(0);
     await expect(page.getByTestId("github-tab-prs")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("github-tab-issues")).toHaveAttribute("aria-selected", "false");
     await expect(page.getByTestId("github-pr-row")).toHaveCount(50);
     await expect(page.getByTestId("github-issue-row")).toHaveCount(0);
     await expect(scopeNotice).toHaveAttribute("data-truncated", "possible");
@@ -673,8 +784,29 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await page.getByTestId("github-pr-row").first().click();
     await expect(page.getByTestId("pr-detail-dialog")).toBeVisible();
     await expect(page.getByTestId("pr-details")).toContainText("#4001");
-    await page.keyboard.press("Escape");
-    await expect(page.getByTestId("pr-detail-dialog")).toHaveCount(0);
+    await closeDialogCleanly(page, "pr-detail-dialog");
+
+    await ghSearch.fill("Pull request change #4055");
+    await expect(page.getByTestId("github-pr-row")).toHaveCount(1);
+    await expect(page.getByTestId("github-pr-row").first()).toContainText("#4055");
+    await expect(page.getByTestId("github-pr-row").first()).toContainText(
+      "Pull request change #4055",
+    );
+
+    await ghSearch.fill("yoon");
+    await expect(page.getByTestId("github-pr-row")).toHaveCount(50);
+    await expect(scopeNotice).toContainText("50 matches in 100 synced PRs");
+    const yoonPrTexts = await page.getByTestId("github-pr-row").allTextContents();
+    expect(yoonPrTexts.every((text) => text.includes("yoon"))).toBe(true);
+
+    await ghSearch.fill("jun");
+    await expect(page.getByTestId("github-pr-row")).toHaveCount(50);
+    await expect(scopeNotice).toContainText("50 matches in 100 synced PRs");
+    const junPrTexts = await page.getByTestId("github-pr-row").allTextContents();
+    expect(junPrTexts.every((text) => text.includes("jun"))).toBe(true);
+
+    await page.getByTestId("github-search-clear").click();
+    await expect(page.getByTestId("github-page-range")).toHaveText("1–50 / 100");
 
     await ghSearch.fill("로그인 화면 검토");
     await expect(page.getByTestId("github-pr-row")).toHaveCount(2);
@@ -685,13 +817,95 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("Enter");
     await expect(page.getByTestId("pr-detail-dialog")).toBeVisible();
-    await page.keyboard.press("Escape");
+    await closeDialogCleanly(page, "pr-detail-dialog");
 
     await ghSearch.fill("nonexistent-pr-99999");
     await expect(page.getByTestId("github-empty-state")).toBeVisible();
     await page.getByTestId("github-reset-filters").click();
     await expect(ghSearch).toHaveValue("");
     await expect(page.getByTestId("github-pr-row")).toHaveCount(50);
+
+    await page.getByTestId("work-section-tab-tasks").click();
+    await expect(page.getByTestId("work-section-tab-tasks")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(page.getByTestId("af-card-list")).toBeVisible();
+    await expect(page.getByTestId("project-github")).toHaveCount(0);
+  });
+
+  test("G1: direct ?tab=github entry lands on GitHub list without tasks and opens issue/PR details with zero writes", async ({
+    page,
+  }) => {
+    seedAfBoard();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const origin = new URL(server.url).origin;
+    await page.goto(`${origin}/auth/callback?token=${encodeURIComponent(server.token)}`, {
+      waitUntil: "networkidle",
+    });
+
+    const apiWrites: string[] = [];
+    page.on("request", (req) => {
+      const url = req.url();
+      if (!url.includes("/api/")) return;
+      const method = req.method();
+      if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+        apiWrites.push(`${method} ${url}`);
+      }
+    });
+    const afBeforeCount = readAfCalls().length;
+    const ghBeforeCount = readGhCalls().length;
+
+    await page.goto(`${origin}/projects/${encodeURIComponent(projectA.id)}?tab=github`, {
+      waitUntil: "networkidle",
+    });
+
+    await expect(page.getByTestId("project-work-view")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("project-work-section-tabs")).toBeVisible();
+    await expect(page.getByTestId("github-tab-issues")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("work-section-tab-tasks")).toHaveAttribute(
+      "aria-selected",
+      "false",
+    );
+    await expect(page.getByTestId("project-github")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("af-card-list")).toHaveCount(0);
+    await expect(page.getByTestId("project-work-drawer-toggle")).toHaveCount(0);
+
+    const initialScrollTop = await page
+      .getByTestId("project-work-scroll")
+      .evaluate((el) => el.scrollTop);
+    expect(initialScrollTop).toBe(0);
+
+    const ghSearch = page.getByTestId("github-search-input");
+    await ghSearch.fill("#2001");
+    await expect(page.getByTestId("github-issue-row")).toHaveCount(1);
+    await page.getByTestId("issue-detail-open-2001").click();
+    await expect(page.getByTestId("issue-detail-dialog")).toBeVisible();
+    await expect(page.getByTestId("issue-details")).toHaveAttribute("data-issue-number", "2001");
+    await closeDialogCleanly(page, "issue-detail-dialog");
+
+    await page.getByTestId("github-tab-prs").click();
+    await expect(page.getByTestId("github-tab-prs")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("af-card-list")).toHaveCount(0);
+    await ghSearch.fill("#4001");
+    await expect(page.getByTestId("github-pr-row")).toHaveCount(1);
+    await page.getByTestId("github-pr-row").first().click();
+    await expect(page.getByTestId("pr-detail-dialog")).toBeVisible();
+    await expect(page.getByTestId("pr-details")).toContainText("#4001");
+    await closeDialogCleanly(page, "pr-detail-dialog");
+
+    expect(apiWrites).toEqual([]);
+    const newAfWrites = readAfCalls()
+      .slice(afBeforeCount)
+      .filter((call) => call.kind === "write");
+    expect(newAfWrites).toEqual([]);
+    const newGhWrites = readGhCalls()
+      .slice(ghBeforeCount)
+      .filter((call) => {
+        const pair = call.argv.slice(0, 2).join(" ");
+        return !["api user", "issue list", "issue view", "pr list", "pr view"].includes(pair);
+      });
+    expect(newGhWrites).toEqual([]);
   });
 
   test("G3: per-project and per-tab search, filter, page, and scroll restore across tab and project switches", async ({
@@ -707,12 +921,22 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await taskSearch.fill("작업 항목");
     await taskState.selectOption("WORKING");
 
+    const sectionTabs = page.getByTestId("project-work-section-tabs");
+    const tabsBoxBeforeScroll = await sectionTabs.boundingBox();
     await workScroll.evaluate((el) => {
       el.scrollTop = 320;
       el.dispatchEvent(new Event("scroll"));
     });
+    const tabsBoxAfterScroll = await sectionTabs.boundingBox();
+    expect(tabsBoxBeforeScroll).not.toBeNull();
+    expect(tabsBoxAfterScroll).not.toBeNull();
+    expect(
+      Math.abs((tabsBoxAfterScroll?.y ?? -1) - (tabsBoxBeforeScroll?.y ?? -99)),
+    ).toBeLessThanOrEqual(1);
 
     await page.getByTestId("github-tab-issues").click();
+    await expect(page.getByTestId("project-github")).toBeVisible();
+    await expect(page.getByTestId("af-card-list")).toHaveCount(0);
     const ghSearch = page.getByTestId("github-search-input");
     await ghSearch.fill("Issue work item");
     await page.getByTestId("github-page-2").click();
@@ -732,10 +956,18 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
       .first()
       .click();
     await page.getByTestId("project-tab-work").click();
+    await expect(page.getByTestId("work-section-tab-tasks")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(page.getByTestId("af-card-list")).toBeVisible();
+    await expect(page.getByTestId("project-github")).toHaveCount(0);
     await expect(page.getByTestId("af-task-search-input")).toHaveValue("");
     await expect(page.getByTestId("github-tab-issues-count")).toHaveText("12");
     await page.getByTestId("af-task-search-input").fill("203");
     await page.getByTestId("github-tab-issues").click();
+    await expect(page.getByTestId("project-github")).toBeVisible();
+    await expect(page.getByTestId("af-card-list")).toHaveCount(0);
     await expect(page.getByTestId("github-scope-notice")).toHaveAttribute(
       "data-truncated",
       "false",
@@ -749,19 +981,25 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
       .click();
     await page.getByTestId("project-tab-work").click();
 
+    await expect(page.getByTestId("github-tab-issues")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("project-github")).toBeVisible();
+    await expect(page.getByTestId("af-card-list")).toHaveCount(0);
     await expect(page.getByTestId("github-search-input")).toHaveValue("Issue work item");
     await expect(page.getByTestId("github-page-range")).toHaveText("51–98 / 98");
 
     await page.getByTestId("work-section-tab-tasks").click();
+    await expect(page.getByTestId("af-card-list")).toBeVisible();
+    await expect(page.getByTestId("project-github")).toHaveCount(0);
     await expect(page.getByTestId("af-task-search-input")).toHaveValue("작업 항목");
     await expect(page.getByTestId("af-task-state-filter")).toHaveValue("WORKING");
 
-    const restoredScrollTop = await page
-      .getByTestId("project-work-scroll")
-      .evaluate((el) => el.scrollTop);
-    expect(restoredScrollTop).toBeGreaterThan(0);
+    await expect
+      .poll(async () => page.getByTestId("project-work-scroll").evaluate((el) => el.scrollTop))
+      .toBeGreaterThan(0);
 
     await page.getByTestId("github-tab-prs").click();
+    await expect(page.getByTestId("project-github")).toBeVisible();
+    await expect(page.getByTestId("af-card-list")).toHaveCount(0);
     await expect(page.getByTestId("github-pr-review-filter")).toHaveValue("approved");
     await expect(page.getByTestId("github-search-input")).toHaveValue("Pull request");
   });
@@ -851,6 +1089,8 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
       await expectNoHorizontalOverflow(page, `desktop 1280x800 ${theme}`);
 
       await page.getByTestId("work-section-tab-tasks").click();
+      await expect(page.getByTestId("af-card-list")).toBeVisible();
+      await expect(page.getByTestId("project-github")).toHaveCount(0);
       const runBtnPadRight = await page
         .getByTestId("af-card-select-run-047")
         .evaluate((el) => Number.parseFloat(getComputedStyle(el).paddingRight));
@@ -866,6 +1106,8 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
       expect(Math.abs(stateSelectArrowRight - 12)).toBeLessThanOrEqual(1);
 
       await page.getByTestId("github-tab-issues").click();
+      await expect(page.getByTestId("project-github")).toBeVisible();
+      await expect(page.getByTestId("af-card-list")).toHaveCount(0);
       const issueArrowPadRight = await page
         .locator('[data-testid^="issue-detail-open-"]')
         .first()
@@ -873,12 +1115,15 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
       expect(Math.abs(issueArrowPadRight - 12)).toBeLessThanOrEqual(1);
 
       await page.getByTestId("github-tab-prs").click();
+      await expect(page.getByTestId("project-github")).toBeVisible();
+      await expect(page.getByTestId("af-card-list")).toHaveCount(0);
       const prRowPadRight = await page
         .getByTestId("github-pr-row")
         .first()
         .evaluate((el) => Number.parseFloat(getComputedStyle(el).paddingRight));
       expect(Math.abs(prRowPadRight - 12)).toBeLessThanOrEqual(1);
       await page.getByTestId("work-section-tab-tasks").click();
+      await expect(page.getByTestId("af-card-list")).toBeVisible();
     }
 
     await page.setViewportSize({ width: 390, height: 844 });
@@ -889,12 +1134,28 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
       }, theme);
       await expectNoHorizontalOverflow(page, `mobile 390x844 list ${theme}`);
 
+      await page.getByTestId("github-tab-issues").click();
+      await expect(page.getByTestId("project-github")).toBeVisible();
+      await expect(page.getByTestId("af-card-list")).toHaveCount(0);
+      await expectNoHorizontalOverflow(page, `mobile 390x844 issues ${theme}`);
+
+      await page.getByTestId("github-tab-prs").click();
+      await expect(page.getByTestId("project-github")).toBeVisible();
+      await expectNoHorizontalOverflow(page, `mobile 390x844 prs ${theme}`);
+
+      await page.getByTestId("work-section-tab-tasks").click();
+      await expect(page.getByTestId("af-card-list")).toBeVisible();
+      await expect(page.getByTestId("project-github")).toHaveCount(0);
+
+      const drawerToggleBox = await page.getByTestId("project-work-drawer-toggle").boundingBox();
+      expect(drawerToggleBox?.height ?? 0).toBeGreaterThanOrEqual(43.5);
+
       await page.getByTestId("af-card-title-card:047").click();
       const drawer = page.getByTestId("project-work-drawer");
       await expect(drawer).toBeVisible();
       await expect(drawer).toHaveAttribute("role", "dialog");
       await expect(drawer).toHaveAttribute("aria-modal", "true");
-      await expect(page.getByTestId("project-work-scroll")).toHaveAttribute("inert", "");
+      await expectWorkPaneInert(page, true);
       const drawerBox = await drawer.boundingBox();
       expect(drawerBox?.y ?? 999).toBeLessThanOrEqual(1);
       expect(drawerBox?.height ?? 0).toBeGreaterThanOrEqual(843);
@@ -906,22 +1167,24 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
         .getByTestId("project-work-drawer-topbar-close")
         .boundingBox();
       expect(topbarCloseBox?.height ?? 0).toBeGreaterThanOrEqual(43.5);
-      await page.getByTestId("project-work-drawer-topbar-close").click();
-      await expect(drawer).toHaveCount(0);
-
-      await page.getByTestId("af-card-title-card:047").click();
-      await expect(drawer).toBeVisible();
       const closeBox = await page.getByTestId("af-run-panel-close").boundingBox();
       expect(closeBox?.width ?? 0).toBeGreaterThanOrEqual(43.5);
       expect(closeBox?.height ?? 0).toBeGreaterThanOrEqual(43.5);
 
-      await page.getByTestId("af-run-panel-close").click();
+      await closeWorkDrawer(page, "Escape", true);
       await expect(drawer).toHaveCount(0);
+      await expectWorkPaneInert(page, false);
 
-      await page.getByTestId("af-card-title-card:047").click();
-      await expect(drawer).toBeVisible();
-      await page.keyboard.press("Escape");
-      await expect(drawer).toHaveCount(0);
+      await verifyTaskDetailReopenAcrossCloseMethods(page, "af-card-title-card:047", {
+        narrow: true,
+        expectedRunId: "047",
+        expectedTitle: "로그인 화면 검토",
+      });
+      await verifyTaskDetailReopenAcrossCloseMethods(page, "af-card-select-run-047", {
+        narrow: true,
+        expectedRunId: "047",
+        expectedTitle: "로그인 화면 검토",
+      });
     }
   });
 });
