@@ -3170,6 +3170,8 @@
   --aqua: var(--running);
   --composer-bg: var(--s1);
   --composer-line: var(--line);
+  --r-composer: var(--r-2xl);
+  --composer-shadow: var(--lift-1);
   --mobile-nav-bg: var(--s1);
   --mobile-nav-border: var(--line-2);
   --mobile-nav-fg: var(--fg3);
@@ -3244,6 +3246,155 @@
 
   @media (width < 48rem) and (max-height: 540px) {
     [data-e810-shell="true"] [data-testid="mobile-bottom-nav"] {
+      display: none;
+    }
+  }
+}
+
+@layer components {
+  .message-dock {
+    width: min(100%, 828px);
+    margin-inline: auto;
+    padding: var(--s3u) var(--s6u) max(var(--s6u), env(safe-area-inset-bottom));
+    container: writing / inline-size;
+  }
+
+  .message-box {
+    --box-inset: var(--s4u);
+    --box-stroke: var(--border-hairline);
+    --control-gap: var(--s2_5u);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--control-gap);
+    min-width: 0;
+    padding: calc(var(--box-inset) - var(--box-stroke)) var(--box-inset) var(--box-inset);
+    border: var(--box-stroke) solid var(--composer-line);
+    border-radius: var(--r-composer);
+    background: var(--composer-bg);
+    box-shadow: var(--composer-shadow);
+  }
+
+  .message-footer {
+    margin: 0 calc(-1 * var(--box-inset)) calc(-1 * var(--box-inset));
+    border-end-start-radius: calc(var(--r-composer) - var(--box-stroke));
+    border-end-end-radius: calc(var(--r-composer) - var(--box-stroke));
+  }
+
+  .message-box:focus-within {
+    border-color: var(--ring);
+  }
+
+  .message-box:has(.message-body:focus-visible) {
+    outline: var(--border-thick) solid var(--ring);
+    outline-offset: var(--border-hairline);
+  }
+
+  .message-body {
+    field-sizing: content;
+    width: 100%;
+    min-width: 0;
+    min-height: calc(var(--s8u) + var(--s7u) - var(--s1u));
+    max-height: min(244px, 32dvh);
+    padding: var(--s0_5u) var(--s2u);
+    font-size: 16px;
+    line-height: var(--s6u);
+    resize: none;
+    overflow-y: auto;
+    background: transparent;
+    border: 0;
+  }
+
+  .message-body:focus-visible {
+    outline: none;
+  }
+
+  .message-body::placeholder {
+    color: var(--fg3);
+  }
+
+  .message-tools,
+  .message-send {
+    display: flex;
+    align-items: center;
+    gap: var(--s1u);
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .message-send {
+    margin-left: auto;
+    gap: var(--control-gap);
+  }
+}
+
+@layer utilities {
+  .message-tools button[data-size] {
+    min-width: var(--sz-control-lg);
+    min-height: var(--sz-control-lg);
+    height: auto;
+    padding: 0 var(--s2u);
+    gap: var(--s1_5u);
+    font-size: var(--t-ui);
+    font-weight: 480;
+  }
+
+  .message-tools button[data-size]:not(.rounded-full) {
+    border-radius: var(--r-lg);
+  }
+
+  .message-tools button[data-composer-picker] {
+    border-width: 0;
+  }
+
+  .message-tools button[data-composer-picker="model"] {
+    max-width: min(206px, 100%);
+    gap: calc(var(--s2u) - var(--box-stroke));
+    padding-inline: var(--control-gap);
+  }
+
+  .message-tools button[data-composer-picker="permissions"] {
+    padding-inline: var(--s3u);
+    background: var(--s2);
+    color: var(--fg);
+    font-size: var(--t-body);
+    font-weight: 590;
+  }
+
+  .message-send button[data-composer-submit] {
+    color: var(--action-ink);
+    border-radius: var(--r-lg);
+  }
+
+  .message-send button:has(.message-submit-label) {
+    width: auto;
+    padding-inline: var(--s4u);
+    gap: var(--s2u);
+    font-size: var(--t-body);
+    font-weight: 590;
+  }
+
+  @container writing (width <= 760px) {
+    .message-box {
+      --box-inset: var(--s3u);
+      padding: var(--box-inset);
+      gap: var(--s2u);
+    }
+  }
+
+  @media (width < 48rem) {
+    .message-dock {
+      padding: var(--s2u) var(--s3u) max(var(--s3u), env(safe-area-inset-bottom));
+    }
+    .message-body {
+      min-height: var(--s8u);
+      max-height: calc(var(--s8u) * 2);
+      padding-block: 0;
+    }
+    .message-send button:has(.message-submit-label) {
+      width: var(--sz-control-lg);
+      padding-inline: 0;
+    }
+    .message-submit-label {
       display: none;
     }
   }
