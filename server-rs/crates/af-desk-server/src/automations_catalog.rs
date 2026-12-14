@@ -455,7 +455,7 @@ pub(crate) fn upcoming_for_automations(
             let eff = crate::automation_engine::resolve_project_schedule_state(
                 auto,
                 scope_pid.as_deref(),
-                snap,
+                &snap,
             );
             if !eff.enabled {
                 continue;
