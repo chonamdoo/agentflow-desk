@@ -198,11 +198,11 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             </span>
             <span className="chip t-3xs font-mono" data-preflight="model">
               {resolved.provider
-                ? `${resolved.model ?? resolved.provider.displayName}${resolved.effort ? ` · ${resolved.effort}` : ""}`
+                ? `${resolved.model ?? resolved.provider.displayName}${resolved.effort ? ` · ${t(`composer.effort.${resolved.effort}`)}` : ""}`
                 : t("newSession.noProvider")}
             </span>
             <span className="chip t-3xs font-mono" data-preflight="permission">
-              {resolved.autonomy}
+              {t(`composer.level.${resolved.autonomy}`)}
             </span>
             <span
               className={

@@ -331,11 +331,12 @@ function ProjectResumePickerDialog({
                     key={project.id}
                     type="button"
                     data-testid={`home-project-picker-item-${project.id}`}
+                    data-touch-target="true"
                     onClick={() => {
                       handleOpenChange(false);
                       onSelectProject(project.id);
                     }}
-                    className="flex min-h-11 w-full items-center gap-3 rounded-[var(--r-lg)] border border-transparent px-3 py-2 text-left transition-colors hover:border-[var(--line)] hover:bg-[var(--s2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
+                    className="flex min-h-11 w-full shrink-0 items-center gap-3 rounded-[var(--r-lg)] border border-transparent px-3 py-2 text-left transition-colors hover:border-[var(--line)] hover:bg-[var(--s2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--ring)]"
                   >
                     <ProjectTile project={project} />
                     <span className="flex min-w-0 flex-1 flex-col">

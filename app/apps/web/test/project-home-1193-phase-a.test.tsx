@@ -416,6 +416,13 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("새 작업 시작");
     expect(screen.queryByText("New session")).toBeNull();
     expect(screen.queryByText("Not started")).toBeNull();
+    expect(screen.getByRole("button", { name: "작업 공간" }).textContent).toContain("프로젝트 폴더");
+    expect(screen.getByRole("button", { name: "계획 모드" }).textContent).toContain("계획");
+    const permission = screen.getByRole("button", { name: "권한" });
+    expect(permission.textContent).toBe(
+      screen.getByTestId("new-session-preflight").querySelector('[data-preflight="permission"]')
+        ?.textContent,
+    );
 
     expect(await screen.findByTestId("starter-issue-card-918")).toBeTruthy();
     fireEvent.click(screen.getByTestId("starter-issue-draft-918"));

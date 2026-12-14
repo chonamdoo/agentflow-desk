@@ -132,9 +132,9 @@ describe("M4 C23 screen grade and best-effort notices", () => {
     );
 
     const badge = await screen.findByTestId("af-scope-header-badge");
-    expect(within(badge).getByTestId("af-header-grade").textContent).toContain("미확인");
-    expect(within(badge).getByTestId("af-header-containment").textContent).toContain("미확인");
-    expect(within(badge).getByTestId("af-header-recovery-timer").textContent).toContain("미확인");
+    expect(within(badge).getByTestId("af-header-grade").textContent).toContain("Unknown");
+    expect(within(badge).getByTestId("af-header-containment").textContent).toContain("Unknown");
+    expect(within(badge).getByTestId("af-header-recovery-timer").textContent).toContain("Unknown");
   });
 
   it("best-effort-notice-after-cancel", async () => {

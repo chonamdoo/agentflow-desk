@@ -1,6 +1,7 @@
 import type { AfProjectState, AfRun, AfState } from "@codeden/contracts";
 import { ShieldAlert, ShieldCheck } from "lucide-react";
 import type { CSSProperties } from "react";
+import { useI18n } from "@/lib/i18n";
 
 export const BEST_EFFORT_NOTICE =
   "이 환경에서는 취소 뒤에 남는 프로세스가 없다는 것을 보증하지 않습니다. 취소는 접수되고, 새 실행은 막히고, 알려진 프로세스는 끝냅니다.";
@@ -59,14 +60,17 @@ export function resolveAfScopeHeader(
 
 export function AfScopeHeaderBadge({ info }: { info: AfScopeHeaderInfo }) {
   const bestEffort = isBestEffortGrade(info.grade);
-  const timerText = info.timer === true ? "on" : info.timer === false ? "off" : "미확인";
+  const { t } = useI18n();
+  const unknown = t("project.unknown");
+  const timerText =
+    info.timer === null ? unknown : t(info.timer ? "project.timerOn" : "project.timerOff");
   const Icon = bestEffort ? ShieldAlert : ShieldCheck;
 
   return (
     <div
       data-testid="af-scope-header-badge"
       title={bestEffort ? BEST_EFFORT_NOTICE : undefined}
-      className="inline-flex flex-wrap items-center gap-1.5 font-mono text-3xs font-medium"
+      className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-1.5 font-mono text-3xs font-medium"
     >
       <span
         data-testid="af-header-grade"
@@ -76,7 +80,7 @@ export function AfScopeHeaderBadge({ info }: { info: AfScopeHeaderInfo }) {
         className="chip t-3xs py-0.5"
       >
         <Icon className="size-3 shrink-0" />
-        scope.grade: {info.grade ?? "미확인"}
+        {t("project.scopeGrade")}: {info.grade ?? unknown}
       </span>
       <span
         data-testid="af-header-containment"
@@ -85,7 +89,7 @@ export function AfScopeHeaderBadge({ info }: { info: AfScopeHeaderInfo }) {
         style={{ "--tone": "var(--idle)" } as CSSProperties}
         className="chip t-3xs py-0.5"
       >
-        containment: {info.containment ?? "미확인"}
+        {t("project.containment")}: {info.containment ?? unknown}
       </span>
       <span
         data-testid="af-header-recovery-timer"
@@ -94,7 +98,7 @@ export function AfScopeHeaderBadge({ info }: { info: AfScopeHeaderInfo }) {
         style={info.timer === true ? ({ "--tone": "var(--done)" } as CSSProperties) : undefined}
         className="chip t-3xs py-0.5"
       >
-        recovery.timer: {timerText}
+        {t("project.recoveryTimer")}: {timerText}
       </span>
     </div>
   );

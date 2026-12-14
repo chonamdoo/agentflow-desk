@@ -626,8 +626,9 @@ export function ProjectPage({
         meta={
           <span className="flex items-center gap-2">
             {project.kind === "github" ? (
-              <span className="flex items-center gap-1" data-testid="project-github-repo">
-                <GitBranch className="size-3" /> {project.github.owner}/{project.github.repo}
+              <span className="flex min-w-0 items-center gap-1" data-testid="project-github-repo">
+                <GitBranch className="size-3 shrink-0" />
+                <span className="truncate">{project.github.owner}/{project.github.repo}</span>
                 {project.remoteWarning && (
                   <button
                     type="button"

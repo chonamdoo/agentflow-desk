@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/dialog";
 import { useClient } from "@/lib/api";
 import { factoryKeys, modeErrorText, useFactoryStatus, useVision } from "@/lib/factory";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { hasBudget, LimitsEditor, type TuningDraft, tuningDraft } from "./limits-editor";
 import { MODE_LABEL, MODES } from "./meta";
@@ -214,17 +215,19 @@ export function AutonomyDialog({
 
 /** The project's mode as a button that opens the autonomy dialog. */
 export function AutonomyModeButton({ project }: { project: Project }) {
+  const { t } = useI18n();
+  const mode = t(`project.mode.${project.autonomyMode}`);
   const [open, setOpen] = useState(false);
   return (
     <>
       <button
         type="button"
         onClick={() => setOpen(true)}
-        className="flex items-center gap-1 rounded-full border border-border px-1.5 py-px hover:border-primary/40 hover:text-foreground pointer-coarse:min-h-10 pointer-coarse:px-3"
-        aria-label={`Autonomy mode: ${MODE_LABEL[project.autonomyMode]}`}
+        className="flex shrink-0 items-center gap-1 rounded-full border border-border px-1.5 py-px hover:border-primary/40 hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:px-3"
+        aria-label={t("project.autonomyMode", { mode })}
         data-testid="autonomy-mode-button"
       >
-        {MODE_LABEL[project.autonomyMode]}
+        {mode}
         {isFactoryMode(project.autonomyMode) && <span className="text-primary">· exp</span>}
         <ChevronDown className="size-3 opacity-60" />
       </button>

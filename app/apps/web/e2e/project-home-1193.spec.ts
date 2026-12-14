@@ -175,6 +175,10 @@ test("#1193 Phase A: D-option neutral Home, 24-project picker, overwrite/undo, S
       const picker = page.getByTestId("home-project-picker-dialog");
       await expect(picker).toBeVisible();
       await expect(picker.getByTestId("home-project-picker-count")).toContainText("24개");
+      const last = picker.locator('[data-testid^="home-project-picker-item-"]').last();
+      await last.scrollIntoViewIfNeeded();
+      await expect(last).toBeInViewport({ ratio: 1 });
+      expect((await last.boundingBox())?.height).toBeGreaterThanOrEqual(44);
 
       await picker.getByTestId("home-project-picker-search").fill("동네 산책");
       await expect(picker.getByTestId("home-project-picker-count")).toContainText("1개");
@@ -183,6 +187,15 @@ test("#1193 Phase A: D-option neutral Home, 24-project picker, overwrite/undo, S
 
       await expect(page.getByTestId("pm-d-guide")).toBeVisible();
       await expect(page.getByTestId("pm-project-context-pill")).toContainText("동네 산책 에세이");
+      const header = page.locator('[data-slot="page-header"]');
+      const start = header.getByRole("link", { name: "새 작업 시작" });
+      for (const width of [360, 390, 768, 1024, 1280]) {
+        await page.setViewportSize({ width, height: 800 });
+        await expect(start).toBeInViewport({ ratio: 1 });
+        await expect(header.getByTestId("af-header-recovery-timer")).toBeInViewport({ ratio: 1 });
+        await start.click({ trial: true });
+      }
+      await page.setViewportSize({ width: 1440, height: 900 });
       await expect(page.getByTestId("pm-starter-writing")).toBeVisible();
       await expect(page.getByTestId("pm-starter-todo")).toBeVisible();
       await expect(page.getByTestId("pm-starter-status")).toBeVisible();
