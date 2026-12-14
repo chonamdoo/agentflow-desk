@@ -147,7 +147,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       if (!current()) return;
       request.abort();
       retryIdentity = true;
-      useConnectionStore.setState({ checkingDrafts: false });
     }, 8_000);
     try {
       const verified = await identity.read(request.signal, () => {
@@ -156,7 +155,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       if (!current()) return;
       if (expectedInstance && verified && verified.instanceId !== expectedInstance) {
         retryIdentity = true;
-        useConnectionStore.setState({ checkingDrafts: false });
         return;
       }
       if (!verified || verified.scope.origin !== identity.origin) {
@@ -175,7 +173,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         conn().setAuth("unauthorized");
       } else {
         retryIdentity = true;
-        useConnectionStore.setState({ checkingDrafts: false });
       }
     } finally {
       clearTimeout(timeout);

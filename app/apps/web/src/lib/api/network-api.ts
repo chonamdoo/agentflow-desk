@@ -85,8 +85,8 @@ export function httpDraftIdentity(origin: string): NonNullable<CodeDenClient["dr
         return null;
       }
       const current = network.devices.filter((device) => device.current);
-      if (current.length > 1 || (remote && !current[0]?.id.trim())) return null;
       const deviceId = current[0]?.id ?? null;
+      if (current.length > 1 || (deviceId === null ? remote : !deviceId.trim())) return null;
       if (session.deviceId !== undefined && session.deviceId !== deviceId) return null;
       return {
         instanceId: environment.instanceId,

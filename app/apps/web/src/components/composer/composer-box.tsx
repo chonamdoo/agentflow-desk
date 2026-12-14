@@ -19,8 +19,8 @@ import { useComposerBounds } from "@/lib/toast-placement";
 import { cn } from "@/lib/utils";
 import type { SpeechToText } from "@/lib/voice/engines";
 import { type Draft, getDraft, useComposerStore } from "@/stores/composer";
-import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
-import { useConnectionStore } from "@/stores/connection";
+import { getComposerDraftAuthEpoch, useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import {
   AttachmentStrip,
   filesToAttachments,
@@ -97,8 +97,8 @@ export function ComposerBox({
   const draft = useComposerStore((s) => getDraft(s, draftKey));
   const focusToken = useComposerStore((s) => s.focusToken);
   const storageWarning = useComposerStore((s) => s.storageWarning);
-  const checking = useConnectionStore((s) => s.checkingDrafts);
-  const epoch = useComposerStore(getComposerDraftAuthEpoch);
+  const locked = useConnectionStore(draftsLocked);
+  const epoch = useComposerDraftAuthEpoch();
   const { setText, addAttachments, removeAttachment } = useComposerStore.getState();
   const dictationLanguage = useSnapshotData((s) => s.settings.voice.dictation.language, null);
   const dictation = useDictation({
@@ -126,11 +126,13 @@ export function ComposerBox({
   }, [focusToken, ref]);
 
   const attach = async (files: File[]) => {
-    if (files.length === 0 || checking) return;
+    const connection = useConnectionStore.getState();
+    if (files.length === 0 || draftsLocked(connection)) return;
+    const { draftScope } = connection;
     const current = getDraft(useComposerStore.getState(), draftKey).attachments;
     const { attachments, tooLarge, issues } = await filesToAttachments(files, current);
     if (epoch !== getComposerDraftAuthEpoch()) return;
-    if (attachments.length > 0) addAttachments(draftKey, attachments);
+    if (attachments.length > 0) addAttachments(draftKey, attachments, draftScope);
     if (tooLarge.length > 0) {
       toast.error(t("composer.tooLargeTitle", { maxMb: MAX_ATTACHMENT_MB }), {
         description: tooLarge.join(", "),
@@ -159,7 +161,7 @@ export function ComposerBox({
         {pinnedBanner}
         <fieldset
           ref={box}
-          disabled={checking}
+          disabled={locked}
           aria-label={t("composer.boxAria")}
           onDragOver={(e) => {
             e.preventDefault();

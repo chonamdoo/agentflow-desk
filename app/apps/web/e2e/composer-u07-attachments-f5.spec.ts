@@ -213,6 +213,21 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     expect(pre401Snapshot.raw).toContain("@README.md before 401 purge");
     expect(pre401Snapshot.legacyLocal).toBeNull();
 
+    const [peer] = await Promise.all([
+      context.waitForEvent("page"),
+      page.evaluate(() => {
+        window.open(location.href, "_blank");
+      }),
+    ]);
+    await peer.waitForLoadState("networkidle");
+    const peerDraft = peer.locator("fieldset textarea").first();
+    await expect(peerDraft).toHaveValue("");
+    await expect(peer.locator("main")).not.toContainText("u07-new-session.txt");
+    await peerDraft.fill("Independent second tab");
+    await peer.reload({ waitUntil: "networkidle" });
+    await expect(peerDraft).toHaveValue("Independent second tab");
+    await expect(textarea).toHaveValue("@README.md before 401 purge");
+
     const observed401Urls: string[] = [];
     let postsDuring401 = 0;
     const on401Response = (res: { status(): number; url(): string }) => {
@@ -249,6 +264,9 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
       SCOPED_DRAFT_KEY,
     );
     expect(scopedAfter401).toEqual({ session: null, legacyLocal: null });
+    await expect(peer.getByTestId("unauthorized")).toBeVisible();
+    expect(await peer.evaluate((k) => sessionStorage.getItem(k), SCOPED_DRAFT_KEY)).toBeNull();
+    await peer.close();
 
     await page.goto(serverOtherHost.launchUrl, { waitUntil: "domcontentloaded" });
     await page.waitForLoadState("networkidle");

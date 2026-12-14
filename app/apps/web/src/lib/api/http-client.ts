@@ -72,7 +72,7 @@ import { useConnectionStore } from "@/stores/connection";
 import { httpAutomationsApi } from "./automations-api";
 import type { BotRouteStepRecord, CodeDenClient, SendMode } from "./client";
 import { httpFactoryApi } from "./factory-api";
-import { ApiRequestError, createFetcher } from "./http";
+import { ApiRequestError, createFetcher, type Fetcher } from "./http";
 import {
   httpAfCompositionsApi,
   httpAgentConfigApi,
@@ -228,7 +228,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       await post(`/sessions/${enc(id)}/respond`, { requestId, response });
     },
     // A 409 conflict is persisted by the server (`conflictId`) and listed by `listConflicts`.
-    startSession: (input) => fetchStart(origin, input),
+    startSession: (input) => fetchStart(http, input),
     sessionPolicy: {
       evaluate: (input) =>
         post("/policy/evaluate", { ...input, surface: "session" }, (v) =>
@@ -516,23 +516,19 @@ export function rankMentions(list: SessionFileList, query: string): MentionCandi
 }
 
 /** `POST /api/sessions` answers 409 for a conflict; that body is a result, not an error. */
-async function fetchStart(origin: string, input: unknown): Promise<StartSessionResponse> {
-  let res: Response;
-  try {
-    res = await fetch(`${origin}/api/sessions`, {
-      method: "POST",
-      credentials: "include",
-      headers: { "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify(input),
-    });
-  } catch {
-    throw new ApiRequestError(0, "network", "Can't reach the AgentFlow server");
-  }
+async function fetchStart(http: Fetcher, input: unknown): Promise<StartSessionResponse> {
+  const res = await http.raw("POST", "/sessions", {
+    contentType: "application/json",
+    body: JSON.stringify(input),
+    acceptConflict: true,
+  });
   const json: unknown = await res.json().catch(() => null);
   const parsed = StartSessionResponse.safeParse(json);
-  if (parsed.success) return parsed.data;
-  const message =
-    (json as { error?: { message?: string } } | null)?.error?.message ??
-    `Couldn't start the session (${res.status})`;
-  throw new Error(message);
+  if (parsed.success && (res.ok || parsed.data.status === "conflict")) return parsed.data;
+  const error = (json as { error?: { code?: string; message?: string } } | null)?.error;
+  throw new ApiRequestError(
+    res.status,
+    error?.code ?? "invalid_start_response",
+    error?.message ?? `Couldn't start the session (${res.status})`,
+  );
 }

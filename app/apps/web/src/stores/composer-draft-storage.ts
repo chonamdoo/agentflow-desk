@@ -6,6 +6,7 @@ import {
   ReasoningEffort,
 } from "@codeden/contracts";
 import { z } from "zod";
+import { create } from "zustand";
 import { name as webPackage } from "../../package.json";
 import type { ComposerAttachment, Draft } from "./composer";
 import { type DraftScope, useConnectionStore } from "./connection";
@@ -82,11 +83,8 @@ const envelope = z.object({
   ),
 });
 
-let draftAuthEpoch = 1;
-
-export function getComposerDraftAuthEpoch(): number {
-  return draftAuthEpoch;
-}
+export const useComposerDraftAuthEpoch = create<number>(() => 1);
+export const getComposerDraftAuthEpoch = useComposerDraftAuthEpoch.getState;
 
 export function sameDraftScope(a: DraftScope, b: DraftScope): boolean {
   return (
@@ -125,7 +123,7 @@ function removeEnvelope() {
 }
 
 export function clearScopedComposerDraftStorage(): void {
-  draftAuthEpoch += 1;
+  useComposerDraftAuthEpoch.setState((epoch) => epoch + 1);
   clearLegacyComposerLocalStorage();
   removeEnvelope();
 }
@@ -136,57 +134,74 @@ function attachmentBytes(data: string | undefined): number {
   return Math.floor((data.length * 3) / 4) - padding;
 }
 
-export function readScopedComposerDrafts(): DraftBundle | null {
-  const { auth, draftScope } = useConnectionStore.getState();
-  if (auth !== "ok" || !draftScope) return null;
-  let raw: string | null | undefined;
+function readEnvelope(store: Storage) {
+  let raw: string | null;
   try {
-    raw = storage()?.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY);
+    raw = store.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY);
   } catch {
     return null;
   }
   if (!raw) return null;
   try {
-    const saved = envelope.parse(JSON.parse(raw));
-    if (!sameDraftScope(saved, draftScope)) {
-      removeEnvelope();
-      return null;
-    }
-    let total = 0;
-    const drafts: Record<string, Draft> = {};
-    for (const [key, draft] of Object.entries(saved.drafts)) {
-      const attachments: ComposerAttachment[] = [];
-      for (const item of draft.attachments) {
-        const bytes = attachmentBytes(item.data);
-        total += bytes;
-        if (
-          bytes > MAX_PERSISTED_ATTACHMENT_BYTES ||
-          total > MAX_PERSISTED_TOTAL_ATTACHMENT_BYTES
-        ) {
-          removeEnvelope();
-          return null;
-        }
-        attachments.push(
-          item.type === "image"
-            ? { ...item, previewUrl: `data:${item.mediaType};base64,${item.data}` }
-            : item,
-        );
-      }
-      drafts[key] = { ...draft, attachments };
-    }
-    return { drafts, newSessions: saved.newSessions };
+    return envelope.parse(JSON.parse(raw));
   } catch {
     removeEnvelope();
     return null;
   }
 }
 
-export function writeScopedComposerDrafts({
-  drafts,
-  newSessions,
-}: DraftBundle): DraftStorageWarning {
+function writeEnvelope(store: Storage, saved: z.infer<typeof envelope>): DraftStorageWarning {
+  if (!Object.keys(saved.drafts).length && !Object.keys(saved.newSessions).length) {
+    removeEnvelope();
+    return null;
+  }
+  try {
+    store.setItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY, JSON.stringify(saved));
+    return null;
+  } catch {
+    return "quota_exceeded";
+  }
+}
+
+export function readScopedComposerDrafts(): DraftBundle | null {
   const { auth, draftScope } = useConnectionStore.getState();
   if (auth !== "ok" || !draftScope) return null;
+  const store = storage();
+  const saved = store && readEnvelope(store);
+  if (!saved) return null;
+  if (!sameDraftScope(saved, draftScope)) {
+    removeEnvelope();
+    return null;
+  }
+  let total = 0;
+  const drafts: Record<string, Draft> = {};
+  for (const [key, draft] of Object.entries(saved.drafts)) {
+    const attachments: ComposerAttachment[] = [];
+    for (const item of draft.attachments) {
+      const bytes = attachmentBytes(item.data);
+      total += bytes;
+      if (
+        bytes > MAX_PERSISTED_ATTACHMENT_BYTES ||
+        total > MAX_PERSISTED_TOTAL_ATTACHMENT_BYTES
+      ) {
+        removeEnvelope();
+        return null;
+      }
+      attachments.push(
+        item.type === "image"
+          ? { ...item, previewUrl: `data:${item.mediaType};base64,${item.data}` }
+          : item,
+      );
+    }
+    drafts[key] = { ...draft, attachments };
+  }
+  return { drafts, newSessions: saved.newSessions };
+}
+
+export function writeScopedComposerDrafts(
+  draftScope: DraftScope,
+  { drafts, newSessions }: DraftBundle,
+): DraftStorageWarning {
   const store = storage();
   if (!store) return "unavailable";
   const kept: z.infer<typeof envelope>["drafts"] = {};
@@ -216,17 +231,6 @@ export function writeScopedComposerDrafts({
       kept[key] = { ...draft, attachments };
     }
   }
-  if (!Object.keys(kept).length && !Object.keys(newSessions).length) {
-    removeEnvelope();
-  } else {
-    try {
-      store.setItem(
-        COMPOSER_SCOPED_DRAFT_STORAGE_KEY,
-        JSON.stringify({ v: 2, ...draftScope, drafts: kept, newSessions }),
-      );
-    } catch {
-      return "quota_exceeded";
-    }
-  }
-  return capped ? "cap_exceeded" : null;
+  const warning = writeEnvelope(store, { v: 2, ...draftScope, drafts: kept, newSessions });
+  return warning ?? (capped ? "cap_exceeded" : null);
 }

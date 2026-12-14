@@ -1,6 +1,8 @@
+import type { StartSessionResponse } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as attachmentFiles from "@/components/composer/attachments";
 import { SessionComposer } from "@/components/composer/composer";
 import { ComposerBox } from "@/components/composer/composer-box";
 import { RoleChat } from "@/components/orchestration/role-chat";
@@ -16,15 +18,18 @@ import { NewSessionPage } from "@/routes/new-session";
 import {
   COMPOSER_SCOPED_DRAFT_STORAGE_KEY,
   type ComposerAttachment,
+  draftActionAllowed,
   getDraft,
   hydrateComposerDrafts,
   MAX_PERSISTED_ATTACHMENT_BYTES,
   MAX_PERSISTED_ATTACHMENTS_PER_DRAFT,
   newSessionDraftKey,
   purgePersistedComposerDrafts,
+  restoreFailedDraft,
   useComposerStore,
 } from "@/stores/composer";
 import {
+  clearScopedComposerDraftStorage,
   getComposerDraftAuthEpoch,
   readScopedComposerDrafts,
 } from "@/stores/composer-draft-storage";
@@ -478,16 +483,16 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
       }
     });
     const queries = new QueryClient();
+    const draftIdentity = httpDraftIdentity(scope.origin);
+    const read = vi.spyOn(draftIdentity, "read");
     const stop = startRealtime(
-      {
-        ...client,
-        draftIdentity: httpDraftIdentity(scope.origin),
-        getSnapshot: async () => snapshot,
-      },
+      { ...client, draftIdentity, getSnapshot: async () => snapshot },
       queries,
     );
     try {
-      await waitFor(() => expect(useConnectionStore.getState().checkingDrafts).toBe(false));
+      await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+      await expect(read.mock.results[0]?.value).rejects.toMatchObject({ status: 503 });
+      expect(useConnectionStore.getState().checkingDrafts).toBe(true);
       expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toContain("unsent private");
       expect(getDraft(useComposerStore.getState(), "s1").text).toBe("");
       network.resolve(new Response(null, { status: 401 }));
@@ -498,6 +503,143 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
       queries.clear();
     }
   });
+
+  it.each(["network", "timeout", "wrong instance"])(
+    "locks edits until a matching heartbeat retries verification after %s",
+    async (failure) => {
+      const client = createMockClient();
+      const snapshot = await client.getSnapshot();
+      const pending = Promise.withResolvers<{ scope: DraftScope; instanceId: string }>();
+      const read = vi
+        .fn<NonNullable<CodeDenClient["draftIdentity"]>["read"]>()
+        .mockResolvedValueOnce({ scope, instanceId: "boot-a" })
+        .mockReturnValueOnce(pending.promise)
+        .mockResolvedValueOnce({ scope, instanceId: "boot-b" });
+      const draftIdentity = { origin: scope.origin, read };
+      const queries = new QueryClient();
+      const stop = startRealtime(
+        { ...client, draftIdentity, getSnapshot: async () => snapshot },
+        queries,
+      );
+      try {
+        await waitFor(() => expect(useConnectionStore.getState().draftScope).toEqual(scope));
+        const key = "role:orchestrator";
+        const recipient = { id: "p1", createdAt: snapshot.generatedAt };
+        const attachment = makeFileAttachment("a", "private.txt");
+        useComposerStore.getState().setRecipient(key, recipient);
+        useComposerStore.getState().setText(key, "@README.md private");
+        useComposerStore.getState().addAttachments(key, [attachment]);
+        useNewSessionStore.getState().setWorkKey("p1", "issue:9");
+        const saved = sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY);
+        renderWithClient(
+          <ComposerBox draftKey={key} placeholder="Ask" onKeyDown={() => {}}>
+            <span />
+          </ComposerBox>,
+        );
+        const box = screen.getByRole("textbox", { name: "Message" });
+        vi.useFakeTimers();
+        await act(async () => {
+          useConnectionStore.getState().markHealthy(1, { instanceId: "boot-b" });
+          if (failure === "timeout") await vi.advanceTimersByTimeAsync(8_000);
+          else if (failure === "network") pending.reject(new TypeError("Offline"));
+          else pending.resolve({ scope, instanceId: "boot-a" });
+        });
+        expect(read).toHaveBeenCalledTimes(2);
+        expect(box.matches(":disabled")).toBe(true);
+        expect(draftActionAllowed(getComposerDraftAuthEpoch())).toBe(false);
+        act(() => {
+          useComposerStore.getState().setText(key, "accidental overwrite");
+          useComposerStore.getState().setRecipient(key, undefined);
+          useNewSessionStore.getState().setWorkKey("p1", "other");
+        });
+        expect(getDraft(useComposerStore.getState(), key)).toEqual({ text: "", attachments: [] });
+        expect(useNewSessionStore.getState().drafts).toEqual({});
+        expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBe(saved);
+        await act(async () => {
+          useConnectionStore.getState().markHealthy(2, { instanceId: "boot-b" });
+        });
+        expect(read).toHaveBeenCalledTimes(3);
+        expect(box.matches(":disabled")).toBe(false);
+        expect(getDraft(useComposerStore.getState(), key)).toEqual({
+          text: "@README.md private",
+          recipient,
+          attachments: [attachment],
+        });
+        expect(useNewSessionStore.getState().drafts.p1?.workKey).toBe("issue:9");
+      } finally {
+        vi.useRealTimers();
+        stop();
+        queries.clear();
+      }
+    },
+  );
+
+  it("rejects stale new-session option writes while signed out", () => {
+    const store = useNewSessionStore.getState();
+    useConnectionStore.getState().setAuth("unauthorized");
+    store.setChoice("p1", { accountId: "expired" });
+    store.setWorkKey("p1", "private");
+    store.setStarterIssue("p1", { repo: "test/repo", number: 9, title: "Private", syncedAt: null });
+    store.setFirstMessage("s1", { text: "private" });
+    useConnectionStore.setState({ auth: "ok", draftScope: { ...scope, accountScope: "other" } });
+    expect(useNewSessionStore.getState().drafts).toEqual({});
+    expect(useNewSessionStore.getState().firstMessages).toEqual({});
+    expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+  });
+
+  it("accepts a fresh file selection after the storage epoch changes without a draft edit", async () => {
+    const key = "s1";
+    renderWithClient(
+      <ComposerBox draftKey={key} placeholder="Ask" onKeyDown={() => {}}>
+        <span />
+      </ComposerBox>,
+    );
+    act(() => clearScopedComposerDraftStorage());
+    const read = vi.spyOn(attachmentFiles, "filesToAttachments");
+    fireEvent.paste(screen.getByRole("textbox", { name: "Message" }), {
+      clipboardData: { files: [new File(["next"], "next.txt")] },
+    });
+    await act(async () => {
+      await read.mock.results[0]?.value;
+    });
+    expect(getDraft(useComposerStore.getState(), key).attachments[0]?.name).toBe("next.txt");
+  });
+
+  it.each(["same", "replacement"])(
+    "restores a failed send before reload only for the %s recipient",
+    (target) => {
+      const key = "role:orchestrator";
+      const recipient = { id: "p1", createdAt: "2026-01-01T00:00:00Z" };
+      const attachment = makeFileAttachment("a", "private.txt");
+      useComposerStore.getState().setRecipient(key, recipient);
+      useComposerStore.getState().setText(key, "Private message");
+      useComposerStore.getState().addAttachments(key, [attachment]);
+      const submitted = getDraft(useComposerStore.getState(), key);
+      useComposerStore.getState().clear(key);
+      if (target === "replacement") {
+        useComposerStore.getState().setRecipient(key, {
+          ...recipient,
+          createdAt: "2026-02-01T00:00:00Z",
+        });
+      }
+      useComposerStore.setState({ drafts: {} });
+      hydrateComposerDrafts();
+      useConnectionStore.setState({ draftScope: null, checkingDrafts: true });
+      restoreFailedDraft(key, submitted);
+      expect(getDraft(useComposerStore.getState(), key)).toEqual({ text: "", attachments: [] });
+      const saved = sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY);
+      purgePersistedComposerDrafts();
+      sessionStorage.setItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY, saved ?? "");
+      useConnectionStore.setState({ draftScope: scope, checkingDrafts: false });
+      const restored = getDraft(useComposerStore.getState(), key);
+      if (target === "same") expect(restored).toEqual(submitted);
+      else {
+        expect(restored.text).toBe("");
+        expect(restored.attachments).toEqual([]);
+        expect(restored.recipient?.createdAt).toBe("2026-02-01T00:00:00Z");
+      }
+    },
+  );
 
   it("rejects a delayed identity from a previous connection and a lookup completed after 401", async () => {
     const client = createMockClient();
@@ -614,6 +756,122 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
       queryClient.clear();
     }
   });
+
+  it.each(["same", "expired", "replaced"])(
+    "isolates a file read that finishes during revalidation: %s identity",
+    async (identity) => {
+      const key = "role:orchestrator";
+      const recipient = { id: "p1", createdAt: "2026-01-01T00:00:00Z" };
+      const original = makeFileAttachment("first", "original.txt");
+      useComposerStore.getState().setRecipient(key, recipient);
+      useComposerStore.getState().setText(key, "@README.md private");
+      useComposerStore.getState().addAttachments(key, [original]);
+      renderWithClient(
+        <ComposerBox draftKey={key} placeholder="Ask" onKeyDown={() => {}}>
+          <span />
+        </ComposerBox>,
+      );
+      const read = vi.spyOn(attachmentFiles, "filesToAttachments");
+      const file = new File(["next"], "next.txt", { type: "text/plain" });
+      fireEvent.paste(screen.getByRole("textbox", { name: "Message" }), {
+        clipboardData: { files: [file] },
+      });
+      expect(read).toHaveBeenCalledWith([file], [original]);
+      await act(async () => {
+        useConnectionStore.setState({ draftScope: null, checkingDrafts: true });
+        if (identity === "expired") useConnectionStore.getState().setAuth("unauthorized");
+        await read.mock.results[0]?.value;
+      });
+      expect(getDraft(useComposerStore.getState(), key)).toEqual({ text: "", attachments: [] });
+      act(() => {
+        useConnectionStore.setState({
+          auth: "ok",
+          draftScope: identity === "replaced" ? { ...scope, hostEnvironmentId: "other" } : scope,
+          checkingDrafts: false,
+        });
+      });
+      if (identity !== "same") {
+        expect(getDraft(useComposerStore.getState(), key)).toEqual({ text: "", attachments: [] });
+        expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+        return;
+      }
+      const restored = getDraft(useComposerStore.getState(), key);
+      expect(restored).toEqual({
+        text: "@README.md private",
+        recipient,
+        attachments: [original, expect.objectContaining({ name: "next.txt", data: btoa("next") })],
+      });
+      expect(readScopedComposerDrafts()?.drafts[key]).toEqual(restored);
+    },
+  );
+
+  it.each(["unchanged", "edited", "signed out"])(
+    "consumes only the matching start that succeeds during revalidation: %s draft",
+    async (change) => {
+      const projectId = "p-storefront";
+      const key = newSessionDraftKey(projectId);
+      const client = createMockClient();
+      const snapshot = await client.getSnapshot();
+      const sessionId = snapshot.sessions[0]?.id;
+      if (!sessionId) throw new Error("Expected a session in the snapshot");
+      client.getSnapshot = async () => snapshot;
+      const request = Promise.withResolvers<StartSessionResponse>();
+      const start = vi.fn(() => request.promise);
+      client.startSession = start;
+      const attachment = makeFileAttachment("a", "original.txt");
+      useComposerStore.getState().setText("other", "other conversation");
+      useComposerStore.getState().setText(key, "@README.md start");
+      useComposerStore.getState().addAttachments(key, [attachment]);
+      useNewSessionStore.getState().setWorkKey(projectId, "issue:9");
+      const { queryClient } = renderWithClient(<NewSessionPage projectId={projectId} />, client, {
+        withRouter: true,
+      });
+      const box = await screen.findByRole("combobox", { name: "Message" });
+      fireEvent.keyDown(box, { key: "Enter" });
+      fireEvent.keyDown(box, { key: "Enter" });
+      await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+      if (change === "edited") fireEvent.change(box, { target: { value: "Next task" } });
+      act(() => {
+        useConnectionStore.setState({ draftScope: null, checkingDrafts: true });
+        if (change === "signed out") useConnectionStore.getState().setAuth("unauthorized");
+      });
+      request.resolve({ status: "started", sessionId });
+      await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+      expect(useNewSessionStore.getState().firstMessages).toEqual({});
+      if (change === "unchanged") {
+        const saved = sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY);
+        expect(saved).toContain("other conversation");
+        expect(saved).not.toContain("original.txt");
+        expect(saved).not.toContain("issue:9");
+      }
+      act(() => {
+        useConnectionStore.setState({ auth: "ok", draftScope: scope, checkingDrafts: false });
+      });
+      expect(start).toHaveBeenCalledTimes(1);
+      if (change === "signed out") {
+        expect(useNewSessionStore.getState().firstMessages).toEqual({});
+        expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+        return;
+      }
+      expect(useNewSessionStore.getState().firstMessages[sessionId]).toMatchObject({
+        text: "@README.md start",
+        attachments: [{ name: "original.txt" }],
+      });
+      expect(getDraft(useComposerStore.getState(), "other").text).toBe("other conversation");
+      if (change === "edited") {
+        expect(getDraft(useComposerStore.getState(), key)).toEqual({
+          text: "Next task",
+          attachments: [attachment],
+        });
+        expect(useNewSessionStore.getState().drafts[projectId]?.workKey).toBe("issue:9");
+        return;
+      }
+      expect(getDraft(useComposerStore.getState(), key)).toEqual({ text: "", attachments: [] });
+      expect(useNewSessionStore.getState().drafts[projectId]).toBeUndefined();
+      expect(readScopedComposerDrafts()?.drafts[key]).toBeUndefined();
+      expect(readScopedComposerDrafts()?.newSessions[projectId]).toBeUndefined();
+    },
+  );
 
   it("does not replay a rejected send after a different user has signed in", async () => {
     const client = createMockClient();

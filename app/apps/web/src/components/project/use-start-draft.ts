@@ -33,14 +33,15 @@ import {
 } from "@/lib/offline-guard";
 import { snapshotKey } from "@/lib/queries";
 import {
-  type Draft,
+  captureNewSessionDraft,
+  completeNewSessionDraft,
   draftActionAllowed,
   getDraft,
   newSessionDraftKey,
+  type NewSessionSubmission,
   useComposerStore,
 } from "@/stores/composer";
-import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
-import { getNewSessionDraft, type NewSessionDraft, useNewSessionStore } from "@/stores/new-session";
+import { getComposerDraftAuthEpoch, useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import type { ConflictOutcome } from "./conflict-card";
 
 /**
@@ -85,7 +86,7 @@ export function useStartDraft(
   const draftKey = newSessionDraftKey(projectId);
   const draft = useComposerStore((s) => getDraft(s, draftKey));
   type PendingConflict = { record: ConflictRecord; request: StartSessionRequestInit };
-  const epoch = useComposerStore(getComposerDraftAuthEpoch);
+  const epoch = useComposerDraftAuthEpoch();
   const conflictKey = ["draft-conflict", projectId, epoch];
   const { data: conflict } = useQuery<PendingConflict | null>({
     queryKey: conflictKey,
@@ -104,21 +105,10 @@ export function useStartDraft(
   const decidedInput = useRef<UserInputInit | undefined>(undefined);
   const mutationKey = ["new-session", projectId];
   const sending = useIsMutating({ mutationKey }) > 0;
-  type SubmittedDraft = { epoch: number; draft: Draft; options: NewSessionDraft };
-  const capture = (): SubmittedDraft => ({
-    epoch,
-    draft: getDraft(useComposerStore.getState(), draftKey),
-    options: getNewSessionDraft(useNewSessionStore.getState(), projectId),
-  });
-  const decided = useRef<SubmittedDraft | null>(null);
+  const decided = useRef<NewSessionSubmission | null>(null);
   const sendInFlightRef = useRef(false);
-  const complete = (submitted: SubmittedDraft, sessionId: string) => {
-    const current = capture();
-    const unchanged = current.draft === submitted.draft && current.options === submitted.options;
-    if (unchanged) {
-      useComposerStore.getState().clear(draftKey);
-      useNewSessionStore.getState().reset(projectId);
-    }
+  const complete = (submitted: NewSessionSubmission, sessionId: string, input?: UserInputInit) => {
+    const unchanged = completeNewSessionDraft(submitted, sessionId, input);
     setConflict(null);
     const open = () => void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
     if (active.current !== projectId || !unchanged) {
@@ -145,7 +135,7 @@ export function useStartDraft(
       submitted,
     }: {
       input: UserInputInit;
-      submitted: SubmittedDraft;
+      submitted: NewSessionSubmission;
     }) => {
       if (!draftActionAllowed(submitted.epoch) || isClientDisconnected()) {
         throw createOfflineApiError();
@@ -180,10 +170,12 @@ export function useStartDraft(
         case "queued":
         case "started":
         case "joined":
-          if (result.status !== "joined" && request.input)
-            useNewSessionStore.getState().setFirstMessage(result.sessionId, request.input);
           if (result.status === "queued") toast("Queued behind running work");
-          complete(submitted, result.sessionId);
+          complete(
+            submitted,
+            result.sessionId,
+            result.status === "joined" ? undefined : request.input,
+          );
           return;
       }
     },
@@ -219,7 +211,7 @@ export function useStartDraft(
     const request = skip
       ? conflict.request
       : { ...currentRequest(), workKey: record.request.workKey };
-    decided.current = capture();
+    decided.current = captureNewSessionDraft(projectId);
     decidedInput.current = request.input;
     try {
       if (!isPersisted(record))
@@ -238,9 +230,7 @@ export function useStartDraft(
     if (outcome.sessionId && ["started", "queued", "joined"].includes(outcome.status)) {
       const startedHere = outcome.status !== "joined";
       if (startedHere) void ensureInSnapshot(client, queryClient, outcome.sessionId);
-      if (startedHere && input)
-        useNewSessionStore.getState().setFirstMessage(outcome.sessionId, input);
-      if (decided.current) complete(decided.current, outcome.sessionId);
+      complete(decided.current, outcome.sessionId, startedHere ? input : undefined);
       return;
     }
     setConflict(null);
@@ -271,7 +261,7 @@ export function useStartDraft(
         return;
       }
       sendInFlightRef.current = true;
-      start.mutate({ input, submitted: capture() });
+      start.mutate({ input, submitted: captureNewSessionDraft(projectId) });
     },
     sending,
     conflict: shown,

@@ -38,7 +38,7 @@ import {
   restoreFailedDraft,
   useComposerStore,
 } from "@/stores/composer";
-import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { getComposerDraftAuthEpoch, useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import {
   formatHomeProjectRequestError,
   type HomeProjectRequestController,
@@ -98,7 +98,7 @@ export function StartComposer({
     return (roleProvider !== "auto" ? roleProvider : null) ?? s.runner.providers[0]?.id ?? null;
   }, null);
   const { lang, t } = useI18n();
-  const epoch = useComposerStore(getComposerDraftAuthEpoch);
+  const epoch = useComposerDraftAuthEpoch();
   const fallbackHomeController = useHomeProjectRequestController(roleDraftKey(role, projectId));
   const activeHomeController =
     role === "orchestrator" ? (homeController ?? fallbackHomeController) : null;

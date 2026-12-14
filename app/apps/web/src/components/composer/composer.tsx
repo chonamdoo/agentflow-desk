@@ -48,7 +48,7 @@ import {
   restoreFailedDraft,
   useComposerStore,
 } from "@/stores/composer";
-import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { getComposerDraftAuthEpoch, useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useLayoutStore } from "@/stores/layout";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import {
@@ -368,7 +368,7 @@ export function SessionComposer({
   const switchingAccount = useIsMutating({ mutationKey: ["session-account", session.id] }) > 0;
   const recovery = useAccountRecovery(session.id);
   const accountLocked = switchingAccount || recovery.data === true;
-  const epoch = useComposerStore(getComposerDraftAuthEpoch);
+  const epoch = useComposerDraftAuthEpoch();
   const projectPaused = projects.some((p) => p.id === session.projectId && p.killSwitch);
   const { clear } = useComposerStore.getState();
   const openSideChat = useLayoutStore((s) => s.openSideChat);

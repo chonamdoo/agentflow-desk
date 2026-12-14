@@ -1,6 +1,7 @@
 import type { UserInputInit } from "@codeden/contracts";
 import { create } from "zustand";
 import { type DraftChoice, emptyChoice } from "@/lib/new-session";
+import { draftsLocked, useConnectionStore } from "./connection";
 
 export interface StarterIssueDraftRef {
   readonly repo: string;
@@ -34,29 +35,34 @@ export function getNewSessionDraft(
   return state.drafts[projectId] ?? emptyNewSessionDraft;
 }
 
-export const useNewSessionStore = create<NewSessionState>()((set) => ({
-  drafts: {},
-  firstMessages: {},
-  setChoice: (projectId, choice) =>
-    set((s) => {
-      const d = getNewSessionDraft(s, projectId);
-      return {
-        drafts: { ...s.drafts, [projectId]: { ...d, choice: { ...d.choice, ...choice } } },
-      };
-    }),
-  setWorkKey: (projectId, workKey) =>
-    set((s) => ({
-      drafts: { ...s.drafts, [projectId]: { ...getNewSessionDraft(s, projectId), workKey } },
-    })),
-  setStarterIssue: (projectId, starterIssue) =>
-    set((s) => ({
-      drafts: { ...s.drafts, [projectId]: { ...getNewSessionDraft(s, projectId), starterIssue } },
-    })),
-  reset: (projectId) =>
-    set((s) => {
-      const { [projectId]: _gone, ...rest } = s.drafts;
-      return { drafts: rest };
-    }),
-  setFirstMessage: (sessionId, input) =>
-    set((s) => ({ firstMessages: { ...s.firstMessages, [sessionId]: input } })),
-}));
+export const useNewSessionStore = create<NewSessionState>()((set) => {
+  const update = (change: (state: NewSessionState) => Partial<NewSessionState>) => {
+    if (!draftsLocked(useConnectionStore.getState())) set(change);
+  };
+  return {
+    drafts: {},
+    firstMessages: {},
+    setChoice: (projectId, choice) =>
+      update((s) => {
+        const d = getNewSessionDraft(s, projectId);
+        return {
+          drafts: { ...s.drafts, [projectId]: { ...d, choice: { ...d.choice, ...choice } } },
+        };
+      }),
+    setWorkKey: (projectId, workKey) =>
+      update((s) => ({
+        drafts: { ...s.drafts, [projectId]: { ...getNewSessionDraft(s, projectId), workKey } },
+      })),
+    setStarterIssue: (projectId, starterIssue) =>
+      update((s) => ({
+        drafts: { ...s.drafts, [projectId]: { ...getNewSessionDraft(s, projectId), starterIssue } },
+      })),
+    reset: (projectId) =>
+      update((s) => {
+        const { [projectId]: _gone, ...rest } = s.drafts;
+        return { drafts: rest };
+      }),
+    setFirstMessage: (sessionId, input) =>
+      update((s) => ({ firstMessages: { ...s.firstMessages, [sessionId]: input } })),
+  };
+});

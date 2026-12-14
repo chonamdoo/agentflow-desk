@@ -15,8 +15,14 @@ import {
   sameDraftScope,
   writeScopedComposerDrafts,
 } from "./composer-draft-storage";
-import { type DraftScope, useConnectionStore } from "./connection";
-import { type StarterIssueDraftRef, useNewSessionStore } from "./new-session";
+import { type DraftScope, draftsLocked, useConnectionStore } from "./connection";
+import {
+  emptyNewSessionDraft,
+  getNewSessionDraft,
+  type NewSessionDraft,
+  type StarterIssueDraftRef,
+  useNewSessionStore,
+} from "./new-session";
 
 export {
   COMPOSER_SCOPED_DRAFT_STORAGE_KEY,
@@ -65,7 +71,7 @@ interface ComposerState {
   setText: (sessionId: string, text: string) => void;
   setRecipient: (sessionId: string, recipient: Draft["recipient"]) => void;
   setPmIssue: (sessionId: string, issue: Draft["pmIssue"]) => void;
-  addAttachments: (sessionId: string, items: ComposerAttachment[]) => void;
+  addAttachments: (sessionId: string, items: ComposerAttachment[], scope?: DraftScope | null) => void;
   removeAttachment: (sessionId: string, id: string) => void;
   clear: (sessionId: string) => void;
   setOptions: (sessionId: string, options: Partial<TurnOptions>, fallback: TurnOptions) => void;
@@ -74,6 +80,10 @@ interface ComposerState {
 
 const empty: Draft = { text: "", attachments: [] };
 
+function clearedDraft(draft: Draft): Draft {
+  return draft.recipient ? { ...empty, recipient: draft.recipient } : empty;
+}
+
 export function getDraft(state: { drafts: Record<string, Draft> }, sessionId: string): Draft {
   return state.drafts[sessionId] ?? empty;
 }
@@ -81,12 +91,17 @@ export function getDraft(state: { drafts: Record<string, Draft> }, sessionId: st
 export const newSessionDraftKey = (projectId: string) => `new:${projectId}`;
 
 function save(drafts: Record<string, Draft>) {
-  return writeScopedComposerDrafts({ drafts, newSessions: useNewSessionStore.getState().drafts });
+  const { auth, draftScope } = useConnectionStore.getState();
+  if (auth !== "ok" || !draftScope) return null;
+  return writeScopedComposerDrafts(draftScope, {
+    drafts,
+    newSessions: useNewSessionStore.getState().drafts,
+  });
 }
 
 export const useComposerStore = create<ComposerState>()((set) => {
   const update = (id: string, change: (draft: Draft) => Draft) => {
-    if (useConnectionStore.getState().auth === "unauthorized") return;
+    if (draftsLocked(useConnectionStore.getState())) return;
     set((s) => {
       const drafts = { ...s.drafts, [id]: change(getDraft(s, id)) };
       return { drafts, storageWarning: save(drafts) };
@@ -100,18 +115,30 @@ export const useComposerStore = create<ComposerState>()((set) => {
     setText: (id, text) => update(id, (d) => ({ ...d, text })),
     setRecipient: (id, recipient) => update(id, (d) => ({ ...d, recipient })),
     setPmIssue: (id, pmIssue) => update(id, (d) => ({ ...d, pmIssue })),
-    addAttachments: (id, items) =>
-      update(id, (d) => ({ ...d, attachments: [...d.attachments, ...items] })),
+    addAttachments: (id, items, scope) => {
+      const append = (draft: Draft) => ({
+        ...draft,
+        attachments: [...draft.attachments, ...items],
+      });
+      if (scope && suspended) {
+        if (!sameDraftScope(scope, suspended.scope)) return;
+        updateSuspendedDraft(suspended, id, append(getDraft(suspended, id)));
+      } else {
+        update(id, append);
+      }
+    },
     removeAttachment: (id, attachmentId) =>
       update(id, (d) => ({ ...d, attachments: d.attachments.filter((a) => a.id !== attachmentId) })),
-    clear: (id) => update(id, (d) => (d.recipient ? { ...empty, recipient: d.recipient } : empty)),
-    setOptions: (sessionId, options, fallback) =>
+    clear: (id) => update(id, clearedDraft),
+    setOptions: (sessionId, options, fallback) => {
+      if (draftsLocked(useConnectionStore.getState())) return;
       set((s) => ({
         options: {
           ...s.options,
           [sessionId]: { ...(s.options[sessionId] ?? fallback), ...options },
         },
-      })),
+      }));
+    },
     focus: () => set((s) => ({ focusToken: s.focusToken + 1 })),
   };
 });
@@ -124,6 +151,11 @@ interface SuspendedDrafts extends DraftBundle {
 
 let suspended: SuspendedDrafts | null = null;
 let restoring = false;
+
+function updateSuspendedDraft(state: SuspendedDrafts, key: string, draft: Draft) {
+  state.drafts = { ...state.drafts, [key]: draft };
+  writeScopedComposerDrafts(state.scope, state);
+}
 
 function replaceDrafts({ drafts, newSessions }: DraftBundle, prior?: SuspendedDrafts | null) {
   restoring = true;
@@ -170,6 +202,55 @@ export function hydrateComposerDrafts(): void {
   }
 }
 
+export interface NewSessionSubmission {
+  projectId: string;
+  epoch: number;
+  scope: DraftScope | null;
+  draft: Draft;
+  options: NewSessionDraft;
+}
+
+export function captureNewSessionDraft(projectId: string): NewSessionSubmission {
+  return {
+    projectId,
+    epoch: getComposerDraftAuthEpoch(),
+    scope: useConnectionStore.getState().draftScope,
+    draft: getDraft(useComposerStore.getState(), newSessionDraftKey(projectId)),
+    options: getNewSessionDraft(useNewSessionStore.getState(), projectId),
+  };
+}
+
+export function completeNewSessionDraft(
+  submitted: NewSessionSubmission,
+  sessionId: string,
+  input?: UserInputInit,
+): boolean {
+  const { projectId, draft, options, scope } = submitted;
+  const key = newSessionDraftKey(projectId);
+  const held = scope ? suspended : null;
+  if (scope && held && !sameDraftScope(scope, held.scope)) return false;
+  const sessions = useNewSessionStore.getState();
+  if (input) {
+    if (held) held.firstMessages = { ...held.firstMessages, [sessionId]: input };
+    else sessions.setFirstMessage(sessionId, input);
+  }
+  const currentOptions = held
+    ? (held.newSessions[projectId] ?? emptyNewSessionDraft)
+    : getNewSessionDraft(sessions, projectId);
+  if (currentOptions !== options || getDraft(held ?? useComposerStore.getState(), key) !== draft) {
+    return false;
+  }
+  if (held) {
+    const { [projectId]: _sent, ...remaining } = held.newSessions;
+    held.newSessions = remaining;
+    updateSuspendedDraft(held, key, clearedDraft(draft));
+  } else {
+    useComposerStore.getState().clear(key);
+    sessions.reset(projectId);
+  }
+  return true;
+}
+
 export function restoreFailedDraft(key: string, submitted: Draft): void {
   const state = suspended ?? useComposerStore.getState();
   const live = getDraft(state, key);
@@ -177,12 +258,13 @@ export function restoreFailedDraft(key: string, submitted: Draft): void {
     live.text ||
     live.attachments.length ||
     live.pmIssue ||
-    live.recipient !== submitted.recipient
+    live.recipient?.id !== submitted.recipient?.id ||
+    live.recipient?.createdAt !== submitted.recipient?.createdAt
   ) {
     return;
   }
   if (suspended) {
-    suspended.drafts = { ...suspended.drafts, [key]: submitted };
+    updateSuspendedDraft(suspended, key, submitted);
   } else {
     const drafts = { ...state.drafts, [key]: submitted };
     useComposerStore.setState({ drafts, storageWarning: save(drafts) });
@@ -193,8 +275,7 @@ export function draftActionAllowed(epoch: number): boolean {
   const conn = useConnectionStore.getState();
   return (
     epoch === getComposerDraftAuthEpoch() &&
-    conn.auth !== "unauthorized" &&
-    !conn.checkingDrafts &&
+    !draftsLocked(conn) &&
     conn.hostMode !== "boot-hold"
   );
 }

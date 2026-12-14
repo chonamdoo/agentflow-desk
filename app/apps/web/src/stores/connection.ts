@@ -40,6 +40,10 @@ interface ConnectionState {
   resetHostConnection: () => void;
 }
 
+export function draftsLocked(state: ConnectionState): boolean {
+  return state.auth === "unauthorized" || state.checkingDrafts;
+}
+
 export const useConnectionStore = create<ConnectionState>()((set) => ({
   socket: "connecting",
   auth: "unknown",
