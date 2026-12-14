@@ -236,7 +236,7 @@ export function BotImportPanel({
   return (
     <section
       data-testid="bot-import-panel"
-      className="flex flex-col gap-3 rounded-[14px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] p-4 text-xs shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
+      className="flex flex-col gap-[var(--s3u)] rounded-[var(--r-lg)] border border-[var(--line-2)] bg-[var(--s2)] p-[var(--s4u)] text-xs shadow-[inset_0_1px_0_var(--hl)]"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-col gap-0.5">
@@ -451,7 +451,7 @@ export function BotImportPanel({
         <div className="flex flex-col gap-2.5">
           <div
             data-testid="import-authority-summary"
-            className="flex flex-col gap-2 rounded-[12px] border border-foreground/20 bg-[var(--s2,var(--secondary))] p-3 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
+            className="flex flex-col gap-[var(--s2u)] rounded-[var(--r-lg)] border border-foreground/20 bg-[var(--s2)] p-[var(--s3u)] shadow-[inset_0_1px_0_var(--hl)]"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-semibold text-foreground">

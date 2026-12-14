@@ -8,6 +8,7 @@ import {
   Webhook,
 } from "lucide-react";
 import { useState } from "react";
+import { Button } from "@/components/ui/button";
 import { duration } from "@/lib/format";
 import { type HookRun, hooksRan } from "@/lib/transcript/timeline";
 import { cn } from "@/lib/utils";
@@ -81,12 +82,13 @@ export function HookRow({ run, warn = false }: { run: HookRun; warn?: boolean })
           "rounded-lg border border-status-waiting/25 bg-status-waiting/[0.06] px-[var(--s1u)]",
       )}
     >
-      <button
+      <Button
         type="button"
+        variant="ghost"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
         title={run.source}
-        className="group/hook flex h-[26px] pointer-coarse:h-10 w-full min-w-0 items-center gap-[var(--s2u)] rounded-md px-1.5 text-left text-[13px] transition-colors hover:bg-accent/50"
+        className="group/hook flex h-[var(--sz-control-sm)] pointer-coarse:h-10 w-full min-w-0 justify-start gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s1_5u)] text-left text-[length:var(--t-ui)] font-normal transition-colors hover:bg-accent/50"
       >
         <span
           className={cn(
@@ -137,7 +139,7 @@ export function HookRow({ run, warn = false }: { run: HookRun; warn?: boolean })
             )}
           />
         </span>
-      </button>
+      </Button>
       {open && <Output run={run} />}
     </div>
   );
@@ -150,11 +152,12 @@ export function HookBatchRow({ runs }: { runs: HookRun[] }) {
   const events = [...new Set(runs.map((r) => r.event))].join(", ");
   return (
     <div>
-      <button
+      <Button
         type="button"
+        variant="ghost"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        className="group/hooks flex h-[26px] pointer-coarse:h-10 w-full min-w-0 items-center gap-[var(--s2u)] rounded-md px-1.5 text-left text-[13px] transition-colors hover:bg-accent/50"
+        className="group/hooks flex h-[var(--sz-control-sm)] pointer-coarse:h-10 w-full min-w-0 justify-start gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s1_5u)] text-left text-[length:var(--t-ui)] font-normal transition-colors hover:bg-accent/50"
       >
         <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
           <Webhook className="size-3.5" />
@@ -172,7 +175,7 @@ export function HookBatchRow({ runs }: { runs: HookRun[] }) {
             )}
           />
         </span>
-      </button>
+      </Button>
       {open && (
         <div className="relative mt-0.5 ml-[13px] border-l border-border pl-2.5">
           {runs.map((run) => (
