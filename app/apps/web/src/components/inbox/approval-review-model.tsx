@@ -25,7 +25,8 @@ export interface ApprovalEvidenceSummary {
   readonly scopeMismatchNotice: string | null;
   readonly requiresStrictEvidenceGate: boolean;
   readonly hasVerifiableEvidence: boolean;
-  readonly hasConfirmedRevision: boolean;
+  readonly hasConfirmedFileVersion: boolean;
+  readonly actionHash: string | null;
   readonly approvalBlockedReason: string | null;
 }
 
@@ -169,6 +170,20 @@ function extractToolInputExcerpts(toolInput: unknown): {
   return { beforeExcerpt, afterExcerpt, diffExcerpt };
 }
 
+const ACTION_HASH_RE = /^(?:sha256:)?[0-9a-f]{64}$/i;
+
+export function isDistinctFileVersion(
+  revision: string | number | null | undefined,
+  actionHash?: string | null,
+): boolean {
+  if (revision === undefined || revision === null) return false;
+  const trimmed = String(revision).trim();
+  if (trimmed.length === 0) return false;
+  if (actionHash && trimmed === actionHash.trim()) return false;
+  if (ACTION_HASH_RE.test(trimmed)) return false;
+  return true;
+}
+
 export function extractApprovalEvidence(
   item: ItemOf<"approval_request">,
   opts: {
@@ -179,12 +194,20 @@ export function extractApprovalEvidence(
     } | null;
     readonly projectName?: string | null;
     readonly revision?: string | number | null;
+    readonly actionHash?: string | null;
     readonly disconnected?: boolean;
     readonly requireStrictEvidence?: boolean;
   } = {},
 ): ApprovalEvidenceSummary {
   const paths = (item.paths ?? []).map((p) => p.trim()).filter((p) => p.length > 0);
   const excerpts = extractToolInputExcerpts(item.toolInput);
+  const toolInputRec =
+    typeof item.toolInput === "object" && item.toolInput !== null && !Array.isArray(item.toolInput)
+      ? (item.toolInput as Record<string, unknown>)
+      : null;
+  const actionHash =
+    opts.actionHash?.trim() ||
+    (toolInputRec ? readOptionalString(toolInputRec, ["actionHash", "action_hash"]) : null);
   const files: ApprovalFileEvidence[] = paths.map((path) => ({
     path,
     beforeExcerpt: excerpts.beforeExcerpt,
@@ -222,12 +245,9 @@ export function extractApprovalEvidence(
           item.toolInput !== undefined,
       );
 
-  const hasConfirmedRevision =
+  const hasConfirmedFileVersion =
     item.requestId.trim().length > 0 &&
-    (!requiresStrictEvidenceGate ||
-      (opts.revision !== undefined &&
-        opts.revision !== null &&
-        String(opts.revision).trim().length > 0));
+    (!requiresStrictEvidenceGate || isDistinctFileVersion(opts.revision, actionHash));
 
   let approvalBlockedReason: string | null = null;
   if (opts.disconnected) {
@@ -236,8 +256,9 @@ export function extractApprovalEvidence(
   } else if (requiresStrictEvidenceGate && !hasVerifiableEvidence) {
     approvalBlockedReason =
       "변경 파일 경로와 확인 가능한 변경 전후 원문이 없어 승인을 진행할 수 없습니다.";
-  } else if (requiresStrictEvidenceGate && !hasConfirmedRevision) {
-    approvalBlockedReason = "최신 버전 식별자를 확인할 수 없어 승인을 차단했습니다.";
+  } else if (requiresStrictEvidenceGate && !hasConfirmedFileVersion) {
+    approvalBlockedReason =
+      "최신 파일·요청 버전을 확인할 수 없어 승인을 차단했습니다 (actionHash는 파일 버전이 아닙니다).";
   }
 
   return {
@@ -248,7 +269,8 @@ export function extractApprovalEvidence(
     scopeMismatchNotice,
     requiresStrictEvidenceGate,
     hasVerifiableEvidence,
-    hasConfirmedRevision,
+    hasConfirmedFileVersion,
+    actionHash,
     approvalBlockedReason,
   };
 }

@@ -15,6 +15,7 @@ export {
   buildApprovalScopeKey,
   dedupeApprovalInboxItems,
   extractApprovalEvidence,
+  isDistinctFileVersion,
   prioritizeActionableItems,
   resolveSafeApprovalTarget,
   type SafeApprovalNavigationTarget,

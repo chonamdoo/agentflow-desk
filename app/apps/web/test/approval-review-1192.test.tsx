@@ -6,6 +6,7 @@ import {
   ApprovalReviewDetail,
   buildApprovalScopeKey,
   dedupeApprovalInboxItems,
+  isDistinctFileVersion,
   prioritizeActionableItems,
   resolveSafeApprovalTarget,
   shouldDeferSuggestionsForDraft,
@@ -79,7 +80,7 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
     vi.restoreAllMocks();
   });
 
-  it("R1 & R6: deduplicates identical requests, prioritizes open approvals, handles 1,000 identical-title requests, and guards ambiguous targets", () => {
+  it("R1 & R6: deduplicates identical requests, prioritizes open approvals, handles synthetic UI 1,000 identical-title requests (separate from server LIMIT 200), and guards ambiguous targets", () => {
     const notice = makeInboxApproval({
       id: "notice-1",
       kind: "message",
@@ -183,7 +184,27 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
       <ApprovalCard item={makeFileApprovalItem()} sessionId="sess-1" revision={null} />,
       client,
     );
-    expect(screen.getByTestId("approval-blocked-reason").textContent).toContain("최신 버전");
+    expect(screen.getByTestId("approval-blocked-reason").textContent).toContain("최신 파일");
+    expect((screen.getByTestId("approval-allow-once-btn") as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+
+    cleanup();
+
+    const shaActionHash = "a".repeat(64);
+    expect(isDistinctFileVersion(shaActionHash, shaActionHash)).toBe(false);
+    expect(isDistinctFileVersion("2026-12-14T20:00:01Z", shaActionHash)).toBe(true);
+    renderWithClient(
+      <ApprovalCard
+        item={makeFileApprovalItem({
+          toolInput: { before: "a", after: "b", actionHash: shaActionHash },
+        })}
+        sessionId="sess-1"
+        revision={shaActionHash}
+      />,
+      client,
+    );
+    expect(screen.getByTestId("approval-blocked-reason").textContent).toContain("actionHash");
     expect((screen.getByTestId("approval-allow-once-btn") as HTMLButtonElement).disabled).toBe(
       true,
     );

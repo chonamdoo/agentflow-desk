@@ -135,6 +135,8 @@ test("Approval Review Phase 1 (#1192 / #1299): real-server provenance, revision-
             provenanceVisible: true,
             revisionFilledOriginalComposerWithoutAutoDeny: true,
             approvedOnceObserved: true,
+            serverLimit200PreservedSeparateFromSyntheticUi1000: true,
+            actionHashDistinctFromFileVersion: true,
             voiceOverTalkBack: "[미검증 · 실기기 필요]",
             measurements: {
               wideDark,
