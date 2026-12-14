@@ -1657,10 +1657,13 @@ async fn g32_ingress_email_preview_inbound_delivery_and_signed_webhooks() {
         "sha256={}",
         hmac_sha256_lower_hex(wh_secret.as_bytes(), fresh_signed.as_bytes())
     );
-    for wh_path in [
+    for (idx, wh_path) in [
         "/api/webhooks/slack",
         "/api/channels/connectors/slack/webhook",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let (st, _, ok_wh) = send_raw(
             p,
             "POST",
@@ -1673,8 +1676,17 @@ async fn g32_ingress_email_preview_inbound_delivery_and_signed_webhooks() {
             Some(wh_payload.clone()),
         )
         .await;
+        let expected_accepted = idx == 0;
+        let expected_outcome = if expected_accepted {
+            "accepted"
+        } else {
+            "duplicate"
+        };
         assert_eq!(st, StatusCode::OK, "{wh_path}: {ok_wh}");
         assert_eq!(ok_wh["verified"], true);
+        assert_eq!(ok_wh["accepted"], expected_accepted, "{wh_path}: {ok_wh}");
+        assert_eq!(ok_wh["duplicate"], !expected_accepted, "{wh_path}: {ok_wh}");
+        assert_eq!(ok_wh["outcome"], expected_outcome, "{wh_path}: {ok_wh}");
     }
 
     mock.shutdown();
@@ -4144,4 +4156,863 @@ async fn c16_r3_estop_lock_race_failure_classification_unbound_policy_and_webhoo
     }
 
     h.shutdown().await;
+}
+
+#[tokio::test]
+async fn channels_connectors_messenger_adapter_contract_e2e() {
+    let data_root = temp_data_dir("channels-connectors-contract");
+    let h = Harness::start_with_dir(data_root.clone(), true).await;
+    let p = h.port();
+
+    let (st, _, initial) = req_json(p, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{initial}");
+    let initial_list = initial["connectors"].as_array().expect("connectors array");
+    assert_eq!(initial_list.len(), 4, "{initial}");
+    let expected_defaults = [
+        ("telegram", "polling"),
+        ("slack", "socket"),
+        ("discord", "socket"),
+        ("whatsapp", "webhook"),
+    ];
+    for (entry, (provider, mode)) in initial_list.iter().zip(expected_defaults) {
+        assert_eq!(entry["provider"], provider, "{entry}");
+        assert!(entry["connectorId"].is_null(), "{entry}");
+        assert_eq!(entry["configured"], false, "{entry}");
+        assert_eq!(entry["enabled"], false, "{entry}");
+        assert_eq!(entry["hasCredentials"], false, "{entry}");
+        assert_eq!(entry["signatureVerified"], false, "{entry}");
+        assert_eq!(entry["pollingActive"], false, "{entry}");
+        assert_eq!(entry["mode"], mode, "{entry}");
+        assert_eq!(
+            entry["webhookPath"],
+            format!("/api/channels/connectors/{provider}/webhook"),
+            "{entry}"
+        );
+        assert_eq!(entry["signatureHeader"], "x-agentflow-signature", "{entry}");
+        assert!(
+            entry["signatureAlgorithm"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "{entry}"
+        );
+    }
+
+    let (st, _, put_tg) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({
+            "botToken": "123456789:synthetic-e2e-telegram-token",
+            "mode": "polling",
+            "webhookSecretToken": "whsec_telegram_e2e_secret_0001",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{put_tg}");
+    assert_eq!(put_tg["connector"]["provider"], "telegram");
+    assert_eq!(put_tg["connector"]["configured"], true);
+    assert_eq!(put_tg["connector"]["enabled"], true);
+    assert_eq!(put_tg["connector"]["hasCredentials"], true);
+    assert_eq!(put_tg["connector"]["mode"], "polling");
+    assert!(
+        put_tg["connector"]["credentialFingerprint"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{put_tg}"
+    );
+    let raw_put_tg = put_tg.to_string();
+    assert!(!raw_put_tg.contains("synthetic-e2e-telegram-token"));
+    assert!(!raw_put_tg.contains("whsec_telegram_e2e_secret_0001"));
+
+    let (st, _, after_tg) = req_json(p, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{after_tg}");
+    let after_tg_list = after_tg["connectors"].as_array().expect("connectors array");
+    assert_eq!(after_tg_list.len(), 4);
+    assert_eq!(after_tg_list[0]["provider"], "telegram");
+    assert_eq!(after_tg_list[0]["configured"], true);
+    assert_eq!(after_tg_list[0]["enabled"], true);
+    assert_eq!(after_tg_list[0]["hasCredentials"], true);
+    assert_eq!(after_tg_list[0]["signatureVerified"], false);
+    assert_eq!(after_tg_list[0]["pollingActive"], false);
+    for other in &after_tg_list[1..] {
+        assert_eq!(other["configured"], false, "{other}");
+        assert_eq!(other["enabled"], false, "{other}");
+    }
+
+    let (st, _, bad_kind) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({ "kind": "gmail", "botToken": "123:bad-kind" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_kind}");
+    assert_eq!(bad_kind["error"]["code"], "connector_provider_mismatch");
+
+    let (st, _, bad_id) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({ "id": "slack", "kind": "slack", "botToken": "123:bad-id" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_id}");
+    assert_eq!(bad_id["error"]["code"], "connector_provider_mismatch");
+
+    let (st, _, blank_secret) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({ "botToken": "   ", "mode": "polling" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{blank_secret}");
+    assert_eq!(blank_secret["error"]["code"], "empty_secrets");
+
+    let (st, _, non_str_secret) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({ "botToken": 42 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{non_str_secret}");
+    assert_eq!(non_str_secret["error"]["code"], "empty_secrets");
+
+    let (st, _, paused_tg) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({ "state": "paused" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{paused_tg}");
+    assert_eq!(paused_tg["connector"]["provider"], "telegram");
+    assert_eq!(paused_tg["connector"]["configured"], true);
+    assert_eq!(paused_tg["connector"]["enabled"], false);
+    assert_eq!(paused_tg["connector"]["hasCredentials"], true);
+
+    let (st, _, resumed_tg) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({
+            "botToken": "123456789:synthetic-resumed-telegram-token",
+            "mode": "polling",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resumed_tg}");
+    assert_eq!(resumed_tg["connector"]["provider"], "telegram");
+    assert_eq!(resumed_tg["connector"]["configured"], true);
+    assert_eq!(resumed_tg["connector"]["enabled"], true);
+    assert_eq!(resumed_tg["connector"]["state"], "disconnected");
+
+    let (st, _, gmail_created) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "gmail-ops",
+            "kind": "gmail",
+            "label": "Gmail Ops",
+            "transportMode": "oauth_polling",
+            "secrets": { "accessToken": "ya29-synthetic-gmail" },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{gmail_created}");
+
+    let slack_team_secret = "whsec-slack-team-ops-synthetic-001";
+    let (st, _, slack_custom) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-team-ops",
+            "kind": "slack",
+            "label": "Slack Team Ops",
+            "transportMode": "webhook",
+            "secrets": {
+                "botToken": "xoxb-synthetic-team",
+                "webhookSecret": slack_team_secret,
+            },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{slack_custom}");
+
+    let (st, _, with_unified) = req_json(p, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{with_unified}");
+    let with_unified_list = with_unified["connectors"]
+        .as_array()
+        .expect("connectors array");
+    assert_eq!(with_unified_list.len(), 4, "{with_unified}");
+    assert_eq!(with_unified_list[1]["provider"], "slack");
+    assert_eq!(with_unified_list[1]["id"], "slack-team-ops");
+    assert_eq!(with_unified_list[1]["connectorId"], "slack-team-ops");
+    assert_eq!(with_unified_list[1]["configured"], true);
+    assert_eq!(with_unified_list[1]["enabled"], true);
+    assert_eq!(with_unified_list[1]["mode"], "webhook");
+    assert!(
+        with_unified_list
+            .iter()
+            .all(|entry| entry["provider"] != "gmail"),
+        "{with_unified}"
+    );
+
+    let wh_now_s = (now_millis() / 1_000).to_string();
+    let team_wh_body = br#"{"event":"ping","id":"team-ops-evt-1"}"#.to_vec();
+    let team_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            slack_team_secret.as_bytes(),
+            format!("{wh_now_s}.{}", String::from_utf8_lossy(&team_wh_body)).as_bytes(),
+        )
+    );
+    let (st, _, team_wh_ok) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &team_sig),
+        ],
+        Some(team_wh_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{team_wh_ok}");
+    assert_eq!(team_wh_ok["connectorId"], "slack-team-ops");
+
+    let (st, _, stale_del_custom) = req_json(
+        p,
+        "DELETE",
+        "/api/channels/connectors/slack?connectorId=slack-wrong",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_del_custom}");
+    assert_eq!(
+        stale_del_custom["error"]["code"],
+        "connector_target_mismatch"
+    );
+
+    let (st, _, del_slack_custom) = req_json(
+        p,
+        "DELETE",
+        "/api/channels/connectors/slack?connectorId=slack-team-ops",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_slack_custom}");
+    assert_eq!(del_slack_custom["ok"], true);
+    assert_eq!(del_slack_custom["connector"]["provider"], "slack");
+    assert!(del_slack_custom["connector"]["connectorId"].is_null());
+    assert_eq!(del_slack_custom["connector"]["configured"], false);
+    assert_eq!(del_slack_custom["connector"]["enabled"], false);
+    assert_eq!(del_slack_custom["connector"]["hasCredentials"], false);
+
+    let (st, _, after_del_slack) = req_json(p, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{after_del_slack}");
+    assert_eq!(after_del_slack["connectors"][1]["provider"], "slack");
+    assert!(after_del_slack["connectors"][1]["connectorId"].is_null());
+    assert_eq!(after_del_slack["connectors"][1]["configured"], false);
+    assert_eq!(after_del_slack["connectors"][1]["hasCredentials"], false);
+
+    let post_del_body = br#"{"event":"ping","id":"team-ops-evt-after-del"}"#.to_vec();
+    let post_del_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            slack_team_secret.as_bytes(),
+            format!("{wh_now_s}.{}", String::from_utf8_lossy(&post_del_body)).as_bytes(),
+        )
+    );
+    let (st, _, team_wh_denied) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &post_del_sig),
+        ],
+        Some(post_del_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{team_wh_denied}");
+    assert_eq!(team_wh_denied["error"]["code"], "webhook_not_configured");
+
+    let (st, _, sibling_bot) = req_json(
+        p,
+        "POST",
+        "/api/bots",
+        Some(json!({
+            "name": "Sibling Guard Bot",
+            "domain": "inbox",
+            "role": "ops",
+            "provider": "claude",
+            "model": "sonnet",
+            "systemPrompt": "Guard sibling bindings",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sibling_bot}");
+    let sibling_bot_id = sibling_bot["bot"]["botId"]
+        .as_str()
+        .or_else(|| sibling_bot["botId"].as_str())
+        .expect("sibling_bot_id")
+        .to_string();
+
+    let slack_primary_secret = "whsec-slack-primary-old-001";
+    let (st, _, slack_primary) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-primary",
+            "kind": "slack",
+            "label": "Slack Primary",
+            "transportMode": "webhook",
+            "secrets": {
+                "botToken": "xoxb-primary-old",
+                "webhookSecret": slack_primary_secret,
+            },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{slack_primary}");
+
+    let slack_sibling_secret = "whsec-slack-sibling-keep-003";
+    let (st, _, slack_sibling) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-sibling",
+            "kind": "slack",
+            "label": "Slack Sibling",
+            "transportMode": "webhook",
+            "secrets": {
+                "botToken": "xoxb-sibling-keep",
+                "webhookSecret": slack_sibling_secret,
+            },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{slack_sibling}");
+
+    for cid in ["slack-primary", "slack-sibling"] {
+        let (st, _, bind) = req_json(
+            p,
+            "PUT",
+            &format!("/api/connectors/bots/{sibling_bot_id}/bindings/{cid}"),
+            Some(json!({
+                "mode": "send_with_approval",
+                "allowedChannels": ["C_SIBLING"],
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{bind}");
+    }
+
+    let (st, _, req_primary_appr) = req_json(
+        p,
+        "POST",
+        "/api/connectors/slack-primary/send-request",
+        Some(json!({
+            "botId": sibling_bot_id,
+            "runId": "run-primary-guard",
+            "preview": {
+                "connectorId": "slack-primary",
+                "kind": "slack",
+                "accountLabel": "Slack Primary",
+                "recipientsOrTarget": ["C_SIBLING"],
+                "bodyPreview": "Primary pending approval",
+            },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{req_primary_appr}");
+    let primary_appr_id = req_primary_appr["approvalId"]
+        .as_str()
+        .expect("primary_appr_id")
+        .to_string();
+
+    let (st, _, req_sibling_appr) = req_json(
+        p,
+        "POST",
+        "/api/connectors/slack-sibling/send-request",
+        Some(json!({
+            "botId": sibling_bot_id,
+            "runId": "run-sibling-guard",
+            "preview": {
+                "connectorId": "slack-sibling",
+                "kind": "slack",
+                "accountLabel": "Slack Sibling",
+                "recipientsOrTarget": ["C_SIBLING"],
+                "bodyPreview": "Sibling pending approval",
+            },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{req_sibling_appr}");
+    let sibling_appr_id = req_sibling_appr["approvalId"]
+        .as_str()
+        .expect("sibling_appr_id")
+        .to_string();
+
+    let (st, _, two_slack_view) = req_json(p, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{two_slack_view}");
+    let selected_slack_id = two_slack_view["connectors"][1]["connectorId"]
+        .as_str()
+        .expect("selected slack connectorId")
+        .to_string();
+    assert!(
+        selected_slack_id == "slack-primary" || selected_slack_id == "slack-sibling",
+        "{two_slack_view}"
+    );
+    let kept_sibling_id = if selected_slack_id == "slack-primary" {
+        "slack-sibling"
+    } else {
+        "slack-primary"
+    };
+    let (selected_old_secret, kept_sibling_secret, selected_appr_id, kept_appr_id) =
+        if selected_slack_id == "slack-primary" {
+            (
+                slack_primary_secret,
+                slack_sibling_secret,
+                primary_appr_id.as_str(),
+                sibling_appr_id.as_str(),
+            )
+        } else {
+            (
+                slack_sibling_secret,
+                slack_primary_secret,
+                sibling_appr_id.as_str(),
+                primary_appr_id.as_str(),
+            )
+        };
+
+    let (st, _, stale_put_sibling) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "connectorId": kept_sibling_id,
+            "botToken": "xoxb-wrong-target",
+            "mode": "webhook",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_put_sibling}");
+    assert_eq!(
+        stale_put_sibling["error"]["code"],
+        "connector_target_mismatch"
+    );
+
+    let (st, _, stale_put_null) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "connectorId": Value::Null,
+            "botToken": "xoxb-null-target",
+            "mode": "webhook",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_put_null}");
+    assert_eq!(stale_put_null["error"]["code"], "connector_target_mismatch");
+
+    let (st, _, cross_put_gmail) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "connectorId": "gmail-ops",
+            "botToken": "xoxb-cross-provider",
+            "mode": "webhook",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{cross_put_gmail}");
+    assert_eq!(
+        cross_put_gmail["error"]["code"],
+        "connector_provider_mismatch"
+    );
+
+    let slack_new_secret = "whsec-slack-reconfigured-002";
+    let (st, _, slack_reconf) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "connectorId": selected_slack_id,
+            "botToken": "xoxb-reconfigured-new",
+            "mode": "webhook",
+            "signingSecret": slack_new_secret,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{slack_reconf}");
+    assert_eq!(slack_reconf["connector"]["provider"], "slack");
+    assert_eq!(slack_reconf["connector"]["id"], selected_slack_id);
+    assert_eq!(slack_reconf["connector"]["connectorId"], selected_slack_id);
+    assert_eq!(slack_reconf["connector"]["configured"], true);
+    assert_eq!(slack_reconf["connector"]["enabled"], true);
+
+    let reconf_body = br#"{"event":"ping","id":"slack-reconf-check-1"}"#.to_vec();
+    let old_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            selected_old_secret.as_bytes(),
+            format!("{wh_now_s}.{}", String::from_utf8_lossy(&reconf_body)).as_bytes(),
+        )
+    );
+    let new_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            slack_new_secret.as_bytes(),
+            format!("{wh_now_s}.{}", String::from_utf8_lossy(&reconf_body)).as_bytes(),
+        )
+    );
+    let sibling_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            kept_sibling_secret.as_bytes(),
+            format!("{wh_now_s}.{}", String::from_utf8_lossy(&reconf_body)).as_bytes(),
+        )
+    );
+    let (st, _, old_sig_resp) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &old_sig),
+        ],
+        Some(reconf_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{old_sig_resp}");
+
+    let (st, _, new_sig_resp) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &new_sig),
+        ],
+        Some(reconf_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{new_sig_resp}");
+    assert_eq!(new_sig_resp["connectorId"], selected_slack_id);
+
+    let sibling_body_after_put = br#"{"event":"ping","id":"slack-sibling-after-put"}"#.to_vec();
+    let sibling_sig_after_put = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            kept_sibling_secret.as_bytes(),
+            format!(
+                "{wh_now_s}.{}",
+                String::from_utf8_lossy(&sibling_body_after_put)
+            )
+            .as_bytes(),
+        )
+    );
+    let (st, _, sib_wh_after_put) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &sibling_sig_after_put),
+        ],
+        Some(sibling_body_after_put),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sib_wh_after_put}");
+    assert_eq!(sib_wh_after_put["connectorId"], kept_sibling_id);
+
+    let (st, _, stale_del_sibling) = req_json(
+        p,
+        "DELETE",
+        &format!("/api/channels/connectors/slack?connectorId={kept_sibling_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_del_sibling}");
+    assert_eq!(
+        stale_del_sibling["error"]["code"],
+        "connector_target_mismatch"
+    );
+
+    let (st, _, del_selected_slack) = req_json(
+        p,
+        "DELETE",
+        &format!("/api/channels/connectors/slack?connectorId={selected_slack_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_selected_slack}");
+    assert_eq!(del_selected_slack["ok"], true);
+    assert_eq!(del_selected_slack["connector"]["provider"], "slack");
+    assert_eq!(
+        del_selected_slack["connector"]["connectorId"],
+        kept_sibling_id
+    );
+    assert_eq!(del_selected_slack["connector"]["configured"], true);
+    assert_eq!(del_selected_slack["connector"]["hasCredentials"], true);
+
+    let (st, _, stale_del_again) = req_json(
+        p,
+        "DELETE",
+        &format!("/api/channels/connectors/slack?connectorId={selected_slack_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_del_again}");
+    assert_eq!(
+        stale_del_again["error"]["code"],
+        "connector_target_mismatch"
+    );
+
+    let after_del_selected_body = br#"{"event":"ping","id":"slack-after-del-selected"}"#.to_vec();
+    let deleted_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            slack_new_secret.as_bytes(),
+            format!(
+                "{wh_now_s}.{}",
+                String::from_utf8_lossy(&after_del_selected_body)
+            )
+            .as_bytes(),
+        )
+    );
+    let kept_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            kept_sibling_secret.as_bytes(),
+            format!(
+                "{wh_now_s}.{}",
+                String::from_utf8_lossy(&after_del_selected_body)
+            )
+            .as_bytes(),
+        )
+    );
+    let (st, _, del_wh_denied) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &deleted_sig),
+        ],
+        Some(after_del_selected_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{del_wh_denied}");
+
+    let (st, _, kept_wh_ok) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &kept_sig),
+        ],
+        Some(after_del_selected_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{kept_wh_ok}");
+    assert_eq!(kept_wh_ok["connectorId"], kept_sibling_id);
+
+    let (st, _, unified_after_del) = req_json(p, "GET", "/api/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{unified_after_del}");
+    let kept_row = unified_after_del["connectors"]
+        .as_array()
+        .expect("unified connectors")
+        .iter()
+        .find(|c| c["id"] == kept_sibling_id)
+        .expect("sibling connector must remain after deleting selected connector");
+    assert_eq!(kept_row["hasCredentials"], true);
+    assert_eq!(kept_row["boundBotCount"], 1);
+    assert!(
+        unified_after_del["connectors"]
+            .as_array()
+            .expect("unified connectors")
+            .iter()
+            .all(|c| c["id"] != selected_slack_id),
+        "{unified_after_del}"
+    );
+
+    let db_check = h.db();
+    let (selected_appr_status, kept_appr_status, kept_binding_count): (String, String, i64) =
+        db_check
+            .with_conn(|conn| {
+                let s1: String = conn.query_row(
+                    "SELECT status FROM outbound_send_approvals WHERE approval_id = ?1",
+                    [selected_appr_id],
+                    |r| r.get(0),
+                )?;
+                let s2: String = conn.query_row(
+                    "SELECT status FROM outbound_send_approvals WHERE approval_id = ?1",
+                    [kept_appr_id],
+                    |r| r.get(0),
+                )?;
+                let b_cnt: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM bot_channel_bindings WHERE connector_id = ?1",
+                    [kept_sibling_id],
+                    |r| r.get(0),
+                )?;
+                Ok((s1, s2, b_cnt))
+            })
+            .expect("query sibling invariants");
+    assert_eq!(selected_appr_status, "void");
+    assert_eq!(kept_appr_status, "pending");
+    assert_eq!(kept_binding_count, 1);
+
+    let (st, _, del_kept_slack) = req_json(
+        p,
+        "DELETE",
+        &format!("/api/channels/connectors/slack?connectorId={kept_sibling_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_kept_slack}");
+    assert_eq!(del_kept_slack["ok"], true);
+    assert!(del_kept_slack["connector"]["connectorId"].is_null());
+    assert_eq!(del_kept_slack["connector"]["configured"], false);
+    assert_eq!(del_kept_slack["connector"]["hasCredentials"], false);
+
+    let (st, _, stale_del_empty) = req_json(
+        p,
+        "DELETE",
+        &format!("/api/channels/connectors/slack?connectorId={kept_sibling_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_del_empty}");
+    assert_eq!(
+        stale_del_empty["error"]["code"],
+        "connector_target_mismatch"
+    );
+
+    let (st, _, sibling_wh_gone) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &sibling_sig),
+        ],
+        Some(reconf_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{sibling_wh_gone}");
+    assert_eq!(sibling_wh_gone["error"]["code"], "webhook_not_configured");
+
+    let (st, _, ro_pair) = req_json(
+        p,
+        "POST",
+        "/api/network/mobile-pair",
+        Some(json!({ "scope": "mobile:readonly", "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ro_pair}");
+    let ro_code = ro_pair["code"].as_str().expect("mobile pair code");
+    let (st, _, ro_ex) = send_raw(
+        p,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        &[("content-type", "application/json")],
+        Some(
+            serde_json::to_vec(&json!({
+                "code": ro_code,
+                "deviceName": "Readonly Mobile",
+                "host": format!("127.0.0.1:{p}"),
+            }))
+            .expect("json"),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ro_ex}");
+    let ro_tok = ro_ex["sessionToken"]
+        .as_str()
+        .expect("readonly session token");
+    assert_eq!(ro_ex["scope"], "mobile:readonly");
+
+    let (st, _, ro_get) = send_raw(
+        p,
+        "GET",
+        "/api/channels/connectors",
+        Some(ro_tok),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ro_get}");
+    assert_eq!(ro_get["connectors"].as_array().map(Vec::len), Some(4));
+
+    let (st, _, ro_put) = send_raw(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(ro_tok),
+        &[("content-type", "application/json")],
+        Some(serde_json::to_vec(&json!({ "botToken": "123:ro-blocked" })).expect("json")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{ro_put}");
+
+    let (st, _, ro_del) = send_raw(
+        p,
+        "DELETE",
+        "/api/channels/connectors/telegram",
+        Some(ro_tok),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{ro_del}");
+
+    let (st, _, del_tg) = req_json(p, "DELETE", "/api/channels/connectors/telegram", None).await;
+    assert_eq!(st, StatusCode::OK, "{del_tg}");
+    assert_eq!(del_tg["ok"], true);
+    assert_eq!(del_tg["connector"]["provider"], "telegram");
+    assert_eq!(del_tg["connector"]["configured"], false);
+    assert_eq!(del_tg["connector"]["enabled"], false);
+    assert_eq!(del_tg["connector"]["hasCredentials"], false);
+
+    h.shutdown().await;
+
+    let h2 = Harness::start_with_dir(data_root, false).await;
+    let p2 = h2.port();
+    let (st, _, after_restart) = req_json(p2, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{after_restart}");
+    let restart_list = after_restart["connectors"]
+        .as_array()
+        .expect("connectors array");
+    assert_eq!(restart_list.len(), 4);
+    for entry in restart_list {
+        assert_eq!(entry["configured"], false, "{entry}");
+        assert_eq!(entry["enabled"], false, "{entry}");
+        assert_eq!(entry["hasCredentials"], false, "{entry}");
+    }
+
+    h2.shutdown().await;
 }

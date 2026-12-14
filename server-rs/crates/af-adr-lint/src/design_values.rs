@@ -15,7 +15,12 @@ use crate::text::is_word_start;
 pub const RULE_ID: &str = "gpui-direct-design-value";
 
 const GPUI_SRC_PREFIX: &str = "experiments/desk-gpui/crates/desk-gpui/src/";
-const SSOT_FILES: [&str; 2] = ["theme.rs", "ui_components.rs"];
+const SSOT_FILES: [&str; 4] = [
+    "theme.rs",
+    "ui_components.rs",
+    "generated_spacing.rs",
+    "generated_tokens.rs",
+];
 const EXEMPT_DIRS: [&str; 2] = ["ui_components/", "gallery/"];
 const DESIGN_TOKENS_FILE: &str = "design_tokens.rs";
 const DIM_MODULE: &str = "dim";

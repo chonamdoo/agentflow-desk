@@ -86,43 +86,65 @@ object AgUiStateReducer {
 
     fun reduce(state: AgUiStreamState, event: AgUiEvent): AgUiStreamState {
         return when (event) {
-            is AgUiEvent.RunStarted -> state.copy(
-                threadId = event.threadId,
-                activeRunId = event.runId,
-                isRunning = true,
-                lastOutcome = null,
-                activeInterrupt = null,
-                lastError = null,
-                liveProgressLabel = null,
-                liveProgressPhase = null,
-                terminalRunIds = (state.terminalRunIds - event.runId).toImmutableSet(),
-                lastEventTimestamp = event.timestamp,
-            )
+            is AgUiEvent.RunStarted -> {
+                if (event.runId.trim() in state.terminalRunIds) {
+                    return state
+                }
+                state.copy(
+                    threadId = event.threadId,
+                    activeRunId = event.runId,
+                    isRunning = true,
+                    lastOutcome = null,
+                    activeInterrupt = null,
+                    lastError = null,
+                    liveProgressLabel = null,
+                    liveProgressPhase = null,
+                    lastEventTimestamp = event.timestamp,
+                )
+            }
 
-            is AgUiEvent.RunFinished -> state.copy(
-                threadId = event.threadId,
-                activeRunId = event.runId,
-                isRunning = false,
-                lastOutcome = event.outcome,
-                activeInterrupt = if (event.outcome == AgUiRunOutcome.INTERRUPT) event.interrupt else null,
-                liveProgressLabel = null,
-                liveProgressPhase = null,
-                terminalRunIds = appendBoundedId(state.terminalRunIds, event.runId),
-                lastEventTimestamp = event.timestamp,
-            )
+            is AgUiEvent.RunFinished -> {
+                val cleanRunId = event.runId.trim()
+                if (cleanRunId in state.terminalRunIds) {
+                    return state
+                }
+                val isInterrupt = event.outcome == AgUiRunOutcome.INTERRUPT
+                state.copy(
+                    threadId = event.threadId,
+                    activeRunId = event.runId,
+                    isRunning = false,
+                    lastOutcome = event.outcome,
+                    activeInterrupt = if (isInterrupt) event.interrupt else null,
+                    activeSteps = if (isInterrupt) state.activeSteps else persistentListOf(),
+                    liveProgressLabel = null,
+                    liveProgressPhase = null,
+                    terminalRunIds = if (isInterrupt) state.terminalRunIds else appendBoundedId(state.terminalRunIds, cleanRunId),
+                    lastEventTimestamp = event.timestamp,
+                )
+            }
 
-            is AgUiEvent.RunError -> state.copy(
-                threadId = event.threadId,
-                activeRunId = event.runId,
-                isRunning = false,
-                lastError = if (event.code != null) "${event.code}: ${event.message}" else event.message,
-                liveProgressLabel = null,
-                liveProgressPhase = null,
-                terminalRunIds = appendBoundedId(state.terminalRunIds, event.runId),
-                lastEventTimestamp = event.timestamp,
-            )
+            is AgUiEvent.RunError -> {
+                val cleanRunId = event.runId.trim()
+                if (cleanRunId in state.terminalRunIds) {
+                    return state
+                }
+                state.copy(
+                    threadId = event.threadId,
+                    activeRunId = event.runId,
+                    isRunning = false,
+                    lastError = if (event.code != null) "${event.code}: ${event.message}" else event.message,
+                    activeSteps = if (state.activeInterrupt == null) persistentListOf() else state.activeSteps,
+                    liveProgressLabel = null,
+                    liveProgressPhase = null,
+                    terminalRunIds = appendBoundedId(state.terminalRunIds, cleanRunId),
+                    lastEventTimestamp = event.timestamp,
+                )
+            }
 
             is AgUiEvent.StepStarted -> {
+                if (event.runId.trim() in state.terminalRunIds) {
+                    return state
+                }
                 val updatedActive = if (event.stepName in state.activeSteps) {
                     state.activeSteps
                 } else {
@@ -136,16 +158,28 @@ object AgUiStateReducer {
                 )
             }
 
-            is AgUiEvent.StepFinished -> state.copy(
-                threadId = event.threadId,
-                activeRunId = event.runId,
-                activeSteps = state.activeSteps.filterNot { it == event.stepName }.toImmutableList(),
-                completedSteps = (state.completedSteps + event.stepName).toImmutableList(),
-                lastEventTimestamp = event.timestamp,
-            )
+            is AgUiEvent.StepFinished -> {
+                if (event.runId.trim() in state.terminalRunIds) {
+                    return state
+                }
+                state.copy(
+                    threadId = event.threadId,
+                    activeRunId = event.runId,
+                    activeSteps = state.activeSteps.filterNot { it == event.stepName }.toImmutableList(),
+                    completedSteps = (state.completedSteps + event.stepName).toImmutableList(),
+                    lastEventTimestamp = event.timestamp,
+                )
+            }
 
             is AgUiEvent.TextMessageStart -> {
-                val existing = state.messages.indexOfFirst { it.messageId == event.messageId }
+                val cleanMsgId = event.messageId.trim()
+                if (cleanMsgId in state.terminalMessageIds) {
+                    return state
+                }
+                val existing = state.messages.indexOfFirst { it.messageId.trim() == cleanMsgId }
+                if (existing >= 0 && state.messages[existing].completed) {
+                    return state
+                }
                 val message = AgUiTextMessage(
                     messageId = event.messageId,
                     role = event.role,
@@ -162,7 +196,14 @@ object AgUiStateReducer {
             }
 
             is AgUiEvent.TextMessageContent -> {
-                val existing = state.messages.indexOfFirst { it.messageId == event.messageId }
+                val cleanMsgId = event.messageId.trim()
+                if (cleanMsgId in state.terminalMessageIds) {
+                    return state
+                }
+                val existing = state.messages.indexOfFirst { it.messageId.trim() == cleanMsgId }
+                if (existing >= 0 && state.messages[existing].completed) {
+                    return state
+                }
                 val updated = if (existing >= 0) {
                     state.messages.toMutableList().apply {
                         val prev = this[existing]

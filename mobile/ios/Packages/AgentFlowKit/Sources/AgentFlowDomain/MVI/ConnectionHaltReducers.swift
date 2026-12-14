@@ -47,6 +47,11 @@ public struct ConnectionState: Sendable, Equatable {
     /// Set only after a failure that left the same QR safe to use again.
     public var pairingRetry: PairingRetry?
     public var pairingAttemptId: UInt64
+    public private(set) var pairedGeneration: UInt64 = 0
+
+    mutating func didPair() {
+        pairedGeneration &+= 1
+    }
     public var biometricRegistered: Bool
     public var notificationsAllowed: Bool?
     public var devices: [PairedDevice]
@@ -349,6 +354,7 @@ public struct ConnectionReducer: MviReducer {
             guard attemptId == next.pairingAttemptId else {
                 return ReduceResult(state: next)
             }
+            next.didPair()
             next.pairingAttemptId &+= 1
             next.isPairing = false
             next.pairingInput = ""

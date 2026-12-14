@@ -1,4 +1,7 @@
 import type { CSSProperties, ReactNode } from "react";
+import { Badge } from "@/components/ui/badge";
+import type { DsIconName } from "@/components/ui/ds-icon";
+import { cn } from "@/lib/utils";
 
 export type ToneKey =
   | "running"
@@ -13,37 +16,35 @@ export type ToneKey =
   | "taint";
 
 export const TONE_VARS: Record<ToneKey, string> = {
-  running: "var(--running, var(--status-running))",
-  needs: "var(--needs, var(--status-waiting))",
-  done: "var(--done, var(--status-done))",
-  failed: "var(--failed, var(--status-failed))",
-  idle: "var(--idle, var(--status-idle))",
-  refusal: "var(--refusal, oklch(0.705 0.050 250))",
-  sealed: "var(--sealed, oklch(0.720 0.170 278))",
-  human: "var(--human, oklch(0.735 0.145 212))",
-  merged: "var(--merged, oklch(0.745 0.140 302))",
-  taint: "var(--taint, oklch(0.715 0.180 332))",
+  running: "var(--running)",
+  needs: "var(--needs)",
+  done: "var(--done)",
+  failed: "var(--failed)",
+  idle: "var(--idle)",
+  refusal: "var(--refusal)",
+  sealed: "var(--sealed)",
+  human: "var(--human)",
+  merged: "var(--merged)",
+  taint: "var(--taint)",
 };
 
-export const AF_SURFACE_CARD = "ds-lift-1 rounded-[16px] bg-[var(--s1,var(--card))]";
+export const AF_SURFACE_CARD = "ds-lift-1 rounded-[var(--r-xl)] bg-[var(--s1)]";
 
-export const AF_SURFACE_WELL =
-  "rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]";
+export const AF_SURFACE_WELL = "rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--sunk)]";
 
-export const AF_SURFACE_LIST =
-  "ds-lift-1 overflow-hidden rounded-[12px] bg-[var(--s1,var(--card))]";
+export const AF_SURFACE_LIST = "ds-lift-1 overflow-hidden rounded-[var(--r-lg)] bg-[var(--s1)]";
 
 export const AF_BTN_ACTION =
-  "ds-press inline-flex items-center justify-center gap-1.5 rounded-[9px] border-0 bg-[var(--action,var(--foreground))] px-3 py-1.5 text-[12px] font-semibold text-[var(--action-ink,var(--background))] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action,var(--foreground))_90%,var(--bg,var(--background)))] hover:shadow-[var(--lift-2)] disabled:cursor-not-allowed disabled:opacity-40";
+  "ds-press inline-flex items-center justify-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border-0 bg-[var(--action)] px-[var(--s3u)] py-[var(--s1_5u)] text-[length:var(--t-ui)] font-semibold text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))] hover:shadow-[var(--lift-2)] disabled:cursor-not-allowed disabled:opacity-[var(--op-disabled)]";
 
 export const AF_BTN_SECONDARY =
-  "ds-press inline-flex items-center justify-center gap-1.5 rounded-[9px] border border-[var(--line-2,var(--input))] bg-[var(--s2,var(--secondary))] px-3 py-1.5 text-[12px] font-semibold text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),var(--lift-1)] hover:bg-[var(--s3,var(--accent))] hover:shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),var(--lift-2)] disabled:cursor-not-allowed disabled:opacity-40";
+  "ds-press inline-flex items-center justify-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[var(--line-2)] bg-[var(--s2)] px-[var(--s3u)] py-[var(--s1_5u)] text-[length:var(--t-ui)] font-semibold text-foreground shadow-[inset_0_1px_0_var(--hl),var(--lift-1)] hover:bg-[var(--s3)] hover:shadow-[inset_0_1px_0_var(--hl-2),var(--lift-2)] disabled:cursor-not-allowed disabled:opacity-[var(--op-disabled)]";
 
 export const AF_BTN_DANGER =
-  "ds-press inline-flex items-center justify-center gap-1.5 rounded-[9px] border border-[color-mix(in_oklch,var(--failed,var(--status-failed))_38%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_15%,transparent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--failed,var(--status-failed))] hover:bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_22%,transparent)] disabled:cursor-not-allowed disabled:opacity-40";
+  "ds-press inline-flex items-center justify-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--failed)_38%,transparent)] bg-[color-mix(in_oklch,var(--failed)_15%,transparent)] px-[var(--s3u)] py-[var(--s1_5u)] text-[length:var(--t-ui)] font-semibold text-[var(--failed)] hover:bg-[color-mix(in_oklch,var(--failed)_22%,transparent)] disabled:cursor-not-allowed disabled:opacity-[var(--op-disabled)]";
 
 export const AF_INPUT_CLASS =
-  "rounded-[9px] border border-[var(--line-2,var(--input))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] disabled:opacity-45";
+  "rounded-[var(--r-md)] border border-[var(--line-2)] bg-[var(--sunk)] px-[var(--s2_5u)] py-[var(--s1_5u)] text-xs text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] disabled:opacity-[var(--op-muted)]";
 
 export type StatusGlyphKind =
   | "queued"
@@ -254,9 +255,26 @@ export function toneSurfaceStyle(tone: ToneKey): CSSProperties {
   const color = TONE_VARS[tone];
   return {
     background: `color-mix(in oklch, ${color} 9%, transparent)`,
-    boxShadow: `inset 0 1px 0 var(--hl, oklch(1 0 0 / 7%)), inset 0 0 0 1px color-mix(in oklch, ${color} 42%, transparent)`,
+    boxShadow: `inset 0 1px 0 var(--hl), inset 0 0 0 1px color-mix(in oklch, ${color} 42%, transparent)`,
   };
 }
+
+const GLYPH_TO_DS_ICON: Record<StatusGlyphKind, DsIconName> = {
+  queued: "queued",
+  working: "working",
+  needs: "needs",
+  blocked: "blocked",
+  paused: "paused",
+  done: "ready",
+  branch: "branch",
+  merged: "merged",
+  aborting: "aborting",
+  cancelled: "cancelled",
+  idle: "idle",
+  shield: "shield",
+  lock: "lock",
+  alert: "warn",
+};
 
 export function ToneBadge({
   tone,
@@ -274,14 +292,17 @@ export function ToneBadge({
   readonly dataAttr?: Record<string, string>;
 }) {
   return (
-    <span
+    <Badge
+      tone={tone}
+      icon={glyph ? GLYPH_TO_DS_ICON[glyph] : undefined}
       data-testid={testId}
       {...dataAttr}
-      style={tonePillStyle(tone)}
-      className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] leading-[15px] font-semibold whitespace-nowrap ${className ?? ""}`}
+      className={cn(
+        "shrink-0 gap-[var(--s1_5u)] px-[var(--s2_5u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] leading-[var(--lh-2xs)] font-semibold",
+        className,
+      )}
     >
-      {glyph ? <StatusGlyph kind={glyph} className="size-3 shrink-0" /> : null}
-      <span>{children}</span>
-    </span>
+      {children}
+    </Badge>
   );
 }

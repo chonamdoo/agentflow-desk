@@ -121,16 +121,40 @@ export const UsageQuery = z.object({
 export type UsageQuery = z.infer<typeof UsageQuery>;
 
 /** Totals over a set of ledger rows. */
+export const UsageCostStatus = z.enum(["no_data", "unknown", "partial", "estimated", "reported"]);
+export type UsageCostStatus = z.infer<typeof UsageCostStatus>;
+
+export const UsageDataStatus = z.enum(["no_data", "observed"]);
+export type UsageDataStatus = z.infer<typeof UsageDataStatus>;
+
+export const ContextUsageStatus = z.enum(["unknown", "observed"]);
+export type ContextUsageStatus = z.infer<typeof ContextUsageStatus>;
+
+export const CompactionOwner = z.enum(["session", "user", "provider"]);
+export type CompactionOwner = z.infer<typeof CompactionOwner>;
+
+export const CompactionSource = z.enum([
+  "session_override",
+  "session_provider_delegation",
+  "user_setting",
+  "provider_default",
+]);
+export type CompactionSource = z.infer<typeof CompactionSource>;
+
+export const CompactionInheritedFrom = z.enum(["global", "provider"]);
+export type CompactionInheritedFrom = z.infer<typeof CompactionInheritedFrom>;
+
 export const UsageTotals = z.object({
   ...TokenCounts.shape,
+  totalTokens: z.int().nonnegative().optional(),
   costUsd: z.number().nonnegative(),
-  /** Part of `costUsd` that is estimated rather than reported. */
+  resolvedCostUsd: z.number().nonnegative().nullable().optional(),
+  costStatus: UsageCostStatus.optional(),
+  usageStatus: UsageDataStatus.optional(),
   estimatedCostUsd: z.number().nonnegative(),
-  /** Turns whose model has no price and no reported cost. */
   unpricedTurns: z.int().nonnegative(),
   turns: z.int().nonnegative(),
   sessions: z.int().nonnegative(),
-  /** Cache reads / (cache reads + cache writes + uncached input); null with no input. */
   cacheHitRate: z.number().min(0).max(1).nullable(),
 });
 export type UsageTotals = z.infer<typeof UsageTotals>;
@@ -245,14 +269,74 @@ export const SubagentCost = z.object({
 });
 export type SubagentCost = z.infer<typeof SubagentCost>;
 
-/** `GET /api/usage/sessions/:id`: totals for the session header plus per-turn rows. */
+export const SessionCompactionPolicy = z.object({
+  owner: CompactionOwner,
+  source: CompactionSource,
+  inheritedFrom: CompactionInheritedFrom.nullable(),
+  thresholdPercent: z.int().min(1).max(100).nullable(),
+  thresholdTokens: z.int().nonnegative().nullable(),
+  wouldTrigger: z.boolean().nullable(),
+  autoCompactCount: z.int().nonnegative(),
+  manualCompactCount: z.int().nonnegative(),
+  totalCompactCount: z.int().nonnegative(),
+});
+export type SessionCompactionPolicy = z.infer<typeof SessionCompactionPolicy>;
+
+export const SessionContextUsage = z
+  .object({
+    model: z.string().nullable(),
+    usageStatus: ContextUsageStatus,
+    usedTokens: z.int().nonnegative().nullable(),
+    remainingTokens: z.int().nonnegative().nullable(),
+    contextWindowTokens: z.int().nonnegative().nullable(),
+    usedPercent: z.number().nonnegative().nullable(),
+    compaction: SessionCompactionPolicy,
+  })
+  .superRefine((value, ctx) => {
+    if (value.usageStatus === "unknown") {
+      if (value.usedTokens !== null) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["usedTokens"],
+          message: "unknown context usage must have null usedTokens",
+        });
+      }
+      if (value.remainingTokens !== null) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["remainingTokens"],
+          message: "unknown context usage must have null remainingTokens",
+        });
+      }
+      if (value.usedPercent !== null) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["usedPercent"],
+          message: "unknown context usage must have null usedPercent",
+        });
+      }
+      return;
+    }
+    if (value.usedTokens === null) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["usedTokens"],
+        message: "observed context usage must include numeric usedTokens",
+      });
+    }
+  });
+export type SessionContextUsage = z.infer<typeof SessionContextUsage>;
+
 export const SessionUsage = z.object({
   sessionId: Id,
   totals: UsageTotals,
-  billing: BillingMode,
-  turns: z.array(TurnUsage),
-  /** The cost of each finished subagent that reported tokens per model, for its card. */
+  billing: BillingMode.default("unknown"),
+  turns: z
+    .union([z.array(TurnUsage), z.int().nonnegative()])
+    .transform((value) => (Array.isArray(value) ? value : [])),
   subagents: z.array(SubagentCost).default([]),
+  latestTurnContextTokens: z.int().nonnegative().optional(),
+  contextUsage: SessionContextUsage.optional(),
 });
 export type SessionUsage = z.infer<typeof SessionUsage>;
 

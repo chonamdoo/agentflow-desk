@@ -354,8 +354,8 @@ export function Sidebar({
         <button
           type="button"
           data-testid="sidebar-search-btn"
-          onClick={() => openPalette(true)}
-          className="grid size-9 shrink-0 place-items-center rounded-lg outline-none focus-visible:bg-[var(--s2)] max-md:size-11 pointer-coarse:size-11"
+          onClick={(event) => openPalette(true, event.currentTarget)}
+          className="grid size-9 shrink-0 place-items-center rounded-[var(--r-sm)] outline-none focus-visible:bg-[var(--s2)] max-md:size-11 pointer-coarse:size-11"
           aria-label={t("nav.search")}
           title={t("nav.searchTip", { shortcut: formatCombo(shortcut("palette").combo) })}
         >
@@ -634,7 +634,7 @@ export function Sidebar({
         </div>
       </ScrollArea>
 
-      <div className="flex flex-col gap-0.5 border-t border-[var(--line,var(--sidebar-border))] px-3 py-2">
+      <div className="flex flex-col gap-[var(--s0_5u)] border-t border-[var(--line,var(--sidebar-border))] px-[var(--s3u)] py-[var(--s2u)]">
         <NavRow
           href="/settings"
           exact={false}

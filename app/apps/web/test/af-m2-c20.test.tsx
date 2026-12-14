@@ -2,6 +2,7 @@ import { type AfPresetSummary, type AfProjectState, InboxItem } from "@codeden/c
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
+import { buildBuiltinCompositionItems } from "@/components/af/af-composition-helpers";
 import { AfInboxCard } from "@/components/af/af-inbox-card";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createHttpClient } from "@/lib/api/http-client";
@@ -45,7 +46,7 @@ describe("M2 C20 UI components", () => {
           merged: true,
         },
       ],
-      runs: [],
+      runs: [{ run: "run-merged", project, desired: "done", card_state: "MERGED" }],
       cards: [
         {
           key: "card:queued-1",
@@ -124,7 +125,10 @@ describe("M2 C20 UI components", () => {
           merged: false,
         },
       ],
-      runs: [],
+      runs: [
+        { run: "run-pr-open", project, desired: "done", card_state: "PR_OPEN" },
+        { run: "run-pr-missing", project, desired: "done", card_state: "PR_OPEN" },
+      ],
       cards: [
         {
           key: "card:pr-open",
@@ -159,7 +163,7 @@ describe("M2 C20 UI components", () => {
             },
             hasLiveRuns: false,
             activeRunCount: 0,
-            builtins: [],
+            builtins: buildBuiltinCompositionItems(),
             customs: [],
           });
         }
@@ -215,7 +219,7 @@ describe("M2 C20 UI components", () => {
             },
             hasLiveRuns: false,
             activeRunCount: 0,
-            builtins: [],
+            builtins: buildBuiltinCompositionItems(),
             customs: [],
           });
         }
@@ -240,6 +244,11 @@ describe("M2 C20 UI components", () => {
       target: { value: "Implement feature with preset" },
     });
     fireEvent.change(select, { target: { value: "claude-deep" } });
+    await waitFor(() =>
+      expect(within(dialog).getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(
+        false,
+      ),
+    );
     fireEvent.click(within(dialog).getByTestId("af-start-dialog-submit"));
 
     await waitFor(() => {

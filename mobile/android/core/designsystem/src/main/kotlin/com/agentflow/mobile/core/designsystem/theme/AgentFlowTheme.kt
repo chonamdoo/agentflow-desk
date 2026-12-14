@@ -21,15 +21,19 @@ import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.StatusTone
 
 object AgentFlowSpacing {
-    val s1u = 4.dp
-    val s2u = 8.dp
-    val s3u = 12.dp
-    val s4u = 16.dp
-    val s5u = 20.dp
-    val s6u = 24.dp
-    val s7u = 32.dp
-    val s8u = 48.dp
-    val s9u = 72.dp
+    val s0_5u = GeneratedAgentFlowSpacing.s0_5u
+    val s1u = GeneratedAgentFlowSpacing.s1u
+    val s1_5u = GeneratedAgentFlowSpacing.s1_5u
+    val s2u = GeneratedAgentFlowSpacing.s2u
+    val s2_5u = GeneratedAgentFlowSpacing.s2_5u
+    val s3u = GeneratedAgentFlowSpacing.s3u
+    val s3_5u = GeneratedAgentFlowSpacing.s3_5u
+    val s4u = GeneratedAgentFlowSpacing.s4u
+    val s5u = GeneratedAgentFlowSpacing.s5u
+    val s6u = GeneratedAgentFlowSpacing.s6u
+    val s7u = GeneratedAgentFlowSpacing.s7u
+    val s8u = GeneratedAgentFlowSpacing.s8u
+    val s9u = GeneratedAgentFlowSpacing.s9u
 }
 
 object AgentFlowRadius {
@@ -47,6 +51,12 @@ object AgentFlowRadius {
 
 object AgentFlowBorder {
     val hairline = 1.dp
+}
+
+object AgentFlowDockMetrics {
+    val horizontalInset = 14.dp
+    val bottomInsetMin = 14.dp
+    val capsulePadding = 6.dp
 }
 
 object AgentFlowDuration {
@@ -110,6 +120,7 @@ data class AgentFlowColors(
     val tileFg: Color = Color(0xFFC9AFFF),
     val action: Color = fg,
     val actionInk: Color = bg,
+    val secondaryAction: Color = s2,
     val accent: Color = Color(0xFFC9AFFF),
     val accentTint: Color = Color(0xFF403359),
     val accentTintInk: Color = Color(0xFFC9AFFF),
@@ -194,6 +205,7 @@ val AgentFlowDarkColors = AgentFlowColors(
     tileFg = Color(0xFFC9AFFF),
     action = Color(0xFFBB9AF9),
     actionInk = Color(0xFF261938),
+    secondaryAction = Color(0xFF34323F),
     accent = Color(0xFFC9AFFF),
     accentTint = Color(0xFF403359),
     accentTintInk = Color(0xFFC9AFFF),
@@ -243,6 +255,7 @@ val AgentFlowLightColors = AgentFlowColors(
     tileFg = Color(0xFF533D85),
     action = Color(0xFF6745BF),
     actionInk = Color(0xFFFFFFFF),
+    secondaryAction = Color(0xFFFFFFFF),
     accent = Color(0xFF6945AA),
     accentTint = Color(0xFFE2D6FC),
     accentTintInk = Color(0xFF4C2E86),

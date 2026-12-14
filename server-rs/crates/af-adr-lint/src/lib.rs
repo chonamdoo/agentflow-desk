@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod comments;
+pub mod common_tokens;
 pub mod dead_write;
 pub mod design_values;
 pub mod diff;
@@ -9,9 +10,11 @@ pub mod manifests;
 pub mod rejection_pairing;
 pub mod repo_guards;
 pub mod rules;
+pub mod spacing_values;
 pub mod text;
 pub mod token_baseline;
 pub mod w7b1_ratchets;
+pub mod web_class_extract;
 pub mod wiring_inventory;
 
 use std::collections::BTreeMap;

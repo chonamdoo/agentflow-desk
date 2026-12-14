@@ -469,14 +469,21 @@ export function ProjectGroup({
   };
 
   const head = (
-    <div {...drag?.listeners} className={cn(rowBase, "group/head pr-1", active && rowActive)}>
+    <div
+      {...drag?.listeners}
+      className={cn(
+        rowBase,
+        "group/head pr-1 pointer-coarse:h-auto pointer-coarse:min-h-11 pointer-coarse:gap-0",
+        active && rowActive,
+      )}
+    >
       {drag && (
         <button
           type="button"
           ref={drag.setActivatorNodeRef}
           {...drag.attributes}
           aria-label={`Reorder ${project.name}`}
-          className="absolute top-1/2 -left-3 flex h-5 w-3 -translate-y-1/2 cursor-grab items-center justify-center rounded-sm text-muted-foreground/70 opacity-0 outline-none transition-opacity group-hover/head:opacity-100 hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring active:cursor-grabbing"
+          className="absolute top-1/2 -left-3 flex h-5 w-3 -translate-y-1/2 cursor-grab items-center justify-center rounded-sm text-muted-foreground/70 opacity-0 outline-none transition-opacity group-hover/head:opacity-100 hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring active:cursor-grabbing pointer-coarse:pointer-events-none pointer-coarse:not-focus-visible:sr-only pointer-coarse:focus-visible:left-0"
         >
           <GripVertical className="size-3" />
         </button>
@@ -501,7 +508,7 @@ export function ProjectGroup({
       <Link
         to="/projects/$projectId"
         params={{ projectId: project.id }}
-        className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none"
+        className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none pointer-coarse:min-h-11 pointer-coarse:flex-wrap pointer-coarse:gap-1"
       >
         <Folder className="size-4 shrink-0" />
         <span className="min-w-0 flex-1 truncate font-medium" title={project.name}>
@@ -511,7 +518,7 @@ export function ProjectGroup({
       </Link>
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--s2,var(--sidebar-accent))] pl-1 opacity-0 transition-opacity group-hover/head:pointer-events-auto group-hover/head:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 has-[[data-state=open]]:pointer-events-auto has-[[data-state=open]]:opacity-100 touch:pointer-events-auto touch:opacity-100"
+        className="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--s2,var(--sidebar-accent))] pl-1 opacity-0 transition-opacity group-hover/head:pointer-events-auto group-hover/head:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 has-[[data-state=open]]:pointer-events-auto has-[[data-state=open]]:opacity-100 touch:pointer-events-auto touch:opacity-100 pointer-coarse:static pointer-coarse:shrink-0 pointer-coarse:translate-y-0 pointer-coarse:bg-transparent"
       >
         <button
           type="button"

@@ -24,6 +24,23 @@ fn open_temp_db(label: &str) -> (DeskDb, PathBuf) {
     (db, dir)
 }
 
+trait CommitOwnerInstallPackTestExt {
+    fn commit_owner_install_pack(
+        &self,
+        input: &CommitPackInstallInput,
+    ) -> Result<serde_json::Value, DbError>;
+}
+
+impl CommitOwnerInstallPackTestExt for DeskDb {
+    fn commit_owner_install_pack(
+        &self,
+        input: &CommitPackInstallInput,
+    ) -> Result<serde_json::Value, DbError> {
+        self.commit_owner_install_pack_with_template(input)
+            .map(|(result, _)| result)
+    }
+}
+
 #[test]
 fn bot_templates_db_intent_approval_commit_and_fail_closed_guards() {
     let (db, dir) = open_temp_db("lifecycle");
@@ -235,6 +252,16 @@ fn bot_templates_db_rerequest_cancel_retry_reinstall_and_estop_revocation() {
     };
 
     let bots_initial = db.list_bots().expect("list bots initial").len();
+    let bots_total_initial = db
+        .list_bots_with_archived(true)
+        .expect("list all bots initial")
+        .len();
+    let archived_initial = db
+        .list_bots_with_archived(true)
+        .expect("list archived initial")
+        .iter()
+        .filter(|b| b["state"] == "archived")
+        .count();
     let intent_1 = db
         .upsert_p45_install_intent(&intent_input)
         .expect("preview intent 1");
@@ -353,12 +380,31 @@ fn bot_templates_db_rerequest_cancel_retry_reinstall_and_estop_revocation() {
             ..
         }
     ));
+    let active_after_dup = db.list_bots().expect("bots after duplicate check");
+    assert_eq!(active_after_dup.len(), bots_initial + 1);
+    assert!(active_after_dup.iter().any(|b| b["botId"] == bot_1_id));
     assert_eq!(
-        db.list_bots().expect("bots after duplicate check").len(),
-        bots_initial + 1
+        db.list_bots_with_archived(true)
+            .expect("all bots after duplicate check")
+            .len(),
+        bots_total_initial + 1
     );
 
     db.archive_bot(&bot_1_id).expect("archive bot 1");
+    let active_after_arch_1 = db.list_bots().expect("active bots after archive 1");
+    assert_eq!(active_after_arch_1.len(), bots_initial);
+    assert!(!active_after_arch_1.iter().any(|b| b["botId"] == bot_1_id));
+    assert_eq!(
+        db.get_bot(&bot_1_id).expect("get archived bot 1")["state"],
+        "archived"
+    );
+    assert_eq!(
+        db.list_bots_with_archived(true)
+            .expect("all bots after archive 1")
+            .len(),
+        bots_total_initial + 1
+    );
+
     let epoch_2 = db.current_policy_epoch().expect("epoch after archive");
     let intent_2 = db
         .upsert_p45_install_intent(&intent_input)
@@ -383,8 +429,50 @@ fn bot_templates_db_rerequest_cancel_retry_reinstall_and_estop_revocation() {
     assert_eq!(bot_2["state"], "active");
     assert_eq!(bot_2["autonomyLevel"], 0);
     assert_eq!(bot_2["writeMode"], "read_only");
+    let active_after_reinstall = db.list_bots().expect("active bots after reinstall");
+    assert_eq!(active_after_reinstall.len(), bots_initial + 1);
+    assert!(
+        active_after_reinstall
+            .iter()
+            .any(|b| b["botId"] == bot_2_id)
+    );
+    assert!(
+        !active_after_reinstall
+            .iter()
+            .any(|b| b["botId"] == bot_1_id)
+    );
+    assert_eq!(
+        db.list_bots_with_archived(true)
+            .expect("all bots after reinstall")
+            .len(),
+        bots_total_initial + 2
+    );
 
     db.archive_bot(&bot_2_id).expect("archive bot 2");
+    let active_before_estop = db.list_bots().expect("active bots before estop");
+    assert_eq!(active_before_estop.len(), bots_initial);
+    assert!(!active_before_estop.iter().any(|b| b["botId"] == bot_1_id));
+    assert!(!active_before_estop.iter().any(|b| b["botId"] == bot_2_id));
+    assert_eq!(
+        db.get_bot(&bot_1_id).expect("archived bot 1 before estop")["state"],
+        "archived"
+    );
+    assert_eq!(
+        db.get_bot(&bot_2_id).expect("archived bot 2 before estop")["state"],
+        "archived"
+    );
+    let all_before_estop = db
+        .list_bots_with_archived(true)
+        .expect("all bots before estop");
+    assert_eq!(all_before_estop.len(), bots_total_initial + 2);
+    assert_eq!(
+        all_before_estop
+            .iter()
+            .filter(|b| b["state"] == "archived")
+            .count(),
+        archived_initial + 2
+    );
+
     let epoch_pre_estop = db.current_policy_epoch().expect("epoch before estop");
     let intent_3 = db
         .upsert_p45_install_intent(&intent_input)
@@ -423,6 +511,16 @@ fn bot_templates_db_rerequest_cancel_retry_reinstall_and_estop_revocation() {
             ..
         }
     ));
+    assert_eq!(
+        db.list_bots().expect("active bots after estop deny").len(),
+        bots_initial
+    );
+    assert_eq!(
+        db.list_bots_with_archived(true)
+            .expect("all bots after estop deny")
+            .len(),
+        bots_total_initial + 2
+    );
 
     db.set_estop(false).expect("release estop");
     let epoch_after = db.current_policy_epoch().expect("epoch after estop");
@@ -441,8 +539,34 @@ fn bot_templates_db_rerequest_cancel_retry_reinstall_and_estop_revocation() {
             ..
         }
     ));
-    let bots_before_post_estop = db.list_bots().expect("bots before post-estop retry").len();
-    assert_eq!(bots_before_post_estop, bots_initial + 2);
+    let active_before_post_estop = db.list_bots().expect("active bots before post-estop retry");
+    assert_eq!(active_before_post_estop.len(), bots_initial);
+    assert!(
+        !active_before_post_estop
+            .iter()
+            .any(|b| b["botId"] == bot_1_id || b["botId"] == bot_2_id)
+    );
+    let all_before_post_estop = db
+        .list_bots_with_archived(true)
+        .expect("all bots before post-estop retry");
+    assert_eq!(all_before_post_estop.len(), bots_total_initial + 2);
+    assert_eq!(
+        all_before_post_estop
+            .iter()
+            .filter(|b| b["state"] == "archived")
+            .count(),
+        archived_initial + 2
+    );
+    assert_eq!(
+        db.get_bot(&bot_1_id)
+            .expect("archived bot 1 after stale deny")["state"],
+        "archived"
+    );
+    assert_eq!(
+        db.get_bot(&bot_2_id)
+            .expect("archived bot 2 after stale deny")["state"],
+        "archived"
+    );
 
     let appr_post = db
         .create_owner_install_approval(&intent_3.intent_id, &preview_sha, Some(epoch_after))
@@ -456,9 +580,45 @@ fn bot_templates_db_rerequest_cancel_retry_reinstall_and_estop_revocation() {
         .commit_owner_install_pack(&make_commit(&intent_3.intent_id, &appr_post, epoch_after))
         .expect("post-estop commit succeeds");
     assert_eq!(commit_3["status"], "committed");
+    let bot_3_id = commit_3["botId"].as_str().expect("bot_3_id").to_string();
+    assert_ne!(bot_3_id, bot_1_id);
+    assert_ne!(bot_3_id, bot_2_id);
+    let active_after_post_estop = db.list_bots().expect("active bots after post-estop commit");
+    assert_eq!(active_after_post_estop.len(), bots_initial + 1);
+    assert!(
+        active_after_post_estop
+            .iter()
+            .any(|b| b["botId"] == bot_3_id)
+    );
+    assert!(
+        !active_after_post_estop
+            .iter()
+            .any(|b| b["botId"] == bot_1_id || b["botId"] == bot_2_id)
+    );
     assert_eq!(
-        db.list_bots().expect("bots after post-estop commit").len(),
-        bots_initial + 3
+        db.get_bot(&bot_1_id)
+            .expect("archived bot 1 after commit 3")["state"],
+        "archived"
+    );
+    assert_eq!(
+        db.get_bot(&bot_2_id)
+            .expect("archived bot 2 after commit 3")["state"],
+        "archived"
+    );
+    assert_eq!(
+        db.get_bot(&bot_3_id).expect("active bot 3 after commit 3")["state"],
+        "active"
+    );
+    let all_after_post_estop = db
+        .list_bots_with_archived(true)
+        .expect("all bots after post-estop commit");
+    assert_eq!(all_after_post_estop.len(), bots_total_initial + 3);
+    assert_eq!(
+        all_after_post_estop
+            .iter()
+            .filter(|b| b["state"] == "archived")
+            .count(),
+        archived_initial + 2
     );
 
     let _ = fs::remove_dir_all(dir);

@@ -190,15 +190,19 @@ public struct AgentFlowPalette: Sendable {
 }
 
 public enum AgentFlowSpace {
-    public static let u1: CGFloat = 4
-    public static let u2: CGFloat = 8
-    public static let u3: CGFloat = 12
-    public static let u4: CGFloat = 16
-    public static let u5: CGFloat = 20
-    public static let u6: CGFloat = 24
-    public static let u7: CGFloat = 32
-    public static let u8: CGFloat = 48
-    public static let u9: CGFloat = 72
+    public static let u0_5: CGFloat = GeneratedAgentFlowSpace.u0_5
+    public static let u1: CGFloat = GeneratedAgentFlowSpace.u1
+    public static let u1_5: CGFloat = GeneratedAgentFlowSpace.u1_5
+    public static let u2: CGFloat = GeneratedAgentFlowSpace.u2
+    public static let u2_5: CGFloat = GeneratedAgentFlowSpace.u2_5
+    public static let u3: CGFloat = GeneratedAgentFlowSpace.u3
+    public static let u3_5: CGFloat = GeneratedAgentFlowSpace.u3_5
+    public static let u4: CGFloat = GeneratedAgentFlowSpace.u4
+    public static let u5: CGFloat = GeneratedAgentFlowSpace.u5
+    public static let u6: CGFloat = GeneratedAgentFlowSpace.u6
+    public static let u7: CGFloat = GeneratedAgentFlowSpace.u7
+    public static let u8: CGFloat = GeneratedAgentFlowSpace.u8
+    public static let u9: CGFloat = GeneratedAgentFlowSpace.u9
 }
 
 public enum AgentFlowRadius {
@@ -239,7 +243,7 @@ public enum AgentFlowLayout {
     /// Additive bottom clearance inside modal sheet ScrollViews above the home indicator or sticky sheet footer.
     public static let sheetBottomClearance: CGFloat = 36
     public static let tabBarTopPadding: CGFloat = 8
-    public static let tabBarBottomPadding: CGFloat = 10
+    public static let tabBarBottomPadding: CGFloat = 14
     public static let tabBarHorizontalMargin: CGFloat = 14
     public static let screenHorizontalPadding: CGFloat = 20
     public static let headerMinHeight: CGFloat = 74
@@ -342,24 +346,39 @@ public struct AchromaticPrimaryButtonStyle: ButtonStyle {
 
     public init() {}
 
+    public static func disabledContrastColors(
+        for palette: AgentFlowPalette
+    ) -> (foreground: Color, background: Color, border: Color) {
+        (palette.fg3, palette.s3, palette.line2)
+    }
+
     public func makeBody(configuration: Configuration) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let shadowColor = AgentFlowElevation.lift1.shadowColor(isDark: colorScheme == .dark)
+        let disabledColors = Self.disabledContrastColors(for: palette)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
         configuration.label
             .font(AgentFlowFont.ui.weight(.semibold))
-            .foregroundStyle(palette.actionInk)
-            .padding(.horizontal, 15)
+            .foregroundStyle(isEnabled ? palette.actionInk : disabledColors.foreground)
+            .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.vertical, AgentFlowSpace.u2)
             .frame(maxWidth: .infinity, minHeight: AgentFlowLayout.controlMinHeight)
             .background(
-                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                    .fill(
-                        palette.action
-                            .opacity(isEnabled ? (configuration.isPressed ? 0.88 : 1.0) : 0.42)
-                            .shadow(.drop(color: shadowColor, radius: 2, x: 0, y: 1))
-                    )
+                Group {
+                    if isEnabled {
+                        shape.fill(
+                            palette.action
+                                .opacity(configuration.isPressed ? 0.88 : 1.0)
+                                .shadow(.drop(color: shadowColor, radius: 2, x: 0, y: 1))
+                        )
+                    } else {
+                        shape
+                            .fill(disabledColors.background)
+                            .overlay(shape.strokeBorder(disabledColors.border, lineWidth: 1))
+                    }
+                }
             )
-            .scaleEffect(configuration.isPressed && !reduceMotion ? AgentFlowMotion.pressScale : 1.0)
+            .scaleEffect(configuration.isPressed && isEnabled && !reduceMotion ? AgentFlowMotion.pressScale : 1.0)
             .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: configuration.isPressed)
     }
 }

@@ -15,8 +15,8 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 
 use crate::agent_instructions::{
-    AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, RESPONSE_STYLE_SECTION_HEADER,
-    TOKEN_SAVER_SECTION_HEADER,
+    ACTIVE_INSTRUCTIONS_SECTION_HEADER, AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER,
+    RESPONSE_STYLE_SECTION_HEADER, TOKEN_SAVER_SECTION_HEADER,
 };
 use crate::agy_account::resolve_user_home_dir;
 use crate::agy_acp::{AcpTurnRequest, run_agy_acp_turn};
@@ -183,12 +183,19 @@ fn cap_stream_terminal_text(text: &str, cap: usize) -> String {
 
 pub(crate) type ActivityLabelSink = Arc<std::sync::Mutex<Option<String>>>;
 
+pub(crate) type LaunchGateFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<tokio::process::Child, CliTurnError>> + Send + 'a>,
+>;
+
+pub(crate) type LaunchGate<'a> = dyn Fn(Command) -> LaunchGateFuture<'a> + Send + Sync + 'a;
+
 pub(crate) struct TurnHandles<'a> {
     pub provider_label: &'a str,
     pub heartbeat_interval: Duration,
     pub usage_sink: Option<UsageSnapshotSink>,
     pub file_sink: Option<FileEvidenceSink>,
     pub activity_sink: Option<ActivityLabelSink>,
+    pub launch_gate: Option<&'a LaunchGate<'a>>,
     pub cancel_rx: Option<oneshot::Receiver<()>>,
 }
 
@@ -509,6 +516,7 @@ where
             let retry_usage = handles.usage_sink.clone();
             let retry_file = handles.file_sink.clone();
             let retry_activity = handles.activity_sink.clone();
+            let launch_gate = handles.launch_gate;
             let retry_evidence = evidence_sink.clone();
             let retry_approval = tool_approval.clone();
             let retry_live_progress = live_progress.clone();
@@ -552,6 +560,7 @@ where
                         usage_sink: retry_usage,
                         file_sink: retry_file,
                         activity_sink: retry_activity,
+                        launch_gate,
                         cancel_rx: None,
                     };
                     let retried = run_one_shot_with_evidence_and_approval(
@@ -586,6 +595,7 @@ where
                     file_sink: handles.file_sink,
                     evidence_sink,
                     cancel_rx: handles.cancel_rx,
+                    launch_gate: handles.launch_gate,
                     tool_approval,
                     sandbox_host: Some(&cli.sandbox_host),
                     clear_inherited_env: cli.clear_inherited_env,
@@ -678,12 +688,15 @@ where
     if control.interactive_control.is_some() {
         cmd.stdin(Stdio::piped());
     }
-    let mut child = cmd.spawn().map_err(|err| {
-        CliTurnError::new(
-            "cli_spawn_failed",
-            format!("Failed to start {}: {err}", cli.binary.display()),
-        )
-    })?;
+    let mut child = match handles.launch_gate {
+        Some(launch) => launch(cmd).await?,
+        None => cmd.spawn().map_err(|err| {
+            CliTurnError::new(
+                "cli_spawn_failed",
+                format!("Failed to start {}: {err}", cli.binary.display()),
+            )
+        })?,
+    };
     if let Some(sink) = &evidence_sink {
         let mut guard = sink.lock().unwrap_or_else(|err| err.into_inner());
         guard.prompt_dispatched = true;
@@ -1338,8 +1351,9 @@ pub fn frame_prompt(
     formatted
 }
 
-const HOST_TURN_SECTION_HEADERS: [&str; 5] = [
+const HOST_TURN_SECTION_HEADERS: [&str; 6] = [
     "[Turn Context]",
+    ACTIVE_INSTRUCTIONS_SECTION_HEADER,
     RESPONSE_STYLE_SECTION_HEADER,
     TOKEN_SAVER_SECTION_HEADER,
     AUTO_SKILLS_SECTION_HEADER,
@@ -3273,6 +3287,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             Some(Arc::clone(&evidence_sink)),
@@ -3502,6 +3517,7 @@ done
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             |_| {},
@@ -3969,5 +3985,48 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
         );
         let fresh = vec!["exec".to_string(), "--json".to_string()];
         assert_eq!(super::extract_codex_resume_token(&fresh), None);
+    }
+
+    #[test]
+    fn frame_prompt_does_not_duplicate_user_message_for_active_instructions_prefix() {
+        let effective_prompt = format!(
+            "{}\n{}\n\nPROJECT_RULE_1\n\n[User Message]\ncontinue task",
+            crate::agent_instructions::ACTIVE_INSTRUCTIONS_SECTION_HEADER,
+            crate::agent_instructions::ACTIVE_INSTRUCTIONS_SUPERSEDES_LINE,
+        );
+        let framed = super::frame_prompt(
+            &effective_prompt,
+            Some("Role instructions"),
+            Some("[Previous Conversation Handoff]\nsummary"),
+        );
+        assert_eq!(
+            framed.matches("[User Message]").count(),
+            1,
+            "frame_prompt must emit [User Message] exactly once: {framed}"
+        );
+        assert!(
+            framed.ends_with("[User Message]\ncontinue task"),
+            "{framed}"
+        );
+
+        let cleared_prompt = format!(
+            "{}\n{}\n\n[User Message]\ncontinue cleared",
+            crate::agent_instructions::ACTIVE_INSTRUCTIONS_SECTION_HEADER,
+            crate::agent_instructions::ACTIVE_INSTRUCTIONS_CLEARED_LINE,
+        );
+        let framed_cleared = super::frame_prompt(
+            &cleared_prompt,
+            Some("Role instructions"),
+            Some("[Previous Conversation Handoff]\nsummary"),
+        );
+        assert_eq!(
+            framed_cleared.matches("[User Message]").count(),
+            1,
+            "frame_prompt must emit [User Message] exactly once for cleared instructions: {framed_cleared}"
+        );
+        assert!(
+            framed_cleared.ends_with("[User Message]\ncontinue cleared"),
+            "{framed_cleared}"
+        );
     }
 }

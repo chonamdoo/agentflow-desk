@@ -193,7 +193,7 @@ export function AmbientTopBar({
             <span
               data-testid="ambient-scope-grade"
               title="이 환경에서는 취소 뒤에 남는 프로세스가 없다는 것을 보증하지 않습니다. 취소는 접수되고, 새 실행은 막히고, 알려진 프로세스는 끝냅니다."
-              className="hidden items-center gap-1 rounded-full border border-[var(--line)] bg-[var(--s2)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--fg3)] lg:inline-flex"
+              className="hidden shrink-0 items-center gap-[var(--s1u)] rounded-[var(--r-pill)] border border-[var(--line)] bg-[var(--s2)] px-[var(--s2_5u)] py-[var(--s0_5u)] font-mono text-[length:var(--t-2xs)] text-[var(--fg3)] lg:inline-flex"
             >
               <Shield className="size-3 shrink-0" />
               <span>{t("ambient.grade", { grade: limitedGrade })}</span>
@@ -205,8 +205,8 @@ export function AmbientTopBar({
           <button
             type="button"
             data-testid="ambient-palette-trigger"
-            onClick={() => openPalette(true)}
-            className="ds-press inline-flex h-9 pointer-coarse:h-11 items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-transparent px-2.5 text-[12px] font-medium text-[var(--fg3)] transition-colors hover:bg-[var(--s2)] hover:text-[var(--fg)]"
+            onClick={(event) => openPalette(true, event.currentTarget)}
+            className="ds-press inline-flex h-[var(--sz-control-md)] pointer-coarse:h-[var(--sz-control-lg)] items-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[var(--line)] bg-transparent px-[var(--s2_5u)] text-[length:var(--t-2xs)] font-medium text-[var(--fg3)] transition-colors hover:bg-[var(--s2)] hover:text-[var(--fg)]"
           >
             <Search className="size-3.5 text-[var(--fg3)]" />
             <span>{t("nav.search")}</span>

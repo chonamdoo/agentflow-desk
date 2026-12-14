@@ -521,7 +521,13 @@ fn validate_opt_memory_ref(val: Option<&str>, field: &str) -> Result<Option<Stri
 
 fn bump_memory_generation_on_conn(tx: &Connection, bot_id: &str, now: i64) -> Result<i64, DbError> {
     tx.execute(
-        "UPDATE bots SET memory_generation = memory_generation + 1, updated_at = ?2 WHERE bot_id = ?1",
+        "UPDATE bots \
+         SET memory_generation = MAX( \
+             memory_generation, \
+             COALESCE((SELECT min_generation FROM bot_memory_generation_floors WHERE bot_id = ?1), 0) \
+         ) + 1, \
+         updated_at = ?2 \
+         WHERE bot_id = ?1",
         params![bot_id, now],
     )?;
     let next_gen: i64 = tx.query_row(
@@ -529,7 +535,64 @@ fn bump_memory_generation_on_conn(tx: &Connection, bot_id: &str, now: i64) -> Re
         [bot_id],
         |r| r.get(0),
     )?;
+    tx.execute(
+        "INSERT INTO bot_memory_generation_floors (bot_id, min_generation, updated_at) \
+         VALUES (?1, ?2, ?3) \
+         ON CONFLICT(bot_id) DO UPDATE SET \
+         min_generation = MAX(bot_memory_generation_floors.min_generation, excluded.min_generation), \
+         updated_at = MAX(bot_memory_generation_floors.updated_at, excluded.updated_at)",
+        params![bot_id, next_gen, now],
+    )?;
     Ok(next_gen)
+}
+
+pub(crate) fn upsert_bot_conversation_with_floor_on_conn(
+    tx: &Connection,
+    conversation_id: &str,
+    bot_id: &str,
+    title: Option<&str>,
+    now: i64,
+    enforce_bot_match: bool,
+) -> Result<usize, DbError> {
+    let existing_floor: Option<i64> = tx
+        .query_row(
+            "SELECT min_resume_epoch FROM bot_conversation_resume_floors \
+             WHERE conversation_id = ?1 LIMIT 1",
+            [conversation_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let initial_epoch = existing_floor.map(|e| e + 1).unwrap_or(0);
+    let sql = if enforce_bot_match {
+        "INSERT INTO bot_conversations (conversation_id, bot_id, title, resume_epoch, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5) \
+         ON CONFLICT(conversation_id) DO UPDATE SET updated_at = excluded.updated_at \
+         WHERE bot_conversations.bot_id = excluded.bot_id"
+    } else {
+        "INSERT INTO bot_conversations (conversation_id, bot_id, title, resume_epoch, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5) \
+         ON CONFLICT(conversation_id) DO UPDATE SET updated_at = excluded.updated_at"
+    };
+    let changed = tx.execute(
+        sql,
+        params![conversation_id, bot_id, title, initial_epoch, now],
+    )?;
+    if changed > 0 {
+        let current_epoch: i64 = tx.query_row(
+            "SELECT resume_epoch FROM bot_conversations WHERE conversation_id = ?1 LIMIT 1",
+            [conversation_id],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO bot_conversation_resume_floors (conversation_id, min_resume_epoch, updated_at) \
+             VALUES (?1, ?2, ?3) \
+             ON CONFLICT(conversation_id) DO UPDATE SET \
+             min_resume_epoch = MAX(bot_conversation_resume_floors.min_resume_epoch, excluded.min_resume_epoch), \
+             updated_at = MAX(bot_conversation_resume_floors.updated_at, excluded.updated_at)",
+            params![conversation_id, current_epoch, now],
+        )?;
+    }
+    Ok(changed)
 }
 
 fn row_to_memory_note_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -1889,11 +1952,20 @@ pub(crate) fn create_bot_on_tx(
         requested_soul_sha,
         &format!("{bot_id}:{display_name}:{role}"),
     );
+    let existing_mem_floor: Option<i64> = tx
+        .query_row(
+            "SELECT min_generation FROM bot_memory_generation_floors \
+             WHERE bot_id = ?1 LIMIT 1",
+            [&bot_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let initial_mem_gen = existing_mem_floor.map(|g| g + 1).unwrap_or(1);
     tx.execute(
         "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, \
-         autonomy_level, exec_tier, binding_id, policy_epoch, state, parent_bot_id, \
+         autonomy_level, exec_tier, binding_id, policy_epoch, memory_generation, state, parent_bot_id, \
          expires_at, created_at, updated_at, exec_host_id, origin_template_id, avatar_seed) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, 'active', ?10, ?11, ?12, ?12, ?13, ?14, ?15)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, 'active', ?11, ?12, ?13, ?13, ?14, ?15, ?16)",
         params![
             bot_id,
             slug,
@@ -1904,6 +1976,7 @@ pub(crate) fn create_bot_on_tx(
             autonomy_level,
             exec_tier,
             binding_id,
+            initial_mem_gen,
             parent_bot_id,
             expires_at,
             now,
@@ -1911,6 +1984,14 @@ pub(crate) fn create_bot_on_tx(
             input.get("originTemplateId").and_then(Value::as_str),
             avatar_seed
         ],
+    )?;
+    tx.execute(
+        "INSERT INTO bot_memory_generation_floors (bot_id, min_generation, updated_at) \
+         VALUES (?1, ?2, ?3) \
+         ON CONFLICT(bot_id) DO UPDATE SET \
+         min_generation = MAX(bot_memory_generation_floors.min_generation, excluded.min_generation), \
+         updated_at = MAX(bot_memory_generation_floors.updated_at, excluded.updated_at)",
+        params![bot_id, initial_mem_gen, now],
     )?;
     settings.persist(tx, &bot_id, now)?;
     crate::write::set_policy_flag_on_tx(
@@ -2451,6 +2532,7 @@ impl DeskDb {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let explicit_deep_drill = input.get("deepDrill").and_then(Value::as_bool);
         let now = now_millis();
         let step_id = new_uuid();
         self.with_conn(|conn| {
@@ -2627,6 +2709,21 @@ impl DeskDb {
                 )?;
                 append_event_on_conn(tx, None, "bot.run.created", &event_payload)?;
                 if resolved_routine_id.is_some() {
+                    if effective_state == "QUEUED" {
+                        let saved_input = json!({
+                            "prompt": prompt,
+                            "deepDrill": explicit_deep_drill,
+                            "workflowId": resolved_workflow_id,
+                            "triggerSource": trigger_source,
+                        });
+                        if let Ok(encoded) = serde_json::to_string(&saved_input) {
+                            tx.execute(
+                                "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                                params![format!("routine_run_input:{run_id}"), encoded, now],
+                            )?;
+                        }
+                    }
                     let schedule_action = if effective_state == "QUEUED" {
                         "routine_run_queued"
                     } else {
@@ -3055,6 +3152,12 @@ impl DeskDb {
         let aid = input.approval_id.to_string();
         let bid_input = input.bot_id.to_string();
         let dec = input.decision.to_string();
+        if !matches!(dec.as_str(), "approve" | "deny") {
+            return Err(DbError::InvalidInput {
+                code: "invalid_decision",
+                message: "decision must be 'approve' or 'deny'".to_string(),
+            });
+        }
         let rid = input.run_id.map(ToString::to_string);
         let sid = input.step_id.map(ToString::to_string);
         let exp_sha = input.expected_payload_sha256.map(ToString::to_string);
@@ -3809,6 +3912,23 @@ impl DeskDb {
         initial_assistant_content: Option<&str>,
         new_turn_admission: Result<(), DbError>,
     ) -> Result<Value, DbError> {
+        self.upsert_checked_bot_chat_turn_with_hook(
+            bot_id,
+            body,
+            initial_assistant_content,
+            new_turn_admission,
+            |_, _| Ok(()),
+        )
+    }
+
+    pub fn upsert_checked_bot_chat_turn_with_hook(
+        &self,
+        bot_id: &str,
+        body: &Value,
+        initial_assistant_content: Option<&str>,
+        new_turn_admission: Result<(), DbError>,
+        on_accept: impl FnOnce(&Connection, &str) -> Result<(), DbError>,
+    ) -> Result<Value, DbError> {
         let bot = self.get_bot(bot_id)?;
         let bid = bot
             .get("botId")
@@ -3870,12 +3990,13 @@ impl DeskDb {
                     return Ok(dup_payload);
                 }
                 new_turn_admission?;
-                let changed = tx.execute(
-                    "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?4) \
-                     ON CONFLICT(conversation_id) DO UPDATE SET updated_at = excluded.updated_at
-                     WHERE bot_conversations.bot_id = excluded.bot_id",
-                    params![conv_id, bid, body.get("title").and_then(Value::as_str), now],
+                let changed = upsert_bot_conversation_with_floor_on_conn(
+                    tx,
+                    &conv_id,
+                    &bid,
+                    body.get("title").and_then(Value::as_str),
+                    now,
+                    true,
                 )?;
                 if changed == 0 {
                     return Err(DbError::Conflict {
@@ -3934,6 +4055,7 @@ impl DeskDb {
                 {
                     observe_first_chat_on_conn(tx, &bid, now)?;
                 }
+                on_accept(tx, &conv_id)?;
                 Ok(build_bot_chat_turn_payload(BotChatTurnPayloadSpec {
                     bot_id: &bid,
                     conversation_id: &conv_id,
@@ -4091,15 +4213,27 @@ impl DeskDb {
                         message: format!("Conversation {conv_id} not found"),
                     });
                 };
+                let now = now_millis();
                 let next_epoch: i64 = tx.query_row(
                     "UPDATE bot_conversations
                      SET resume_token = NULL,
                          resume_binding_hash = NULL,
-                         resume_epoch = resume_epoch + 1
+                         resume_epoch = MAX(
+                             resume_epoch,
+                             COALESCE((SELECT min_resume_epoch FROM bot_conversation_resume_floors WHERE conversation_id = ?2), 0)
+                         ) + 1
                      WHERE bot_id = ?1 AND conversation_id = ?2
                      RETURNING resume_epoch",
                     params![bid, conv_id],
                     |row| row.get(0),
+                )?;
+                tx.execute(
+                    "INSERT INTO bot_conversation_resume_floors (conversation_id, min_resume_epoch, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(conversation_id) DO UPDATE SET
+                     min_resume_epoch = MAX(bot_conversation_resume_floors.min_resume_epoch, excluded.min_resume_epoch),
+                     updated_at = MAX(bot_conversation_resume_floors.updated_at, excluded.updated_at)",
+                    params![conv_id, next_epoch, now],
                 )?;
                 Ok(BotConversationResumeLease {
                     resume_token: raw_token
@@ -4319,7 +4453,12 @@ impl DeskDb {
     }
 
     pub fn upsert_bot_page(&self, bot_id: &str, body: &Value) -> Result<Value, DbError> {
-        let _ = self.get_bot(bot_id)?;
+        let bot = self.get_bot(bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id)
+            .to_string();
         let page_id = body
             .get("pageId")
             .and_then(Value::as_str)
@@ -4337,25 +4476,56 @@ impl DeskDb {
             .filter(|k| *k == "html_subset" || *k == "page_blocks_v1")
             .unwrap_or("page_blocks_v1")
             .to_string();
-        let sha = sha256_lower_hex(format!("{bot_id}:{page_id}:{title}").as_bytes());
         let now = now_millis();
+        let expires_at = body.get("expiresAt").and_then(Value::as_i64).or_else(|| {
+            body.get("ttlSeconds")
+                .and_then(Value::as_i64)
+                .filter(|s| *s > 0)
+                .map(|s| now.saturating_add(s.saturating_mul(1000)))
+        });
+        let sha = sha256_lower_hex(format!("{bid}:{page_id}:{title}:{source_kind}").as_bytes());
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let existing_owner: Option<String> = tx
+                    .query_row(
+                        "SELECT bot_id FROM bot_pages WHERE page_id = ?1 LIMIT 1",
+                        params![page_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(owner_bot) = existing_owner
+                    && owner_bot != bid
+                {
+                    return Err(DbError::Conflict {
+                        code: "page_id_owned_by_other_bot",
+                        message: "Page ID already belongs to another bot".to_string(),
+                    });
+                }
                 tx.execute(
                     "INSERT INTO bot_pages (page_id, bot_id, owner_id, title, source_kind, current_version, \
                      visibility, allowed_readers_json, bundle_path, compiled_sha256, source_sha256, \
-                     data_snapshot_sha256, assets_sha256, style_sha256, compiler_version, created_at, updated_at) \
-                     VALUES (?1, ?2, 'local-human', ?3, ?4, 1, 'private', '[]', ?5, ?6, ?6, ?6, ?6, ?6, 'v1', ?7, ?7) \
-                     ON CONFLICT(page_id) DO UPDATE SET title = excluded.title, current_version = current_version + 1, updated_at = excluded.updated_at",
-                    params![page_id, bot_id, title, source_kind, format!("pages/{page_id}"), sha, now],
+                     data_snapshot_sha256, assets_sha256, style_sha256, compiler_version, expires_at, created_at, updated_at) \
+                     VALUES (?1, ?2, 'local-human', ?3, ?4, 1, 'private', '[]', ?5, ?6, ?6, ?6, ?6, ?6, 'v1', ?7, ?8, ?8) \
+                     ON CONFLICT(page_id) DO UPDATE SET title = excluded.title, source_kind = excluded.source_kind, \
+                     expires_at = COALESCE(excluded.expires_at, bot_pages.expires_at), \
+                     current_version = current_version + 1, updated_at = excluded.updated_at",
+                    params![page_id, bid, title, source_kind, format!("pages/{page_id}"), sha, expires_at, now],
                 )?;
                 append_event_on_conn(
                     tx,
                     None,
                     "bot.page.updated",
-                    &json!({ "botId": bot_id, "pageId": page_id }),
+                    &json!({ "botId": bid, "pageId": page_id }),
                 )?;
-                Ok(json!({ "pageId": page_id, "botId": bot_id, "title": title, "sourceKind": source_kind, "visibility": "private" }))
+                Ok(json!({
+                    "pageId": page_id,
+                    "botId": bid,
+                    "title": title,
+                    "sourceKind": source_kind,
+                    "visibility": "private",
+                    "expiresAt": expires_at,
+                    "updatedAt": now
+                }))
             })
         })
     }
@@ -5052,13 +5222,19 @@ impl DeskDb {
     }
 
     pub fn revoke_bot_page(&self, bot_id: &str, page_id: &str) -> Result<Value, DbError> {
+        let bot = self.get_bot(bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id)
+            .to_string();
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let exists: Option<i64> = tx
                     .query_row(
                         "SELECT 1 FROM bot_pages WHERE page_id = ?1 AND bot_id = ?2 LIMIT 1",
-                        params![page_id, bot_id],
+                        params![page_id, bid],
                         |r| r.get(0),
                     )
                     .optional()?;
@@ -5073,18 +5249,18 @@ impl DeskDb {
                      SET visibility = 'private', approved_version = NULL, share_approval_id = NULL, \
                      share_approval_digest = NULL, revoked_at = COALESCE(revoked_at, ?1), updated_at = ?1 \
                      WHERE page_id = ?2 AND bot_id = ?3",
-                    params![now, page_id, bot_id],
+                    params![now, page_id, bid],
                 )?;
                 append_event_on_conn(
                     tx,
                     None,
                     "bot.page.revoked",
-                    &json!({ "botId": bot_id, "pageId": page_id, "revokedAt": now }),
+                    &json!({ "botId": bid, "pageId": page_id, "revokedAt": now }),
                 )?;
                 Ok(())
             })
         })?;
-        let page = self.get_bot_page(bot_id, page_id)?;
+        let page = self.get_bot_page(&bid, page_id)?;
         Ok(json!({ "ok": true, "revoked": true, "page": page }))
     }
 
@@ -6060,6 +6236,91 @@ impl DeskDb {
         })
     }
 
+    pub fn get_first_chat_routine_status(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+    ) -> Result<(bool, bool), DbError> {
+        let pending = self.has_pending_first_chat_trigger(bot_id, routine_id)?;
+        let triggered = self.with_conn(|conn| {
+            let Some((_, wm, _, baseline_recorded)) =
+                load_routine_cursor_meta_on_conn(conn, bot_id, routine_id)?
+            else {
+                return Ok(false);
+            };
+            Ok(baseline_recorded != 0
+                || wm.get("firstChatTriggeredAt").is_some_and(|v| !v.is_null()))
+        })?;
+        Ok((pending, triggered))
+    }
+
+    pub fn reconcile_orphaned_bot_routine_runs_on_boot(&self) -> Result<usize, DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut stmt = tx.prepare(
+                    "SELECT run_id, bot_id, routine_id FROM bot_runs \
+                     WHERE routine_id IS NOT NULL AND finished_at IS NULL \
+                       AND state IN ('RUNNING', 'WAITING_APPROVAL')",
+                )?;
+                let orphaned: Vec<(String, String, String)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                let mut count = 0usize;
+                for (run_id, bot_id, routine_id) in orphaned {
+                    let changed = tx.execute(
+                        "UPDATE bot_runs SET state = 'FAILED', finished_at = ?2, updated_at = ?2 \
+                         WHERE run_id = ?1 AND finished_at IS NULL",
+                        params![run_id, now],
+                    )?;
+                    if changed > 0 {
+                        count += 1;
+                        tx.execute(
+                            "UPDATE bot_approvals SET status = 'void' \
+                             WHERE bot_id = ?1 AND run_id = ?2 AND status = 'pending'",
+                            params![bot_id, run_id],
+                        )?;
+                        tx.execute(
+                            "DELETE FROM desk_flags WHERE key = ?1",
+                            params![format!("routine_run_input:{run_id}")],
+                        )?;
+                        tx.execute(
+                            "UPDATE workflow_runs SET status = 'FAILED', updated_at = ?3 \
+                             WHERE bot_id = ?1 AND json_extract(state_json, '$.botRunId') = ?2 \
+                               AND status IN ('RUNNING', 'PENDING')",
+                            params![bot_id, run_id, now],
+                        )?;
+                        append_bot_run_event_on_conn(
+                            tx,
+                            &run_id,
+                            "bot.run.failed",
+                            &json!({
+                                "runId": run_id,
+                                "botId": bot_id,
+                                "routineId": routine_id,
+                                "reason": "interrupted_by_restart"
+                            }),
+                            Some(now),
+                        )?;
+                        append_schedule_updated_on_conn(
+                            tx,
+                            &ScheduleUpdatedEvent {
+                                action: "routine_run_failed",
+                                bot_id: Some(&bot_id),
+                                routine_id: Some(&routine_id),
+                                run_id: Some(&run_id),
+                                paused: None,
+                                estop: None,
+                            },
+                        )?;
+                    }
+                }
+                Ok(count)
+            })
+        })
+    }
+
     pub fn try_promote_queued_bot_run(
         &self,
         bot_id: &str,
@@ -6072,7 +6333,7 @@ impl DeskDb {
                 ensure_not_estopped_on_conn(tx)?;
                 let bot = get_bot_on_conn(tx, bot_id)?;
                 let bot_state = bot.get("state").and_then(Value::as_str).unwrap_or("active");
-                if bot_state == "estopped" || bot_state == "archived" {
+                if matches!(bot_state, "estopped" | "archived" | "paused") {
                     return Ok(false);
                 }
                 let Some((canonical_rid, _, watch_disabled, _)) =
@@ -6080,7 +6341,8 @@ impl DeskDb {
                 else {
                     return Ok(false);
                 };
-                if watch_disabled {
+                if watch_disabled || is_trigger_routine_paused_on_conn(tx, bot_id, &canonical_rid)?
+                {
                     return Ok(false);
                 }
                 let active_exists: Option<String> = tx
@@ -6130,7 +6392,7 @@ impl DeskDb {
                      WHERE r.routine_id IS NOT NULL \
                        AND r.finished_at IS NULL \
                        AND r.state = 'QUEUED' \
-                       AND b.state NOT IN ('archived', 'estopped') \
+                       AND b.state NOT IN ('archived', 'estopped', 'paused') \
                        AND NOT EXISTS ( \
                            SELECT 1 FROM bot_runs a \
                            WHERE a.bot_id = r.bot_id AND a.routine_id = r.routine_id \
@@ -6154,22 +6416,141 @@ impl DeskDb {
                     else {
                         continue;
                     };
-                    if watch_disabled {
+                    if watch_disabled
+                        || is_trigger_routine_paused_on_conn(tx, &bot_id, &canonical_rid)?
+                    {
                         continue;
                     }
                     if !promote_queued_run_on_conn(tx, &bot_id, &canonical_rid, &run_id, now)? {
                         continue;
                     }
+                    let workflow_run_id: Option<String> = tx
+                        .query_row(
+                            "SELECT workflow_run_id FROM workflow_runs \
+                             WHERE bot_id = ?1 AND json_extract(state_json, '$.botRunId') = ?2 LIMIT 1",
+                            params![bot_id, run_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
                     let meta = wm.get("routineMeta").cloned().unwrap_or_else(|| json!({}));
                     promoted.push(json!({
                         "runId": run_id,
                         "botId": bot_id,
                         "routineId": canonical_rid,
+                        "workflowRunId": workflow_run_id,
                         "meta": meta,
                     }));
                 }
                 Ok(promoted)
             })
+        })
+    }
+
+    pub fn list_ready_queued_routine_runs_excluding(
+        &self,
+        excluded_run_ids: &HashSet<String>,
+    ) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            if ensure_not_estopped_on_conn(conn).is_err() {
+                return Ok(Vec::new());
+            }
+            let mut stmt = conn.prepare(
+                "SELECT r.run_id, r.bot_id, r.routine_id \
+                 FROM bot_runs r \
+                 INNER JOIN bots b ON b.bot_id = r.bot_id \
+                 WHERE r.routine_id IS NOT NULL \
+                   AND r.finished_at IS NULL \
+                   AND r.state = 'QUEUED' \
+                   AND b.state NOT IN ('archived', 'estopped', 'paused') \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM bot_runs a \
+                       WHERE a.bot_id = r.bot_id AND a.routine_id = r.routine_id \
+                         AND a.finished_at IS NULL \
+                         AND a.state IN ('RUNNING', 'WAITING_APPROVAL') \
+                   ) \
+                 ORDER BY r.created_at ASC, r.rowid ASC",
+            )?;
+            let candidates: Vec<(String, String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            let mut ready = Vec::new();
+            let mut seen_routines: HashSet<(String, String)> = HashSet::new();
+            for (run_id, bot_id, routine_id) in candidates {
+                if excluded_run_ids.contains(&run_id) {
+                    continue;
+                }
+                if !seen_routines.insert((bot_id.clone(), routine_id.clone())) {
+                    continue;
+                }
+                let Some((canonical_rid, wm, watch_disabled, _)) =
+                    load_routine_cursor_meta_on_conn(conn, &bot_id, &routine_id)?
+                else {
+                    continue;
+                };
+                if watch_disabled
+                    || is_trigger_routine_paused_on_conn(conn, &bot_id, &canonical_rid)?
+                {
+                    continue;
+                }
+                let workflow_run_id: Option<String> = conn
+                    .query_row(
+                        "SELECT workflow_run_id FROM workflow_runs \
+                         WHERE bot_id = ?1 AND json_extract(state_json, '$.botRunId') = ?2 LIMIT 1",
+                        params![bot_id, run_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let meta = wm.get("routineMeta").cloned().unwrap_or_else(|| json!({}));
+                let raw_exec_mode =
+                    crate::read_bots::bot_flag_on_conn(conn, "bot_exec_mode", &bot_id)?;
+                let bot_exec_mode = crate::read_bots::bot_execution_mode(raw_exec_mode.as_deref());
+                let fallback_deep_drill =
+                    crate::read_bots::resolve_effective_routine_deep_drill(&meta, bot_exec_mode);
+                let saved_input: Value = conn
+                    .query_row(
+                        "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+                        params![format!("routine_run_input:{run_id}")],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .unwrap_or_else(|| json!({}));
+                let queued_prompt = saved_input
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let deep_drill = saved_input
+                    .get("deepDrill")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(fallback_deep_drill);
+                let queued_workflow_id = saved_input
+                    .get("workflowId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let trigger_source = saved_input
+                    .get("triggerSource")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                ready.push(json!({
+                    "runId": run_id,
+                    "botId": bot_id,
+                    "routineId": canonical_rid,
+                    "workflowRunId": workflow_run_id,
+                    "meta": meta,
+                    "deepDrill": deep_drill,
+                    "queuedPrompt": queued_prompt,
+                    "queuedWorkflowId": queued_workflow_id,
+                    "triggerSource": trigger_source,
+                }));
+            }
+            Ok(ready)
         })
     }
 
@@ -6231,14 +6612,24 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn append_bot_memory_note(
         &self,
         input: AppendMemoryNoteInput<'_>,
+    ) -> Result<Value, DbError> {
+        self.append_bot_memory_note_with_source(input, None)
+    }
+
+    pub fn append_bot_memory_note_with_source(
+        &self,
+        input: AppendMemoryNoteInput<'_>,
+        source_ref: Option<&str>,
     ) -> Result<Value, DbError> {
         let bid = validate_memory_id(input.bot_id, "botId")?;
         let nid = validate_memory_id(input.note_id, "noteId")?;
         let title = validate_memory_title(input.title)?;
         let body = validate_memory_body(input.body)?;
+        let source_ref = validate_opt_memory_ref(source_ref, "sourceRef")?;
         let scope_ref = validate_opt_memory_ref(input.scope_ref, "scopeRef")?;
         if input.expires_at.is_some_and(|ts| ts < 0) {
             return Err(DbError::InvalidInput {
@@ -6305,13 +6696,14 @@ impl DeskDb {
                      (bot_id, note_id, rev, title, body, body_sha256, provenance, status, \
                       source_run_id, source_taint, source_ref, scope_ref, pinned, priority, \
                       expires_at, created_at, updated_at, expiry_notice_emitted) \
-                     VALUES (?1, ?2, 1, ?3, ?4, ?5, 'owner', 'active', NULL, 0, NULL, ?6, ?7, ?8, ?9, ?10, ?10, 0)",
+                     VALUES (?1, ?2, 1, ?3, ?4, ?5, 'owner', 'active', NULL, 0, ?6, ?7, ?8, ?9, ?10, ?11, ?11, 0)",
                     params![
                         resolved_bid,
                         nid,
                         title,
                         body,
                         body_sha,
+                        source_ref,
                         scope_ref,
                         i64::from(input.pinned),
                         input.priority,
@@ -6484,9 +6876,18 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_bot_memory_note(
         &self,
         input: UpdateMemoryNoteInput<'_>,
+    ) -> Result<Value, DbError> {
+        self.update_bot_memory_note_with_source(input, None)
+    }
+
+    pub fn update_bot_memory_note_with_source(
+        &self,
+        input: UpdateMemoryNoteInput<'_>,
+        source_ref: Option<&str>,
     ) -> Result<Value, DbError> {
         let bid = validate_memory_id(input.bot_id, "botId")?;
         let nid = validate_memory_id(input.note_id, "noteId")?;
@@ -6498,6 +6899,7 @@ impl DeskDb {
         }
         let title = validate_memory_title(input.title)?;
         let body = validate_memory_body(input.body)?;
+        let source_ref = validate_opt_memory_ref(source_ref, "sourceRef")?;
         let scope_ref = validate_opt_memory_ref(input.scope_ref, "scopeRef")?;
         if input.expires_at.is_some_and(|ts| ts < 0) {
             return Err(DbError::InvalidInput {
@@ -6570,8 +6972,8 @@ impl DeskDb {
                     "UPDATE p4_bot_memory_notes \
                      SET rev = rev + 1, title = ?4, body = ?5, body_sha256 = ?6, \
                      provenance = 'owner', status = 'active', source_run_id = NULL, \
-                     source_taint = 0, source_ref = NULL, scope_ref = ?7, pinned = ?8, \
-                     priority = ?9, expires_at = ?10, updated_at = ?11, expiry_notice_emitted = 0 \
+                     source_taint = 0, source_ref = ?7, scope_ref = ?8, pinned = ?9, \
+                     priority = ?10, expires_at = ?11, updated_at = ?12, expiry_notice_emitted = 0 \
                      WHERE bot_id = ?1 AND note_id = ?2 AND rev = ?3",
                     params![
                         resolved_bid,
@@ -6580,6 +6982,7 @@ impl DeskDb {
                         title,
                         body,
                         body_sha,
+                        source_ref,
                         scope_ref,
                         i64::from(input.pinned),
                         input.priority,
@@ -6863,8 +7266,30 @@ impl DeskDb {
                      VALUES (?1, ?2, ?3, ?4) \
                      ON CONFLICT(bot_id, note_id) DO UPDATE SET \
                      rev = MAX(bot_memory_tombstones.rev, excluded.rev), \
-                     forgotten_at = excluded.forgotten_at",
+                     forgotten_at = MAX(bot_memory_tombstones.forgotten_at, excluded.forgotten_at)",
                     params![resolved_bid, nid, next_tombstone_rev, now],
+                )?;
+                tx.execute(
+                    "UPDATE bot_conversations \
+                     SET resume_token = NULL, \
+                         resume_binding_hash = NULL, \
+                         resume_epoch = MAX( \
+                             resume_epoch, \
+                             COALESCE((SELECT min_resume_epoch FROM bot_conversation_resume_floors WHERE conversation_id = bot_conversations.conversation_id), 0) \
+                         ) + 1, \
+                         updated_at = ?2 \
+                     WHERE bot_id = ?1",
+                    params![resolved_bid, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO bot_conversation_resume_floors (conversation_id, min_resume_epoch, updated_at) \
+                     SELECT conversation_id, resume_epoch, ?2 \
+                     FROM bot_conversations \
+                     WHERE bot_id = ?1 \
+                     ON CONFLICT(conversation_id) DO UPDATE SET \
+                     min_resume_epoch = MAX(bot_conversation_resume_floors.min_resume_epoch, excluded.min_resume_epoch), \
+                     updated_at = MAX(bot_conversation_resume_floors.updated_at, excluded.updated_at)",
+                    params![resolved_bid, now],
                 )?;
                 let mem_gen = bump_memory_generation_on_conn(tx, &resolved_bid, now)?;
                 append_event_on_conn(
@@ -7938,9 +8363,18 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn persist_host_controlled_chat_turn(
         &self,
         input: HostChatTurnInput<'_>,
+    ) -> Result<Value, DbError> {
+        self.persist_host_controlled_chat_turn_with_hook(input, |_, _| Ok(()))
+    }
+
+    pub fn persist_host_controlled_chat_turn_with_hook(
+        &self,
+        input: HostChatTurnInput<'_>,
+        on_accept: impl FnOnce(&Connection, &str) -> Result<(), DbError>,
     ) -> Result<Value, DbError> {
         let bot = self.get_bot(input.bot_id)?;
         let bid = bot
@@ -7983,12 +8417,20 @@ impl DeskDb {
                 {
                     return Ok(dup_payload);
                 }
-                tx.execute(
-                    "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?4) \
-                     ON CONFLICT(conversation_id) DO UPDATE SET updated_at = excluded.updated_at",
-                    params![conversation_id, bid, title, now],
+                let changed = upsert_bot_conversation_with_floor_on_conn(
+                    tx,
+                    conversation_id,
+                    &bid,
+                    title,
+                    now,
+                    true,
                 )?;
+                if changed == 0 {
+                    return Err(DbError::Conflict {
+                        code: "bot_conversation_mismatch",
+                        message: "Conversation belongs to a different bot".to_string(),
+                    });
+                }
                 let next_seq: i64 = tx.query_row(
                     "SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_chat_messages WHERE conversation_id = ?1",
                     [conversation_id],
@@ -8030,6 +8472,7 @@ impl DeskDb {
                     "bot.chat.message",
                     &json!({ "botId": bid, "conversationId": conversation_id, "messageId": user_mid }),
                 )?;
+                on_accept(tx, conversation_id)?;
                 Ok(build_bot_chat_turn_payload(BotChatTurnPayloadSpec {
                     bot_id: &bid,
                     conversation_id,
@@ -8615,6 +9058,24 @@ fn finalize_linked_workflow_runs_on_conn(
     Ok(())
 }
 
+fn is_trigger_routine_paused_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+    routine_id: &str,
+) -> Result<bool, DbError> {
+    let state: Option<String> = conn
+        .query_row(
+            "SELECT state FROM trigger_routine_state \
+             WHERE routine_id = ?1 AND (bot_id = ?2 OR bot_id IS NULL) LIMIT 1",
+            params![routine_id, bot_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(state
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("paused")))
+}
+
 fn promote_queued_run_on_conn(
     conn: &Connection,
     bot_id: &str,
@@ -8630,6 +9091,10 @@ fn promote_queued_run_on_conn(
     if changed == 0 {
         return Ok(false);
     }
+    conn.execute(
+        "DELETE FROM desk_flags WHERE key = ?1",
+        params![format!("routine_run_input:{run_id}")],
+    )?;
     conn.execute(
         "UPDATE bot_run_steps SET state = 'gated', started_at = ?2 \
          WHERE run_id = ?1 AND state = 'planned'",

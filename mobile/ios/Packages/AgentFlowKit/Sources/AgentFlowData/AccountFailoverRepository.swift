@@ -10,45 +10,46 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
         self.profileStore = profileStore
     }
 
-    private func activeContext() async throws -> (profile: RemoteHostProfile, token: String?) {
-        guard let profile = await profileStore.activeProfile() else { throw DomainError.noActiveProfile }
-        return (profile, await profileStore.bearerToken(for: profile.id))
-    }
-
     public func load() async throws -> AccountFailoverSnapshot {
-        let (profile, token) = try await activeContext()
-        let snapshot: SnapshotResponseDTO = try await apiClient.get(baseURL: profile.baseURL, path: "/api/snapshot", bearerToken: token)
-        let settingsDto: DeskSettingsDTO
-        if let embedded = snapshot.settings {
-            settingsDto = embedded
-        } else {
-            settingsDto = try await apiClient.get(baseURL: profile.baseURL, path: "/api/settings", bearerToken: token)
+        try await profileStore.executeIsolated { context in
+            let snapshot: SnapshotResponseDTO = try await apiClient.get(baseURL: context.profile.baseURL, path: "/api/snapshot", bearerToken: context.token)
+            try await profileStore.verifyContextActive(context)
+            let settingsDto: DeskSettingsDTO
+            if let embedded = snapshot.settings {
+                settingsDto = embedded
+            } else {
+                settingsDto = try await apiClient.get(baseURL: context.profile.baseURL, path: "/api/settings", bearerToken: context.token)
+                try await profileStore.verifyContextActive(context)
+            }
+            let accountsDto: ProviderAccountsResponseDTO = try await apiClient.get(baseURL: context.profile.baseURL, path: "/api/provider-accounts", bearerToken: context.token)
+            try await profileStore.verifyContextActive(context)
+            let limitsDto = try? await apiClient.get(baseURL: context.profile.baseURL, path: "/api/usage/limits", bearerToken: context.token) as UsageLimitsDTO
+            try await profileStore.verifyContextActive(context)
+            let windows = limitsDto?.windows ?? []
+            let accounts: [ProviderAccountItem] = (accountsDto.accounts ?? []).compactMap { envelope in
+                guard let detail = envelope.account, detail.archivedAt == nil else { return nil }
+                guard let provider = AccountFailoverProvider(wire: detail.providerKind) else { return nil }
+                let resolvedId = (detail.id?.isEmpty == false ? detail.id : envelope.id) ?? ""
+                guard !resolvedId.isEmpty else { return nil }
+                let quota = summarizeQuota(windows: windows, provider: provider, accountId: resolvedId)
+                return ProviderAccountItem(
+                    id: resolvedId, provider: provider,
+                    label: (detail.label?.isEmpty == false ? detail.label : nil) ?? resolvedId,
+                    authMode: detail.authMode ?? "subscription_cli",
+                    enabled: detail.enabled ?? true, priority: detail.priority ?? 0,
+                    remainingPercent: quota.remainingPercent, isLimited: quota.isLimited, resetsAt: quota.resetsAt
+                )
+            }
+            return AccountFailoverSnapshot(policies: mapPolicies(settingsDto), accounts: accounts)
         }
-        let accountsDto: ProviderAccountsResponseDTO = try await apiClient.get(baseURL: profile.baseURL, path: "/api/provider-accounts", bearerToken: token)
-        let limitsDto = try? await apiClient.get(baseURL: profile.baseURL, path: "/api/usage/limits", bearerToken: token) as UsageLimitsDTO
-        let windows = limitsDto?.windows ?? []
-        let accounts: [ProviderAccountItem] = (accountsDto.accounts ?? []).compactMap { envelope in
-            guard let detail = envelope.account, detail.archivedAt == nil else { return nil }
-            guard let provider = AccountFailoverProvider(wire: detail.providerKind) else { return nil }
-            let resolvedId = (detail.id?.isEmpty == false ? detail.id : envelope.id) ?? ""
-            guard !resolvedId.isEmpty else { return nil }
-            let quota = summarizeQuota(windows: windows, provider: provider, accountId: resolvedId)
-            return ProviderAccountItem(
-                id: resolvedId, provider: provider,
-                label: (detail.label?.isEmpty == false ? detail.label : nil) ?? resolvedId,
-                authMode: detail.authMode ?? "subscription_cli",
-                enabled: detail.enabled ?? true, priority: detail.priority ?? 0,
-                remainingPercent: quota.remainingPercent, isLimited: quota.isLimited, resetsAt: quota.resetsAt
-            )
-        }
-        return AccountFailoverSnapshot(policies: mapPolicies(settingsDto), accounts: accounts)
     }
 
     public func patchPolicy(provider: AccountFailoverProvider, autoSwitchOnLimit: Bool?, backupAccountIds: [String]?) async throws -> [AccountFailoverProvider: ProviderFailoverPolicyData] {
-        let (profile, token) = try await activeContext()
-        let request = AccountFailoverPatchRequestDTO(provider: provider.rawValue, autoSwitchOnLimit: autoSwitchOnLimit, backupAccountIds: backupAccountIds)
-        let updated: DeskSettingsDTO = try await apiClient.patch(baseURL: profile.baseURL, path: "/api/settings", body: request, bearerToken: token)
-        return mapPolicies(updated)
+        try await profileStore.executeIsolated { context in
+            let request = AccountFailoverPatchRequestDTO(provider: provider.rawValue, autoSwitchOnLimit: autoSwitchOnLimit, backupAccountIds: backupAccountIds)
+            let updated: DeskSettingsDTO = try await apiClient.patch(baseURL: context.profile.baseURL, path: "/api/settings", body: request, bearerToken: context.token)
+            return mapPolicies(updated)
+        }
     }
 
     private func mapPolicies(_ dto: DeskSettingsDTO) -> [AccountFailoverProvider: ProviderFailoverPolicyData] {

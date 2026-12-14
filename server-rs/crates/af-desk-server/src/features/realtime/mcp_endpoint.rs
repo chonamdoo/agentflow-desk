@@ -1613,7 +1613,7 @@ async fn handle_tool_call(
         .await
         .map(McpToolOutput::structured),
         "desk.sessions.list" => run_db(ctx.db, |db| {
-            Ok(json!({ "sessions": db.list_sessions(None, None, None, false)? }))
+            Ok(json!({ "sessions": db.list_visible_sessions(None, None, None, false)? }))
         })
         .await
         .map(McpToolOutput::structured),

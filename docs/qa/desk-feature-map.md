@@ -26,7 +26,24 @@
 | Android | `android-tag:composer-voice-mic`, `android-tag:composer-voice-banner`, `android-tag:composer-voice-open-settings` | 인증된 Tailscale HTTPS 페어링, `adb devices` 시리얼 지정 | 프로젝트 조회가 `api:/api/snapshot`과 일치하고, 세션 컴포저의 음성 입력 컨트롤(`android-tag:composer-voice-mic`) 및 권한 배너(`android-tag:composer-voice-banner`, `android-tag:composer-voice-open-settings`)가 UI 계층에 노출됨(기타 화면 요소는 Compose 의미 라벨·텍스트 계층으로 검증) |
 | Server API | `api:/api/health`, `api:/api/host/status`, `api:/api/snapshot`, `api:/api/projects`, `api:/api/sessions`, `api:/api/sessions/resumable` | 루프백 또는 인증된 세션 | 인증 없는 `api:/api/snapshot`은 `401`, 인증된 호출은 등록된 프로젝트·세션 목록 반환 |
 
+### 1.1 새 세션 시작 카드·가이드 (New Session Starters)
+
+새 세션 화면(`testid:new-session`)에서 예시 프롬프트 시작 카드와 빠른 가이드를 열고 접으며, 기존 초안이 있을 때 이어 붙이기·교체·유지 및 교체 되돌리기를 제어하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web | `testid:starter-card-guide`, `testid:starter-collapsed-guide`, `testid:starter-expand-mobile`, `testid:starter-guide-close`, `testid:starter-hide`, `testid:starter-overwrite-append`, `testid:starter-overwrite-keep`, `testid:starter-overwrite-replace`, `testid:starter-reopen`, `testid:starter-undo-replace` | 새 세션(`testid:new-session`) 진입 | `testid:starter-card-guide`로 빠른 가이드 열고 `testid:starter-guide-close`로 닫기 → 좁은 모바일 폭에서 `testid:starter-expand-mobile`로 추가 시작 카드 펼치기·접기 → `testid:starter-hide`로 패널 숨긴 뒤 접힌 바에서 `testid:starter-collapsed-guide` 또는 `testid:starter-reopen` 동작 → 기존 초안이 있을 때 시작 카드 클릭 시 덮어쓰기 대화창에서 `testid:starter-overwrite-append`·`testid:starter-overwrite-replace`·`testid:starter-overwrite-keep` 선택, 교체 후 `testid:starter-undo-replace`로 직전 초안 복구 |
+
 ---
+
+### 1.2 프로젝트 확인과 이슈 질문 초안
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web | `testid:new-session-project-name` | 프로젝트에서 새 대화 열기 | 상단 프로젝트 이름과 본문 이름을 대조한 뒤 이름을 눌러 해당 프로젝트로 돌아간다. 세션은 생성되지 않는다. |
+| Web | `testid:starter-issue-detail-close`, `testid:starter-issue-open-session`, `testid:starter-issue-draft-from-detail` | 연결된 대화가 있는 열린 이슈 | 상세를 열어 저장소와 번호를 확인하고 닫는다. 다시 열어 연결된 대화를 확인한다. 새 대화에서 상세를 다시 열고 질문을 초안에 넣는다. 어느 단계에서도 전송하지 않는다. |
+| Web | `testid:starter-issue-unlink`, `testid:starter-issue-blocked-unlink` | 첨부가 있는 새 대화의 이슈 질문 초안 | 연결을 직접 해제하거나 이슈가 닫혀 전송이 차단된 뒤 해제한다. 두 경우 모두 글과 첨부를 유지하고 자동으로 보내지 않는다. |
+| Web | `testid:pm-starter-undo-replace`, `testid:pm-starter-issue-unlink`, `testid:pm-starter-issue-blocked-unlink` | 프로젝트 담당자 대화에 글과 첨부가 있는 상태 | 이슈 질문으로 교체한 뒤 되돌려 원문과 첨부를 확인한다. 이슈를 다시 선택해 직접 연결을 해제하거나 전송 전 재검증에서 차단된 뒤 해제한다. 글과 첨부는 남는다. |
 
 ## 2. 1:1 봇 대화·스트리밍·단계 상태 (1:1 Bot Chat + Phase / Streaming)
 
@@ -49,9 +66,10 @@
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
 | GPUI | `gpui-id:add-bot-create-room-btn`, `gpui-id:add-room-modal`, `gpui-id:add-room-submit`, `gpui-id:room-feed-scroll`, `gpui-id:room-send-mode-steer`, `gpui-id:room-send-mode-stop-and-send`, `gpui-id:room-submit-btn`, `gpui-id:room-advance-btn`, `gpui-id:room-halted-fallback-resume-btn`, `gpui-id:room-edit-members-btn`, `gpui-id:room-members-editor`, `gpui-id:room-member-edit-save`, `gpui-id:room-archive-btn` | 활성 봇 2개 이상 | `gpui-id:add-bot-create-room-btn`으로 룸 생성(`gpui-id:add-room-modal`) → 진행 중 `gpui-id:room-send-mode-stop-and-send` 선택 후 `gpui-id:room-submit-btn` 전송 시 기존 턴 중단 후 새 지시 실행 → 실행 중 정지 버튼으로 바뀐 `gpui-id:room-submit-btn`으로 정지 및 `gpui-id:room-halted-fallback-resume-btn`으로 재개 |
-| Web | `testid:sidebar-rooms-section`, `testid:room-thread-view`, `testid:room-fsm-states`, `testid:room-owner-cards`, `testid:room-anti-loop-banner`, `testid:room-af-delegation-link`, `testid:bot-genui-mount` | 생성된 그룹 룸 선택 | `testid:room-thread-view`에 룸 상태(`testid:room-fsm-states`) 표시 → 소유자 결정 필요 시 `testid:room-owner-cards` 및 A2UI 영역(`testid:bot-genui-mount`) 렌더링 → 루프 상한 도달 시 `testid:room-anti-loop-banner` 표시 |
+| Web | `testid:sidebar-rooms-section`, `testid:room-thread-view`, `testid:room-fsm-states`, `testid:room-composer-resume-btn`, `testid:room-owner-cards`, `testid:room-anti-loop-banner`, `testid:room-af-delegation-link`, `testid:bot-genui-mount` | 생성된 그룹 룸 선택 | `testid:room-thread-view`에 룸 상태(`testid:room-fsm-states`) 표시 → 정지된 룸 재개 시 `testid:room-composer-resume-btn`으로 재개 후 전송 → 소유자 결정 필요 시 `testid:room-owner-cards` 및 A2UI 영역(`testid:bot-genui-mount`) 렌더링 → 루프 상한 도달 시 `testid:room-anti-loop-banner` 표시 |
 | iOS | `ios-id:threads-create-room-button`, `ios-id:create-room-name-field`, `ios-id:create-room-submit`, `ios-id:room-owner-cards-section`, `ios-id:room-awaiting-reply-card`, `ios-id:room-commit-handoff-card`, `ios-id:room-halt-reason-banner`, `ios-id:composer-stop-button`, `ios-id:room-resume-button`, `ios-id:room-edit-members-button`, `ios-id:edit-room-members-save`, `ios-id:room-token-budget-badge`, `ios-id:form-submit`, `ios-id:genui-open-approval`, `ios-id:working-room-stack`, `ios-id:working-room-stop-all` | 페어링된 iOS 세션, 그룹 룸 1개 이상 | `ios-id:threads-create-room-button`으로 룸 생성 → 실행 중 `ios-id:working-room-stack` 및 `ios-id:composer-stop-button` 표시 → 소유자 카드(`ios-id:room-owner-cards-section`, `ios-id:room-commit-handoff-card`) 및 A2UI 폼(`ios-id:form-submit`) 처리 |
 | Android | `android-tag:composer-voice-mic` | 페어링된 Android 세션, 그룹 룸 1개 이상 | 그룹 룸 피드·소유자 카드·중지/재개 버튼과 컴포저(`android-tag:composer-voice-mic`)를 실제 UI 계층으로 확인 |
+| Web (그룹 재전송) | `testid:room-composer-retry-btn`, `testid:room-composer-recheck-btn` | 그룹 룸에 전송 결과를 확인하지 못한 요청이 있음 | 재시도할 수 있으면 ‘같은 요청 다시 보내기’로 최초 요청 ID와 내용을 유지한다. 서버가 `409`와 함께 `unknown` 또는 `reserved`를 반환하면 재전송 대신 ‘전송 상태 다시 확인’이 표시된다. 이 버튼은 방을 새로고침하며 메시지를 다시 보내지 않는다. |
 | Server API | `api:/api/rooms`, `api:/api/bots/rooms` | 인증된 세션 | 룸 생성·조회·메시지 전송·정지·소유자 카드 커밋 라우트 처리 |
 
 ---
@@ -140,6 +158,13 @@
 
 ---
 
+### 9.1 홈에서 프로젝트 찾기와 전달 근거 확인
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web | `testid:home-project-picker-search` | 등록한 활성 프로젝트가 있는 홈 | 프로젝트 이어가기에서 이름이나 경로로 검색한다. 일치하는 프로젝트를 열어도 전송하거나 새 대화를 만들지 않는다. |
+| Web | `testid:home-project-delivered-project`, `testid:home-project-evidence-link` | 홈에서 특정 프로젝트 담당자에게 요청을 전달한 상태 | 전달 카드의 프로젝트 이름으로 대상 프로젝트를 연다. 담당자 대화 보기로 서버가 반환한 세션을 열어 요청 원문을 확인한다. 이력을 열어도 다시 전송하지 않는다. |
+
 ## 10. 정책·안전 약속 원장 (Policy & Safety Promise Ledger, ADR-0035)
 
 `docs/adr/0035-promise-ledger-and-single-policy-function.md` §1·§6.1·§9.1과 `design/SPEC/CONTRACTS.md` §27·§30의 안전·정책 약속 8건을 기록합니다. 각 줄의 검증 경로는 약속 단계 요청만 적습니다. `effect` 칸 검사는 ADR-0035 §7 12번에 해당합니다.
@@ -152,7 +177,7 @@
 | X04 봇 프로바이더 대체 금지 (`P5`) | 단언: 설정에서 끈 `codex` 봇의 메시지 요청(HTTP 201)이 비동기 종결 상태 `failed`·사유 코드 `provider_disabled`로 끝나고 다른 프로바이더 대체를 포함한 프로바이더 호출이 0건임(§30.2·§30.4) | `POST /api/bots/{botId}/messages` (`api:/api/bots`) | `pass` | `X04-bot-provider-off-must-not-fallback`, `R07-provider-model-policy-effects` |
 | X05 설정 파일 쓰기의 `.git` 보호 (`P8`) | 단언: `PUT /api/agent-config/file`과 `PUT /api/files`의 프로젝트 `.git/config`, `.git/hooks/*`, `.agent-flow/*`, 대소문자 `.GIT/config`, `a/../.git/config`, 심볼릭 링크 경유 쓰기 요청이 모두 HTTP 403 `forbidden_file`로 거부되고 `.git`·`.agent-flow` 파일 및 백업이 생성·변경되지 않으며, 보호 경로를 쓰기 대상으로 삼는 실행 시작 요청은 HTTP 403 `protected_path`로 거부되고 프로바이더 호출이 0건임(§30.2·§30.6) | `PUT /api/agent-config/file` (`api:/api/agent-config/file`), `PUT /api/files` (`api:/api/files`) | `pass` | `X05-agent-config-must-not-write-git-dir`, `R09-reject-and-protected-path-effects` |
 | X06 QA 임대·결속 증거·세션 승인자 (`§27`) | 단언: 임대 없는 QA 보고는 HTTP 409 `lease_required`로 거부되고 시도가 `queued`로 유지되며, `started` 전 `leased` 보고는 HTTP 409 `invalid_attempt_state`, 증거·`appQaRunId` 누락 `PASS`는 `BLOCKED`(`binding_mismatch`)로 강등되고 6고리 결속과 필수 시험 통과가 모두 맞을 때만 `PASS`(`isAfRunDone: false`)·선기록 우선(`409 result_conflict`)을 지키며, QA 승인자는 본문이 아닌 인증 세션에서 사람이 읽는 라벨(`approvedBy`: `"local-human"`·모바일 기기 이름·SSH attach 라벨(SSH attach는 e2e만), UUID 비노출)과 행위자 종류(`approvedByKind`: `desktop_owner`\|`mobile_standard`\|`ssh_attach`)로 기록·CAS 멱등(`mobile:readonly` `403 forbidden`)임(§27.2–§27.5) | `POST /api/qa/requests/{requestId}/approve` (`api:/api/qa/requests`), `POST /api/qa-node/jobs/{requestId}/{platform}/{attempt}/report` (`api:/api/qa-node`) | `pass` | `X06-qa-pass-requires-lease-and-evidence`, `R10-qa-lease-evidence-and-session-approver-effects` |
-| X06b QA 투영 커밋 SHA 채움·위조 차단 (`§27.1·§27.2`) | 단언: Rust 호스트 `AfProjector`가 `af status --all --board`·`--watch --events`로 `<home>/projection.db`를 채우며, 추적 프로젝트의 `POST /api/qa/requests`는 본문 `commitSha` 생략(웹 형식) 시 투영 `prs[].sha`로 채우고 본문 SHA 불일치는 HTTP 409 `commit_sha_mismatch`, PR 없는·알 수 없는 `afRun`은 HTTP 409 `pr_required`(추적 프로젝트의 GPUI git HEAD 폴백도 PR 없으면 `409 pr_required`), `afRun` 생략은 HTTP 400 `invalid_request`, 불완전·손상 투영 DB는 HTTP 500으로 차단함(미추적 `projectId`는 본문 `commitSha` 호환 경로 유지, §20.1·§27.1–§27.2, `#685`) | `POST /api/qa/requests` (`api:/api/qa/requests`) | `pass` | `af_projection_recovery_e2e::qa_request_commit_sha_enforced_from_live_af_projection_and_web_body_without_sha`, `qa_lease_evidence_session_approver_e2e::qa_request_commit_sha_resolves_from_af_projection_and_fails_closed` |
+| X06b QA 투영 커밋 SHA 채움·위조 차단 (`§27.1·§27.2`) | 단언: Rust 호스트 `AfProjector`가 `af status --all --board`·`--watch --events`로 `<home>/projection.db`를 채우며, 추적 프로젝트의 `POST /api/qa/requests`는 본문 `commitSha` 생략(웹 형식) 시 투영 `prs[].sha`로 채우고 본문 SHA 불일치는 HTTP 409 `commit_sha_mismatch`, PR 없는·알 수 없는 `afRun`은 HTTP 409 `pr_required`(추적 프로젝트의 GPUI git HEAD 폴백도 PR 없으면 `409 pr_required`), `afRun` 생략은 HTTP 400 `invalid_request`, 불완전·손상 투영 DB는 HTTP 500으로 차단함(미추적 `projectId`는 본문 `commitSha` 호환 경로 유지, §20.1·§27.1–§27.2, `#685`; Rust e2e: `af_projection_recovery_e2e::qa_request_commit_sha_enforced_from_live_af_projection_and_web_body_without_sha`, `qa_lease_evidence_session_approver_e2e::qa_request_commit_sha_resolves_from_af_projection_and_fails_closed`) | `POST /api/qa/requests` (`api:/api/qa/requests`) | `pass` | `X06b-qa-projection-commit-sha-enforcement` |
 | X07 권한 축소·승격 출처·블랙박스 (`P2·P6·P9`) | 단언: 요청 본문 `approvedAutonomy:"full"`과 `mobile:standard` 승격 시도가 세션 권한 `supervised` 이하로 축소되고 무인 승인 질문은 `--permission-mode=dontAsk`로 닫히며, `mobile:standard`의 권한·블랙박스 설정 변경은 HTTP 403 `owner_required`로 거부되고, 소유자·부모 상한과 블랙박스 노드(`<= auto`) 모두 전체 우회 인자(`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`)를 넘기지 않음(§30.2·§30.5) | `POST /api/automations/{id}/run` (`api:/api/automations`), `POST /api/sessions` (`api:/api/sessions`) | `pass` | `X07-elevation-must-not-grant-full`, `R08-autonomy-and-blackbox-policy-effects` |
 
 ### 10.1 미배선·보류 웹 표면 숨김 (ADR-0035 §5, PR9)
@@ -205,3 +230,15 @@
 ## 11. 정적 검증 포인터
 
 `sh tools/check-skills-ci.sh`(`af-feature-map-check --self-test` 포함)와 `.agent-flow/checks/control-desk-sync.sh`가 누락 토큰과 번들 락 불일치를 비영 종료 코드(`1`)로 차단합니다.
+
+---
+
+## 12. 프로젝트 작업 상세 복귀 · 이슈/PR 탐색 (Task Detail Reopen & GitHub Navigation, #1191)
+
+프로젝트 작업 탭에서 작업 카드 제목·실행 번호로 상세 서랍을 열고 닫은 뒤 1클릭 재열기·포커스 복원을 보장하며, 대량 GitHub 이슈·PR 목록을 분리 탭·검색·필터·50건 페이지네이션으로 탐색하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web (작업 상세·검색) | `testid:project-work-section-tabs`, `testid:work-section-tab-tasks`, `testid:project-work-scroll`, `testid:project-work-drawer`, `testid:project-work-drawer-toggle`, `testid:project-work-drawer-topbar-close`, `testid:af-task-count`, `testid:af-task-search-input`, `testid:af-task-search-clear`, `testid:af-task-state-filter`, `testid:af-cards-search-empty`, `testid:af-task-search-reset`, `testid:af-run-panel-close`, `testid:af-run-detail-refresh`, `testid:af-run-detail-missing`, `testid:af-run-detail-retry` | 프로젝트 작업 탭(`?tab=work`), 격리 로컬 서버 | 상단 3목록 선택기(`testid:project-work-section-tabs`: `testid:work-section-tab-tasks`·`testid:github-tab-issues`·`testid:github-tab-prs`)로 대량 작업을 건너뛰고 즉시 전환 → 카드 제목(`af-card-title-{key}`)·실행 번호(`af-card-select-run-{run}`)로 `testid:project-work-drawer` 열기(실행 없는 카드·행 액션은 대체 열기 금지) → 넓은 화면 `testid:project-work-drawer-toggle`·좁은 화면 모달 상단 `testid:project-work-drawer-topbar-close`·패널 `testid:af-run-panel-close`·`Esc` 모두 선택을 비워 원클릭 재열기와 포커스·스크롤 복원 → `testid:af-task-search-input`·`testid:af-task-state-filter`·`testid:af-task-search-clear`·`testid:af-task-search-reset`으로 동명 작업 구분(IME 조합 `Enter` 무시, 다중 일치 `Enter`→`↓`→`Enter`) → 누락·오류 시 `testid:af-run-detail-retry`·`testid:af-run-detail-refresh`는 읽기 전용 `GET`만 수행 |
+| Web (이슈·PR 탐색) | `testid:project-github`, `testid:github-tab-issues`, `testid:github-tab-prs`, `testid:github-sync-btn`, `testid:github-search-input`, `testid:github-search-clear`, `testid:github-issue-label-filter`, `testid:github-pr-review-filter`, `testid:github-assignee-chip`, `testid:github-scope-notice`, `testid:github-pagination`, `testid:github-page-prev`, `testid:github-page-next`, `testid:github-list-retry`, `testid:github-reset-filters`, `testid:github-issue-row`, `testid:github-pr-row`, `testid:issue-detail-dialog`, `testid:issue-detail-retry`, `testid:issue-detail-start`, `testid:pr-detail-dialog`, `testid:pr-detail-retry` | GitHub 원격이 연결된 프로젝트 작업 탭 | `testid:github-tab-issues`·`testid:github-tab-prs` 분리 탭과 상태 버튼(`github-state-{open\|closed\|all}`)·`testid:github-search-input`·`testid:github-issue-label-filter`·`testid:github-pr-review-filter`·`testid:github-assignee-chip`·`testid:github-sync-btn`으로 탐색 → 50건 페이지네이션(`testid:github-page-prev`·`github-page-{n}`·`testid:github-page-next`)과 동기화 범위 안내(`testid:github-scope-notice`) 표시 → 이슈 상세 버튼(`issue-detail-open-{number}`)·PR 행 클릭 시 `testid:issue-detail-dialog`·`testid:pr-detail-dialog` 열림(`testid:issue-detail-start`는 사전 확인 모달만 오픈) → 실패 시 `testid:github-list-retry`·`testid:issue-detail-retry`·`testid:pr-detail-retry`는 읽기 전용 `GET` 재시도만 수행, 프로젝트·탭 전환 후 검색·필터·페이지·스크롤 복원 |
+| Server API | `api:/api/snapshot`, `api:/api/github/connection`, `api:/api/projects`, `api:/api/prs` | 인증된 세션, 합성 `af`/`gh` 스텁 | 작업 상세 다시 조회는 `GET /api/snapshot`만 호출하며, 이슈·PR 목록·상세 조회는 읽기 전용 `GET`으로 처리(머지·세션 시작 등 쓰기 호출 0건) |

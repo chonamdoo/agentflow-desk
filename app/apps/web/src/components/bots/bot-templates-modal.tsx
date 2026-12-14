@@ -199,7 +199,7 @@ export function BotTemplatesModal({
         aria-modal="true"
         aria-label="봇 고르기"
         data-testid="bot-templates-modal"
-        className="flex max-h-[88vh] w-full max-w-[960px] flex-col gap-3 overflow-hidden rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_24px_60px_-16px_oklch(0_0_0/72%)]"
+        className="flex max-h-[88vh] w-full max-w-[960px] flex-col gap-[var(--s3u)] overflow-hidden rounded-[var(--r-xl)] border border-[var(--line-2)] bg-[var(--s1)] p-[var(--s5u)] text-foreground shadow-[var(--lift-3)]"
       >
         <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line,var(--border))] pb-3">
           <div>

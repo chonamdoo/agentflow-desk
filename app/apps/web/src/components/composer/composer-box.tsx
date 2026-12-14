@@ -20,6 +20,11 @@ import { cn } from "@/lib/utils";
 import type { SpeechToText } from "@/lib/voice/engines";
 import { type Draft, getDraft, useComposerStore } from "@/stores/composer";
 import {
+  getComposerDraftAuthEpoch,
+  useComposerDraftAuthEpoch,
+} from "@/stores/composer-draft-storage";
+import { draftsLocked, useConnectionStore } from "@/stores/connection";
+import {
   AttachmentStrip,
   filesToAttachments,
   MAX_ATTACHMENT_MB,
@@ -33,6 +38,7 @@ export const composerPlaceholderKeys: Record<Session["role"], MessageKey> = {
   orchestrator: "composer.placeholder.orchestrator",
   pm: "composer.placeholder.pm",
   agent: "composer.placeholder.agent",
+  worker: "composer.placeholder.agent",
 };
 
 /** A draft can be sent with text, attachments or both. */
@@ -90,14 +96,19 @@ export function ComposerBox({
   children: ReactNode;
   dictationEngine?: SpeechToText;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const draft = useComposerStore((s) => getDraft(s, draftKey));
   const focusToken = useComposerStore((s) => s.focusToken);
+  const storageWarning = useComposerStore((s) => s.storageWarning);
+  const locked = useConnectionStore(draftsLocked);
+  const epoch = useComposerDraftAuthEpoch();
   const { setText, addAttachments, removeAttachment } = useComposerStore.getState();
   const dictationLanguage = useSnapshotData((s) => s.settings.voice.dictation.language, null);
   const dictation = useDictation({
     baseText: draft.text,
-    onText: (t) => setText(draftKey, t),
+    onText: (t) => {
+      if (getComposerDraftAuthEpoch() === epoch) setText(draftKey, t);
+    },
     language: dictationLanguage,
     engine: dictationEngine,
   });
@@ -118,10 +129,13 @@ export function ComposerBox({
   }, [focusToken, ref]);
 
   const attach = async (files: File[]) => {
-    if (files.length === 0) return;
+    const connection = useConnectionStore.getState();
+    if (files.length === 0 || draftsLocked(connection)) return;
+    const { draftScope } = connection;
     const current = getDraft(useComposerStore.getState(), draftKey).attachments;
     const { attachments, tooLarge, issues } = await filesToAttachments(files, current);
-    if (attachments.length > 0) addAttachments(draftKey, attachments);
+    if (epoch !== getComposerDraftAuthEpoch()) return;
+    if (attachments.length > 0) addAttachments(draftKey, attachments, draftScope);
     if (tooLarge.length > 0) {
       toast.error(t("composer.tooLargeTitle", { maxMb: MAX_ATTACHMENT_MB }), {
         description: tooLarge.join(", "),
@@ -144,12 +158,20 @@ export function ComposerBox({
   };
 
   return (
-    <div className="mx-auto w-full max-w-[46rem] px-3 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-6 sm:pb-6">
+    <div className="mx-auto w-full max-w-[46rem] px-[var(--s3u)] pt-[var(--s2u)] pb-[max(var(--s4u),env(safe-area-inset-bottom))] sm:px-[var(--s6u)] sm:pb-[var(--s6u)]">
       <div className="relative">
         {menu}
-        {pinnedBanner}
+        {pinnedBanner ? (
+          <div
+            data-testid="composer-pinned-banner"
+            className="overflow-hidden rounded-t-[var(--r-xl)] border border-[var(--line-2,var(--border))] border-b-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] text-[var(--fg,var(--foreground))]"
+          >
+            {pinnedBanner}
+          </div>
+        ) : null}
         <fieldset
           ref={box}
+          disabled={locked}
           aria-label={t("composer.boxAria")}
           onDragOver={(e) => {
             e.preventDefault();
@@ -159,7 +181,7 @@ export function ComposerBox({
           onDrop={onDrop}
           className={cn(
             "m-0 min-w-0 p-0 border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] transition-[border-color,box-shadow,transform] duration-[var(--dur-2)] ease-[var(--e-spring)] focus-within:border-[color-mix(in_oklch,var(--fg,var(--foreground))_28%,transparent)] focus-within:shadow-[0_0_0_3px_color-mix(in_oklch,var(--ring)_22%,transparent),var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]",
-            pinnedBanner ? "rounded-b-[16px] border-t-0" : "rounded-[16px]",
+            pinnedBanner ? "rounded-b-[var(--r-xl)] border-t-0" : "rounded-[var(--r-xl)]",
             dragging &&
               "border-dashed border-[color-mix(in_oklch,var(--ember,var(--primary))_60%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_4%,var(--s1,var(--card)))]",
           )}
@@ -168,6 +190,22 @@ export function ComposerBox({
             items={draft.attachments}
             onRemove={(id) => removeAttachment(draftKey, id)}
           />
+          {storageWarning && (draft.text || draft.attachments.length > 0) && (
+            <div
+              role="status"
+              data-testid="composer-draft-storage-warning"
+              data-warning-kind={storageWarning}
+              className="mx-3 mt-2 rounded-lg border border-status-waiting/35 bg-status-waiting/10 px-3 py-1.5 text-2xs text-status-waiting"
+            >
+              {storageWarning === "cap_exceeded"
+                ? lang === "ko"
+                  ? "저장 한도를 넘은 첨부 파일은 새로고침하면 사라집니다. 새로고침 전에 전송해 주세요."
+                  : "Attachments over the storage limit won't survive a reload. Send before reloading."
+                : lang === "ko"
+                  ? "임시 저장 공간을 사용할 수 없어 최근 변경사항은 새로고침하면 사라집니다."
+                  : "Temporary storage is unavailable. Your latest changes won't survive a reload."}
+            </div>
+          )}
           <textarea
             ref={ref}
             value={draft.text}

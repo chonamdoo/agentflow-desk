@@ -68,7 +68,21 @@ public final class AgentFlowAPIClient: Sendable {
         body: Body,
         bearerToken: String? = nil
     ) async throws -> Response {
-        let data = try encoder.encode(body)
+        try await postEncoded(
+            baseURL: baseURL,
+            path: path,
+            data: encoder.encode(body),
+            bearerToken: bearerToken
+        )
+    }
+
+    func postEncoded<Response: Decodable & Sendable>(
+        baseURL: URL,
+        path: String,
+        data: Data,
+        bearerToken: String?,
+        classifyRoomRefusal: Bool = false
+    ) async throws -> Response {
         let request = try buildRequest(
             baseURL: baseURL,
             path: path,
@@ -77,7 +91,8 @@ public final class AgentFlowAPIClient: Sendable {
             bearerToken: bearerToken,
             bodyData: data
         )
-        return try await execute(request)
+        let result = try await sendRaw(request, classifyRoomRefusal: classifyRoomRefusal)
+        return try decode(Response.self, from: result.data)
     }
 
     public func patch<Body: Encodable & Sendable, Response: Decodable & Sendable>(
@@ -183,7 +198,7 @@ public final class AgentFlowAPIClient: Sendable {
         try await sendRaw(request).data
     }
 
-    private func sendRaw(_ request: URLRequest) async throws -> (data: Data, response: HTTPURLResponse) {
+    private func sendRaw(_ request: URLRequest, classifyRoomRefusal: Bool = false) async throws -> (data: Data, response: HTTPURLResponse) {
         let data: Data
         let response: URLResponse
         do {
@@ -199,6 +214,14 @@ public final class AgentFlowAPIClient: Sendable {
         }
 
         let envelope = (200..<300).contains(http.statusCode) ? nil : try? decoder.decode(ApiErrorEnvelope.self, from: data)
+
+        if classifyRoomRefusal, (400..<500).contains(http.statusCode),
+           ![401, 408, 425, 429].contains(http.statusCode), let code = envelope?.error?.code {
+            let isPreExecutionRefusal = http.statusCode != 409 || Self.roomPreExecutionConflictCodes.contains(code)
+            if isPreExecutionRefusal {
+                throw RoomRequestRefused(cause: .serverRefused(code: code, message: envelope?.error?.message ?? code))
+            }
+        }
 
         if http.statusCode == 401 {
             guard let code = envelope?.error?.code, !Self.sessionAuthErrorCodes.contains(code) else {
@@ -221,6 +244,11 @@ public final class AgentFlowAPIClient: Sendable {
     }
 
     static let sessionAuthErrorCodes: Set<String> = ["unauthorized", "sign_in_required"]
+    static let roomPreExecutionConflictCodes: Set<String> = [
+        "turn_seq_conflict",
+        "room_not_active",
+        "room_sender_changed"
+    ]
 
     static func transportKind(for code: URLError.Code) -> TransportFailureKind {
         switch code {

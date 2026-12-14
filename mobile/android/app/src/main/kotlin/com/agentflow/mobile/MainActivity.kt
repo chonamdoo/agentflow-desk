@@ -22,8 +22,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.DisplayMode
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
-import com.agentflow.mobile.core.model.QaDeepLinkParser
-import com.agentflow.mobile.core.model.QaPushPayloadParser
 import com.agentflow.mobile.core.model.QaResumeAnchor
 import com.agentflow.mobile.ui.AgentFlowAppShell
 import com.agentflow.mobile.ui.BiometricAuthGate
@@ -55,7 +53,9 @@ class MainActivity : FragmentActivity() {
 
     @Inject lateinit var biometricSigner: ActivityBiometricSigner
     @Inject lateinit var devicePrefs: DevicePrefs
+    @Inject lateinit var pendingPairingDraftStore: PendingPairingDraftStore
 
+    private val deepLinkGate = IncomingDeepLinkGate()
     private var pendingPairingUri by mutableStateOf<String?>(null)
     private var pendingQaAnchor by mutableStateOf<QaResumeAnchor?>(null)
     private var lastDarkTheme: Boolean = false
@@ -68,7 +68,15 @@ class MainActivity : FragmentActivity() {
         )
         applyEdgeToEdgeAppearance(initialDarkTheme, window.decorView)
         biometricSigner.activity = this
-        captureIncomingIntent(intent)
+        deepLinkGate.restoreState(savedInstanceState)
+        val launchLink = deepLinkGate.onLaunchIntent(intent, restoredFromSavedState = savedInstanceState != null)
+        if (launchLink is IncomingDeepLink.Pairing) {
+            pendingPairingDraftStore.save(launchLink.uri)
+        }
+        syncPendingDeepLinks()
+        if (pendingPairingUri == null && savedInstanceState == null) {
+            pendingPairingUri = pendingPairingDraftStore.readValid()
+        }
 
         setContent {
             val prefs by devicePrefs.state.collectAsStateWithLifecycle()
@@ -81,9 +89,17 @@ class MainActivity : FragmentActivity() {
             AgentFlowTheme(darkTheme = darkTheme) {
                 AgentFlowAppShell(
                     incomingPairingUri = pendingPairingUri,
-                    onPairingUriConsumed = { pendingPairingUri = null },
+                    onPairingUriConsumed = {
+                        deepLinkGate.markPairingConsumed()
+                        IncomingDeepLinkParser.stripConsumedDeepLink(intent)?.let(::setIntent)
+                        syncPendingDeepLinks()
+                    },
                     incomingQaAnchor = pendingQaAnchor,
-                    onQaAnchorConsumed = { pendingQaAnchor = null },
+                    onQaAnchorConsumed = {
+                        deepLinkGate.markQaConsumed()
+                        IncomingDeepLinkParser.stripConsumedDeepLink(intent)?.let(::setIntent)
+                        syncPendingDeepLinks()
+                    },
                     onRequestBiometric = { title, subtitle, onResult ->
                         BiometricAuthGate.authenticate(
                             activity = this@MainActivity,
@@ -115,6 +131,11 @@ class MainActivity : FragmentActivity() {
         syncSystemBarAppearance(window, view, darkTheme)
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        deepLinkGate.saveState(outState)
+    }
+
     override fun onDestroy() {
         if (biometricSigner.activity === this) biometricSigner.activity = null
         super.onDestroy()
@@ -122,33 +143,16 @@ class MainActivity : FragmentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        captureIncomingIntent(intent)
+        setIntent(intent)
+        val newLink = deepLinkGate.onNewIntent(intent)
+        if (newLink is IncomingDeepLink.Pairing) {
+            pendingPairingDraftStore.save(newLink.uri)
+        }
+        syncPendingDeepLinks()
     }
 
-    private fun captureIncomingIntent(intent: Intent?) {
-        val data = intent?.data
-        if (data != null) {
-            val scheme = data.scheme?.lowercase()
-            val host = data.host?.lowercase()
-            val isAgentFlowPair = scheme == "agentflow" && host == "pair"
-            val isAfdeskPair = scheme == "afdesk-pair" && (host == "v1" || host.isNullOrEmpty())
-            if (isAgentFlowPair || isAfdeskPair) {
-                pendingPairingUri = data.toString()
-                return
-            }
-            QaDeepLinkParser.parse(data.toString())?.let { anchor ->
-                pendingQaAnchor = anchor
-                return
-            }
-        }
-        val extras = intent?.extras ?: return
-        val extraMap = buildMap {
-            for (key in extras.keySet()) {
-                extras.getString(key)?.let { put(key, it) }
-            }
-        }
-        QaPushPayloadParser.parseFromMap(extraMap)?.let { payload ->
-            pendingQaAnchor = payload.toResumeAnchor()
-        }
+    private fun syncPendingDeepLinks() {
+        pendingPairingUri = deepLinkGate.state.pendingPairingUri
+        pendingQaAnchor = deepLinkGate.state.pendingQaAnchor
     }
 }

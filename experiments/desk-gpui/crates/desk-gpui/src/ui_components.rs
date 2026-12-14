@@ -81,13 +81,13 @@ pub(crate) fn render_connections_channel_chips(
         .flex_shrink_0()
         .flex()
         .flex_wrap()
-        .gap(px(6.0));
+        .gap(px(space::S1_5U));
     for name in ["Slack", "Discord", "Telegram", "Gmail", "소셜"] {
         channel_chips = channel_chips.child(
             div()
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .px(px(8.0))
+                .px(px(space::S2U))
                 .py(px(2.5))
                 .rounded(px(radius::PILL))
                 .bg(rgb(palette.s2))
@@ -136,10 +136,17 @@ fn remaining_quota_percent(used_percent: Option<f64>) -> Option<u8> {
 
 pub(crate) fn quota_reset_passed(raw: Option<&str>, now: i64) -> bool {
     raw.and_then(|s| {
-        chrono::DateTime::parse_from_rfc3339(s).ok().map(|t| t.timestamp()).or_else(|| {
-            chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?.and_hms_opt(0, 0, 0).map(|t| t.and_utc().timestamp())
-        })
-    }).is_some_and(|reset| reset <= now)
+        chrono::DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|t| t.timestamp())
+            .or_else(|| {
+                chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                    .ok()?
+                    .and_hms_opt(0, 0, 0)
+                    .map(|t| t.and_utc().timestamp())
+            })
+    })
+    .is_some_and(|reset| reset <= now)
 }
 
 pub(crate) fn quota_reset_label(raw: &str, offset: Option<chrono::FixedOffset>) -> Option<String> {
@@ -168,7 +175,9 @@ pub(crate) fn quota_reading(
         return (None, "초기화 후 미확인", StatusTone::Idle);
     }
     let remaining = remaining_quota_percent(used);
-    if status.eq_ignore_ascii_case("restricted") || (status.eq_ignore_ascii_case("limited") && remaining != Some(0)) {
+    if status.eq_ignore_ascii_case("restricted")
+        || (status.eq_ignore_ascii_case("limited") && remaining != Some(0))
+    {
         return (remaining, "사용 제한", StatusTone::Failed);
     }
     if status.eq_ignore_ascii_case("unknown") || status.eq_ignore_ascii_case("unobserved") {
@@ -176,8 +185,9 @@ pub(crate) fn quota_reading(
     }
     match remaining {
         Some(0) => (remaining, "한도 도달", StatusTone::Failed),
-        _ if status.eq_ignore_ascii_case("warning") || used.is_some_and(|p| p >= warn_at) =>
-            (remaining, "주의", StatusTone::Needs),
+        _ if status.eq_ignore_ascii_case("warning") || used.is_some_and(|p| p >= warn_at) => {
+            (remaining, "주의", StatusTone::Needs)
+        }
         Some(_) => (remaining, "정상", StatusTone::Done),
         None => (None, "확인 안 됨", StatusTone::Idle),
     }
@@ -208,14 +218,50 @@ pub(crate) fn render_shell_quota_window(
     color: u32,
     palette: &ThemePalette,
 ) -> Div {
-    div().flex().items_center().gap(px(5.0)).flex_shrink_0().whitespace_nowrap()
-        .child(div().flex_shrink_0().text_color(rgb(palette.text_tertiary)).child(period))
-        .when_some(remaining, |row, pct| row.child(
-            div().flex_shrink_0().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color)).child(format!("{pct}%"))
-        ))
-        .when_some(status, |row, text| row.child(div().flex_shrink_0().text_color(rgb(color)).child(text.to_owned())))
-        .when_some(remaining, |row, pct| row.child(render_quota_meter(pct, color, palette).w(px(bar_width)).h(px(4.0))))
-        .when_some(reset, |row, text| row.child(div().flex_shrink_0().text_color(rgb(palette.text_tertiary)).child(format!("↻ {text}"))))
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(rgb(palette.text_tertiary))
+                .child(period),
+        )
+        .when_some(remaining, |row, pct| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(color))
+                    .child(format!("{pct}%")),
+            )
+        })
+        .when_some(status, |row, text| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(rgb(color))
+                    .child(text.to_owned()),
+            )
+        })
+        .when_some(remaining, |row, pct| {
+            row.child(
+                render_quota_meter(pct, color, palette)
+                    .w(px(bar_width))
+                    .h(px(4.0)),
+            )
+        })
+        .when_some(reset, |row, text| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(rgb(palette.text_tertiary))
+                    .child(format!("↻ {text}")),
+            )
+        })
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -407,7 +453,7 @@ pub fn render_bot_mention_popup(
     on_hover: MentionHoverHandler,
     on_pick: MentionPickHandler,
 ) -> AnyElement {
-    let mut rows = div().w_full().flex().flex_col().gap(px(2.0));
+    let mut rows = div().w_full().flex().flex_col().gap(px(space::S0_5U));
     let visible_count = candidates.len().min(8);
     let clamped_active = active_index.min(visible_count.saturating_sub(1));
 
@@ -434,8 +480,8 @@ pub fn render_bot_mention_popup(
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
-                .px(px(10.0))
+                .gap(px(space::S2_5U))
+                .px(px(space::S2_5U))
                 .py(px(7.0))
                 .rounded(px(radius::MD))
                 .bg(if is_active {
@@ -462,13 +508,9 @@ pub fn render_bot_mention_popup(
                         .flex_1()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(render_resolved_bot_avatar(
-                            &avatar,
-                            palette,
-                            None,
-                            22.0,
-                            row_ground,
+                            &avatar, palette, None, 22.0, row_ground,
                         ))
                         .child(
                             div()
@@ -497,7 +539,7 @@ pub fn render_bot_mention_popup(
         .id((id_prefix, 999usize))
         .w(px(320.0))
         .max_w_full()
-        .p(px(6.0))
+        .p(px(space::S1_5U))
         .rounded(px(radius::XL))
         .bg(rgb(palette.surface_popover))
         .border_1()
@@ -505,10 +547,10 @@ pub fn render_bot_mention_popup(
         .shadow(palette.lift_2())
         .flex()
         .flex_col()
-        .gap(px(4.0))
+        .gap(px(space::S1U))
         .child(
             div()
-                .px(px(10.0))
+                .px(px(space::S2_5U))
                 .py(px(5.0))
                 .border_b_1()
                 .border_color(rgba(palette.border_subtle))
@@ -523,16 +565,22 @@ pub fn render_bot_mention_popup(
         deferred(
             anchored()
                 .anchor(Corner::BottomLeft)
-                .position(gpui::point(bounds.left(), bounds.top() - px(8.0)))
-                .snap_to_window_with_margin(px(8.0))
+                .position(gpui::point(bounds.left(), bounds.top() - px(space::S2U)))
+                .snap_to_window_with_margin(px(space::S2U))
                 .child(popup),
         )
         .with_priority(3)
         .into_any_element()
     } else {
-        deferred(div().absolute().bottom(px(64.0)).left(px(16.0)).child(popup))
-            .with_priority(3)
-            .into_any_element()
+        deferred(
+            div()
+                .absolute()
+                .bottom(px(64.0))
+                .left(px(space::S4U))
+                .child(popup),
+        )
+        .with_priority(3)
+        .into_any_element()
     }
 }
 
@@ -568,12 +616,14 @@ pub fn parse_bot_call_event(ev: &BotChatToolEventPayload) -> Option<BotCallDispl
     let obj = parsed.as_object()?;
     let kind = obj.get("kind").and_then(Value::as_str)?.trim();
     let mode_label = map_bot_call_mode_label(obj.get("mode").and_then(Value::as_str));
-    let peer = json_str_field(obj, &["peerBotName", "peer_bot_name", "targetName", "senderName"])
-        .unwrap_or_else(|| "다른 봇".to_string());
+    let peer = json_str_field(
+        obj,
+        &["peerBotName", "peer_bot_name", "targetName", "senderName"],
+    )
+    .unwrap_or_else(|| "다른 봇".to_string());
     let prompt_preview =
         json_str_field(obj, &["promptPreview", "prompt_preview", "preview"]).unwrap_or_default();
-    let reply_preview =
-        json_str_field(obj, &["replyPreview", "reply_preview"]).unwrap_or_default();
+    let reply_preview = json_str_field(obj, &["replyPreview", "reply_preview"]).unwrap_or_default();
 
     match kind {
         "outgoing" => {
@@ -650,9 +700,9 @@ pub fn render_bot_call_row(
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
-                .px(px(10.0))
-                .py(px(6.0))
+                .gap(px(space::S2U))
+                .px(px(space::S2_5U))
+                .py(px(space::S1_5U))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
                 .border_1()
@@ -672,7 +722,7 @@ pub fn render_bot_call_row(
                     div()
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .px(px(6.0))
+                        .px(px(space::S1_5U))
                         .py(px(1.5))
                         .rounded(px(radius::PILL))
                         .bg(palette.tint_bg(palette.needs))
@@ -697,20 +747,16 @@ pub fn render_bot_call_row(
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
                         .min_w_0()
                         .flex_1()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(render_resolved_bot_avatar(
-                            &avatar,
-                            palette,
-                            None,
-                            18.0,
-                            palette.s2,
+                            &avatar, palette, None, 18.0, palette.s2,
                         ))
                         .child(
                             div()
@@ -749,7 +795,7 @@ pub fn render_bot_call_row(
             let mut card = div()
                 .id(id)
                 .w_full()
-                .px(px(10.0))
+                .px(px(space::S2_5U))
                 .py(px(7.0))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
@@ -757,7 +803,7 @@ pub fn render_bot_call_row(
                 .border_color(rgba(palette.border_subtle))
                 .flex()
                 .flex_col()
-                .gap(px(6.0));
+                .gap(px(space::S1_5U));
             if let Some(toggle) = on_toggle {
                 card = card
                     .cursor_pointer()
@@ -769,7 +815,7 @@ pub fn render_bot_call_row(
                 card = card.child(
                     div()
                         .w_full()
-                        .pt(px(4.0))
+                        .pt(px(space::S1U))
                         .border_t_1()
                         .border_color(rgba(palette.border_subtle))
                         .text_size(px(type_scale::XS2))
@@ -793,7 +839,7 @@ pub fn render_bot_call_row(
             let mut card = div()
                 .id(id)
                 .w_full()
-                .px(px(10.0))
+                .px(px(space::S2_5U))
                 .py(px(7.0))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
@@ -801,7 +847,7 @@ pub fn render_bot_call_row(
                 .border_color(rgba(palette.border_subtle))
                 .flex()
                 .flex_col()
-                .gap(px(6.0));
+                .gap(px(space::S1_5U));
             if let Some(toggle) = on_toggle {
                 card = card
                     .cursor_pointer()
@@ -814,20 +860,16 @@ pub fn render_bot_call_row(
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .min_w_0()
                             .flex_1()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(render_resolved_bot_avatar(
-                                &avatar,
-                                palette,
-                                None,
-                                18.0,
-                                palette.s2,
+                                &avatar, palette, None, 18.0, palette.s2,
                             ))
                             .child(
                                 div()
@@ -863,7 +905,7 @@ pub fn render_bot_call_row(
                 card = card.child(
                     div()
                         .w_full()
-                        .pt(px(4.0))
+                        .pt(px(space::S1U))
                         .border_t_1()
                         .border_color(rgba(palette.border_subtle))
                         .text_size(px(type_scale::XS2))
@@ -930,7 +972,9 @@ pub fn parse_mention_segments(text: &str, bot_names: &[&str]) -> Vec<MentionSegm
                 if ix > plain_start {
                     segments.push(MentionSegment::Text(text[plain_start..ix].to_string()));
                 }
-                segments.push(MentionSegment::Mention(text[ix..ix + token_len].to_string()));
+                segments.push(MentionSegment::Mention(
+                    text[ix..ix + token_len].to_string(),
+                ));
                 ix += token_len;
                 plain_start = ix;
                 continue;
@@ -1037,7 +1081,7 @@ pub fn render_user_message_with_mentions_observed(
             .iter()
             .any(|seg| matches!(seg, MentionSegment::Mention(_)));
         if !has_mention_in_line {
-            let mut plain_row = div().block().when(line_ix > 0, |el| el.mt(px(4.0)));
+            let mut plain_row = div().block().when(line_ix > 0, |el| el.mt(px(space::S1U)));
             if let Some(observer) = on_line_children.clone() {
                 plain_row = plain_row.on_children_prepainted(move |children, _, _| {
                     observer(children);
@@ -1061,9 +1105,9 @@ pub fn render_user_message_with_mentions_observed(
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_x(px(4.0))
-            .gap_y(px(2.0))
-            .when(line_ix > 0, |el| el.mt(px(4.0)));
+            .gap_x(px(space::S1U))
+            .gap_y(px(space::S0_5U))
+            .when(line_ix > 0, |el| el.mt(px(space::S1U)));
         if let Some(observer) = on_line_children.clone() {
             line_row = line_row.on_children_prepainted(move |children, _, _| {
                 observer(children);
@@ -1117,7 +1161,7 @@ pub fn render_modal_scrim(palette: &'static ThemePalette, child: impl IntoElemen
         .min_h_0()
         .overflow_hidden()
         .occlude()
-        .p(px(24.0))
+        .p(px(space::S6U))
         .bg(rgba(palette.scrim))
         .flex()
         .items_center()
@@ -1150,7 +1194,7 @@ pub fn render_secondary_button_frame(
         .id(id)
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(10.0))
+        .px(px(space::S2_5U))
         .py(px(5.0))
         .rounded(px(radius::MD))
         .bg(rgb(palette.s2))
@@ -1394,13 +1438,13 @@ pub fn render_mcp_preview_tray(
     }
     let mut row = div()
         .w_full()
-        .px(px(14.0))
-        .pt(px(8.0))
-        .pb(px(4.0))
+        .px(px(space::S3_5U))
+        .pt(px(space::S2U))
+        .pb(px(space::S1U))
         .flex()
         .items_center()
         .flex_wrap()
-        .gap(px(6.0))
+        .gap(px(space::S1_5U))
         .child(
             div()
                 .text_size(px(10.5))
@@ -1453,7 +1497,7 @@ pub fn render_restart_recovery_card(
         .id(id)
         .w_full()
         .min_w_0()
-        .px(px(12.0))
+        .px(px(space::S3U))
         .py(px(7.0))
         .rounded(px(radius::MD))
         .bg(bg)
@@ -1464,7 +1508,7 @@ pub fn render_restart_recovery_card(
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(10.0))
+        .gap(px(space::S2_5U))
         .child(
             div()
                 .min_w(px(140.0))
@@ -1472,8 +1516,12 @@ pub fn render_restart_recovery_card(
                 .flex_1()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
-                .child(div().flex_shrink_0().child(icon_svg(IconName::Refresh, 13.0, fg)))
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(icon_svg(IconName::Refresh, 13.0, fg)),
+                )
                 .child(
                     div()
                         .min_w_0()
@@ -1490,7 +1538,7 @@ pub fn render_restart_recovery_card(
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(space::S1_5U))
                 .child(
                     render_secondary_button((id, 1usize), resume_label, palette)
                         .px(px(9.0))
@@ -1498,15 +1546,13 @@ pub fn render_restart_recovery_card(
                         .rounded(px(radius::SM))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
-                        .when(!submitting, |d| {
-                            d.on_click(move |_, _, cx| on_resume(cx))
-                        }),
+                        .when(!submitting, |d| d.on_click(move |_, _, cx| on_resume(cx))),
                 )
                 .child(
                     div()
                         .id((id, 2usize))
                         .flex_shrink_0()
-                        .px(px(6.0))
+                        .px(px(space::S1_5U))
                         .py(px(3.0))
                         .rounded(px(radius::SM))
                         .hover(|s| s.bg(rgb(palette.s2)))
@@ -1549,15 +1595,15 @@ pub fn render_delete_blocker_banner(
         .id("project-delete-blocker-banner")
         .w_full()
         .flex_shrink_0()
-        .px(px(14.0))
-        .py(px(8.0))
+        .px(px(space::S3_5U))
+        .py(px(space::S2U))
         .bg(danger_bg)
         .border_b_1()
         .border_color(danger_border)
         .on_hover(move |hovered, _, cx| on_hover(*hovered, cx))
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(space::S1_5U))
         .child(
             div()
                 .w_full()
@@ -1565,7 +1611,7 @@ pub fn render_delete_blocker_banner(
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(
                     div()
                         .flex()
@@ -1573,7 +1619,11 @@ pub fn render_delete_blocker_banner(
                         .gap(px(7.0))
                         .min_w_0()
                         .flex_1()
-                        .child(div().flex_shrink_0().child(icon_svg(IconName::Alert, 13.5, Hsla::from(danger_fg))))
+                        .child(div().flex_shrink_0().child(icon_svg(
+                            IconName::Alert,
+                            13.5,
+                            Hsla::from(danger_fg),
+                        )))
                         .child(
                             div()
                                 .min_w_0()
@@ -1589,8 +1639,8 @@ pub fn render_delete_blocker_banner(
                     div()
                         .id("delete-blocker-dismiss")
                         .flex_shrink_0()
-                        .px(px(6.0))
-                        .py(px(2.0))
+                        .px(px(space::S1_5U))
+                        .py(px(space::S0_5U))
                         .rounded(px(radius::SM))
                         .hover(|s| s.bg(rgb(palette.s2)))
                         .text_size(px(type_scale::XS2))
@@ -1609,7 +1659,7 @@ pub fn render_delete_blocker_banner(
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(
                     div()
                         .min_w(px(140.0))
@@ -1626,7 +1676,7 @@ pub fn render_delete_blocker_banner(
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(space::S1_5U))
                         .child(
                             render_secondary_button("delete-blocker-view", "보기", palette)
                                 .px(px(space::S2U))
@@ -1712,8 +1762,8 @@ pub fn render_provider_chip(
         .id(element_id)
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(10.0))
-        .py(px(4.0))
+        .px(px(space::S2_5U))
+        .py(px(space::S1U))
         .rounded(px(radius::PILL))
         .bg(if active {
             rgb(palette.s3)
@@ -1745,7 +1795,7 @@ pub fn render_bot_model_badge(label: &str, palette: &'static ThemePalette) -> Di
         .min_w(px(48.0))
         .max_w(px(180.0))
         .truncate()
-        .px(px(6.0))
+        .px(px(space::S1_5U))
         .py(px(1.5))
         .rounded(px(radius::PILL))
         .bg(bg)
@@ -1946,8 +1996,8 @@ pub fn render_approval_reason_callout(
     div()
         .w_full()
         .min_w_0()
-        .px(px(10.0))
-        .py(px(8.0))
+        .px(px(space::S2_5U))
+        .py(px(space::S2U))
         .rounded(px(radius::MD))
         .bg(palette.tint_bg(palette.needs))
         .border_1()
@@ -1955,7 +2005,7 @@ pub fn render_approval_reason_callout(
         .flex()
         .flex_wrap()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .child(status_pill(palette, "●", "요청 사유", StatusTone::Needs))
         .child(
             div()
@@ -1968,7 +2018,6 @@ pub fn render_approval_reason_callout(
                 .child(reason_text),
         )
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -2015,7 +2064,10 @@ mod tests {
     #[test]
     fn extracts_utf8_at_mention_queries_and_rejects_emails_or_midword() {
         assert_eq!(extract_at_mention_query("", 0), None);
-        assert_eq!(extract_at_mention_query("@", 1), Some((0..1, "".to_string())));
+        assert_eq!(
+            extract_at_mention_query("@", 1),
+            Some((0..1, "".to_string()))
+        );
         let ko = "@코";
         assert_eq!(
             extract_at_mention_query(ko, ko.len()),
@@ -2030,10 +2082,7 @@ mod tests {
             extract_at_mention_query("메일 user@example.com", "메일 user@example.com".len()),
             None
         );
-        assert_eq!(
-            extract_at_mention_query("word@bot", "word@bot".len()),
-            None
-        );
+        assert_eq!(extract_at_mention_query("word@bot", "word@bot".len()), None);
         assert_eq!(
             extract_at_mention_query("@코딩 다음 단어", "@코딩 다음 단어".len()),
             None
@@ -2118,17 +2167,15 @@ mod tests {
             },
         ];
 
-        let parsed_activity: BotChatToolEventPayload = serde_json::from_str(
-            r#"{"kind":"tool","name":"WebSearch","detail":"B2B SaaS"}"#,
-        )
-        .expect("activity payload deserializes without tool/status");
+        let parsed_activity: BotChatToolEventPayload =
+            serde_json::from_str(r#"{"kind":"tool","name":"WebSearch","detail":"B2B SaaS"}"#)
+                .expect("activity payload deserializes without tool/status");
         assert_eq!(parsed_activity.kind.as_deref(), Some("tool"));
         assert_eq!(parsed_activity.name.as_deref(), Some("WebSearch"));
         assert_eq!(parsed_activity.detail.as_deref(), Some("B2B SaaS"));
-        let parsed_alias: BotChatToolEventPayload = serde_json::from_str(
-            r#"{"type":"bot","name":"딥 드릴","detail":"협업 분석"}"#,
-        )
-        .expect("type alias deserializes");
+        let parsed_alias: BotChatToolEventPayload =
+            serde_json::from_str(r#"{"type":"bot","name":"딥 드릴","detail":"협업 분석"}"#)
+                .expect("type alias deserializes");
         assert_eq!(parsed_alias.kind.as_deref(), Some("bot"));
 
         let parsed = parse_bot_call_events(&events);
@@ -2186,10 +2233,7 @@ mod tests {
         );
         let scroll_style = viewport.style();
         assert_eq!(scroll_style.display, Some(gpui::Display::Block));
-        assert_eq!(
-            scroll_style.overflow.y,
-            Some(gpui::Overflow::Scroll)
-        );
+        assert_eq!(scroll_style.overflow.y, Some(gpui::Overflow::Scroll));
         assert_eq!(scroll_style.flex_grow, Some(1.0));
         assert_eq!(scroll_style.size.width, Some(gpui::relative(1.0).into()));
 
@@ -2206,14 +2250,20 @@ mod tests {
         assert_eq!(centered_style.overflow.y, Some(gpui::Overflow::Scroll));
         assert_eq!(centered_style.flex_grow, Some(1.0));
 
-        for mode in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
+        for mode in [
+            crate::theme::ThemeMode::Dark,
+            crate::theme::ThemeMode::Light,
+        ] {
             let palette = ThemePalette::for_mode(mode);
             let mut scrim = render_modal_scrim(palette, div().w(px(400.0)).h(px(300.0)));
             let scrim_style = scrim.style();
             assert_eq!(scrim_style.position, Some(gpui::Position::Absolute));
             assert_eq!(scrim_style.display, Some(gpui::Display::Flex));
             assert_eq!(scrim_style.align_items, Some(gpui::AlignItems::Center));
-            assert_eq!(scrim_style.justify_content, Some(gpui::JustifyContent::Center));
+            assert_eq!(
+                scrim_style.justify_content,
+                Some(gpui::JustifyContent::Center)
+            );
             assert_eq!(scrim_style.padding.top, Some(px(24.0).into()));
             assert_eq!(scrim_style.padding.bottom, Some(px(24.0).into()));
 
@@ -2287,7 +2337,10 @@ mod tests {
 
     #[test]
     fn user_message_bubble_enforces_block_clamp_overflow_and_theme_tokens() {
-        for mode in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
+        for mode in [
+            crate::theme::ThemeMode::Dark,
+            crate::theme::ThemeMode::Light,
+        ] {
             let palette = ThemePalette::for_mode(mode);
             let mut bubble = render_user_message_bubble(
                 UserMessageBubbleStyle::THREAD,
@@ -2348,7 +2401,10 @@ mod tests {
             Some("gemini-2.5-pro")
         );
         assert_eq!(format_bot_model_badge(&registry, Some("  "), None), None);
-        for mode in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
+        for mode in [
+            crate::theme::ThemeMode::Dark,
+            crate::theme::ThemeMode::Light,
+        ] {
             let palette = ThemePalette::for_mode(mode);
             let _ = render_provider_label(&registry, "agy", palette);
             let _ = render_provider_chip("chip-test", &registry, "claude", true, palette);
@@ -2357,7 +2413,10 @@ mod tests {
 
     #[test]
     fn shared_secondary_button_and_toggle_primitives_enforce_ssot_tokens() {
-        for mode in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
+        for mode in [
+            crate::theme::ThemeMode::Dark,
+            crate::theme::ThemeMode::Light,
+        ] {
             let palette = ThemePalette::for_mode(mode);
 
             let mut sec_btn = render_secondary_button("sec-btn-test", "다시 시도", palette);
@@ -2384,7 +2443,10 @@ mod tests {
             let seg_idle_style = seg_idle.style();
             assert_ne!(seg_active_style.background, seg_idle_style.background);
             assert_ne!(seg_active_style.border_color, seg_idle_style.border_color);
-            assert_eq!(seg_active_style.padding.top, seg_active_style.padding.bottom);
+            assert_eq!(
+                seg_active_style.padding.top,
+                seg_active_style.padding.bottom
+            );
             assert_eq!(
                 seg_active_style.corner_radii.top_left,
                 Some(gpui::AbsoluteLength::Pixels(px(radius::SM)))

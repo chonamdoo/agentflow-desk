@@ -120,7 +120,7 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     };
     renderWithClient(<HomePage />, client, { withRouter: true });
     expect(await screen.findByTestId("orchestrator-readonly-badge")).toBeTruthy();
-    expect(screen.getByText("What should we build?")).toBeTruthy();
+    expect(screen.getByText("How can I help?")).toBeTruthy();
   });
 
   it("renders InboxEntry provenance and unverified agent prose treatment for message items", async () => {
@@ -152,17 +152,28 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     expect(screen.getByText("notice")).toBeTruthy();
   });
 
-  it("renders SearchPage empty states and elevated results list", async () => {
+  it("renders SearchPage empty state, dispatches short 2-char queries without length blocking, and renders elevated results list", async () => {
     const emptyView = renderWithClient(<SearchPage q="" filters={{}} />, createMockClient(), {
       withRouter: true,
     });
     expect(await screen.findByText("Search every transcript")).toBeTruthy();
     emptyView.unmount();
 
-    const shortView = renderWithClient(<SearchPage q="ab" filters={{}} />, createMockClient(), {
+    const shortClient = createMockClient();
+    const searchSpy = vi.spyOn(shortClient, "searchTranscripts");
+    const shortView = renderWithClient(<SearchPage q="ab" filters={{}} />, shortClient, {
       withRouter: true,
     });
-    expect(await screen.findByText("Keep typing")).toBeTruthy();
+    await waitFor(() => {
+      expect(searchSpy).toHaveBeenCalledWith(expect.objectContaining({ q: "ab" }));
+    });
+    const firstResult = await searchSpy.mock.results[0]?.value;
+    if ((firstResult?.hits.length ?? 0) > 0) {
+      expect(await screen.findByTestId("search-results-list")).toBeTruthy();
+    } else {
+      expect(await screen.findByText(/No matches/i)).toBeTruthy();
+    }
+    expect(screen.queryByText("Keep typing")).toBeNull();
     shortView.unmount();
 
     renderWithClient(<SearchPage q="request-id guard" filters={{}} />, createMockClient(), {
