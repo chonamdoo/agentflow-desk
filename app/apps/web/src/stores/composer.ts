@@ -55,6 +55,60 @@ export function getDraft(state: { drafts: Record<string, Draft> }, sessionId: st
 }
 
 const NEW_SESSION_PREFIX = "new:";
+const SESSION_DRAFTS_KEY = "agentflow.session-drafts";
+
+function getSessionStorage(): Storage | null {
+  try {
+    return typeof globalThis.sessionStorage === "undefined" ? null : globalThis.sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+function readSessionDrafts(): Record<string, Draft> {
+  const storage = getSessionStorage();
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(SESSION_DRAFTS_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, Draft> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value === "string" && value.length > 0 && !key.startsWith(NEW_SESSION_PREFIX)) {
+        out[key] = { text: value, attachments: [] };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeSessionDraft(sessionId: string, text: string): void {
+  if (sessionId.startsWith(NEW_SESSION_PREFIX)) return;
+  const storage = getSessionStorage();
+  if (!storage) return;
+  try {
+    const current = readSessionDrafts();
+    const next: Record<string, string> = {};
+    for (const [key, draft] of Object.entries(current)) {
+      if (key !== sessionId && draft.text.length > 0) {
+        next[key] = draft.text;
+      }
+    }
+    if (text.length > 0) {
+      next[sessionId] = text;
+    }
+    if (Object.keys(next).length === 0) {
+      storage.removeItem(SESSION_DRAFTS_KEY);
+      return;
+    }
+    storage.setItem(SESSION_DRAFTS_KEY, JSON.stringify(next));
+  } catch {
+    return;
+  }
+}
 
 /** Composer draft key of a project's New session draft (the session doesn't exist yet). */
 export const newSessionDraftKey = (projectId: string) => `${NEW_SESSION_PREFIX}${projectId}`;
@@ -76,13 +130,15 @@ export function persistedDrafts(drafts: Record<string, Draft>): Record<string, D
 export const useComposerStore = create<ComposerState>()(
   persist(
     (set) => ({
-      drafts: {},
+      drafts: readSessionDrafts(),
       options: {},
       focusToken: 0,
-      setText: (sessionId, text) =>
+      setText: (sessionId, text) => {
+        writeSessionDraft(sessionId, text);
         set((s) => ({
           drafts: { ...s.drafts, [sessionId]: { ...getDraft(s, sessionId), text } },
-        })),
+        }));
+      },
       addAttachments: (sessionId, items) =>
         set((s) => {
           const d = getDraft(s, sessionId);
@@ -103,7 +159,10 @@ export const useComposerStore = create<ComposerState>()(
             },
           };
         }),
-      clear: (sessionId) => set((s) => ({ drafts: { ...s.drafts, [sessionId]: empty } })),
+      clear: (sessionId) => {
+        writeSessionDraft(sessionId, "");
+        set((s) => ({ drafts: { ...s.drafts, [sessionId]: empty } }));
+      },
       setOptions: (sessionId, options, fallback) =>
         set((s) => ({
           options: {
@@ -116,6 +175,14 @@ export const useComposerStore = create<ComposerState>()(
     {
       name: "codeden.composer",
       partialize: (s) => ({ drafts: persistedDrafts(s.drafts) }),
+      merge: (persisted, current) => {
+        const saved = (persisted as Partial<ComposerState> | undefined) ?? {};
+        return {
+          ...current,
+          ...saved,
+          drafts: { ...readSessionDrafts(), ...(saved.drafts ?? {}) },
+        };
+      },
     },
   ),
 );

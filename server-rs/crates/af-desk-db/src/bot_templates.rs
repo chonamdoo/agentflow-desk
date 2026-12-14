@@ -511,10 +511,10 @@ impl DeskDb {
         })
     }
 
-    pub fn commit_owner_install_pack(
+    pub fn commit_owner_install_pack_with_template(
         &self,
         input: &CommitPackInstallInput,
-    ) -> Result<Value, DbError> {
+    ) -> Result<(Value, Option<String>), DbError> {
         let tid = input.intent_id.trim();
         let aid = input.approval_id.trim();
         let prev_sha = input.preview_sha256.trim().to_ascii_lowercase();
@@ -533,7 +533,7 @@ impl DeskDb {
         }
         let now = now_millis();
 
-        let bot_id = self.with_conn(|conn| {
+        let (bot_id, approved_template) = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_estop_inactive_on_conn(tx)?;
                 let appr_row: Option<(String, String, i64, String, i64)> = tx
@@ -694,7 +694,8 @@ impl DeskDb {
                     "approvalMode": "ask_every_time",
                     "execTier": 1,
                 });
-                if let Some(origin) = &input.origin_template_id
+                let approved_template = parsed.get("originTemplateId").and_then(Value::as_str);
+                if let Some(origin) = approved_template.or(input.origin_template_id.as_deref())
                     && let Some(obj) = bot_payload.as_object_mut()
                 {
                     obj.insert("originTemplateId".to_string(), json!(origin));
@@ -746,11 +747,12 @@ impl DeskDb {
                         "Install intent could not be finalized",
                     ));
                 }
-                Ok(bot_id)
+                Ok((bot_id, approved_template.map(str::to_owned)))
             })
         })?;
-        Ok(
+        Ok((
             json!({ "status": "committed", "intentId": tid, "botId": bot_id, "packSha256": pack_sha }),
-        )
+            approved_template,
+        ))
     }
 }

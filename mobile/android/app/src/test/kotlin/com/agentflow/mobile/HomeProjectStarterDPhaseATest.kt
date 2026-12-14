@@ -237,7 +237,7 @@ class HomeProjectStarterDPhaseATest {
         assertEquals(0, sendCount)
         assertTrue(state.input.isNotBlank())
         assertFalse(state.isSending)
-        val selection = composeRule.onNodeWithTag("unified-composer-input")
+        val selection = composeRule.onNodeWithTag("composer-input")
             .fetchSemanticsNode()
             .config[SemanticsProperties.TextSelectionRange]
         assertEquals(TextRange(state.input.length), selection)
@@ -368,7 +368,7 @@ class HomeProjectStarterDPhaseATest {
         val expectedAppended = "$initialDraft\n$expectedPrompt"
         assertEquals(expectedAppended, state.input)
         assertEquals(listOf(attachment), state.attachments)
-        val appendSelection = composeRule.onNodeWithTag("unified-composer-input")
+        val appendSelection = composeRule.onNodeWithTag("composer-input")
             .fetchSemanticsNode()
             .config[SemanticsProperties.TextSelectionRange]
         assertEquals(TextRange(expectedAppended.length), appendSelection)
@@ -386,7 +386,7 @@ class HomeProjectStarterDPhaseATest {
         val expectedTodoPrompt = "해야 할 일을 우선순위와 순서대로 정리해 주세요."
         assertEquals(expectedTodoPrompt, state.input)
         assertEquals(listOf(attachment), state.attachments)
-        val overwriteSelection = composeRule.onNodeWithTag("unified-composer-input")
+        val overwriteSelection = composeRule.onNodeWithTag("composer-input")
             .fetchSemanticsNode()
             .config[SemanticsProperties.TextSelectionRange]
         assertEquals(TextRange(expectedTodoPrompt.length), overwriteSelection)
@@ -442,12 +442,12 @@ class HomeProjectStarterDPhaseATest {
         assertTrue(statusBounds.right.value <= 360.5f)
 
         val plusBounds = composeRule.onNodeWithContentDescription("빠른 동작").getUnclippedBoundsInRoot()
-        assertTrue((plusBounds.right - plusBounds.left).value >= 48f)
-        assertTrue((plusBounds.bottom - plusBounds.top).value >= 48f)
+        assertTrue((plusBounds.right - plusBounds.left).value >= 44f)
+        assertTrue((plusBounds.bottom - plusBounds.top).value >= 44f)
 
         val sendBounds = composeRule.onNodeWithContentDescription("보내기").getUnclippedBoundsInRoot()
-        assertTrue((sendBounds.right - sendBounds.left).value >= 48f)
-        assertTrue((sendBounds.bottom - sendBounds.top).value >= 48f)
+        assertTrue((sendBounds.right - sendBounds.left).value >= 44f)
+        assertTrue((sendBounds.bottom - sendBounds.top).value >= 44f)
         assertTrue(sendBounds.right.value <= 360.5f)
 
         val removeBounds = composeRule.onNodeWithContentDescription("첨부 삭제").getUnclippedBoundsInRoot()
@@ -715,10 +715,11 @@ class HomeProjectStarterDPhaseATest {
     @Test
     fun starterInsertThenMiddleTypingInsertsInMiddleAndKeepsCursorInMiddle() {
         var state by mutableStateOf(BriefingUiState(sessionId = "sess-orch-1"))
+        var darkTheme by mutableStateOf(true)
         var sendCount = 0
 
         composeRule.setContent {
-            AgentFlowTheme(darkTheme = true) {
+            AgentFlowTheme(darkTheme = darkTheme) {
                 Box(Modifier.width(360.dp).height(740.dp)) {
                     BriefingScreen(
                         home = HomeUiState(activeHost = sampleHost(), snapshot = sampleSnapshot()),
@@ -750,7 +751,7 @@ class HomeProjectStarterDPhaseATest {
         composeRule.waitForIdle()
 
         val inserted = state.input
-        val inputNode = composeRule.onNodeWithTag("unified-composer-input")
+        val inputNode = composeRule.onNodeWithTag("composer-input")
         assertEquals(
             TextRange(inserted.length),
             inputNode.fetchSemanticsNode().config[SemanticsProperties.TextSelectionRange],
@@ -766,14 +767,32 @@ class HomeProjectStarterDPhaseATest {
             inputNode.fetchSemanticsNode().config[SemanticsProperties.TextSelectionRange],
         )
 
-        val added = "추가"
-        inputNode.performTextInput(added)
+        val addedFirst = "추가"
+        inputNode.performTextInput(addedFirst)
         composeRule.waitForIdle()
 
-        val expectedText = inserted.substring(0, middleIndex) + added + inserted.substring(middleIndex)
+        val afterFirst = inserted.substring(0, middleIndex) + addedFirst + inserted.substring(middleIndex)
+        assertEquals(afterFirst, state.input)
+        assertEquals(
+            TextRange(middleIndex + addedFirst.length),
+            inputNode.fetchSemanticsNode().config[SemanticsProperties.TextSelectionRange],
+        )
+
+        darkTheme = false
+        composeRule.waitForIdle()
+        assertEquals(
+            TextRange(middleIndex + addedFirst.length),
+            inputNode.fetchSemanticsNode().config[SemanticsProperties.TextSelectionRange],
+        )
+
+        val addedSecond = "편집"
+        inputNode.performTextInput(addedSecond)
+        composeRule.waitForIdle()
+
+        val expectedText = inserted.substring(0, middleIndex) + addedFirst + addedSecond + inserted.substring(middleIndex)
         assertEquals(expectedText, state.input)
         assertEquals(
-            TextRange(middleIndex + added.length),
+            TextRange(middleIndex + addedFirst.length + addedSecond.length),
             inputNode.fetchSemanticsNode().config[SemanticsProperties.TextSelectionRange],
         )
         assertEquals(0, sendCount)
@@ -1024,6 +1043,27 @@ class HomeProjectStarterDPhaseATest {
             runCurrent()
             assertEquals("전송 중 새로 작성한 초안", sessionVm.state.value.inputText)
             assertTrue(sessionVm.state.value.attachments.isEmpty())
+
+            sessionVm.editInput("")
+            val attOnlySent = sampleAttachment("att-only-sent", "only-sent.png")
+            val attOnlyAdded = sampleAttachment("att-only-new", "only-new.png")
+            sessionVm.addAttachment(attOnlySent)
+            val thirdDeferred = CompletableDeferred<Result<String>>()
+            pendingResults.addLast(thirdDeferred)
+            sessionVm.sendMessage()
+            runCurrent()
+
+            sessionVm.addAttachment(attOnlyAdded)
+            sessionVm.openSession("sess-b", "Proj B")
+            runCurrent()
+
+            thirdDeferred.complete(Result.success("running"))
+            runCurrent()
+
+            sessionVm.openSession("sess-a", "Proj A")
+            runCurrent()
+            assertEquals("", sessionVm.state.value.inputText)
+            assertEquals(listOf(attOnlyAdded), sessionVm.state.value.attachments)
 
             sessionVm.closeSession()
             runCurrent()

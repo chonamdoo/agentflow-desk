@@ -21,6 +21,9 @@ use crate::auth::{IngressMode, try_decode_uri_component};
 use crate::qa_browser::policy::decode_base64;
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
+use crate::routes_batch3::bots_platform::{
+    default_bots_root, default_template_skills, ensure_default_skills_for_bot,
+};
 use crate::routes_batch3::connectors_runtime::safe_connector_http_request;
 use crate::routes_wave0::json_response_opts;
 
@@ -781,10 +784,16 @@ async fn persist_preview_resp(
     let pack_id = pack_id_override
         .map(str::to_string)
         .unwrap_or_else(|| format!("pack-{}", chosen.slug));
-    let pack = json!({ "packId": pack_id, "packVersion": 1, "title": chosen.title, "summary": chosen.summary, "instructionsMd": chosen.instructions_md, "skills": [], "routines": chosen.routines, "autonomyLevel": 0, "providerBinding": Value::Null, "enabledCapabilities": [] });
+    let mut pack = json!({ "packId": pack_id, "packVersion": 1, "title": chosen.title, "summary": chosen.summary, "instructionsMd": chosen.instructions_md, "skills": [], "routines": chosen.routines, "autonomyLevel": 0, "providerBinding": Value::Null, "enabledCapabilities": [] });
     let pack_sha = sha256_lower_hex(format!("pack:{bundle_sha}").as_bytes());
-    let prev_sha =
-        sha256_lower_hex(format!("{bundle_sha}:{pack_sha}:{format}:{}", chosen.slug).as_bytes());
+    let mut preview_key = format!("{bundle_sha}:{pack_sha}:{format}:{}", chosen.slug);
+    if let Some(id) = pack_id_override {
+        for (skill, version) in default_template_skills(id) {
+            preview_key.push_str(&format!(":{id}:{skill}@{version}"));
+            pack["originTemplateId"] = json!(id);
+        }
+    }
+    let prev_sha = sha256_lower_hex(preview_key.as_bytes());
     let loss = json!({ "droppedKeys": dropped, "droppedMultiAgentTopology": agents.len() > 1, "splitAgentPreviews": split_previews });
     let db_in = UpsertInstallIntentInput {
         format: format.to_string(),
@@ -811,6 +820,9 @@ async fn persist_preview_resp(
             Err(_) => json!({ "relPath": f.rel_path, "contentBase64": encode_base64(&f.bytes) }),
         })
         .collect();
+    if let Some(fields) = pack.as_object_mut() {
+        fields.remove("originTemplateId");
+    }
     let preview_json = json!({
         "intentId": intent.intent_id, "format": format, "bundleSha256": bundle_sha, "previewSha256": prev_sha,
         "packSha256": pack_sha, "pack": pack, "hasBlockers": has_blockers, "findings": findings, "lossReport": loss, "mcpSlotMappings": [],
@@ -1015,11 +1027,16 @@ async fn handle_template_preview(
     }];
     let spec = ("bot_md", None, title, Some(tid.as_str()), false);
     let (ep, prev, wire, _) = persist_preview_resp(ctx, b1, files, spec).await?;
-    Ok(ok_no_store(
-        ctx,
-        StatusCode::OK,
-        &json!({ "templateId": tid, "policyEpoch": ep, "listing": listing, "preview": prev, "files": wire }),
-    ))
+    let mut response = json!({ "templateId": tid, "policyEpoch": ep, "listing": listing, "preview": prev, "files": wire });
+    let skills: Vec<_> = default_template_skills(&tid)
+        .iter()
+        .map(|(skill, version)| json!({"skillId": skill, "version": version}))
+        .collect();
+    if let Some(first) = skills.first() {
+        response["defaultSkill"] = first.clone();
+        response["defaultSkills"] = Value::Array(skills);
+    }
+    Ok(ok_no_store(ctx, StatusCode::OK, &response))
 }
 
 fn is_sensitive_local_path(path: &Path) -> bool {
@@ -1178,12 +1195,30 @@ async fn handle_pack_commit(
         instructions_md: jstr(&body, &["instructionsMd"])
             .unwrap_or(&chosen.instructions_md)
             .to_string(),
-        origin_template_id: jstr(&body, &["originTemplateId"]).map(str::to_string),
+        origin_template_id: jstr(&body, &["originTemplateId"])
+            .filter(|id| {
+                default_template_skills(id).is_empty()
+                    || !CATALOG
+                        .templates
+                        .iter()
+                        .any(|tpl| tpl.listing["templateId"] == id.replace('_', "-"))
+            })
+            .map(str::to_string),
     };
-    run_db(ctx.db, move |db| db.commit_owner_install_pack(&commit_in))
-        .await
-        .map(|v| ok_no_store(ctx, StatusCode::OK, &v))
-        .map_err(|e| db_fail(e, b1))
+    let bots_root = default_bots_root(ctx);
+    run_db(ctx.db, move |db| {
+        let (result, approved_template) = db.commit_owner_install_pack_with_template(&commit_in)?;
+        if let Some(origin) = approved_template.as_deref()
+            && let Some(id) = result["botId"].as_str()
+            && let Err(err) = ensure_default_skills_for_bot(db, &bots_root, id, "", Some(origin))
+        {
+            eprintln!("Default skill auto-equip warning for bot {id}: {err}");
+        }
+        Ok(result)
+    })
+    .await
+    .map(|v| ok_no_store(ctx, StatusCode::OK, &v))
+    .map_err(|e| db_fail(e, b1))
 }
 
 const DRAFT_RULES: &[(&[&str], &str, &str, &[&str])] = &[
