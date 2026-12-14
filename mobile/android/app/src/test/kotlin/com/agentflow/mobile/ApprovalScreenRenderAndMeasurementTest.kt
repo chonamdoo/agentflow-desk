@@ -150,7 +150,7 @@ class ApprovalScreenRenderAndMeasurementTest {
             composeRule.waitForIdle()
             composeRule.onNodeWithText("확인").assertIsDisplayed()
             composeRule.onAllNodesWithText("확인 0").assertCountEquals(0)
-            composeRule.onAllNodesWithText("처리할 항목이 없습니다").assertCountEquals(0)
+            composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
             composeRule.onNodeWithText("승인 요청 권한이 없습니다").assertIsDisplayed()
             composeRule.onNodeWithText("다시 시도").assertIsDisplayed()
         }
@@ -169,7 +169,7 @@ class ApprovalScreenRenderAndMeasurementTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithText("확인").assertIsDisplayed()
         composeRule.onAllNodesWithText("확인 0").assertCountEquals(0)
-        composeRule.onAllNodesWithText("처리할 항목이 없습니다").assertCountEquals(0)
+        composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
         composeRule.onNodeWithText("승인 요청을 불러오지 못했습니다").assertIsDisplayed()
 
         homeState = homeState.copy(
@@ -181,13 +181,27 @@ class ApprovalScreenRenderAndMeasurementTest {
             ),
         )
         composeRule.waitForIdle()
-        composeRule.onAllNodesWithText("처리할 항목이 없습니다").assertCountEquals(0)
+        composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
         composeRule.onNodeWithText("승인 서버에 연결할 수 없습니다").assertIsDisplayed()
 
-        homeState = homeState.copy(snapshot = snapshotWithFeed(ApprovalFeedState.Loaded(emptyList())))
+        homeState = homeState.copy(
+            errorMessage = "unexpected end of stream on http://127.0.0.1:19136/api/snapshot",
+            snapshot = snapshotWithFeed(ApprovalFeedState.Loaded(emptyList())),
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("최신 상태를 받지 못했습니다").assertIsDisplayed()
+        composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
+        composeRule.onAllNodesWithText("unexpected end of stream", substring = true).assertCountEquals(0)
+        composeRule.onNodeWithText("다시 시도").performClick()
+        assertEquals(2, retryClicks)
+
+        homeState = homeState.copy(
+            errorMessage = null,
+            snapshot = snapshotWithFeed(ApprovalFeedState.Loaded(emptyList())),
+        )
         composeRule.waitForIdle()
         composeRule.onNodeWithText("확인 0").assertIsDisplayed()
-        composeRule.onNodeWithText("처리할 항목이 없습니다").assertIsDisplayed()
+        composeRule.onNodeWithText("확인할 항목이 없습니다").assertIsDisplayed()
 
         homeState = homeState.copy(snapshot = snapshotWithFeed(ApprovalFeedState.Loaded(listOf(sampleApproval()))))
         composeRule.waitForIdle()
@@ -201,6 +215,7 @@ class ApprovalScreenRenderAndMeasurementTest {
         var currentItem by mutableStateOf<BotApprovalItem?>(sampleApproval())
         var readState by mutableStateOf<ApprovalScreenReadState>(ApprovalScreenReadState.Authoritative)
 
+        var retryClicks = 0
         composeRule.setContent {
             AgentFlowTheme(darkTheme = darkTheme) {
                 Box(Modifier.width(360.dp).fillMaxSize()) {
@@ -210,6 +225,7 @@ class ApprovalScreenRenderAndMeasurementTest {
                         nowMs = nowMs,
                         dispatch = {},
                         onBack = {},
+                        onRetry = { retryClicks++ },
                     )
                 }
             }
@@ -253,6 +269,8 @@ class ApprovalScreenRenderAndMeasurementTest {
         )
         composeRule.waitForIdle()
         composeRule.onNodeWithText("승인 요청 권한이 없습니다").assertIsDisplayed()
+        composeRule.onNodeWithText("다시 시도").assertIsDisplayed().performClick()
+        assertEquals(1, retryClicks)
         composeRule.onAllNodesWithText("이 확인 요청은 더 이상 대기 중이 아닙니다").assertCountEquals(0)
 
         readState = ApprovalScreenReadState.Authoritative

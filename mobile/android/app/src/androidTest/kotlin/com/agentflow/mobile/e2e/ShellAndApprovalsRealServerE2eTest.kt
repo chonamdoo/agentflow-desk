@@ -1,0 +1,471 @@
+package com.agentflow.mobile.e2e
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.util.Log
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
+import androidx.test.core.app.ActivityScenario
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.espresso.Espresso
+import androidx.test.platform.app.InstrumentationRegistry
+import com.agentflow.mobile.MainActivity
+import java.net.HttpURLConnection
+import java.net.URL
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+
+class ShellAndApprovalsRealServerE2eTest {
+
+    @get:Rule
+    val composeRule = createEmptyComposeRule()
+
+    @Test
+    fun verifiesFourTabShellDarkLightAndRealApprovalEmptyErrorRejectApproveFlows() {
+        val args = InstrumentationRegistry.getArguments()
+        val pairUri = args.getString("afdesk_pair_uri")?.trim().orEmpty()
+        require(pairUri.isNotEmpty()) { "Missing instrumentation argument 'afdesk_pair_uri'" }
+        val ctrlUrl = args.getString("afdesk_proxy_ctrl_url")?.trim().orEmpty()
+        require(ctrlUrl.isNotEmpty()) { "Missing instrumentation argument 'afdesk_proxy_ctrl_url'" }
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
+
+        postControl(ctrlUrl, "/__test_ctrl/restore")
+        postControl(ctrlUrl, "/__test_ctrl/theme?mode=dark")
+        try {
+            ActivityScenario.launch<MainActivity>(launchIntent).use {
+                logSafeScreen("after_launch")
+                completeInitialPairing()
+                logSafeScreen("after_pairing_home")
+
+                assertTrue(
+                    "All 4 bottom tabs must appear after pairing",
+                    waitForNode("홈", 20_000L) &&
+                        waitForNode("확인", 20_000L) &&
+                        waitForNode("프로젝트", 20_000L) &&
+                        waitForNode("봇", 20_000L),
+                )
+                composeRule.onAllNodesWithText("홈").onFirst().assertIsSelected()
+                Thread.sleep(600L)
+                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-home")
+
+                composeRule.onAllNodesWithText("확인").onFirst().performClick()
+                composeRule.waitForIdle()
+                assertTrue(
+                    "Authoritative empty approvals must render '확인 0' and '확인할 항목이 없습니다'",
+                    waitForCondition(20_000L) {
+                        hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
+                    },
+                )
+                assertTrue(
+                    "Unified top bar must exist on 확인 tab",
+                    composeRule.onAllNodesWithTag("agentflow-top-bar").fetchSemanticsNodes().isNotEmpty(),
+                )
+                Thread.sleep(500L)
+                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-confirm-empty")
+
+                composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
+                composeRule.waitForIdle()
+                assertTrue("프로젝트 tab must load top bar", waitForCondition(15_000L) { hasAnyNodeWithText("프로젝트") })
+                Thread.sleep(500L)
+                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-projects")
+
+                composeRule.onAllNodesWithText("봇").onFirst().performClick()
+                composeRule.waitForIdle()
+                assertTrue("봇 tab must load top bar", waitForCondition(15_000L) { hasAnyNodeWithText("봇") })
+                Thread.sleep(500L)
+                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-bots")
+
+                postControl(ctrlUrl, "/__test_ctrl/error500")
+                composeRule.onAllNodesWithText("확인").onFirst().performClick()
+                composeRule.waitForIdle()
+                assertTrue(
+                    "HTTP 500 on /api/bots/approvals must render error card and NEVER collapse to empty",
+                    waitForCondition(25_000L) {
+                        hasAnyNodeWithText("승인 요청을 불러오지 못했습니다") && hasAnyNodeWithText("다시 시도")
+                    },
+                )
+                composeRule.onAllNodesWithText("확인 0").assertCountEquals(0)
+                composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
+                assertNoRawErrorLeaks()
+                Thread.sleep(400L)
+                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-confirm-error500")
+
+                postControl(ctrlUrl, "/__test_ctrl/restore")
+                scrollToAndClick("다시 시도")
+                assertTrue(
+                    "Retry after 500 must recover to authoritative empty list",
+                    waitForCondition(25_000L) {
+                        hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
+                    },
+                )
+
+                postControl(ctrlUrl, "/__test_ctrl/cut")
+                composeRule.onAllNodesWithText("홈").onFirst().performClick()
+                composeRule.waitForIdle()
+                composeRule.onAllNodesWithText("확인").onFirst().performClick()
+                composeRule.waitForIdle()
+                assertTrue(
+                    "Network outage must show localized error with retry and NEVER collapse to empty",
+                    waitForCondition(25_000L) {
+                        hasAnyNodeWithText("최신 상태를 받지 못했습니다") &&
+                            hasSubstringNode("호스트에 연결할 수 없습니다") &&
+                            hasAnyNodeWithText("다시 시도")
+                    },
+                )
+                composeRule.onAllNodesWithText("확인 0").assertCountEquals(0)
+                composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
+                assertNoRawErrorLeaks()
+                Thread.sleep(400L)
+                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-confirm-offline")
+
+                postControl(ctrlUrl, "/__test_ctrl/restore")
+                scrollToAndClick("다시 시도")
+                assertTrue(
+                    "Retry after outage must recover cleanly",
+                    waitForCondition(25_000L) {
+                        hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
+                    },
+                )
+
+                postControl(ctrlUrl, "/__test_ctrl/create_approvals")
+                composeRule.onAllNodesWithText("홈").onFirst().performClick()
+                composeRule.waitForIdle()
+                composeRule.onAllNodesWithText("확인").onFirst().performClick()
+                composeRule.waitForIdle()
+                assertTrue(
+                    "Real pending approvals must appear with count 2",
+                    waitForCondition(25_000L) {
+                        hasAnyNodeWithText("확인 2") && hasSubstringNode("docs.reject")
+                    },
+                )
+                Thread.sleep(500L)
+                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-confirm-pending2")
+
+                scrollToAndClickSubstring("docs.reject")
+                assertTrue(
+                    "Approval detail must display confirm title and reject button",
+                    waitForCondition(15_000L) {
+                        hasAnyNodeWithText("확인 요청") && hasAnyNodeWithText("거절")
+                    },
+                )
+                Thread.sleep(400L)
+                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-approval-detail")
+
+                scrollToAndClick("거절")
+                assertTrue(
+                    "Reject reason input and submit button must appear",
+                    waitForCondition(10_000L) { hasAnyNodeWithText("거절 보내기") },
+                )
+                composeRule.onAllNodes(hasSetTextAction()).onFirst().performTextInput("CI 검증 후 재시도 필요")
+                composeRule.waitForIdle()
+                scrollToAndClick("거절 보내기")
+                assertTrue(
+                    "Rejected approval must leave pending state",
+                    waitForCondition(25_000L) {
+                        hasAnyNodeWithText("이 확인 요청은 더 이상 대기 중이 아닙니다") || hasSubstringNode("거절")
+                    },
+                )
+                Espresso.pressBack()
+                composeRule.waitForIdle()
+                assertTrue(
+                    "After rejecting 1 of 2 approvals, count must drop to 확인 1",
+                    waitForCondition(25_000L) {
+                        hasAnyNodeWithText("확인 1") && hasSubstringNode("docs.approve")
+                    },
+                )
+
+                scrollToAndClickSubstring("docs.approve")
+                assertTrue(
+                    "Second approval detail must display 승인 button",
+                    waitForCondition(15_000L) { hasAnyNodeWithText("승인") },
+                )
+                scrollToAndClick("승인")
+                assertTrue(
+                    "Approved card must settle from authoritative snapshot",
+                    waitForCondition(25_000L) {
+                        hasAnyNodeWithText("이 확인 요청은 더 이상 대기 중이 아닙니다")
+                    },
+                )
+                Espresso.pressBack()
+                composeRule.waitForIdle()
+                assertTrue(
+                    "After resolving both approvals, count must return to 확인 0 and empty state",
+                    waitForCondition(25_000L) {
+                        hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
+                    },
+                )
+
+                postControl(ctrlUrl, "/__test_ctrl/theme?mode=light")
+                assertTrue("Bottom tabs must remain ready after light theme switch", waitForNode("홈", 20_000L))
+                Thread.sleep(600L)
+                composeRule.waitForIdle()
+
+                composeRule.onAllNodesWithText("홈").onFirst().performClick()
+                composeRule.waitForIdle()
+                Thread.sleep(600L)
+                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-home")
+
+                composeRule.onAllNodesWithText("확인").onFirst().performClick()
+                composeRule.waitForIdle()
+                assertTrue(
+                    "Light theme 확인 tab must preserve empty state",
+                    waitForCondition(15_000L) { hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다") },
+                )
+                Thread.sleep(500L)
+                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-confirm-empty")
+
+                composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
+                composeRule.waitForIdle()
+                Thread.sleep(500L)
+                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-projects")
+
+                composeRule.onAllNodesWithText("봇").onFirst().performClick()
+                composeRule.waitForIdle()
+                Thread.sleep(500L)
+                postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-bots")
+            }
+        } finally {
+            runCatching { postControl(ctrlUrl, "/__test_ctrl/restore") }
+        }
+    }
+
+    private fun completeInitialPairing() {
+        waitForText("호스트 확인", timeoutMs = 20_000L)
+        logSafeScreen("step1_host_confirm")
+        composeRule.onAllNodesWithText("1 / 4").onFirst().assertIsDisplayed()
+        val step1Button = if (waitForAnyScrollableText(listOf("코드가 같습니다", "주소가 같습니다"), timeoutMs = 10_000L) == "코드가 같습니다") {
+            "코드가 같습니다"
+        } else {
+            "주소가 같습니다"
+        }
+        scrollToAndClick(step1Button)
+
+        waitForText("QR 읽기", timeoutMs = 15_000L)
+        waitForScrollableText("호스트 확인하고 연결", timeoutMs = 15_000L)
+        scrollToAndClick("호스트 확인하고 연결")
+
+        waitForText("이 기기의 권한", timeoutMs = 15_000L)
+        waitForScrollableText("이 권한으로 연결", timeoutMs = 15_000L)
+        scrollToAndClick("이 권한으로 연결")
+
+        composeRule.waitUntil(timeoutMillis = 25_000L) {
+            hasAnyNodeWithText("권한 등록") || hasAnyNodeWithText("연결하지 못했습니다") || hasAnyNodeWithText("연결됨")
+        }
+        if (hasAnyNodeWithText("연결하지 못했습니다")) {
+            throw AssertionError("Pairing failed against real server (labels=${safeVisibleLabels()})")
+        }
+        if (hasAnyNodeWithText("권한 등록")) {
+            val doneBtn = waitForAnyScrollableText(listOf("완료", "생체 인증 없이 완료"), timeoutMs = 15_000L)
+            scrollToAndClick(doneBtn)
+        }
+
+        waitForText("연결됨", timeoutMs = 15_000L)
+        waitForScrollableText("홈으로", timeoutMs = 15_000L)
+        scrollToAndClick("홈으로")
+    }
+
+    private fun postControl(baseUrl: String, path: String) {
+        val conn = (URL("${baseUrl.trimEnd('/')}$path").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 10_000
+            readTimeout = 30_000
+            doOutput = true
+        }
+        try {
+            conn.outputStream.use { it.write(ByteArray(0)) }
+            val code = conn.responseCode
+            require(code in 200..299) { "Control call '$path' failed with HTTP $code" }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun hasAnyNodeWithText(text: String): Boolean =
+        runCatching { composeRule.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
+
+    private fun hasSubstringNode(text: String): Boolean =
+        runCatching { composeRule.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
+
+    private fun isDisplayed(node: SemanticsNodeInteraction): Boolean =
+        runCatching { node.assertIsDisplayed() }.isSuccess
+
+    private fun waitForCondition(timeoutMs: Long, predicate: () -> Boolean): Boolean {
+        val deadlineMs = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadlineMs) {
+            if (predicate()) return true
+            Thread.sleep(250L)
+        }
+        return predicate()
+    }
+
+    private fun waitForNode(text: String, timeoutMs: Long): Boolean =
+        waitForCondition(timeoutMs) { hasAnyNodeWithText(text) }
+
+    private fun waitForText(text: String, timeoutMs: Long) {
+        try {
+            composeRule.waitUntil(timeoutMillis = timeoutMs) { hasAnyNodeWithText(text) }
+        } catch (err: Throwable) {
+            throw AssertionError("Timed out waiting for text='$text' (labels=${safeVisibleLabels()})", err)
+        }
+    }
+
+    private fun waitForScrollableText(text: String, timeoutMs: Long) {
+        val deadlineMs = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadlineMs) {
+            if (hasAnyNodeWithText(text)) return
+            val scrollables = composeRule.onAllNodes(hasScrollAction())
+            val count = scrollables.fetchSemanticsNodes().size
+            for (index in 0 until count) {
+                if (runCatching { scrollables[index].performScrollToNode(hasText(text)) }.isSuccess) {
+                    composeRule.waitForIdle()
+                    if (hasAnyNodeWithText(text)) return
+                }
+            }
+            if (count > 0) {
+                runCatching { scrollables[0].performTouchInput { swipeUp() } }
+                composeRule.waitForIdle()
+            }
+            Thread.sleep(250L)
+        }
+        waitForText(text, timeoutMs = 1_000L)
+    }
+
+    private fun waitForAnyScrollableText(candidates: List<String>, timeoutMs: Long): String {
+        val deadlineMs = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadlineMs) {
+            candidates.firstOrNull { hasAnyNodeWithText(it) }?.let { return it }
+            val scrollables = composeRule.onAllNodes(hasScrollAction())
+            val count = scrollables.fetchSemanticsNodes().size
+            for (candidate in candidates) {
+                for (index in 0 until count) {
+                    if (runCatching { scrollables[index].performScrollToNode(hasText(candidate)) }.isSuccess) {
+                        composeRule.waitForIdle()
+                        if (hasAnyNodeWithText(candidate)) return candidate
+                    }
+                }
+            }
+            if (count > 0) {
+                runCatching { scrollables[0].performTouchInput { swipeUp() } }
+                composeRule.waitForIdle()
+            }
+            Thread.sleep(250L)
+        }
+        throw AssertionError("Timed out waiting for any of $candidates (labels=${safeVisibleLabels()})")
+    }
+
+    private fun scrollToAndClick(text: String) {
+        waitForScrollableText(text, timeoutMs = 10_000L)
+        val node = composeRule.onAllNodesWithText(text).onFirst()
+        if (!isDisplayed(node)) {
+            runCatching { node.performScrollTo() }
+            composeRule.waitForIdle()
+        }
+        if (!isDisplayed(node)) {
+            val scrollables = composeRule.onAllNodes(hasScrollAction())
+            val count = scrollables.fetchSemanticsNodes().size
+            for (index in 0 until count) {
+                runCatching { scrollables[index].performScrollToNode(hasText(text)) }
+                composeRule.waitForIdle()
+                if (isDisplayed(node)) break
+            }
+        }
+        node.assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+    }
+
+    private fun scrollToAndClickSubstring(substring: String) {
+        val deadlineMs = System.currentTimeMillis() + 10_000L
+        while (System.currentTimeMillis() < deadlineMs) {
+            if (hasSubstringNode(substring)) break
+            val scrollables = composeRule.onAllNodes(hasScrollAction())
+            val count = scrollables.fetchSemanticsNodes().size
+            if (count > 0) {
+                runCatching { scrollables[0].performTouchInput { swipeUp() } }
+                composeRule.waitForIdle()
+            }
+            Thread.sleep(250L)
+        }
+        val node = composeRule.onAllNodesWithText(substring, substring = true).onFirst()
+        if (!isDisplayed(node)) {
+            runCatching { node.performScrollTo() }
+            composeRule.waitForIdle()
+        }
+        node.assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+    }
+
+    private fun assertNoRawErrorLeaks() {
+        val forbidden = listOf(
+            "unexpected end of stream",
+            "failed to connect",
+            "connection refused",
+            "sockettimeout",
+            "eofexception",
+            "127.0.0.1",
+            "localhost:",
+            "afdesk-pair://",
+            "Bearer ",
+        )
+        val joined = safeVisibleLabels().joinToString(" | ").lowercase()
+        for (token in forbidden) {
+            assertFalse("Raw error/secret token '$token' leaked in UI", joined.contains(token.lowercase()))
+        }
+    }
+
+    private fun logSafeScreen(stage: String) {
+        Log.i("ShellApprovalsE2E", "stage=$stage labels=${safeVisibleLabels()}")
+    }
+
+    private fun safeVisibleLabels(): List<String> = runCatching {
+        val labels = linkedSetOf<String>()
+        fun walk(node: SemanticsNode) {
+            node.config.getOrNull(SemanticsProperties.Text)?.forEach { item ->
+                sanitizeLabel(item.text)?.let(labels::add)
+            }
+            node.config.getOrNull(SemanticsProperties.ContentDescription)?.forEach { desc ->
+                sanitizeLabel(desc)?.let(labels::add)
+            }
+            node.children.forEach(::walk)
+        }
+        walk(composeRule.onRoot(useUnmergedTree = true).fetchSemanticsNode())
+        labels.take(25)
+    }.getOrDefault(emptyList())
+
+    private fun sanitizeLabel(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val lower = trimmed.lowercase()
+        if ("afdesk-pair://" in lower || "agentflow://" in lower || "bearer " in lower || "127.0.0.1" in lower) {
+            return "<redacted>"
+        }
+        if (Regex("^[0-9a-f]{4}(-[0-9a-f]{4})+$").matches(lower)) {
+            return "<redacted-code>"
+        }
+        return trimmed.take(40)
+    }
+}

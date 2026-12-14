@@ -20,6 +20,7 @@ import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
 private object SheetScrollBarrierConnection : NestedScrollConnection {
@@ -49,7 +50,8 @@ fun AgentFlowModalBottomSheet(
     dragHandle: (@Composable () -> Unit)? = {
         BottomSheetDefaults.DragHandle(
             width = 38.dp,
-            height = 4.dp,
+            height = AgentFlowSpacing.s1u,
+            shape = RoundedCornerShape(AgentFlowRadius.sm),
             color = bottomSheetDragHandleColor(AgentFlowTokens.colors),
         )
     },

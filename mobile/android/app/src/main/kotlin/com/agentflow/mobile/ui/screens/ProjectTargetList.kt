@@ -14,10 +14,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -44,6 +46,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.RegisteredProject
@@ -62,11 +65,23 @@ internal fun SearchInput(
         onValueChange = onChange,
         label = { Text(label) },
         singleLine = true,
+        shape = RoundedCornerShape(AgentFlowRadius.lg),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedContainerColor = tokens.s1,
+            unfocusedContainerColor = tokens.s1,
+            focusedBorderColor = tokens.ring,
+            unfocusedBorderColor = tokens.line,
+            focusedTextColor = tokens.fg,
+            unfocusedTextColor = tokens.fg,
+            focusedLabelColor = tokens.accent,
+            unfocusedLabelColor = tokens.fg3,
+            cursorColor = tokens.ring,
+        ),
         trailingIcon = if (query.isEmpty()) null else ({
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .sizeIn(minWidth = AgentFlowSpacing.s8u, minHeight = AgentFlowSpacing.s8u)
                     .semantics(mergeDescendants = true) {
                         contentDescription = "검색어 지우기"
                         role = Role.Button

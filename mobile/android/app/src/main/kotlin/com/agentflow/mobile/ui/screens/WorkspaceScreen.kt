@@ -34,6 +34,7 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.HostProfile
@@ -43,6 +44,7 @@ import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
+import com.agentflow.mobile.ui.components.AgentFlowTopBar
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.coroutines.delay
@@ -141,14 +143,14 @@ internal fun WorkspaceScreen(
             if (wide || selected == null) {
                 ScreenList(if (wide) Modifier.width(320.dp) else Modifier.weight(1f)) {
                     item {
-                        ScreenTitle("프로젝트", subtitle = "${snapshot.projects.size}개")
+                        AgentFlowTopBar(title = "프로젝트", subtitle = "${snapshot.projects.size}개")
                         SearchInput("프로젝트 · 대화 이름 검색", query, { query = it })
                         Row(Modifier.horizontalScroll(rememberScrollState())) {
                             TextButton(onSearch) { Text("전체 대화 검색") }
                             TextButton({ show(ProjectForm.ADD) }, enabled = writable && !busy) { Text("프로젝트 추가") }
                         }
                         SettingsRow("전체 작업 · PR", subtitle = "변경 증거와 세션 복구", onClick = { all = true })
-                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                             ProjectList.entries.forEach { mode -> FilterPill(mode.label, filter == mode, { filter = mode }) }
                         }
                     }

@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.key
@@ -22,6 +23,7 @@ import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
@@ -454,7 +456,8 @@ fun AgentFlowAppShell(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .consumeWindowInsets(innerPadding),
+                .consumeWindowInsets(innerPadding)
+                .imePadding(),
         ) {
             if (rail) {
                 NavigationRail(containerColor = tokens.bg) {
@@ -464,6 +467,13 @@ fun AgentFlowAppShell(
                             onClick = { selectTab(tab) },
                             icon = { Icon(tabIcons.getValue(tab), contentDescription = null) },
                             label = { Text(tab.labelKo) },
+                            colors = NavigationRailItemDefaults.colors(
+                                indicatorColor = tokens.accentTint,
+                                selectedIconColor = tokens.accentTintInk,
+                                selectedTextColor = tokens.accentTintInk,
+                                unselectedIconColor = tokens.fg3,
+                                unselectedTextColor = tokens.fg3,
+                            ),
                         )
                     }
                 }
@@ -554,6 +564,9 @@ fun AgentFlowAppShell(
                     )
                 }
                 entry<AppDestination.Approvals> {
+                    LaunchedEffect(activeHost?.id, realtimeConnected) {
+                        if (realtimeConnected) homeViewModel.refresh()
+                    }
                     BoardScreen(
                         state = homeState,
                         unreadCount = unread,
@@ -925,6 +938,7 @@ fun AgentFlowAppShell(
                         scope = actionScope,
                         estopActive = snapshot?.estop?.active == true,
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                        onRetry = homeViewModel::refresh,
                     )
                 }
                 entry<AppDestination.EvidenceDetail> { key ->

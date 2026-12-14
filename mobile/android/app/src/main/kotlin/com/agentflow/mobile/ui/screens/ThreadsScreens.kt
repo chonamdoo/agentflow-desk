@@ -141,7 +141,9 @@ import com.agentflow.mobile.domain.mvi.FormSubmitState
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.domain.mvi.McpFailureSource
+import com.agentflow.mobile.domain.mvi.formatUserFacingUnreachableBody
 import com.agentflow.mobile.ui.UiFormat
+import com.agentflow.mobile.ui.components.AgentFlowTopBar
 import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.ScreenList
@@ -208,7 +210,10 @@ fun ThreadsScreen(
     val tokens = AgentFlowTokens.colors
     ScreenList(modifier = modifier) {
         item(key = "header", contentType = "title") {
-            ScreenTitle("봇", subtitle = "여러 프로젝트에서 함께 쓰는 봇과 그룹 대화입니다.")
+            AgentFlowTopBar(
+                title = "봇",
+                subtitle = "여러 프로젝트에서 함께 쓰는 봇과 그룹 대화입니다.",
+            )
         }
         if (!connected) {
             item(key = "unpaired", contentType = "empty") {
@@ -238,7 +243,7 @@ fun ThreadsScreen(
             item(key = "unreachable", contentType = "empty") {
                 EmptyStateCard(
                     title = "Desk에 연결할 수 없습니다",
-                    body = "$errorMessage\n데스크톱이 켜져 있는지 확인하거나 기기를 다시 연결하세요.",
+                    body = formatUserFacingUnreachableBody(errorMessage),
                     actionLabel = "다시 시도",
                     onAction = onRetry,
                     secondaryActionLabel = "기기 연결",

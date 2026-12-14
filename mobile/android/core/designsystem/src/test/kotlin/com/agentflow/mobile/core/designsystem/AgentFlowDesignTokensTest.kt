@@ -3,11 +3,15 @@ package com.agentflow.mobile.core.designsystem
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.SnackbarTone
+import com.agentflow.mobile.core.designsystem.components.backHeaderMinHeight
 import com.agentflow.mobile.core.designsystem.components.bottomSheetDragHandleColor
+import com.agentflow.mobile.core.designsystem.components.dockBottomPadding
 import com.agentflow.mobile.core.designsystem.components.inferSnackbarTone
 import com.agentflow.mobile.core.designsystem.components.primaryDisabledContainerColor
 import com.agentflow.mobile.core.designsystem.components.primaryDisabledContentColor
+import com.agentflow.mobile.core.designsystem.components.secondaryActionContainerColor
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDarkColors
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowDockMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDuration
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
@@ -28,6 +32,7 @@ class AgentFlowDesignTokensTest {
     fun enforcesE810PurplePrimaryAccentAndDistinctRefusalVsFailedTokens() {
         assertEquals(Color(0xFFBB9AF9), AgentFlowDarkColors.action)
         assertEquals(Color(0xFF261938), AgentFlowDarkColors.actionInk)
+        assertEquals(Color(0xFF34323F), secondaryActionContainerColor(AgentFlowDarkColors))
         assertEquals(Color(0xFFC9AFFF), AgentFlowDarkColors.accent)
         assertEquals(Color(0xFF403359), AgentFlowDarkColors.accentTint)
         assertEquals(Color(0xFFC9AFFF), AgentFlowDarkColors.accentTintInk)
@@ -35,10 +40,19 @@ class AgentFlowDesignTokensTest {
 
         assertEquals(Color(0xFF6745BF), AgentFlowLightColors.action)
         assertEquals(Color(0xFFFFFFFF), AgentFlowLightColors.actionInk)
+        assertEquals(Color(0xFFFFFFFF), secondaryActionContainerColor(AgentFlowLightColors))
         assertEquals(Color(0xFF6945AA), AgentFlowLightColors.accent)
         assertEquals(Color(0xFFE2D6FC), AgentFlowLightColors.accentTint)
         assertEquals(Color(0xFF4C2E86), AgentFlowLightColors.accentTintInk)
         assertEquals(Color(0xFF483665), AgentFlowLightColors.userBubble)
+        assertEquals(14.dp, AgentFlowDockMetrics.horizontalInset)
+        assertEquals(14.dp, AgentFlowDockMetrics.bottomInsetMin)
+        assertEquals(5.dp, AgentFlowDockMetrics.capsulePadding)
+        assertEquals(54.dp, AgentFlowDockMetrics.tabMinHeight)
+        assertEquals(14.dp, dockBottomPadding(0.dp))
+        assertEquals(24.dp, dockBottomPadding(24.dp))
+        assertEquals(62.dp, backHeaderMinHeight(360, 740))
+        assertEquals(74.dp, backHeaderMinHeight(390, 844))
 
         for (palette in listOf(AgentFlowDarkColors, AgentFlowLightColors)) {
             assertNotEquals(palette.refusal, palette.failed)

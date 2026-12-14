@@ -37,6 +37,7 @@ import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PhasedActionButton
@@ -62,6 +63,7 @@ import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
+import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.ScreenList
 
@@ -325,6 +327,7 @@ fun ApprovalScreen(
     estopActive: Boolean = false,
     hostMode: HostMode = HostMode.NORMAL,
     readStateOverride: ApprovalScreenReadState? = null,
+    onRetry: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val effectiveReadState = readStateOverride ?: inbox.readState
@@ -360,12 +363,22 @@ fun ApprovalScreen(
                 return@ScreenList
             }
             is ApprovalScreenReadState.Error -> {
+                val localizedError = formatUserFacingNetworkError(effectiveReadState.message)
                 item {
-                    NoticeBox(
-                        title = effectiveReadState.kind.titleKo(),
-                        body = effectiveReadState.message,
-                        tone = if (effectiveReadState.kind == ApprovalReadFailureKind.FORBIDDEN) NoticeTone.DANGER else NoticeTone.WARN,
-                    )
+                    if (onRetry != null) {
+                        EmptyStateCard(
+                            title = effectiveReadState.kind.titleKo(),
+                            body = localizedError,
+                            actionLabel = "다시 시도",
+                            onAction = onRetry,
+                        )
+                    } else {
+                        NoticeBox(
+                            title = effectiveReadState.kind.titleKo(),
+                            body = localizedError,
+                            tone = if (effectiveReadState.kind == ApprovalReadFailureKind.FORBIDDEN) NoticeTone.DANGER else NoticeTone.WARN,
+                        )
+                    }
                 }
                 return@ScreenList
             }

@@ -403,11 +403,11 @@ private fun FloatingDrawerButton(
         animationSpec = AgentFlowMotion.springSpec(),
         label = "drawer-btn-scale",
     )
-    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.5f) else Color(0xFF12151B).copy(alpha = 0.14f)
+    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.5f) else tokens.fg.copy(alpha = 0.14f)
 
     Box(
         modifier = modifier
-            .size(44.dp)
+            .size(AgentFlowSpacing.s8u)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
@@ -457,11 +457,11 @@ private fun FloatingConnectionStatusPill(
         animationSpec = AgentFlowMotion.springSpec(),
         label = "status-pill-scale",
     )
-    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.45f) else Color(0xFF12151B).copy(alpha = 0.12f)
+    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.45f) else tokens.fg.copy(alpha = 0.12f)
 
     Box(
         modifier = modifier
-            .heightIn(min = 44.dp)
+            .heightIn(min = AgentFlowSpacing.s8u)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale

@@ -49,6 +49,13 @@ object AgentFlowBorder {
     val hairline = 1.dp
 }
 
+object AgentFlowDockMetrics {
+    val horizontalInset = 14.dp
+    val bottomInsetMin = 14.dp
+    val capsulePadding = 5.dp
+    val tabMinHeight = 54.dp
+}
+
 object AgentFlowDuration {
     const val dur1Ms = 120
     const val dur2Ms = 180
@@ -110,6 +117,7 @@ data class AgentFlowColors(
     val tileFg: Color = Color(0xFFC9AFFF),
     val action: Color = fg,
     val actionInk: Color = bg,
+    val secondaryAction: Color = s2,
     val accent: Color = Color(0xFFC9AFFF),
     val accentTint: Color = Color(0xFF403359),
     val accentTintInk: Color = Color(0xFFC9AFFF),
@@ -194,6 +202,7 @@ val AgentFlowDarkColors = AgentFlowColors(
     tileFg = Color(0xFFC9AFFF),
     action = Color(0xFFBB9AF9),
     actionInk = Color(0xFF261938),
+    secondaryAction = Color(0xFF34323F),
     accent = Color(0xFFC9AFFF),
     accentTint = Color(0xFF403359),
     accentTintInk = Color(0xFFC9AFFF),
@@ -243,6 +252,7 @@ val AgentFlowLightColors = AgentFlowColors(
     tileFg = Color(0xFF533D85),
     action = Color(0xFF6745BF),
     actionInk = Color(0xFFFFFFFF),
+    secondaryAction = Color(0xFFFFFFFF),
     accent = Color(0xFF6945AA),
     accentTint = Color(0xFFE2D6FC),
     accentTintInk = Color(0xFF4C2E86),
