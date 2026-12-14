@@ -3,7 +3,39 @@ import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
-test("C30 (#840 / #1292): real server builtin catalog parses cleanly and separates /installs 503 error & retry recovery across wide and 390px touch", async ({
+async function pairReadonlyDevice(serverUrl: string, hostToken: string): Promise<string> {
+  const createRes = await fetch(`${serverUrl}/api/network/pairing/create`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${hostToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      deviceName: "c30-840-readonly",
+      clientKind: "mobile",
+      permission: "readonly",
+    }),
+  });
+  expect(createRes.status).toBe(201);
+  const created = (await createRes.json()) as { pairingToken: string; qrPayload: string };
+  const parsed = new URL(created.qrPayload);
+  const challenge = parsed.searchParams.get("challenge") ?? "";
+  const redeemRes = await fetch(`${serverUrl}/api/network/pairing/redeem`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      pairingToken: created.pairingToken,
+      challenge,
+      deviceName: "c30-840-readonly",
+      clientKind: "mobile",
+    }),
+  });
+  expect(redeemRes.status).toBe(201);
+  const redeemed = (await redeemRes.json()) as { token: string };
+  return redeemed.token;
+}
+
+test("C30 (#840 / #1292): real server builtin catalog + installed row, /installs 503 preserves prior row & recovers, and 403 readonly separation across wide and 390px touch", async ({
   browser,
 }) => {
   const server = await startE2eServer();
@@ -76,12 +108,45 @@ test("C30 (#840 / #1292): real server builtin catalog parses cleanly and separat
 
     await widePage.getByTestId("mcp-install-open-playwright").click();
     await expect(widePage.getByTestId("mcp-install-drawer")).toBeVisible();
+    const syncCheckbox = widePage.getByTestId("mcp-sync-native-checkbox");
+    if (await syncCheckbox.isChecked()) {
+      await syncCheckbox.uncheck();
+    }
     await widePage.getByTestId("mcp-install-preview-btn").click();
     await expect(widePage.getByTestId("mcp-authority-preview")).toContainText(
       "browser_read, browser_interact",
     );
-    await widePage.getByTestId("mcp-install-back-btn").click();
-    await widePage.getByTestId("mcp-install-cancel-btn").click();
+    await widePage.getByTestId("mcp-owner-confirm-checkbox").check();
+    await widePage.getByTestId("mcp-install-confirm-btn").click();
+    await expect(widePage.getByTestId("mcp-install-drawer")).toHaveCount(0, { timeout: 15_000 });
+    await expect(widePage.getByTestId("mcp-installed-row-playwright")).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(widePage.getByTestId("mcp-install-id-playwright")).toHaveText("playwright");
+
+    const readonlyToken = await pairReadonlyDevice(server.url, server.token);
+    const readonlyCatalogRes = await fetch(`${server.url}/api/mcp-marketplace/catalog`, {
+      headers: { authorization: `Bearer ${readonlyToken}` },
+    });
+    expect(readonlyCatalogRes.status).toBe(200);
+    const readonlyInstallsRes = await fetch(`${server.url}/api/mcp-marketplace/installs`, {
+      headers: { authorization: `Bearer ${readonlyToken}` },
+    });
+    expect(readonlyInstallsRes.status).toBe(200);
+    const readonlyPreviewRes = await fetch(`${server.url}/api/mcp-marketplace/preview`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${readonlyToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        catalogId: "playwright",
+        configValues: {},
+        targetProviders: ["claude"],
+        targetBotIds: [],
+      }),
+    });
+    expect(readonlyPreviewRes.status).toBe(403);
 
     let injectInstalls503 = true;
     await widePage.route("**/api/mcp-marketplace/installs", async (route) => {
@@ -102,10 +167,12 @@ test("C30 (#840 / #1292): real server builtin catalog parses cleanly and separat
     });
 
     await widePage.getByRole("button", { name: "새로고침" }).click();
-    await expect(widePage.getByTestId("mcp-marketplace-installs-error")).toBeVisible({
-      timeout: 15_000,
-    });
+    await expect(widePage.getByTestId("mcp-marketplace-installs-error")).toContainText(
+      "Injected /installs 503 test fault",
+      { timeout: 15_000 },
+    );
     await expect(widePage.getByTestId("mcp-marketplace-catalog-error")).toHaveCount(0);
+    await expect(widePage.getByTestId("mcp-installed-row-playwright")).toBeVisible();
     await expect(widePage.getByTestId("mcp-card-github")).toBeVisible();
 
     const wideDarkErr = await measureLayout(widePage, "dark");
@@ -125,6 +192,7 @@ test("C30 (#840 / #1292): real server builtin catalog parses cleanly and separat
     injectInstalls503 = false;
     await widePage.getByRole("button", { name: "새로고침" }).click();
     await expect(widePage.getByTestId("mcp-marketplace-error")).toHaveCount(0, { timeout: 15_000 });
+    await expect(widePage.getByTestId("mcp-installed-row-playwright")).toBeVisible();
     await expect(widePage.getByTestId("mcp-card-playwright")).toBeVisible();
     if (evidDir) {
       await widePage.screenshot({ path: join(evidDir, "c30-840-wide1280-recovered.png") });
@@ -142,6 +210,7 @@ test("C30 (#840 / #1292): real server builtin catalog parses cleanly and separat
     await touchPage.goto(`${server.url}/agents?tab=mcp`, { waitUntil: "domcontentloaded" });
     await expect(touchPage.getByTestId("mcp-marketplace-view")).toBeVisible({ timeout: 15_000 });
     await expect(touchPage.getByTestId("mcp-marketplace-error")).toHaveCount(0);
+    await expect(touchPage.getByTestId("mcp-installed-row-playwright")).toBeVisible();
     for (const id of expectedIds) {
       await expect(touchPage.getByTestId(`mcp-card-${id}`)).toBeVisible();
     }
@@ -164,10 +233,12 @@ test("C30 (#840 / #1292): real server builtin catalog parses cleanly and separat
       await route.continue();
     });
     await touchPage.getByRole("button", { name: "새로고침" }).click();
-    await expect(touchPage.getByTestId("mcp-marketplace-installs-error")).toBeVisible({
-      timeout: 15_000,
-    });
+    await expect(touchPage.getByTestId("mcp-marketplace-installs-error")).toContainText(
+      "Injected touch /installs 503 test fault",
+      { timeout: 15_000 },
+    );
     await expect(touchPage.getByTestId("mcp-marketplace-catalog-error")).toHaveCount(0);
+    await expect(touchPage.getByTestId("mcp-installed-row-playwright")).toBeVisible();
 
     const touchDarkErr = await measureLayout(touchPage, "dark");
     expect(touchDarkErr.overflowX).toBeLessThanOrEqual(0);
@@ -188,20 +259,27 @@ test("C30 (#840 / #1292): real server builtin catalog parses cleanly and separat
     await expect(touchPage.getByTestId("mcp-marketplace-error")).toHaveCount(0, {
       timeout: 15_000,
     });
+    await expect(touchPage.getByTestId("mcp-installed-row-playwright")).toBeVisible();
     if (evidDir) {
       await touchPage.screenshot({ path: join(evidDir, "c30-840-touch390-recovered.png") });
       writeFileSync(
         join(evidDir, "c30-840-evidence.json"),
-        JSON.stringify(
+        `${JSON.stringify(
           {
             realServerBuiltinCatalogStatus: 200,
             realServerCatalogSource: rawCatalog.source,
             realServerCatalogEntryIds: rawCatalog.entries.map((e) => e.id),
+            realInstalledRowId: "playwright",
             playwrightPreviewActionClassesVisible: true,
+            readonlyDeviceSeparation: {
+              catalogStatus: readonlyCatalogRes.status,
+              installsStatus: readonlyInstallsRes.status,
+              previewMutateStatus: readonlyPreviewRes.status,
+            },
             injectedInstalls503FaultType: "playwright_route_fulfill_503_ui_fault_injection",
-            wideInstalls503VisibleWithoutCatalogHiding: true,
+            wideInstalls503VisibleWithPriorRowPreserved: true,
             wideRecoveredAfterRefresh: true,
-            touchInstalls503VisibleWithoutCatalogHiding: true,
+            touchInstalls503VisibleWithPriorRowPreserved: true,
             touchRecoveredAfterRefresh: true,
             measurements: {
               wideDarkErr,
@@ -213,7 +291,7 @@ test("C30 (#840 / #1292): real server builtin catalog parses cleanly and separat
           },
           null,
           2,
-        ),
+        )}\n`,
       );
     }
 
