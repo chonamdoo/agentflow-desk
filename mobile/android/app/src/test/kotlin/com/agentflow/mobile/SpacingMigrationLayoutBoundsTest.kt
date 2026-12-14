@@ -319,7 +319,6 @@ class SpacingMigrationLayoutBoundsTest {
         var widthDp by mutableStateOf(360)
         val noteModel = WorkingCardModel(
             id = "wc-note-1035",
-            title = "여백 정합 검증",
             stage = WorkingStage.USING_TOOL,
             status = WorkingStatus.DONE,
             note = WorkingNote(

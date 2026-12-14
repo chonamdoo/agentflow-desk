@@ -115,7 +115,7 @@ class Ds6CommonTokensPropagationRealServerE2eTest {
                         )
                         WorkingCard(
                             model = WorkingCardModel(
-                                title = "작업 실행 중",
+                                id = "wc-ds6-1035",
                                 stage = WorkingStage.USING_TOOL,
                                 note = WorkingNote(
                                     kind = WorkingNoteKind.WARN,
