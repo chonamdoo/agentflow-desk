@@ -1731,3 +1731,319 @@ async fn hill_climb_bundled_multifile_skill_materializes_all_files_without_missi
     task.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn c44_oncall_repro_deduplicates_fences_lease_generation_rejects_late_results_and_cleans_up()
+{
+    let (root, port, _state, task) = spawn_server("c44-lease-dedupe", HostMode::Normal).await;
+
+    for inactive_payload in [
+        json!({
+            "title": "Muted alert",
+            "incidentSummary": "HTTP 503 on /bots",
+            "inactive": true
+        }),
+        json!({
+            "title": "Resolved alert",
+            "incidentSummary": "HTTP 503 on /bots",
+            "signalState": "resolved"
+        }),
+    ] {
+        let (st_inactive, _, body_inactive) = send_request_raw(
+            port,
+            "POST",
+            "/api/oncall/repro-plan",
+            Some(TEST_TOKEN),
+            Some(&inactive_payload),
+        )
+        .await;
+        assert_eq!(st_inactive, StatusCode::CONFLICT, "{body_inactive}");
+        assert_eq!(body_inactive["error"]["code"], "inactive_incident_signal");
+    }
+
+    let incident = json!({
+        "title": "C44 checkout 502 spike",
+        "incidentSummary": "502 on /api/bots during Android QA run",
+        "errorLog": "HTTP 502 Bad Gateway",
+        "surface": "android",
+        "dedupeKey": "inc-c44-502-android"
+    });
+    let (st_c1, _, c1) = send_request_raw(
+        port,
+        "POST",
+        "/api/oncall/repro-plan",
+        Some(TEST_TOKEN),
+        Some(&incident),
+    )
+    .await;
+    assert_eq!(st_c1, StatusCode::CREATED, "{c1}");
+    assert_eq!(c1["deduplicated"], false);
+    let plan_id = c1["plan"]["planId"].as_str().expect("planId").to_string();
+    assert_eq!(c1["plan"]["leaseGeneration"], 0);
+
+    let (st_c2, _, c2) = send_request_raw(
+        port,
+        "POST",
+        "/api/oncall/repro-plan",
+        Some(TEST_TOKEN),
+        Some(&incident),
+    )
+    .await;
+    assert_eq!(st_c2, StatusCode::OK, "{c2}");
+    assert_eq!(c2["deduplicated"], true);
+    assert_eq!(c2["plan"]["planId"], plan_id);
+
+    let (st_list, _, listed) = send_request_raw(
+        port,
+        "GET",
+        "/api/oncall/repro-runs",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_list, StatusCode::OK);
+    assert_eq!(listed["total"], 1);
+
+    let (st_unapproved_lease, _, unapproved_lease) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/oncall/repro-runs/{plan_id}/lease"),
+        Some(TEST_TOKEN),
+        Some(&json!({ "deviceId": "android-emu-1", "ttlMs": 5000 })),
+    )
+    .await;
+    assert_eq!(st_unapproved_lease, StatusCode::CONFLICT);
+    assert_eq!(unapproved_lease["error"]["code"], "repro_not_approved");
+
+    let (st_app, _, approved) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/oncall/repro-runs/{plan_id}/decision"),
+        Some(TEST_TOKEN),
+        Some(&json!({ "decision": "approve", "reason": "Owner approved for isolated QA" })),
+    )
+    .await;
+    assert_eq!(st_app, StatusCode::OK, "{approved}");
+    assert_eq!(approved["plan"]["approvalStatus"], "approved_for_sandbox");
+
+    let mobile_ro = pair_session_token(port, "mobile:readonly", &[], "c44-ro").await;
+    let mobile_std = pair_session_token(port, "mobile:standard", &[], "c44-std").await;
+    for tok in [&mobile_ro, &mobile_std] {
+        let (st_denied_lease, _, _) = send_request_raw(
+            port,
+            "POST",
+            &format!("/api/oncall/repro-runs/{plan_id}/lease"),
+            Some(tok),
+            Some(&json!({ "deviceId": "unauthorized-dev" })),
+        )
+        .await;
+        assert_eq!(st_denied_lease, StatusCode::FORBIDDEN);
+    }
+
+    let (st_l1, _, l1) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/oncall/repro-runs/{plan_id}/lease"),
+        Some(TEST_TOKEN),
+        Some(&json!({ "deviceId": "android-emu-1", "ttlMs": 120 })),
+    )
+    .await;
+    assert_eq!(st_l1, StatusCode::OK, "{l1}");
+    assert_eq!(l1["plan"]["leaseGeneration"], 1);
+    let lease1_id = l1["lease"]["leaseId"].as_str().expect("lease1").to_string();
+    let exec1_id = l1["lease"]["executionId"]
+        .as_str()
+        .expect("exec1")
+        .to_string();
+    assert_eq!(l1["lease"]["deviceId"], "android-emu-1");
+
+    let (st_dup_lease, _, dup_lease) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/oncall/repro-runs/{plan_id}/lease"),
+        Some(TEST_TOKEN),
+        Some(&json!({ "deviceId": "android-emu-2", "ttlMs": 5000 })),
+    )
+    .await;
+    assert_eq!(st_dup_lease, StatusCode::CONFLICT, "{dup_lease}");
+    assert_eq!(dup_lease["error"]["code"], "lease_already_active");
+
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let (st_late_exp, _, late_exp) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/oncall/repro-runs/{plan_id}/result"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "leaseId": lease1_id,
+            "generation": 1,
+            "deviceId": "android-emu-1",
+            "executionId": exec1_id,
+            "outcome": "reproduced",
+            "summary": "arrived after ttl"
+        })),
+    )
+    .await;
+    assert_eq!(st_late_exp, StatusCode::CONFLICT, "{late_exp}");
+    assert_eq!(late_exp["error"]["code"], "lease_expired");
+
+    let (st_l2, _, l2) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/oncall/repro-runs/{plan_id}/lease"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "deviceId": "ios-sim-2",
+            "ttlMs": 60000,
+            "reassignReason": "gen 1 timed out"
+        })),
+    )
+    .await;
+    assert_eq!(st_l2, StatusCode::OK, "{l2}");
+    assert_eq!(l2["plan"]["leaseGeneration"], 2);
+    let lease2_id = l2["lease"]["leaseId"].as_str().expect("lease2").to_string();
+    let exec2_id = l2["lease"]["executionId"]
+        .as_str()
+        .expect("exec2")
+        .to_string();
+    assert_ne!(lease2_id, lease1_id);
+    assert_ne!(exec2_id, exec1_id);
+
+    let (st_stale, _, stale_res) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/oncall/repro-runs/{plan_id}/result"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "leaseId": lease1_id,
+            "generation": 1,
+            "deviceId": "android-emu-1",
+            "executionId": exec1_id,
+            "outcome": "failed",
+            "summary": "late gen 1 failure must not overwrite gen 2"
+        })),
+    )
+    .await;
+    assert_eq!(st_stale, StatusCode::CONFLICT, "{stale_res}");
+    assert_eq!(stale_res["error"]["code"], "stale_lease_generation");
+
+    let (st_wrong_dev, _, wrong_dev) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/oncall/repro-runs/{plan_id}/result"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "leaseId": lease2_id,
+            "generation": 2,
+            "deviceId": "wrong-device",
+            "executionId": exec2_id,
+            "outcome": "reproduced"
+        })),
+    )
+    .await;
+    assert_eq!(st_wrong_dev, StatusCode::CONFLICT, "{wrong_dev}");
+    assert_eq!(wrong_dev["error"]["code"], "lease_binding_mismatch");
+
+    let (st_ok_res, _, ok_res) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/oncall/repro-runs/{plan_id}/result"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "leaseId": lease2_id,
+            "generation": 2,
+            "deviceId": "ios-sim-2",
+            "executionId": exec2_id,
+            "outcome": "reproduced",
+            "summary": "Confirmed 502 on gen 2"
+        })),
+    )
+    .await;
+    assert_eq!(st_ok_res, StatusCode::OK, "{ok_res}");
+    assert_eq!(ok_res["plan"]["executionResult"]["generation"], 2);
+    assert_eq!(ok_res["plan"]["executionResult"]["deviceId"], "ios-sim-2");
+    assert_eq!(ok_res["plan"]["executionResult"]["executionId"], exec2_id);
+    assert_eq!(ok_res["plan"]["executionResult"]["outcome"], "reproduced");
+    assert_eq!(ok_res["plan"]["executionResult"]["notAfRunDone"], true);
+
+    let (st_dup_res, _, dup_res) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/oncall/repro-runs/{plan_id}/result"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "leaseId": lease2_id,
+            "generation": 2,
+            "deviceId": "ios-sim-2",
+            "executionId": exec2_id,
+            "outcome": "failed"
+        })),
+    )
+    .await;
+    assert_eq!(st_dup_res, StatusCode::CONFLICT, "{dup_res}");
+    assert_eq!(dup_res["error"]["code"], "lease_not_active");
+
+    let art_dir = root.join(format!("data/oncall-repro/artifacts/{plan_id}/nested"));
+    fs::create_dir_all(&art_dir).expect("mkdir artifacts");
+    fs::write(art_dir.join("trace.log"), "temp trace").expect("write trace");
+    fs::write(art_dir.join("shot.png"), "png").expect("write shot");
+
+    let (st_clean, _, clean_res) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/oncall/repro-runs/{plan_id}/cleanup"),
+        Some(TEST_TOKEN),
+        Some(&json!({ "reason": "Post-repro sandbox cleanup" })),
+    )
+    .await;
+    assert_eq!(st_clean, StatusCode::OK, "{clean_res}");
+    assert_eq!(clean_res["cleanupReceipt"]["artifactsRemoved"], 2);
+    assert_eq!(clean_res["cleanupReceipt"]["generation"], 2);
+    assert!(
+        !root
+            .join(format!("data/oncall-repro/artifacts/{plan_id}"))
+            .exists()
+    );
+
+    let (st_clean2, _, clean_res2) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/oncall/repro-runs/{plan_id}/cleanup"),
+        Some(TEST_TOKEN),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st_clean2, StatusCode::OK, "{clean_res2}");
+    assert_eq!(clean_res2["cleanupReceipt"]["artifactsRemoved"], 2);
+
+    let (st_post_clean_lease, _, post_clean_lease) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/oncall/repro-runs/{plan_id}/lease"),
+        Some(TEST_TOKEN),
+        Some(&json!({ "deviceId": "ios-sim-3" })),
+    )
+    .await;
+    assert_eq!(st_post_clean_lease, StatusCode::CONFLICT);
+    assert_eq!(post_clean_lease["error"]["code"], "plan_already_cleaned");
+
+    let (st_final_list, _, final_list) = send_request_raw(
+        port,
+        "GET",
+        "/api/oncall/repro-runs",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_final_list, StatusCode::OK);
+    assert_eq!(final_list["total"], 1);
+    assert_eq!(final_list["runs"][0]["leaseGeneration"], 2);
+    assert_eq!(final_list["runs"][0]["activeLease"]["status"], "cleaned");
+    assert_eq!(
+        final_list["runs"][0]["executionResult"]["outcome"],
+        "reproduced"
+    );
+
+    task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
