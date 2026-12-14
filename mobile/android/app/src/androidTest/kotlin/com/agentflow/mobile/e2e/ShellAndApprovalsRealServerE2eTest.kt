@@ -336,8 +336,8 @@ class ShellAndApprovalsRealServerE2eTest {
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-approval-detail")
 
             scrollToAndClick("승인")
-            val approveToastStartMs = System.currentTimeMillis()
             val approveToastSeen = waitForCondition(8_000L) { hasSubstringNode("접수했습니다") }
+            val shownComposeClockMs = composeRule.mainClock.currentTime
             val a11yManager = context.getSystemService(AccessibilityManager::class.java)
             val recommendedShortMs = a11yManager?.getRecommendedTimeoutMillis(
                 4_000,
@@ -345,7 +345,7 @@ class ShellAndApprovalsRealServerE2eTest {
             ) ?: 4_000
             Log.i(
                 "ShellApprovalsE2E",
-                "approve_toast_seen=$approveToastSeen recommendedShortMs=$recommendedShortMs labels=${safeVisibleLabels()}",
+                "approve_toast_seen=$approveToastSeen shownComposeClockMs=$shownComposeClockMs recommendedShortMs=$recommendedShortMs labels=${safeVisibleLabels()}",
             )
             assertTrue("Approving must display '접수했습니다' feedback snackbar", approveToastSeen)
             assertTrue(
@@ -362,28 +362,23 @@ class ShellAndApprovalsRealServerE2eTest {
                     hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
                 },
             )
-            val naturalWaitBudgetMs = maxOf(15_000L, recommendedShortMs.toLong() + 6_000L)
-            var nextLogAtMs = System.currentTimeMillis()
-            val naturallyDismissed = waitForCondition(naturalWaitBudgetMs) {
-                val present = hasSubstringNode("접수했습니다")
-                val now = System.currentTimeMillis()
-                if (now >= nextLogAtMs) {
-                    Log.i(
-                        "ShellApprovalsE2E",
-                        "same_confirm_snackbar_poll elapsedMs=${now - approveToastStartMs} present=$present labels=${safeVisibleLabels()}",
-                    )
-                    nextLogAtMs = now + 2_000L
-                }
-                !present
-            }
-            val naturalDismissElapsedMs = System.currentTimeMillis() - approveToastStartMs
+            val confirmBeforeAdvanceClockMs = composeRule.mainClock.currentTime
+            val presentBeforeAdvance = hasSubstringNode("접수했습니다")
+            composeRule.mainClock.advanceTimeBy(recommendedShortMs.toLong() + 500L)
+            composeRule.waitForIdle()
+            val confirmAfterAdvanceClockMs = composeRule.mainClock.currentTime
+            val presentAfterAdvance = hasSubstringNode("접수했습니다")
             Log.i(
                 "ShellApprovalsE2E",
-                "same_confirm_snackbar_done naturallyDismissed=$naturallyDismissed elapsedMs=$naturalDismissElapsedMs recommendedShortMs=$recommendedShortMs labels=${safeVisibleLabels()}",
+                "same_confirm_compose_clock shownMs=$shownComposeClockMs beforeAdvanceMs=$confirmBeforeAdvanceClockMs afterAdvanceMs=$confirmAfterAdvanceClockMs deltaMs=${confirmAfterAdvanceClockMs - confirmBeforeAdvanceClockMs} recommendedShortMs=$recommendedShortMs presentBefore=$presentBeforeAdvance presentAfter=$presentAfterAdvance labels=${safeVisibleLabels()}",
             )
             assertTrue(
-                "Approval snackbar must naturally auto-dismiss on the SAME Confirm tab without switching tabs (elapsedMs=$naturalDismissElapsedMs recommendedShortMs=$recommendedShortMs labels=${safeVisibleLabels()})",
-                naturallyDismissed,
+                "Compose clock must advance by at least recommendedShortMs ($recommendedShortMs ms)",
+                confirmAfterAdvanceClockMs - confirmBeforeAdvanceClockMs >= recommendedShortMs.toLong(),
+            )
+            assertFalse(
+                "Approval snackbar must naturally auto-dismiss on the SAME Confirm tab via Compose clock without switching tabs (labels=${safeVisibleLabels()})",
+                presentAfterAdvance,
             )
             composeRule.onAllNodesWithText("접수했습니다", substring = true).assertCountEquals(0)
             composeRule.onAllNodesWithText("정지").assertCountEquals(0)

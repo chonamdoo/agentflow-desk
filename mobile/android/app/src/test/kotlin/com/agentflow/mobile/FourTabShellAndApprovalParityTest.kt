@@ -246,9 +246,17 @@ class FourTabShellAndApprovalParityTest {
             }
         }
         composeRule.mainClock.advanceTimeBy(300L)
+        val shownClockMs = composeRule.mainClock.currentTime
         composeRule.onNodeWithText("접수했습니다").assertIsDisplayed()
 
-        composeRule.mainClock.advanceTimeBy(4_500L)
+        composeRule.mainClock.advanceTimeBy(3_500L)
+        val midClockMs = composeRule.mainClock.currentTime
+        assertTrue("Clock must advance >= 3500ms while snackbar stays visible", midClockMs - shownClockMs >= 3_500L)
+        composeRule.onNodeWithText("접수했습니다").assertIsDisplayed()
+
+        composeRule.mainClock.advanceTimeBy(1_000L)
+        val afterClockMs = composeRule.mainClock.currentTime
+        assertTrue("Clock must advance >= 4500ms for Short natural dismissal", afterClockMs - shownClockMs >= 4_500L)
         composeRule.onAllNodesWithText("접수했습니다").assertCountEquals(0)
         assertEquals(SnackbarResult.Dismissed, lastResult)
 
@@ -266,6 +274,7 @@ class FourTabShellAndApprovalParityTest {
         composeRule.mainClock.advanceTimeBy(300L)
         composeRule.onNodeWithText("승인 요청 전송 실패").assertIsDisplayed()
         assertEquals(false, hostState.dismissTransientSuccessSnackbar())
+        composeRule.mainClock.advanceTimeBy(4_500L)
         composeRule.onNodeWithText("승인 요청 전송 실패").assertIsDisplayed()
         composeRule.onNodeWithText("다시 시도").assertIsDisplayed().performClick()
         composeRule.mainClock.advanceTimeBy(300L)
