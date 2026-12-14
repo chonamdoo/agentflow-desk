@@ -1485,6 +1485,7 @@ mod c30_per_bot_mcp {
         fn capture_contains_server(&self, provider: &str, server_needle: &str) -> bool {
             let count = self.call_count();
             assert!(count >= 1, "expected at least one recorded provider call");
+            let mut turn_calls = 0usize;
             for idx in 1..=count {
                 match provider {
                     "claude" => {
@@ -1492,6 +1493,10 @@ mod c30_per_bot_mcp {
                         let argv = fs::read_to_string(&argv_path).unwrap_or_else(|e| {
                             panic!("missing claude argv capture {}: {e}", argv_path.display())
                         });
+                        if !argv.lines().any(|line| line == "-p" || line == "--print") {
+                            continue;
+                        }
+                        turn_calls += 1;
                         if argv.lines().any(|line| line == "--mcp-config") {
                             let mcp_path = self.root.join(format!("call-{idx}.mcp.json"));
                             let raw = fs::read_to_string(&mcp_path).unwrap_or_else(|e| {
@@ -1507,11 +1512,23 @@ mod c30_per_bot_mcp {
                         let raw = fs::read_to_string(&path).unwrap_or_else(|e| {
                             panic!("missing codex argv capture {}: {e}", path.display())
                         });
+                        if !raw.lines().any(|line| line == "exec") {
+                            continue;
+                        }
+                        turn_calls += 1;
                         if raw.contains(server_needle) {
                             return true;
                         }
                     }
                     "agy" => {
+                        let argv_path = self.root.join(format!("call-{idx}.argv"));
+                        let argv = fs::read_to_string(&argv_path).unwrap_or_else(|e| {
+                            panic!("missing agy argv capture {}: {e}", argv_path.display())
+                        });
+                        if argv.lines().next() != Some("acp") {
+                            continue;
+                        }
+                        turn_calls += 1;
                         let path = self.root.join(format!("call-{idx}.acp-new.json"));
                         let raw = fs::read_to_string(&path).unwrap_or_else(|e| {
                             panic!("missing agy session/new capture {}: {e}", path.display())
@@ -1523,6 +1540,10 @@ mod c30_per_bot_mcp {
                     other => panic!("unexpected provider {other}"),
                 }
             }
+            assert!(
+                turn_calls >= 1,
+                "{provider}: expected at least one real turn invocation capture (total raw calls={count})"
+            );
             false
         }
 
@@ -1605,23 +1626,43 @@ done
             r#"#!/bin/sh
 set -eu
 ROOT='{}'
+case "${{1:-}}" in
+  --version|-V|--help|-h|version)
+    printf 'fake-cli 1.0.0\n'
+    exit 0
+    ;;
+esac
+LOCK_DIR="$ROOT/count.lock"
+while ! /bin/mkdir "$LOCK_DIR" 2>/dev/null; do
+  /bin/sleep 0.01
+done
 COUNT_FILE="$ROOT/count"
 N=$(/bin/cat "$COUNT_FILE" 2>/dev/null || printf '0')
 N=$((N + 1))
-printf '%s\n' "$N" > "$COUNT_FILE"
+printf '%s\n' "$N" > "$COUNT_FILE.tmp.$$"
+/bin/mv -f "$COUNT_FILE.tmp.$$" "$COUNT_FILE"
+/bin/rmdir "$LOCK_DIR"
+ARGV_TMP="$ROOT/call-$N.argv.tmp.$$"
+MCP_TMP="$ROOT/call-$N.mcp.json.tmp.$$"
+HAS_MCP=0
 prev=""
 for arg in "$@"; do
-  printf '%s\n' "$arg" >> "$ROOT/call-$N.argv"
+  printf '%s\n' "$arg" >> "$ARGV_TMP"
   if [ "$prev" = "--mcp-config" ]; then
     if [ ! -f "$arg" ]; then
       printf 'missing mcp-config path: %s\n' "$arg" >&2
       exit 1
     fi
-    /bin/cat "$arg" >> "$ROOT/call-$N.mcp.json"
-    printf '\n' >> "$ROOT/call-$N.mcp.json"
+    /bin/cat "$arg" >> "$MCP_TMP"
+    printf '\n' >> "$MCP_TMP"
+    HAS_MCP=1
   fi
   prev="$arg"
 done
+/bin/mv -f "$ARGV_TMP" "$ROOT/call-$N.argv"
+if [ "$HAS_MCP" -eq 1 ]; then
+  /bin/mv -f "$MCP_TMP" "$ROOT/call-$N.mcp.json"
+fi
 if [ "${{1:-}}" = "acp" ]; then
   while IFS= read -r line; do
     case "$line" in
@@ -1637,8 +1678,9 @@ if [ "${{1:-}}" = "acp" ]; then
       *'"method":"initialize"'*)
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"mcpCapabilities":{{"http":true}}}}}}}}\n' "$id"
         ;;
-      *'"method":"session/new"'*)
-        printf '%s\n' "$line" > "$ROOT/call-$N.acp-new.json"
+      *'"method":"session/new"'*|*'"method":"session/load"'*)
+        printf '%s\n' "$line" > "$ROOT/call-$N.acp-new.json.tmp.$$"
+        /bin/mv -f "$ROOT/call-$N.acp-new.json.tmp.$$" "$ROOT/call-$N.acp-new.json"
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-c30-1","modes":{{"availableModes":[{{"id":"code","name":"Code"}},{{"id":"plan","name":"Plan"}}]}},"configOptions":[{{"id":"mode","type":"select","options":[{{"value":"code"}},{{"value":"plan"}}]}}]}}}}\n' "$id"
         ;;
       *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
