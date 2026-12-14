@@ -1361,6 +1361,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         return OrchestratorPromptReceipt(
             sessionId: response.sessionId,
             turnId: response.turnId,
+            itemId: response.itemId,
+            clientMessageId: response.clientMessageId,
             status: response.status ?? "sent"
         )
     }

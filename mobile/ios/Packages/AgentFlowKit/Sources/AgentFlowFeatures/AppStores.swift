@@ -682,7 +682,17 @@ public final class AppStores {
                 case .sendPrompt(let text, let attachments, let model, let sendToken):
                     do {
                         let receipt = try await projectRepo.sendOrchestratorPrompt(text, model: model, attachments: attachments)
-                        dispatch(.promptAccepted(sessionId: receipt.sessionId, status: receipt.status, sentText: text, sendToken: sendToken))
+                        dispatch(
+                            .promptAccepted(
+                                sessionId: receipt.sessionId,
+                                status: receipt.status,
+                                sentText: text,
+                                sendToken: sendToken,
+                                turnId: receipt.turnId,
+                                itemId: receipt.itemId,
+                                clientMessageId: receipt.clientMessageId
+                            )
+                        )
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.sendFailed(message: Self.errorMessage(error), sentText: text, sendToken: sendToken))
