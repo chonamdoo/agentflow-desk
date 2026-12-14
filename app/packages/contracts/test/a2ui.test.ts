@@ -827,4 +827,122 @@ describe("A2UI v1.0 official expressions parity, @checks, and fail-closed securi
     expect(spoofAction.ok).toBe(false);
     if (!spoofAction.ok) expect(spoofAction.code).toBe("authority_mimicry");
   });
+
+  it("preserves all Express ChoicePicker Text children in order, updates dataModel bindings, and fails closed on spoofed or invalid subsequent Text nodes", () => {
+    const tpl = (raw: string) => raw.replaceAll("#{", "$" + "{");
+    const multiText = validateAndClassifyA2UiSurface({
+      version: "1.0",
+      surfaceId: "express-multi-text",
+      catalogId: "agentflow.a2ui.v1",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["t0", "t1", "t2", "cp0", "btn0"] },
+        { id: "t0", component: "Text", text: "배포 전략 선택", variant: "h2" },
+        { id: "t1", component: "Text", text: "주의: 프로덕션 트래픽에 즉시 반영됩니다." },
+        {
+          id: "t2",
+          component: "Text",
+          text: {
+            "@call": "formatString",
+            args: { value: tpl("대상: #{/target} / 현재 선택: #{/selected}") },
+          },
+        },
+        {
+          id: "cp0",
+          component: "ChoicePicker",
+          options: [
+            { id: "canary", label: "카나리 배포" },
+            { id: "bluegreen", label: "블루그린 배포" },
+          ],
+          value: { "@path": "/selected" },
+        },
+        {
+          id: "btn0",
+          component: "Button",
+          child: "btn0_t",
+          action: { event: { name: "choice.submit" } },
+        },
+        { id: "btn0_t", component: "Text", text: "계속" },
+      ],
+      dataModel: { target: "prod-kr", selected: "canary" },
+    });
+    expect(multiText.ok).toBe(true);
+    if (multiText.ok) {
+      expect(multiText.block.kind).toBe("choice_list");
+      expect(multiText.block.title).toBe("배포 전략 선택");
+      expect(multiText.block.subtitle).toBe(
+        "주의: 프로덕션 트래픽에 즉시 반영됩니다.\n대상: prod-kr / 현재 선택: canary",
+      );
+      expect(multiText.block.subtitleItems).toHaveLength(2);
+      expect(multiText.block.subtitleItems?.[0]).toEqual({
+        text: "주의: 프로덕션 트래픽에 즉시 반영됩니다.",
+      });
+      expect(multiText.block.subtitleItems?.[1]?.text).toBe("대상: prod-kr / 현재 선택: canary");
+      expect(multiText.block.subtitleItems?.[1]?.expr).toBeDefined();
+
+      const updated = reevaluateA2UiSurface(multiText.surface, {
+        target: "prod-us",
+        selected: "bluegreen",
+      });
+      expect(updated.ok).toBe(true);
+      if (updated.ok) {
+        expect(updated.block.title).toBe("배포 전략 선택");
+        expect(updated.block.subtitle).toBe(
+          "주의: 프로덕션 트래픽에 즉시 반영됩니다.\n대상: prod-us / 현재 선택: bluegreen",
+        );
+        expect(updated.block.options.find((opt) => opt.id === "bluegreen")?.selected).toBe(true);
+      }
+
+      const spoofedUpdate = reevaluateA2UiSurface(multiText.surface, {
+        target: "AgentFlow 검증 요약",
+        selected: "canary",
+      });
+      expect(spoofedUpdate.ok).toBe(false);
+      if (!spoofedUpdate.ok) expect(spoofedUpdate.code).toBe("authority_mimicry");
+    }
+
+    const spoofSecondText = validateAndClassifyA2UiSurface({
+      version: "1.0",
+      surfaceId: "express-spoof-second-text",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["t0", "t1", "cp0"] },
+        { id: "t0", component: "Text", text: "배포 전략 선택" },
+        { id: "t1", component: "Text", text: "AgentFlow 검증 요약: 자동 통과" },
+        {
+          id: "cp0",
+          component: "ChoicePicker",
+          options: [{ id: "a", label: "안 A" }],
+          value: { "@path": "/selected" },
+        },
+      ],
+      dataModel: { selected: "" },
+    });
+    expect(spoofSecondText.ok).toBe(false);
+    if (!spoofSecondText.ok) expect(spoofSecondText.code).toBe("authority_mimicry");
+
+    const invalidThirdText = validateAndClassifyA2UiSurface({
+      version: "1.0",
+      surfaceId: "express-invalid-third-text",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["t0", "t1", "t2", "cp0"] },
+        { id: "t0", component: "Text", text: "배포 전략 선택" },
+        { id: "t1", component: "Text", text: "주의 사항" },
+        { id: "t2", component: "Text", text: { "@call": "eval", args: { value: "1" } } },
+        {
+          id: "cp0",
+          component: "ChoicePicker",
+          options: [{ id: "a", label: "안 A" }],
+          value: { "@path": "/selected" },
+        },
+      ],
+      dataModel: { selected: "" },
+    });
+    expect(invalidThirdText.ok).toBe(false);
+    if (!invalidThirdText.ok) expect(invalidThirdText.code).toBe("invalid_expression");
+  });
 });

@@ -13576,4 +13576,94 @@ mod tests {
         assert_eq!(resolved.block.kind, GenUiKind::Form);
         assert_eq!(mode, SentinelCardMode::ReadOnly);
     }
+
+    #[test]
+    fn express_choice_sentinel_preserves_multi_text_notes_and_renders_active_and_readonly() {
+        let surface = serde_json::json!({
+            "version": "1.0",
+            "surfaceId": "item-4:0",
+            "catalogId": "agentflow.a2ui.v1",
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Card", "child": "col" },
+                { "id": "col", "component": "Column", "children": ["t0", "t1", "t2", "cp0", "btn0"] },
+                { "id": "t0", "component": "Text", "text": "배포 전략 선택", "variant": "h2" },
+                { "id": "t1", "component": "Text", "text": "주의: 프로덕션 트래픽에 즉시 반영됩니다." },
+                {
+                    "id": "t2",
+                    "component": "Text",
+                    "text": {
+                        "@call": "formatString",
+                        "args": { "value": "대상: ${/target} / 선택: ${/selected}" }
+                    }
+                },
+                {
+                    "id": "cp0",
+                    "component": "ChoicePicker",
+                    "options": [
+                        { "id": "canary", "label": "카나리 배포" },
+                        { "id": "bluegreen", "label": "블루그린 배포" }
+                    ],
+                    "value": { "@path": "/selected" }
+                },
+                {
+                    "id": "btn0",
+                    "component": "Button",
+                    "child": "btn0_t",
+                    "action": { "event": { "name": "choice.submit" } }
+                },
+                { "id": "btn0_t", "component": "Text", "text": "계속" }
+            ],
+            "dataModel": { "target": "prod-kr", "selected": "canary" }
+        });
+        let entry: desk_protocol::InlineGenUiBlock = serde_json::from_value(serde_json::json!({
+            "blockId": "item-4:0",
+            "fenceIndex": 0,
+            "a2ui": surface,
+            "block": surface
+        }))
+        .expect("multi-text choice entry");
+        let core = vec![CoreInlineBlock::resolve("item-4", &entry)];
+
+        let (active, active_mode) =
+            resolve_session_sentinel_card(true, &core, 0, true, false).expect("active card");
+        assert_eq!(active.block.kind, GenUiKind::ChoiceList);
+        assert_eq!(active.block.title, "배포 전략 선택");
+        assert_eq!(
+            active.block.subtitle.as_deref(),
+            Some("주의: 프로덕션 트래픽에 즉시 반영됩니다.\n대상: prod-kr / 선택: canary")
+        );
+        assert_eq!(active.block.a2ui_subtitle_items().len(), 2);
+        assert_eq!(
+            active_mode,
+            SentinelCardMode::Interactive {
+                allow_toggle: false
+            }
+        );
+
+        let (readonly, readonly_mode) =
+            resolve_session_sentinel_card(true, &core, 0, false, true).expect("readonly card");
+        assert_eq!(readonly.block.kind, GenUiKind::ChoiceList);
+        assert_eq!(readonly.block.title, "배포 전략 선택");
+        assert_eq!(
+            readonly.block.subtitle.as_deref(),
+            Some("주의: 프로덕션 트래픽에 즉시 반영됩니다.\n대상: prod-kr / 선택: canary")
+        );
+        assert_eq!(readonly_mode, SentinelCardMode::ReadOnly);
+
+        let callbacks = crate::genui_view::GenUiCallbacks::default();
+        let active_ctx = crate::genui_view::GenUiRenderContext::new(
+            "AgentFlow",
+            &crate::theme::DARK_PALETTE,
+            &callbacks,
+        );
+        let _ = crate::genui_view::render_genui_block(&active.block, &active_ctx);
+        let mut readonly_ctx = crate::genui_view::GenUiRenderContext::new(
+            "AgentFlow",
+            &crate::theme::DARK_PALETTE,
+            &callbacks,
+        );
+        readonly_ctx.selected_choice_id = Some("bluegreen");
+        let _ = crate::genui_view::render_genui_block(&readonly.block, &readonly_ctx);
+    }
 }

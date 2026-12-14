@@ -5,6 +5,9 @@ import { type E2eServer, startE2eServer } from "./support/server";
 
 let server: E2eServer;
 
+const EXPRESS_CHOICE_TITLE = "배포 전략 선택";
+const EXPRESS_CHOICE_WARNING = "주의: 프로덕션 트래픽에 즉시 반영됩니다.";
+
 const EXPRESS_CHOICE_REPLY = [
   "후보를 정리했습니다.",
   "```rust",
@@ -13,7 +16,8 @@ const EXPRESS_CHOICE_REPLY = [
   "<a2ui>",
   '$/selected = ""',
   "root = Card(Column([",
-  '  Text("배포 전략 선택", "h2"),',
+  `  Text("${EXPRESS_CHOICE_TITLE}", "h2"),`,
+  `  Text("${EXPRESS_CHOICE_WARNING}"),`,
   "  ChoicePicker([",
   '    { id: "canary", label: "카나리 배포" },',
   '    { id: "bluegreen", label: "블루그린 배포" }',
@@ -150,7 +154,13 @@ test.describe("A2UI Express session renderer on a real server (#1201)", () => {
     const choiceCard = page.getByTestId("session-inline-decision").first();
     await expect(choiceCard).toBeVisible({ timeout: 30_000 });
 
-    await expect(choiceCard.getByText("배포 전략 선택")).toBeVisible();
+    await expect(choiceCard.getByText(EXPRESS_CHOICE_TITLE)).toBeVisible();
+    await expect(choiceCard.getByText(EXPRESS_CHOICE_WARNING)).toBeVisible();
+    const initialCardText = (await choiceCard.textContent()) ?? "";
+    expect(initialCardText.indexOf(EXPRESS_CHOICE_TITLE)).toBeGreaterThanOrEqual(0);
+    expect(initialCardText.indexOf(EXPRESS_CHOICE_WARNING)).toBeGreaterThan(
+      initialCardText.indexOf(EXPRESS_CHOICE_TITLE),
+    );
     await expect(choiceCard.getByRole("button", { name: /카나리 배포/ })).toBeVisible();
     await expect(choiceCard.getByRole("button", { name: /블루그린 배포/ })).toBeVisible();
     await expect(page.getByText("후보를 정리했습니다.")).toBeVisible();
@@ -179,6 +189,12 @@ test.describe("A2UI Express session renderer on a real server (#1201)", () => {
 
     const choiceFrame = choiceCard.locator('[data-slot="genui-frame"]');
     await expect(choiceFrame).toHaveAttribute("data-readonly", "true");
+    await expect(choiceCard.getByText(EXPRESS_CHOICE_TITLE)).toBeVisible();
+    await expect(choiceCard.getByText(EXPRESS_CHOICE_WARNING)).toBeVisible();
+    const submittedCardText = (await choiceCard.textContent()) ?? "";
+    expect(submittedCardText.indexOf(EXPRESS_CHOICE_WARNING)).toBeGreaterThan(
+      submittedCardText.indexOf(EXPRESS_CHOICE_TITLE),
+    );
     await expect(choiceCard.getByRole("button", { name: /카나리 배포/ })).toBeDisabled();
     await expect(confirmBtn).toBeDisabled();
 
@@ -188,6 +204,12 @@ test.describe("A2UI Express session renderer on a real server (#1201)", () => {
     await expect(reloadedCard.locator('[data-slot="genui-frame"]')).toHaveAttribute(
       "data-readonly",
       "true",
+    );
+    await expect(reloadedCard.getByText(EXPRESS_CHOICE_TITLE)).toBeVisible();
+    await expect(reloadedCard.getByText(EXPRESS_CHOICE_WARNING)).toBeVisible();
+    const reloadedCardText = (await reloadedCard.textContent()) ?? "";
+    expect(reloadedCardText.indexOf(EXPRESS_CHOICE_WARNING)).toBeGreaterThan(
+      reloadedCardText.indexOf(EXPRESS_CHOICE_TITLE),
     );
     await expect(reloadedCard.getByRole("button", { name: /카나리 배포/ })).toBeDisabled();
     await expect(reloadedCard.getByRole("button", { name: "계속", exact: true })).toBeDisabled();

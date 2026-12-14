@@ -2,6 +2,7 @@ import {
   type A2UiActionPayload,
   type A2UiCheckRule,
   type A2UiCompiledBlock,
+  type A2UiCompiledTextItem,
   asksForSecret,
   buildA2UiActionEvent,
   evaluateA2UiChecks,
@@ -79,6 +80,7 @@ export interface GenUiFormBlock extends Partial<OptionClaims>, Partial<CardEvide
   title?: string;
   titleExpr?: unknown;
   subtitle?: string;
+  subtitleItems?: readonly A2UiCompiledTextItem[];
   fields: readonly GenUiFormField[];
   submitLabel?: string;
   actionName?: string;
@@ -105,6 +107,8 @@ export interface GenUiChoiceListBlock extends Partial<CardEvidence> {
   blockId?: string;
   title?: string;
   titleExpr?: unknown;
+  subtitle?: string;
+  subtitleItems?: readonly A2UiCompiledTextItem[];
   submitLabel?: string;
   actionName?: string;
   items?: readonly GenUiChoiceItem[];
@@ -179,6 +183,8 @@ export interface GenUiToggleGroupBlock {
   blockId?: string;
   title?: string;
   titleExpr?: unknown;
+  subtitle?: string;
+  subtitleItems?: readonly A2UiCompiledTextItem[];
   items?: readonly GenUiToggleItem[];
   toggles?: readonly GenUiToggleItem[];
   a2uiDataModel?: Readonly<Record<string, unknown>>;
@@ -258,6 +264,30 @@ const liveTitleOf = (e: unknown, dm: Readonly<Record<string, unknown>>, fb?: str
   resolveLiveBoundText(e, dm, fb, mimicsAuthorityTitle);
 const liveFieldOf = (e: unknown, dm: Readonly<Record<string, unknown>>, fb?: string) =>
   resolveLiveBoundText(e, dm, fb, asksForSecret);
+const resolveLiveSubtitleLines = (
+  subtitleItems: readonly A2UiCompiledTextItem[] | undefined,
+  subtitle: string | undefined,
+  dm: Readonly<Record<string, unknown>>,
+): readonly string[] => {
+  if (subtitleItems && subtitleItems.length > 0) {
+    const resolved: string[] = [];
+    for (const item of subtitleItems) {
+      const line =
+        item.expr !== undefined
+          ? resolveLiveBoundText(item.expr, dm, item.text, mimicsAuthorityTitle)
+          : sanitizeLiveText(item.text);
+      if (line && line.length > 0 && !mimicsAuthorityTitle(line)) {
+        resolved.push(line);
+      }
+    }
+    return resolved;
+  }
+  if (!subtitle) return [];
+  return subtitle
+    .split("\n")
+    .map((line) => sanitizeLiveText(line))
+    .filter((line) => line.length > 0 && !mimicsAuthorityTitle(line));
+};
 
 function compiledA2UiToBlock(
   compiled: A2UiCompiledBlock,
@@ -272,6 +302,7 @@ function compiledA2UiToBlock(
         title: compiled.title,
         titleExpr: compiled.titleExpr,
         subtitle: compiled.subtitle,
+        subtitleItems: compiled.subtitleItems,
         submitLabel: compiled.submitLabel,
         actionName: compiled.actionName,
         fields: compiled.fields.map((f) => ({ ...f })),
@@ -283,6 +314,8 @@ function compiledA2UiToBlock(
         id,
         title: compiled.title,
         titleExpr: compiled.titleExpr,
+        subtitle: compiled.subtitle,
+        subtitleItems: compiled.subtitleItems,
         submitLabel: compiled.submitLabel,
         actionName: compiled.actionName,
         items: compiled.options.map((o) => ({
@@ -333,6 +366,8 @@ function compiledA2UiToBlock(
         id,
         title: compiled.title,
         titleExpr: compiled.titleExpr,
+        subtitle: compiled.subtitle,
+        subtitleItems: compiled.subtitleItems,
         items: compiled.toggles.map((t) => ({
           id: t.id,
           label: t.label,
@@ -489,6 +524,7 @@ export function normalizeServerGenUiBlock(
       kind: "choice_list",
       id,
       title,
+      subtitle,
       items: rawItems.map((entry, index) => ({
         id: typeof entry.id === "string" ? entry.id : `choice_${index}`,
         label:
@@ -591,6 +627,7 @@ export function normalizeServerGenUiBlock(
       kind: "toggle_group",
       id,
       title,
+      subtitle,
       items: rawItems as GenUiToggleItem[],
     };
   }
@@ -789,6 +826,8 @@ function GenUiFormRenderer({
   }
   const hasValidationErrors = fieldErrorsByKey.size > 0;
   const liveTitle = liveTitleOf(block.titleExpr, dataModel, block.title);
+  const liveSubtitles = resolveLiveSubtitleLines(block.subtitleItems, block.subtitle, dataModel);
+  const liveSubtitleKeys = uniqueKeys(liveSubtitles);
   const controlsLocked = readOnly || pending || submitted;
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
@@ -820,7 +859,15 @@ function GenUiFormRenderer({
       className="flex flex-col gap-3"
     >
       {liveTitle && <p className="t-ui text-fg">{liveTitle}</p>}
-      {block.subtitle && <p className="t-2xs text-fg3">{block.subtitle}</p>}
+      {liveSubtitles.length > 0 && (
+        <div data-slot="genui-form-subtitles" className="flex flex-col gap-1">
+          {liveSubtitles.map((line, idx) => (
+            <p key={liveSubtitleKeys[idx]} className="t-2xs text-fg3">
+              {line}
+            </p>
+          ))}
+        </div>
+      )}
       {hasDecisionData && (
         <div data-slot="genui-decision-evidence" className="flex flex-col gap-2">
           <DecisionCardHeader
@@ -951,10 +998,19 @@ function GenUiChoiceListRenderer({
   const [selectedId, setSelectedId] = React.useState<string | undefined>(
     () => items.find((item) => item.selected)?.id,
   );
-  const [dataModel, setDataModel] = React.useState<Record<string, unknown>>(() => ({
-    ...(block.a2uiDataModel ?? {}),
-  }));
+  const [localModelOverrides, setLocalModelOverrides] = React.useState<
+    readonly { readonly path: string; readonly value: unknown }[]
+  >([]);
+  const dataModel = React.useMemo(() => {
+    let model: Record<string, unknown> = { ...(block.a2uiDataModel ?? {}) };
+    for (const override of localModelOverrides) {
+      model = setJsonPointer(model, override.path, override.value);
+    }
+    return model;
+  }, [block.a2uiDataModel, localModelOverrides]);
   const liveTitle = liveTitleOf(block.titleExpr, dataModel, block.title);
+  const liveSubtitles = resolveLiveSubtitleLines(block.subtitleItems, block.subtitle, dataModel);
+  const liveSubtitleKeys = uniqueKeys(liveSubtitles);
   const controlsLocked = readOnly || pending || submitted;
   const selectedItem = items.find((item) => item.id === selectedId);
   const selectedLabel = selectedItem
@@ -969,6 +1025,15 @@ function GenUiChoiceListRenderer({
   return (
     <div data-slot="genui-choice-list" className="flex flex-col gap-1.5">
       {liveTitle && <p className="mb-1.5 t-ui text-fg">{liveTitle}</p>}
+      {liveSubtitles.length > 0 && (
+        <div data-slot="genui-choice-subtitles" className="mb-1.5 flex flex-col gap-1">
+          {liveSubtitles.map((line, idx) => (
+            <p key={liveSubtitleKeys[idx]} className="t-2xs text-fg3">
+              {line}
+            </p>
+          ))}
+        </div>
+      )}
       <DecisionCardHeader
         evidence={evidence}
         optionLabelsById={optionLabelsById}
@@ -993,7 +1058,13 @@ function GenUiChoiceListRenderer({
               const nextModel = item.bindingPath
                 ? setJsonPointer(dataModel, item.bindingPath, item.id)
                 : dataModel;
-              setDataModel(nextModel);
+              if (item.bindingPath) {
+                const bindingPath = item.bindingPath;
+                setLocalModelOverrides((prev) => [
+                  ...prev.filter((entry) => entry.path !== bindingPath),
+                  { path: bindingPath, value: item.id },
+                ]);
+              }
               if (confirmChoice) return;
               onSelectChoice?.(item.id, resolvedBlockId);
               if (onA2UiAction) {
@@ -1251,6 +1322,8 @@ function GenUiToggleGroupRenderer({
   }));
   const enabledCount = items.filter((item) => states[item.id] ?? item.enabled).length;
   const liveTitle = liveTitleOf(block.titleExpr, dataModel, block.title);
+  const liveSubtitles = resolveLiveSubtitleLines(block.subtitleItems, block.subtitle, dataModel);
+  const liveSubtitleKeys = uniqueKeys(liveSubtitles);
 
   return (
     <div data-slot="genui-toggle-group">
@@ -1260,6 +1333,15 @@ function GenUiToggleGroupRenderer({
           <span className="t-3xs text-fg4">
             {locale === "en" ? `${enabledCount} on` : `${enabledCount}개 켜짐`}
           </span>
+        </div>
+      )}
+      {liveSubtitles.length > 0 && (
+        <div data-slot="genui-toggle-subtitles" className="mb-1.5 flex flex-col gap-1">
+          {liveSubtitles.map((line, idx) => (
+            <p key={liveSubtitleKeys[idx]} className="t-2xs text-fg3">
+              {line}
+            </p>
+          ))}
         </div>
       )}
       {items.map((item) => {

@@ -236,6 +236,14 @@ pub struct A2UiValidationError {
     pub fallback_text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct A2UiTextItem {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr: Option<Value>,
+}
+
 /// Normalized GenUI block derived from a validated A2UI v1.0 surface.
 #[derive(Debug, Clone, PartialEq)]
 pub struct A2UiValidatedBlock {
@@ -243,6 +251,7 @@ pub struct A2UiValidatedBlock {
     pub title: String,
     pub title_expr: Option<Value>,
     pub subtitle: Option<String>,
+    pub subtitle_items: Vec<A2UiTextItem>,
     pub submit_label: Option<String>,
     pub action_name: Option<String>,
     pub fields: Vec<GenUiField>,
@@ -328,6 +337,12 @@ impl A2UiValidatedBlock {
         }
         if let Some(title_expr) = &self.title_expr {
             payload.insert("titleExpr".to_string(), title_expr.clone());
+        }
+        if !self.subtitle_items.is_empty() {
+            payload.insert(
+                "subtitleItems".to_string(),
+                serde_json::to_value(&self.subtitle_items).unwrap_or(Value::Array(Vec::new())),
+            );
         }
         payload.insert(
             "fallbackText".to_string(),
@@ -898,30 +913,44 @@ fn parse_progress_ratio(text: &str) -> Option<f64> {
     None
 }
 
+fn subtitle_from_items(items: &[A2UiTextItem]) -> Option<String> {
+    let lines: Vec<&str> = items
+        .iter()
+        .map(|item| item.text.as_str())
+        .filter(|line| !line.is_empty())
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 fn try_classify_express_choice_picker(
     nodes: &[&A2UiComponentNode],
     by_id: &HashMap<&str, &A2UiComponentNode>,
     data_model: &Value,
     fallback_text: &str,
 ) -> Option<Result<A2UiValidatedBlock, A2UiValidationError>> {
-    let mut title = String::new();
-    let mut title_expr: Option<Value> = None;
+    let mut text_items: Vec<A2UiTextItem> = Vec::new();
     let mut picker: Option<&A2UiComponentNode> = None;
     let mut submit_label: Option<String> = None;
     let mut action_name: Option<String> = None;
     let mut button_count = 0usize;
+    let mut mimicry_message: Option<&'static str> = None;
 
     for child in nodes {
         match child.component.as_str() {
             "Text" => {
-                if title.is_empty() {
-                    title = node_text(child, data_model);
-                    let raw_text = child
-                        .props
-                        .get("text")
-                        .or_else(|| child.props.get("label"))
-                        .or_else(|| child.props.get("title"));
-                    title_expr = dynamic_expr_of(raw_text);
+                let txt = node_text(child, data_model);
+                let raw_text = child
+                    .props
+                    .get("text")
+                    .or_else(|| child.props.get("label"))
+                    .or_else(|| child.props.get("title"));
+                let expr = dynamic_expr_of(raw_text);
+                if !txt.is_empty() && is_forbidden_title(&txt) {
+                    mimicry_message
+                        .get_or_insert("A2UI title must not imitate the app verification summary");
+                }
+                if !txt.is_empty() || expr.is_some() {
+                    text_items.push(A2UiTextItem { text: txt, expr });
                 }
             }
             "ChoicePicker" if picker.is_none() => {
@@ -935,23 +964,17 @@ fn try_classify_express_choice_picker(
                 let lbl = button_label(child, by_id, data_model);
                 if !lbl.is_empty() {
                     if is_forbidden_submit_label(&lbl) {
-                        return Some(Err(A2UiValidationError {
-                            code: A2UiRejectionCode::AuthorityMimicry,
-                            message: "A2UI choice Button label must not mimic an approval button"
-                                .to_string(),
-                            fallback_text: fallback_text.to_string(),
-                        }));
+                        mimicry_message.get_or_insert(
+                            "A2UI choice Button label must not mimic an approval button",
+                        );
                     }
                     submit_label = Some(lbl);
                 }
                 if let Some(act) = button_action_name(child) {
                     if is_forbidden_submit_label(&act) {
-                        return Some(Err(A2UiValidationError {
-                            code: A2UiRejectionCode::AuthorityMimicry,
-                            message: "A2UI choice action name must not mimic an approval decision"
-                                .to_string(),
-                            fallback_text: fallback_text.to_string(),
-                        }));
+                        mimicry_message.get_or_insert(
+                            "A2UI choice action name must not mimic an approval decision",
+                        );
                     }
                     action_name = Some(act);
                 }
@@ -970,6 +993,7 @@ fn try_classify_express_choice_picker(
         .props
         .get("value")
         .or_else(|| picker.props.get("selected"));
+    let binding_path = bound.and_then(is_a2ui_path_binding).map(str::to_string);
     let resolved = bound.and_then(|v| resolve_bound_value(v, data_model));
     let mut options = Vec::with_capacity(raw_options.len());
 
@@ -1002,6 +1026,7 @@ fn try_classify_express_choice_picker(
             title: item_title,
             subtitle: item_subtitle,
             selected,
+            binding_path: binding_path.clone(),
             ..Default::default()
         });
     }
@@ -1009,6 +1034,22 @@ fn try_classify_express_choice_picker(
     if options.is_empty() {
         return None;
     }
+    if let Some(message) = mimicry_message {
+        return Some(Err(A2UiValidationError {
+            code: A2UiRejectionCode::AuthorityMimicry,
+            message: message.to_string(),
+            fallback_text: fallback_text.to_string(),
+        }));
+    }
+    let mut text_iter = text_items.into_iter();
+    let first_text = text_iter.next();
+    let title = first_text
+        .as_ref()
+        .map(|item| item.text.clone())
+        .unwrap_or_default();
+    let title_expr = first_text.and_then(|item| item.expr);
+    let subtitle_items: Vec<A2UiTextItem> = text_iter.collect();
+    let subtitle = subtitle_from_items(&subtitle_items);
     let picker_label = resolve_bound_string(picker.props.get("label"), data_model);
     let resolved_title = if !title.is_empty() {
         title
@@ -1029,7 +1070,8 @@ fn try_classify_express_choice_picker(
         kind: GenUiKind::ChoiceList,
         title: resolved_title,
         title_expr,
-        subtitle: None,
+        subtitle,
+        subtitle_items,
         submit_label,
         action_name,
         fields: Vec::new(),
@@ -1063,6 +1105,7 @@ fn try_classify_text_summary_card(
         title: title.clone(),
         title_expr: None,
         subtitle: subtitle.clone(),
+        subtitle_items: Vec::new(),
         submit_label: None,
         action_name: None,
         fields: Vec::new(),
@@ -1122,6 +1165,7 @@ fn try_classify_choice_list(
         let mut item_title = String::new();
         let mut item_subtitle = String::new();
         let mut selected = false;
+        let mut binding_path: Option<String> = None;
         let mut saw_picker = false;
 
         for rc in resolve_children(row, by_id) {
@@ -1149,6 +1193,7 @@ fn try_classify_choice_list(
                 "ChoicePicker" => {
                     saw_picker = true;
                     let bound = rc.props.get("value").or_else(|| rc.props.get("selected"));
+                    binding_path = bound.and_then(is_a2ui_path_binding).map(str::to_string);
                     let opt_val = rc
                         .props
                         .get("optionId")
@@ -1181,6 +1226,7 @@ fn try_classify_choice_list(
             title: item_title,
             subtitle: item_subtitle,
             selected,
+            binding_path,
             ..Default::default()
         });
     }
@@ -1200,6 +1246,7 @@ fn try_classify_choice_list(
         title: resolved_title,
         title_expr: None,
         subtitle: None,
+        subtitle_items: Vec::new(),
         submit_label: None,
         action_name: None,
         fields: Vec::new(),
@@ -1237,10 +1284,11 @@ fn try_classify_form(
         return None;
     }
 
+    let mut saw_title = false;
     let mut title = String::new();
     let mut title_expr: Option<Value> = None;
-    let mut pending_label: Option<String> = None;
-    let mut pending_label_expr: Option<Value> = None;
+    let mut extra_texts: Vec<A2UiTextItem> = Vec::new();
+    let mut pending_text: Option<A2UiTextItem> = None;
     let mut fields = Vec::new();
     let mut submit_label = None;
     let mut action_name = None;
@@ -1254,12 +1302,28 @@ fn try_classify_form(
                     .get("text")
                     .or_else(|| child.props.get("label"))
                     .or_else(|| child.props.get("title"));
-                if title.is_empty() && fields.is_empty() && pending_label.is_none() {
-                    title = txt;
-                    title_expr = dynamic_expr_of(raw_text);
+                let expr = dynamic_expr_of(raw_text);
+                if !txt.is_empty() && is_forbidden_title(&txt) {
+                    return Some(Err(A2UiValidationError {
+                        code: A2UiRejectionCode::AuthorityMimicry,
+                        message: "A2UI title must not imitate the app verification summary"
+                            .to_string(),
+                        fallback_text: fallback_text.to_string(),
+                    }));
+                }
+                if txt.is_empty() && expr.is_none() {
+                    continue;
+                }
+                let item = A2UiTextItem { text: txt, expr };
+                if !saw_title && fields.is_empty() && pending_text.is_none() {
+                    saw_title = true;
+                    title = item.text;
+                    title_expr = item.expr;
                 } else {
-                    pending_label = Some(txt);
-                    pending_label_expr = dynamic_expr_of(raw_text);
+                    if let Some(prev) = pending_text.take() {
+                        extra_texts.push(prev);
+                    }
+                    pending_text = Some(item);
                 }
             }
             "TextField" => {
@@ -1268,15 +1332,24 @@ fn try_classify_form(
                     .and_then(is_a2ui_path_binding)
                     .map(str::to_string);
                 let explicit_label = resolve_bound_string(child.props.get("label"), data_model);
-                let label = if !explicit_label.is_empty() {
-                    explicit_label
+                let (label, label_expr) = if !explicit_label.is_empty() {
+                    if let Some(prev) = pending_text.take()
+                        && (prev.text != explicit_label || prev.expr.is_some())
+                    {
+                        extra_texts.push(prev);
+                    }
+                    (explicit_label, dynamic_expr_of(child.props.get("label")))
                 } else {
-                    pending_label.take().unwrap_or_else(|| child.id.clone())
+                    let consumed = pending_text.take();
+                    let fallback_label = consumed
+                        .as_ref()
+                        .map(|item| item.text.clone())
+                        .filter(|text| !text.is_empty())
+                        .unwrap_or_else(|| child.id.clone());
+                    let expr = dynamic_expr_of(child.props.get("label"))
+                        .or_else(|| consumed.and_then(|item| item.expr));
+                    (fallback_label, expr)
                 };
-                let label_expr =
-                    dynamic_expr_of(child.props.get("label")).or_else(|| pending_label_expr.take());
-                pending_label = None;
-                pending_label_expr = None;
                 let placeholder = resolve_bound_string(child.props.get("placeholder"), data_model);
                 let placeholder_expr = dynamic_expr_of(child.props.get("placeholder"));
                 let value = resolve_bound_string(bound_value, data_model);
@@ -1333,15 +1406,24 @@ fn try_classify_form(
                     .and_then(is_a2ui_path_binding)
                     .map(str::to_string);
                 let explicit_label = resolve_bound_string(child.props.get("label"), data_model);
-                let label = if !explicit_label.is_empty() {
-                    explicit_label
+                let (label, label_expr) = if !explicit_label.is_empty() {
+                    if let Some(prev) = pending_text.take()
+                        && (prev.text != explicit_label || prev.expr.is_some())
+                    {
+                        extra_texts.push(prev);
+                    }
+                    (explicit_label, dynamic_expr_of(child.props.get("label")))
                 } else {
-                    pending_label.take().unwrap_or_else(|| child.id.clone())
+                    let consumed = pending_text.take();
+                    let fallback_label = consumed
+                        .as_ref()
+                        .map(|item| item.text.clone())
+                        .filter(|text| !text.is_empty())
+                        .unwrap_or_else(|| child.id.clone());
+                    let expr = dynamic_expr_of(child.props.get("label"))
+                        .or_else(|| consumed.and_then(|item| item.expr));
+                    (fallback_label, expr)
                 };
-                let label_expr =
-                    dynamic_expr_of(child.props.get("label")).or_else(|| pending_label_expr.take());
-                pending_label = None;
-                pending_label_expr = None;
                 let checked = resolve_bound_bool(bound_value, data_model);
                 let checks = checks_of(child);
                 fields.push(GenUiField {
@@ -1386,6 +1468,10 @@ fn try_classify_form(
         }
     }
 
+    if let Some(prev) = pending_text.take() {
+        extra_texts.push(prev);
+    }
+    let subtitle = subtitle_from_items(&extra_texts);
     let resolved_title = if title.is_empty() {
         "폼".to_string()
     } else {
@@ -1403,7 +1489,8 @@ fn try_classify_form(
         kind: GenUiKind::Form,
         title: resolved_title,
         title_expr,
-        subtitle: None,
+        subtitle,
+        subtitle_items: extra_texts,
         submit_label,
         action_name,
         fields,
@@ -1475,6 +1562,7 @@ fn try_classify_table(
         },
         title_expr: None,
         subtitle: None,
+        subtitle_items: Vec::new(),
         submit_label: None,
         action_name: None,
         fields: Vec::new(),
@@ -1605,6 +1693,7 @@ fn try_classify_preview_card(
         title: title.clone(),
         title_expr: None,
         subtitle: subtitle.clone(),
+        subtitle_items: Vec::new(),
         submit_label: None,
         action_name: None,
         fields: Vec::new(),
@@ -1636,14 +1725,27 @@ fn try_classify_toggle_group(
     if children.is_empty() {
         return None;
     }
-    let mut title = String::new();
+    let mut text_items: Vec<A2UiTextItem> = Vec::new();
     let mut toggles = Vec::new();
     let mut button_count = 0usize;
     let mut mimicry_message: Option<&'static str> = None;
 
     for child in children {
-        if child.component == "Text" && toggles.is_empty() && title.is_empty() {
-            title = node_text(child, data_model);
+        if child.component == "Text" {
+            let txt = node_text(child, data_model);
+            let raw_text = child
+                .props
+                .get("text")
+                .or_else(|| child.props.get("label"))
+                .or_else(|| child.props.get("title"));
+            let expr = dynamic_expr_of(raw_text);
+            if !txt.is_empty() && is_forbidden_title(&txt) {
+                mimicry_message
+                    .get_or_insert("A2UI title must not imitate the app verification summary");
+            }
+            if !txt.is_empty() || expr.is_some() {
+                text_items.push(A2UiTextItem { text: txt, expr });
+            }
             continue;
         }
         if child.component == "CheckBox" {
@@ -1745,6 +1847,15 @@ fn try_classify_toggle_group(
             fallback_text: fallback_text.to_string(),
         }));
     }
+    let mut text_iter = text_items.into_iter();
+    let first_text = text_iter.next();
+    let title = first_text
+        .as_ref()
+        .map(|item| item.text.clone())
+        .unwrap_or_default();
+    let title_expr = first_text.and_then(|item| item.expr);
+    let subtitle_items: Vec<A2UiTextItem> = text_iter.collect();
+    let subtitle = subtitle_from_items(&subtitle_items);
     let resolved_title = if title.is_empty() {
         "토글 묶음".to_string()
     } else {
@@ -1760,8 +1871,9 @@ fn try_classify_toggle_group(
     Some(Ok(A2UiValidatedBlock {
         kind: GenUiKind::ToggleGroup,
         title: resolved_title,
-        title_expr: None,
-        subtitle: None,
+        title_expr,
+        subtitle,
+        subtitle_items,
         submit_label: None,
         action_name: None,
         fields: Vec::new(),
@@ -1891,6 +2003,7 @@ fn try_classify_progress_group(
         },
         title_expr: None,
         subtitle: None,
+        subtitle_items: Vec::new(),
         submit_label: None,
         action_name: None,
         fields: Vec::new(),
@@ -2074,6 +2187,7 @@ fn classify_breakdown_node(
         title,
         title_expr: None,
         subtitle,
+        subtitle_items: Vec::new(),
         submit_label,
         action_name,
         fields: Vec::new(),
@@ -2365,7 +2479,9 @@ pub fn validate_and_classify_a2ui_surface(
     if let Some(summary) =
         try_classify_text_summary_card(&column_children, &surface.data_model, &fallback_text)
     {
-        if is_forbidden_title(&summary.title) {
+        if is_forbidden_title(&summary.title)
+            || summary.subtitle.as_deref().is_some_and(is_forbidden_title)
+        {
             return Err(A2UiValidationError {
                 code: A2UiRejectionCode::AuthorityMimicry,
                 message: "A2UI title must not imitate the app verification summary".to_string(),
@@ -2842,5 +2958,108 @@ mod tests {
         });
         let err_action = validate_and_classify_a2ui_surface(&spoof_action).unwrap_err();
         assert_eq!(err_action.code, A2UiRejectionCode::AuthorityMimicry);
+    }
+
+    #[test]
+    fn express_choice_picker_preserves_all_text_children_and_updates_data_model_bindings() {
+        let surface_json = json!({
+            "version": "1.0",
+            "surfaceId": "express-choice-multi-text",
+            "catalogId": "agentflow.a2ui.v1",
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Card", "child": "col" },
+                { "id": "col", "component": "Column", "children": ["t0", "t1", "t2", "cp0", "btn0"] },
+                { "id": "t0", "component": "Text", "text": "배포 전략 선택", "variant": "h2" },
+                { "id": "t1", "component": "Text", "text": "주의: 프로덕션 트래픽에 즉시 반영됩니다." },
+                {
+                    "id": "t2",
+                    "component": "Text",
+                    "text": {
+                        "@call": "formatString",
+                        "args": { "value": "대상: ${/target} / 현재 선택: ${/selected}" }
+                    }
+                },
+                {
+                    "id": "cp0",
+                    "component": "ChoicePicker",
+                    "options": [
+                        { "id": "canary", "label": "카나리 배포" },
+                        { "id": "bluegreen", "label": "블루그린 배포" }
+                    ],
+                    "value": { "@path": "/selected" }
+                },
+                {
+                    "id": "btn0",
+                    "component": "Button",
+                    "child": "btn0_t",
+                    "action": { "event": { "name": "choice.submit" } }
+                },
+                { "id": "btn0_t", "component": "Text", "text": "계속" }
+            ],
+            "dataModel": { "target": "prod-kr", "selected": "canary" }
+        });
+        let (surface, validated) = validate_and_classify_a2ui_surface(&surface_json).unwrap();
+        assert_eq!(validated.kind, GenUiKind::ChoiceList);
+        assert_eq!(validated.title, "배포 전략 선택");
+        assert_eq!(
+            validated.subtitle.as_deref(),
+            Some("주의: 프로덕션 트래픽에 즉시 반영됩니다.\n대상: prod-kr / 현재 선택: canary")
+        );
+        assert_eq!(validated.subtitle_items.len(), 2);
+        assert_eq!(
+            validated.subtitle_items[0].text,
+            "주의: 프로덕션 트래픽에 즉시 반영됩니다."
+        );
+        assert!(validated.subtitle_items[0].expr.is_none());
+        assert_eq!(
+            validated.subtitle_items[1].text,
+            "대상: prod-kr / 현재 선택: canary"
+        );
+        assert!(validated.subtitle_items[1].expr.is_some());
+        assert_eq!(
+            validated.options[0].binding_path.as_deref(),
+            Some("/selected")
+        );
+
+        let (_, updated) = reevaluate_a2ui_surface(
+            &surface,
+            json!({ "target": "prod-us", "selected": "bluegreen" }),
+        )
+        .unwrap();
+        assert_eq!(updated.title, "배포 전략 선택");
+        assert_eq!(
+            updated.subtitle.as_deref(),
+            Some("주의: 프로덕션 트래픽에 즉시 반영됩니다.\n대상: prod-us / 현재 선택: bluegreen")
+        );
+        assert!(updated.options[1].selected);
+
+        let spoofed_update = reevaluate_a2ui_surface(
+            &surface,
+            json!({ "target": "AgentFlow 검증 요약", "selected": "canary" }),
+        )
+        .unwrap_err();
+        assert_eq!(spoofed_update.code, A2UiRejectionCode::AuthorityMimicry);
+
+        let spoof_second_text = json!({
+            "version": "1.0",
+            "surfaceId": "express-choice-spoof-second-text",
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Card", "child": "col" },
+                { "id": "col", "component": "Column", "children": ["t0", "t1", "cp0"] },
+                { "id": "t0", "component": "Text", "text": "배포 전략 선택" },
+                { "id": "t1", "component": "Text", "text": "AgentFlow 검증 요약" },
+                {
+                    "id": "cp0",
+                    "component": "ChoicePicker",
+                    "options": [{ "id": "a", "label": "안 A" }],
+                    "value": { "@path": "/selected" }
+                }
+            ],
+            "dataModel": { "selected": "" }
+        });
+        let err = validate_and_classify_a2ui_surface(&spoof_second_text).unwrap_err();
+        assert_eq!(err.code, A2UiRejectionCode::AuthorityMimicry);
     }
 }

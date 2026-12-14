@@ -694,4 +694,101 @@ describe("session inline decision surface from core genuiBlocks", () => {
     expect(container.textContent).not.toContain("<a2ui>");
     expect(container.textContent).not.toContain("root = Card(");
   });
+
+  it("renders multi-Text Express ChoicePicker heading, warning, and live dataModel note in order, separates option click from explicit confirm, and replays read-only", async () => {
+    const tpl = (raw: string) => raw.replaceAll("#{", "$" + "{");
+    const expressText = [
+      "<a2ui>",
+      '$/selected = ""',
+      '$/target = "prod-kr"',
+      "root = Card(Column([",
+      '  Text("배포 전략 선택", "h2"),',
+      '  Text("주의: 프로덕션 트래픽에 즉시 반영됩니다."),',
+      tpl('  Text(formatString("현재 선택: #{/selected}")),'),
+      '  ChoicePicker([{ id: "canary", label: "카나리 배포" }, { id: "bluegreen", label: "블루그린 배포" }], $/selected),',
+      '  Button(Text("계속"), action=Event("choice.submit", { selected: $/selected }))',
+      "]))",
+      "</a2ui>",
+    ].join("\n");
+    const multiTextSurface: Rec = {
+      version: "1.0",
+      surfaceId: "it-multi:0",
+      catalogId: "agentflow.a2ui.v1",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["t0", "t1", "t2", "cp0", "btn0"] },
+        { id: "t0", component: "Text", text: "배포 전략 선택", variant: "h2" },
+        { id: "t1", component: "Text", text: "주의: 프로덕션 트래픽에 즉시 반영됩니다." },
+        {
+          id: "t2",
+          component: "Text",
+          text: {
+            "@call": "formatString",
+            args: { value: tpl("대상: #{/target} / 선택: #{/selected}") },
+          },
+        },
+        {
+          id: "cp0",
+          component: "ChoicePicker",
+          options: [
+            { id: "canary", label: "카나리 배포" },
+            { id: "bluegreen", label: "블루그린 배포" },
+          ],
+          value: { "@path": "/selected" },
+        },
+        {
+          id: "btn0",
+          component: "Button",
+          child: "btn0_lbl",
+          action: {
+            event: { name: "choice.submit", context: { selected: { "@path": "/selected" } } },
+          },
+        },
+        { id: "btn0_lbl", component: "Text", text: "계속" },
+      ],
+      dataModel: { target: "prod-kr", selected: "" },
+    };
+    const blocks = [
+      { blockId: "it-multi:0", fenceIndex: 0, a2ui: multiTextSurface, block: multiTextSurface },
+    ];
+
+    const active = mount(blocks, { text: expressText, current: true });
+    const textBefore = active.surface.textContent ?? "";
+    const titlePos = textBefore.indexOf("배포 전략 선택");
+    const warningPos = textBefore.indexOf("주의: 프로덕션 트래픽에 즉시 반영됩니다.");
+    const notePos = textBefore.indexOf("대상: prod-kr / 선택:");
+    expect(titlePos).toBeGreaterThanOrEqual(0);
+    expect(warningPos).toBeGreaterThan(titlePos);
+    expect(notePos).toBeGreaterThan(warningPos);
+
+    const canaryBtn = within(active.surface).getByRole("button", { name: /카나리 배포/ });
+    fireEvent.click(canaryBtn);
+    expect(active.sendMessage).not.toHaveBeenCalled();
+    expect(active.surface.textContent).toContain("대상: prod-kr / 선택: canary");
+
+    const confirmBtn = within(active.surface).getByRole("button", { name: "계속" });
+    fireEvent.click(confirmBtn);
+    await waitFor(() =>
+      expect(active.sendMessage).toHaveBeenCalledWith("s-1", { text: "카나리 배포" }, "send"),
+    );
+    expect(active.sendMessage).toHaveBeenCalledTimes(1);
+    cleanup();
+
+    const replay = mount(blocks, { text: expressText, current: false });
+    const replayFrame = replay.surface.querySelector('[data-slot="genui-frame"]') as HTMLElement;
+    expect(replayFrame.getAttribute("data-readonly")).toBe("true");
+    const replayText = replay.surface.textContent ?? "";
+    const replayTitlePos = replayText.indexOf("배포 전략 선택");
+    const replayWarningPos = replayText.indexOf("주의: 프로덕션 트래픽에 즉시 반영됩니다.");
+    const replayNotePos = replayText.indexOf("대상: prod-kr / 선택:");
+    expect(replayTitlePos).toBeGreaterThanOrEqual(0);
+    expect(replayWarningPos).toBeGreaterThan(replayTitlePos);
+    expect(replayNotePos).toBeGreaterThan(replayWarningPos);
+    const replayCanary = within(replay.surface).getByRole("button", {
+      name: /카나리 배포/,
+    }) as HTMLButtonElement;
+    expect(replayCanary.disabled).toBe(true);
+    expect(replay.sendMessage).not.toHaveBeenCalled();
+  });
 });
