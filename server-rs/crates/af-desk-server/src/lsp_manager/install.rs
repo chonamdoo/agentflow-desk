@@ -1658,23 +1658,95 @@ impl LspInstallCoordinator {
         result
     }
 
-    fn peek_intent_language(&self, approval_id: &str) -> Option<LspLanguage> {
-        if let Some(lang) = self
+    pub fn peek_pending_intent(&self, approval_id: &str) -> Option<PendingInstallIntent> {
+        if let Some(intent) = self
             .intents
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(approval_id)
-            .map(|i| i.language)
+            .cloned()
         {
-            return Some(lang);
+            return Some(intent);
         }
         if let Some(db) = &self.db
             && let Ok(Some(stored)) = db.get_lsp_install_intent(approval_id)
             && let Ok(intent) = serde_json::from_str::<PendingInstallIntent>(&stored.payload_json)
         {
-            return Some(intent.language);
+            return Some(intent);
         }
         None
+    }
+
+    pub fn defer_install(
+        &self,
+        binding: &InstallBinding,
+        approval_id: &str,
+    ) -> Result<InstallLifecycleState, LspError> {
+        if !is_local_desktop_owner_actor(&binding.owner) {
+            return Err(LspError::new(
+                StatusCode::FORBIDDEN,
+                "owner_approval_required",
+                "Only the local desktop owner may defer LSP install proposals",
+            ));
+        }
+        let Some(intent) = self.peek_pending_intent(approval_id) else {
+            return Err(LspError::new(
+                StatusCode::NOT_FOUND,
+                "install_intent_not_found",
+                "No pending LSP install matches this approval ID",
+            ));
+        };
+        if intent.owner != binding.owner
+            || intent.host != binding.host
+            || intent.root != binding.root
+            || intent.policy_generation != binding.policy_generation
+        {
+            return Err(LspError::new(
+                StatusCode::CONFLICT,
+                "install_binding_mismatch",
+                "Install approval owner, host, root, or policy generation changed since preview",
+            ));
+        }
+        if intent.expires_at_ms <= now_ms() {
+            return Err(LspError::new(
+                StatusCode::CONFLICT,
+                "install_intent_expired_or_used",
+                "Install approval intent has expired",
+            ));
+        }
+        Ok(self.state_for(intent.language))
+    }
+
+    pub fn continue_without_lsp(
+        &self,
+        binding: &InstallBinding,
+        approval_id: Option<&str>,
+        language: Option<LspLanguage>,
+    ) -> Result<InstallLifecycleState, LspError> {
+        if !is_local_desktop_owner_actor(&binding.owner) {
+            return Err(LspError::new(
+                StatusCode::FORBIDDEN,
+                "owner_approval_required",
+                "Only the local desktop owner may dismiss LSP install proposals",
+            ));
+        }
+        if let Some(id) = approval_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let existing_lang = self.peek_pending_intent(id).map(|i| i.language);
+            let _ = self.cancel_install(id);
+            if let Some(lang) = existing_lang.or(language) {
+                self.restore_state_after_abort(lang, InstallLifecycleState::NotInstalled, None);
+                return Ok(self.state_for(lang));
+            }
+            return Ok(InstallLifecycleState::NotInstalled);
+        }
+        if let Some(lang) = language {
+            return Ok(self.state_for(lang));
+        }
+        Ok(InstallLifecycleState::NotInstalled)
+    }
+
+    fn peek_intent_language(&self, approval_id: &str) -> Option<LspLanguage> {
+        self.peek_pending_intent(approval_id).map(|i| i.language)
     }
 
     fn restore_state_after_abort(

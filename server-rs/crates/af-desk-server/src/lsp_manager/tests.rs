@@ -1950,6 +1950,7 @@ async fn routes_block_mobile_readonly_boot_hold_estop_and_non_lsp_prefix() {
             &LspRouteContext {
                 manager: &manager,
                 host_mode: HostMode::Normal,
+                ingress_mode: &crate::auth::IngressMode::Local,
                 actor: "mobile:readonly",
                 body: &[],
                 csp_host: None,
@@ -1966,6 +1967,7 @@ async fn routes_block_mobile_readonly_boot_hold_estop_and_non_lsp_prefix() {
         &LspRouteContext {
             manager: &manager,
             host_mode: HostMode::Normal,
+            ingress_mode: &crate::auth::IngressMode::Local,
             actor: "mobile:readonly",
             body: &[],
             csp_host: None,
@@ -1992,6 +1994,7 @@ async fn routes_block_mobile_readonly_boot_hold_estop_and_non_lsp_prefix() {
         &LspRouteContext {
             manager: &manager,
             host_mode: HostMode::BootHold,
+            ingress_mode: &crate::auth::IngressMode::Local,
             actor: "desktop_owner:local-human",
             body: &query_body,
             csp_host: None,
@@ -2008,6 +2011,7 @@ async fn routes_block_mobile_readonly_boot_hold_estop_and_non_lsp_prefix() {
         &LspRouteContext {
             manager: &manager,
             host_mode: HostMode::Normal,
+            ingress_mode: &crate::auth::IngressMode::Local,
             actor: "desktop_owner:local-human",
             body: &query_body,
             csp_host: None,
@@ -2026,6 +2030,7 @@ async fn routes_block_mobile_readonly_boot_hold_estop_and_non_lsp_prefix() {
         &LspRouteContext {
             manager: &manager,
             host_mode: HostMode::Normal,
+            ingress_mode: &crate::auth::IngressMode::Local,
             actor: "desktop_owner:local-human",
             body: &query_body,
             csp_host: None,
@@ -2083,6 +2088,7 @@ async fn routes_block_mobile_readonly_boot_hold_estop_and_non_lsp_prefix() {
         &LspRouteContext {
             manager: &manager,
             host_mode: HostMode::Normal,
+            ingress_mode: &crate::auth::IngressMode::Local,
             actor: "desktop_owner:local-human",
             body: &[],
             csp_host: None,
@@ -2204,6 +2210,7 @@ async fn negative_rejection_codes_ssh_attach_and_binary_tamper_guards() {
         &LspRouteContext {
             manager: &manager,
             host_mode: HostMode::Normal,
+            ingress_mode: &crate::auth::IngressMode::SshAttach { attach_port: 49152 },
             actor: "ssh_attach:sess-1",
             body: &[],
             csp_host: None,
@@ -2222,12 +2229,64 @@ async fn negative_rejection_codes_ssh_attach_and_binary_tamper_guards() {
     .unwrap();
     assert_eq!(ssh_body["error"]["code"], "lsp_owner_required");
 
+    let tailscale_resp = try_handle_lsp(
+        &Method::GET,
+        "/api/lsp/status",
+        &LspRouteContext {
+            manager: &manager,
+            host_mode: HostMode::Normal,
+            ingress_mode: &crate::auth::IngressMode::TailscaleServe {
+                host: "desk.ts.net".to_string(),
+            },
+            actor: "desktop_owner:local-human",
+            body: &[],
+            csp_host: None,
+            skip_csp: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(tailscale_resp.status(), StatusCode::FORBIDDEN);
+
+    let defer_preview = manager
+        .installs()
+        .preview_install(
+            &binding,
+            InstallPreviewInput {
+                language: LspLanguage::Rust,
+                version: "2026-01-01".to_string(),
+                source: InstallSourceSpec {
+                    official_provider: "github.com/rust-lang/rust-analyzer".to_string(),
+                    https_url:
+                        "https://github.com/rust-lang/rust-analyzer/releases/download/2026-01-01/rust-analyzer"
+                            .to_string(),
+                    sha256: valid_sha.clone(),
+                    size_bytes: fake_bytes.len() as u64,
+                },
+            },
+        )
+        .expect("preview for defer binding check");
+    let mut wrong_host_binding = binding.clone();
+    wrong_host_binding.host = "other-host".to_string();
+    assert_eq!(
+        manager
+            .installs()
+            .defer_install(&wrong_host_binding, &defer_preview.approval_id)
+            .expect_err("defer with mismatched host binding must fail")
+            .code,
+        "install_binding_mismatch"
+    );
+    let _ = manager
+        .installs()
+        .cancel_install(&defer_preview.approval_id);
+
     let bad_json_resp = try_handle_lsp(
         &Method::POST,
         "/api/lsp/query",
         &LspRouteContext {
             manager: &manager,
             host_mode: HostMode::Normal,
+            ingress_mode: &crate::auth::IngressMode::Local,
             actor: "desktop_owner:local-human",
             body: b"{not-json",
             csp_host: None,

@@ -3757,6 +3757,7 @@ async fn dispatch_authenticated(
             &LspRouteContext {
                 manager: &state.lsp_manager,
                 host_mode: state.host_state.current_mode(),
+                ingress_mode: &ingress_mode,
                 actor: &actor,
                 body: &body_bytes,
                 csp_host: csp_host_ref,
