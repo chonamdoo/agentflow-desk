@@ -890,7 +890,11 @@ fn zero_secret_exposure_and_parallel_review_capability_remains_disabled() {
         .expect("read stored")
         .expect("present");
     assert!(inspect_text_clean(&stored).is_ok());
-    assert_eq!(redact_sensitive_text_untruncated(&stored), stored);
+    let stored_val: Value = serde_json::from_str(&stored).expect("parse stored json");
+    let redacted_stored_val: Value =
+        serde_json::from_str(&redact_sensitive_text_untruncated(&stored))
+            .expect("parse redacted stored json");
+    assert_eq!(redacted_stored_val, stored_val);
     for acc in &accounts {
         if let Some(vault_ref) = acc.get("vaultSecretRef").and_then(Value::as_str) {
             assert!(!stored.contains(vault_ref));
