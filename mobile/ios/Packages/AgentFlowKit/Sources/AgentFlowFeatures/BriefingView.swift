@@ -31,12 +31,9 @@ public struct BriefingView: View {
     @State private var focusComposerAfterTargetDismiss = false
     @State private var focusComposerAfterDraftSheetDismiss = false
     @State private var searching = false
-    @State private var needsTarget = false
     @AppStorage("home.showSuggestions") private var suggestions = true
     @State private var pendingQuickAccessAction: HomeQuickAccessAction?
     @State private var attentionExpanded = false
-    @State private var submittedChoiceBlockIds: Set<String> = []
-    @State private var pendingChoiceBlockId: String?
 
     public init(
         board: BoardStore,
@@ -93,7 +90,7 @@ public struct BriefingView: View {
                         .frame(maxWidth: .infinity, minHeight: max(260, proxy.size.height - AgentFlowSpace.u3))
                 } else if state.messages.isEmpty {
                     idleCanvas(
-                        minHeight: max(260, proxy.size.height - AgentFlowSpace.u3),
+                        minHeight: max(0, proxy.size.height),
                         boardState: boardState,
                         orchestratorState: state,
                         isConnected: isConnected
@@ -214,6 +211,7 @@ public struct BriefingView: View {
                     isSending: state.isSending,
                     canSend: canSubmit && HomeComposerStateHelper.canSend(
                         text: state.composerText,
+                        attachments: state.attachments,
                         isConnected: isConnected,
                         isSending: state.isSending
                     ),
@@ -297,20 +295,11 @@ public struct BriefingView: View {
             }
         }
         .onChange(of: connection.state.activeProfile?.id) { _, _ in
-            needsTarget = false
             quickAccessPresented = false
             choosingTarget = false
             focusComposerAfterTargetDismiss = false
             focusComposerAfterDraftSheetDismiss = false
             searching = false
-            submittedChoiceBlockIds = []
-            pendingChoiceBlockId = nil
-        }
-        .onChange(of: orchestrator.state.confirmedChoiceCount) { _, _ in
-            if let pending = pendingChoiceBlockId {
-                submittedChoiceBlockIds.insert(pending)
-            }
-            pendingChoiceBlockId = nil
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active && isConnected {
@@ -364,14 +353,13 @@ public struct BriefingView: View {
         orchestratorState: OrchestratorState,
         isConnected: Bool
     ) -> some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
         let idlePill = HomeConnectionPillState.resolveIdleBanner(
             isConnected: isConnected,
             pendingConfirmations: boardState.titleCount
         )
 
         return VStack(spacing: AgentFlowSpace.u4) {
-            Spacer(minLength: AgentFlowSpace.u3)
+            Spacer(minLength: AgentFlowSpace.u5)
 
             HomeStartSection(
                 items: HomeStarterItem.defaultItems,
@@ -381,20 +369,11 @@ public struct BriefingView: View {
                 onSelectStarter: handleStarterItem
             )
 
-            if let label = connection.state.activeProfile?.label {
-                Text("요청은 연결된 \(label)에서 처리합니다.")
-                    .font(.footnote)
-                    .foregroundStyle(palette.fg2)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity)
-            }
-
             if let error = orchestratorState.errorMessage {
                 RefusalNoticeBanner(title: "지시를 보내지 못했습니다", detail: error)
             }
 
-            Spacer(minLength: AgentFlowSpace.u4)
+            Spacer(minLength: AgentFlowSpace.u3)
 
             if isConnected && !boardState.attentionCards.isEmpty {
                 HomeAttentionCardsSection(
@@ -408,7 +387,7 @@ public struct BriefingView: View {
             }
         }
         .padding(.horizontal, AgentFlowSpace.u4)
-        .padding(.bottom, AgentFlowSpace.u2)
+        .padding(.bottom, AgentFlowSpace.u4)
         .frame(maxWidth: .infinity, minHeight: minHeight)
     }
 
@@ -445,12 +424,11 @@ public struct BriefingView: View {
                             text: message.text,
                             genuiBlocksJson: message.genuiBlocksJson,
                             canChoose: isLatestAssistant && !choiceBlocked,
-                            submittedBlockIds: submittedChoiceBlockIds,
+                            submittedBlockIds: orchestratorState.submittedChoiceBlockIds,
                             isSendingChoice: orchestratorState.isSending && orchestratorState.activeSendIsChoice,
                             onSelectChoice: { block, optionId in
                                 guard let option = block.options.first(where: { $0.id == optionId }) else { return }
-                                pendingChoiceBlockId = block.id
-                                orchestrator.send(.submitChoice(option.title))
+                                orchestrator.send(.submitChoice(option.title, blockId: block.id))
                             }
                         )
                     }
@@ -471,6 +449,10 @@ public struct BriefingView: View {
         .padding(.top, AgentFlowSpace.u2)
         .padding(.bottom, AgentFlowSpace.u4)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var needsTarget: Bool {
+        orchestrator.state.needsTargetReselection
     }
 
     private var footer: String {
@@ -503,19 +485,16 @@ public struct BriefingView: View {
         guard !orchestrator.state.isSending else { return }
         if let project, projects?.state.projects.contains(where: { $0.id == project.id }) != true { return }
         orchestrator.send(.selectProjectTarget(id: project?.id, name: project?.name))
-        needsTarget = false
     }
 
     private func syncTargets(_ updated: [ProjectSummary]) {
-        if let id = orchestrator.state.selectedProjectId, !updated.contains(where: { $0.id == id }) {
-            needsTarget = true
-        }
         orchestrator.send(.syncAvailableProjects(updated))
     }
 
     private func submitPrompt() {
         guard canSubmit, HomeComposerStateHelper.canSend(
             text: orchestrator.state.composerText,
+            attachments: orchestrator.state.attachments,
             isConnected: connection.state.activeProfile != nil,
             isSending: orchestrator.state.isSending
         ) else {

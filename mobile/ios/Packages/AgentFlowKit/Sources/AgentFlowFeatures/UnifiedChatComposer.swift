@@ -597,7 +597,7 @@ struct UnifiedChatComposer: View {
         } else {
             TextField(placeholder, text: $text, axis: .vertical)
                 .focused(isFocused)
-                .lineLimit(1...4)
+                .lineLimit(1...6)
                 .lineSpacing(4)
                 .submitLabel(.send)
                 .onSubmit {
@@ -610,8 +610,9 @@ struct UnifiedChatComposer: View {
                 .font(AgentFlowFont.body)
                 .foregroundStyle(palette.fg)
                 .padding(.horizontal, AgentFlowSpace.u1)
-                .padding(.vertical, 6)
-                .frame(minHeight: 38)
+                .padding(.vertical, 8)
+                .frame(minHeight: 40)
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier(textFieldIdentifier)
         }
     }
@@ -754,7 +755,7 @@ private struct SelectableComposerTextField: View {
     var body: some View {
         TextField(placeholder, text: $text, selection: $textSelection, axis: .vertical)
             .focused(isFocused)
-            .lineLimit(1...4)
+            .lineLimit(1...6)
             .lineSpacing(4)
             .submitLabel(.send)
             .onSubmit(onSubmit)
@@ -777,8 +778,9 @@ private struct SelectableComposerTextField: View {
             .font(AgentFlowFont.body)
             .foregroundStyle(foregroundColor)
             .padding(.horizontal, AgentFlowSpace.u1)
-            .padding(.vertical, 6)
-            .frame(minHeight: 38)
+            .padding(.vertical, 8)
+            .frame(minHeight: 40)
+            .fixedSize(horizontal: false, vertical: true)
             .accessibilityIdentifier(textFieldIdentifier)
     }
 }

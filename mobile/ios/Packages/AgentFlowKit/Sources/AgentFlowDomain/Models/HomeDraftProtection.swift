@@ -31,6 +31,26 @@ public struct ComposerDraftSnapshot: Sendable, Equatable {
     public static let empty = ComposerDraftSnapshot()
 }
 
+public struct PendingComposerSubmission: Sendable, Equatable {
+    public let sendToken: Int?
+    public let text: String
+    public let attachmentIds: Set<String>
+
+    public init(sendToken: Int? = nil, text: String, attachmentIds: Set<String>) {
+        self.sendToken = sendToken
+        self.text = text
+        self.attachmentIds = attachmentIds
+    }
+
+    public func reconciling(_ draft: ComposerDraftSnapshot) -> ComposerDraftSnapshot {
+        let remainingText = draft.text.trimmingCharacters(in: .whitespacesAndNewlines) == text
+            ? ""
+            : draft.text
+        let remainingAttachments = draft.attachments.filter { !attachmentIds.contains($0.id) }
+        return ComposerDraftSnapshot(text: remainingText, attachments: remainingAttachments)
+    }
+}
+
 public struct TargetDraftStore: Sendable, Equatable {
     private var storage: [HomeDraftTargetKey: ComposerDraftSnapshot]
 

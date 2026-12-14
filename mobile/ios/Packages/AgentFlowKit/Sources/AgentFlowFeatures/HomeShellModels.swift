@@ -119,10 +119,18 @@ public struct HomeStarterItem: Identifiable, Sendable, Equatable {
         case openProjectPicker
     }
 
+    public enum IconTone: Sendable, Equatable {
+        case accent
+        case done
+        case running
+        case ember
+    }
+
     public let id: String
     public let title: String
     public let systemImage: String
     public let trailingSystemImage: String
+    public let iconTone: IconTone
     public let action: Action
 
     public init(
@@ -130,12 +138,14 @@ public struct HomeStarterItem: Identifiable, Sendable, Equatable {
         title: String,
         systemImage: String,
         trailingSystemImage: String,
+        iconTone: IconTone = .accent,
         action: Action
     ) {
         self.id = id
         self.title = title
         self.systemImage = systemImage
         self.trailingSystemImage = trailingSystemImage
+        self.iconTone = iconTone
         self.action = action
     }
 
@@ -145,20 +155,23 @@ public struct HomeStarterItem: Identifiable, Sendable, Equatable {
             title: "글 다듬기",
             systemImage: "pencil.line",
             trailingSystemImage: "arrow.up.right",
-            action: .fillPrompt("아래 초안을 읽는 사람이 바로 이해할 수 있게 문장을 다듬어 줘.\n\n")
+            iconTone: .accent,
+            action: .fillPrompt("아래 초안을 읽는 사람이 바로 이해할 수 있게 문장을 다듬어 줘.")
         ),
         HomeStarterItem(
             id: "organize-todos",
             title: "할 일 정리하기",
             systemImage: "checklist",
             trailingSystemImage: "arrow.up.right",
-            action: .fillPrompt("아래 메모에서 해야 할 일을 순서와 우선순위로 정리해 줘.\n\n")
+            iconTone: .done,
+            action: .fillPrompt("아래 메모에서 해야 할 일을 순서와 우선순위로 정리해 줘.")
         ),
         HomeStarterItem(
             id: "continue-project",
             title: "프로젝트 이어가기",
             systemImage: "folder",
             trailingSystemImage: "chevron.right",
+            iconTone: .running,
             action: .openProjectPicker
         )
     ]
@@ -209,8 +222,13 @@ public enum HomeComposerStateHelper {
         rawText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    public static func canSend(text: String, isConnected: Bool, isSending: Bool) -> Bool {
-        isConnected && !isSending && !trimmedPrompt(text).isEmpty
+    public static func canSend(
+        text: String,
+        attachments: [ChatAttachmentDraft] = [],
+        isConnected: Bool,
+        isSending: Bool
+    ) -> Bool {
+        isConnected && !isSending && (!trimmedPrompt(text).isEmpty || !attachments.isEmpty)
     }
 
     public static func footerStyle(

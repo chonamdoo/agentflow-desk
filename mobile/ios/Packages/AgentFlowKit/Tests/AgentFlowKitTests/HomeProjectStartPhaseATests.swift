@@ -25,16 +25,17 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         let items = HomeStarterItem.defaultItems
         XCTAssertEqual(items.count, 3)
         XCTAssertEqual(items.map(\.title), ["글 다듬기", "할 일 정리하기", "프로젝트 이어가기"])
+        XCTAssertEqual(items.map(\.iconTone), [.accent, .done, .running])
         if case .fillPrompt(let writePrompt) = items[0].action {
             XCTAssertFalse(writePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            XCTAssertTrue(writePrompt.hasSuffix("\n\n"))
+            XCTAssertFalse(writePrompt.hasSuffix("\n"))
             XCTAssertTrue(writePrompt.contains("아래 초안을"))
         } else {
             XCTFail("Expected fillPrompt for first starter")
         }
         if case .fillPrompt(let todoPrompt) = items[1].action {
             XCTAssertFalse(todoPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            XCTAssertTrue(todoPrompt.hasSuffix("\n\n"))
+            XCTAssertFalse(todoPrompt.hasSuffix("\n"))
             XCTAssertTrue(todoPrompt.contains("아래 메모에서"))
         } else {
             XCTFail("Expected fillPrompt for second starter")
@@ -54,7 +55,7 @@ final class HomeProjectStartPhaseATests: XCTestCase {
             }
         }
 
-        let prompt = "아래 메모에서 해야 할 일을 순서와 우선순위로 정리해 줘.\n\n"
+        let prompt = "아래 메모에서 해야 할 일을 순서와 우선순위로 정리해 줘."
         let resolution = HomeStarterDraftEngine.evaluateTap(
             prompt: prompt,
             target: .home,
@@ -84,7 +85,7 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         let reducer = OrchestratorReducer()
         let attachment = sampleAttachment(id: "att-1", name: "memo.txt")
         let originalText = "  앞 공백 유지\n둘째 줄  "
-        let starterPrompt = "아래 초안을 읽는 사람이 바로 이해할 수 있게 문장을 다듬어 줘.\n\n"
+        let starterPrompt = "아래 초안을 읽는 사람이 바로 이해할 수 있게 문장을 다듬어 줘."
 
         var state = OrchestratorState()
         state = reducer.reduce(state: state, intent: .updateComposer(originalText)).state
@@ -210,9 +211,11 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         XCTAssertEqual(oState.attachments, [alphaAtt])
 
         oState = orch.reduce(state: oState, intent: .syncAvailableProjects([])).state
-        XCTAssertNil(oState.selectedProjectId)
-        XCTAssertEqual(oState.composerText, "홈 초안")
-        XCTAssertEqual(oState.attachments, [homeAtt])
+        XCTAssertEqual(oState.selectedProjectId, "p-alpha")
+        XCTAssertEqual(oState.composerText, "Alpha 초안")
+        XCTAssertEqual(oState.attachments, [alphaAtt])
+        XCTAssertTrue(oState.needsTargetReselection)
+        XCTAssertEqual(oState.errorMessage, "선택한 프로젝트가 목록에 없습니다. 받는 곳을 다시 선택하세요.")
 
         let sessionReducer = ProjectSessionReducer()
         var sState = sessionReducer.reduce(
@@ -327,12 +330,16 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         XCTAssertEqual(blocks[0].block.options.map(\.title), ["초안 문장 다듬기", "할 일 목록 만들기"])
 
         let withDraft = reducer.reduce(state: loaded, intent: .updateComposer("미리 쓰던 메모")).state
-        let choiceSubmitted = reducer.reduce(state: withDraft, intent: .submitChoice("초안 문장 다듬기"))
+        let choiceSubmitted = reducer.reduce(
+            state: withDraft,
+            intent: .submitChoice("초안 문장 다듬기", blockId: "home-choice-1")
+        )
         XCTAssertEqual(choiceSubmitted.state.composerText, "미리 쓰던 메모")
         XCTAssertTrue(choiceSubmitted.state.activeSendIsChoice)
+        XCTAssertEqual(choiceSubmitted.state.pendingChoiceBlockId, "home-choice-1")
         XCTAssertEqual(
             choiceSubmitted.effects,
-            [.sendPrompt(text: "초안 문장 다듬기", model: nil, sendToken: 1)]
+            [.sendPrompt(text: "초안 문장 다듬기", attachments: [], model: nil, sendToken: 1)]
         )
 
         let accepted = reducer.reduce(
@@ -341,7 +348,347 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         )
         XCTAssertEqual(accepted.state.confirmedChoiceCount, 1)
         XCTAssertFalse(accepted.state.activeSendIsChoice)
+        XCTAssertNil(accepted.state.pendingChoiceBlockId)
+        XCTAssertTrue(accepted.state.submittedChoiceBlockIds.contains("home-choice-1"))
         XCTAssertEqual(accepted.state.composerText, "미리 쓰던 메모")
+    }
+
+    func testHomeAttachmentsTransmitClearOnSuccessRestoreOnFailureAndBlockOnProjectPm() {
+        let reducer = OrchestratorReducer()
+        let att1 = sampleAttachment(id: "att-1", name: "spec.md")
+        let att2 = sampleAttachment(id: "att-2", name: "followup.txt")
+
+        var state = OrchestratorState()
+        state = reducer.reduce(state: state, intent: .updateComposer("첨부 문서 검토해 줘")).state
+        state = reducer.reduce(state: state, intent: .updateAttachments([att1])).state
+        XCTAssertTrue(HomeComposerStateHelper.canSend(text: "", attachments: [att1], isConnected: true, isSending: false))
+
+        let submitted = reducer.reduce(state: state, intent: .submitPrompt)
+        XCTAssertTrue(submitted.state.isSending)
+        XCTAssertEqual(submitted.state.composerText, "")
+        XCTAssertTrue(submitted.state.attachments.isEmpty)
+        XCTAssertEqual(submitted.state.pendingSentAttachments, [att1])
+        XCTAssertEqual(
+            submitted.effects,
+            [.sendPrompt(text: "첨부 문서 검토해 줘", attachments: [att1], model: nil, sendToken: 1)]
+        )
+
+        let addedInFlight = reducer.reduce(state: submitted.state, intent: .updateAttachments([att2])).state
+        XCTAssertEqual(addedInFlight.attachments, [att2])
+
+        let succeeded = reducer.reduce(
+            state: addedInFlight,
+            intent: .promptAccepted(sessionId: "orch-1", status: "running", sentText: "첨부 문서 검토해 줘", sendToken: 1)
+        )
+        XCTAssertTrue(succeeded.state.pendingSentAttachments.isEmpty)
+        XCTAssertEqual(succeeded.state.attachments, [att2])
+        XCTAssertEqual(succeeded.state.draftsByTarget.draft(for: .home).attachments, [att2])
+
+        let failed = reducer.reduce(
+            state: addedInFlight,
+            intent: .sendFailed(message: "네트워크 오류", sentText: "첨부 문서 검토해 줘", sendToken: 1)
+        )
+        XCTAssertTrue(failed.state.pendingSentAttachments.isEmpty)
+        XCTAssertEqual(failed.state.composerText, "첨부 문서 검토해 줘")
+        XCTAssertEqual(failed.state.attachments, [att1, att2])
+        XCTAssertEqual(failed.state.draftsByTarget.draft(for: .home).attachments, [att1, att2])
+
+        var targeted = reducer.reduce(state: OrchestratorState(), intent: .selectProjectTarget(id: "p-alpha", name: "Alpha")).state
+        targeted = reducer.reduce(state: targeted, intent: .updateComposer("이슈 확인해 줘")).state
+        targeted = reducer.reduce(state: targeted, intent: .updateAttachments([att1])).state
+        let blockedSelected = reducer.reduce(state: targeted, intent: .submitPrompt)
+        XCTAssertTrue(blockedSelected.effects.isEmpty)
+        XCTAssertFalse(blockedSelected.state.isSending)
+        XCTAssertEqual(blockedSelected.state.composerText, "이슈 확인해 줘")
+        XCTAssertEqual(blockedSelected.state.attachments, [att1])
+        XCTAssertEqual(
+            blockedSelected.state.errorMessage,
+            "프로젝트 담당자에게는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼거나 홈에서 먼저 보내 주세요."
+        )
+
+        var directiveState = reducer.reduce(state: OrchestratorState(), intent: .updateComposer("/pm Alpha 이슈 확인해 줘")).state
+        directiveState = reducer.reduce(state: directiveState, intent: .updateAttachments([att1])).state
+        let blockedDirective = reducer.reduce(state: directiveState, intent: .submitPrompt)
+        XCTAssertTrue(blockedDirective.effects.isEmpty)
+        XCTAssertFalse(blockedDirective.state.isSending)
+        XCTAssertEqual(blockedDirective.state.composerText, "/pm Alpha 이슈 확인해 줘")
+        XCTAssertEqual(blockedDirective.state.attachments, [att1])
+        XCTAssertEqual(
+            blockedDirective.state.errorMessage,
+            "프로젝트 담당자에게는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼거나 홈에서 먼저 보내 주세요."
+        )
+    }
+
+    func testBotsResetForConnectionChangePurgesDraftsAndPerHostState() {
+        let reducer = BotsReducer()
+        let att = sampleAttachment(id: "bot-att", name: "log.txt")
+        var state = BotsState()
+        state = reducer.reduce(
+            state: state,
+            intent: .updateBotDraft(botId: "bot-1", draft: ComposerDraftSnapshot(text: "호스트 A 초안", attachments: [att]))
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .stageHandoffDraft(botId: "bot-2", prompt: "호스트 A 인계")
+        ).state
+        XCTAssertEqual(state.draftsByBotId["bot-1"]?.text, "호스트 A 초안")
+        XCTAssertEqual(state.handoffDraftsByBotId["bot-2"], "호스트 A 인계")
+
+        let reset = reducer.reduce(state: state, intent: .resetForConnectionChange)
+        XCTAssertTrue(reset.effects.isEmpty)
+        XCTAssertTrue(reset.state.draftsByBotId.isEmpty)
+        XCTAssertTrue(reset.state.handoffDraftsByBotId.isEmpty)
+        XCTAssertTrue(reset.state.bots.isEmpty)
+        XCTAssertTrue(reset.state.chatMessagesByBotId.isEmpty)
+    }
+
+    func testSyncAvailableProjectsHandlesEmptyDraftNonEmptyDraftAndInFlightSend() {
+        let reducer = OrchestratorReducer()
+        let homeAtt = sampleAttachment(id: "home-att", name: "home.txt")
+        let projectAtt = sampleAttachment(id: "proj-att", name: "proj.txt")
+
+        var emptyDraftState = reducer.reduce(state: OrchestratorState(), intent: .updateComposer("홈 초안")).state
+        emptyDraftState = reducer.reduce(state: emptyDraftState, intent: .updateAttachments([homeAtt])).state
+        emptyDraftState = reducer.reduce(state: emptyDraftState, intent: .selectProjectTarget(id: "p-empty", name: "EmptyProj")).state
+        XCTAssertEqual(emptyDraftState.composerText, "")
+        XCTAssertTrue(emptyDraftState.attachments.isEmpty)
+
+        let switchedToHome = reducer.reduce(state: emptyDraftState, intent: .syncAvailableProjects([])).state
+        XCTAssertNil(switchedToHome.selectedProjectId)
+        XCTAssertNil(switchedToHome.selectedProjectName)
+        XCTAssertFalse(switchedToHome.needsTargetReselection)
+        XCTAssertEqual(switchedToHome.composerText, "홈 초안")
+        XCTAssertEqual(switchedToHome.attachments, [homeAtt])
+
+        var nonEmptyState = reducer.reduce(state: OrchestratorState(), intent: .selectProjectTarget(id: "p-alpha", name: "Alpha")).state
+        nonEmptyState = reducer.reduce(state: nonEmptyState, intent: .updateComposer("작성 중인 요청")).state
+        nonEmptyState = reducer.reduce(state: nonEmptyState, intent: .updateAttachments([projectAtt])).state
+
+        let keptDraft = reducer.reduce(state: nonEmptyState, intent: .syncAvailableProjects([])).state
+        XCTAssertEqual(keptDraft.selectedProjectId, "p-alpha")
+        XCTAssertEqual(keptDraft.composerText, "작성 중인 요청")
+        XCTAssertEqual(keptDraft.attachments, [projectAtt])
+        XCTAssertTrue(keptDraft.needsTargetReselection)
+        XCTAssertEqual(keptDraft.errorMessage, "선택한 프로젝트가 목록에 없습니다. 받는 곳을 다시 선택하세요.")
+
+        let blockedWhileNeedsTarget = reducer.reduce(state: keptDraft, intent: .submitPrompt)
+        XCTAssertTrue(blockedWhileNeedsTarget.effects.isEmpty)
+        XCTAssertFalse(blockedWhileNeedsTarget.state.isSending)
+
+        let reselected = reducer.reduce(state: keptDraft, intent: .selectProjectTarget(id: nil, name: nil)).state
+        XCTAssertNil(reselected.selectedProjectId)
+        XCTAssertFalse(reselected.needsTargetReselection)
+        XCTAssertNil(reselected.errorMessage)
+
+        var sendingState = reducer.reduce(state: OrchestratorState(), intent: .selectProjectTarget(id: "p-send", name: "SendingProj")).state
+        sendingState = reducer.reduce(state: sendingState, intent: .updateComposer("전송 중 요청")).state
+        sendingState = reducer.reduce(state: sendingState, intent: .submitPrompt).state
+        XCTAssertTrue(sendingState.isSending)
+        let duringSend = reducer.reduce(state: sendingState, intent: .syncAvailableProjects([])).state
+        XCTAssertEqual(duringSend.selectedProjectId, "p-send")
+        XCTAssertFalse(duringSend.needsTargetReselection)
+        XCTAssertTrue(duringSend.isSending)
+    }
+
+    func testPendingChoiceBlockIdClearsOnSendFailedAndConnectionReset() {
+        let reducer = OrchestratorReducer()
+        let submitted = reducer.reduce(
+            state: OrchestratorState(),
+            intent: .submitChoice("첫 번째 선택", blockId: "choice-1")
+        ).state
+        XCTAssertEqual(submitted.pendingChoiceBlockId, "choice-1")
+
+        let failed = reducer.reduce(
+            state: submitted,
+            intent: .sendFailed(message: "전송 실패", sentText: "첫 번째 선택", sendToken: 1)
+        ).state
+        XCTAssertNil(failed.pendingChoiceBlockId)
+        XCTAssertTrue(failed.submittedChoiceBlockIds.isEmpty)
+
+        let secondSubmitted = reducer.reduce(
+            state: failed,
+            intent: .submitChoice("두 번째 선택", blockId: "choice-2")
+        ).state
+        let accepted = reducer.reduce(
+            state: secondSubmitted,
+            intent: .promptAccepted(sessionId: "orch-1", status: "running", sentText: "두 번째 선택", sendToken: 2)
+        ).state
+        XCTAssertNil(accepted.pendingChoiceBlockId)
+        XCTAssertEqual(accepted.submittedChoiceBlockIds, ["choice-2"])
+
+        let reset = reducer.reduce(state: accepted, intent: .resetForConnectionChange).state
+        XCTAssertNil(reset.pendingChoiceBlockId)
+        XCTAssertTrue(reset.submittedChoiceBlockIds.isEmpty)
+    }
+
+    func testSessionSwitchMidSendReconcilesCachedDraftAndPreservesNewerEdits() {
+        let reducer = ProjectSessionReducer()
+        let att1 = sampleAttachment(id: "sess-att-1", name: "first.md")
+        let att2 = sampleAttachment(id: "sess-att-2", name: "second.md")
+
+        var state = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: "s-1", projectName: "Alpha", cachedSession: nil)
+        ).state
+        state = reducer.reduce(state: state, intent: .updateComposer("세션 1 전송")).state
+        state = reducer.reduce(state: state, intent: .updateAttachments([att1])).state
+        let send1 = reducer.reduce(state: state, intent: .sendMessage)
+        guard case .postMessage(_, _, let token1, _, _)? = send1.effects.first else {
+            return XCTFail("Expected postMessage effect for s-1")
+        }
+
+        state = reducer.reduce(
+            state: send1.state,
+            intent: .open(sessionId: "s-2", projectName: "Beta", cachedSession: nil)
+        ).state
+        XCTAssertEqual(state.draftsBySessionId["s-1"]?.text, "세션 1 전송")
+        XCTAssertEqual(state.draftsBySessionId["s-1"]?.attachments, [att1])
+
+        state = reducer.reduce(
+            state: state,
+            intent: .messageSent(sessionId: "s-1", sentText: "세션 1 전송", sendToken: token1)
+        ).state
+        XCTAssertNil(state.draftsBySessionId["s-1"])
+        XCTAssertTrue(state.pendingSubmissionsBySessionId.isEmpty)
+
+        state = reducer.reduce(
+            state: state,
+            intent: .open(sessionId: "s-1", projectName: "Alpha", cachedSession: nil)
+        ).state
+        XCTAssertEqual(state.composerText, "")
+        XCTAssertTrue(state.attachments.isEmpty)
+
+        state = reducer.reduce(state: state, intent: .updateComposer("첫 요청")).state
+        state = reducer.reduce(state: state, intent: .updateAttachments([att1])).state
+        let send2 = reducer.reduce(state: state, intent: .sendMessage)
+        guard case .postMessage(_, _, let token2, _, _)? = send2.effects.first else {
+            return XCTFail("Expected second postMessage effect for s-1")
+        }
+        state = reducer.reduce(state: send2.state, intent: .updateComposer("후속 메모")).state
+        state = reducer.reduce(state: state, intent: .updateAttachments([att1, att2])).state
+        state = reducer.reduce(
+            state: state,
+            intent: .open(sessionId: "s-2", projectName: "Beta", cachedSession: nil)
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .messageSent(sessionId: "s-1", sentText: "첫 요청", sendToken: token2)
+        ).state
+        XCTAssertEqual(state.draftsBySessionId["s-1"]?.text, "후속 메모")
+        XCTAssertEqual(state.draftsBySessionId["s-1"]?.attachments, [att2])
+
+        state = reducer.reduce(
+            state: state,
+            intent: .open(sessionId: "s-1", projectName: "Alpha", cachedSession: nil)
+        ).state
+        XCTAssertEqual(state.composerText, "후속 메모")
+        XCTAssertEqual(state.attachments, [att2])
+
+        let send3 = reducer.reduce(state: state, intent: .sendMessage)
+        guard case .postMessage(_, _, let token3, _, _)? = send3.effects.first else {
+            return XCTFail("Expected third postMessage effect for s-1")
+        }
+        state = reducer.reduce(
+            state: send3.state,
+            intent: .open(sessionId: "s-2", projectName: "Beta", cachedSession: nil)
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .sendFailed(sessionId: "s-1", message: "전송 실패", sendToken: token3)
+        ).state
+        XCTAssertEqual(state.draftsBySessionId["s-1"]?.text, "후속 메모")
+        XCTAssertEqual(state.draftsBySessionId["s-1"]?.attachments, [att2])
+        XCTAssertTrue(state.pendingSubmissionsBySessionId.isEmpty)
+    }
+
+    func testBotSwitchMidSendReconcilesCachedDraftWithoutMountedViewAndPreservesNewerEdits() {
+        let reducer = BotsReducer()
+        let att1 = sampleAttachment(id: "bot-att-1", name: "trace.log")
+        let att2 = sampleAttachment(id: "bot-att-2", name: "extra.log")
+
+        var state = BotsState()
+        state = reducer.reduce(
+            state: state,
+            intent: .updateBotDraft(
+                botId: "bot-1",
+                draft: ComposerDraftSnapshot(text: "봇 1 전송", attachments: [att1])
+            )
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .sendPrompt(botId: "bot-1", prompt: "봇 1 전송", attachments: [att1])
+        ).state
+        XCTAssertNotNil(state.pendingSubmissionsByBotId["bot-1"])
+
+        state = reducer.reduce(
+            state: state,
+            intent: .promptAccepted(
+                botId: "bot-1",
+                result: BotChatSendResult(conversationId: "conv-1", linkedRunId: "run-1")
+            )
+        ).state
+        XCTAssertNil(state.draftsByBotId["bot-1"])
+        XCTAssertNil(state.pendingSubmissionsByBotId["bot-1"])
+
+        state = reducer.reduce(
+            state: state,
+            intent: .updateBotDraft(
+                botId: "bot-1",
+                draft: ComposerDraftSnapshot(text: "첫 지시", attachments: [att1])
+            )
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .sendPrompt(botId: "bot-1", prompt: "첫 지시", attachments: [att1])
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .updateBotDraft(
+                botId: "bot-1",
+                draft: ComposerDraftSnapshot(text: "후속 지시", attachments: [att1, att2])
+            )
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .promptQueued(botId: "bot-1", runId: "run-2")
+        ).state
+        XCTAssertEqual(state.draftsByBotId["bot-1"]?.text, "후속 지시")
+        XCTAssertEqual(state.draftsByBotId["bot-1"]?.attachments, [att2])
+        XCTAssertNil(state.pendingSubmissionsByBotId["bot-1"])
+
+        state = reducer.reduce(
+            state: state,
+            intent: .sendPrompt(botId: "bot-1", prompt: "후속 지시", attachments: [att2])
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .promptFailed(botId: "bot-1", message: "실패")
+        ).state
+        XCTAssertEqual(state.draftsByBotId["bot-1"]?.text, "후속 지시")
+        XCTAssertEqual(state.draftsByBotId["bot-1"]?.attachments, [att2])
+        XCTAssertNil(state.pendingSubmissionsByBotId["bot-1"])
+    }
+
+    func testA2UiRejectedCatalogComponentsEnforceSixComponentParityFailClosed() {
+        let expected: Set<String> = ["Tabs", "Modal", "Map", "Favicon", "LinkCard", "Citation"]
+        XCTAssertEqual(A2UiSpec.rejectedCatalogComponents, expected)
+        for name in expected.sorted() {
+            let surface = A2UiSurface(
+                surfaceId: "reject-\(name.lowercased())",
+                root: "root",
+                components: [
+                    A2UiComponentNode(id: "root", component: name, child: "body"),
+                    A2UiComponentNode(id: "body", component: "Text", props: ["text": .string("차단됨 \(name)")])
+                ]
+            )
+            let result = A2UiSurfaceValidator.validate(surface, agentName: "Home")
+            if case .rejected(let code, _, let fallback) = result {
+                XCTAssertEqual(code, "rejected_catalog_component")
+                XCTAssertEqual(fallback, "차단됨 \(name)")
+            } else {
+                XCTFail("Expected \(name) to fail closed")
+            }
+        }
     }
 
     @MainActor

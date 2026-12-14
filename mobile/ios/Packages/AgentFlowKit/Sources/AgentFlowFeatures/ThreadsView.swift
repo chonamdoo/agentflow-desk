@@ -413,6 +413,7 @@ public struct BotLiveRunView: View {
     private let sentCount: Int
     private let initialDraft: String?
     private let onConsumeInitialDraft: (() -> Void)?
+    private let storedDraft: ComposerDraftSnapshot
     private let onUpdateDraft: ((ComposerDraftSnapshot) -> Void)?
     private let onSendPrompt: (String, ComposerModel?, [ChatAttachmentDraft], Bool?) -> Void
     private let onSubmitForm: (String, [String: String]) -> Void
@@ -420,6 +421,7 @@ public struct BotLiveRunView: View {
     private let onOpenApprovals: () -> Void
     @State private var viewModel = BotLiveStreamViewModel()
     @State private var draft = ""
+    @State private var syncedDraftBotId: String
     @State private var deepDrill: Bool
     @State private var attachments: [ChatAttachmentDraft] = []
     @State private var attachmentError: String?
@@ -594,7 +596,9 @@ public struct BotLiveRunView: View {
         self.sentCount = sentCount
         self.initialDraft = initialDraft
         self.onConsumeInitialDraft = onConsumeInitialDraft
+        self.storedDraft = storedDraft
         self.onUpdateDraft = onUpdateDraft
+        self._syncedDraftBotId = State(initialValue: botId)
         self._draft = State(initialValue: storedDraft.text.isEmpty ? Self.resolvedInitialDraft(initialDraft) : storedDraft.text)
         self._attachments = State(initialValue: storedDraft.attachments)
         self.onSendPrompt = onSendPrompt
@@ -1008,11 +1012,22 @@ public struct BotLiveRunView: View {
                 )
             }
         }
+        .onChange(of: botId) { _, nextBotId in
+            syncedDraftBotId = nextBotId
+            draft = storedDraft.text.isEmpty ? Self.resolvedInitialDraft(initialDraft) : storedDraft.text
+            attachments = storedDraft.attachments
+        }
         .onChange(of: draft) { _, updated in
-            onUpdateDraft?(ComposerDraftSnapshot(text: updated, attachments: attachments))
+            guard syncedDraftBotId == botId else { return }
+            let nextSnapshot = ComposerDraftSnapshot(text: updated, attachments: attachments)
+            guard nextSnapshot != storedDraft else { return }
+            onUpdateDraft?(nextSnapshot)
         }
         .onChange(of: attachments) { _, updated in
-            onUpdateDraft?(ComposerDraftSnapshot(text: draft, attachments: updated))
+            guard syncedDraftBotId == botId else { return }
+            let nextSnapshot = ComposerDraftSnapshot(text: draft, attachments: updated)
+            guard nextSnapshot != storedDraft else { return }
+            onUpdateDraft?(nextSnapshot)
         }
         .onChange(of: sentCount) { _, _ in
             if draft.trimmingCharacters(in: .whitespacesAndNewlines) == lastSubmittedPrompt { draft = "" }

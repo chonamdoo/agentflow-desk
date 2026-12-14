@@ -216,12 +216,14 @@ public struct RootView: View {
         .onChange(of: stores.connection.state.activeProfile?.id) { _, nextProfileId in
             stores.projects.send(.loaded([]))
             if nextProfileId != nil { stores.projects.send(.load) }
-            stores.orchestrator.send(.resetForConnectionChange)
-            stores.healthStudio.send(.resetForConnectionChange)
-            stores.accountFailover.send(.resetForConnectionChange)
+            stores.syncConnectionBoundary()
             if nextProfileId != nil {
                 stores.orchestrator.send(.load)
+                stores.bots.send(.load)
             }
+        }
+        .onChange(of: stores.connection.state.requiresRepair) { _, _ in
+            stores.syncConnectionBoundary()
         }
         .task(id: stores.connection.state.activeProfile?.id) {
             guard stores.connection.state.activeProfile != nil else { return }
@@ -451,7 +453,7 @@ public struct RootView: View {
                     router.selectedTab = .confirmations
                 }
             )
-            .id(botId)
+            .id("\(stores.connection.state.activeProfile?.id ?? "")-\(botId)")
         case .roomDetail(let roomId, let roomName):
             RoomDetailView(
                 roomId: roomId,
