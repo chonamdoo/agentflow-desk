@@ -4131,3 +4131,300 @@ fn corroborated_by_ignores_session_and_same_model_family_variants() {
         vec![vec![1], vec![1], vec![1]]
     );
 }
+
+#[test]
+fn configurable_max_rounds_one_and_two_transition_to_needs_human_at_cap() {
+    use af_review_gate::conform::{
+        ConformGuards, TraceEntry, check_trace_conformance_with_policy_rounds,
+    };
+    use af_review_gate::rounds::{fold_rounds_with_max_rounds, next_review_round_within};
+
+    assert_eq!(next_review_round_within(0, 1), Some(1));
+    assert_eq!(next_review_round_within(1, 1), None);
+    assert_eq!(next_review_round_within(1, 2), Some(2));
+    assert_eq!(next_review_round_within(2, 2), None);
+
+    let r1_cap = fold_rounds_with_max_rounds(
+        &[
+            GateEvent::ManifestBuilt {
+                head_sha: "h1".to_string(),
+                round: 1,
+                reviewable_paths: vec!["src/a.rs".to_string()],
+                hunks_by_path: BTreeMap::new(),
+                auto_rereview: false,
+            },
+            GateEvent::SubmissionJudged {
+                head_sha: "h1".to_string(),
+                verdict: Verdict::RequestChanges,
+                decision: GateDecision::Accept,
+                coverage_terminal: CoverageTerminal::Complete,
+                findings: vec![],
+                resolved_finding_ids: vec![],
+            },
+        ],
+        1,
+    )
+    .expect("round 1 cap");
+    assert_eq!(r1_cap.stage, RoundStage::NeedsHuman);
+    assert_eq!(r1_cap.terminal, Some(RoundTerminal::NeedsHuman));
+    assert!(r1_cap.cap_reached_needs_human);
+    assert!(r1_cap.check_invariants().is_empty());
+
+    let r2_events = vec![
+        GateEvent::ManifestBuilt {
+            head_sha: "h1".to_string(),
+            round: 1,
+            reviewable_paths: vec!["src/a.rs".to_string()],
+            hunks_by_path: BTreeMap::new(),
+            auto_rereview: false,
+        },
+        GateEvent::SubmissionJudged {
+            head_sha: "h1".to_string(),
+            verdict: Verdict::RequestChanges,
+            decision: GateDecision::Accept,
+            coverage_terminal: CoverageTerminal::Complete,
+            findings: vec![],
+            resolved_finding_ids: vec![],
+        },
+        GateEvent::HeadUpdated {
+            new_head_sha: "h2".to_string(),
+            touched_paths: vec!["src/a.rs".to_string()],
+        },
+        GateEvent::ManifestBuilt {
+            head_sha: "h2".to_string(),
+            round: 2,
+            reviewable_paths: vec!["src/a.rs".to_string()],
+            hunks_by_path: BTreeMap::new(),
+            auto_rereview: true,
+        },
+        GateEvent::SubmissionJudged {
+            head_sha: "h2".to_string(),
+            verdict: Verdict::RequestChanges,
+            decision: GateDecision::Accept,
+            coverage_terminal: CoverageTerminal::Complete,
+            findings: vec![],
+            resolved_finding_ids: vec![],
+        },
+    ];
+    let r2_cap = fold_rounds_with_max_rounds(&r2_events, 2).expect("round 2 cap");
+    assert_eq!(r2_cap.stage, RoundStage::NeedsHuman);
+    assert_eq!(r2_cap.opened_rounds, 2);
+    assert!(r2_cap.cap_reached_needs_human);
+    assert!(r2_cap.check_invariants().is_empty());
+
+    let jsonl = r2_events
+        .iter()
+        .map(|ev| serde_json::to_string(&TraceEntry::Round(ev.clone())).expect("encode"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let conform = check_trace_conformance_with_policy_rounds(
+        &jsonl,
+        None,
+        None,
+        &ConformGuards::default(),
+        2,
+    );
+    assert!(conform.valid, "violations: {:?}", conform.violations);
+    assert_eq!(
+        conform.final_round_state.as_ref().map(|s| s.stage),
+        Some(RoundStage::NeedsHuman)
+    );
+}
+
+#[test]
+fn invalid_max_rounds_and_round_over_configured_cap_fail_closed() {
+    assert!(RoundState::with_max_rounds(0).is_err());
+    assert!(RoundState::with_max_rounds(4).is_err());
+
+    let tampered = RoundState {
+        max_rounds: 4,
+        ..RoundState::default()
+    };
+    assert!(!tampered.check_invariants().is_empty());
+    assert!(matches!(
+        apply_round_event(
+            &tampered,
+            &GateEvent::HeadUpdated {
+                new_head_sha: "h1".to_string(),
+                touched_paths: vec![],
+            }
+        ),
+        Err(RoundFoldError::InvariantViolation(_))
+    ));
+
+    let diff = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,2 @@\n fn a() {}\n+fn b() {}\n";
+    let manifest = build_manifest(&ManifestBuildInput {
+        base_sha: "base",
+        head_sha: "h2",
+        range_base_sha: "base",
+        round: 2,
+        diff_text: diff,
+        expected_paths: None,
+        diff_truncated: false,
+        policy: &GatePolicy::default(),
+        policy_sha256: None,
+    });
+    let submission = ReviewSubmission {
+        reviewer: ReviewerRef {
+            provider: "claude".to_string(),
+            model: "claude-opus-5-5".to_string(),
+            session: "sess-1".to_string(),
+        },
+        head_sha: "h2".to_string(),
+        round: 2,
+        verdict: Verdict::Approve,
+        coverage: vec![CoverageClaim {
+            path: "src/a.rs".to_string(),
+            state: ClaimState::Reviewed,
+        }],
+        findings: vec![],
+        responses: vec![],
+        escalate: None,
+        requested_at: None,
+        submitted_at: None,
+        raw_sha256: String::new(),
+    };
+    let round_state = RoundState::with_max_rounds(1).expect("max rounds 1");
+    let report = judge(&manifest, &submission, &round_state, &GateGuards::default());
+    assert_eq!(report.decision, GateDecision::NeedsHuman);
+    assert!(report.reasons.contains(&GateReason::RoundCapExceeded {
+        round: 2,
+        max_rounds: 1,
+    }));
+}
+
+#[test]
+fn cli_conform_and_judge_enforce_configured_max_rounds_one() {
+    use af_review_gate::conform::{ConformReport, TraceEntry};
+
+    let work = TempRepo::new("r2-cli-max-rounds-1");
+    let bin = env!("CARGO_BIN_EXE_af-review-gate");
+
+    let one_round_trace = [
+        TraceEntry::Round(GateEvent::ManifestBuilt {
+            head_sha: "h1".to_string(),
+            round: 1,
+            reviewable_paths: vec!["src/a.rs".to_string()],
+            hunks_by_path: BTreeMap::new(),
+            auto_rereview: false,
+        }),
+        TraceEntry::Round(GateEvent::SubmissionJudged {
+            head_sha: "h1".to_string(),
+            verdict: Verdict::RequestChanges,
+            decision: GateDecision::Accept,
+            coverage_terminal: CoverageTerminal::Complete,
+            findings: vec![],
+            resolved_finding_ids: vec![],
+        }),
+    ];
+    let one_round_jsonl = one_round_trace
+        .iter()
+        .map(|ev| serde_json::to_string(ev).expect("encode"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let one_round_path = work.path.join("trace_r1.jsonl");
+    fs::write(&one_round_path, &one_round_jsonl).expect("write r1 trace");
+
+    let conform_r1 = Command::new(bin)
+        .args([
+            "conform",
+            "--trace",
+            one_round_path.to_str().expect("trace path"),
+            "--max-rounds",
+            "1",
+        ])
+        .output()
+        .expect("run conform r1");
+    assert_eq!(conform_r1.status.code(), Some(0));
+    let report_r1: ConformReport =
+        serde_json::from_slice(&conform_r1.stdout).expect("parse r1 conform");
+    assert!(report_r1.valid);
+    assert_eq!(
+        report_r1.final_round_state.as_ref().map(|s| s.stage),
+        Some(RoundStage::NeedsHuman)
+    );
+
+    let two_round_trace = [
+        one_round_trace[0].clone(),
+        one_round_trace[1].clone(),
+        TraceEntry::Round(GateEvent::HeadUpdated {
+            new_head_sha: "h2".to_string(),
+            touched_paths: vec!["src/a.rs".to_string()],
+        }),
+        TraceEntry::Round(GateEvent::ManifestBuilt {
+            head_sha: "h2".to_string(),
+            round: 2,
+            reviewable_paths: vec!["src/a.rs".to_string()],
+            hunks_by_path: BTreeMap::new(),
+            auto_rereview: true,
+        }),
+    ];
+    let two_round_jsonl = two_round_trace
+        .iter()
+        .map(|ev| serde_json::to_string(ev).expect("encode"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let two_round_path = work.path.join("trace_r2.jsonl");
+    fs::write(&two_round_path, &two_round_jsonl).expect("write r2 trace");
+
+    let conform_r2_rejected = Command::new(bin)
+        .args([
+            "conform",
+            "--trace",
+            two_round_path.to_str().expect("trace path"),
+            "--max-rounds",
+            "1",
+        ])
+        .output()
+        .expect("run conform r2 with cap 1");
+    assert_eq!(conform_r2_rejected.status.code(), Some(1));
+    let report_r2: ConformReport =
+        serde_json::from_slice(&conform_r2_rejected.stdout).expect("parse r2 conform");
+    assert!(!report_r2.valid);
+
+    let manifest_r2 = build_sample_manifest(sample_two_file_diff(), "h2", 2);
+    let manifest_r2_path = work.path.join("manifest_r2.json");
+    fs::write(
+        &manifest_r2_path,
+        serde_json::to_string_pretty(&manifest_r2).expect("serialize manifest"),
+    )
+    .expect("write manifest");
+    let sub_r2 = reviewed_submission("h2", 2, &["src/a.rs", "src/b.rs"]);
+    let sub_r2_path = work.path.join("sub_r2.json");
+    fs::write(
+        &sub_r2_path,
+        serde_json::to_string_pretty(&sub_r2).expect("serialize sub"),
+    )
+    .expect("write sub");
+    let default_cap_r2_state = RoundState {
+        stage: RoundStage::Reviewing,
+        current_head_sha: Some("h2".to_string()),
+        manifest_head_sha: Some("h2".to_string()),
+        round: 2,
+        opened_rounds: 2,
+        max_rounds: 3,
+        ..RoundState::default()
+    };
+    let rs_path = work.path.join("rs_cap3.json");
+    fs::write(
+        &rs_path,
+        serde_json::to_string_pretty(&default_cap_r2_state).expect("serialize rs"),
+    )
+    .expect("write rs");
+
+    let judge_mismatch = Command::new(bin)
+        .args([
+            "judge",
+            "--manifest",
+            manifest_r2_path.to_str().expect("manifest"),
+            "--submission",
+            sub_r2_path.to_str().expect("sub"),
+            "--round-state",
+            rs_path.to_str().expect("rs"),
+            "--max-rounds",
+            "1",
+        ])
+        .output()
+        .expect("run judge cap mismatch");
+    assert_eq!(judge_mismatch.status.code(), Some(2));
+}

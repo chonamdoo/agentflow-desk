@@ -163,13 +163,13 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
         workKey={draft.workKey}
         onWorkKey={(key) => setWorkKey(projectId, key)}
       />
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-[var(--s4u)] py-[var(--s6u)] scroll-pb-[var(--s6u)] scroll-thin sm:px-[var(--s6u)]">
-        <div className="mx-auto mt-auto flex w-full max-w-[860px] flex-col items-center py-[var(--s4u)] text-center">
-          <div className="card mb-4 flex size-12 items-center justify-center text-[var(--fg3)]">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-[var(--s4u)] pt-[var(--s3u)] pb-[var(--s7u)] scroll-pb-[var(--s8u)] scroll-thin sm:px-[var(--s6u)] sm:py-[var(--s6u)] sm:scroll-pb-[var(--s6u)]">
+        <div className="mx-auto mt-auto flex w-full max-w-[860px] flex-col items-center py-[var(--s2u)] text-center sm:py-[var(--s4u)]">
+          <div className="card mb-[var(--s4u)] hidden size-12 items-center justify-center text-[var(--fg3)] sm:flex">
             <MessageSquareDashed className="size-5" />
           </div>
           <h2 className="t-display text-[var(--fg)]">{t("newSession.title")}</h2>
-          <p className="t-body ink2 mt-2.5 max-w-[52ch]">
+          <p className="t-body ink2 mt-[var(--s1u)] max-w-[52ch] sm:mt-2.5">
             {project.isGitRepo === false
               ? t("newSession.descRepoRoot")
               : resolved.workspace === "repo_root"
@@ -178,7 +178,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
           </p>
           <div
             data-testid="new-session-preflight"
-            className="mt-5 flex flex-wrap items-center justify-center gap-2"
+            className="mt-[var(--s2u)] flex flex-wrap items-center justify-center gap-[var(--s2u)] sm:mt-[var(--s5u)]"
           >
             <span className="chip t-3xs font-mono" data-preflight="location">
               {resolved.workspace === "repo_root"

@@ -64,7 +64,11 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
             "nodeId": "node-mac-1",
             "sessionId": "sess-mac-1",
             "label": "Mac QA Node",
-            "platforms": ["android", "ios"]
+            "platforms": ["android", "ios"],
+            "simulators": [
+                { "platform": "android", "udidOrAvd": "mac1-android" },
+                { "platform": "ios", "udidOrAvd": "mac1-ios" }
+            ]
         }))
         .expect("register node");
     assert_eq!(reg["online"], true);
@@ -117,7 +121,10 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
             "nodeId": "node-mac-2",
             "sessionId": "sess-mac-2",
             "label": "Second Node",
-            "platforms": ["android"]
+            "platforms": ["android"],
+            "simulators": [
+                { "platform": "android", "udidOrAvd": "mac2-android" }
+            ]
         }))
         .expect("register second node");
     assert_eq!(other_reg["online"], true);
@@ -183,42 +190,146 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
     assert!(third_claim["job"].is_null());
 
     let valid_sha = "a".repeat(64);
-    let late_report = db
-        .report_qa_attempt_with_evidence(
-            Some("req-lease-1"),
-            Some("android"),
-            Some(1),
-            &json!({
-                "leaseId": lease2,
-                "nodeId": "node-mac-2",
-                "verdict": "PASS",
-                "builtCommitSha": "abcdef1234",
-                "checkoutSha": "abcdef1234",
-                "artifactSha256": valid_sha,
-                "installedSha256": valid_sha,
-                "appQaRunId": "dq-req-lease-1-android-1",
-                "requiredTestIds": ["smoke-1"],
-                "tests": [{ "id": "smoke-1", "status": "PASS" }]
-            }),
-        )
-        .expect("late report");
-    assert_eq!(late_report["state"], "reported");
-    assert_eq!(late_report["verdict"], "PASS");
-    assert_eq!(late_report["bindingChain"]["matched"], true);
-
-    let conflict = db.report_qa_attempt_with_evidence(
+    let late_report = db.report_qa_attempt_with_evidence(
         Some("req-lease-1"),
         Some("android"),
         Some(1),
         &json!({
             "leaseId": lease2,
             "nodeId": "node-mac-2",
-            "verdict": "FAIL",
+            "deviceId": "mac2-android",
+            "verdict": "PASS",
             "builtCommitSha": "abcdef1234",
+            "checkoutSha": "abcdef1234",
             "artifactSha256": valid_sha,
             "installedSha256": valid_sha,
-            "requiredTestIds": ["smoke-1"],
-            "tests": [{ "id": "smoke-1", "status": "FAIL" }]
+            "appQaRunId": "dq-req-lease-1-android-1",
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                { "id": "smoke.launch", "status": "PASS", "deviceId": "mac2-android" },
+                { "id": "smoke.sync", "status": "PASS", "deviceId": "mac2-android" }
+            ]
+        }),
+    );
+    assert!(matches!(
+        late_report,
+        Err(DbError::Conflict {
+            code: "stale_lease",
+            ..
+        })
+    ));
+
+    let recovery = json!({
+        "leaseId": lease2,
+        "nodeId": "node-mac-2",
+        "verdict": "BLOCKED",
+        "code": "interrupted",
+        "reasonCode": "interrupted",
+        "failedStep": "recovered_interrupted_attempt"
+    });
+    let recover = |body: &serde_json::Value| {
+        db.report_qa_attempt_with_evidence(Some("req-lease-1"), Some("android"), Some(1), body)
+    };
+    for (key, value) in [
+        ("leaseId", "different-lease"),
+        ("nodeId", "node-mac-1"),
+        ("afRun", "other-run"),
+        ("deviceId", "other-device"),
+        ("verdict", "PASS"),
+    ] {
+        let mut invalid = recovery.clone();
+        invalid[key] = json!(value);
+        assert!(recover(&invalid).is_err(), "{key}");
+    }
+    let recovered = recover(&recovery).expect("same lease interrupted after expiry");
+    assert_eq!(recovered["state"], "reported");
+    assert_eq!(recovered["verdict"], "BLOCKED");
+    assert_eq!(recovered["reasonCode"], "interrupted");
+    assert_eq!(recover(&recovery).expect("replay recovery"), recovered);
+
+    let rerun_att = db.rerun_qa_job("req-lease-1", "android").expect("rerun 2");
+    assert_eq!(rerun_att["attempt"], 2);
+    let claimed_2 = db
+        .claim_qa_job(&json!({ "nodeId": "node-mac-2", "leaseTtlMs": 5000 }))
+        .expect("claim 2");
+    let lease3 = claimed_2["job"]["leaseId"]
+        .as_str()
+        .expect("lease3")
+        .to_string();
+    db.start_qa_job_lease(
+        Some("req-lease-1"),
+        Some("android"),
+        Some(2),
+        &json!({
+            "leaseId": lease3,
+            "nodeId": "node-mac-2",
+            "deviceId": "mac2-android",
+            "leaseTtlMs": 5000
+        }),
+    )
+    .expect("start 2");
+
+    let report_body = json!({
+        "leaseId": lease3,
+        "nodeId": "node-mac-2",
+        "deviceId": "mac2-android",
+        "devices": [{ "id": "mac2-android", "platform": "android" }],
+        "verdict": "PASS",
+        "builtCommitSha": "abcdef1234",
+        "checkoutSha": "abcdef1234",
+        "artifactSha256": valid_sha,
+        "installedSha256": valid_sha,
+        "appQaRunId": "dq-req-lease-1-android-2",
+        "requiredTestIds": ["smoke.launch", "smoke.sync"],
+        "tests": [
+            { "id": "smoke.launch", "status": "PASS", "deviceId": "mac2-android" },
+            { "id": "smoke.sync", "status": "PASS", "deviceId": "mac2-android" }
+        ]
+    });
+    let submit = |body: &serde_json::Value| {
+        db.report_qa_attempt_with_evidence(Some("req-lease-1"), Some("android"), Some(2), body)
+    };
+    let valid_report = submit(&report_body).expect("valid report");
+    assert_eq!(valid_report["state"], "reported");
+    assert_eq!(valid_report["verdict"], "PASS");
+    assert_eq!(valid_report["bindingChain"]["matched"], true);
+
+    db.heartbeat_qa_node(&json!({
+        "nodeId": "node-mac-2",
+        "simulators": [{ "platform": "android", "udidOrAvd": "replacement-android" }]
+    }))
+    .expect("rotate devices after result was committed");
+    let replay = submit(&report_body).expect("same result after device rotation");
+    assert_eq!(replay, valid_report);
+    let mut wrong_owner = report_body.clone();
+    wrong_owner["nodeId"] = json!("node-mac-1");
+    assert!(matches!(
+        submit(&wrong_owner),
+        Err(DbError::Forbidden {
+            code: "lease_owner_mismatch",
+            ..
+        })
+    ));
+
+    let conflict = db.report_qa_attempt_with_evidence(
+        Some("req-lease-1"),
+        Some("android"),
+        Some(2),
+        &json!({
+            "leaseId": lease3,
+            "nodeId": "node-mac-2",
+            "deviceId": "mac2-android",
+            "verdict": "FAIL",
+            "builtCommitSha": "abcdef1234",
+            "checkoutSha": "abcdef1234",
+            "artifactSha256": valid_sha,
+            "installedSha256": valid_sha,
+            "appQaRunId": "dq-req-lease-1-android-2",
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                { "id": "smoke.launch", "status": "FAIL", "deviceId": "mac2-android" },
+                { "id": "smoke.sync", "status": "PASS", "deviceId": "mac2-android" }
+            ]
         }),
     );
     assert!(matches!(
@@ -237,7 +348,11 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
         "nodeId": "node-bind-1",
         "sessionId": "sess-bind-1",
         "platforms": ["android", "ios"],
-        "projectIds": ["proj-bind"]
+        "projectIds": ["proj-bind"],
+        "simulators": [
+            { "platform": "android", "udidOrAvd": "bind-android" },
+            { "platform": "ios", "udidOrAvd": "bind-ios" }
+        ]
     }))
     .expect("register node");
     db.create_qa_request(&json!({
@@ -364,8 +479,10 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
             &json!({
                 "leaseId": lid4,
                 "nodeId": "node-bind-1",
+                "deviceId": "bind-android",
                 "verdict": "PASS",
                 "builtCommitSha": "1234abcd",
+                "checkoutSha": "1234abcd",
                 "artifactSha256": sha_a,
                 "installedSha256": sha_a,
                 "appQaRunId": "dq-req-bind-android-4",
@@ -797,6 +914,515 @@ fn omitted_lease_id_is_rejected_for_actively_leased_attempts_across_all_endpoint
         unleased_ios_report,
         Err(DbError::Conflict {
             code: "lease_required",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn commit_time_revalidation_rejects_foreign_device_null_platform_missing_device_and_expired_lease()
+{
+    let db = open_mem();
+    let sha = "a".repeat(64);
+    db.register_qa_node(&json!({
+        "nodeId": "node-rd799",
+        "sessionId": "sess-rd799",
+        "platforms": ["android"],
+        "projectIds": ["proj-rd799"],
+        "simulators": [
+            { "platform": "android", "udidOrAvd": "device-a", "name": "Device A" }
+        ]
+    }))
+    .expect("register");
+    db.create_qa_request(&json!({
+        "requestId": "req-rd799",
+        "projectId": "proj-rd799",
+        "afRun": "run-rd799",
+        "commitSha": "abcdef1234",
+        "suiteId": "smoke",
+        "suiteVersion": "1",
+        "requiredPlatforms": ["android"]
+    }))
+    .expect("create");
+    db.approve_qa_request("req-rd799", "owner", None)
+        .expect("approve");
+
+    let claimed = db
+        .claim_qa_job(&json!({
+            "nodeId": "node-rd799",
+            "platforms": ["android"],
+            "leaseTtlMs": 30_000
+        }))
+        .expect("claim");
+    let lease_1 = claimed["job"]["leaseId"]
+        .as_str()
+        .expect("leaseId")
+        .to_string();
+    db.start_qa_job_lease(
+        Some("req-rd799"),
+        Some("android"),
+        Some(1),
+        &json!({ "leaseId": lease_1, "nodeId": "node-rd799", "deviceId": "device-a", "leaseTtlMs": 30_000 }),
+    )
+    .expect("start");
+
+    let base_report = |extra: serde_json::Value| {
+        let mut body = json!({
+            "leaseId": lease_1,
+            "nodeId": "node-rd799",
+            "afRun": "run-rd799",
+            "verdict": "PASS",
+            "builtCommitSha": "abcdef1234",
+            "checkoutSha": "abcdef1234",
+            "artifactSha256": sha,
+            "installedSha256": sha,
+            "appQaRunId": "dq-req-rd799-android-1",
+            "deviceId": "device-a",
+            "requiredTestIds": ["smoke.launch"],
+            "tests": [{ "id": "smoke.launch", "status": "PASS", "deviceId": "device-a" }]
+        });
+        if let (Some(dst), Some(src)) = (body.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        body
+    };
+
+    let counterexamples = [
+        (
+            "foreign_top_device",
+            base_report(json!({ "deviceId": "device-b" })),
+        ),
+        (
+            "mixed_devices_foreign_null_platform",
+            base_report(json!({
+                "devices": [
+                    { "id": "device-a", "platform": "android" },
+                    { "id": "device-b", "platform": null }
+                ]
+            })),
+        ),
+        (
+            "devices_same_id_null_platform",
+            base_report(json!({
+                "devices": [{ "id": "device-a", "platform": null }]
+            })),
+        ),
+        (
+            "devices_missing_id_entry",
+            base_report(json!({
+                "devices": [
+                    { "id": "device-a", "platform": "android" },
+                    { "platform": "android" }
+                ]
+            })),
+        ),
+        (
+            "devices_missing_platform_with_foreign",
+            base_report(json!({
+                "devices": [{ "id": "device-b" }]
+            })),
+        ),
+        (
+            "devices_other_platform_mixed",
+            base_report(json!({
+                "devices": [
+                    { "id": "device-a", "platform": "android" },
+                    { "id": "device-b", "platform": "ios" }
+                ]
+            })),
+        ),
+        (
+            "devices_null_entry",
+            base_report(json!({
+                "devices": [{ "id": "device-a", "platform": "android" }, null]
+            })),
+        ),
+        ("devices_empty_array", base_report(json!({ "devices": [] }))),
+        (
+            "tests_foreign_device",
+            base_report(json!({
+                "tests": [{ "id": "smoke.launch", "status": "PASS", "deviceId": "device-b" }]
+            })),
+        ),
+        (
+            "tests_null_device",
+            base_report(json!({
+                "tests": [{ "id": "smoke.launch", "status": "PASS", "deviceId": null }]
+            })),
+        ),
+        ("wrong_af_run", base_report(json!({ "afRun": "run-other" }))),
+    ];
+
+    for (label, payload) in counterexamples {
+        let res = db.report_qa_attempt_with_evidence(
+            Some("req-rd799"),
+            Some("android"),
+            Some(1),
+            &payload,
+        );
+        assert!(
+            matches!(
+                res,
+                Err(DbError::Conflict {
+                    code: "report_target_mismatch",
+                    ..
+                })
+            ),
+            "{label} must fail 409 report_target_mismatch, got {res:?}"
+        );
+    }
+
+    let valid_pass = db
+        .report_qa_attempt_with_evidence(
+            Some("req-rd799"),
+            Some("android"),
+            Some(1),
+            &base_report(json!({
+                "devices": [{ "id": "device-a", "platform": "android" }]
+            })),
+        )
+        .expect("matching device-a control must pass");
+    assert_eq!(valid_pass["state"], "reported");
+    assert_eq!(valid_pass["verdict"], "PASS");
+    assert_eq!(valid_pass["bindingChain"]["matched"], true);
+
+    let rerun = db.rerun_qa_job("req-rd799", "android").expect("rerun 2");
+    assert_eq!(rerun["attempt"], 2);
+    let claimed_2 = db
+        .claim_qa_job(&json!({
+            "nodeId": "node-rd799",
+            "platforms": ["android"],
+            "leaseTtlMs": 15
+        }))
+        .expect("claim 2");
+    let lease_2 = claimed_2["job"]["leaseId"]
+        .as_str()
+        .expect("lease2")
+        .to_string();
+    db.start_qa_job_lease(
+        Some("req-rd799"),
+        Some("android"),
+        Some(2),
+        &json!({ "leaseId": lease_2, "nodeId": "node-rd799", "deviceId": "device-a", "leaseTtlMs": 15 }),
+    )
+    .expect("start 2");
+
+    std::thread::sleep(std::time::Duration::from_millis(35));
+    let expired_res = db.report_qa_attempt_with_evidence(
+        Some("req-rd799"),
+        Some("android"),
+        Some(2),
+        &json!({
+            "leaseId": lease_2,
+            "nodeId": "node-rd799",
+            "afRun": "run-rd799",
+            "verdict": "PASS",
+            "builtCommitSha": "abcdef1234",
+            "checkoutSha": "abcdef1234",
+            "artifactSha256": sha,
+            "installedSha256": sha,
+            "appQaRunId": "dq-req-rd799-android-2",
+            "deviceId": "device-a",
+            "devices": [{ "id": "device-a", "platform": "android" }],
+            "requiredTestIds": ["smoke.launch"],
+            "tests": [{ "id": "smoke.launch", "status": "PASS", "deviceId": "device-a" }]
+        }),
+    );
+    assert!(
+        matches!(
+            expired_res,
+            Err(DbError::Conflict {
+                code: "stale_lease",
+                ..
+            })
+        ),
+        "expired lease report must fail 409 stale_lease, got {expired_res:?}"
+    );
+    let req_after = db.get_qa_request("req-rd799").expect("get after expiry");
+    let att2 = req_after["attempts"]
+        .as_array()
+        .expect("attempts")
+        .iter()
+        .find(|a| a["attempt"] == 2)
+        .expect("attempt 2");
+    assert_eq!(att2["state"], "unknown");
+    assert_eq!(att2["verdict"], "unknown");
+    assert_eq!(att2["code"], "lease_expired");
+}
+
+#[test]
+fn commit_time_revalidation_enforces_exact_expiry_boundary_node_revocation_device_drop_and_multi_device_pinning()
+ {
+    let db = open_mem();
+    let sha = "e".repeat(64);
+    db.register_qa_node(&json!({
+        "nodeId": "node-multi",
+        "sessionId": "sess-multi",
+        "platforms": ["android"],
+        "projectIds": ["proj-multi"],
+        "simulators": [
+            { "platform": "android", "udidOrAvd": "dev-1", "name": "Dev 1" },
+            { "platform": "android", "udidOrAvd": "dev-2", "name": "Dev 2" }
+        ]
+    }))
+    .expect("register multi");
+    db.create_qa_request(&json!({
+        "requestId": "req-multi",
+        "projectId": "proj-multi",
+        "afRun": "run-multi",
+        "commitSha": "1234567890abcdef",
+        "suiteId": "af-mobile-smoke",
+        "suiteVersion": "1",
+        "requiredPlatforms": ["android"]
+    }))
+    .expect("create");
+    db.approve_qa_request("req-multi", "owner", None)
+        .expect("approve");
+
+    let c1 = db
+        .claim_qa_job(
+            &json!({ "nodeId": "node-multi", "platforms": ["android"], "leaseTtlMs": 30_000 }),
+        )
+        .expect("claim 1");
+    assert_eq!(
+        c1["job"]["requiredTestIds"],
+        json!(["smoke.launch", "smoke.sync"])
+    );
+    let l1 = c1["job"]["leaseId"].as_str().expect("l1").to_string();
+
+    let missing_dev_start = db.start_qa_job_lease(
+        Some("req-multi"),
+        Some("android"),
+        Some(1),
+        &json!({ "leaseId": l1, "nodeId": "node-multi", "leaseTtlMs": 30_000 }),
+    );
+    assert!(matches!(
+        missing_dev_start,
+        Err(DbError::Conflict {
+            code: "report_target_mismatch",
+            ..
+        })
+    ));
+
+    db.start_qa_job_lease(
+        Some("req-multi"),
+        Some("android"),
+        Some(1),
+        &json!({ "leaseId": l1, "nodeId": "node-multi", "deviceId": "dev-2", "leaseTtlMs": 30_000 }),
+    )
+    .expect("start on dev-2");
+
+    let wrong_dev_report = db.report_qa_attempt_with_evidence(
+        Some("req-multi"),
+        Some("android"),
+        Some(1),
+        &json!({
+            "leaseId": l1,
+            "nodeId": "node-multi",
+            "afRun": "run-multi",
+            "verdict": "PASS",
+            "deviceId": "dev-1",
+            "builtCommitSha": "1234567890abcdef",
+            "checkoutSha": "1234567890abcdef",
+            "artifactSha256": sha,
+            "installedSha256": sha,
+            "appQaRunId": "dq-req-multi-android-1",
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                { "id": "smoke.launch", "status": "PASS", "deviceId": "dev-1" },
+                { "id": "smoke.sync", "status": "PASS", "deviceId": "dev-1" }
+            ]
+        }),
+    );
+    assert!(matches!(
+        wrong_dev_report,
+        Err(DbError::Conflict {
+            code: "report_target_mismatch",
+            ..
+        })
+    ));
+
+    let deadline_mono: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT lease_expires_mono_ms FROM qa_attempts WHERE request_id = 'req-multi' AND platform = 'android' AND attempt = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(DbError::from)
+        })
+        .expect("deadline");
+
+    let shrunk_catalog = af_desk_db::test_support::report_qa_attempt_with_evidence_at(
+        &db,
+        Some("req-multi"),
+        Some("android"),
+        Some(1),
+        &json!({
+            "leaseId": l1,
+            "nodeId": "node-multi",
+            "afRun": "run-multi",
+            "verdict": "PASS",
+            "deviceId": "dev-2",
+            "devices": [{ "id": "dev-2", "platform": "android" }],
+            "builtCommitSha": "1234567890abcdef",
+            "checkoutSha": "1234567890abcdef",
+            "artifactSha256": sha,
+            "installedSha256": sha,
+            "appQaRunId": "dq-req-multi-android-1",
+            "requiredTestIds": ["smoke.launch"],
+            "tests": [{ "id": "smoke.launch", "status": "PASS", "deviceId": "dev-2" }]
+        }),
+        deadline_mono - 1,
+    )
+    .expect("shrunk catalog blocked");
+    assert_eq!(shrunk_catalog["verdict"], "BLOCKED");
+    assert_eq!(shrunk_catalog["code"], "suite_mismatch");
+
+    db.rerun_qa_job("req-multi", "android").expect("rerun 2");
+    let c2 = db
+        .claim_qa_job(
+            &json!({ "nodeId": "node-multi", "platforms": ["android"], "leaseTtlMs": 30_000 }),
+        )
+        .expect("claim 2");
+    let l2 = c2["job"]["leaseId"].as_str().expect("l2").to_string();
+    db.start_qa_job_lease(
+        Some("req-multi"),
+        Some("android"),
+        Some(2),
+        &json!({ "leaseId": l2, "nodeId": "node-multi", "deviceId": "dev-2", "leaseTtlMs": 30_000 }),
+    )
+    .expect("start 2");
+    let deadline_2: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT lease_expires_mono_ms FROM qa_attempts WHERE request_id = 'req-multi' AND platform = 'android' AND attempt = 2",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(DbError::from)
+        })
+        .expect("deadline 2");
+
+    let exact_expiry = af_desk_db::test_support::report_qa_attempt_with_evidence_at(
+        &db,
+        Some("req-multi"),
+        Some("android"),
+        Some(2),
+        &json!({
+            "leaseId": l2,
+            "nodeId": "node-multi",
+            "afRun": "run-multi",
+            "verdict": "PASS",
+            "deviceId": "dev-2",
+            "devices": [{ "id": "dev-2", "platform": "android" }],
+            "builtCommitSha": "1234567890abcdef",
+            "checkoutSha": "1234567890abcdef",
+            "artifactSha256": sha,
+            "installedSha256": sha,
+            "appQaRunId": "dq-req-multi-android-2",
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                { "id": "smoke.launch", "status": "PASS", "deviceId": "dev-2" },
+                { "id": "smoke.sync", "status": "PASS", "deviceId": "dev-2" }
+            ]
+        }),
+        deadline_2,
+    );
+    assert!(matches!(
+        exact_expiry,
+        Err(DbError::Conflict {
+            code: "stale_lease",
+            ..
+        })
+    ));
+
+    db.rerun_qa_job("req-multi", "android").expect("rerun 3");
+    let c3 = db
+        .claim_qa_job(
+            &json!({ "nodeId": "node-multi", "platforms": ["android"], "leaseTtlMs": 30_000 }),
+        )
+        .expect("claim 3");
+    let l3 = c3["job"]["leaseId"].as_str().expect("l3").to_string();
+    db.start_qa_job_lease(
+        Some("req-multi"),
+        Some("android"),
+        Some(3),
+        &json!({ "leaseId": l3, "nodeId": "node-multi", "deviceId": "dev-2", "leaseTtlMs": 30_000 }),
+    )
+    .expect("start 3");
+    db.heartbeat_qa_node(&json!({
+        "nodeId": "node-multi",
+        "simulators": [{ "platform": "android", "udidOrAvd": "dev-1", "name": "Dev 1" }]
+    }))
+    .expect("drop dev-2");
+    let dropped_device_report = db.report_qa_attempt_with_evidence(
+        Some("req-multi"),
+        Some("android"),
+        Some(3),
+        &json!({
+            "leaseId": l3,
+            "nodeId": "node-multi",
+            "afRun": "run-multi",
+            "verdict": "PASS",
+            "deviceId": "dev-2",
+            "devices": [{ "id": "dev-2", "platform": "android" }],
+            "builtCommitSha": "1234567890abcdef",
+            "checkoutSha": "1234567890abcdef",
+            "artifactSha256": sha,
+            "installedSha256": sha,
+            "appQaRunId": "dq-req-multi-android-3",
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                { "id": "smoke.launch", "status": "PASS", "deviceId": "dev-2" },
+                { "id": "smoke.sync", "status": "PASS", "deviceId": "dev-2" }
+            ]
+        }),
+    );
+    assert!(matches!(
+        dropped_device_report,
+        Err(DbError::Conflict {
+            code: "report_target_mismatch",
+            ..
+        })
+    ));
+
+    db.heartbeat_qa_node(&json!({
+        "nodeId": "node-multi",
+        "simulators": [{ "platform": "android", "udidOrAvd": "dev-2", "name": "Dev 2" }]
+    }))
+    .expect("restore dev-2");
+    db.revoke_qa_node_by_session_id("sess-multi")
+        .expect("revoke node");
+    let revoked_node_report = db.report_qa_attempt_with_evidence(
+        Some("req-multi"),
+        Some("android"),
+        Some(3),
+        &json!({
+            "leaseId": l3,
+            "nodeId": "node-multi",
+            "afRun": "run-multi",
+            "verdict": "PASS",
+            "deviceId": "dev-2",
+            "devices": [{ "id": "dev-2", "platform": "android" }],
+            "builtCommitSha": "1234567890abcdef",
+            "checkoutSha": "1234567890abcdef",
+            "artifactSha256": sha,
+            "installedSha256": sha,
+            "appQaRunId": "dq-req-multi-android-3",
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                { "id": "smoke.launch", "status": "PASS", "deviceId": "dev-2" },
+                { "id": "smoke.sync", "status": "PASS", "deviceId": "dev-2" }
+            ]
+        }),
+    );
+    assert!(matches!(
+        revoked_node_report,
+        Err(DbError::Forbidden {
+            code: "qa_node_revoked",
             ..
         })
     ));

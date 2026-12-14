@@ -32,6 +32,8 @@ pub struct AfRunUsageRow {
     #[serde(default)]
     pub known_cost_usd: f64,
     #[serde(default)]
+    pub cost_status: String,
+    #[serde(default)]
     pub estimated_cost_usd: f64,
     #[serde(default)]
     pub unpriced_turns: i64,
@@ -79,6 +81,8 @@ pub struct AfTaskUsageRow {
     #[serde(default)]
     pub known_cost_usd: f64,
     #[serde(default)]
+    pub cost_status: String,
+    #[serde(default)]
     pub estimated_cost_usd: f64,
     #[serde(default)]
     pub unpriced_turns: i64,
@@ -115,6 +119,8 @@ pub struct AfRunUsageSummary {
     pub cost_usd: Option<f64>,
     #[serde(default)]
     pub known_cost_usd: f64,
+    #[serde(default)]
+    pub cost_status: String,
     #[serde(default)]
     pub estimated_cost_usd: f64,
     #[serde(default)]

@@ -57,7 +57,7 @@ import type {
   RestoreInboxResponse,
   ReviewSessionRequest,
   ReviewSessionResponse,
-  Role,
+  TranscriptSearchRole,
   RuntimeResponse,
   Session,
   SessionDetail,
@@ -127,7 +127,7 @@ export interface TranscriptSearchRequest {
   q: string;
   projectId?: string;
   /** Only sessions with this role. */
-  role?: Role;
+  role?: TranscriptSearchRole;
   /** False leaves out archived sessions (they are included by default). */
   includeArchived?: boolean;
   /** The previous page's `nextCursor`. */
@@ -238,7 +238,7 @@ export interface CodeDenClient extends AfCompositionsApi {
     evaluate(
       input: Pick<
         StartSessionRequestInit,
-        "projectId" | "provider" | "model" | "accountId" | "autonomy" | "planMode"
+        "projectId" | "role" | "provider" | "model" | "accountId" | "autonomy" | "planMode"
       >,
     ): Promise<ExecutionDecision>;
     candidates(): Promise<{ provider: string; model: string; account: string }[]>;

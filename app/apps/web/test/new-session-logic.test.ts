@@ -9,7 +9,7 @@ import {
   pickModel,
   resolveDraftChoice,
 } from "@/lib/new-session";
-import { newSessionDraftKey, persistedDrafts } from "@/stores/composer";
+import { getDraft, newSessionDraftKey, persistedDrafts, useComposerStore } from "@/stores/composer";
 import { useNewSessionStore } from "@/stores/new-session";
 
 const caps = (over: Partial<ProviderCapabilities> = {}): ProviderCapabilities => ({
@@ -238,6 +238,7 @@ describe("buildStartRequest", () => {
   it("sends what the old dialog sent for the defaults", () => {
     expect(buildStartRequest("p1", input, resolveDraftChoice(choice(), defaults()), "")).toEqual({
       projectId: "p1",
+      role: "agent",
       input,
       autonomy: "auto",
       provider: "planner",
@@ -250,6 +251,7 @@ describe("buildStartRequest", () => {
     const resolved = resolveDraftChoice(choice({ planMode: true, effort: "low" }), defaults());
     expect(buildStartRequest("p1", input, resolved, "  issue:151 ")).toEqual({
       projectId: "p1",
+      role: "agent",
       input,
       autonomy: "auto",
       planMode: true,
@@ -375,5 +377,45 @@ describe("New session draft persistence", () => {
     });
     store.reset("p1");
     expect(useNewSessionStore.getState().drafts).toEqual({});
+  });
+
+  it("persists session follow-up draft text in sessionStorage and clears it on send", async () => {
+    sessionStorage.clear();
+    useComposerStore.setState({ drafts: {} });
+    useComposerStore.getState().setText("sess-852", "follow-up draft");
+    expect(sessionStorage.getItem("agentflow.session-drafts")).toContain("follow-up draft");
+    useComposerStore.setState({ drafts: {} });
+    await useComposerStore.persist.rehydrate();
+    expect(getDraft(useComposerStore.getState(), "sess-852").text).toBe("follow-up draft");
+    useComposerStore.getState().clear("sess-852");
+    expect(sessionStorage.getItem("agentflow.session-drafts")).toBeNull();
+  });
+
+  it("ignores non-object JSON arrays in sessionStorage and falls back in-memory when sessionStorage getter throws SecurityError", async () => {
+    sessionStorage.setItem("agentflow.session-drafts", '["not-a-record"]');
+    useComposerStore.setState({ drafts: {} });
+    await useComposerStore.persist.rehydrate();
+    expect(useComposerStore.getState().drafts).toEqual({});
+
+    const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+    Object.defineProperty(globalThis, "sessionStorage", {
+      configurable: true,
+      get() {
+        throw new DOMException("The operation is insecure.", "SecurityError");
+      },
+    });
+    try {
+      expect(() =>
+        useComposerStore.getState().setText("sess-restricted", "in-memory only"),
+      ).not.toThrow();
+      expect(getDraft(useComposerStore.getState(), "sess-restricted").text).toBe("in-memory only");
+      await expect(useComposerStore.persist.rehydrate()).resolves.toBeUndefined();
+      expect(() => useComposerStore.getState().clear("sess-restricted")).not.toThrow();
+      expect(getDraft(useComposerStore.getState(), "sess-restricted").text).toBe("");
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(globalThis, "sessionStorage", originalDescriptor);
+      }
+    }
   });
 });

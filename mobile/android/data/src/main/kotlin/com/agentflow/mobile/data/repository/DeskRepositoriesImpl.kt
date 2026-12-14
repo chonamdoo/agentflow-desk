@@ -1,22 +1,37 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiSseClient
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalDecision
+import com.agentflow.mobile.core.model.ApprovalDispatchOutcomeKind
+import com.agentflow.mobile.core.model.ApprovalFeedState
+import com.agentflow.mobile.core.model.ApprovalLifecycleState
 import com.agentflow.mobile.core.model.ApprovalOutcome
+import com.agentflow.mobile.core.model.ApprovalReadFailureKind
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.HostSessionKey
+import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.TextFidelity
+import com.agentflow.mobile.core.model.toSessionKey
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.ApiErrorDetailDto
 import com.agentflow.mobile.core.network.dto.BiometricChallengeRequestDto
+import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
 import com.agentflow.mobile.core.network.dto.EstopRequestDto
 import com.agentflow.mobile.core.network.dto.IssueBotTicketRequestDto
 import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.data.mapper.ParallelReviewMapper
+import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
+import com.agentflow.mobile.domain.approval.ApprovalFeedStateStore
 import com.agentflow.mobile.domain.repository.ApprovalRepository
 import com.agentflow.mobile.domain.repository.BiometricChallenge
 import com.agentflow.mobile.domain.repository.BiometricSignRequest
@@ -26,72 +41,260 @@ import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.EstopRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.serialization.SerializationException
 
 @Singleton
 class DeskSnapshotRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val apiService: AgentFlowApiService,
+    private val approvalFeedStore: ApprovalFeedStateStore,
+    private val dispatchLedger: ApprovalDispatchLedger,
 ) : DeskSnapshotRepository {
 
+    constructor(
+        hostRepository: HostConnectionRepository,
+        apiService: AgentFlowApiService,
+    ) : this(
+        hostRepository = hostRepository,
+        apiService = apiService,
+        approvalFeedStore = ApprovalFeedStateStore(),
+        dispatchLedger = ApprovalDispatchLedger(),
+    )
+
     override suspend fun fetchSnapshot(): Result<DeskSnapshot> {
-        if (hostRepository.activeProfile.value == null) {
-            return Result.failure(HostNotConnectedException())
-        }
-        return runCatching {
-            val snapRes = apiService.getSnapshot()
+        val requestHost = hostRepository.activeProfile.value
+            ?: return Result.failure(HostNotConnectedException())
+        val sessionKey = requestHost.toSessionKey()
+        val generation = approvalFeedStore.nextGeneration()
+        val ledgerGeneration = dispatchLedger.currentGeneration()
+        return try {
+            val snapRes = try {
+                apiService.getSnapshot()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (io: IOException) {
+                recordFeedIfActive(
+                    requestHost = requestHost,
+                    sessionKey = sessionKey,
+                    generation = generation,
+                    feedState = ApprovalFeedState.Error(
+                        kind = ApprovalReadFailureKind.OFFLINE,
+                        message = "서버에 연결할 수 없어 승인 요청을 확인하지 못했습니다. 연결을 확인하고 다시 시도하세요.",
+                    ),
+                )
+                throw io
+            } catch (ser: SerializationException) {
+                recordFeedIfActive(
+                    requestHost = requestHost,
+                    sessionKey = sessionKey,
+                    generation = generation,
+                    feedState = ApprovalFeedState.Error(
+                        kind = ApprovalReadFailureKind.MALFORMED_RESPONSE,
+                        message = "스냅샷 응답 형식을 해석하지 못했습니다. 잠시 후 다시 시도하세요.",
+                    ),
+                )
+                throw ser
+            } catch (arg: IllegalArgumentException) {
+                recordFeedIfActive(
+                    requestHost = requestHost,
+                    sessionKey = sessionKey,
+                    generation = generation,
+                    feedState = ApprovalFeedState.Error(
+                        kind = ApprovalReadFailureKind.MALFORMED_RESPONSE,
+                        message = "스냅샷 응답 형식을 해석하지 못했습니다. 잠시 후 다시 시도하세요.",
+                    ),
+                )
+                throw arg
+            }
             if (snapRes.code() == 401) {
+                if (isStillActiveHost(requestHost)) {
+                    approvalFeedStore.clearForSession(sessionKey)
+                }
                 throw UnauthorizedSessionException()
             }
             if (!snapRes.isSuccessful) {
-                throw IllegalStateException("스냅샷 조회 실패 (HTTP ${snapRes.code()})")
+                val message = "스냅샷 조회 실패 (HTTP ${snapRes.code()})"
+                recordFeedIfActive(
+                    requestHost = requestHost,
+                    sessionKey = sessionKey,
+                    generation = generation,
+                    feedState = ApprovalFeedState.Error(
+                        kind = if (snapRes.code() == 403) ApprovalReadFailureKind.FORBIDDEN else ApprovalReadFailureKind.SERVER_ERROR,
+                        message = message,
+                        httpStatus = snapRes.code(),
+                    ),
+                )
+                throw IllegalStateException(message)
             }
-            val snapBody = snapRes.body()
-                ?: throw IllegalStateException("스냅샷 본문이 비어 있습니다")
+            val snapBody = snapRes.body() ?: run {
+                val message = "스냅샷 본문이 비어 있습니다"
+                recordFeedIfActive(
+                    requestHost = requestHost,
+                    sessionKey = sessionKey,
+                    generation = generation,
+                    feedState = ApprovalFeedState.Error(
+                        kind = ApprovalReadFailureKind.MALFORMED_RESPONSE,
+                        message = message,
+                        httpStatus = snapRes.code(),
+                    ),
+                )
+                throw IllegalStateException(message)
+            }
             val botsRes = runCatching { apiService.getBots() }.getOrNull()
-            val approvalsRes = runCatching { apiService.getBotApprovals() }.getOrNull()
+            val (approvalFeedState, approvalsBody) = readApprovalFeed(requestHost, sessionKey)
+            val approvals = (approvalFeedState as? ApprovalFeedState.Loaded)?.items.orEmpty()
+            if (isStillActiveHost(requestHost)) {
+                approvalFeedStore.record(sessionKey, generation, approvalFeedState)
+                if (approvalFeedState is ApprovalFeedState.Loaded) {
+                    dispatchLedger.reconcileAuthoritativePending(
+                        pendingIds = approvals.mapTo(mutableSetOf()) { it.approvalId },
+                        expectedGeneration = ledgerGeneration,
+                    )
+                }
+            }
             val statusRes = runCatching { apiService.getBotsStatus() }.getOrNull()
             val roomsRes = runCatching { apiService.getRooms() }.getOrNull()
-            val cardsById = approvalsRes?.body()?.cards.orEmpty().associateBy { it.approvalId }
-            val approvals = approvalsRes?.body()?.approvals.orEmpty()
-                .filter { it.status == "pending" }
-                .map { dto -> DeskMappers.mapApproval(dto, cardsById[dto.approvalId]) }
             val status = statusRes?.body()
-            val estopActive = status?.estop ?: approvalsRes?.body()?.estop ?: false
+            val estopActive = status?.estop ?: approvalsBody?.estop ?: false
             val bots = botsRes?.body()?.bots.orEmpty()
                 .filterNot { it.state.equals("archived", ignoreCase = true) }
                 .map { dto ->
-                DeskMappers.mapBot(dto).let { bot ->
-                    bot.copy(characterState = DeskMappers.mapCharacterState(bot.cardState, estopActive))
+                    DeskMappers.mapBot(dto).let { bot ->
+                        bot.copy(characterState = DeskMappers.mapCharacterState(bot.cardState, estopActive))
+                    }
                 }
-            }
 
-            DeskSnapshot(
-                serverVersion = snapBody.serverVersion,
-                generatedAt = snapBody.generatedAt,
-                estop = EstopState(
-                    active = estopActive,
-                    containmentGrade = status?.guaranteeGrade ?: "D · seatbelt",
-                    updatedAtEpochMs = System.currentTimeMillis(),
+            val parallelReviewAvailable = ParallelReviewMapper.isParallelReviewAvailable(snapBody.capabilities)
+            Result.success(
+                DeskSnapshot(
+                    serverVersion = snapBody.serverVersion,
+                    generatedAt = snapBody.generatedAt,
+                    estop = EstopState(
+                        active = estopActive,
+                        containmentGrade = status?.guaranteeGrade ?: "D · seatbelt",
+                        updatedAtEpochMs = System.currentTimeMillis(),
+                    ),
+                    bots = bots,
+                    approvals = approvals,
+                    rooms = roomsRes?.body()?.let { body ->
+                        body.rooms.ifEmpty { body.items }
+                    }.orEmpty().map(DeskMappers::mapRoom),
+                    boardCards = DeskMappers.mapBoard(
+                        af = snapBody.af,
+                        approvals = approvals,
+                        nowMs = System.currentTimeMillis(),
+                        parallelReviewAvailable = parallelReviewAvailable,
+                    ),
+                    notifications = snapBody.inbox.map(DeskMappers::mapNotification),
+                    evidence = DeskMappers.mapEvidenceTargets(
+                        af = snapBody.af,
+                        sessions = snapBody.sessions,
+                        parallelReviewAvailable = parallelReviewAvailable,
+                    ),
+                    orchestratorSessionId = snapBody.roleSessions?.orchestrator,
+                    hostMode = HostMode.fromWire(snapBody.hostMode),
+                    projects = DeskMappers.mapRegisteredProjects(snapBody.projects, snapBody.sessions, snapBody.af),
+                    approvalFeedState = approvalFeedState,
+                    parallelReviewAvailable = parallelReviewAvailable,
                 ),
-                bots = bots,
-                approvals = approvals,
-                rooms = roomsRes?.body()?.let { body ->
-                    body.rooms.ifEmpty { body.items }
-                }.orEmpty().map(DeskMappers::mapRoom),
-                boardCards = DeskMappers.mapBoard(snapBody.af, approvals, System.currentTimeMillis()),
-                notifications = snapBody.inbox.map(DeskMappers::mapNotification),
-                evidence = DeskMappers.mapEvidenceTargets(snapBody.af, snapBody.sessions),
-                orchestratorSessionId = snapBody.roleSessions?.orchestrator,
-                hostMode = HostMode.fromWire(snapBody.hostMode),
-                projects = DeskMappers.mapRegisteredProjects(snapBody.projects, snapBody.sessions, snapBody.af),
             )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
+    }
+
+    private fun isStillActiveHost(requestHost: HostProfile): Boolean =
+        hostRepository.activeProfile.value == requestHost
+
+    private fun recordFeedIfActive(
+        requestHost: HostProfile,
+        sessionKey: HostSessionKey,
+        generation: Long,
+        feedState: ApprovalFeedState,
+    ) {
+        if (isStillActiveHost(requestHost)) {
+            approvalFeedStore.record(sessionKey, generation, feedState)
+        }
+    }
+
+    private suspend fun readApprovalFeed(
+        requestHost: HostProfile,
+        sessionKey: HostSessionKey,
+    ): Pair<ApprovalFeedState, BotApprovalsResponseDto?> {
+        val response = try {
+            apiService.getBotApprovals()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: IOException) {
+            return ApprovalFeedState.Error(
+                kind = ApprovalReadFailureKind.OFFLINE,
+                message = "서버에 연결할 수 없어 승인 요청을 확인하지 못했습니다. 연결을 확인하고 다시 시도하세요.",
+            ) to null
+        } catch (_: SerializationException) {
+            return ApprovalFeedState.Error(
+                kind = ApprovalReadFailureKind.MALFORMED_RESPONSE,
+                message = "승인 요청 응답 형식을 해석하지 못했습니다. 잠시 후 다시 시도하세요.",
+            ) to null
+        } catch (_: IllegalArgumentException) {
+            return ApprovalFeedState.Error(
+                kind = ApprovalReadFailureKind.MALFORMED_RESPONSE,
+                message = "승인 요청 응답 형식을 해석하지 못했습니다. 잠시 후 다시 시도하세요.",
+            ) to null
+        }
+        val httpCode = response.code()
+        if (httpCode == 401) {
+            if (isStillActiveHost(requestHost)) {
+                approvalFeedStore.clearForSession(sessionKey)
+            }
+            throw UnauthorizedSessionException()
+        }
+        if (httpCode == 403) {
+            return ApprovalFeedState.Error(
+                kind = ApprovalReadFailureKind.FORBIDDEN,
+                message = "승인 요청을 볼 권한이 없습니다. 연결된 기기의 권한을 확인하세요.",
+                httpStatus = 403,
+            ) to null
+        }
+        if (!response.isSuccessful) {
+            return ApprovalFeedState.Error(
+                kind = ApprovalReadFailureKind.SERVER_ERROR,
+                message = "서버 오류로 승인 요청을 불러오지 못했습니다 (HTTP $httpCode). 잠시 후 다시 시도하세요.",
+                httpStatus = httpCode,
+            ) to null
+        }
+        val body = response.body() ?: return ApprovalFeedState.Error(
+            kind = ApprovalReadFailureKind.MALFORMED_RESPONSE,
+            message = "승인 요청 응답 본문이 비어 있습니다. 잠시 후 다시 시도하세요.",
+            httpStatus = httpCode,
+        ) to null
+        val validPending = body.approvals.all { dto ->
+            dto.approvalId.isNotBlank() && dto.status == "pending"
+        }
+        if (!validPending) {
+            return ApprovalFeedState.Error(
+                kind = ApprovalReadFailureKind.MALFORMED_RESPONSE,
+                message = "승인 요청 목록에 해석할 수 없는 항목이 포함되어 있습니다. 잠시 후 다시 시도하세요.",
+                httpStatus = httpCode,
+            ) to null
+        }
+        val cardsById = body.cards.associateBy { it.approvalId }
+        val items = body.approvals.map { dto -> DeskMappers.mapApproval(dto, cardsById[dto.approvalId]) }
+        return ApprovalFeedState.Loaded(items) to body
     }
 }
 
@@ -100,34 +303,93 @@ class ApprovalRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val apiService: AgentFlowApiService,
     private val signer: BiometricSigner,
+    private val dispatchLedger: ApprovalDispatchLedger,
 ) : ApprovalRepository {
 
+    constructor(
+        hostRepository: HostConnectionRepository,
+        apiService: AgentFlowApiService,
+        signer: BiometricSigner,
+    ) : this(
+        hostRepository = hostRepository,
+        apiService = apiService,
+        signer = signer,
+        dispatchLedger = ApprovalDispatchLedger(),
+    )
+
     override suspend fun resolveApproval(decision: ApprovalDecision): Result<ApprovalOutcome> {
-        if (hostRepository.activeProfile.value == null) {
+        val action = if (decision.scope == ApprovalScopeChoice.REJECT) "deny" else "approve"
+        val requestHost = hostRepository.activeProfile.value
+        val entryGeneration = dispatchLedger.currentGeneration()
+        if (requestHost == null) {
+            dispatchLedger.recordBlockedBeforeDispatch(
+                approvalId = decision.approvalId,
+                action = action,
+                nextState = ApprovalLifecycleState.REFUSED,
+                errorCode = "host_not_connected",
+                expectedGeneration = entryGeneration,
+            )
             return Result.success(
-                ApprovalOutcome(
-                    approvalId = decision.approvalId,
-                    accepted = false,
-                    exitCode = AfExitCode.REFUSED,
-                    awaitingSnapshot = false,
-                    detail = "거부 — 연결된 Desk 호스트가 없어 승인 동사를 전송하지 않았습니다",
+                refused(
+                    decision.approvalId,
+                    "거부 — 연결된 Desk 호스트가 없어 승인 동사를 전송하지 않았습니다",
+                ),
+            )
+        }
+        if (!MobileScope.isMobileOwner(requestHost.scope)) {
+            dispatchLedger.recordBlockedBeforeDispatch(
+                approvalId = decision.approvalId,
+                action = action,
+                nextState = ApprovalLifecycleState.REFUSED,
+                httpStatus = 403,
+                errorCode = "mobile_readonly",
+                expectedGeneration = entryGeneration,
+            )
+            return Result.success(
+                refused(
+                    decision.approvalId,
+                    "거부 (읽기 전용 모바일 세션 · mobile_readonly) — 승인 권한이 있는 모바일 세션이 필요합니다",
                 ),
             )
         }
         val normalizedDigest = decision.payloadSha256.trim().lowercase()
         if (!SHA256_HEX_REGEX.matches(normalizedDigest) || decision.policyEpoch < 1) {
+            dispatchLedger.recordBlockedBeforeDispatch(
+                approvalId = decision.approvalId,
+                action = action,
+                nextState = ApprovalLifecycleState.REFUSED,
+                errorCode = "invalid_digest_or_epoch",
+                expectedGeneration = entryGeneration,
+            )
+            return Result.success(
+                refused(
+                    decision.approvalId,
+                    "거부 — 서명 티켓 발급에 필요한 payloadSha256 또는 policyEpoch가 유효하지 않습니다",
+                ),
+            )
+        }
+        val flightGeneration = dispatchLedger.tryBeginFlightForGeneration(decision.approvalId)
+        if (flightGeneration == null) {
+            dispatchLedger.recordBlockedBeforeDispatch(
+                approvalId = decision.approvalId,
+                action = action,
+                nextState = null,
+                errorCode = "concurrent_decision_in_flight",
+                expectedGeneration = entryGeneration,
+            )
             return Result.success(
                 ApprovalOutcome(
                     approvalId = decision.approvalId,
                     accepted = false,
-                    exitCode = AfExitCode.REFUSED,
+                    exitCode = AfExitCode.BUSY,
                     awaitingSnapshot = false,
-                    detail = "거부 — 서명 티켓 발급에 필요한 payloadSha256 또는 policyEpoch가 유효하지 않습니다",
+                    detail = "거부 — 이미 처리 중인 승인 요청입니다 (중복 전송 차단)",
                 ),
             )
         }
-        return runCatching {
-            val action = if (decision.scope == ApprovalScopeChoice.REJECT) "deny" else "approve"
+        var dispatchRecordId: Long? = null
+        var flightSettled = false
+        return try {
             val issueResponse = apiService.issueBotTicket(
                 IssueBotTicketRequestDto(
                     approvalId = decision.approvalId,
@@ -140,37 +402,84 @@ class ApprovalRepositoryImpl @Inject constructor(
             val signedTicket = issueResponse.body()?.ticket
             if (!issueResponse.isSuccessful || signedTicket == null) {
                 val errorDetail = parseApiError(issueResponse.errorBody()?.string())
-                return@runCatching mapFailureOutcome(
+                val code = errorDetail?.code?.trim()?.takeIf { it.isNotEmpty() }
+                dispatchLedger.recordBlockedBeforeDispatch(
                     approvalId = decision.approvalId,
-                    httpCode = issueResponse.code(),
-                    stageLabel = "서명 티켓 발급",
-                    errorDetail = errorDetail,
+                    action = action,
+                    nextState = nextFailureState(code),
+                    httpStatus = issueResponse.code(),
+                    errorCode = code,
+                    releaseFlight = true,
+                    expectedGeneration = flightGeneration,
+                )
+                flightSettled = true
+                return Result.success(
+                    mapFailureOutcome(
+                        approvalId = decision.approvalId,
+                        httpCode = issueResponse.code(),
+                        stageLabel = "서명 티켓 발급",
+                        errorDetail = errorDetail,
+                    ),
                 )
             }
 
-            // Financial and destructive approvals count only with a signature, made by the biometric-bound key,
-            // over the host's single-use challenge for this ticket. A cancelled prompt sends nothing.
             var challengeId: String? = null
             var signature: String? = null
             if (action == "approve" && decision.needsBiometricChallenge) {
                 val challengeResponse = apiService.requestBiometricChallenge(BiometricChallengeRequestDto(signedTicket.ticketId))
                 val challenge = challengeResponse.body()?.takeIf { challengeResponse.isSuccessful && it.biometricChallengeId.isNotBlank() }
                 if (challenge == null) {
-                    return@runCatching mapFailureOutcome(
+                    val errorDetail = parseApiError(challengeResponse.errorBody()?.string())
+                    val code = errorDetail?.code?.trim()?.takeIf { it.isNotEmpty() }
+                    dispatchLedger.recordBlockedBeforeDispatch(
                         approvalId = decision.approvalId,
-                        httpCode = challengeResponse.code(),
-                        stageLabel = "생체 인증 확인 요청",
-                        errorDetail = parseApiError(challengeResponse.errorBody()?.string()),
+                        action = action,
+                        nextState = nextFailureState(code),
+                        httpStatus = challengeResponse.code(),
+                        errorCode = code,
+                        releaseFlight = true,
+                        expectedGeneration = flightGeneration,
+                    )
+                    flightSettled = true
+                    return Result.success(
+                        mapFailureOutcome(
+                            approvalId = decision.approvalId,
+                            httpCode = challengeResponse.code(),
+                            stageLabel = "생체 인증 확인 요청",
+                            errorDetail = errorDetail,
+                        ),
                     )
                 }
                 if (challenge.signingPayload.isBlank()) {
-                    return@runCatching refused(decision.approvalId, "거부 — 서버가 서명할 내용을 보내지 않아 승인을 보내지 않았습니다")
+                    dispatchLedger.recordBlockedBeforeDispatch(
+                        approvalId = decision.approvalId,
+                        action = action,
+                        nextState = ApprovalLifecycleState.REFUSED,
+                        errorCode = "missing_signing_payload",
+                        releaseFlight = true,
+                        expectedGeneration = flightGeneration,
+                    )
+                    flightSettled = true
+                    return Result.success(
+                        refused(decision.approvalId, "거부 — 서버가 서명할 내용을 보내지 않아 승인을 보내지 않았습니다"),
+                    )
                 }
                 signature = signer.sign(BiometricSignRequest("지문 인증", decision.biometricPrompt, challenge.signingPayload))
                     .getOrElse {
-                        return@runCatching refused(
-                            decision.approvalId,
-                            "거부 — ${it.message ?: "지문 인증을 마치지 못했습니다"} · 승인을 보내지 않았습니다",
+                        dispatchLedger.recordBlockedBeforeDispatch(
+                            approvalId = decision.approvalId,
+                            action = action,
+                            nextState = ApprovalLifecycleState.REFUSED,
+                            errorCode = "biometric_cancelled",
+                            releaseFlight = true,
+                            expectedGeneration = flightGeneration,
+                        )
+                        flightSettled = true
+                        return Result.success(
+                            refused(
+                                decision.approvalId,
+                                "거부 — ${it.message ?: "지문 인증을 마치지 못했습니다"} · 승인을 보내지 않았습니다",
+                            ),
                         )
                     }
                 challengeId = challenge.biometricChallengeId
@@ -180,6 +489,33 @@ class ApprovalRepositoryImpl @Inject constructor(
                 ?.takeIf { action == "deny" && it.isNotEmpty() }
                 ?.let { TextFidelity.truncateCodepoints(it, MAX_REASON_CHARS) }
 
+            if (hostRepository.activeProfile.value != requestHost) {
+                dispatchLedger.recordBlockedBeforeDispatch(
+                    approvalId = decision.approvalId,
+                    action = action,
+                    nextState = ApprovalLifecycleState.REFUSED,
+                    errorCode = "host_session_changed",
+                    releaseFlight = true,
+                    expectedGeneration = flightGeneration,
+                )
+                flightSettled = true
+                return Result.success(
+                    refused(decision.approvalId, "거부 — 호스트 연결이 변경되어 승인을 전송하지 않았습니다"),
+                )
+            }
+
+            val recordId = dispatchLedger.beginNetworkDispatchForGeneration(
+                approvalId = decision.approvalId,
+                action = action,
+                expectedGeneration = flightGeneration,
+            )
+            if (recordId == null) {
+                flightSettled = true
+                return Result.success(
+                    refused(decision.approvalId, "거부 — 호스트 세션이 초기화되어 승인을 전송하지 않았습니다"),
+                )
+            }
+            dispatchRecordId = recordId
             val dispatchResponse = apiService.dispatchBotTicket(
                 SignedTicketDispatchRequestDto(
                     kind = "ticket",
@@ -190,24 +526,98 @@ class ApprovalRepositoryImpl @Inject constructor(
                 ),
             )
             if (dispatchResponse.isSuccessful) {
-                ApprovalOutcome(
+                dispatchLedger.completeNetworkDispatch(
+                    recordId = recordId,
                     approvalId = decision.approvalId,
-                    accepted = true,
-                    exitCode = AfExitCode.OK,
-                    awaitingSnapshot = true,
-                    detail = acceptedDetail(reason, dispatchResponse.body()?.reworkInstructionRecorded == true),
+                    outcome = ApprovalDispatchOutcomeKind.ACCEPTED,
+                    httpStatus = dispatchResponse.code(),
+                    errorCode = null,
+                    nextState = ApprovalLifecycleState.ACCEPTED_AWAITING_SNAPSHOT,
+                    expectedGeneration = flightGeneration,
+                )
+                flightSettled = true
+                Result.success(
+                    ApprovalOutcome(
+                        approvalId = decision.approvalId,
+                        accepted = true,
+                        exitCode = AfExitCode.OK,
+                        awaitingSnapshot = true,
+                        detail = acceptedDetail(reason, dispatchResponse.body()?.reworkInstructionRecorded == true),
+                    ),
                 )
             } else {
                 val errorDetail = parseApiError(dispatchResponse.errorBody()?.string())
-                mapFailureOutcome(
+                val code = errorDetail?.code?.trim()?.takeIf { it.isNotEmpty() }
+                dispatchLedger.completeNetworkDispatch(
+                    recordId = recordId,
                     approvalId = decision.approvalId,
-                    httpCode = dispatchResponse.code(),
-                    stageLabel = "승인 티켓 전달",
-                    errorDetail = errorDetail,
+                    outcome = ApprovalDispatchOutcomeKind.REJECTED_BY_SERVER,
+                    httpStatus = dispatchResponse.code(),
+                    errorCode = code,
+                    nextState = nextFailureState(code),
+                    expectedGeneration = flightGeneration,
                 )
+                flightSettled = true
+                Result.success(
+                    mapFailureOutcome(
+                        approvalId = decision.approvalId,
+                        httpCode = dispatchResponse.code(),
+                        stageLabel = "승인 티켓 전달",
+                        errorDetail = errorDetail,
+                    ),
+                )
+            }
+        } catch (ce: CancellationException) {
+            val activeRecordId = dispatchRecordId
+            if (!flightSettled) {
+                if (activeRecordId != null) {
+                    dispatchLedger.completeNetworkDispatch(
+                        recordId = activeRecordId,
+                        approvalId = decision.approvalId,
+                        outcome = ApprovalDispatchOutcomeKind.AMBIGUOUS_NETWORK_ERROR,
+                        httpStatus = null,
+                        errorCode = "cancelled_after_dispatch",
+                        nextState = ApprovalLifecycleState.REFUSED,
+                        expectedGeneration = flightGeneration,
+                    )
+                } else {
+                    dispatchLedger.releaseFlightOnException(decision.approvalId, flightGeneration)
+                }
+                flightSettled = true
+            }
+            throw ce
+        } catch (t: Throwable) {
+            val activeRecordId = dispatchRecordId
+            if (!flightSettled) {
+                if (activeRecordId != null) {
+                    dispatchLedger.completeNetworkDispatch(
+                        recordId = activeRecordId,
+                        approvalId = decision.approvalId,
+                        outcome = ApprovalDispatchOutcomeKind.AMBIGUOUS_NETWORK_ERROR,
+                        httpStatus = null,
+                        errorCode = t::class.simpleName ?: "network_error",
+                        nextState = ApprovalLifecycleState.REFUSED,
+                        expectedGeneration = flightGeneration,
+                    )
+                } else {
+                    dispatchLedger.releaseFlightOnException(decision.approvalId, flightGeneration)
+                }
+                flightSettled = true
+            }
+            Result.failure(t)
+        } finally {
+            if (!flightSettled) {
+                dispatchLedger.releaseFlightOnException(decision.approvalId, flightGeneration)
             }
         }
     }
+
+    private fun nextFailureState(errorCode: String?): ApprovalLifecycleState =
+        if (errorCode in TERMINAL_CONFLICT_CODES) {
+            ApprovalLifecycleState.TERMINAL_CONFLICT
+        } else {
+            ApprovalLifecycleState.REFUSED
+        }
 
     private fun refused(approvalId: String, detail: String) = ApprovalOutcome(
         approvalId = approvalId,
@@ -230,7 +640,7 @@ class ApprovalRepositoryImpl @Inject constructor(
         stageLabel: String,
         errorDetail: ApiErrorDetailDto? = null,
     ): ApprovalOutcome = when (httpCode) {
-        403, 409 -> {
+        403, 404, 409, 410 -> {
             val code = errorDetail?.code?.trim()?.takeIf { it.isNotEmpty() }
             val serverMessage = errorDetail?.message?.trim()?.takeIf { it.isNotEmpty() }
             val detail = when (code) {
@@ -240,7 +650,7 @@ class ApprovalRepositoryImpl @Inject constructor(
                     "거부 (기기 키 미등록 · biometric_key_missing) — 설정에서 지문 인증을 등록하세요"
                 "biometric_required" ->
                     "거부 (서명 확인 실패 · biometric_required) — 지문 인증을 다시 한 뒤 시도하세요"
-                "mobile_readonly", "mobile_scope_denied" ->
+                "forbidden", "mobile_readonly", "mobile_scope_denied" ->
                     "거부 (읽기 전용 모바일 세션 · $code) — 승인 권한이 있는 모바일 세션이 필요합니다"
                 "desktop_owner_required" ->
                     "거부 (데스크톱 소유자 권한 필요 · desktop_owner_required) — 데스크톱에서 실행해야 합니다"
@@ -278,48 +688,120 @@ class ApprovalRepositoryImpl @Inject constructor(
     companion object {
         private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
         private const val MAX_REASON_CHARS = 2000
+        private val TERMINAL_CONFLICT_CODES = setOf(
+            "approval_not_pending",
+            "approval_already_consumed",
+            "ticket_already_consumed",
+            "approval_expired",
+            "approval_not_found",
+        )
     }
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 @Singleton
 class BotStreamRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val sseClient: AgUiSseClient,
+    private val registry: ActiveHostRegistry,
+    private val sessionExpiry: SessionExpiry,
 ) : BotStreamRepository {
 
-    override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = flow {
-        val profile = hostRepository.activeProfile.value
-        if (profile == null) {
-            emit(
-                AgUiStreamSignal.StreamError(
-                    message = "연결된 Desk 호스트가 없습니다. 연결 탭에서 Tailscale 호스트를 연결하세요.",
-                    willRetry = false,
-                ),
-            )
-            return@flow
+    private data class StreamSessionKey(
+        val hostId: String,
+        val baseUrl: String,
+        val pairedAtEpochMs: Long,
+        val agUiTemplate: String,
+        val expired: Boolean,
+    )
+
+    override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> =
+        combine(hostRepository.activeProfile, sessionExpiry.epochs) { profile, _ ->
+            profile?.let {
+                StreamSessionKey(
+                    hostId = it.id,
+                    baseUrl = it.baseUrl,
+                    pairedAtEpochMs = it.pairedAtEpochMs,
+                    agUiTemplate = it.agUiTemplate,
+                    expired = sessionExpiry.isExpired(it),
+                ) to it
+            }
         }
-        val token = hostRepository.activeBearerToken()
-        emitAll(
-            sseClient.streamBot(
-                baseUrl = profile.baseUrl,
-                botId = botId,
-                bearerToken = token,
-                runId = runId,
-                template = profile.agUiTemplate,
-            ),
-        )
-    }
+            .distinctUntilChangedBy { it?.first }
+            .flatMapLatest { pair ->
+                flow {
+                    val (key, profile) = pair ?: run {
+                        emit(
+                            AgUiStreamSignal.StreamError(
+                                message = "연결된 Desk 호스트가 없습니다. 연결 탭에서 Tailscale 호스트를 연결하세요.",
+                                willRetry = false,
+                            ),
+                        )
+                        emit(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.FAILED))
+                        return@flow
+                    }
+                    if (key.expired) {
+                        emit(
+                            AgUiStreamSignal.StreamError(
+                                message = UnauthorizedSessionException().message.orEmpty(),
+                                willRetry = false,
+                            ),
+                        )
+                        emit(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.FAILED))
+                        return@flow
+                    }
+                    val token = hostRepository.activeBearerToken()
+                    val endpoint = registry.snapshot()?.takeIf { it.baseUrl == profile.baseUrl }
+                    emitAll(
+                        sseClient.streamBot(
+                            baseUrl = profile.baseUrl,
+                            botId = botId,
+                            bearerToken = token,
+                            runId = runId,
+                            template = profile.agUiTemplate,
+                            configureRequest = { builder ->
+                                if (endpoint != null) {
+                                    builder.tag(HostBinding::class.java, endpoint.binding)
+                                }
+                            },
+                            onUnauthorized = {
+                                val current = hostRepository.activeProfile.value
+                                val matchesActive = current != null &&
+                                    current.id == profile.id &&
+                                    current.baseUrl == profile.baseUrl &&
+                                    current.pairedAtEpochMs == profile.pairedAtEpochMs
+                                val matchesEndpoint = endpoint == null || registry.snapshot() === endpoint
+                                if (matchesActive && matchesEndpoint) {
+                                    endpoint?.let(registry::notifyUnauthorized)
+                                    sessionExpiry.expire(profile)
+                                }
+                            },
+                        ),
+                    )
+                }
+            }
 }
 
 @Singleton
 class EstopRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val apiService: AgentFlowApiService,
+    private val registry: ActiveHostRegistry,
+    private val sessionExpiry: SessionExpiry,
 ) : EstopRepository {
 
+    internal constructor(
+        hostRepository: HostConnectionRepository,
+        apiService: AgentFlowApiService,
+    ) : this(hostRepository, apiService, ActiveHostRegistry(), SessionExpiry())
+
     override suspend fun engage(reason: String): Result<EstopState> = runCatching {
-        requireHost()
+        val (host, endpoint) = requireHostSession()
         val response = apiService.setBotEstop(EstopRequestDto(active = true, reason = reason))
+        if (response.code() == 401) {
+            expireIfCurrent(host, endpoint)
+            throw UnauthorizedSessionException()
+        }
         val body = response.body()
         if (response.isSuccessful && body != null) {
             EstopState(active = body.estop, updatedAtEpochMs = System.currentTimeMillis())
@@ -329,8 +811,12 @@ class EstopRepositoryImpl @Inject constructor(
     }
 
     override suspend fun requestReleaseChallenge(): Result<BiometricChallenge> = runCatching {
-        requireHost()
+        val (host, endpoint) = requireHostSession()
         val response = apiService.requestEstopReleaseChallenge()
+        if (response.code() == 401) {
+            expireIfCurrent(host, endpoint)
+            throw UnauthorizedSessionException()
+        }
         val body = response.body()?.takeIf { response.isSuccessful && it.biometricChallengeId.isNotBlank() }
         body?.let { BiometricChallenge(it.biometricChallengeId, it.signingPayload) } ?: throw IllegalStateException(
             estopFailure(response.code(), parseApiError(response.errorBody()?.string())?.code, "전체 봇 멈춤 해제 확인을 받지 못했습니다"),
@@ -338,7 +824,7 @@ class EstopRepositoryImpl @Inject constructor(
     }
 
     override suspend fun release(challengeId: String, signature: String, reason: String): Result<EstopState> = runCatching {
-        requireHost()
+        val (host, endpoint) = requireHostSession()
         val response = apiService.setBotEstop(
             EstopRequestDto(
                 active = false,
@@ -347,6 +833,10 @@ class EstopRepositoryImpl @Inject constructor(
                 biometricSignature = signature,
             ),
         )
+        if (response.code() == 401) {
+            expireIfCurrent(host, endpoint)
+            throw UnauthorizedSessionException()
+        }
         val body = response.body()
         if (response.isSuccessful && body != null) {
             // The host's answer is the only proof: it reports estop=false once it actually released.
@@ -356,9 +846,27 @@ class EstopRepositoryImpl @Inject constructor(
         }
     }
 
-    private fun requireHost() {
-        if (hostRepository.activeProfile.value == null) {
-            throw IllegalStateException("연결된 Desk 호스트가 없어 전체 봇 멈춤 상태를 변경할 수 없습니다")
+    private fun requireHostSession(): Pair<HostProfile, com.agentflow.mobile.core.network.interceptor.ActiveHostEndpoint?> {
+        val active = hostRepository.activeProfile.value
+            ?: throw IllegalStateException("연결된 Desk 호스트가 없어 전체 봇 멈춤 상태를 변경할 수 없습니다")
+        if (sessionExpiry.isExpired(active)) throw UnauthorizedSessionException()
+        val endpoint = registry.snapshot()?.takeIf { it.baseUrl == active.baseUrl }
+        return active to endpoint
+    }
+
+    private fun expireIfCurrent(
+        host: HostProfile,
+        endpoint: com.agentflow.mobile.core.network.interceptor.ActiveHostEndpoint?,
+    ) {
+        val current = hostRepository.activeProfile.value
+        val matchesHost = current != null &&
+            current.id == host.id &&
+            current.baseUrl == host.baseUrl &&
+            current.pairedAtEpochMs == host.pairedAtEpochMs
+        val matchesEndpoint = endpoint == null || registry.snapshot() === endpoint
+        if (matchesHost && matchesEndpoint) {
+            endpoint?.let(registry::notifyUnauthorized)
+            sessionExpiry.expire(host)
         }
     }
 

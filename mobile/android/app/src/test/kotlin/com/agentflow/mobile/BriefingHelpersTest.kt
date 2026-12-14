@@ -19,6 +19,7 @@ import com.agentflow.mobile.ui.screens.HomeStatusPillAction
 import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -216,5 +217,20 @@ class BriefingHelpersTest {
 
         val reset = BriefingReducer.selectModel(BriefingUiState(), null)
         assertEquals("기본 모델", reset.selectedModel?.label ?: reset.currentModel ?: "기본 모델")
+    }
+
+    @Test
+    fun isConnectivityErrorMatchesTransportFailuresAndIgnoresAppToolTimeouts() {
+        assertTrue(HomeBriefingHelpers.isConnectivityError("Failed to connect to /10.0.2.2:19122"))
+        assertTrue(HomeBriefingHelpers.isConnectivityError("connect timed out"))
+        assertTrue(HomeBriefingHelpers.isConnectivityError("Read timed out"))
+        assertTrue(HomeBriefingHelpers.isConnectivityError("Socket timeout"))
+        assertTrue(HomeBriefingHelpers.isConnectivityError("Unable to resolve host \"desk.local\""))
+
+        assertFalse(HomeBriefingHelpers.isConnectivityError("Tool execution timed out after 30s"))
+        assertFalse(HomeBriefingHelpers.isConnectivityError("Provider CLI command timeout"))
+        assertFalse(HomeBriefingHelpers.isConnectivityError("작업이 timeout으로 중단되었습니다"))
+        assertFalse(HomeBriefingHelpers.isConnectivityError(null))
+        assertFalse(HomeBriefingHelpers.isConnectivityError("   "))
     }
 }

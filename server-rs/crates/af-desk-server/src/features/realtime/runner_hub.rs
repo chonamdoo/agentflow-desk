@@ -305,19 +305,33 @@ async fn handle_session_lifecycle_event(
     {
         Ok(Some((session, seq))) => {
             sync_db_events_and_notify(db, realtime).await;
-            json!({
-                "type": "lifecycle_recorded",
-                "recorded": true,
-                "event": kind,
-                "sessionId": session.id,
-                "status": session.status,
-                "seq": seq,
-                "session": session
-            })
+            match af_desk_db::serialize_session_record_value(&session) {
+                Ok(session_value) => json!({
+                    "type": "lifecycle_recorded",
+                    "recorded": true,
+                    "event": kind,
+                    "sessionId": session.id,
+                    "status": session.status,
+                    "seq": seq,
+                    "session": session_value
+                }),
+                Err(err) => json!({
+                    "type": "lifecycle_error",
+                    "code": "invalid_session_role",
+                    "message": err.to_string(),
+                    "event": kind
+                }),
+            }
         }
         Ok(None) => json!({
             "type": "lifecycle_recorded",
             "recorded": false,
+            "event": kind
+        }),
+        Err(af_desk_db::DbError::InvalidInput { code, message }) => json!({
+            "type": "lifecycle_error",
+            "code": code,
+            "message": message,
             "event": kind
         }),
         Err(err) => json!({

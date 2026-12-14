@@ -145,6 +145,27 @@ fn apply_status_update_on_tx(
     if is_terminal_af_delegation_status(&existing.status) {
         return Ok((existing, false));
     }
+    if status == AF_DELEGATION_STATUS_PENDING && existing.status != AF_DELEGATION_STATUS_PENDING {
+        return Err(DbError::Conflict {
+            code: "invalid_af_delegation_transition",
+            message: format!(
+                "Cannot revert af delegation {} from {} to PENDING",
+                existing.delegation_id, existing.status
+            ),
+        });
+    }
+    if let (Some(bound), Some(incoming)) =
+        (existing.af_run_id.as_deref(), update.af_run_id.as_deref())
+        && bound != incoming
+    {
+        return Err(DbError::Conflict {
+            code: "af_delegation_run_mismatch",
+            message: format!(
+                "Af delegation {} is bound to run {bound}, not {incoming}",
+                existing.delegation_id
+            ),
+        });
+    }
     let next_af_run_id = update.af_run_id.clone().or(existing.af_run_id);
     let next_run_done_sha = update
         .run_done_sha
@@ -392,6 +413,21 @@ impl DeskDb {
                         message: "Emergency stop is active".to_string(),
                     });
                 }
+                if submit_json.is_some()
+                    && let Some(bot_state) = tx
+                        .query_row(
+                            "SELECT state FROM bots WHERE bot_id = ?1 LIMIT 1",
+                            [bot_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                    && bot_state != "active"
+                {
+                    return Err(DbError::Conflict {
+                        code: "bot_not_active",
+                        message: format!("Bot {bot_id} is not active (state={bot_state})"),
+                    });
+                }
                 let estop_epoch = estop_epoch_on_conn(tx)?;
                 if let Some(consume) = approval {
                     let owner: Option<(String, String)> = tx
@@ -564,6 +600,20 @@ impl DeskDb {
         input: &AfDelegationCompletion,
     ) -> Result<(AfDelegationRecord, bool), DbError> {
         let seal = &input.seal;
+        if seal.step_id.trim().is_empty()
+            || seal.af_run_id.trim().is_empty()
+            || seal.repo_id.trim().is_empty()
+            || seal.head_commit_sha.trim().is_empty()
+            || seal.run_done_event_sha256.trim().is_empty()
+            || seal.tamper_verdict_sha256.trim().is_empty()
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_af_run_seal",
+                message:
+                    "AfRunSeal requires non-empty stepId, afRunId, repoId, and verification hashes"
+                        .to_string(),
+            });
+        }
         let status_update = UpdateAfDelegationStatusInput {
             delegation_id: input.delegation_id.clone(),
             status: AF_DELEGATION_STATUS_DONE_VERIFIED.to_string(),
@@ -575,6 +625,34 @@ impl DeskDb {
         let normalized = NormalizedStatusUpdate::new(&status_update)?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let existing = load_af_delegation_by_id(tx, &input.delegation_id)?;
+                if is_terminal_af_delegation_status(&existing.status) {
+                    return Ok((existing, false));
+                }
+                if seal.repo_id.trim() != existing.repo_id
+                    || seal.step_id.trim() != existing.step_id
+                {
+                    return Err(DbError::Conflict {
+                        code: "af_delegation_seal_mismatch",
+                        message: format!(
+                            "AfRunSeal does not match delegation {} repo or step",
+                            existing.delegation_id
+                        ),
+                    });
+                }
+                if existing
+                    .af_run_id
+                    .as_deref()
+                    .is_some_and(|bound| bound != seal.af_run_id.trim())
+                {
+                    return Err(DbError::Conflict {
+                        code: "af_delegation_run_mismatch",
+                        message: format!(
+                            "AfRunSeal afRunId does not match delegation {}",
+                            existing.delegation_id
+                        ),
+                    });
+                }
                 let (record, transitioned) = apply_status_update_on_tx(tx, &normalized)?;
                 if transitioned {
                     tx.execute(
@@ -786,12 +864,13 @@ impl DeskDb {
                         message: format!("Conversation {conv_id} is queued for purge"),
                     });
                 }
-                let changed = tx.execute(
-                    "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at)
-                     VALUES (?1, ?2, NULL, ?3, ?3)
-                     ON CONFLICT(conversation_id) DO UPDATE SET updated_at = excluded.updated_at
-                     WHERE bot_conversations.bot_id = excluded.bot_id",
-                    params![conv_id, canonical_bot_id, now],
+                let changed = crate::write_bots::upsert_bot_conversation_with_floor_on_conn(
+                    tx,
+                    &conv_id,
+                    &canonical_bot_id,
+                    None,
+                    now,
+                    true,
                 )?;
                 if changed == 0 {
                     return Err(DbError::Conflict {
@@ -1070,5 +1149,320 @@ mod tests {
             .expect("list messages");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["content"], "코딩 위임 완료 (run-42)");
+    }
+
+    #[test]
+    fn c56_delegation_rejects_pending_regression_and_foreign_run_or_seal_hijack() {
+        let db =
+            DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+        let created = db
+            .create_af_delegation(&CreateAfDelegationInput {
+                delegation_id: Some("del-c56-owned".to_string()),
+                request_id: "55555555-5555-4555-8555-555555555555".to_string(),
+                bot_id: "bot-c56".to_string(),
+                run_id: "bot:bot-c56:step-owned".to_string(),
+                step_id: "step-owned".to_string(),
+                repo_id: "proj-owned".to_string(),
+                task: "Owned independent coding task".to_string(),
+                taint: false,
+                af_run_id: Some("af-run-owned".to_string()),
+                status: AF_DELEGATION_STATUS_RUNNING.to_string(),
+                receipt_json: None,
+            })
+            .expect("create owned delegation");
+
+        let revert_err = db
+            .update_af_delegation_status(&UpdateAfDelegationStatusInput {
+                delegation_id: created.delegation_id.clone(),
+                status: AF_DELEGATION_STATUS_PENDING.to_string(),
+                af_run_id: None,
+                run_done_event_sha256: None,
+                tamper_verdict_sha256: None,
+                receipt_json: None,
+            })
+            .expect_err("cannot revert running delegation to pending");
+        assert!(matches!(
+            revert_err,
+            DbError::Conflict {
+                code: "invalid_af_delegation_transition",
+                ..
+            }
+        ));
+
+        let foreign_run_err = db
+            .update_af_delegation_status(&UpdateAfDelegationStatusInput {
+                delegation_id: created.delegation_id.clone(),
+                status: AF_DELEGATION_STATUS_NEEDS_YOU.to_string(),
+                af_run_id: Some("af-run-foreign".to_string()),
+                run_done_event_sha256: None,
+                tamper_verdict_sha256: None,
+                receipt_json: None,
+            })
+            .expect_err("cannot overwrite bound af_run_id");
+        assert!(matches!(
+            foreign_run_err,
+            DbError::Conflict {
+                code: "af_delegation_run_mismatch",
+                ..
+            }
+        ));
+
+        let valid_seal = AfRunSeal {
+            step_id: "step-owned".to_string(),
+            af_run_id: "af-run-owned".to_string(),
+            repo_id: "proj-owned".to_string(),
+            head_commit_sha: "1".repeat(40),
+            run_done_event_sha256: "2".repeat(64),
+            tamper_verdict_sha256: "3".repeat(64),
+            scope_exec_output_sha256: "4".repeat(64),
+            composite_artifact_sha256: "5".repeat(64),
+            artifact_sha256: "6".repeat(64),
+        };
+
+        for (label, bad_seal, expected_code) in [
+            (
+                "foreign repo",
+                AfRunSeal {
+                    repo_id: "proj-other".to_string(),
+                    ..valid_seal.clone()
+                },
+                "af_delegation_seal_mismatch",
+            ),
+            (
+                "foreign step",
+                AfRunSeal {
+                    step_id: "step-other".to_string(),
+                    ..valid_seal.clone()
+                },
+                "af_delegation_seal_mismatch",
+            ),
+            (
+                "foreign af_run_id",
+                AfRunSeal {
+                    af_run_id: "af-run-other".to_string(),
+                    ..valid_seal.clone()
+                },
+                "af_delegation_run_mismatch",
+            ),
+            (
+                "empty hash",
+                AfRunSeal {
+                    run_done_event_sha256: "   ".to_string(),
+                    ..valid_seal.clone()
+                },
+                "invalid_af_run_seal",
+            ),
+        ] {
+            let err = db
+                .complete_af_delegation_verified(&AfDelegationCompletion {
+                    delegation_id: created.delegation_id.clone(),
+                    receipt_json: json!({ "case": label }),
+                    seal: bad_seal,
+                })
+                .expect_err(label);
+            match err {
+                DbError::Conflict { code, .. } | DbError::InvalidInput { code, .. } => {
+                    assert_eq!(code, expected_code, "{label}");
+                }
+                other => panic!("{label}: unexpected {other:?}"),
+            }
+            assert!(
+                db.get_af_run_seal(&created.delegation_id)
+                    .expect("seal check")
+                    .is_none(),
+                "{label} must not persist a seal"
+            );
+        }
+
+        let (done, transitioned) = db
+            .complete_af_delegation_verified(&AfDelegationCompletion {
+                delegation_id: created.delegation_id.clone(),
+                receipt_json: json!({ "verified": true }),
+                seal: valid_seal.clone(),
+            })
+            .expect("matching seal completes");
+        assert!(transitioned);
+        assert_eq!(done.status, AF_DELEGATION_STATUS_DONE_VERIFIED);
+        assert_eq!(
+            db.get_af_run_seal(&created.delegation_id)
+                .expect("read seal"),
+            Some(valid_seal)
+        );
+    }
+
+    #[test]
+    fn c56_submit_delegation_rejects_inactive_bot_without_consuming_approval() {
+        let db =
+            DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+        db.create_bot(&json!({
+            "botId": "bot-c56-paused",
+            "slug": "bot-c56-paused",
+            "displayName": "Paused Coder",
+            "kind": "specialist",
+            "role": "coding"
+        }))
+        .expect("create bot");
+        let payload = af_delegate_payload_sha256("proj-c56", "independent task");
+        let run_id = "bot:bot-c56-paused:step-c56-1";
+        let step_id = "step-c56-1";
+        let created_approval = db
+            .create_bot_approval_bound(crate::write_bots::CreateBotApprovalBoundInput {
+                bot_id: "bot-c56-paused",
+                run_id,
+                action_id: step_id,
+                action_class: "af_delegate",
+                reversible: false,
+                tainted: false,
+                payload_sha256: &payload,
+                ttl_sec: 600,
+                channel: None,
+            })
+            .expect("create approval");
+        let approval_id = created_approval["approvalId"]
+            .as_str()
+            .expect("approval id")
+            .to_string();
+        let policy_epoch = created_approval["policyEpoch"].as_i64().expect("epoch");
+        db.approve_bot_approval_only("bot-c56-paused", &approval_id, "local-human")
+            .expect("approve");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots SET state = 'paused' WHERE bot_id = 'bot-c56-paused'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("pause bot");
+
+        let input = CreateAfDelegationInput {
+            delegation_id: None,
+            request_id: af_protocol::af_delegation_request_id(run_id, step_id),
+            bot_id: "bot-c56-paused".to_string(),
+            run_id: run_id.to_string(),
+            step_id: step_id.to_string(),
+            repo_id: "proj-c56".to_string(),
+            task: "independent task".to_string(),
+            taint: false,
+            af_run_id: None,
+            status: AF_DELEGATION_STATUS_PENDING.to_string(),
+            receipt_json: None,
+        };
+        let consume = AfDelegationApprovalConsume {
+            approval_id: approval_id.clone(),
+            actor: "local-human".to_string(),
+            payload_sha256: payload,
+            policy_epoch,
+        };
+        let err = db
+            .submit_af_delegation(&input, &json!({ "startBody": {} }), Some(&consume))
+            .expect_err("paused bot must not submit delegation");
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "bot_not_active",
+                ..
+            }
+        ));
+        assert!(
+            db.list_af_delegations(Some("proj-c56"), Some("bot-c56-paused"))
+                .expect("list")
+                .is_empty()
+        );
+        let consumed_at: Option<i64> = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT consumed_at FROM bot_approvals WHERE approval_id = ?1",
+                    [&approval_id],
+                    |r| r.get(0),
+                )
+                .map_err(DbError::from)
+            })
+            .expect("read approval");
+        assert!(
+            consumed_at.is_none(),
+            "paused bot refusal must not consume approval"
+        );
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots SET state = 'active' WHERE bot_id = 'bot-c56-paused'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("resume bot");
+        let submitted = db
+            .submit_af_delegation(&input, &json!({ "startBody": {} }), Some(&consume))
+            .expect("active bot submits once");
+        assert_eq!(submitted.status, AF_DELEGATION_STATUS_PENDING);
+        assert_eq!(
+            db.list_af_delegations(Some("proj-c56"), Some("bot-c56-paused"))
+                .expect("list after")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn c56_append_notice_enforces_owner_and_purge_boundaries() {
+        let db =
+            DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+        for (bot_id, slug) in [("bot-owner-a", "owner-a"), ("bot-owner-b", "owner-b")] {
+            db.create_bot(&json!({
+                "botId": bot_id,
+                "slug": slug,
+                "displayName": slug,
+                "role": "coding"
+            }))
+            .expect("create bot");
+        }
+        db.append_bot_chat_notice_message(
+            "bot-owner-a",
+            Some("conv-owner-a"),
+            "owned notice",
+            Some("run-owned-1"),
+            Some("proj-1"),
+        )
+        .expect("owner writes notice");
+        let cross_owner = db
+            .append_bot_chat_notice_message(
+                "bot-owner-b",
+                Some("conv-owner-a"),
+                "foreign notice",
+                Some("run-foreign-1"),
+                Some("proj-1"),
+            )
+            .expect_err("foreign bot cannot write into another bot conversation");
+        assert!(matches!(
+            cross_owner,
+            DbError::Conflict {
+                code: "bot_conversation_mismatch",
+                ..
+            }
+        ));
+        assert_eq!(
+            db.list_bot_chat_messages("bot-owner-a", Some("conv-owner-a"))
+                .expect("list")
+                .len(),
+            1
+        );
+        db.enqueue_history_purge("bot_conversation", "conv-owner-a")
+            .expect("enqueue purge");
+        let purged_err = db
+            .append_bot_chat_notice_message(
+                "bot-owner-a",
+                Some("conv-owner-a"),
+                "post-purge notice",
+                Some("run-owned-2"),
+                Some("proj-1"),
+            )
+            .expect_err("purging conversation rejects late notice");
+        assert!(matches!(
+            purged_err,
+            DbError::NotFound {
+                code: "conversation_not_found",
+                ..
+            }
+        ));
     }
 }
