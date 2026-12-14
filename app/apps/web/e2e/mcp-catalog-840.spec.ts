@@ -3,36 +3,35 @@ import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
-async function pairReadonlyDevice(serverUrl: string, hostToken: string): Promise<string> {
-  const createRes = await fetch(`${serverUrl}/api/network/pairing/create`, {
+async function pairReadonlyDevice(
+  serverUrl: string,
+  hostToken: string,
+): Promise<{ base: string; token: string }> {
+  const createRes = await fetch(`${serverUrl}/api/network/mobile-pair`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${hostToken}`,
       "content-type": "application/json",
     },
     body: JSON.stringify({
-      deviceName: "c30-840-readonly",
-      clientKind: "mobile",
-      permission: "readonly",
+      scope: "mobile:readonly",
+      allowLoopback: true,
     }),
   });
-  expect(createRes.status).toBe(201);
-  const created = (await createRes.json()) as { pairingToken: string; qrPayload: string };
-  const parsed = new URL(created.qrPayload);
-  const challenge = parsed.searchParams.get("challenge") ?? "";
-  const redeemRes = await fetch(`${serverUrl}/api/network/pairing/redeem`, {
+  expect(createRes.status).toBe(200);
+  const created = (await createRes.json()) as { code: string };
+  const exchangeRes = await fetch(`${serverUrl}/api/auth/pair/exchange`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
-      pairingToken: created.pairingToken,
-      challenge,
+      code: created.code,
+      scope: "mobile:readonly",
       deviceName: "c30-840-readonly",
-      clientKind: "mobile",
     }),
   });
-  expect(redeemRes.status).toBe(201);
-  const redeemed = (await redeemRes.json()) as { token: string };
-  return redeemed.token;
+  expect(exchangeRes.status).toBe(200);
+  const exchanged = (await exchangeRes.json()) as { sessionToken: string; boundHost: string };
+  return { base: `http://${exchanged.boundHost}`, token: exchanged.sessionToken };
 }
 
 test("C30 (#840 / #1292): real server builtin catalog + installed row, /installs 503 preserves prior row & recovers, and 403 readonly separation across wide and 390px touch", async ({
@@ -124,19 +123,19 @@ test("C30 (#840 / #1292): real server builtin catalog + installed row, /installs
     });
     await expect(widePage.getByTestId("mcp-install-id-playwright")).toHaveText("playwright");
 
-    const readonlyToken = await pairReadonlyDevice(server.url, server.token);
-    const readonlyCatalogRes = await fetch(`${server.url}/api/mcp-marketplace/catalog`, {
-      headers: { authorization: `Bearer ${readonlyToken}` },
+    const readonlyDev = await pairReadonlyDevice(server.url, server.token);
+    const readonlyCatalogRes = await fetch(`${readonlyDev.base}/api/mcp-marketplace/catalog`, {
+      headers: { authorization: `Bearer ${readonlyDev.token}` },
     });
     expect(readonlyCatalogRes.status).toBe(200);
-    const readonlyInstallsRes = await fetch(`${server.url}/api/mcp-marketplace/installs`, {
-      headers: { authorization: `Bearer ${readonlyToken}` },
+    const readonlyInstallsRes = await fetch(`${readonlyDev.base}/api/mcp-marketplace/installs`, {
+      headers: { authorization: `Bearer ${readonlyDev.token}` },
     });
     expect(readonlyInstallsRes.status).toBe(200);
-    const readonlyPreviewRes = await fetch(`${server.url}/api/mcp-marketplace/preview`, {
+    const readonlyPreviewRes = await fetch(`${readonlyDev.base}/api/mcp-marketplace/preview`, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${readonlyToken}`,
+        authorization: `Bearer ${readonlyDev.token}`,
         "content-type": "application/json",
       },
       body: JSON.stringify({
