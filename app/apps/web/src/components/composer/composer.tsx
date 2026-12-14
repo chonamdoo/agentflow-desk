@@ -144,6 +144,11 @@ export function Composer({
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     const unmodified = !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
+    if (suggestions.open && e.key === "Escape") {
+      e.preventDefault();
+      suggestions.dismiss();
+      return;
+    }
     if (suggestions.open && suggestions.items.length > 0) {
       const n = suggestions.items.length;
       if (e.key === "ArrowDown") {
@@ -160,11 +165,6 @@ export function Composer({
         e.preventDefault();
         const s = suggestions.items[suggestions.active];
         if (s && !s.disabledReason) pick(s.insert);
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        suggestions.dismiss();
         return;
       }
     }
@@ -185,7 +185,15 @@ export function Composer({
       placeholder={placeholder}
       onKeyDown={onKeyDown}
       onCaret={setCaret}
+      onOpenSuggestions={suggestions.reopen}
       textareaRef={ref}
+      shortcuts={
+        source.kind === "project" && !source.provider
+          ? "mentions"
+          : source.kind === "role" && !source.projectId
+            ? "commands"
+            : "all"
+      }
       combobox={{
         listId,
         open: suggestions.open,
@@ -260,6 +268,7 @@ export function Composer({
         <Button
           size="icon-sm"
           className="rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90"
+          data-composer-submit=""
           onClick={() => submit()}
           disabled={!canSend || sending}
           aria-label={
@@ -270,6 +279,7 @@ export function Composer({
               : t("role.send")
           }
         >
+          {!running && <span className="message-submit-label">{t("role.send")}</span>}
           {running ? mode === "steer" && canSteer ? <Zap /> : <ListPlus /> : <ArrowUp />}
         </Button>
       )}

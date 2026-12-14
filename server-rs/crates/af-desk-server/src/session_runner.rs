@@ -948,6 +948,12 @@ fn conversation_message(
     item: &Value,
     include_attachment_paths: bool,
 ) -> Option<(&'static str, String)> {
+    if matches!(
+        item.get("status").and_then(Value::as_str),
+        Some("cancelled" | "interrupted")
+    ) {
+        return None;
+    }
     match item.get("kind")?.as_str()? {
         "user_message" => {
             let text = item
@@ -1022,7 +1028,7 @@ fn prior_conversation_messages<'a>(
             continue;
         };
         match turn["status"].as_str() {
-            Some("queued") => {
+            Some("queued" | "interrupted" | "cancelled") => {
                 excluded_turn_ids.insert(id);
             }
             Some("failed") => {
@@ -1207,7 +1213,7 @@ pub(crate) fn build_resumed_unseen_activity_delta(
         let mut unseen_turn_ids = HashSet::new();
         for (tid, _, _, has_mention, is_bot_reply) in turn_order.iter().rev() {
             let status = turn_status.get(tid).copied().unwrap_or("completed");
-            if matches!(status, "failed" | "interrupted") || (*has_mention && *is_bot_reply) {
+            if status == "failed" || (*has_mention && *is_bot_reply) {
                 unseen_turn_ids.insert(*tid);
             } else {
                 break;
@@ -16379,6 +16385,140 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             ),
             None
         );
+    }
+
+    #[test]
+    fn handoff_and_structured_reseed_exclude_cancelled_and_interrupted_turns_while_preserving_completed_and_file_evidence()
+     {
+        let turns = vec![
+            json!({ "id": "t1", "status": "completed" }),
+            json!({ "id": "t2", "status": "interrupted" }),
+            json!({ "id": "t3", "status": "cancelled" }),
+            json!({ "id": "t4", "status": "interrupted" }),
+            json!({ "id": "t5", "status": "running" }),
+        ];
+        let items = vec![
+            json!({
+                "turnId": "t1",
+                "position": 1,
+                "item": { "kind": "user_message", "input": { "text": "Keep completed baseline goal" } }
+            }),
+            json!({
+                "turnId": "t1",
+                "position": 2,
+                "item": { "kind": "assistant_message", "text": "Baseline goal recorded" }
+            }),
+            json!({
+                "turnId": "t1",
+                "position": 3,
+                "item": { "kind": "assistant_message", "status": "cancelled", "text": "CANCELLED_ITEM_SENTINEL" }
+            }),
+            json!({
+                "turnId": "t2",
+                "position": 4,
+                "item": { "kind": "user_message", "input": { "text": "INTERRUPTED_RUNNING_PROMPT_SENTINEL" } }
+            }),
+            json!({
+                "turnId": "t2",
+                "position": 5,
+                "item": {
+                    "kind": "assistant_message",
+                    "status": "cancelled",
+                    "text": "",
+                    "fileEvidence": {
+                        "files": [
+                            { "path": "src/interrupted_work.rs", "action": "edit", "state": "applied" }
+                        ]
+                    }
+                }
+            }),
+            json!({
+                "turnId": "t3",
+                "position": 6,
+                "item": { "kind": "user_message", "input": { "text": "CANCELLED_STATUS_TURN_SENTINEL" } }
+            }),
+            json!({
+                "turnId": "t4",
+                "position": 7,
+                "item": { "kind": "user_message", "input": { "text": "CANCELLED_QUEUED_TURN_SENTINEL" } }
+            }),
+            json!({
+                "turnId": "t5",
+                "position": 8,
+                "item": { "kind": "user_message", "input": { "text": "Continue next valid step" } }
+            }),
+        ];
+
+        let handoff = super::build_conversation_handoff_context(&items, &turns, "t5")
+            .expect("pre-compaction handoff");
+        assert!(
+            handoff.contains("[Previous Conversation Handoff]"),
+            "{handoff}"
+        );
+        assert!(
+            handoff.contains("Keep completed baseline goal"),
+            "{handoff}"
+        );
+        assert!(handoff.contains("Baseline goal recorded"), "{handoff}");
+        for forbidden in [
+            "CANCELLED_ITEM_SENTINEL",
+            "INTERRUPTED_RUNNING_PROMPT_SENTINEL",
+            "CANCELLED_STATUS_TURN_SENTINEL",
+            "CANCELLED_QUEUED_TURN_SENTINEL",
+        ] {
+            assert!(
+                !handoff.contains(forbidden),
+                "handoff leaked {forbidden}: {handoff}"
+            );
+        }
+
+        let delta = super::build_resumed_unseen_activity_delta(&items, &turns, "t5", None);
+        assert!(
+            delta.delta_prompt.is_none(),
+            "cancelled/interrupted turns must not produce unseen resume delta: {:?}",
+            delta.delta_prompt
+        );
+
+        let reseed = super::build_structured_reseed_handoff_context(&items, &turns, "t5")
+            .expect("post-compaction structured reseed");
+        let (summary_part, handoff_part) = reseed
+            .split_once("[Previous Conversation Handoff]")
+            .expect("reseed must contain both [Conversation Summary] and [Previous Conversation Handoff]");
+        assert!(
+            summary_part.contains("[Conversation Summary]"),
+            "{summary_part}"
+        );
+        assert!(
+            summary_part.contains("Keep completed baseline goal"),
+            "{summary_part}"
+        );
+        assert!(
+            summary_part.contains("src/interrupted_work.rs"),
+            "interrupted running turn fileEvidence must remain anchored in summary: {summary_part}"
+        );
+        assert!(
+            handoff_part.contains("Keep completed baseline goal"),
+            "{handoff_part}"
+        );
+        assert!(
+            handoff_part.contains("Baseline goal recorded"),
+            "{handoff_part}"
+        );
+        for forbidden in [
+            "CANCELLED_ITEM_SENTINEL",
+            "INTERRUPTED_RUNNING_PROMPT_SENTINEL",
+            "CANCELLED_STATUS_TURN_SENTINEL",
+            "CANCELLED_QUEUED_TURN_SENTINEL",
+        ] {
+            assert!(
+                !summary_part.contains(forbidden),
+                "summary leaked {forbidden}: {summary_part}"
+            );
+            assert!(
+                !handoff_part.contains(forbidden),
+                "handoff leaked {forbidden}: {handoff_part}"
+            );
+        }
     }
 
     #[test]

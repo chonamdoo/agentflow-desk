@@ -51,6 +51,8 @@ export function applyTrigger(
   trigger: Trigger,
   replacement: string,
 ): { text: string; caret: number } {
-  const next = `${text.slice(0, trigger.start)}${replacement} ${text.slice(caret)}`;
+  const suffix = text.slice(caret);
+  const separator = trigger.kind === "command" && /^\s/.test(suffix) ? "" : " ";
+  const next = `${text.slice(0, trigger.start)}${replacement}${separator}${suffix}`;
   return { text: next, caret: trigger.start + replacement.length + 1 };
 }

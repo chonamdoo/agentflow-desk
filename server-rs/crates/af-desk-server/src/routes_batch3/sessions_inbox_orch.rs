@@ -1259,6 +1259,115 @@ pub async fn handle(
             Err(err) => db_error_response(err, &b1),
         });
     }
+    if *method == Method::GET
+        && let ["", "projects", project, "swarm", "batches", batch] =
+            path.split('/').collect::<Vec<_>>().as_slice()
+    {
+        let mut id = project.to_string();
+        match run_db(ctx.db, Registry::aliases).await {
+            Ok(registry) => registry.storage_id(&mut id),
+            Err(err) => return Some(db_error_response(err, &b1)),
+        }
+        let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
+            Arc::clone(ctx.db),
+            Arc::clone(ctx.state),
+            Arc::clone(ctx.realtime),
+            ctx.data_dir.to_owned(),
+            id,
+            None,
+        );
+        let batch_id = batch.to_string();
+        let detail = tokio::spawn(async move { backend.inspect_batch(batch_id).await })
+            .await
+            .unwrap_or_else(|_| {
+                Err(crate::orchestration::pm_mcp::PmToolError::new(
+                    "db_error",
+                    "Batch inspect task failed",
+                ))
+            });
+        return Some(match detail {
+            Ok(result) => json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp),
+            Err(err) => ctx.err(
+                match err.code.as_str() {
+                    "plan_not_found" => StatusCode::NOT_FOUND,
+                    "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
+                    _ => StatusCode::CONFLICT,
+                },
+                &err.code,
+                &err.message,
+            ),
+        });
+    }
+    if *method == Method::POST
+        && let ["", "projects", project, "swarm", "batches", batch, "retry"] =
+            path.split('/').collect::<Vec<_>>().as_slice()
+    {
+        if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+            return Some(ctx.err(
+                StatusCode::FORBIDDEN,
+                "owner_required",
+                "Only a human owner can retry a batch",
+            ));
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct BatchRetryRequest {
+            plan_sha: String,
+            slice_refs: Option<Vec<String>>,
+        }
+        let Ok(body) = serde_json::from_slice::<BatchRetryRequest>(ctx.body) else {
+            return Some(ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Expected planSha and optional sliceRefs",
+            ));
+        };
+        let mut id = project.to_string();
+        match run_db(ctx.db, Registry::aliases).await {
+            Ok(registry) => registry.storage_id(&mut id),
+            Err(err) => return Some(db_error_response(err, &b1)),
+        }
+        let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
+            Arc::clone(ctx.db),
+            Arc::clone(ctx.state),
+            Arc::clone(ctx.realtime),
+            ctx.data_dir.to_owned(),
+            id,
+            None,
+        );
+        let batch_id = batch.to_string();
+        let outcome = tokio::spawn(async move {
+            backend
+                .retry_batch_failed(batch_id, body.plan_sha, body.slice_refs)
+                .await
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(crate::orchestration::pm_mcp::PmToolError::new(
+                "db_error",
+                "Batch retry task failed",
+            ))
+        });
+        return Some(match outcome {
+            Ok(result) => json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp),
+            Err(err) => ctx.err(
+                match err.code.as_str() {
+                    "plan_not_found" => StatusCode::NOT_FOUND,
+                    "invalid_request" | "invalid_slice_ref" => StatusCode::BAD_REQUEST,
+                    "estop_active" | "protected_path" => StatusCode::FORBIDDEN,
+                    "af_board_unavailable"
+                    | "boot_hold_active"
+                    | "safe_read_only"
+                    | "capability_unavailable"
+                    | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
+                    "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
+                    _ => StatusCode::CONFLICT,
+                },
+                &err.code,
+                &err.message,
+            ),
+        });
+    }
     if *method == Method::POST
         && let [
             "",
@@ -1320,6 +1429,12 @@ pub async fn handle(
             Err(err) => ctx.err(
                 match err.code.as_str() {
                     "plan_not_found" => StatusCode::NOT_FOUND,
+                    "estop_active" | "protected_path" => StatusCode::FORBIDDEN,
+                    "af_board_unavailable"
+                    | "boot_hold_active"
+                    | "safe_read_only"
+                    | "capability_unavailable"
+                    | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
                     "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
                     _ => StatusCode::CONFLICT,
                 },

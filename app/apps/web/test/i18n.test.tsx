@@ -231,6 +231,7 @@ describe("Shell and page controls", () => {
         withRouter: true,
       },
     );
+    fireEvent.click(await screen.findByTestId("ambient-actions"));
     expect(await screen.findByText("전체 봇 멈춤")).toBeTruthy();
     bar.unmount();
 

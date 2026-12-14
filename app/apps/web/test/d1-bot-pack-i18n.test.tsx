@@ -662,7 +662,9 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
       />,
     );
     fireEvent.click(screen.getByTestId("bot-starter-chip-0"));
-    expect(textarea.value).toBe(translate("ko", "bots.pack.content_studio.starter1"));
+    expect((screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement).value).toBe(
+      translate("ko", "bots.pack.content_studio.starter1"),
+    );
     expect(onRunBot).not.toHaveBeenCalled();
 
     rerender(

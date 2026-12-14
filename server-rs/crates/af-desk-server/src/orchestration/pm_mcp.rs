@@ -1743,7 +1743,7 @@ impl PmShared {
                 plan_id: Some(stored_plan_id.clone()),
                 plan_sha: Some(stored_sha.clone()),
                 authorized_estop_epoch: estop_epoch,
-                request_id: format!("{stored_plan_id}:{}", slice.slice_ref),
+                request_id: af_desk_db::plan_slice_request_id(&stored_plan_id, &slice.slice_ref, 0),
                 pinned_provider: slice.provider.clone(),
                 pinned_model: slice.model.clone(),
                 pinned_effort: slice.effort.clone(),
