@@ -231,7 +231,7 @@ fn assert_skill_rpc(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn fake af skill mcp");
+        .expect("spawn af skill mcp");
     let mut stdin = child.stdin.take().expect("stdin");
     let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
 
@@ -243,7 +243,9 @@ fn assert_skill_rpc(
         serde_json::from_str(&line).expect("parse rpc")
     };
 
-    let init = rpc(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+    let init = rpc(
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28"}}),
+    );
     assert_eq!(init["result"]["protocolVersion"], json!("2026-07-28"));
 
     let listed = rpc(json!({
@@ -790,6 +792,116 @@ fn provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_wor
     assert!(agy_worker.skill_mcp.is_none());
 }
 
+fn assert_writing_transport(
+    provider: SupportedProvider,
+    active: &af_desk_server::skill_mcp::ActiveSkillMcpSession,
+    cwd: &Path,
+) {
+    let env = AccountRuntimeEnv {
+        env: BTreeMap::new(),
+        env_remove: Vec::new(),
+    };
+    let instructions = TurnInstructions::empty().with_section(&active.compact_index_section);
+    let transport = provider.try_launch(&TurnRequest {
+        prompt: "회고록의 흐름을 검토해 줘",
+        resume_token: None,
+        model: None,
+        effort: None,
+        instructions: &instructions,
+        handoff_context: None,
+        permission: ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),
+        isolation: IsolationScope::Bot,
+        account_env: &env,
+        routing: None,
+        readonly_mcp: None,
+        session_work_items_mcp: None,
+        skill_mcp: Some(active.attachment.clone()),
+        external_mcp: None,
+        attachments: &[],
+        extra_readable_dirs: &[],
+        cwd: Some(cwd),
+    });
+    if provider == SupportedProvider::Agy
+        && !af_desk_server::providers::agy_sandbox_profile::agy_pm_sandbox_support_for_desk(None)
+            .is_supported()
+    {
+        let Err(err) = transport else {
+            panic!("unsandboxed read-only bot")
+        };
+        assert_eq!(
+            err.capability(),
+            Some(af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly)
+        );
+        return;
+    }
+    let transport = transport.expect("writing bot transport");
+    let expected = ["skills_list", "skills_get"];
+    let attachment = &active.attachment;
+    assert_eq!(attachment.allowed_tool_names, expected);
+    match provider {
+        SupportedProvider::Claude => {
+            let TurnTransport::OneShotCli { spawn, .. } = transport else {
+                panic!("expected CLI")
+            };
+            let config = attachment.mcp_config_path.as_ref().expect("Claude config");
+            assert!(
+                spawn
+                    .args
+                    .windows(2)
+                    .any(|a| a[0] == "--mcp-config" && a[1] == config.to_string_lossy())
+            );
+            let value: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+            let server = &value["mcpServers"][SKILL_MCP_SERVER_NAME];
+            assert_eq!(server["command"], json!(attachment.command));
+            assert_eq!(server["args"], json!(attachment.args));
+            for tool in expected {
+                assert!(
+                    spawn
+                        .args
+                        .iter()
+                        .any(|a| a.contains(&format!("mcp__af_skills__{tool}")))
+                );
+            }
+        }
+        SupportedProvider::Codex => {
+            let TurnTransport::OneShotCli { spawn, .. } = transport else {
+                panic!("expected CLI")
+            };
+            let args = &spawn.args[..spawn
+                .args
+                .iter()
+                .position(|a| a == "--")
+                .expect("prompt separator")];
+            for (key, expected_value) in [
+                ("command", json!(attachment.command)),
+                ("args", json!(attachment.args)),
+                ("enabled_tools", json!(expected)),
+            ] {
+                let prefix = format!("mcp_servers.af_skills.{key}=");
+                let value = args
+                    .iter()
+                    .find_map(|a| a.strip_prefix(&prefix))
+                    .expect("Codex MCP config");
+                assert_eq!(
+                    serde_json::from_str::<Value>(value).unwrap(),
+                    expected_value
+                );
+            }
+        }
+        SupportedProvider::Agy => {
+            let TurnTransport::AcpSession { plan, .. } = transport else {
+                panic!("expected ACP")
+            };
+            let server = plan.skill_mcp.expect("Agy skill MCP");
+            assert_eq!(server.allowed_tool_names, expected);
+            let entry = server.acp_server_entry();
+            assert_eq!(entry["name"], json!(SKILL_MCP_SERVER_NAME));
+            assert_eq!(entry["command"], json!(attachment.command));
+            assert_eq!(entry["args"], json!(attachment.args));
+        }
+    }
+}
+
 #[tokio::test]
 async fn writing_editor_backfills_once_and_serves_the_reviewed_skill_over_mcp() {
     use af_desk_server::routes_batch3::bots_platform::backfill_default_bot_skills_on_boot;
@@ -802,7 +914,7 @@ async fn writing_editor_backfills_once_and_serves_the_reviewed_skill_over_mcp() 
         .create_bot(&json!({
             "slug": "my-editor",
             "displayName": "내 편집자",
-            "role": "퇴고",
+            "role": "원고 분석과 퇴고",
             "originTemplateId": "writing-editor",
             "instructionsMd": "내 말투 유지",
             "writeMode": "read_only",
@@ -823,30 +935,35 @@ async fn writing_editor_backfills_once_and_serves_the_reviewed_skill_over_mcp() 
         Some("내 말투 유지")
     );
 
-    let release = find_reviewed_release("write-for-work", "1.0.0")
-        .unwrap()
-        .unwrap();
-    let active = maybe_prepare_bot_skill_mcp_with_af_bin(
-        Arc::clone(&db),
-        data_dir,
-        id,
-        PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp")),
-        SupportedProvider::Claude,
-        false,
-    )
-    .await
-    .expect("writing skill MCP");
-    assert_eq!(active.skill_count, 1);
-    assert!(
-        active
-            .compact_index_section
-            .contains("<<<skill-mcp write-for-work ")
-    );
-    assert_skill_rpc(
-        &active,
-        "write-for-work",
-        &sha256_lower_hex(release.raw_skill_md),
-    );
+    for provider in SupportedProvider::ALL {
+        let active = maybe_prepare_bot_skill_mcp_with_af_bin(
+            Arc::clone(&db),
+            data_dir.clone(),
+            id,
+            PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp")),
+            provider,
+            false,
+        )
+        .await
+        .expect("writing skill MCP");
+        assert_writing_transport(provider, &active, &data_dir);
+        assert_eq!(active.skill_count, 2);
+        assert_eq!(active.mandatory_count, 0);
+        for name in ["write-for-work", "edit-manuscript"] {
+            let release = find_reviewed_release(name, "1.0.0").unwrap().unwrap();
+            assert!(
+                active
+                    .compact_index_section
+                    .contains(&format!("<<<skill-mcp {name} "))
+            );
+            assert!(
+                !active
+                    .compact_index_section
+                    .contains(&release.parsed.instructions_md)
+            );
+            assert_skill_rpc(&active, name, &sha256_lower_hex(release.raw_skill_md));
+        }
+    }
 }
 
 #[tokio::test]

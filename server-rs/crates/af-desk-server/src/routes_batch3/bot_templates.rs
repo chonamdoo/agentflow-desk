@@ -22,7 +22,7 @@ use crate::qa_browser::policy::decode_base64;
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::bots_platform::{
-    default_bots_root, default_template_skill, ensure_default_skills_for_bot,
+    default_bots_root, default_template_skills, ensure_default_skills_for_bot,
 };
 use crate::routes_batch3::connectors_runtime::safe_connector_http_request;
 use crate::routes_wave0::json_response_opts;
@@ -787,11 +787,11 @@ async fn persist_preview_resp(
     let mut pack = json!({ "packId": pack_id, "packVersion": 1, "title": chosen.title, "summary": chosen.summary, "instructionsMd": chosen.instructions_md, "skills": [], "routines": chosen.routines, "autonomyLevel": 0, "providerBinding": Value::Null, "enabledCapabilities": [] });
     let pack_sha = sha256_lower_hex(format!("pack:{bundle_sha}").as_bytes());
     let mut preview_key = format!("{bundle_sha}:{pack_sha}:{format}:{}", chosen.slug);
-    if let Some(id) = pack_id_override
-        && let Some((skill, version)) = default_template_skill(id)
-    {
-        preview_key.push_str(&format!(":{id}:{skill}@{version}"));
-        pack["originTemplateId"] = json!(id);
+    if let Some(id) = pack_id_override {
+        for (skill, version) in default_template_skills(id) {
+            preview_key.push_str(&format!(":{id}:{skill}@{version}"));
+            pack["originTemplateId"] = json!(id);
+        }
     }
     let prev_sha = sha256_lower_hex(preview_key.as_bytes());
     let loss = json!({ "droppedKeys": dropped, "droppedMultiAgentTopology": agents.len() > 1, "splitAgentPreviews": split_previews });
@@ -1028,8 +1028,13 @@ async fn handle_template_preview(
     let spec = ("bot_md", None, title, Some(tid.as_str()), false);
     let (ep, prev, wire, _) = persist_preview_resp(ctx, b1, files, spec).await?;
     let mut response = json!({ "templateId": tid, "policyEpoch": ep, "listing": listing, "preview": prev, "files": wire });
-    if let Some((skill, version)) = default_template_skill(&tid) {
-        response["defaultSkill"] = json!({"skillId": skill, "version": version});
+    let skills: Vec<_> = default_template_skills(&tid)
+        .iter()
+        .map(|(skill, version)| json!({"skillId": skill, "version": version}))
+        .collect();
+    if let Some(first) = skills.first() {
+        response["defaultSkill"] = first.clone();
+        response["defaultSkills"] = Value::Array(skills);
     }
     Ok(ok_no_store(ctx, StatusCode::OK, &response))
 }
@@ -1192,7 +1197,7 @@ async fn handle_pack_commit(
             .to_string(),
         origin_template_id: jstr(&body, &["originTemplateId"])
             .filter(|id| {
-                default_template_skill(id).is_none()
+                default_template_skills(id).is_empty()
                     || !CATALOG
                         .templates
                         .iter()

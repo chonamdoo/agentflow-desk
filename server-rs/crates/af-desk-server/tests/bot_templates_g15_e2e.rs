@@ -318,9 +318,11 @@ async fn writing_editor_direct_creation_equips_only_matching_bots() {
             req_json(h.port(), "GET", &format!("/api/bots/{id}/skills"), None).await;
         assert_eq!(status, StatusCode::OK);
         let skills = pins["skills"].as_array().unwrap();
-        assert_eq!(skills.len(), usize::from(expected), "{slug}");
+        assert_eq!(skills.len(), if expected { 2 } else { 0 }, "{slug}");
         if expected {
-            assert_eq!(skills[0]["skillId"], "write-for-work");
+            for skill in ["write-for-work", "edit-manuscript"] {
+                assert!(skills.iter().any(|pin| pin["skillId"] == skill));
+            }
         }
     }
     h.shutdown().await;
@@ -367,9 +369,16 @@ async fn writing_editor_is_available_without_setup_and_installs_read_only() {
     let (status, skills) = req_json(p, "GET", &format!("/api/bots/{id}/skills"), None).await;
     assert_eq!(status, StatusCode::OK);
     let pinned = skills["skills"].as_array().unwrap();
-    assert_eq!(pinned.len(), 1);
-    assert_eq!(pinned[0]["skillId"], "write-for-work");
-    assert_eq!(pinned[0]["version"], "1.0.0");
+    let displayed = item["bundledSkills"].as_array().unwrap();
+    assert_eq!(displayed.len(), 2);
+    assert_eq!(pinned.len(), displayed.len());
+    for skill in displayed {
+        assert!(
+            pinned
+                .iter()
+                .any(|pin| pin["skillId"] == skill["skillId"] && pin["version"] == "1.0.0")
+        );
+    }
     let skill_root = h
         .root
         .join("data/bots")
@@ -378,8 +387,16 @@ async fn writing_editor_is_available_without_setup_and_installs_read_only() {
     assert!(skill_root.join("SKILL.md").is_file());
     assert!(skill_root.join("references/plain-language.md").is_file());
     let instructions = bot["instructionsMd"].as_str().expect("saved instructions");
-    for clause in ["메모", "첫 독자", "말투", "원문과 수정안", "전송·게시하지"]
-    {
+    for clause in [
+        "메모",
+        "첫 독자",
+        "말투",
+        "원문과 수정안",
+        "전송·게시하지",
+        "독자의 반론",
+        "3~4가지",
+        "다시 읽고",
+    ] {
         assert!(instructions.contains(clause), "missing {clause}");
     }
     h.shutdown().await;
@@ -400,6 +417,13 @@ async fn check_builtin_install(p: u16, template: &str) -> Value {
     assert_eq!(prev_resp["preview"]["forced"]["scriptsInert"], true);
     assert!(prev_resp["preview"]["pack"]["skills"].is_array());
     if template == "writing-editor" {
+        assert_eq!(
+            prev_resp["defaultSkills"],
+            json!([
+                {"skillId":"write-for-work","version":"1.0.0"},
+                {"skillId":"edit-manuscript","version":"1.0.0"}
+            ])
+        );
         assert_eq!(
             prev_resp["defaultSkill"],
             json!({"skillId":"write-for-work","version":"1.0.0"})

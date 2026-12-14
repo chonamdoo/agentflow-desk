@@ -124,14 +124,16 @@ export async function fetchBotTemplatePreview(
     readonly policyEpoch?: number;
     readonly listing: BotTemplateListingV1;
     readonly defaultSkill?: { readonly skillId: string; readonly version: string };
+    readonly defaultSkills?: readonly { readonly skillId: string; readonly version: string }[];
     readonly preview: InstallIntentPreview;
     readonly files: ImportBundleFile[];
   }>(res);
   const preview = toPackInstallPreview(raw.preview, raw.listing.titleKo);
-  const defaultId = raw.defaultSkill?.skillId;
-  const included = raw.preview.pack?.skills?.some((skill) => skill.skillId === defaultId);
+  const defaults = raw.defaultSkills ?? (raw.defaultSkill ? [raw.defaultSkill] : []);
+  const skillIds = new Set(raw.preview.pack?.skills?.map((skill) => skill.skillId));
+  for (const skill of defaults) skillIds.add(skill.skillId);
   return {
-    preview: defaultId && !included ? { ...preview, skillsCount: preview.skillsCount + 1 } : preview,
+    preview: { ...preview, skillsCount: skillIds.size },
     files: raw.files,
     fallbackName: raw.listing.titleKo,
     ...(typeof raw.policyEpoch === "number" ? { policyEpoch: raw.policyEpoch } : {}),

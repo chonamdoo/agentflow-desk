@@ -8562,8 +8562,13 @@ mod tests {
             tpl.bundle_items[0].detail
         );
         assert_eq!(
+            entry["listing"]["bundledSkills"][1]["skillId"],
+            tpl.bundle_items[1].detail
+        );
+        assert_eq!(tpl.bundle_items[1].status, BundleItemStatus::Included);
+        assert_eq!(
             entry["listing"]["defaultTriggers"][0]["whenKo"],
-            tpl.bundle_items[1].title
+            tpl.bundle_items[2].title
         );
         assert_eq!(tpl.bundle_items[0].status, BundleItemStatus::Included);
         state.apply_template(tpl);
