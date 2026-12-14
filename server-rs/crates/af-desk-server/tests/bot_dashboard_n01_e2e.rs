@@ -2043,7 +2043,7 @@ async fn c13_r2_legacy_hash_upgrade_and_concurrent_publish_rollback_parity() {
                  visibility, allowed_readers_json, bundle_path, compiled_sha256, source_sha256, \
                  data_snapshot_sha256, assets_sha256, style_sha256, compiler_version, created_at, updated_at) \
                  VALUES (?1, ?2, 'local-human', ?3, ?4, 1, 'private', '[]', ?5, ?6, ?6, ?6, ?6, ?6, 'v1', ?7, ?7)",
-                rusqlite::params![
+                af_desk_db::rusqlite::params![
                     page_id,
                     bot_a,
                     title,
