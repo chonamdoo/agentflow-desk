@@ -3,6 +3,7 @@
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/geist";
 @import "@fontsource-variable/geist-mono";
+@import "./styles/generated-spacing.css";
 
 @source "../node_modules/streamdown/dist/*.js";
 
@@ -203,15 +204,6 @@
   --t-3xs: 10px;
   --lh-3xs: 13px;
 
-  --s1u: 4px;
-  --s2u: 8px;
-  --s3u: 12px;
-  --s4u: 16px;
-  --s5u: 20px;
-  --s6u: 24px;
-  --s7u: 32px;
-  --s8u: 48px;
-  --s9u: 72px;
   --recovery-gap: calc((var(--s3u) + var(--s4u)) / 2);
   --recovery-stroke: 1px;
 
