@@ -56,6 +56,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
@@ -398,7 +399,7 @@ fun WorkingCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 15.dp, vertical = 10.dp),
+                    .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2_5u),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(11.dp),
             ) {
@@ -486,7 +487,7 @@ fun WorkingCard(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 15.dp, vertical = 11.dp),
+                        .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -747,7 +748,7 @@ private fun WorkingStepsList(steps: List<WorkingStep>) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .alpha(if (isSkipped) WORKING_SKIPPED_STEP_ALPHA else 1f)
-                    .padding(horizontal = 15.dp, vertical = 10.dp),
+                    .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2_5u),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -821,7 +822,7 @@ private fun WorkingStreamingProse(text: String) {
         color = tokens.fg2,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 15.dp, vertical = 13.dp),
+            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
     )
 }
 
@@ -847,9 +848,10 @@ private fun WorkingNoteRow(note: WorkingNote) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .testTag("working-note-row")
             .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
         verticalAlignment = Alignment.Top,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
     ) {
         Icon(
             imageVector = icon,
@@ -866,7 +868,9 @@ private fun WorkingNoteRow(note: WorkingNote) {
                 lineHeight = 18.sp,
             ),
             color = tokens.fg3,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .testTag("working-note-text"),
         )
     }
 }
@@ -882,7 +886,7 @@ private fun WorkingDetailDrawer(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 15.dp, vertical = 13.dp),
+            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
         verticalArrangement = Arrangement.spacedBy(13.dp),
     ) {
         details.fullCommand?.takeIf { it.isNotBlank() }?.let { command ->

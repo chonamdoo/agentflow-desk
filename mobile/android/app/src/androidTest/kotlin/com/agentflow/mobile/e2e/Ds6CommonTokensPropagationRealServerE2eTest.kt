@@ -23,6 +23,11 @@ import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.TextAction
+import com.agentflow.mobile.core.designsystem.components.WorkingCard
+import com.agentflow.mobile.core.designsystem.components.WorkingCardModel
+import com.agentflow.mobile.core.designsystem.components.WorkingNote
+import com.agentflow.mobile.core.designsystem.components.WorkingNoteKind
+import com.agentflow.mobile.core.designsystem.components.WorkingStage
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
@@ -107,6 +112,18 @@ class Ds6CommonTokensPropagationRealServerE2eTest {
                                 .fillMaxWidth()
                                 .testTag("ds6-unrelated-control-lg-btn"),
                         )
+                        WorkingCard(
+                            model = WorkingCardModel(
+                                title = "작업 실행 중",
+                                stage = WorkingStage.USING_TOOL,
+                                note = WorkingNote(
+                                    kind = WorkingNoteKind.WARN,
+                                    leadBold = "여백 정합 점검:",
+                                    body = "좁은 화면과 일반 화면에서 줄바꿈과 좌우 여백 대칭을 확인합니다.",
+                                ),
+                            ),
+                            modifier = Modifier.testTag("ds6-working-card"),
+                        )
                         Text(
                             text = "running=#${Integer.toHexString(observedRunningArgb).uppercase()} controlMd=${observedControlMdDp}dp",
                             color = colors.fg2,
@@ -123,6 +140,13 @@ class Ds6CommonTokensPropagationRealServerE2eTest {
         val primaryBounds = composeRule.onNodeWithTag("ds6-unrelated-control-lg-btn").fetchSemanticsNode().boundsInRoot
         val runningBounds = composeRule.onNodeWithTag("ds6-running-badge").fetchSemanticsNode().boundsInRoot
         val doneBounds = composeRule.onNodeWithTag("ds6-unrelated-done-badge").fetchSemanticsNode().boundsInRoot
+        val workingCardBounds = composeRule.onNodeWithTag("ds6-working-card").fetchSemanticsNode().boundsInRoot
+        val noteRowBounds = composeRule.onNodeWithTag("working-note-row").fetchSemanticsNode().boundsInRoot
+        val noteTextBounds = composeRule.onNodeWithTag("working-note-text").fetchSemanticsNode().boundsInRoot
+        val noteLeftInsetPx = noteRowBounds.left - workingCardBounds.left
+        val noteRightInsetPx = workingCardBounds.right - noteRowBounds.right
+        val noteTextRightMarginPx = workingCardBounds.right - noteTextBounds.right
+        val expectedNotePadPx = (AgentFlowSpacing.s4u.value * densityPx).roundToInt()
 
         val expectedMdPx = (observedControlMdDp * densityPx).roundToInt()
         val expectedLgPx = (observedControlLgDp * densityPx).roundToInt()
@@ -132,7 +156,7 @@ class Ds6CommonTokensPropagationRealServerE2eTest {
 
         Log.i(
             TAG,
-            "MEASURE theme=$prefix widthDp=$viewportDp runningArgb=#${Integer.toHexString(observedRunningArgb).uppercase()} doneArgb=#${Integer.toHexString(observedDoneArgb).uppercase()} controlMdDp=$observedControlMdDp filterH=${filterBounds.height} actionH=${actionBounds.height} primaryH=${primaryBounds.height} expectedMdPx=$expectedMdPx expectedLgPx=$expectedLgPx padL=$padLeft padR=$padRight symDiff=$symDiff runningRight=${runningBounds.right} doneRight=${doneBounds.right} rootRight=${rootBounds.right}",
+            "MEASURE theme=$prefix widthDp=$viewportDp runningArgb=#${Integer.toHexString(observedRunningArgb).uppercase()} doneArgb=#${Integer.toHexString(observedDoneArgb).uppercase()} controlMdDp=$observedControlMdDp filterH=${filterBounds.height} actionH=${actionBounds.height} primaryH=${primaryBounds.height} expectedMdPx=$expectedMdPx expectedLgPx=$expectedLgPx padL=$padLeft padR=$padRight symDiff=$symDiff noteRowW=${noteRowBounds.width} noteTextH=${noteTextBounds.height} noteLeftInset=$noteLeftInsetPx noteRightInset=$noteRightInsetPx noteTextRightMargin=$noteTextRightMarginPx expectedNotePadPx=$expectedNotePadPx runningRight=${runningBounds.right} doneRight=${doneBounds.right} rootRight=${rootBounds.right}",
         )
 
         assertEquals(expectedMdPx, filterBounds.height.roundToInt())
@@ -142,6 +166,8 @@ class Ds6CommonTokensPropagationRealServerE2eTest {
         assertTrue("Primary button clipped horizontally", primaryBounds.left >= rootBounds.left && primaryBounds.right <= rootBounds.right)
         assertTrue("Running badge clipped horizontally", runningBounds.left >= rootBounds.left && runningBounds.right <= rootBounds.right)
         assertTrue("Done badge clipped horizontally", doneBounds.left >= rootBounds.left && doneBounds.right <= rootBounds.right)
+        assertTrue("WorkingNoteRow clipped horizontally", noteRowBounds.left >= workingCardBounds.left && noteRowBounds.right <= workingCardBounds.right)
+        assertTrue("WorkingNoteRow text right margin mismatch: $noteTextRightMarginPx vs $expectedNotePadPx", abs(noteTextRightMarginPx - expectedNotePadPx) <= 1.5f)
 
         val pfd = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(
             "screencap -p /data/local/tmp/af1280ds6/$prefix.png",
