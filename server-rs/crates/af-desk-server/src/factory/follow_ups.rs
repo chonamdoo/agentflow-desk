@@ -565,7 +565,7 @@ fn is_definite_non_creation_error(err: &PortError) -> bool {
 pub(super) fn spot_check_response(
     item: &Value,
     issue_error: Option<&str>,
-    aliases: &ProjectAliasMap,
+    aliases: &Registry,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     project_response(
@@ -581,7 +581,7 @@ pub(super) async fn publish_reserved_spot_check_issue(
     item_id: String,
     repo: RepoRef,
     reservation: SpotCheckFilingReservation,
-    aliases: &ProjectAliasMap,
+    aliases: &Registry,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let note = match SpotCheckVerdict::Problem.validated_note(Some(&reservation.note)) {
