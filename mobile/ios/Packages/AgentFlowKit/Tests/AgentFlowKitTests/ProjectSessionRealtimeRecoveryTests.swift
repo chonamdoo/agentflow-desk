@@ -658,9 +658,44 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
             func increment() { lock.withLock { value += 1 } }
             var count: Int { lock.withLock { value } }
         }
+        final class AsyncGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var opened = false
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+
+            func signal() {
+                let toResume: [CheckedContinuation<Void, Never>] = lock.withLock {
+                    guard !opened else { return [] }
+                    opened = true
+                    let pending = waiters
+                    waiters = []
+                    return pending
+                }
+                for continuation in toResume {
+                    continuation.resume()
+                }
+            }
+
+            func wait() async {
+                await withCheckedContinuation { continuation in
+                    let resumeImmediately: Bool = lock.withLock {
+                        if opened {
+                            return true
+                        }
+                        waiters.append(continuation)
+                        return false
+                    }
+                    if resumeImmediately {
+                        continuation.resume()
+                    }
+                }
+            }
+        }
         let cancellations = CancellationCounter()
+        let firstFetchEntered = AsyncGate()
         let repo = ControlledProjectRepository { callIndex, _ in
             if callIndex == 1 {
+                firstFetchEntered.signal()
                 do {
                     try await Task.sleep(for: .seconds(60))
                 } catch {
@@ -681,6 +716,8 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
 
         ProjectSessionView.handleScenePhaseChange(from: .active, to: .active, store: store)
         XCTAssertEqual(store.state.loadGeneration, 1)
+
+        await firstFetchEntered.wait()
 
         ProjectSessionView.handleScenePhaseChange(from: .background, to: .active, store: store)
         XCTAssertEqual(store.state.loadGeneration, 2)

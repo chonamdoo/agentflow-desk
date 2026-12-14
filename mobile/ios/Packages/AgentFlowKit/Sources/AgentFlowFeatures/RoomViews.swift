@@ -1301,6 +1301,18 @@ public struct RoomDetailView: View {
                 .padding(.top, AgentFlowSpace.u2)
             }
 
+            if let attachedMaterial = store.state.attachedMaterial {
+                AttachedMaterialBar(
+                    material: attachedMaterial,
+                    refusal: store.state.materialSendRefusal,
+                    onRefreshMaterial: nil,
+                    onSwitchTarget: nil,
+                    onUnlink: { store.send(.clearAttachedMaterial) }
+                )
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u2)
+            }
+
             UnifiedChatComposer(
                 text: Binding(
                     get: { store.state.composerText },

@@ -81,6 +81,23 @@ public protocol BotRepository: Sendable {
         attachments: [ChatAttachmentDraft],
         deepDrill: Bool?
     ) async throws -> BotChatSendResult
+    func sendBotChatMessage(
+        botId: String,
+        prompt: String,
+        conversationId: String?,
+        model: ComposerModel?,
+        attachments: [ChatAttachmentDraft],
+        deepDrill: Bool?,
+        materialRef: MaterialRef?
+    ) async throws -> BotChatSendResult
+    func fetchBotResultChecklist(botId: String, blockId: String) async throws -> BotResultChecklistSnapshot
+    func toggleBotResultChecklistItem(
+        botId: String,
+        blockId: String,
+        itemId: String,
+        checked: Bool,
+        conversationId: String?
+    ) async throws -> BotResultChecklistSnapshot
     /// Submits a bot-drawn form. The server answers with the pending approval it created.
     func submitGenUi(botId: String, blockId: String, values: [String: String]) async throws -> GenUiSubmission
     func fetchMcpInstalls() async throws -> [McpInstallSummary]
@@ -168,6 +185,18 @@ public protocol BotRepository: Sendable {
         deepDrill: Bool?,
         replyTarget: RoomReplyTarget?
     ) async throws -> RoomSummary
+    func sendRoomMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        targetBotId: String?,
+        attachments: [ChatAttachmentDraft],
+        sendMode: RoomSendMode?,
+        resume: Bool,
+        deepDrill: Bool?,
+        replyTarget: RoomReplyTarget?,
+        materialRef: MaterialRef?
+    ) async throws -> RoomSummary
     func stopRoom(roomId: String) async throws -> RoomSummary
     func stopRoom(roomId: String, botId: String?) async throws -> RoomSummary
     func commitRoomCard(
@@ -194,6 +223,45 @@ public extension BotRepository {
             conversationId: conversationId,
             model: model,
             attachments: attachments
+        )
+    }
+
+    func sendBotChatMessage(
+        botId: String,
+        prompt: String,
+        conversationId: String?,
+        model: ComposerModel?,
+        attachments: [ChatAttachmentDraft],
+        deepDrill: Bool?,
+        materialRef: MaterialRef?
+    ) async throws -> BotChatSendResult {
+        try await sendBotChatMessage(
+            botId: botId,
+            prompt: prompt,
+            conversationId: conversationId,
+            model: model,
+            attachments: attachments,
+            deepDrill: deepDrill
+        )
+    }
+
+    func fetchBotResultChecklist(botId: String, blockId: String) async throws -> BotResultChecklistSnapshot {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: BotResultChecklistRefusalKind.capabilityUnavailable.userFacingMessageKo
+        )
+    }
+
+    func toggleBotResultChecklistItem(
+        botId: String,
+        blockId: String,
+        itemId: String,
+        checked: Bool,
+        conversationId: String?
+    ) async throws -> BotResultChecklistSnapshot {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: BotResultChecklistRefusalKind.capabilityUnavailable.userFacingMessageKo
         )
     }
 
@@ -238,6 +306,31 @@ public extension BotRepository {
             sendMode: sendMode,
             resume: resume,
             deepDrill: deepDrill
+        )
+    }
+
+    func sendRoomMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        targetBotId: String?,
+        attachments: [ChatAttachmentDraft],
+        sendMode: RoomSendMode?,
+        resume: Bool,
+        deepDrill: Bool?,
+        replyTarget: RoomReplyTarget?,
+        materialRef: MaterialRef?
+    ) async throws -> RoomSummary {
+        try await sendRoomMessage(
+            roomId: roomId,
+            content: content,
+            turnSeq: turnSeq,
+            targetBotId: targetBotId,
+            attachments: attachments,
+            sendMode: sendMode,
+            resume: resume,
+            deepDrill: deepDrill,
+            replyTarget: replyTarget
         )
     }
 
@@ -526,6 +619,11 @@ extension InboxRepository {
 
 public protocol ProjectRepository: Sendable {
     func fetchProjects() async throws -> [ProjectSummary]
+    func fetchProjectsWithCapabilities() async throws -> (projects: [ProjectSummary], capabilities: PhaseBServerCapabilities)
+    func fetchServerCapabilities() async throws -> PhaseBServerCapabilities
+    func fetchProjectMaterials(projectId: String, limit: Int, query: String?) async throws -> ProjectMaterialListResult
+    func fetchProjectMaterialPreview(projectId: String, materialId: String, forSend: Bool) async throws -> ProjectMaterialPreview
+    func createSession(_ input: CreateSessionInput) async throws -> ProjectSessionSummary
     func fetchIssues(projectId: String) async throws -> [IssueSummary]
     func resolveOrchestratorSession() async throws -> ProjectSessionSummary
     func sendOrchestratorPrompt(_ prompt: String, model: ComposerModel?) async throws -> OrchestratorPromptReceipt
@@ -547,10 +645,54 @@ public protocol ProjectRepository: Sendable {
         model: ComposerModel?,
         attachments: [ChatAttachmentDraft]
     ) async throws -> String
+    func sendSessionMessage(
+        sessionId: String,
+        text: String,
+        model: ComposerModel?,
+        attachments: [ChatAttachmentDraft],
+        materialRef: MaterialRef?
+    ) async throws -> String
     func interruptSession(sessionId: String) async throws -> String
 }
 
 public extension ProjectRepository {
+    func fetchProjectsWithCapabilities() async throws -> (projects: [ProjectSummary], capabilities: PhaseBServerCapabilities) {
+        (projects: try await fetchProjects(), capabilities: .unavailable)
+    }
+
+    func fetchServerCapabilities() async throws -> PhaseBServerCapabilities {
+        .unavailable
+    }
+
+    func fetchProjectMaterials(
+        projectId: String,
+        limit: Int = 20,
+        query: String? = nil
+    ) async throws -> ProjectMaterialListResult {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: "현재 서버에서는 프로젝트 최근 자료 조회를 지원하지 않습니다."
+        )
+    }
+
+    func fetchProjectMaterialPreview(
+        projectId: String,
+        materialId: String,
+        forSend: Bool = false
+    ) async throws -> ProjectMaterialPreview {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: "현재 서버에서는 자료 미리보기를 지원하지 않습니다."
+        )
+    }
+
+    func createSession(_ input: CreateSessionInput) async throws -> ProjectSessionSummary {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: "새 세션 생성을 지원하지 않는 저장소입니다."
+        )
+    }
+
     func sendOrchestratorPrompt(
         _ prompt: String,
         model: ComposerModel?,
@@ -566,6 +708,21 @@ public extension ProjectRepository {
         attachments: [ChatAttachmentDraft]
     ) async throws -> String {
         try await sendSessionMessage(sessionId: sessionId, text: text, model: model)
+    }
+
+    func sendSessionMessage(
+        sessionId: String,
+        text: String,
+        model: ComposerModel?,
+        attachments: [ChatAttachmentDraft],
+        materialRef: MaterialRef?
+    ) async throws -> String {
+        try await sendSessionMessage(
+            sessionId: sessionId,
+            text: text,
+            model: model,
+            attachments: attachments
+        )
     }
 
     func interruptSession(sessionId: String) async throws -> String {

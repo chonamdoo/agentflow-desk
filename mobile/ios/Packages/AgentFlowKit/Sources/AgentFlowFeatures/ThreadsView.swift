@@ -356,6 +356,15 @@ public struct BotLiveRunView: View {
     private let acceptedSubmissions: [String: String]
     private let failedSubmissions: [String: String]
     private let pendingSubmissions: Set<String>
+    private let resultChecklistsByKey: [String: BotResultChecklistSnapshot]
+    private let checklistBusyKeys: Set<String>
+    private let checklistErrorsByKey: [String: String]
+    private let botsResultChecklistsSupported: Bool
+    private let attachedMaterial: AttachedMaterialDraft?
+    private let materialSendRefusal: MaterialSendRefusalKind?
+    private let onClearAttachedMaterial: (() -> Void)?
+    private let onLoadResultChecklist: ((String) -> Void)?
+    private let onToggleResultChecklistItem: ((String, String, Bool, String?) -> Void)?
     private let mcpInstalls: [McpInstallSummary]
     private let canToggleMcp: Bool
     private let mcpBusyInstallIds: Set<String>
@@ -462,6 +471,15 @@ public struct BotLiveRunView: View {
         acceptedSubmissions: [String: String] = [:],
         failedSubmissions: [String: String] = [:],
         pendingSubmissions: Set<String> = [],
+        resultChecklistsByKey: [String: BotResultChecklistSnapshot] = [:],
+        checklistBusyKeys: Set<String> = [],
+        checklistErrorsByKey: [String: String] = [:],
+        botsResultChecklistsSupported: Bool = false,
+        attachedMaterial: AttachedMaterialDraft? = nil,
+        materialSendRefusal: MaterialSendRefusalKind? = nil,
+        onClearAttachedMaterial: (() -> Void)? = nil,
+        onLoadResultChecklist: ((String) -> Void)? = nil,
+        onToggleResultChecklistItem: ((String, String, Bool, String?) -> Void)? = nil,
         mcpInstalls: [McpInstallSummary] = [],
         canToggleMcp: Bool = false,
         mcpBusyInstallIds: Set<String> = [],
@@ -539,6 +557,15 @@ public struct BotLiveRunView: View {
         self.acceptedSubmissions = acceptedSubmissions
         self.failedSubmissions = failedSubmissions
         self.pendingSubmissions = pendingSubmissions
+        self.resultChecklistsByKey = resultChecklistsByKey
+        self.checklistBusyKeys = checklistBusyKeys
+        self.checklistErrorsByKey = checklistErrorsByKey
+        self.botsResultChecklistsSupported = botsResultChecklistsSupported
+        self.attachedMaterial = attachedMaterial
+        self.materialSendRefusal = materialSendRefusal
+        self.onClearAttachedMaterial = onClearAttachedMaterial
+        self.onLoadResultChecklist = onLoadResultChecklist
+        self.onToggleResultChecklistItem = onToggleResultChecklistItem
         self.mcpInstalls = mcpInstalls
         self.canToggleMcp = canToggleMcp
         self.mcpBusyInstallIds = mcpBusyInstallIds
@@ -764,24 +791,46 @@ public struct BotLiveRunView: View {
                 ForEach(state.activities) { activity in
                     if let block = GenUiActivityMapper.block(from: activity, agentName: botName) {
                         let approvalId = acceptedSubmissions[block.id]
+                        let isChecklist = block.rawKind == GenUiAllowedKind.toggleGroup.rawValue
+                        let checklistKey = BotResultChecklistSnapshot.storageKey(botId: botId, blockId: block.id)
+                        let checklistSnapshot = resultChecklistsByKey[checklistKey]
+                        let busyItemIds = Set(
+                            block.options.map(\.id).filter { itemId in
+                                checklistBusyKeys.contains(
+                                    BotResultChecklistSnapshot.itemBusyKey(botId: botId, blockId: block.id, itemId: itemId)
+                                )
+                            }
+                        )
                         GenUiFrameView(
                             block: block,
-                            isSubmitted: approvalId != nil || block.isSubmitted,
-                            isSending: pendingSubmissions.contains(block.id)
-                        ) { values in
-                            onSubmitForm(block.id, values)
-                        }
-                        if pendingSubmissions.contains(block.id) {
-                            InlineNotice(tone: .needs, icon: "hourglass", title: "보내는 중", detail: "호스트의 답을 기다립니다.")
-                        } else if let approvalId {
-                            InlineNotice(tone: .done, icon: "checkmark", title: "확인 요청이 생성되었습니다", detail: "확인이 끝나기 전에는 아무것도 실행되지 않습니다.")
-                            Button("확인하러 가기") { onOpenApproval(approvalId) }
-                                .buttonStyle(SurfaceSecondaryButtonStyle())
-                                .accessibilityIdentifier("genui-open-approval")
-                        } else if block.isSubmitted {
-                            InlineNotice(tone: .done, icon: "checkmark", title: "이미 보냈습니다", detail: "이 화면은 한 번만 보낼 수 있습니다.")
-                        } else if let failure = failedSubmissions[block.id] {
-                            RefusalNoticeBanner(title: "보내지 못했습니다", detail: failure)
+                            isSubmitted: isChecklist ? false : (approvalId != nil || block.isSubmitted),
+                            isSending: isChecklist ? false : pendingSubmissions.contains(block.id),
+                            checklistCheckedOverrides: isChecklist ? checklistSnapshot?.checkedByItemId : nil,
+                            checklistBusyItemIds: isChecklist ? busyItemIds : [],
+                            checklistSupported: isChecklist ? botsResultChecklistsSupported : false,
+                            checklistReadonly: sessionScope == .readonly,
+                            checklistError: isChecklist ? checklistErrorsByKey[checklistKey] : nil,
+                            onToggleChecklistItem: isChecklist ? { itemId, checked in
+                                onToggleResultChecklistItem?(block.id, itemId, checked, activeConversationId)
+                            } : nil,
+                            onSubmitForReview: { values in
+                                guard !isChecklist else { return }
+                                onSubmitForm(block.id, values)
+                            }
+                        )
+                        if !isChecklist {
+                            if pendingSubmissions.contains(block.id) {
+                                InlineNotice(tone: .needs, icon: "hourglass", title: "보내는 중", detail: "호스트의 답을 기다립니다.")
+                            } else if let approvalId {
+                                InlineNotice(tone: .done, icon: "checkmark", title: "확인 요청이 생성되었습니다", detail: "확인이 끝나기 전에는 아무것도 실행되지 않습니다.")
+                                Button("확인하러 가기") { onOpenApproval(approvalId) }
+                                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                                    .accessibilityIdentifier("genui-open-approval")
+                            } else if block.isSubmitted {
+                                InlineNotice(tone: .done, icon: "checkmark", title: "이미 보냈습니다", detail: "이 화면은 한 번만 보낼 수 있습니다.")
+                            } else if let failure = failedSubmissions[block.id] {
+                                RefusalNoticeBanner(title: "보내지 못했습니다", detail: failure)
+                            }
                         }
                     }
                 }
@@ -962,6 +1011,16 @@ public struct BotLiveRunView: View {
                     RefusalNoticeBanner(title: "첨부할 수 없습니다", detail: attachmentError)
                         .padding(.horizontal, AgentFlowSpace.u4)
                 }
+                if let attachedMaterial {
+                    AttachedMaterialBar(
+                        material: attachedMaterial,
+                        refusal: materialSendRefusal,
+                        onRefreshMaterial: nil,
+                        onSwitchTarget: nil,
+                        onUnlink: { onClearAttachedMaterial?() }
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                }
                 HStack(spacing: AgentFlowSpace.u2) {
                     FilterChip(
                         title: deepDrill ? "딥 드릴 ON" : "딥 드릴",
@@ -996,17 +1055,17 @@ public struct BotLiveRunView: View {
                     textFieldIdentifier: "bot-composer-field",
                     sendButtonIdentifier: "bot-composer-send",
                     onSubmit: {
-                        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let hasText = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         let pendingAttachments = attachments
-                        guard !text.isEmpty || !pendingAttachments.isEmpty else { return }
+                        guard hasText || !pendingAttachments.isEmpty else { return }
                         attachmentError = nil
-                        lastSubmittedPrompt = text
+                        lastSubmittedPrompt = draft
                         lastSubmittedAttachments = pendingAttachments
                         userStopped = false
                         runStartedAt = Date()
                         lastEventAt = Date()
                         lastSubmittedModel = selectedModel
-                        onSendPrompt(text, selectedModel, pendingAttachments, deepDrill)
+                        onSendPrompt(draft, selectedModel, pendingAttachments, deepDrill)
                         composerFocused = false
                     }
                 )
@@ -1099,10 +1158,15 @@ public struct BotLiveRunView: View {
             viewModel.reconcileStream(with: chatMessages, conversationId: activeConversationId)
             viewModel.connect(botId: botId, runId: runId)
             onLoadPreSendContext?()
+            hydrateVisibleResultChecklists(in: state.activities)
+        }
+        .onChange(of: state.activities.map(\.id)) { _, _ in
+            hydrateVisibleResultChecklists(in: state.activities)
         }
         .onChange(of: activeConversationId) { _, nextConversationId in
             viewModel.updateActiveConversationId(nextConversationId)
             viewModel.reconcileStream(with: chatMessages, conversationId: nextConversationId)
+            hydrateVisibleResultChecklists(in: state.activities)
         }
         .onChange(of: chatMessages) { _, nextMessages in
             viewModel.reconcileStream(with: nextMessages, conversationId: activeConversationId)
@@ -1114,11 +1178,23 @@ public struct BotLiveRunView: View {
             if phase == .active {
                 viewModel.reconnect()
                 onRefreshMessages?()
+                hydrateVisibleResultChecklists(in: state.activities)
             }
         }
         .onDisappear {
             viewModel.disconnect()
             SpeechReader.shared.stop()
+        }
+    }
+
+    private func hydrateVisibleResultChecklists(in activities: [AgUiActivityItem]) {
+        guard botsResultChecklistsSupported, let onLoadResultChecklist else { return }
+        for activity in activities {
+            guard let block = GenUiActivityMapper.block(from: activity, agentName: botName),
+                  block.rawKind == GenUiAllowedKind.toggleGroup.rawValue else {
+                continue
+            }
+            onLoadResultChecklist(block.id)
         }
     }
 

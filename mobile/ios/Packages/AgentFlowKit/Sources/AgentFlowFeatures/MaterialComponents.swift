@@ -1,0 +1,309 @@
+import AgentFlowDesignSystem
+import AgentFlowDomain
+import SwiftUI
+
+struct AttachedMaterialBar: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let material: AttachedMaterialDraft
+    let refusal: MaterialSendRefusalKind?
+    let onRefreshMaterial: (() -> Void)?
+    let onSwitchTarget: (() -> Void)?
+    let onUnlink: () -> Void
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                Image(systemName: "doc.text")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(material.title)
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg)
+                        .lineLimit(1)
+                    Text("\(material.ref.kind.labelKo) · \(material.relPath)")
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.fg3)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: AgentFlowSpace.u1)
+                Button(action: onUnlink) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(palette.fg3)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("자료 연결 해제")
+                .accessibilityIdentifier("attached-material-unlink")
+            }
+            .padding(.leading, AgentFlowSpace.u3)
+            .padding(.trailing, AgentFlowSpace.u1)
+            .background(shape.fill(palette.s1))
+            .overlay(
+                shape.strokeBorder(
+                    refusal == nil ? palette.line : palette.failed.opacity(0.45),
+                    lineWidth: 1
+                )
+            )
+
+            if let refusal {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    Text(refusal.userFacingMessageKo)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.failed)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("material-refusal-reason")
+
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        if refusal.suggestsRefreshMaterial, let onRefreshMaterial {
+                            Button(action: onRefreshMaterial) {
+                                Text("자료 새로고침")
+                                    .font(AgentFlowFont.xxs.weight(.semibold))
+                                    .foregroundStyle(palette.fg)
+                                    .padding(.horizontal, AgentFlowSpace.u3)
+                                    .frame(minHeight: 44)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                            .fill(palette.s2)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                            .strokeBorder(palette.line2, lineWidth: 1)
+                                    )
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("material-refusal-refresh")
+                        }
+
+                        if refusal.suggestsSwitchTarget, let onSwitchTarget {
+                            Button(action: onSwitchTarget) {
+                                Text("대상 전환")
+                                    .font(AgentFlowFont.xxs.weight(.semibold))
+                                    .foregroundStyle(palette.fg)
+                                    .padding(.horizontal, AgentFlowSpace.u3)
+                                    .frame(minHeight: 44)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                            .fill(palette.s2)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                            .strokeBorder(palette.line2, lineWidth: 1)
+                                    )
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("material-refusal-switch-target")
+                        }
+
+                        Button(action: onUnlink) {
+                            Text("연결 해제")
+                                .font(AgentFlowFont.xxs.weight(.semibold))
+                                .foregroundStyle(palette.fg2)
+                                .padding(.horizontal, AgentFlowSpace.u3)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("material-refusal-unlink")
+                    }
+                }
+                .padding(AgentFlowSpace.u3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(shape.fill(palette.s1))
+                .overlay(shape.strokeBorder(palette.failed.opacity(0.38), lineWidth: 1))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("material-refusal-banner")
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("attached-material-bar")
+    }
+}
+
+struct ProjectMaterialsBrowserSheet: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
+    let projectId: String
+    let projectName: String
+    let projects: ProjectsStore
+    let canAttachForSend: Bool
+    let onAttachMaterial: ((AttachedMaterialDraft) -> Void)?
+    @State private var query = ""
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let state = projects.state
+        let items = state.materialsByProjectId[projectId] ?? []
+        let isLoading = state.materialsLoadingProjectIds.contains(projectId)
+        let errorMessage = state.materialsErrorByProjectId[projectId]
+
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    WorkspaceSearchField(text: $query, prompt: "자료 이름 또는 경로 검색") {
+                        projects.send(.loadMaterials(projectId: projectId, query: query.isEmpty ? nil : query))
+                    }
+
+                    if let errorMessage {
+                        RefusalNoticeBanner(title: "최근 자료를 불러오지 못했습니다", detail: errorMessage)
+                    }
+
+                    if isLoading && items.isEmpty {
+                        ProgressView("최근 자료 불러오는 중")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, AgentFlowSpace.u6)
+                    } else if items.isEmpty && errorMessage == nil {
+                        EmptyStateCard(
+                            title: "표시할 최근 자료가 없습니다",
+                            detail: "허용된 프로젝트 폴더의 최근 문서·메모·코드 파일이 여기에 표시됩니다."
+                        )
+                    } else {
+                        VStack(spacing: AgentFlowSpace.u2) {
+                            ForEach(items) { item in
+                                Button {
+                                    projects.send(.previewMaterial(projectId: projectId, materialId: item.materialId, forSend: false))
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        HStack(spacing: AgentFlowSpace.u2) {
+                                            Text(item.title)
+                                                .font(AgentFlowFont.ui.weight(.semibold))
+                                                .foregroundStyle(palette.fg)
+                                                .lineLimit(1)
+                                            Spacer(minLength: 0)
+                                            KindTag(item.kind.labelKo)
+                                        }
+                                        Text(item.relPath)
+                                            .font(AgentFlowFont.monoXxs)
+                                            .foregroundStyle(palette.fg4)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        if !item.excerpt.isEmpty {
+                                            Text(item.excerpt)
+                                                .font(AgentFlowFont.xxs)
+                                                .foregroundStyle(palette.fg3)
+                                                .lineLimit(2)
+                                        }
+                                    }
+                                    .padding(AgentFlowSpace.u3)
+                                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                                    .agentFlowCard()
+                                }
+                                .buttonStyle(TactileCardButtonStyle())
+                                .accessibilityIdentifier("project-material-row-\(item.materialId)")
+                            }
+                        }
+                    }
+
+                    if let previewError = state.materialPreviewError {
+                        RefusalNoticeBanner(title: "자료 미리보기 오류", detail: previewError)
+                    }
+
+                    if let preview = state.materialPreview, preview.item.projectId == projectId {
+                        materialPreviewCard(preview, palette: palette)
+                    }
+                }
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u3)
+                .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
+            }
+            .screenBackground(palette)
+            .navigationTitle("\(projectName) 최근 자료")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("닫기") {
+                        projects.send(.dismissMaterialPreview)
+                        dismiss()
+                    }
+                }
+            }
+            .onAppear {
+                projects.send(.loadMaterials(projectId: projectId, query: nil))
+            }
+            .onDisappear {
+                projects.send(.dismissMaterialPreview)
+            }
+        }
+        .presentationDetents([.fraction(0.8), .large])
+        .presentationDragIndicator(.visible)
+        .presentationCornerRadius(AgentFlowRadius.xl2)
+    }
+
+    @ViewBuilder
+    private func materialPreviewCard(_ preview: ProjectMaterialPreview, palette: AgentFlowPalette) -> some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            HStack {
+                Text("미리보기 · \(preview.item.title)")
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                Spacer(minLength: 0)
+                KindTag(preview.item.kind.labelKo)
+            }
+            Text(preview.item.relPath)
+                .font(AgentFlowFont.monoXxs)
+                .foregroundStyle(palette.fg4)
+
+            if preview.previewAvailable, let content = preview.content {
+                ScrollView {
+                    Text(verbatim: content)
+                        .font(AgentFlowFont.monoSmall)
+                        .foregroundStyle(palette.fg2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .frame(maxHeight: 220)
+                .padding(AgentFlowSpace.u2)
+                .background(
+                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                        .fill(palette.s2)
+                )
+            } else {
+                Text("이 파일은 텍스트 미리보기를 제공하지 않습니다.")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            }
+
+            if preview.truncated {
+                Text("일부 내용만 미리보기로 표시됩니다.")
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg4)
+            }
+
+            if canAttachForSend, let onAttachMaterial {
+                Button {
+                    onAttachMaterial(AttachedMaterialDraft(item: preview.item))
+                    projects.send(.dismissMaterialPreview)
+                    dismiss()
+                } label: {
+                    Text("이 자료로 요청 작성")
+                        .font(AgentFlowFont.ui.weight(.semibold))
+                        .foregroundStyle(palette.actionInk)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                .fill(palette.action)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(TactilePillButtonStyle())
+                .accessibilityIdentifier("project-material-attach")
+            }
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("project-material-preview-card")
+    }
+}

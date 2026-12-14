@@ -17,6 +17,12 @@ public struct GenUiFrameView: View {
     private let isSending: Bool
     private let onSubmitForReview: ([String: String]) -> Void
     private let onSelectChoice: ((String) -> Void)?
+    private let checklistCheckedOverrides: [String: Bool]?
+    private let checklistBusyItemIds: Set<String>
+    private let checklistSupported: Bool
+    private let checklistReadonly: Bool
+    private let checklistError: String?
+    private let onToggleChecklistItem: ((String, Bool) -> Void)?
 
     @State private var fieldValues: [String: String]
     @State private var selectedOptionIds: Set<String>
@@ -27,10 +33,22 @@ public struct GenUiFrameView: View {
         block: GenUiBlock,
         isSubmitted: Bool = false,
         isSending: Bool = false,
+        checklistCheckedOverrides: [String: Bool]? = nil,
+        checklistBusyItemIds: Set<String> = [],
+        checklistSupported: Bool = false,
+        checklistReadonly: Bool = false,
+        checklistError: String? = nil,
+        onToggleChecklistItem: ((String, Bool) -> Void)? = nil,
         onSubmitForReview: @escaping ([String: String]) -> Void = { _ in },
         onSelectChoice: ((String) -> Void)? = nil
     ) {
         self.onSelectChoice = onSelectChoice
+        self.checklistCheckedOverrides = checklistCheckedOverrides
+        self.checklistBusyItemIds = checklistBusyItemIds
+        self.checklistSupported = checklistSupported
+        self.checklistReadonly = checklistReadonly
+        self.checklistError = checklistError
+        self.onToggleChecklistItem = onToggleChecklistItem
         self.block = block
         self.isSubmitted = isSubmitted
         self.isSending = isSending
@@ -393,22 +411,80 @@ public struct GenUiFrameView: View {
                 .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
 
         case .toggleGroup:
-            VStack(spacing: AgentFlowSpace.u2) {
-                ForEach(block.options) { option in
-                    Toggle(
-                        isOn: Binding(
-                            get: { selectedOptionIds.contains(option.id) },
-                            set: { on in
-                                if on { selectedOptionIds.insert(option.id) } else { selectedOptionIds.remove(option.id) }
-                            }
-                        )
-                    ) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(option.title).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
-                            Text(option.subtitle).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
-                        }
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                if !block.title.isEmpty {
+                    Text(block.title)
+                        .font(AgentFlowFont.ui.weight(.semibold))
+                        .foregroundStyle(palette.fg)
+                }
+                if let onToggleChecklistItem {
+                    if !checklistSupported {
+                        Text("이 서버에서는 체크 상태 저장을 지원하지 않아 읽기 전용으로 표시합니다.")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if checklistReadonly {
+                        Text("보기 전용 연결에서는 체크리스트 상태를 바꿀 수 없어요.")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .tint(palette.fg)
+                    ForEach(block.options) { option in
+                        let isChecked = checklistCheckedOverrides?[option.id] ?? option.selected
+                        let isBusy = checklistBusyItemIds.contains(option.id)
+                        Toggle(
+                            isOn: Binding(
+                                get: { isChecked },
+                                set: { nextChecked in
+                                    guard checklistSupported, !checklistReadonly, !isBusy else { return }
+                                    onToggleChecklistItem(option.id, nextChecked)
+                                }
+                            )
+                        ) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(option.title)
+                                    .font(AgentFlowFont.ui)
+                                    .foregroundStyle(palette.fg)
+                                if !option.subtitle.isEmpty {
+                                    Text(option.subtitle)
+                                        .font(AgentFlowFont.xxs)
+                                        .foregroundStyle(palette.fg3)
+                                }
+                            }
+                        }
+                        .tint(palette.done)
+                        .disabled(!checklistSupported || checklistReadonly || isBusy)
+                        .frame(minHeight: 44)
+                        .accessibilityIdentifier("bot-checklist-item-\(block.id)-\(option.id)")
+                    }
+                    if let checklistError, !checklistError.isEmpty {
+                        Text(checklistError)
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.failed)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("bot-checklist-error-\(block.id)")
+                    }
+                    Text("실행 완료(run.done)나 승인 요청이 아닌 대화 체크리스트예요.")
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.fg4)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ForEach(block.options) { option in
+                        Toggle(
+                            isOn: Binding(
+                                get: { selectedOptionIds.contains(option.id) },
+                                set: { on in
+                                    if on { selectedOptionIds.insert(option.id) } else { selectedOptionIds.remove(option.id) }
+                                }
+                            )
+                        ) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(option.title).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
+                                Text(option.subtitle).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                            }
+                        }
+                        .tint(palette.fg)
+                    }
                 }
             }
         }

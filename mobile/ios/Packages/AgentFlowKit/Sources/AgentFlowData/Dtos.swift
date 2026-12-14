@@ -467,10 +467,21 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         }
     }
 
+    public struct CapabilitiesEnvelopeDTO: Decodable, Sendable {
+        public struct ItemDTO: Decodable, Sendable {
+            public let state: String?
+            public let reason: String?
+        }
+
+        public let schema: Int?
+        public let items: [String: ItemDTO]?
+    }
+
     public let projects: [ProjectDTO]?
     public let sessions: [SessionDTO]?
     public let af: AfStateDTO?
     public let settings: DeskSettingsDTO?
+    public let capabilities: CapabilitiesEnvelopeDTO?
 }
 
 public struct SessionItemDTO: Decodable, Sendable {
@@ -509,18 +520,54 @@ public struct SendSessionMessageRequestDTO: Encodable, Sendable {
     public let whenBusy: String
 
     let modelSelection: ComposerSelectionDTO?
+    public let materialRef: MaterialRef?
 
     public init(
         text: String,
         whenBusy: String = "queue",
         model: ComposerModel? = nil,
-        attachments: [ChatAttachmentDraft] = []
+        attachments: [ChatAttachmentDraft] = [],
+        materialRef: MaterialRef? = nil
     ) {
         self.modelSelection = model.map(ComposerSelectionDTO.init)
         let encodedAttachments = attachments.isEmpty ? nil : attachments.map(ChatAttachmentUploadDTO.init)
         self.input = InputDTO(text: text, attachments: encodedAttachments)
         self.whenBusy = whenBusy
+        self.materialRef = materialRef
     }
+}
+
+public struct CreateSessionRequestDTO: Encodable, Sendable {
+    public let projectId: String?
+    public let input: SendSessionMessageRequestDTO.InputDTO?
+    public let title: String?
+    public let role: String?
+    let modelSelection: ComposerSelectionDTO?
+    public let materialRef: MaterialRef?
+
+    public init(input: CreateSessionInput) {
+        self.projectId = input.projectId
+        self.title = input.title
+        self.role = input.role
+        self.modelSelection = input.model.map(ComposerSelectionDTO.init)
+        self.materialRef = input.materialRef
+        let hasText = input.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        if hasText || !input.attachments.isEmpty {
+            let encodedAttachments = input.attachments.isEmpty ? nil : input.attachments.map(ChatAttachmentUploadDTO.init)
+            self.input = SendSessionMessageRequestDTO.InputDTO(
+                text: input.text ?? "",
+                attachments: encodedAttachments
+            )
+        } else {
+            self.input = nil
+        }
+    }
+}
+
+public struct CreateSessionResponseDTO: Decodable, Sendable {
+    public let status: String?
+    public let sessionId: String?
+    public let session: SnapshotResponseDTO.SessionDTO?
 }
 
 public struct SendSessionMessageResponseDTO: Decodable, Sendable {
@@ -574,6 +621,7 @@ struct BotChatRequest: Encodable {
     let modelSelection: ComposerSelectionDTO?
     let attachments: [ChatAttachmentUploadDTO]?
     let deepDrill: Bool?
+    let materialRef: MaterialRef?
 }
 
 struct BotChatReceipt: Decodable {
@@ -2124,5 +2172,181 @@ public struct AccountFailoverPatchRequestDTO: Encodable, Sendable {
     public let providers: ProvidersSettingsDTO
     public init(provider: String, autoSwitchOnLimit: Bool?, backupAccountIds: [String]?) {
         self.providers = ProvidersSettingsDTO(accountFailover: [provider: ProviderAccountFailoverPolicyDTO(autoSwitchOnLimit: autoSwitchOnLimit, backupAccountIds: backupAccountIds)])
+    }
+}
+
+public struct ProjectMaterialItemDTO: Decodable, Sendable {
+    public let materialId: String
+    public let projectId: String
+    public let relPath: String
+    public let title: String
+    public let kind: ProjectMaterialKind
+    public let sizeBytes: Int64
+    public let mtime: String
+    public let sha256: String
+    public let excerpt: String?
+    public let truncated: Bool?
+
+    func toDomain() -> ProjectMaterialItem {
+        ProjectMaterialItem(
+            materialId: materialId,
+            projectId: projectId,
+            relPath: relPath,
+            title: title,
+            kind: kind,
+            sizeBytes: sizeBytes,
+            mtime: mtime,
+            sha256: sha256,
+            excerpt: excerpt ?? "",
+            truncated: truncated ?? false
+        )
+    }
+}
+
+public struct ProjectMaterialsListResponseDTO: Decodable, Sendable {
+    public let projectId: String?
+    public let items: [ProjectMaterialItemDTO]
+    public let truncated: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case projectId
+        case items
+        case materials
+        case truncated
+    }
+
+    public init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(),
+           let direct = try? single.decode([ProjectMaterialItemDTO].self) {
+            self.projectId = direct.first?.projectId
+            self.items = direct
+            self.truncated = false
+            return
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.projectId = try container.decodeIfPresent(String.self, forKey: .projectId)
+        let primary = try container.decodeIfPresent([ProjectMaterialItemDTO].self, forKey: .items)
+        let fallback = try container.decodeIfPresent([ProjectMaterialItemDTO].self, forKey: .materials)
+        self.items = primary ?? fallback ?? []
+        self.truncated = try container.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+    }
+
+    func toDomain(fallbackProjectId: String) -> ProjectMaterialListResult {
+        ProjectMaterialListResult(
+            projectId: projectId ?? fallbackProjectId,
+            items: items.map { $0.toDomain() },
+            truncated: truncated
+        )
+    }
+}
+
+public struct ProjectMaterialPreviewResponseDTO: Decodable, Sendable {
+    public let item: ProjectMaterialItemDTO
+    public let content: String?
+    public let previewAvailable: Bool
+    public let truncated: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case material
+        case item
+        case content
+        case previewAvailable
+        case truncated
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedItem: ProjectMaterialItemDTO
+        if let wrapped = try container.decodeIfPresent(ProjectMaterialItemDTO.self, forKey: .material) {
+            decodedItem = wrapped
+        } else if let wrappedItem = try container.decodeIfPresent(ProjectMaterialItemDTO.self, forKey: .item) {
+            decodedItem = wrappedItem
+        } else {
+            decodedItem = try ProjectMaterialItemDTO(from: decoder)
+        }
+        self.item = decodedItem
+        let decodedContent = try container.decodeIfPresent(String.self, forKey: .content)
+        self.content = decodedContent
+        self.previewAvailable = try container.decodeIfPresent(Bool.self, forKey: .previewAvailable) ?? (decodedContent != nil)
+        self.truncated = try container.decodeIfPresent(Bool.self, forKey: .truncated) ?? (decodedItem.truncated ?? false)
+    }
+
+    func toDomain() -> ProjectMaterialPreview {
+        ProjectMaterialPreview(
+            item: item.toDomain(),
+            content: content,
+            previewAvailable: previewAvailable,
+            truncated: truncated
+        )
+    }
+}
+
+public struct BotResultChecklistItemDTO: Decodable, Sendable {
+    public let itemId: String
+    public let checked: Bool
+    public let updatedAt: String
+
+    func toDomain() -> BotResultChecklistItemState {
+        BotResultChecklistItemState(
+            itemId: itemId,
+            checked: checked,
+            updatedAt: updatedAt
+        )
+    }
+}
+
+public struct BotResultChecklistResponseDTO: Decodable, Sendable {
+    public let botId: String
+    public let blockId: String
+    public let conversationId: String?
+    public let items: [BotResultChecklistItemDTO]
+    public let isRunDoneTruth: Bool
+    public let createsApproval: Bool
+
+    func toDomain() throws -> BotResultChecklistSnapshot {
+        guard !isRunDoneTruth && !createsApproval else {
+            throw DomainError.serverRefused(
+                code: "invalid_checklist_contract",
+                message: "체크리스트 응답이 비승인·비완료 계약을 위반했습니다."
+            )
+        }
+        return BotResultChecklistSnapshot(
+            botId: botId,
+            blockId: blockId,
+            conversationId: conversationId,
+            items: items.map { $0.toDomain() },
+            isRunDoneTruth: isRunDoneTruth,
+            createsApproval: createsApproval
+        )
+    }
+}
+
+public struct ToggleBotResultChecklistItemRequestDTO: Encodable, Sendable {
+    public let checked: Bool
+    public let conversationId: String?
+
+    public init(checked: Bool, conversationId: String? = nil) {
+        self.checked = checked
+        self.conversationId = conversationId
+    }
+}
+
+extension DtoMapper {
+    static func mapPhaseBCapabilities(
+        _ dto: SnapshotResponseDTO.CapabilitiesEnvelopeDTO?
+    ) -> PhaseBServerCapabilities {
+        guard let dto, let rawItems = dto.items else {
+            return .unavailable
+        }
+        var mapped: [String: ServerCapabilityAvailability] = [:]
+        for (key, value) in rawItems {
+            let state = value.state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if state == "available" {
+                mapped[key] = .available
+            } else {
+                mapped[key] = .unavailable(reason: value.reason)
+            }
+        }
+        return PhaseBServerCapabilities.resolve(schema: dto.schema, items: mapped)
     }
 }

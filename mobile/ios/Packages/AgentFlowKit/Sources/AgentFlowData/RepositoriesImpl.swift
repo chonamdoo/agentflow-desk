@@ -373,6 +373,32 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         deepDrill: Bool?,
         replyTarget: RoomReplyTarget?
     ) async throws -> RoomSummary {
+        try await sendRoomMessage(
+            roomId: roomId,
+            content: content,
+            turnSeq: turnSeq,
+            targetBotId: targetBotId,
+            attachments: attachments,
+            sendMode: sendMode,
+            resume: resume,
+            deepDrill: deepDrill,
+            replyTarget: replyTarget,
+            materialRef: nil
+        )
+    }
+
+    public func sendRoomMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        targetBotId: String?,
+        attachments: [ChatAttachmentDraft],
+        sendMode: RoomSendMode?,
+        resume: Bool,
+        deepDrill: Bool?,
+        replyTarget: RoomReplyTarget?,
+        materialRef: MaterialRef?
+    ) async throws -> RoomSummary {
         let (profile, token) = try await activeContext()
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화에 메시지를 보낼 수 없습니다.")
@@ -389,7 +415,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
                 sendMode: sendMode?.rawValue,
                 resume: resume ? true : nil,
                 deepDrill: deepDrill,
-                replyTarget: replyTarget
+                replyTarget: replyTarget,
+                materialRef: materialRef
             ),
             bearerToken: token
         )
@@ -935,6 +962,26 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         attachments: [ChatAttachmentDraft] = [],
         deepDrill: Bool? = nil
     ) async throws -> BotChatSendResult {
+        try await sendBotChatMessage(
+            botId: botId,
+            prompt: prompt,
+            conversationId: conversationId,
+            model: model,
+            attachments: attachments,
+            deepDrill: deepDrill,
+            materialRef: nil
+        )
+    }
+
+    public func sendBotChatMessage(
+        botId: String,
+        prompt: String,
+        conversationId: String? = nil,
+        model: ComposerModel? = nil,
+        attachments: [ChatAttachmentDraft] = [],
+        deepDrill: Bool? = nil,
+        materialRef: MaterialRef?
+    ) async throws -> BotChatSendResult {
         let (profile, token) = try await activeContext()
         guard profile.scope == .standard else {
             throw DomainError.serverRefused(code: "mobile_forbidden", message: "읽기 전용 기기에서는 메시지를 보낼 수 없습니다.")
@@ -951,7 +998,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
                 clientMessageId: UUID().uuidString,
                 modelSelection: model.map(ComposerSelectionDTO.init),
                 attachments: encodedAttachments,
-                deepDrill: deepDrill
+                deepDrill: deepDrill,
+                materialRef: materialRef
             ),
             bearerToken: token
         )
@@ -960,6 +1008,61 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
             fallbackBotId: botId,
             fallbackConversationId: normalizedConversationId
         )
+    }
+
+    public func fetchBotResultChecklist(botId: String, blockId: String) async throws -> BotResultChecklistSnapshot {
+        let (profile, token) = try await activeContext()
+        guard BotResultChecklistValidator.isValidIdentifier(blockId) else {
+            throw DomainError.serverRefused(
+                code: "invalid_checklist_input",
+                message: BotResultChecklistRefusalKind.invalidInput.userFacingMessageKo
+            )
+        }
+        let encodedBot = try encodedSegment(botId, field: "botId")
+        let encodedBlock = try encodedSegment(blockId, field: "blockId")
+        let dto: BotResultChecklistResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/bots/\(encodedBot)/result-checklists/\(encodedBlock)",
+            bearerToken: token
+        )
+        return try dto.toDomain()
+    }
+
+    public func toggleBotResultChecklistItem(
+        botId: String,
+        blockId: String,
+        itemId: String,
+        checked: Bool,
+        conversationId: String?
+    ) async throws -> BotResultChecklistSnapshot {
+        let (profile, token) = try await activeContext()
+        guard profile.scope == .standard else {
+            throw DomainError.serverRefused(
+                code: "readonly_forbidden",
+                message: BotResultChecklistRefusalKind.readonlyForbidden.userFacingMessageKo
+            )
+        }
+        guard BotResultChecklistValidator.isValidIdentifier(blockId),
+              BotResultChecklistValidator.isValidIdentifier(itemId) else {
+            throw DomainError.serverRefused(
+                code: "invalid_checklist_input",
+                message: BotResultChecklistRefusalKind.invalidInput.userFacingMessageKo
+            )
+        }
+        let encodedBot = try encodedSegment(botId, field: "botId")
+        let encodedBlock = try encodedSegment(blockId, field: "blockId")
+        let encodedItem = try encodedSegment(itemId, field: "itemId")
+        let normalizedConversationId = BotMessageMergePolicy.normalizedId(conversationId)
+        let dto: BotResultChecklistResponseDTO = try await apiClient.patch(
+            baseURL: profile.baseURL,
+            path: "/api/bots/\(encodedBot)/result-checklists/\(encodedBlock)/items/\(encodedItem)",
+            body: ToggleBotResultChecklistItemRequestDTO(
+                checked: checked,
+                conversationId: normalizedConversationId
+            ),
+            bearerToken: token
+        )
+        return try dto.toDomain()
     }
 
     public func fetchMcpInstalls() async throws -> [McpInstallSummary] {
@@ -1211,13 +1314,97 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
     }
 
     public func fetchProjects() async throws -> [ProjectSummary] {
+        try await fetchProjectsWithCapabilities().projects
+    }
+
+    public func fetchProjectsWithCapabilities() async throws -> (projects: [ProjectSummary], capabilities: PhaseBServerCapabilities) {
         let (profile, token) = try await activeContext()
         let snapshot: SnapshotResponseDTO = try await apiClient.get(
             baseURL: profile.baseURL,
             path: "/api/snapshot",
             bearerToken: token
         )
-        return DtoMapper.mapRegisteredProjects(snapshot)
+        return (
+            projects: DtoMapper.mapRegisteredProjects(snapshot),
+            capabilities: DtoMapper.mapPhaseBCapabilities(snapshot.capabilities)
+        )
+    }
+
+    public func fetchServerCapabilities() async throws -> PhaseBServerCapabilities {
+        try await fetchProjectsWithCapabilities().capabilities
+    }
+
+    public func fetchProjectMaterials(
+        projectId: String,
+        limit: Int = 20,
+        query: String? = nil
+    ) async throws -> ProjectMaterialListResult {
+        let (profile, token) = try await activeContext()
+        let encodedProject = try encodedSegment(projectId, field: "projectId")
+        let clampedLimit = min(max(1, limit), 50)
+        var queryItems = [URLQueryItem(name: "limit", value: String(clampedLimit))]
+        if let query, !query.isEmpty {
+            queryItems.append(URLQueryItem(name: "q", value: query))
+        }
+        let dto: ProjectMaterialsListResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/projects/\(encodedProject)/materials",
+            queryItems: queryItems,
+            bearerToken: token
+        )
+        return dto.toDomain(fallbackProjectId: projectId)
+    }
+
+    public func fetchProjectMaterialPreview(
+        projectId: String,
+        materialId: String,
+        forSend: Bool = false
+    ) async throws -> ProjectMaterialPreview {
+        let (profile, token) = try await activeContext()
+        if forSend && profile.scope == .readonly {
+            throw DomainError.serverRefused(
+                code: "readonly_forbidden",
+                message: MaterialSendRefusalKind.readonlyForbidden.userFacingMessageKo
+            )
+        }
+        let encodedProject = try encodedSegment(projectId, field: "projectId")
+        let encodedMaterial = try encodedSegment(materialId, field: "materialId")
+        let dto: ProjectMaterialPreviewResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/projects/\(encodedProject)/materials/\(encodedMaterial)",
+            queryItems: [URLQueryItem(name: "forSend", value: forSend ? "true" : "false")],
+            bearerToken: token
+        )
+        return dto.toDomain()
+    }
+
+    public func createSession(_ input: CreateSessionInput) async throws -> ProjectSessionSummary {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(
+                code: "readonly_forbidden",
+                message: MaterialSendRefusalKind.readonlyForbidden.userFacingMessageKo
+            )
+        }
+        let response: CreateSessionResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/sessions",
+            body: CreateSessionRequestDTO(input: input),
+            bearerToken: token
+        )
+        if let sessionDto = response.session {
+            return DtoMapper.mapProjectSession(sessionDto)
+        }
+        if let sessionId = response.sessionId, !sessionId.isEmpty {
+            return ProjectSessionSummary(
+                id: sessionId,
+                projectId: input.projectId ?? "",
+                title: input.title ?? "새 대화",
+                status: response.status ?? "started",
+                role: input.role ?? "pm"
+            )
+        }
+        throw DomainError.serverRefused(code: "invalid_response", message: "새 세션 정보를 읽지 못했습니다.")
     }
 
     public func fetchSessionDetail(sessionId: String) async throws -> ProjectSessionDetail {
@@ -1269,19 +1456,40 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         model: ComposerModel? = nil,
         attachments: [ChatAttachmentDraft]
     ) async throws -> String {
+        try await sendSessionMessage(
+            sessionId: sessionId,
+            text: text,
+            model: model,
+            attachments: attachments,
+            materialRef: nil
+        )
+    }
+
+    public func sendSessionMessage(
+        sessionId: String,
+        text: String,
+        model: ComposerModel? = nil,
+        attachments: [ChatAttachmentDraft],
+        materialRef: MaterialRef?
+    ) async throws -> String {
         let (profile, token) = try await activeContext()
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 대화에 메시지를 보낼 수 없습니다.")
         }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !attachments.isEmpty else {
+        let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard hasText || !attachments.isEmpty else {
             throw DomainError.invalidInput("메시지를 입력하세요.")
         }
         let encodedSession = try encodedSegment(sessionId, field: "sessionId")
         let response: SendSessionMessageResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/sessions/\(encodedSession)/messages",
-            body: SendSessionMessageRequestDTO(text: trimmed, model: model, attachments: attachments),
+            body: SendSessionMessageRequestDTO(
+                text: text,
+                model: model,
+                attachments: attachments,
+                materialRef: materialRef
+            ),
             bearerToken: token
         )
         return response.status ?? "sent"
@@ -1370,8 +1578,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 요청을 보낼 수 없습니다.")
         }
-        let content = input.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !content.isEmpty else {
+        guard !input.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DomainError.invalidInput("메시지를 입력하세요.")
         }
         let targetProjectId = input.targetProjectId?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1385,13 +1592,14 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
             baseURL: profile.baseURL,
             path: "/api/orchestration/home/project-request",
             body: HomeProjectRequestBodyDTO(
-                content: content,
+                content: input.content,
                 targetProjectId: cleanTargetProjectId,
                 projectName: cleanProjectName,
                 targetEpoch: Self.trimmedNonEmpty(input.targetEpoch),
                 homeMessageId: Self.trimmedNonEmpty(input.homeMessageId),
                 requestId: Self.trimmedNonEmpty(input.requestId),
-                whenBusy: Self.trimmedNonEmpty(input.whenBusy)
+                whenBusy: Self.trimmedNonEmpty(input.whenBusy),
+                materialRef: input.materialRef
             ),
             bearerToken: token
         )
@@ -1416,10 +1624,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
             throw DomainError.invalidInput("잘못된 bindingId입니다.")
         }
         let encodedBinding = try encodedSegment(cleanBinding, field: "bindingId")
-        let content = input.content.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetProjectId = input.targetProjectId.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetEpoch = input.targetEpoch.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !content.isEmpty else {
+        guard !input.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DomainError.invalidInput("메시지를 입력하세요.")
         }
         guard !targetProjectId.isEmpty, !targetEpoch.isEmpty else {
@@ -1429,9 +1636,10 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
             baseURL: profile.baseURL,
             path: "/api/orchestration/home/project-request/\(encodedBinding)/confirm",
             body: ConfirmHomeProjectRequestBodyDTO(
-                content: content,
+                content: input.content,
                 targetProjectId: targetProjectId,
-                targetEpoch: targetEpoch
+                targetEpoch: targetEpoch,
+                materialRef: input.materialRef
             ),
             bearerToken: token
         )

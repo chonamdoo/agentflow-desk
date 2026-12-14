@@ -18,14 +18,24 @@ public enum HomeDraftTargetKey: Sendable, Equatable, Hashable {
 public struct ComposerDraftSnapshot: Sendable, Equatable {
     public var text: String
     public var attachments: [ChatAttachmentDraft]
+    public var attachedMaterial: AttachedMaterialDraft?
 
     public var hasContent: Bool {
         !text.isEmpty || !attachments.isEmpty
     }
 
-    public init(text: String = "", attachments: [ChatAttachmentDraft] = []) {
+    public var hasDraftState: Bool {
+        hasContent || attachedMaterial != nil
+    }
+
+    public init(
+        text: String = "",
+        attachments: [ChatAttachmentDraft] = [],
+        attachedMaterial: AttachedMaterialDraft? = nil
+    ) {
         self.text = text
         self.attachments = attachments
+        self.attachedMaterial = attachedMaterial
     }
 
     public static let empty = ComposerDraftSnapshot()
@@ -35,19 +45,35 @@ public struct PendingComposerSubmission: Sendable, Equatable {
     public let sendToken: Int?
     public let text: String
     public let attachmentIds: Set<String>
+    public let materialRef: MaterialRef?
 
-    public init(sendToken: Int? = nil, text: String, attachmentIds: Set<String>) {
+    public init(
+        sendToken: Int? = nil,
+        text: String,
+        attachmentIds: Set<String>,
+        materialRef: MaterialRef? = nil
+    ) {
         self.sendToken = sendToken
         self.text = text
         self.attachmentIds = attachmentIds
+        self.materialRef = materialRef
     }
 
     public func reconciling(_ draft: ComposerDraftSnapshot) -> ComposerDraftSnapshot {
-        let remainingText = draft.text.trimmingCharacters(in: .whitespacesAndNewlines) == text
-            ? ""
-            : draft.text
+        let matchesText = draft.text == text || draft.text.trimmingCharacters(in: .whitespacesAndNewlines) == text
+        let remainingText = matchesText ? "" : draft.text
         let remainingAttachments = draft.attachments.filter { !attachmentIds.contains($0.id) }
-        return ComposerDraftSnapshot(text: remainingText, attachments: remainingAttachments)
+        let remainingMaterial: AttachedMaterialDraft?
+        if let sentRef = materialRef, draft.attachedMaterial?.ref == sentRef {
+            remainingMaterial = nil
+        } else {
+            remainingMaterial = draft.attachedMaterial
+        }
+        return ComposerDraftSnapshot(
+            text: remainingText,
+            attachments: remainingAttachments,
+            attachedMaterial: remainingMaterial
+        )
     }
 }
 
@@ -63,7 +89,7 @@ public struct TargetDraftStore: Sendable, Equatable {
     }
 
     public mutating func setDraft(_ snapshot: ComposerDraftSnapshot, for target: HomeDraftTargetKey) {
-        if snapshot.hasContent {
+        if snapshot.hasDraftState {
             storage[target] = snapshot
         } else {
             storage.removeValue(forKey: target)

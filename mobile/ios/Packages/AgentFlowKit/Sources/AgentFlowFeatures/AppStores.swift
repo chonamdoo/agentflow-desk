@@ -55,9 +55,7 @@ public final class AppStores {
     private let evidenceRepo: any EvidenceRepository
     private let pushRepo: any PushRegistrationRepository
     private let qaRepo: any QaRepository
-    private var lastConnectionProfileId: String?
-    private var lastConnectionEnvironmentId: String?
-    private var lastConnectionRequiresRepair = false
+    private var connectionBoundary = ConnectionBoundaryTracker()
     #if canImport(UserNotifications)
     private var alertDelegate: ForegroundAlertDelegate?
     #endif
@@ -258,12 +256,29 @@ public final class AppStores {
                             conversationId: conversationId,
                             model: model,
                             attachments: attachments,
-                            deepDrill: deepDrill
+                            deepDrill: deepDrill,
+                            materialRef: nil
                         )
                         dispatch(.promptAccepted(botId: botId, result: result))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.promptFailed(botId: botId, message: error.localizedDescription))
+                        dispatch(.promptFailed(botId: botId, message: Self.errorMessage(error), refusal: MaterialSendRefusalKind.parse(error: error)))
+                    }
+                case .dispatchPromptWithMaterial(let botId, let prompt, let conversationId, let model, let attachments, let deepDrill, let materialRef):
+                    do {
+                        let result = try await botRepo.sendBotChatMessage(
+                            botId: botId,
+                            prompt: prompt,
+                            conversationId: conversationId,
+                            model: model,
+                            attachments: attachments,
+                            deepDrill: deepDrill,
+                            materialRef: materialRef
+                        )
+                        dispatch(.promptAccepted(botId: botId, result: result))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.promptFailed(botId: botId, message: Self.errorMessage(error), refusal: MaterialSendRefusalKind.parse(error: error)))
                     }
                 case .submitGenUi(let botId, let blockId, let values):
                     do {
@@ -271,6 +286,28 @@ public final class AppStores {
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.genUiFailed(blockId: blockId, message: error.localizedDescription))
+                    }
+                case .fetchResultChecklist(let botId, let blockId):
+                    do {
+                        let snapshot = try await botRepo.fetchBotResultChecklist(botId: botId, blockId: blockId)
+                        dispatch(.resultChecklistLoaded(snapshot))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.resultChecklistFailed(botId: botId, blockId: blockId, message: Self.errorMessage(error)))
+                    }
+                case .patchResultChecklistItem(let botId, let blockId, let itemId, let checked, let conversationId):
+                    do {
+                        let snapshot = try await botRepo.toggleBotResultChecklistItem(
+                            botId: botId,
+                            blockId: blockId,
+                            itemId: itemId,
+                            checked: checked,
+                            conversationId: conversationId
+                        )
+                        dispatch(.resultChecklistItemToggled(botId: botId, blockId: blockId, itemId: itemId, snapshot: snapshot))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.resultChecklistItemToggleFailed(botId: botId, blockId: blockId, itemId: itemId, message: Self.errorMessage(error)))
                     }
                 case .fetchMcpInstalls:
                     do {
@@ -487,7 +524,28 @@ public final class AppStores {
                             sendMode: sendMode,
                             resume: resume,
                             deepDrill: deepDrill,
-                            replyTarget: replyTarget
+                            replyTarget: replyTarget,
+                            materialRef: nil
+                        )
+                        dispatch(.messageSent(room, roomId: roomId))
+                        await MainActor.run { botsStore.send(.roomUpserted(room)) }
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(Self.roomPostFailure(error, roomId: roomId))
+                    }
+                case .postMessageWithMaterial(let roomId, let content, let turnSeq, let targetBotId, let attachments, let sendMode, let resume, let deepDrill, let replyTarget, let materialRef):
+                    do {
+                        let room = try await botRepo.sendRoomMessage(
+                            roomId: roomId,
+                            content: content,
+                            turnSeq: turnSeq,
+                            targetBotId: targetBotId,
+                            attachments: attachments,
+                            sendMode: sendMode,
+                            resume: resume,
+                            deepDrill: deepDrill,
+                            replyTarget: replyTarget,
+                            materialRef: materialRef
                         )
                         dispatch(.messageSent(room, roomId: roomId))
                         await MainActor.run { botsStore.send(.roomUpserted(room)) }
@@ -571,6 +629,8 @@ public final class AppStores {
         @MainActor final class ProjectRequests {
             var directory: Task<Void, Never>?
             var issues: Task<Void, Never>?
+            var materials: Task<Void, Never>?
+            var materialPreview: Task<Void, Never>?
         }
         let requests = ProjectRequests()
         let projectsStore = ProjectsStore(initialState: ProjectsState(), reducer: ProjectsReducer()) { effect, dispatch in
@@ -580,9 +640,9 @@ public final class AppStores {
                 requests.directory?.cancel()
                 requests.directory = Task {
                     do {
-                        let rows = try await projectRepo.fetchProjects()
+                        let loaded = try await projectRepo.fetchProjectsWithCapabilities()
                         guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
-                        dispatch(.loaded(rows))
+                        dispatch(.loadedWithCapabilities(loaded.projects, loaded.capabilities))
                     } catch {
                         guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
                         notifyIfUnauthorized(error)
@@ -600,6 +660,40 @@ public final class AppStores {
                         guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.issuesLoaded([]))
+                    }
+                }
+            case .fetchMaterials(let projectId, let query):
+                requests.materials?.cancel()
+                requests.materials = Task {
+                    do {
+                        let result = try await projectRepo.fetchProjectMaterials(
+                            projectId: projectId,
+                            limit: 20,
+                            query: query
+                        )
+                        guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
+                        dispatch(.materialsLoaded(projectId: projectId, result: result))
+                    } catch {
+                        guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
+                        notifyIfUnauthorized(error)
+                        dispatch(.materialsFailed(projectId: projectId, message: Self.errorMessage(error)))
+                    }
+                }
+            case .fetchMaterialPreview(let projectId, let materialId, let forSend):
+                requests.materialPreview?.cancel()
+                requests.materialPreview = Task {
+                    do {
+                        let preview = try await projectRepo.fetchProjectMaterialPreview(
+                            projectId: projectId,
+                            materialId: materialId,
+                            forSend: forSend
+                        )
+                        guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
+                        dispatch(.materialPreviewLoaded(preview))
+                    } catch {
+                        guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
+                        notifyIfUnauthorized(error)
+                        dispatch(.materialPreviewFailed(Self.errorMessage(error)))
                     }
                 }
             }
@@ -681,7 +775,7 @@ public final class AppStores {
                         dispatch(.promptAccepted(sessionId: receipt.sessionId, status: receipt.status, sentText: text, sendToken: sendToken))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.sendFailed(message: Self.errorMessage(error), sentText: text, sendToken: sendToken))
+                        dispatch(.sendFailed(message: Self.errorMessage(error), sentText: text, sendToken: sendToken, refusal: MaterialSendRefusalKind.parse(error: error)))
                     }
                 case .sendHomeProjectRequest(let input, let rawInput, let fallbackTargetName, let sendToken):
                     do {
@@ -692,7 +786,8 @@ public final class AppStores {
                             targetEpoch: input.targetEpoch,
                             homeMessageId: input.homeMessageId,
                             requestId: input.requestId ?? UUID().uuidString,
-                            whenBusy: input.whenBusy
+                            whenBusy: input.whenBusy,
+                            materialRef: input.materialRef
                         )
                         let result = try await projectRepo.sendHomeProjectRequest(requestInput)
                         let resolvedName: String = switch result {
@@ -717,7 +812,8 @@ public final class AppStores {
                                 rawInput: rawInput,
                                 content: input.content,
                                 message: Self.homeProjectRequestErrorMessage(error),
-                                sendToken: sendToken
+                                sendToken: sendToken,
+                                refusal: MaterialSendRefusalKind.parse(error: error)
                             )
                         )
                     }
@@ -736,7 +832,8 @@ public final class AppStores {
                         dispatch(
                             .projectCandidateConfirmFailed(
                                 bindingId: bindingId,
-                                message: Self.homeProjectRequestErrorMessage(error)
+                                message: Self.homeProjectRequestErrorMessage(error),
+                                refusal: MaterialSendRefusalKind.parse(error: error)
                             )
                         )
                     }
@@ -996,22 +1093,40 @@ public final class AppStores {
     }
 
     public func syncConnectionBoundary() {
-        let currentProfileId = connection.state.activeProfile?.id
-        let currentEnvironmentId = connection.state.activeProfile?.environmentId
-        let currentRequiresRepair = connection.state.requiresRepair
-        let switchedHost = currentProfileId != lastConnectionProfileId
-            || currentEnvironmentId != lastConnectionEnvironmentId
-        let repairedSession = lastConnectionRequiresRepair && !currentRequiresRepair
-        lastConnectionProfileId = currentProfileId
-        lastConnectionEnvironmentId = currentEnvironmentId
-        lastConnectionRequiresRepair = currentRequiresRepair
-        if switchedHost || repairedSession {
-            bots.send(.resetForConnectionChange)
-            orchestrator.send(.resetForConnectionChange)
-            projectSession.send(.resetForConnectionChange)
-            healthStudio.send(.resetForConnectionChange)
-            accountFailover.send(.resetForConnectionChange)
+        let shouldReset = connectionBoundary.observe(
+            profileId: connection.state.activeProfile?.id,
+            environmentId: connection.state.activeProfile?.environmentId,
+            requiresRepair: connection.state.requiresRepair
+        )
+        if shouldReset {
+            Self.resetStoresForConnectionBoundary(
+                bots: bots,
+                orchestrator: orchestrator,
+                projects: projects,
+                projectSession: projectSession,
+                roomDetail: roomDetail,
+                healthStudio: healthStudio,
+                accountFailover: accountFailover
+            )
         }
+    }
+
+    public static func resetStoresForConnectionBoundary(
+        bots: BotsStore,
+        orchestrator: OrchestratorStore,
+        projects: ProjectsStore,
+        projectSession: ProjectSessionStore,
+        roomDetail: RoomDetailStore,
+        healthStudio: HealthStudioStore,
+        accountFailover: AccountFailoverStore
+    ) {
+        bots.send(.resetForConnectionChange)
+        orchestrator.send(.resetForConnectionChange)
+        projects.send(.resetForConnectionChange)
+        projectSession.send(.resetForConnectionChange)
+        roomDetail.send(.resetForConnectionChange)
+        healthStudio.send(.resetForConnectionChange)
+        accountFailover.send(.resetForConnectionChange)
     }
 
     public func syncSessionScope() {
@@ -1195,12 +1310,43 @@ public final class AppStores {
                             sessionId: sessionId,
                             text: text,
                             model: model,
-                            attachments: attachments
+                            attachments: attachments,
+                            materialRef: nil
                         )
                         dispatch(.messageSent(sessionId: sessionId, sentText: text, sendToken: sendToken))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.sendFailed(sessionId: sessionId, message: Self.errorMessage(error), sendToken: sendToken))
+                        dispatch(
+                            .sendFailed(
+                                sessionId: sessionId,
+                                message: Self.errorMessage(error),
+                                sendToken: sendToken,
+                                refusal: MaterialSendRefusalKind.parse(error: error)
+                            )
+                        )
+                    }
+                }
+            case .postMessageWithMaterial(let sessionId, let text, let sendToken, let model, let attachments, let materialRef):
+                Task {
+                    do {
+                        _ = try await projectRepo.sendSessionMessage(
+                            sessionId: sessionId,
+                            text: text,
+                            model: model,
+                            attachments: attachments,
+                            materialRef: materialRef
+                        )
+                        dispatch(.messageSent(sessionId: sessionId, sentText: text, sendToken: sendToken))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(
+                            .sendFailed(
+                                sessionId: sessionId,
+                                message: Self.errorMessage(error),
+                                sendToken: sendToken,
+                                refusal: MaterialSendRefusalKind.parse(error: error)
+                            )
+                        )
                     }
                 }
             case .postInterruptSession(let sessionId):

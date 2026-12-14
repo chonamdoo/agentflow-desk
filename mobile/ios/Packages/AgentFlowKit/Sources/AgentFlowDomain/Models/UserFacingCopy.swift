@@ -141,6 +141,15 @@ public enum UserFacingCopy {
             return "연결 추가·수정은 데스크톱에서만 할 수 있습니다."
         case "invalid_datetime":
             return "올바르지 않은 날짜 또는 시간 형식입니다. 달력 날짜와 시각(00:00–23:59)을 확인해 주세요."
+        case "material_permission_denied", "project_forbidden", "readonly_forbidden",
+             "material_unavailable", "material_version_mismatch",
+             "material_recipient_mismatch", "material_request_mismatch":
+            return MaterialSendRefusalKind.parse(code: code)?.userFacingMessageKo ?? fallback
+        case "invalid_checklist_input", "checklist_conversation_mismatch", "checklist_approval_block_conflict":
+            return BotResultChecklistRefusalKind.parse(code: code)?.userFacingMessageKo ?? fallback
+        case "capability_unavailable":
+            let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "현재 서버에서 이 기능을 지원하지 않습니다." : trimmed
         default:
             let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? "서버가 요청을 거절했습니다." : trimmed
@@ -184,6 +193,9 @@ public enum UserFacingCopy {
         }
         if cleanCode == "project_not_found" || lower.contains("project_not_found") {
             return "대상 프로젝트를 찾지 못했어요. 활성 프로젝트인지 확인해 주세요."
+        }
+        if let materialRefusal = MaterialSendRefusalKind.parse(code: cleanCode) {
+            return materialRefusal.userFacingMessageKo
         }
         if cleanCode == "mobile_readonly" || cleanCode == "mobile_scope_denied" {
             return "보기 전용으로 연결된 기기에서는 요청을 보내거나 확정할 수 없어요."
