@@ -2799,6 +2799,7 @@ fn discover_native_skill_file_entries(
     let user_claude_skills = home.join(".claude").join("skills");
     let user_codex_skills = home.join(".codex").join("skills");
     let user_agy_skills = home.join(".gemini").join("antigravity-cli").join("skills");
+    let user_agy_config_skills = home.join(".gemini").join("config").join("skills");
     for (dir, root, provider, scope, pid, rel_prefix) in [
         (
             user_claude_skills.as_path(),
@@ -2823,6 +2824,14 @@ fn discover_native_skill_file_entries(
             "user",
             None,
             ".gemini/antigravity-cli/skills",
+        ),
+        (
+            user_agy_config_skills.as_path(),
+            "home",
+            SupportedProvider::Agy.id(),
+            "user",
+            None,
+            ".gemini/config/skills",
         ),
     ] {
         collect_native_skill_files(
@@ -4923,6 +4932,57 @@ mod tests {
             inline_section.contains("PINNED_RULE_END"),
             "owner_pin must not be starved by fair_share against auto-stack skills"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_native_skills_finds_migrated_agy_config_skills_when_legacy_dir_is_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("agy-config-skills-migrated");
+        let data_dir = root.join("data");
+        let home = root.join("home");
+        let config_skills = home.join(".gemini").join("config").join("skills");
+        let agy_plan_dir = config_skills.join("agy-plan");
+        let legacy_cli_dir = home.join(".gemini").join("antigravity-cli");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&agy_plan_dir).unwrap();
+        fs::create_dir_all(&legacy_cli_dir).unwrap();
+        fs::write(
+            agy_plan_dir.join("SKILL.md"),
+            "---\nname: agy-plan\ndescription: AGY planning workflow\n---\n# AGY Plan\n",
+        )
+        .unwrap();
+        symlink(&config_skills, legacy_cli_dir.join("skills")).unwrap();
+
+        let files_payload = discover_agent_config_files(&data_dir, &home, None, None);
+        let files = files_payload["files"].as_array().unwrap();
+        let agy_files: Vec<&Value> = files
+            .iter()
+            .filter(|f| f["kind"] == "skill" && f["provider"] == "agy")
+            .collect();
+        assert_eq!(agy_files.len(), 1);
+        assert_eq!(agy_files[0]["name"], "agy-plan");
+        assert_eq!(agy_files[0]["root"], "home");
+        assert_eq!(
+            agy_files[0]["path"],
+            ".gemini/config/skills/agy-plan/SKILL.md"
+        );
+
+        let skills = discover_agent_skills_with_overrides(&home, None, None);
+        assert!(
+            skills
+                .iter()
+                .any(|s| s["provider"] == "agy" && s["name"] == "agy-plan")
+        );
+        assert!(af_protocol::policy::is_allowed_home_config_relative_path(
+            ".gemini/config/skills/agy-plan/SKILL.md"
+        ));
+        assert!(!af_protocol::policy::is_allowed_home_config_relative_path(
+            ".gemini/config/secrets.json"
+        ));
 
         let _ = fs::remove_dir_all(&root);
     }

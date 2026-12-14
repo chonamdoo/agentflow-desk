@@ -34,6 +34,7 @@ pub const HOME_CONFIG_ALLOWED_PREFIXES: &[&str] = &[
     ".claude/",
     ".codex/",
     ".gemini/antigravity-cli/",
+    ".gemini/config/skills/",
     ".agents/",
 ];
 
