@@ -711,6 +711,24 @@ fn seed_slug(db: &af_desk_db::DeskDb, path: &Path, slug: &str) -> String {
 }
 
 #[tokio::test]
+async fn start_rejects_a_regular_file_before_running_af() {
+    let h = Q2Harness::start("start-file").await;
+    let file = h.repo_dir.join("not-a-project");
+    fs::write(&file, b"not a directory").expect("write file");
+    h.clear_af_log();
+    let (status, body) = http_req(
+        h.server.port(),
+        Method::POST,
+        "/api/af/start",
+        Some(json!({"project": file, "task": "t1", "provider": "claude"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_request");
+    assert!(h.read_af_log().iter().all(|line| !line.starts_with("start ")));
+}
+
+#[tokio::test]
 async fn legacy_alias_resolves_registered_af_project_for_compositions_and_review() {
     let h = Q2Harness::start("legacy-alias").await;
     let port = h.server.port();

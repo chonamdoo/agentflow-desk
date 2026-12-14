@@ -139,7 +139,10 @@ pub(super) async fn resolve_start_project(
             if resp.status() == StatusCode::NOT_FOUND
                 || resp.status() == StatusCode::BAD_REQUEST =>
         {
-            let root = fs::canonicalize(project).map_err(|_| resp)?;
+            let root = fs::canonicalize(project)
+                .ok()
+                .filter(|root| root.is_dir())
+                .ok_or(resp)?;
             Ok((project.to_string(), root))
         }
         result => result,
