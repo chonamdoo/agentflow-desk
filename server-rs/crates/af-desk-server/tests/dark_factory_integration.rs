@@ -8,12 +8,16 @@ use af_desk_server::boot_hold::{
     is_boot_hold_blocked_autonomy_mode, is_boot_hold_blocked_start_path,
 };
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::server::{spawn_server, spawn_server_with_attach_config};
+use af_desk_server::features::af_cli::projector::ProjectionRefreshOutcome;
+use af_desk_server::server::{RunningServer, spawn_server, spawn_server_with_attach_config};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+
+#[path = "common/af_board.rs"]
+mod af_board;
 
 fn unique_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -92,6 +96,48 @@ fn test_config(root: &Path, token: &str, host_mode: HostMode) -> Config {
         resume_cmd: None,
         attach_port: None,
     }
+}
+
+async fn registered_factory(root: &Path, token: &str, name: &str) -> (RunningServer, String) {
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir git");
+    let config = test_config(root, token, HostMode::Normal);
+    let board = root.join("board.json");
+    fs::write(&board, r#"{"schema":"af-board/1","projects":[]}"#).expect("empty board");
+    af_board::install_fake_af(
+        &root.join("bin"),
+        &root.join("data"),
+        &root.join("state"),
+        &board,
+        None,
+    );
+    let srv = spawn_server(config, None).await.expect("spawn server");
+    let (st, created) = http_req(
+        srv.port(),
+        token,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": name, "path": repo })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = created["project"]["id"].as_str().expect("pid").to_string();
+    let registered = json!({"schema":"af-board/1","projects":[
+        {"id":pid,"path":repo,"board":{"runs":[]}}
+    ]});
+    let next = root.join("next.json");
+    fs::write(&next, registered.to_string()).expect("write registration");
+    fs::rename(next, board).expect("publish registration");
+    let outcome = srv
+        .state()
+        .af_projector
+        .as_ref()
+        .expect("active projector")
+        .refresh_now()
+        .await
+        .expect("refresh registry");
+    assert!(matches!(outcome, ProjectionRefreshOutcome::Applied(report) if report.is_complete()));
+    (srv, pid)
 }
 
 #[tokio::test]
@@ -465,13 +511,23 @@ async fn vision_endpoint_resolves_disk_order_and_blocks_traversal_and_symlinks()
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(repo.join("VISION.md"))
-            .expect("stat VISION.md")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_ne!(mode, 0o600, "VISION.md should not be locked to 0600");
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let reference = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o644)
+            .open(repo.join("reference.md"))
+            .expect("create reference with host umask");
+        let new_doc = fs::metadata(repo.join("VISION.md")).expect("stat VISION.md");
+        assert_eq!(
+            new_doc.permissions().mode() & 0o777,
+            reference.metadata().unwrap().permissions().mode() & 0o777
+        );
+        fs::set_permissions(
+            repo.join(".agent-flow/VISION.md"),
+            fs::Permissions::from_mode(0o640),
+        )
+        .expect("set existing document mode");
     }
 
     let (st, _) = http_req(
@@ -486,8 +542,10 @@ async fn vision_endpoint_resolves_disk_order_and_blocks_traversal_and_symlinks()
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{PermissionsExt, symlink};
 
+        let updated = fs::metadata(repo.join(".agent-flow/VISION.md")).expect("stat existing doc");
+        assert_eq!(updated.permissions().mode() & 0o777, 0o640);
         fs::remove_file(repo.join(".agent-flow/VISION.md")).expect("remove vision");
         symlink(&secret, repo.join(".agent-flow/VISION.md")).expect("symlink vision");
 
@@ -522,24 +580,9 @@ async fn vision_endpoint_resolves_disk_order_and_blocks_traversal_and_symlinks()
 #[tokio::test]
 async fn autonomy_kill_switch_gates_tick_scout_hygiene_and_snapshot_automations() {
     let root = unique_temp_dir("factory-lifecycle");
-    let repo = root.join("repo");
-    fs::create_dir_all(repo.join(".git")).expect("mkdir git");
     let token = "df-lifecycle-token-0123456789abcdef";
-    let srv = spawn_server(test_config(&root, token, HostMode::Normal), None)
-        .await
-        .expect("spawn server");
+    let (srv, pid) = registered_factory(&root, token, "Lifecycle Proj").await;
     let port = srv.port();
-
-    let (st, created) = http_req(
-        port,
-        token,
-        Method::POST,
-        "/api/projects",
-        Some(json!({ "name": "Lifecycle Proj", "path": repo })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
-    let pid = created["project"]["id"].as_str().expect("pid").to_string();
 
     let (st, patch_bypass) = http_req(
         port,
@@ -1065,24 +1108,9 @@ async fn worker_status() {
 #[tokio::test]
 async fn autonomy_put_requires_daily_budget_for_autonomous_modes_and_preserves_state_on_409() {
     let root = unique_temp_dir("autonomy-budget");
-    let repo = root.join("repo");
-    fs::create_dir_all(repo.join(".git")).expect("mkdir git");
     let token = "df-budget-token-0123456789abcdef";
-    let srv = spawn_server(test_config(&root, token, HostMode::Normal), None)
-        .await
-        .expect("spawn server");
+    let (srv, pid) = registered_factory(&root, token, "Budget Proj").await;
     let port = srv.port();
-
-    let (st, created) = http_req(
-        port,
-        token,
-        Method::POST,
-        "/api/projects",
-        Some(json!({ "name": "Budget Proj", "path": repo })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
-    let pid = created["project"]["id"].as_str().expect("pid").to_string();
 
     let (st, _) = http_req(
         port,
