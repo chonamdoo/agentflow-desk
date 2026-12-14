@@ -18,7 +18,7 @@ const TOKEN: &str = "lsp-manager-real-server-e2e-token-0123456789";
 const REQ_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct LspE2eFixture {
-    srv: RunningServer,
+    srv: Option<RunningServer>,
     root: PathBuf,
     worktree: PathBuf,
 }
@@ -35,7 +35,11 @@ impl LspE2eFixture {
             fs::create_dir_all(dir).expect("mkdir fixture");
         }
         fs::create_dir_all(worktree.join("src")).expect("mkdir src");
+        fs::create_dir_all(worktree.join(".gemini")).expect("mkdir .gemini");
+        fs::create_dir_all(worktree.join(".git")).expect("mkdir .git");
         fs::write(worktree.join("src/lib.rs"), "pub fn lsp_e2e() {}\n").expect("write lib.rs");
+        fs::write(worktree.join(".gemini/secret.txt"), "secret\n").expect("write .gemini");
+        fs::write(worktree.join(".git/config"), "[core]\n").expect("write .git/config");
         fs::write(root.join("outside.rs"), "secret\n").expect("write outside.rs");
 
         let cfg = Config {
@@ -60,9 +64,19 @@ impl LspE2eFixture {
             .await
             .expect("spawn real af-desk-server");
         Self {
-            srv,
+            srv: Some(srv),
             root,
             worktree,
+        }
+    }
+
+    fn srv(&self) -> &RunningServer {
+        self.srv.as_ref().expect("server still running")
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(srv) = self.srv.take() {
+            srv.shutdown().await;
         }
     }
 
@@ -129,7 +143,7 @@ impl LspE2eFixture {
         let auth = format!("Bearer {TOKEN}");
         let (status, _, val) = self
             .send(
-                self.srv.port(),
+                self.srv().port(),
                 method,
                 path,
                 &[("authorization", &auth)],
@@ -148,9 +162,9 @@ impl LspE2eFixture {
             )
             .await;
         assert_eq!(st, StatusCode::OK, "pair failed: {pair}");
-        let (st, exchanged) = self
+        let (st, _, exchanged) = self
             .send(
-                self.srv.port(),
+                self.srv().port(),
                 Method::POST,
                 "/api/auth/pair/exchange",
                 &[],
@@ -173,7 +187,7 @@ impl LspE2eFixture {
     }
 
     async fn exchange_ssh_attach_cookie(&self) -> (u16, String, String, String) {
-        let attach_port = self.srv.ssh_attach_port().expect("ssh attach active");
+        let attach_port = self.srv().ssh_attach_port().expect("ssh attach active");
         let (st, issued) = self
             .owner_req(
                 Method::POST,
@@ -194,7 +208,7 @@ impl LspE2eFixture {
                 Some(json!({
                     "code": code,
                     "deviceLabel": "E2E GPUI",
-                    "instanceId": self.srv.instance_id(),
+                    "instanceId": self.srv().instance_id(),
                 })),
             )
             .await;
@@ -223,6 +237,11 @@ impl Drop for LspE2eFixture {
 async fn real_server_lsp_owner_lifecycle_and_ssh_mobile_denials() {
     let fx = LspE2eFixture::start().await;
 
+    let (st, _, _) = fx
+        .send(fx.srv().port(), Method::GET, "/api/lsp/status", &[], None)
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
     let (st, status_json) = fx.owner_req(Method::GET, "/api/lsp/status", None).await;
     assert_eq!(st, StatusCode::OK, "status: {status_json}");
     assert_eq!(status_json["afWorkerConnected"], Value::Bool(false));
@@ -230,6 +249,25 @@ async fn real_server_lsp_owner_lifecycle_and_ssh_mobile_denials() {
 
     let (st, _) = fx.owner_req(Method::GET, "/api/lsp-other", None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+
+    for protected in [".gemini/secret.txt", ".git/config"] {
+        let (st, prot_err) = fx
+            .owner_req(
+                Method::POST,
+                "/api/lsp/query",
+                Some(json!({
+                    "language": "rust",
+                    "worktreeRoot": fx.worktree.display().to_string(),
+                    "operation": "definition",
+                    "path": protected,
+                    "line": 0,
+                    "character": 0
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "protected {protected}");
+        assert_eq!(prot_err["error"]["code"], "protected_path_blocked");
+    }
 
     let (st, trav_err) = fx
         .owner_req(
@@ -382,6 +420,70 @@ async fn real_server_lsp_owner_lifecycle_and_ssh_mobile_denials() {
         "install_intent_expired_or_used"
     );
 
+    let (st, preview_cas) = fx
+        .owner_req(
+            Method::POST,
+            "/api/lsp/install/preview",
+            Some(json!({
+                "language": "rust",
+                "version": "2026-03-02",
+                "source": {
+                    "officialProvider": "rust-lang/rust-analyzer",
+                    "httpsUrl": "https://github.com/rust-lang/rust-analyzer/releases/download/2026-03-02/rust-analyzer",
+                    "sha256": valid_sha,
+                    "sizeBytes": 128
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "preview cas: {preview_cas}");
+    let cas_id = preview_cas["proposal"]["approvalId"]
+        .as_str()
+        .expect("cas approvalId")
+        .to_string();
+    let cas_hash = preview_cas["proposal"]["intentHash"]
+        .as_str()
+        .expect("cas intentHash")
+        .to_string();
+
+    let (st, offline_err) = fx
+        .owner_req(
+            Method::POST,
+            "/api/lsp/install/approve",
+            Some(json!({
+                "approvalId": cas_id,
+                "intentHash": cas_hash,
+                "origin": "owner"
+            })),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "offline: {offline_err}"
+    );
+    assert_eq!(
+        offline_err["error"]["code"],
+        "network_download_not_configured"
+    );
+
+    let (st, second_approve_err) = fx
+        .owner_req(
+            Method::POST,
+            "/api/lsp/install/approve",
+            Some(json!({
+                "approvalId": cas_id,
+                "intentHash": cas_hash,
+                "origin": "owner"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(
+        second_approve_err["error"]["code"],
+        "install_intent_expired_or_used"
+    );
+
     let (attach_port, attach_host, attach_origin, attach_cookie) =
         fx.exchange_ssh_attach_cookie().await;
     for (method, path, body) in [
@@ -397,6 +499,9 @@ async fn real_server_lsp_owner_lifecycle_and_ssh_mobile_denials() {
             })),
         ),
         (Method::POST, "/api/lsp/install/preview", Some(json!({}))),
+        (Method::POST, "/api/lsp/install/approve", Some(json!({}))),
+        (Method::POST, "/api/lsp/install/cancel", Some(json!({}))),
+        (Method::POST, "/api/lsp/shutdown", None),
     ] {
         let (st, _, _) = fx
             .send(
@@ -433,10 +538,13 @@ async fn real_server_lsp_owner_lifecycle_and_ssh_mobile_denials() {
                 })),
             ),
             (Method::POST, "/api/lsp/install/preview", Some(json!({}))),
+            (Method::POST, "/api/lsp/install/approve", Some(json!({}))),
+            (Method::POST, "/api/lsp/install/cancel", Some(json!({}))),
+            (Method::POST, "/api/lsp/shutdown", None),
         ] {
             let (st, _, _) = fx
                 .send(
-                    fx.srv.port(),
+                    fx.srv().port(),
                     method,
                     path,
                     &[("authorization", &auth)],
@@ -451,5 +559,5 @@ async fn real_server_lsp_owner_lifecycle_and_ssh_mobile_denials() {
     assert_eq!(st, StatusCode::OK, "shutdown: {shut}");
     assert_eq!(shut["stoppedAll"], Value::Bool(true));
 
-    fx.srv.shutdown().await;
+    fx.shutdown().await;
 }

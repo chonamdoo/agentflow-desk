@@ -1529,7 +1529,7 @@ async fn preinstalled_path_priority_numeric_version_and_zero_unattended_auto_ins
     assert_eq!(artifact_source.fetches(), 0);
     assert!(!data_dir.join("tools").exists());
 
-    for ver in ["1.9.0", "1.10.0"] {
+    for ver in ["v2.0.0", "v10.0.0", "1.9.0", "1.10.0"] {
         let dir = data_dir
             .join("tools")
             .join("lsp")
@@ -1547,7 +1547,7 @@ async fn preinstalled_path_priority_numeric_version_and_zero_unattended_auto_ins
     let managed =
         discover_installed_binary(&data_dir, LspLanguage::Rust, Some(&OsString::new())).unwrap();
     assert_eq!(managed.origin, BinaryOrigin::ManagedToolDir);
-    assert!(managed.path.display().to_string().contains("1.10.0"));
+    assert!(managed.path.display().to_string().contains("v10.0.0"));
 
     let _ = fs::remove_file(fake_bin_dir.join("rust-analyzer"));
     let real_bin = fake_bin_dir.join("rust-analyzer");
@@ -1630,6 +1630,26 @@ async fn install_db_cas_url_prefix_hash_mismatch_model_reject_cancel_and_recover
             .unwrap_err()
             .code,
         "non_https_source_forbidden"
+    );
+
+    let mut encoded_traversal = valid_source.clone();
+    encoded_traversal.https_url =
+        "https://github.com/rust-lang/rust-analyzer/releases/download/%2e%2e/%2e%2e/attacker/evil/bin"
+            .to_string();
+    assert_eq!(
+        manager
+            .installs()
+            .preview_install(
+                &binding,
+                InstallPreviewInput {
+                    language: LspLanguage::Rust,
+                    version: "2026-03-01".to_string(),
+                    source: encoded_traversal,
+                },
+            )
+            .unwrap_err()
+            .code,
+        "untrusted_source_host"
     );
 
     let mut ssrf_url = valid_source.clone();

@@ -53,6 +53,28 @@ impl DeskDb {
         let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let like_pattern = format!("{LSP_INSTALL_INTENT_KEY_PREFIX}%");
+                let expired_keys: Vec<String> = {
+                    let mut stmt =
+                        tx.prepare("SELECT key, value FROM desk_flags WHERE key LIKE ?1")?;
+                    let rows = stmt.query_map(params![&like_pattern], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?;
+                    let mut expired = Vec::new();
+                    for row in rows {
+                        let (existing_key, raw_val) = row?;
+                        let is_expired = serde_json::from_str::<StoredLspInstallIntent>(&raw_val)
+                            .map(|item| item.expires_at_ms <= now_ms)
+                            .unwrap_or(true);
+                        if is_expired {
+                            expired.push(existing_key);
+                        }
+                    }
+                    expired
+                };
+                for expired_key in expired_keys {
+                    tx.execute("DELETE FROM desk_flags WHERE key = ?1", params![&expired_key])?;
+                }
                 tx.execute(
                     "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",

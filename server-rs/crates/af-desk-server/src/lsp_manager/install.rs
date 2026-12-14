@@ -182,7 +182,9 @@ fn compare_version_asc(a: &str, b: &str) -> CmpOrdering {
     loop {
         match (a_parts.next(), b_parts.next()) {
             (Some(x), Some(y)) => {
-                let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+                let nx = x.strip_prefix(['v', 'V']).unwrap_or(x).parse::<u64>();
+                let ny = y.strip_prefix(['v', 'V']).unwrap_or(y).parse::<u64>();
+                let ord = match (nx, ny) {
                     (Ok(nx), Ok(ny)) => nx.cmp(&ny),
                     _ => x.cmp(y),
                 };
@@ -847,7 +849,7 @@ pub fn validate_owner_approval(actor: &str, origin: ApprovalOrigin) -> Result<()
 
 pub fn verify_managed_binary_integrity(binary_path: &Path) -> Result<(), LspError> {
     let pin_path = sha256_pin_path(binary_path);
-    let mut pin_file = open_readonly_nofollow(&pin_path).map_err(|_| {
+    let pin_file = open_readonly_nofollow(&pin_path).map_err(|_| {
         LspError::new(
             StatusCode::FORBIDDEN,
             "lsp_binary_integrity_failed",
@@ -869,13 +871,23 @@ pub fn verify_managed_binary_integrity(binary_path: &Path) -> Result<(), LspErro
         ));
     }
     let mut expected = String::new();
-    pin_file.read_to_string(&mut expected).map_err(|_| {
-        LspError::new(
+    pin_file
+        .take(257)
+        .read_to_string(&mut expected)
+        .map_err(|_| {
+            LspError::new(
+                StatusCode::FORBIDDEN,
+                "lsp_binary_integrity_failed",
+                "Managed LSP binary SHA-256 verification pin could not be read",
+            )
+        })?;
+    if expected.len() > 256 {
+        return Err(LspError::new(
             StatusCode::FORBIDDEN,
             "lsp_binary_integrity_failed",
-            "Managed LSP binary SHA-256 verification pin could not be read",
-        )
-    })?;
+            "Managed LSP binary SHA-256 verification pin is invalid",
+        ));
+    }
     let expected_trimmed = expected.trim();
     if !is_valid_sha256_hex(expected_trimmed) {
         return Err(LspError::new(
@@ -1150,6 +1162,14 @@ pub fn validate_official_source(
         ));
     }
     let normalized_url = parsed.as_str();
+    let lower_path = parsed.path().to_ascii_lowercase();
+    if lower_path.contains("%2e") || lower_path.contains("%2f") || lower_path.contains("%5c") {
+        return Err(LspError::new(
+            StatusCode::FORBIDDEN,
+            "untrusted_source_host",
+            "Official release artifact URLs cannot contain encoded path traversal sequences",
+        ));
+    }
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(LspError::new(
             StatusCode::FORBIDDEN,
