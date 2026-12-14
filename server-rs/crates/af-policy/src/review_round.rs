@@ -15,11 +15,12 @@ use crate::review_entitlement::{
     is_safe_review_subject_account_id,
 };
 use crate::review_policy::{
-    ReviewCandidate, ReviewFloor, ReviewModelSupport, ReviewPolicy, ReviewQuorumSummary,
-    ReviewSupportCatalog, SlotReviewOutcome, effective_max_parallel, is_review_round_cap_reached,
+    ReviewCandidate, ReviewFloor, ReviewPolicy, ReviewQuorumSummary, ReviewSupportCatalog,
+    SlotReviewOutcome, effective_max_parallel, is_review_round_cap_reached,
     is_safe_review_effort_token, is_safe_review_model_token, is_valid_review_max_rounds,
     next_review_round_within, validate_review_policy,
 };
+use crate::review_quota::{canonical_account_key, catalog_models_equivalent};
 
 const MAX_FINDING_PATH_LEN: usize = 512;
 const MAX_FINDING_SUMMARY_LEN: usize = 1024;
@@ -35,14 +36,13 @@ pub enum ReviewRoundErrorCode {
     InvalidTargetTreeHash,
     InvalidPolicy,
     RoundCapReached,
-    ActiveRoundUnfinished,
     UnchangedTargetAfterRequestChanges,
     NoActiveRound,
     UnknownSlotId,
     UnknownAttemptId,
     UnauthorizedCandidate,
     CandidateAlreadyUsedInRound,
-    InvalidWorktreeKey,
+    CandidateOutOfPinnedOrder,
     InvalidFinding,
     RoundIncomplete,
     LedgerError,
@@ -58,14 +58,13 @@ impl ReviewRoundErrorCode {
             Self::InvalidTargetTreeHash => "invalid_target_tree_hash",
             Self::InvalidPolicy => "invalid_policy",
             Self::RoundCapReached => "round_cap_reached",
-            Self::ActiveRoundUnfinished => "active_round_unfinished",
             Self::UnchangedTargetAfterRequestChanges => "unchanged_target_after_request_changes",
             Self::NoActiveRound => "no_active_round",
             Self::UnknownSlotId => "unknown_slot_id",
             Self::UnknownAttemptId => "unknown_attempt_id",
             Self::UnauthorizedCandidate => "unauthorized_candidate",
             Self::CandidateAlreadyUsedInRound => "candidate_already_used_in_round",
-            Self::InvalidWorktreeKey => "invalid_worktree_key",
+            Self::CandidateOutOfPinnedOrder => "candidate_out_of_pinned_order",
             Self::InvalidFinding => "invalid_finding",
             Self::RoundIncomplete => "round_incomplete",
             Self::LedgerError => "ledger_error",
@@ -156,21 +155,6 @@ pub enum ExecutionMismatchReason {
     WorktreeKeyMismatch,
 }
 
-fn find_catalog_model<'a>(
-    catalog: Option<&'a ReviewSupportCatalog>,
-    provider: &str,
-    model_token: &str,
-) -> Option<&'a ReviewModelSupport> {
-    let support = catalog?.find_provider(provider)?;
-    support.models.iter().find(|entry| {
-        entry.id.eq_ignore_ascii_case(model_token)
-            || entry
-                .resolved_id
-                .as_deref()
-                .is_some_and(|r| r.eq_ignore_ascii_case(model_token))
-    })
-}
-
 fn models_match_with_catalog(
     provider: &str,
     expected: &str,
@@ -182,34 +166,46 @@ fn models_match_with_catalog(
     if exp.is_empty() || obs.is_empty() {
         return false;
     }
-    if exp.eq_ignore_ascii_case(obs) {
-        return true;
+    if let Some(cat) = catalog {
+        catalog_models_equivalent(cat, provider, exp, obs)
+    } else {
+        exp.eq_ignore_ascii_case(obs)
     }
-    if let Some(entry) = find_catalog_model(catalog, provider, exp) {
-        if entry.id.eq_ignore_ascii_case(obs) {
-            return true;
-        }
-        if entry
-            .resolved_id
-            .as_deref()
-            .is_some_and(|r| r.eq_ignore_ascii_case(obs))
-        {
-            return true;
-        }
+}
+
+fn normalized_optional_token(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn candidates_equivalent(
+    left: &ReviewCandidate,
+    right: &ReviewCandidate,
+    catalog: Option<&ReviewSupportCatalog>,
+) -> bool {
+    let left_key = canonical_account_key(&left.provider, &left.account_id);
+    let right_key = canonical_account_key(&right.provider, &right.account_id);
+    if left_key != right_key {
+        return false;
     }
-    if let Some(entry) = find_catalog_model(catalog, provider, obs) {
-        if entry.id.eq_ignore_ascii_case(exp) {
-            return true;
-        }
-        if entry
-            .resolved_id
-            .as_deref()
-            .is_some_and(|r| r.eq_ignore_ascii_case(exp))
-        {
-            return true;
-        }
+    let model_eq = match (
+        normalized_optional_token(left.model.as_deref()),
+        normalized_optional_token(right.model.as_deref()),
+    ) {
+        (None, None) => true,
+        (Some(l), Some(r)) => models_match_with_catalog(&left_key.0, l, r, catalog),
+        _ => false,
+    };
+    if !model_eq {
+        return false;
     }
-    false
+    match (
+        normalized_optional_token(left.effort.as_deref()),
+        normalized_optional_token(right.effort.as_deref()),
+    ) {
+        (None, None) => true,
+        (Some(l), Some(r)) => l.eq_ignore_ascii_case(r),
+        _ => false,
+    }
 }
 
 pub fn verify_slot_execution_identity(
@@ -233,7 +229,9 @@ pub fn verify_slot_execution_identity(
         return Err(ExecutionMismatchReason::ProviderMismatch);
     }
 
-    if assigned.account_id.trim() != observed.account_id.trim() {
+    if canonical_account_key(&assigned.provider, &assigned.account_id)
+        != canonical_account_key(&observed.provider, &observed.account_id)
+    {
         return Err(ExecutionMismatchReason::AccountMismatch);
     }
 
@@ -477,6 +475,7 @@ pub struct QueueRoundSlotInput<'a> {
     pub slot_id: &'a str,
     pub attempt_id: &'a str,
     pub candidate: &'a ReviewCandidate,
+    pub catalog: Option<&'a ReviewSupportCatalog>,
     pub expected_billing_mode: Option<crate::review_quota::ReviewCandidateBillingMode>,
     pub snapshot: Option<&'a ReviewEntitlementSnapshot>,
     pub now_ms: i64,
@@ -546,6 +545,7 @@ pub enum MergeBlockReason {
     EntitlementRevoked,
     EntitlementVerificationUnknown,
     RequestChangesPresent,
+    BlockingOrMajorFindingsPresent,
     QuorumNotMet,
 }
 
@@ -694,7 +694,7 @@ impl ReviewRunSession {
             ));
         }
 
-        if let Some(prev) = self.rounds.last_mut() {
+        if let Some(prev) = self.rounds.last() {
             let same_sha = prev.ledger.target_sha.eq_ignore_ascii_case(target_sha);
             let same_tree = prev
                 .ledger
@@ -705,13 +705,6 @@ impl ReviewRunSession {
                     ReviewRoundErrorCode::UnchangedTargetAfterRequestChanges,
                     "New review round requires a new commit SHA or tree hash",
                 ));
-            }
-            if prev.ledger.invalidated_reason.is_none() {
-                prev.ledger.invalidate_for_target_change(
-                    target_sha,
-                    target_tree_hash,
-                    input.now_ms,
-                );
             }
         }
 
@@ -730,6 +723,13 @@ impl ReviewRunSession {
             target_tree_hash,
             &slot_ids,
         )?;
+
+        if let Some(prev) = self.rounds.last_mut()
+            && prev.ledger.invalidated_reason.is_none()
+        {
+            prev.ledger
+                .invalidate_for_target_change(target_sha, target_tree_hash, input.now_ms);
+        }
 
         self.rounds.push(ReviewRoundRecord {
             round: next_round,
@@ -781,35 +781,65 @@ impl ReviewRunSession {
                 "Slot is not declared in pinned review policy",
             ));
         };
-        let candidate_key = input.candidate.canonical_key();
-        let declared_in_slot = slot_policy.primary.canonical_key() == candidate_key
-            || slot_policy
-                .backups
-                .iter()
-                .any(|b| b.canonical_key() == candidate_key);
-        if !declared_in_slot {
+        let pinned_order: Vec<&ReviewCandidate> = core::iter::once(&slot_policy.primary)
+            .chain(slot_policy.backups.iter())
+            .collect();
+        let Some(requested_order_idx) = pinned_order
+            .iter()
+            .position(|pinned| candidates_equivalent(pinned, input.candidate, input.catalog))
+        else {
             return Err(ReviewRoundError::new(
                 ReviewRoundErrorCode::UnauthorizedCandidate,
                 "Candidate is not declared in this slot's pinned primary or backups",
             ));
-        }
-        let run_id = self.run_id.clone();
-        let active = self.active_round_mut()?;
-        if active
-            .ledger
-            .attempts
-            .iter()
-            .any(|a| a.candidate.canonical_key() == candidate_key)
+        };
+        let canonical_pinned = pinned_order[requested_order_idx].clone();
+
+        let prior_max_order_idx = {
+            let active_ref = self.rounds.last().ok_or_else(|| {
+                ReviewRoundError::new(
+                    ReviewRoundErrorCode::NoActiveRound,
+                    "No review round has been opened",
+                )
+            })?;
+            if active_ref
+                .ledger
+                .attempts
+                .iter()
+                .any(|a| candidates_equivalent(&a.candidate, &canonical_pinned, input.catalog))
+            {
+                return Err(ReviewRoundError::new(
+                    ReviewRoundErrorCode::CandidateAlreadyUsedInRound,
+                    "Candidate combination was already used in this review round",
+                ));
+            }
+            active_ref
+                .ledger
+                .attempts
+                .iter()
+                .filter(|a| a.slot_id == slot_id_trimmed)
+                .filter_map(|a| {
+                    pinned_order
+                        .iter()
+                        .position(|p| candidates_equivalent(p, &a.candidate, input.catalog))
+                })
+                .max()
+        };
+        if let Some(prev_max_idx) = prior_max_order_idx
+            && requested_order_idx <= prev_max_idx
         {
             return Err(ReviewRoundError::new(
-                ReviewRoundErrorCode::CandidateAlreadyUsedInRound,
-                "Candidate combination was already used in this review round",
+                ReviewRoundErrorCode::CandidateOutOfPinnedOrder,
+                "Fallback candidates must advance monotonically in pinned primary/backups order",
             ));
         }
+
+        let run_id = self.run_id.clone();
+        let active = self.active_round_mut()?;
         let transition = active.ledger.queue_slot_attempt(&QueueSlotAttemptInput {
             slot_id: input.slot_id,
             attempt_id: input.attempt_id,
-            candidate: input.candidate,
+            candidate: &canonical_pinned,
             expected_billing_mode: input.expected_billing_mode,
             snapshot: input.snapshot,
             now_ms: input.now_ms,
@@ -932,43 +962,73 @@ impl ReviewRunSession {
         }
 
         if let Some(reason) = active.ledger.invalidated_reason {
-            if !delivery_id.is_empty() {
-                active.ledger.attempts[attempt_idx]
-                    .delivered_receipt_ids
-                    .insert(delivery_id.to_string());
-            }
+            active.ledger.attempts[attempt_idx]
+                .delivered_receipt_ids
+                .insert(delivery_id.to_string());
             return Ok(SlotSubmissionOutcome::Rejected {
                 attempt_id: attempt_id.to_string(),
                 reason: ReviewAdoptionRejection::AttemptAlreadyInvalidated { reason },
             });
         }
 
-        if let ReviewAttemptStatus::Invalidated { reason, .. } =
-            active.ledger.attempts[attempt_idx].status
-        {
-            if !delivery_id.is_empty() {
+        match active.ledger.attempts[attempt_idx].status {
+            ReviewAttemptStatus::Running => {}
+            ReviewAttemptStatus::HeldAtAdoption {
+                pending_outcome, ..
+            } => {
+                if matches!(
+                    input.outcome,
+                    SlotReviewOutcome::Pending
+                        | SlotReviewOutcome::Running
+                        | SlotReviewOutcome::Invalidated
+                ) {
+                    return Ok(SlotSubmissionOutcome::Rejected {
+                        attempt_id: attempt_id.to_string(),
+                        reason: ReviewAdoptionRejection::InvalidDeliveryOutcome,
+                    });
+                }
+                if pending_outcome != input.outcome {
+                    return Ok(SlotSubmissionOutcome::Rejected {
+                        attempt_id: attempt_id.to_string(),
+                        reason: ReviewAdoptionRejection::OutcomeConflictOnRecheck,
+                    });
+                }
+            }
+            ReviewAttemptStatus::Queued | ReviewAttemptStatus::HeldAtExecution { .. } => {
+                return Ok(SlotSubmissionOutcome::Rejected {
+                    attempt_id: attempt_id.to_string(),
+                    reason: ReviewAdoptionRejection::AttemptNotRunning,
+                });
+            }
+            ReviewAttemptStatus::Invalidated { reason, .. } => {
                 active.ledger.attempts[attempt_idx]
                     .delivered_receipt_ids
                     .insert(delivery_id.to_string());
+                return Ok(SlotSubmissionOutcome::Rejected {
+                    attempt_id: attempt_id.to_string(),
+                    reason: ReviewAdoptionRejection::AttemptAlreadyInvalidated { reason },
+                });
             }
-            return Ok(SlotSubmissionOutcome::Rejected {
-                attempt_id: attempt_id.to_string(),
-                reason: ReviewAdoptionRejection::AttemptAlreadyInvalidated { reason },
-            });
+            ReviewAttemptStatus::Adopted { .. } | ReviewAttemptStatus::Failed { .. } => {
+                active.ledger.attempts[attempt_idx]
+                    .delivered_receipt_ids
+                    .insert(delivery_id.to_string());
+                return Ok(SlotSubmissionOutcome::Rejected {
+                    attempt_id: attempt_id.to_string(),
+                    reason: ReviewAdoptionRejection::AttemptAlreadyFinalized,
+                });
+            }
         }
 
         if matches!(
-            active.ledger.attempts[attempt_idx].status,
-            ReviewAttemptStatus::Adopted { .. }
+            input.outcome,
+            SlotReviewOutcome::Pending
+                | SlotReviewOutcome::Running
+                | SlotReviewOutcome::Invalidated
         ) {
-            if !delivery_id.is_empty() {
-                active.ledger.attempts[attempt_idx]
-                    .delivered_receipt_ids
-                    .insert(delivery_id.to_string());
-            }
             return Ok(SlotSubmissionOutcome::Rejected {
                 attempt_id: attempt_id.to_string(),
-                reason: ReviewAdoptionRejection::AttemptAlreadyFinalized,
+                reason: ReviewAdoptionRejection::InvalidDeliveryOutcome,
             });
         }
 
@@ -977,11 +1037,9 @@ impl ReviewRunSession {
             .trim()
             .eq_ignore_ascii_case(&active.ledger.target_sha)
         {
-            if !delivery_id.is_empty() {
-                active.ledger.attempts[attempt_idx]
-                    .delivered_receipt_ids
-                    .insert(delivery_id.to_string());
-            }
+            active.ledger.attempts[attempt_idx]
+                .delivered_receipt_ids
+                .insert(delivery_id.to_string());
             return Ok(SlotSubmissionOutcome::Rejected {
                 attempt_id: attempt_id.to_string(),
                 reason: ReviewAdoptionRejection::TargetShaMismatch,
@@ -993,11 +1051,9 @@ impl ReviewRunSession {
             .trim()
             .eq_ignore_ascii_case(&active.ledger.target_tree_hash)
         {
-            if !delivery_id.is_empty() {
-                active.ledger.attempts[attempt_idx]
-                    .delivered_receipt_ids
-                    .insert(delivery_id.to_string());
-            }
+            active.ledger.attempts[attempt_idx]
+                .delivered_receipt_ids
+                .insert(delivery_id.to_string());
             return Ok(SlotSubmissionOutcome::Rejected {
                 attempt_id: attempt_id.to_string(),
                 reason: ReviewAdoptionRejection::TargetTreeMismatch,
@@ -1022,23 +1078,13 @@ impl ReviewRunSession {
             input.observed_execution,
             input.catalog,
         ) {
-            if !delivery_id.is_empty() {
-                active.ledger.attempts[attempt_idx]
-                    .delivered_receipt_ids
-                    .insert(delivery_id.to_string());
-            }
-            if !matches!(
-                active.ledger.attempts[attempt_idx].status,
-                ReviewAttemptStatus::Adopted {
-                    outcome: SlotReviewOutcome::RequestChanges,
-                    ..
-                }
-            ) {
-                active.ledger.attempts[attempt_idx].status = ReviewAttemptStatus::Failed {
-                    outcome: SlotReviewOutcome::Failed,
-                    failed_at_ms: input.now_ms,
-                };
-            }
+            active.ledger.attempts[attempt_idx]
+                .delivered_receipt_ids
+                .insert(delivery_id.to_string());
+            active.ledger.attempts[attempt_idx].status = ReviewAttemptStatus::Failed {
+                outcome: SlotReviewOutcome::Failed,
+                failed_at_ms: input.now_ms,
+            };
             active
                 .execution_mismatches
                 .insert(attempt_id.to_string(), mismatch);
@@ -1049,42 +1095,6 @@ impl ReviewRunSession {
                 attempt_id: attempt_id.to_string(),
                 reason: mismatch,
             });
-        }
-
-        match input.outcome {
-            SlotReviewOutcome::Failed
-            | SlotReviewOutcome::Unavailable
-            | SlotReviewOutcome::Invalidated
-            | SlotReviewOutcome::Pending
-            | SlotReviewOutcome::Running => {
-                if !delivery_id.is_empty() {
-                    active.ledger.attempts[attempt_idx]
-                        .delivered_receipt_ids
-                        .insert(delivery_id.to_string());
-                }
-                let recorded = match input.outcome {
-                    SlotReviewOutcome::Unavailable => SlotReviewOutcome::Unavailable,
-                    SlotReviewOutcome::Invalidated => SlotReviewOutcome::Invalidated,
-                    _ => SlotReviewOutcome::Failed,
-                };
-                if !matches!(
-                    active.ledger.attempts[attempt_idx].status,
-                    ReviewAttemptStatus::Adopted { .. } | ReviewAttemptStatus::Invalidated { .. }
-                ) {
-                    active.ledger.attempts[attempt_idx].status = ReviewAttemptStatus::Failed {
-                        outcome: recorded,
-                        failed_at_ms: input.now_ms,
-                    };
-                }
-                active
-                    .terminal_failures
-                    .insert(slot_id.to_string(), recorded);
-                return Ok(SlotSubmissionOutcome::RecordedNonApprovalOutcome {
-                    attempt_id: attempt_id.to_string(),
-                    outcome: recorded,
-                });
-            }
-            SlotReviewOutcome::Approve | SlotReviewOutcome::RequestChanges => {}
         }
 
         let decision = active
@@ -1157,9 +1167,45 @@ impl ReviewRunSession {
             ));
         };
 
-        let mut retained_attempts: Vec<(&str, &str)> =
-            Vec::with_capacity(active.ledger.required_slot_ids.len());
+        if retention.run_id != active.ledger.run_id
+            || retention.round_number != active.round
+            || active.round != active.ledger.round_number
+            || !retention.target_matches
+            || active.ledger.invalidated_reason.is_some()
+        {
+            return Err(ReviewRoundError::new(
+                ReviewRoundErrorCode::RoundIncomplete,
+                "Cannot aggregate findings for mismatched, drifted, or invalidated round",
+            ));
+        }
+
+        let mut expected_slots = BTreeSet::new();
+        for required_slot in &active.ledger.required_slot_ids {
+            if required_slot.trim().is_empty() || !expected_slots.insert(required_slot.as_str()) {
+                return Err(ReviewRoundError::new(
+                    ReviewRoundErrorCode::RoundIncomplete,
+                    "Required slot list is empty or contains duplicate slot identifiers",
+                ));
+            }
+        }
+        if expected_slots.is_empty() {
+            return Err(ReviewRoundError::new(
+                ReviewRoundErrorCode::RoundIncomplete,
+                "Cannot aggregate findings with no required slots",
+            ));
+        }
+
+        let mut seen_slots = BTreeSet::new();
+        let mut retained_attempts: Vec<(&str, &str)> = Vec::with_capacity(expected_slots.len());
         for entry in &retention.slots {
+            if !expected_slots.contains(entry.slot_id.as_str())
+                || !seen_slots.insert(entry.slot_id.as_str())
+            {
+                return Err(ReviewRoundError::new(
+                    ReviewRoundErrorCode::RoundIncomplete,
+                    "Retention summary contains unknown or duplicate slot entries",
+                ));
+            }
             match &entry.status {
                 SlotRetentionStatus::Retained { attempt_id, .. } => {
                     retained_attempts.push((entry.slot_id.as_str(), attempt_id.as_str()));
@@ -1173,7 +1219,7 @@ impl ReviewRunSession {
             }
         }
 
-        if retained_attempts.len() != active.ledger.required_slot_ids.len() {
+        if seen_slots != expected_slots {
             return Err(ReviewRoundError::new(
                 ReviewRoundErrorCode::RoundIncomplete,
                 "Cannot aggregate findings while required slots are missing",
@@ -1192,8 +1238,17 @@ impl ReviewRunSession {
                 .iter()
                 .find(|a| a.slot_id == slot_id && a.attempt_id == attempt_id)
             else {
-                continue;
+                return Err(ReviewRoundError::new(
+                    ReviewRoundErrorCode::UnknownAttemptId,
+                    "Retained attempt referenced by retention summary is missing from ledger",
+                ));
             };
+            if !matches!(attempt.status, ReviewAttemptStatus::Adopted { .. }) {
+                return Err(ReviewRoundError::new(
+                    ReviewRoundErrorCode::RoundIncomplete,
+                    "Retained attempt is not in Adopted state",
+                ));
+            }
             let Some(findings) = active.attempt_findings.get(attempt_id) else {
                 continue;
             };
@@ -1283,6 +1338,7 @@ impl ReviewRunSession {
         let mut any_revoked = false;
         let mut any_unknown = false;
         let mut any_incomplete_or_failed = false;
+        let mut has_terminal_failure = false;
 
         if !is_safe_review_owner_id(input.current_owner_id) {
             all_retained = false;
@@ -1303,21 +1359,68 @@ impl ReviewRunSession {
                     all_retained = false;
                     any_unknown = true;
                 }
-                SlotRetentionStatus::NotAdopted { .. }
-                | SlotRetentionStatus::DroppedTargetChanged { .. } => {
+                SlotRetentionStatus::DroppedTargetChanged { .. } => {
                     all_retained = false;
                     any_incomplete_or_failed = true;
+                }
+                SlotRetentionStatus::NotAdopted { .. } => {
+                    all_retained = false;
+                    let latest_status = active
+                        .ledger
+                        .attempts
+                        .iter()
+                        .filter(|a| a.slot_id == entry.slot_id)
+                        .max_by_key(|a| a.sequence)
+                        .map(|a| a.status);
+                    match latest_status {
+                        Some(ReviewAttemptStatus::Invalidated { .. }) => {
+                            any_revoked = true;
+                        }
+                        Some(ReviewAttemptStatus::Failed { .. }) => {
+                            has_terminal_failure = true;
+                            any_incomplete_or_failed = true;
+                        }
+                        Some(
+                            ReviewAttemptStatus::HeldAtExecution { .. }
+                            | ReviewAttemptStatus::HeldAtAdoption { .. },
+                        ) => {
+                            any_unknown = true;
+                        }
+                        None
+                        | Some(
+                            ReviewAttemptStatus::Queued
+                            | ReviewAttemptStatus::Running
+                            | ReviewAttemptStatus::Adopted { .. },
+                        ) => {
+                            any_incomplete_or_failed = true;
+                        }
+                    }
                 }
             }
         }
 
-        let has_terminal_failure = !active.terminal_failures.is_empty();
-        if has_terminal_failure {
-            all_retained = false;
-            any_incomplete_or_failed = true;
+        if !active.terminal_failures.is_empty() {
+            let mut retained_slots = BTreeSet::new();
+            for entry in &retention.slots {
+                if matches!(entry.status, SlotRetentionStatus::Retained { .. }) {
+                    retained_slots.insert(entry.slot_id.as_str());
+                }
+            }
+            if active
+                .terminal_failures
+                .keys()
+                .any(|slot_id| !retained_slots.contains(slot_id.as_str()))
+            {
+                all_retained = false;
+                has_terminal_failure = true;
+                any_incomplete_or_failed = true;
+            }
         }
 
-        let aggregated_findings = if all_retained && retention.target_matches {
+        let aggregated_findings = if all_retained
+            && retention.target_matches
+            && active.ledger.invalidated_reason.is_none()
+        {
             self.aggregate_active_round_findings(&retention)?
         } else {
             Vec::new()
@@ -1468,6 +1571,39 @@ impl ReviewRunSession {
             });
         }
 
+        let has_blocking_or_major_findings = aggregated_findings.iter().any(|finding| {
+            matches!(
+                finding.severity,
+                ReviewFindingSeverity::Blocking | ReviewFindingSeverity::Major
+            )
+        });
+        if has_blocking_or_major_findings {
+            let reason = MergeBlockReason::BlockingOrMajorFindingsPresent;
+            let next_action = if round_cap_reached {
+                RoundNextAction::NeedsHuman { reason }
+            } else {
+                RoundNextAction::ReReviewOnNewCommit {
+                    next_round: active.round + 1,
+                    max_rounds: self.policy.max_rounds,
+                }
+            };
+            return Ok(ReviewMergeGateDecision {
+                round: active.round,
+                max_rounds: self.policy.max_rounds,
+                effective_max_parallel: self.effective_max_parallel,
+                target_matches: true,
+                all_slots_settled: true,
+                auto_merge: AutoMergeDecision::Blocked {
+                    round: active.round,
+                    reason,
+                },
+                next_action,
+                quorum: retention.quorum.clone(),
+                retention,
+                aggregated_findings,
+            });
+        }
+
         if !retention.quorum.approved {
             let reason = MergeBlockReason::QuorumNotMet;
             return Ok(ReviewMergeGateDecision {
@@ -1485,6 +1621,17 @@ impl ReviewRunSession {
                 retention,
                 aggregated_findings,
             });
+        }
+
+        if !is_valid_review_max_rounds(self.policy.max_rounds)
+            || !(1..=self.policy.max_rounds).contains(&active.round)
+            || active.round != active.ledger.round_number
+            || active.ledger.run_id != self.run_id
+        {
+            return Err(ReviewRoundError::new(
+                ReviewRoundErrorCode::InvalidPolicy,
+                "Active review round violates pinned max_rounds or run identity bounds",
+            ));
         }
 
         Ok(ReviewMergeGateDecision {
@@ -1514,7 +1661,7 @@ mod tests {
     use crate::review_entitlement::{
         DEFAULT_ENTITLEMENT_MAX_AGE_MS, ReviewEntitlementStatus, ReviewPlanEligibility,
     };
-    use crate::review_policy::{ReviewProviderSupport, ReviewSlot};
+    use crate::review_policy::{ReviewModelSupport, ReviewProviderSupport, ReviewSlot};
     use crate::review_quota::ReviewCandidateBillingMode;
     use alloc::vec;
 
@@ -1726,6 +1873,7 @@ mod tests {
                 slot_id: "slot-a",
                 attempt_id: "a-1",
                 candidate: &policy.slots[0].primary,
+                catalog: Some(&catalog),
                 expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
                 snapshot: Some(&snap_a),
                 now_ms: T0 + 10,
@@ -1739,6 +1887,7 @@ mod tests {
                 slot_id: "slot-b",
                 attempt_id: "b-1",
                 candidate: &policy.slots[1].primary,
+                catalog: Some(&catalog),
                 expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
                 snapshot: Some(&snap_b),
                 now_ms: T0 + 10,
@@ -1970,6 +2119,7 @@ mod tests {
                         slot_id: "slot-a",
                         attempt_id: &a_id,
                         candidate: &policy.slots[0].primary,
+                        catalog: Some(&catalog),
                         expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
                         snapshot: Some(&snap_a),
                         now_ms: T0 + i64::from(r) * 100,
@@ -1981,6 +2131,7 @@ mod tests {
                         slot_id: "slot-b",
                         attempt_id: &b_id,
                         candidate: &policy.slots[1].primary,
+                        catalog: Some(&catalog),
                         expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
                         snapshot: Some(&snap_b),
                         now_ms: T0 + i64::from(r) * 100,
@@ -2165,6 +2316,7 @@ mod tests {
                 slot_id: "slot-1",
                 attempt_id: "att-1",
                 candidate: &policy.slots[0].primary,
+                catalog: Some(&catalog),
                 expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
                 snapshot: Some(&snap_1),
                 now_ms: T0 + 10,
@@ -2176,6 +2328,7 @@ mod tests {
                 slot_id: "slot-2",
                 attempt_id: "att-2",
                 candidate: &policy.slots[1].primary,
+                catalog: Some(&catalog),
                 expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
                 snapshot: Some(&snap_2),
                 now_ms: T0 + 10,
@@ -2301,6 +2454,7 @@ mod tests {
                 slot_id: "slot-a",
                 attempt_id: "a-1",
                 candidate: &policy.slots[0].primary,
+                catalog: Some(&catalog),
                 expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
                 snapshot: Some(&snap_a),
                 now_ms: T0 + 10,
@@ -2312,6 +2466,7 @@ mod tests {
                 slot_id: "slot-b",
                 attempt_id: "b-1",
                 candidate: &policy.slots[1].primary,
+                catalog: Some(&catalog),
                 expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
                 snapshot: Some(&snap_b),
                 now_ms: T0 + 10,
@@ -2472,6 +2627,7 @@ mod tests {
                 slot_id: "slot-a",
                 attempt_id: "bad-unauth",
                 candidate: &unpinned,
+                catalog: Some(&catalog),
                 expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
                 snapshot: Some(&snap_b),
                 now_ms: T0 + 5,
@@ -2485,6 +2641,7 @@ mod tests {
                 slot_id: "slot-a",
                 attempt_id: "a-1",
                 candidate: &policy.slots[0].primary,
+                catalog: Some(&catalog),
                 expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
                 snapshot: Some(&snap_a),
                 now_ms: T0 + 10,
@@ -2498,6 +2655,7 @@ mod tests {
                 slot_id: "slot-a",
                 attempt_id: "a-1-reuse",
                 candidate: &policy.slots[0].primary,
+                catalog: Some(&catalog),
                 expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
                 snapshot: Some(&snap_a),
                 now_ms: T0 + 15,
@@ -2531,6 +2689,7 @@ mod tests {
                 slot_id: "slot-a",
                 attempt_id: "a-2",
                 candidate: &policy.slots[0].primary,
+                catalog: Some(&catalog),
                 expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
                 snapshot: Some(&snap_a),
                 now_ms: T0 + 110,
@@ -2542,6 +2701,7 @@ mod tests {
                 slot_id: "slot-b",
                 attempt_id: "b-2",
                 candidate: &policy.slots[1].primary,
+                catalog: Some(&catalog),
                 expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
                 snapshot: Some(&snap_b),
                 now_ms: T0 + 110,
@@ -2636,5 +2796,1078 @@ mod tests {
             }
         );
         assert_eq!(gate.next_action, RoundNextAction::ReadyToMerge);
+    }
+
+    #[test]
+    fn blocking_or_major_findings_block_auto_merge_even_when_all_slots_approve() {
+        let catalog = sample_catalog();
+        let snap_a = active_snap("claude", "claude-main", 1);
+        let snap_b = active_snap("codex", "codex-main", 2);
+
+        let cases = [
+            (3u8, ReviewFindingSeverity::Blocking, false),
+            (1u8, ReviewFindingSeverity::Blocking, true),
+            (3u8, ReviewFindingSeverity::Major, false),
+            (1u8, ReviewFindingSeverity::Major, true),
+            (3u8, ReviewFindingSeverity::Minor, false),
+            (3u8, ReviewFindingSeverity::Info, false),
+        ];
+
+        for (idx, (max_rounds, severity, at_cap)) in cases.into_iter().enumerate() {
+            let policy = cross_provider_policy(max_rounds, true);
+            let run_id = format!("run-sev-{idx}");
+            let mut session = ReviewRunSession::new(&NewReviewRunSessionInput {
+                run_id: &run_id,
+                owner_id: "owner-1",
+                policy: &policy,
+                catalog: &catalog,
+                floor: ReviewFloor::CrossProvider,
+                min_approvals: 2,
+            })
+            .unwrap();
+            session
+                .open_round(&OpenReviewRoundInput {
+                    round_id: "r-1",
+                    target_sha: SHA_1,
+                    target_tree_hash: TREE_1,
+                    now_ms: T0,
+                })
+                .unwrap();
+
+            let (_, spec_a) = session
+                .queue_slot_attempt(&QueueRoundSlotInput {
+                    slot_id: "slot-a",
+                    attempt_id: "a-1",
+                    candidate: &policy.slots[0].primary,
+                    catalog: Some(&catalog),
+                    expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                    snapshot: Some(&snap_a),
+                    now_ms: T0 + 10,
+                    max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+                })
+                .unwrap();
+            let (_, spec_b) = session
+                .queue_slot_attempt(&QueueRoundSlotInput {
+                    slot_id: "slot-b",
+                    attempt_id: "b-1",
+                    candidate: &policy.slots[1].primary,
+                    catalog: Some(&catalog),
+                    expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                    snapshot: Some(&snap_b),
+                    now_ms: T0 + 10,
+                    max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+                })
+                .unwrap();
+            session
+                .begin_slot_attempt_execution(
+                    "slot-a",
+                    "a-1",
+                    Some(&snap_a),
+                    T0 + 20,
+                    DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+                )
+                .unwrap();
+            session
+                .begin_slot_attempt_execution(
+                    "slot-b",
+                    "b-1",
+                    Some(&snap_b),
+                    T0 + 20,
+                    DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+                )
+                .unwrap();
+
+            let finding = ReviewFinding {
+                finding_key: Some("sev-check".to_string()),
+                file_path: "src/review.rs".to_string(),
+                line: Some(12),
+                severity,
+                summary: "Severity gate check".to_string(),
+            };
+            session
+                .submit_slot_result(&SubmitSlotResultInput {
+                    delivery_id: "da-1",
+                    slot_id: "slot-a",
+                    attempt_id: "a-1",
+                    observed_execution: &ReviewObservedExecution {
+                        provider: "claude".to_string(),
+                        account_id: "claude-main".to_string(),
+                        model: Some("claude-opus-4.6".to_string()),
+                        model_resolved: None,
+                        effort: Some("high".to_string()),
+                        worktree_key: spec_a.unwrap().worktree_key,
+                    },
+                    catalog: Some(&catalog),
+                    target_sha: SHA_1,
+                    target_tree_hash: TREE_1,
+                    outcome: SlotReviewOutcome::Approve,
+                    findings: core::slice::from_ref(&finding),
+                    snapshot: Some(&snap_a),
+                    now_ms: T0 + 30,
+                    max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+                })
+                .unwrap();
+            session
+                .submit_slot_result(&SubmitSlotResultInput {
+                    delivery_id: "db-1",
+                    slot_id: "slot-b",
+                    attempt_id: "b-1",
+                    observed_execution: &ReviewObservedExecution {
+                        provider: "codex".to_string(),
+                        account_id: "codex-main".to_string(),
+                        model: Some("gpt-5.4".to_string()),
+                        model_resolved: None,
+                        effort: Some("high".to_string()),
+                        worktree_key: spec_b.unwrap().worktree_key,
+                    },
+                    catalog: Some(&catalog),
+                    target_sha: SHA_1,
+                    target_tree_hash: TREE_1,
+                    outcome: SlotReviewOutcome::Approve,
+                    findings: &[],
+                    snapshot: Some(&snap_b),
+                    now_ms: T0 + 30,
+                    max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+                })
+                .unwrap();
+
+            let gate = session
+                .evaluate_merge_gate(&MergeGateEvaluationInput {
+                    current_head_sha: SHA_1,
+                    current_head_tree_hash: TREE_1,
+                    current_owner_id: "owner-1",
+                    snapshots: &[snap_a.clone(), snap_b.clone()],
+                    now_ms: T0 + 40,
+                    max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+                })
+                .unwrap();
+
+            match severity {
+                ReviewFindingSeverity::Blocking | ReviewFindingSeverity::Major => {
+                    assert_eq!(
+                        gate.auto_merge,
+                        AutoMergeDecision::Blocked {
+                            round: 1,
+                            reason: MergeBlockReason::BlockingOrMajorFindingsPresent,
+                        }
+                    );
+                    if at_cap {
+                        assert_eq!(
+                            gate.next_action,
+                            RoundNextAction::NeedsHuman {
+                                reason: MergeBlockReason::BlockingOrMajorFindingsPresent,
+                            }
+                        );
+                    } else {
+                        assert_eq!(
+                            gate.next_action,
+                            RoundNextAction::ReReviewOnNewCommit {
+                                next_round: 2,
+                                max_rounds,
+                            }
+                        );
+                    }
+                }
+                ReviewFindingSeverity::Minor | ReviewFindingSeverity::Info => {
+                    assert!(matches!(gate.auto_merge, AutoMergeDecision::Allowed { .. }));
+                    assert_eq!(gate.next_action, RoundNextAction::ReadyToMerge);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn submit_slot_result_enforces_attempt_lifecycle_state_machine_fail_closed() {
+        let catalog = sample_catalog();
+        let policy = cross_provider_policy(3, true);
+        let snap_a = active_snap("claude", "claude-main", 1);
+        let snap_b = active_snap("codex", "codex-main", 2);
+
+        let mut session = ReviewRunSession::new(&NewReviewRunSessionInput {
+            run_id: "run-lifecycle",
+            owner_id: "owner-1",
+            policy: &policy,
+            catalog: &catalog,
+            floor: ReviewFloor::CrossProvider,
+            min_approvals: 2,
+        })
+        .unwrap();
+        session
+            .open_round(&OpenReviewRoundInput {
+                round_id: "r-1",
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                now_ms: T0,
+            })
+            .unwrap();
+
+        let (_, spec_a) = session
+            .queue_slot_attempt(&QueueRoundSlotInput {
+                slot_id: "slot-a",
+                attempt_id: "a-1",
+                candidate: &policy.slots[0].primary,
+                catalog: Some(&catalog),
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_a),
+                now_ms: T0 + 10,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        let spec_a = spec_a.unwrap();
+        let (_, spec_b) = session
+            .queue_slot_attempt(&QueueRoundSlotInput {
+                slot_id: "slot-b",
+                attempt_id: "b-1",
+                candidate: &policy.slots[1].primary,
+                catalog: Some(&catalog),
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_b),
+                now_ms: T0 + 10,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        let spec_b = spec_b.unwrap();
+
+        let obs_a = ReviewObservedExecution {
+            provider: "claude".to_string(),
+            account_id: "claude-main".to_string(),
+            model: Some("claude-opus-4.6".to_string()),
+            model_resolved: None,
+            effort: Some("high".to_string()),
+            worktree_key: spec_a.worktree_key.clone(),
+        };
+        let obs_b = ReviewObservedExecution {
+            provider: "codex".to_string(),
+            account_id: "codex-main".to_string(),
+            model: Some("gpt-5.4".to_string()),
+            model_resolved: None,
+            effort: Some("high".to_string()),
+            worktree_key: spec_b.worktree_key.clone(),
+        };
+
+        let on_queued = session
+            .submit_slot_result(&SubmitSlotResultInput {
+                delivery_id: "del-queued",
+                slot_id: "slot-a",
+                attempt_id: "a-1",
+                observed_execution: &obs_a,
+                catalog: Some(&catalog),
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                outcome: SlotReviewOutcome::Approve,
+                findings: &[],
+                snapshot: Some(&snap_a),
+                now_ms: T0 + 15,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        assert_eq!(
+            on_queued,
+            SlotSubmissionOutcome::Rejected {
+                attempt_id: "a-1".to_string(),
+                reason: ReviewAdoptionRejection::AttemptNotRunning,
+            }
+        );
+        assert_eq!(
+            session.rounds[0].ledger.attempts[0].status,
+            ReviewAttemptStatus::Queued
+        );
+        assert!(session.rounds[0].terminal_failures.is_empty());
+
+        let held_exec = session
+            .begin_slot_attempt_execution(
+                "slot-a",
+                "a-1",
+                None,
+                T0 + 20,
+                DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            )
+            .unwrap();
+        assert!(matches!(
+            held_exec,
+            ReviewAttemptTransition::HeldUnknown { .. }
+        ));
+
+        let on_held_exec = session
+            .submit_slot_result(&SubmitSlotResultInput {
+                delivery_id: "del-held-exec",
+                slot_id: "slot-a",
+                attempt_id: "a-1",
+                observed_execution: &obs_a,
+                catalog: Some(&catalog),
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                outcome: SlotReviewOutcome::Approve,
+                findings: &[],
+                snapshot: Some(&snap_a),
+                now_ms: T0 + 25,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        assert_eq!(
+            on_held_exec,
+            SlotSubmissionOutcome::Rejected {
+                attempt_id: "a-1".to_string(),
+                reason: ReviewAdoptionRejection::AttemptNotRunning,
+            }
+        );
+
+        session
+            .begin_slot_attempt_execution(
+                "slot-a",
+                "a-1",
+                Some(&snap_a),
+                T0 + 30,
+                DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            )
+            .unwrap();
+        session
+            .begin_slot_attempt_execution(
+                "slot-b",
+                "b-1",
+                Some(&snap_b),
+                T0 + 30,
+                DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            )
+            .unwrap();
+
+        for invalid_outcome in [
+            SlotReviewOutcome::Pending,
+            SlotReviewOutcome::Running,
+            SlotReviewOutcome::Invalidated,
+        ] {
+            let res = session
+                .submit_slot_result(&SubmitSlotResultInput {
+                    delivery_id: "del-invalid-out",
+                    slot_id: "slot-a",
+                    attempt_id: "a-1",
+                    observed_execution: &obs_a,
+                    catalog: Some(&catalog),
+                    target_sha: SHA_1,
+                    target_tree_hash: TREE_1,
+                    outcome: invalid_outcome,
+                    findings: &[],
+                    snapshot: Some(&snap_a),
+                    now_ms: T0 + 35,
+                    max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+                })
+                .unwrap();
+            assert_eq!(
+                res,
+                SlotSubmissionOutcome::Rejected {
+                    attempt_id: "a-1".to_string(),
+                    reason: ReviewAdoptionRejection::InvalidDeliveryOutcome,
+                }
+            );
+            assert_eq!(
+                session.rounds[0].ledger.attempts[0].status,
+                ReviewAttemptStatus::Running
+            );
+            assert!(session.rounds[0].terminal_failures.is_empty());
+        }
+
+        let held_adopt = session
+            .submit_slot_result(&SubmitSlotResultInput {
+                delivery_id: "del-a-held",
+                slot_id: "slot-a",
+                attempt_id: "a-1",
+                observed_execution: &obs_a,
+                catalog: Some(&catalog),
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                outcome: SlotReviewOutcome::Approve,
+                findings: &[],
+                snapshot: None,
+                now_ms: T0 + 40,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        assert!(matches!(
+            held_adopt,
+            SlotSubmissionOutcome::HeldForVerification { .. }
+        ));
+
+        let conflict = session
+            .submit_slot_result(&SubmitSlotResultInput {
+                delivery_id: "del-a-swap",
+                slot_id: "slot-a",
+                attempt_id: "a-1",
+                observed_execution: &obs_a,
+                catalog: Some(&catalog),
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                outcome: SlotReviewOutcome::RequestChanges,
+                findings: &[],
+                snapshot: Some(&snap_a),
+                now_ms: T0 + 45,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        assert_eq!(
+            conflict,
+            SlotSubmissionOutcome::Rejected {
+                attempt_id: "a-1".to_string(),
+                reason: ReviewAdoptionRejection::OutcomeConflictOnRecheck,
+            }
+        );
+
+        let failed_b = session
+            .submit_slot_result(&SubmitSlotResultInput {
+                delivery_id: "del-b-fail",
+                slot_id: "slot-b",
+                attempt_id: "b-1",
+                observed_execution: &obs_b,
+                catalog: Some(&catalog),
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                outcome: SlotReviewOutcome::Unavailable,
+                findings: &[],
+                snapshot: Some(&snap_b),
+                now_ms: T0 + 50,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        assert_eq!(
+            failed_b,
+            SlotSubmissionOutcome::RecordedNonApprovalOutcome {
+                attempt_id: "b-1".to_string(),
+                outcome: SlotReviewOutcome::Unavailable,
+            }
+        );
+
+        let after_failed = session
+            .submit_slot_result(&SubmitSlotResultInput {
+                delivery_id: "del-b-late-approve",
+                slot_id: "slot-b",
+                attempt_id: "b-1",
+                observed_execution: &obs_b,
+                catalog: Some(&catalog),
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                outcome: SlotReviewOutcome::Approve,
+                findings: &[],
+                snapshot: Some(&snap_b),
+                now_ms: T0 + 99,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        assert_eq!(
+            after_failed,
+            SlotSubmissionOutcome::Rejected {
+                attempt_id: "b-1".to_string(),
+                reason: ReviewAdoptionRejection::AttemptAlreadyFinalized,
+            }
+        );
+        assert_eq!(
+            session.rounds[0].ledger.attempts[1].status,
+            ReviewAttemptStatus::Failed {
+                outcome: SlotReviewOutcome::Unavailable,
+                failed_at_ms: T0 + 50,
+            }
+        );
+    }
+
+    #[test]
+    fn merge_gate_derives_invalidated_failed_and_held_states_from_ledger_ssot() {
+        let catalog = sample_catalog();
+        let policy = cross_provider_policy(3, true);
+        let snap_a = active_snap("claude", "claude-main", 1);
+        let snap_b = active_snap("codex", "codex-main", 2);
+
+        let mut revoked_snap = snap_a.clone();
+        revoked_snap.status = ReviewEntitlementStatus::Revoked {
+            reason: crate::review_entitlement::ReviewEntitlementRevocationReason::LoggedOut,
+        };
+
+        let mut s_inv = ReviewRunSession::new(&NewReviewRunSessionInput {
+            run_id: "run-ssot-inv",
+            owner_id: "owner-1",
+            policy: &policy,
+            catalog: &catalog,
+            floor: ReviewFloor::CrossProvider,
+            min_approvals: 2,
+        })
+        .unwrap();
+        s_inv
+            .open_round(&OpenReviewRoundInput {
+                round_id: "r-1",
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                now_ms: T0,
+            })
+            .unwrap();
+        s_inv
+            .queue_slot_attempt(&QueueRoundSlotInput {
+                slot_id: "slot-a",
+                attempt_id: "a-1",
+                candidate: &policy.slots[0].primary,
+                catalog: Some(&catalog),
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&revoked_snap),
+                now_ms: T0 + 10,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        let gate_inv = s_inv
+            .evaluate_merge_gate(&MergeGateEvaluationInput {
+                current_head_sha: SHA_1,
+                current_head_tree_hash: TREE_1,
+                current_owner_id: "owner-1",
+                snapshots: &[revoked_snap, snap_b.clone()],
+                now_ms: T0 + 20,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        assert_eq!(
+            gate_inv.auto_merge,
+            AutoMergeDecision::Blocked {
+                round: 1,
+                reason: MergeBlockReason::EntitlementRevoked,
+            }
+        );
+        assert_eq!(
+            gate_inv.next_action,
+            RoundNextAction::NeedsHuman {
+                reason: MergeBlockReason::EntitlementRevoked,
+            }
+        );
+
+        let mut s_fail = ReviewRunSession::new(&NewReviewRunSessionInput {
+            run_id: "run-ssot-fail",
+            owner_id: "owner-1",
+            policy: &policy,
+            catalog: &catalog,
+            floor: ReviewFloor::CrossProvider,
+            min_approvals: 2,
+        })
+        .unwrap();
+        s_fail
+            .open_round(&OpenReviewRoundInput {
+                round_id: "r-1",
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                now_ms: T0,
+            })
+            .unwrap();
+        let (_, spec_a) = s_fail
+            .queue_slot_attempt(&QueueRoundSlotInput {
+                slot_id: "slot-a",
+                attempt_id: "a-1",
+                candidate: &policy.slots[0].primary,
+                catalog: Some(&catalog),
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_a),
+                now_ms: T0 + 10,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        s_fail
+            .begin_slot_attempt_execution(
+                "slot-a",
+                "a-1",
+                Some(&snap_a),
+                T0 + 20,
+                DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            )
+            .unwrap();
+        s_fail
+            .submit_slot_result(&SubmitSlotResultInput {
+                delivery_id: "d-fail",
+                slot_id: "slot-a",
+                attempt_id: "a-1",
+                observed_execution: &ReviewObservedExecution {
+                    provider: "claude".to_string(),
+                    account_id: "claude-main".to_string(),
+                    model: Some("claude-opus-4.6".to_string()),
+                    model_resolved: None,
+                    effort: Some("high".to_string()),
+                    worktree_key: spec_a.unwrap().worktree_key,
+                },
+                catalog: Some(&catalog),
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                outcome: SlotReviewOutcome::Failed,
+                findings: &[],
+                snapshot: Some(&snap_a),
+                now_ms: T0 + 30,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        s_fail.rounds[0].terminal_failures.clear();
+        let gate_fail = s_fail
+            .evaluate_merge_gate(&MergeGateEvaluationInput {
+                current_head_sha: SHA_1,
+                current_head_tree_hash: TREE_1,
+                current_owner_id: "owner-1",
+                snapshots: &[snap_a.clone(), snap_b.clone()],
+                now_ms: T0 + 40,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        assert_eq!(
+            gate_fail.auto_merge,
+            AutoMergeDecision::Blocked {
+                round: 1,
+                reason: MergeBlockReason::RequiredSlotIncompleteOrFailed,
+            }
+        );
+        assert_eq!(
+            gate_fail.next_action,
+            RoundNextAction::NeedsHuman {
+                reason: MergeBlockReason::RequiredSlotIncompleteOrFailed,
+            }
+        );
+
+        let mut s_held = ReviewRunSession::new(&NewReviewRunSessionInput {
+            run_id: "run-ssot-held",
+            owner_id: "owner-1",
+            policy: &policy,
+            catalog: &catalog,
+            floor: ReviewFloor::CrossProvider,
+            min_approvals: 2,
+        })
+        .unwrap();
+        s_held
+            .open_round(&OpenReviewRoundInput {
+                round_id: "r-1",
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                now_ms: T0,
+            })
+            .unwrap();
+        let (_, spec_h) = s_held
+            .queue_slot_attempt(&QueueRoundSlotInput {
+                slot_id: "slot-a",
+                attempt_id: "a-1",
+                candidate: &policy.slots[0].primary,
+                catalog: Some(&catalog),
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_a),
+                now_ms: T0 + 10,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        s_held
+            .begin_slot_attempt_execution(
+                "slot-a",
+                "a-1",
+                None,
+                T0 + 20,
+                DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            )
+            .unwrap();
+        let gate_held_exec = s_held
+            .evaluate_merge_gate(&MergeGateEvaluationInput {
+                current_head_sha: SHA_1,
+                current_head_tree_hash: TREE_1,
+                current_owner_id: "owner-1",
+                snapshots: &[snap_a.clone(), snap_b.clone()],
+                now_ms: T0 + 25,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        assert_eq!(
+            gate_held_exec.auto_merge,
+            AutoMergeDecision::Blocked {
+                round: 1,
+                reason: MergeBlockReason::EntitlementVerificationUnknown,
+            }
+        );
+        assert_eq!(
+            gate_held_exec.next_action,
+            RoundNextAction::HoldForEntitlementRecheck
+        );
+
+        s_held
+            .begin_slot_attempt_execution(
+                "slot-a",
+                "a-1",
+                Some(&snap_a),
+                T0 + 30,
+                DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            )
+            .unwrap();
+        s_held
+            .submit_slot_result(&SubmitSlotResultInput {
+                delivery_id: "d-held-adopt",
+                slot_id: "slot-a",
+                attempt_id: "a-1",
+                observed_execution: &ReviewObservedExecution {
+                    provider: "claude".to_string(),
+                    account_id: "claude-main".to_string(),
+                    model: Some("claude-opus-4.6".to_string()),
+                    model_resolved: None,
+                    effort: Some("high".to_string()),
+                    worktree_key: spec_h.unwrap().worktree_key,
+                },
+                catalog: Some(&catalog),
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                outcome: SlotReviewOutcome::Approve,
+                findings: &[],
+                snapshot: None,
+                now_ms: T0 + 35,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        let gate_held_adopt = s_held
+            .evaluate_merge_gate(&MergeGateEvaluationInput {
+                current_head_sha: SHA_1,
+                current_head_tree_hash: TREE_1,
+                current_owner_id: "owner-1",
+                snapshots: &[snap_a, snap_b],
+                now_ms: T0 + 40,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        assert_eq!(
+            gate_held_adopt.auto_merge,
+            AutoMergeDecision::Blocked {
+                round: 1,
+                reason: MergeBlockReason::EntitlementVerificationUnknown,
+            }
+        );
+        assert_eq!(
+            gate_held_adopt.next_action,
+            RoundNextAction::HoldForEntitlementRecheck
+        );
+    }
+
+    #[test]
+    fn identity_canonicalization_shared_resolved_alias_duplicate_reuse_and_monotonic_backup_order()
+    {
+        let mut catalog = sample_catalog();
+        catalog.providers[0]
+            .allowed_accounts
+            .push("default".to_string());
+        catalog.providers[0]
+            .allowed_accounts
+            .push("claude-backup-2".to_string());
+        catalog.providers[0]
+            .models
+            .push(crate::review_policy::ReviewModelSupport {
+                id: "claude-opus-latest".to_string(),
+                resolved_id: Some("claude-opus-4-6-20260401".to_string()),
+                efforts: Some(vec!["high".to_string(), "medium".to_string()]),
+            });
+
+        let assigned_default =
+            candidate("claude", "default", Some("claude-opus-4.6"), Some("high"));
+        let isolation = ReviewSlotIsolationKey {
+            run_id: "run-alias".to_string(),
+            round: 1,
+            slot_id: "slot-a".to_string(),
+            attempt_id: "a-1".to_string(),
+        };
+        let observed_shared_alias = ReviewObservedExecution {
+            provider: "claude".to_string(),
+            account_id: "default:claude".to_string(),
+            model: Some("claude-opus-latest".to_string()),
+            model_resolved: None,
+            effort: Some("HIGH".to_string()),
+            worktree_key: isolation.canonical_workspace_key(),
+        };
+        assert_eq!(
+            verify_slot_execution_identity(
+                &assigned_default,
+                &isolation,
+                &observed_shared_alias,
+                Some(&catalog),
+            ),
+            Ok(())
+        );
+
+        let policy = ReviewPolicy {
+            revision: Some("rev-order".to_string()),
+            parallel: false,
+            max_rounds: 3,
+            slots: vec![ReviewSlot {
+                id: "slot-a".to_string(),
+                primary: candidate("claude", "default", Some("claude-opus-4.6"), Some("high")),
+                backups: vec![
+                    candidate(
+                        "claude",
+                        "claude-alt",
+                        Some("claude-opus-4.6"),
+                        Some("high"),
+                    ),
+                    candidate(
+                        "claude",
+                        "claude-backup-2",
+                        Some("claude-opus-4.6"),
+                        Some("high"),
+                    ),
+                ],
+            }],
+        };
+
+        let mut session = ReviewRunSession::new(&NewReviewRunSessionInput {
+            run_id: "run-order",
+            owner_id: "owner-1",
+            policy: &policy,
+            catalog: &catalog,
+            floor: ReviewFloor::Single,
+            min_approvals: 1,
+        })
+        .unwrap();
+        session
+            .open_round(&OpenReviewRoundInput {
+                round_id: "r-1",
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                now_ms: T0,
+            })
+            .unwrap();
+
+        let snap_def = active_snap("claude", "default", 1);
+        let snap_alt = active_snap("claude", "claude-alt", 2);
+        let snap_b2 = active_snap("claude", "claude-backup-2", 3);
+
+        let primary_variant = candidate(
+            "CLAUDE",
+            "default:claude",
+            Some("claude-opus-latest"),
+            Some("HIGH"),
+        );
+        session
+            .queue_slot_attempt(&QueueRoundSlotInput {
+                slot_id: "slot-a",
+                attempt_id: "a-1",
+                candidate: &primary_variant,
+                catalog: Some(&catalog),
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_def),
+                now_ms: T0 + 10,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+
+        let dup_alias_err = session
+            .queue_slot_attempt(&QueueRoundSlotInput {
+                slot_id: "slot-a",
+                attempt_id: "a-dup",
+                candidate: &policy.slots[0].primary,
+                catalog: Some(&catalog),
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_def),
+                now_ms: T0 + 15,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap_err();
+        assert_eq!(
+            dup_alias_err.code,
+            ReviewRoundErrorCode::CandidateAlreadyUsedInRound
+        );
+
+        session
+            .queue_slot_attempt(&QueueRoundSlotInput {
+                slot_id: "slot-a",
+                attempt_id: "a-b2",
+                candidate: &policy.slots[0].backups[1],
+                catalog: Some(&catalog),
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_b2),
+                now_ms: T0 + 20,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+
+        let backward_err = session
+            .queue_slot_attempt(&QueueRoundSlotInput {
+                slot_id: "slot-a",
+                attempt_id: "a-b0-backward",
+                candidate: &policy.slots[0].backups[0],
+                catalog: Some(&catalog),
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_alt),
+                now_ms: T0 + 25,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap_err();
+        assert_eq!(
+            backward_err.code,
+            ReviewRoundErrorCode::CandidateOutOfPinnedOrder
+        );
+    }
+
+    #[test]
+    fn aggregate_findings_validation_atomic_open_round_and_allowed_bounds_check() {
+        let catalog = sample_catalog();
+        let policy = cross_provider_policy(3, true);
+        let snap_a = active_snap("claude", "claude-main", 1);
+        let snap_b = active_snap("codex", "codex-main", 2);
+
+        let mut session = ReviewRunSession::new(&NewReviewRunSessionInput {
+            run_id: "run-minor",
+            owner_id: "owner-1",
+            policy: &policy,
+            catalog: &catalog,
+            floor: ReviewFloor::CrossProvider,
+            min_approvals: 2,
+        })
+        .unwrap();
+        session
+            .open_round(&OpenReviewRoundInput {
+                round_id: "r-1",
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                now_ms: T0,
+            })
+            .unwrap();
+
+        let (_, spec_a) = session
+            .queue_slot_attempt(&QueueRoundSlotInput {
+                slot_id: "slot-a",
+                attempt_id: "a-1",
+                candidate: &policy.slots[0].primary,
+                catalog: Some(&catalog),
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_a),
+                now_ms: T0 + 10,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        let (_, spec_b) = session
+            .queue_slot_attempt(&QueueRoundSlotInput {
+                slot_id: "slot-b",
+                attempt_id: "b-1",
+                candidate: &policy.slots[1].primary,
+                catalog: Some(&catalog),
+                expected_billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                snapshot: Some(&snap_b),
+                now_ms: T0 + 10,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        session
+            .begin_slot_attempt_execution(
+                "slot-a",
+                "a-1",
+                Some(&snap_a),
+                T0 + 20,
+                DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            )
+            .unwrap();
+        session
+            .begin_slot_attempt_execution(
+                "slot-b",
+                "b-1",
+                Some(&snap_b),
+                T0 + 20,
+                DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            )
+            .unwrap();
+        session
+            .submit_slot_result(&SubmitSlotResultInput {
+                delivery_id: "da-1",
+                slot_id: "slot-a",
+                attempt_id: "a-1",
+                observed_execution: &ReviewObservedExecution {
+                    provider: "claude".to_string(),
+                    account_id: "claude-main".to_string(),
+                    model: Some("claude-opus-4.6".to_string()),
+                    model_resolved: None,
+                    effort: Some("high".to_string()),
+                    worktree_key: spec_a.unwrap().worktree_key,
+                },
+                catalog: Some(&catalog),
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                outcome: SlotReviewOutcome::Approve,
+                findings: &[],
+                snapshot: Some(&snap_a),
+                now_ms: T0 + 30,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+        session
+            .submit_slot_result(&SubmitSlotResultInput {
+                delivery_id: "db-1",
+                slot_id: "slot-b",
+                attempt_id: "b-1",
+                observed_execution: &ReviewObservedExecution {
+                    provider: "codex".to_string(),
+                    account_id: "codex-main".to_string(),
+                    model: Some("gpt-5.4".to_string()),
+                    model_resolved: None,
+                    effort: Some("high".to_string()),
+                    worktree_key: spec_b.unwrap().worktree_key,
+                },
+                catalog: Some(&catalog),
+                target_sha: SHA_1,
+                target_tree_hash: TREE_1,
+                outcome: SlotReviewOutcome::Approve,
+                findings: &[],
+                snapshot: Some(&snap_b),
+                now_ms: T0 + 30,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+
+        let valid_gate = session
+            .evaluate_merge_gate(&MergeGateEvaluationInput {
+                current_head_sha: SHA_1,
+                current_head_tree_hash: TREE_1,
+                current_owner_id: "owner-1",
+                snapshots: &[snap_a.clone(), snap_b.clone()],
+                now_ms: T0 + 40,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap();
+
+        let mut wrong_run_ret = valid_gate.retention.clone();
+        wrong_run_ret.run_id = "other-run".to_string();
+        assert_eq!(
+            session
+                .aggregate_active_round_findings(&wrong_run_ret)
+                .unwrap_err()
+                .code,
+            ReviewRoundErrorCode::RoundIncomplete
+        );
+
+        let mut ghost_attempt_ret = valid_gate.retention;
+        ghost_attempt_ret.slots[0].status = SlotRetentionStatus::Retained {
+            attempt_id: "ghost-attempt".to_string(),
+            outcome: SlotReviewOutcome::Approve,
+        };
+        assert_eq!(
+            session
+                .aggregate_active_round_findings(&ghost_attempt_ret)
+                .unwrap_err()
+                .code,
+            ReviewRoundErrorCode::UnknownAttemptId
+        );
+
+        let mut tampered_atomic = session.clone();
+        tampered_atomic.owner_id = "invalid owner with spaces".to_string();
+        let atomic_err = tampered_atomic
+            .open_round(&OpenReviewRoundInput {
+                round_id: "r-2",
+                target_sha: SHA_2,
+                target_tree_hash: TREE_2,
+                now_ms: T0 + 100,
+            })
+            .unwrap_err();
+        assert_eq!(atomic_err.code, ReviewRoundErrorCode::LedgerError);
+        assert!(
+            tampered_atomic.rounds[0]
+                .ledger
+                .invalidated_reason
+                .is_none()
+        );
+
+        let mut tampered_bounds = session;
+        tampered_bounds.policy.max_rounds = 99;
+        let bounds_err = tampered_bounds
+            .evaluate_merge_gate(&MergeGateEvaluationInput {
+                current_head_sha: SHA_1,
+                current_head_tree_hash: TREE_1,
+                current_owner_id: "owner-1",
+                snapshots: &[snap_a, snap_b],
+                now_ms: T0 + 50,
+                max_verification_age_ms: DEFAULT_ENTITLEMENT_MAX_AGE_MS,
+            })
+            .unwrap_err();
+        assert_eq!(bounds_err.code, ReviewRoundErrorCode::InvalidPolicy);
     }
 }
