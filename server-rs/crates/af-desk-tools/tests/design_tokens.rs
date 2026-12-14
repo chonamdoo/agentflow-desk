@@ -553,3 +553,299 @@ fn invalid_specs_and_cli_flags_fail_closed() {
         .expect("bad target");
     assert_eq!(bad_target.status.code(), Some(2));
 }
+
+fn build_valid_gpui_wiring(bundle: &af_desk_tools::design_tokens::DesignTokensBundle) -> String {
+    let mut out = String::from("#[path = \"generated_tokens.rs\"]\nmod generated_tokens;\n\n");
+    out.push_str("pub mod radius {\n    pub use super::generated_tokens::radius::*;\n    pub const MD_CARD: f32 = 10.0;\n}\n");
+    out.push_str("pub mod border {\n    pub use super::generated_tokens::border::*;\n}\n");
+    out.push_str("pub mod type_scale {\n    pub use super::generated_tokens::type_scale::*;\n}\n");
+    out.push_str("pub mod duration {\n    pub use super::generated_tokens::duration::*;\n}\n");
+    out.push_str("pub mod motion {\n    pub use super::generated_tokens::motion::*;\n}\n");
+    out.push_str("pub mod opacity {\n    pub use super::generated_tokens::opacity::*;\n}\n");
+    out.push_str(
+        "pub mod component_size {\n    pub use super::generated_tokens::component_size::*;\n}\n",
+    );
+    for (name, gen_ref) in [("DARK_PALETTE", "DARK"), ("LIGHT_PALETTE", "LIGHT")] {
+        out.push_str(&format!(
+            "pub const {name}: ThemePalette = ThemePalette {{\n"
+        ));
+        for token in bundle.colors.tokens.iter().filter(|t| t.group != "agent") {
+            let sym = &token.symbols.rust;
+            out.push_str(&format!(
+                "    {sym}: generated_tokens::palette::{gen_ref}.{sym},\n"
+            ));
+        }
+        out.push_str(&format!(
+            "    agents: generated_tokens::palette::{gen_ref}.agents,\n}};\n"
+        ));
+    }
+    out
+}
+
+fn build_valid_android_wiring(bundle: &af_desk_tools::design_tokens::DesignTokensBundle) -> String {
+    let mut out = String::new();
+    out.push_str("object AgentFlowRadius {\n");
+    for token in &bundle.primitives.radii {
+        let s = &token.symbols.kotlin;
+        out.push_str(&format!("    val {s} = GeneratedAgentFlowRadius.{s}\n"));
+    }
+    out.push_str("}\nobject AgentFlowBorder {\n");
+    for token in &bundle.primitives.borders {
+        let s = &token.symbols.kotlin;
+        out.push_str(&format!("    val {s} = GeneratedAgentFlowBorder.{s}\n"));
+    }
+    out.push_str("}\nobject AgentFlowDuration {\n");
+    for token in &bundle.primitives.durations {
+        let s = &token.symbols.kotlin;
+        out.push_str(&format!(
+            "    const val {s} = GeneratedAgentFlowDuration.{s}\n"
+        ));
+    }
+    out.push_str("}\nobject AgentFlowMotion {\n");
+    let ps = &bundle.primitives.motion.press_scale.symbols.kotlin;
+    out.push_str(&format!(
+        "    const val PRESS_SCALE = GeneratedAgentFlowMotion.{ps}\n"
+    ));
+    out.push_str("}\nobject AgentFlowOpacity {\n");
+    for token in &bundle.primitives.opacity {
+        let s = &token.symbols.kotlin;
+        out.push_str(&format!(
+            "    const val {s} = GeneratedAgentFlowOpacity.{s}\n"
+        ));
+    }
+    out.push_str("}\nobject AgentFlowComponentSize {\n");
+    for token in &bundle.primitives.component_sizes {
+        let s = &token.symbols.kotlin;
+        out.push_str(&format!(
+            "    val {s} = GeneratedAgentFlowComponentSize.{s}\n"
+        ));
+    }
+    out.push_str("}\nobject AgentFlowTypeScale {\n");
+    for token in &bundle.primitives.typography {
+        let s = &token.symbols.kotlin;
+        out.push_str(&format!(
+            "    val {s}Size = GeneratedAgentFlowTypeScale.{s}Size\n    val {s}LineHeight = GeneratedAgentFlowTypeScale.{s}LineHeight\n"
+        ));
+    }
+    out.push_str("}\n");
+    for (name, gen_ref) in [
+        ("AgentFlowDarkColors", "GeneratedAgentFlowDarkColors"),
+        ("AgentFlowLightColors", "GeneratedAgentFlowLightColors"),
+    ] {
+        out.push_str(&format!("val {name} = AgentFlowColors(\n"));
+        for token in &bundle.colors.tokens {
+            let s = &token.symbols.kotlin;
+            out.push_str(&format!("    {s} = {gen_ref}.{s},\n"));
+        }
+        out.push_str(")\n");
+    }
+    out
+}
+
+fn build_valid_ios_wiring(bundle: &af_desk_tools::design_tokens::DesignTokensBundle) -> String {
+    let mut out = String::new();
+    out.push_str("public enum AgentFlowRadius {\n");
+    for token in &bundle.primitives.radii {
+        let s = &token.symbols.swift;
+        out.push_str(&format!(
+            "    public static let {s}: CGFloat = GeneratedAgentFlowRadius.{s}\n"
+        ));
+    }
+    out.push_str("}\npublic enum AgentFlowBorder {\n");
+    for token in &bundle.primitives.borders {
+        let s = &token.symbols.swift;
+        out.push_str(&format!(
+            "    public static let {s}: CGFloat = GeneratedAgentFlowBorder.{s}\n"
+        ));
+    }
+    out.push_str("}\npublic enum AgentFlowDuration {\n");
+    for token in &bundle.primitives.durations {
+        let s = &token.symbols.swift;
+        out.push_str(&format!(
+            "    public static let {s}: TimeInterval = GeneratedAgentFlowDuration.{s}\n"
+        ));
+    }
+    out.push_str("}\npublic enum AgentFlowMotion {\n");
+    let ps = &bundle.primitives.motion.press_scale.symbols.swift;
+    out.push_str(&format!(
+        "    public static let {ps}: CGFloat = GeneratedAgentFlowMotion.{ps}\n"
+    ));
+    out.push_str("}\npublic enum AgentFlowOpacity {\n");
+    for token in &bundle.primitives.opacity {
+        let s = &token.symbols.swift;
+        out.push_str(&format!(
+            "    public static let {s}: Double = GeneratedAgentFlowOpacity.{s}\n"
+        ));
+    }
+    out.push_str("}\npublic enum AgentFlowComponentSize {\n");
+    for token in &bundle.primitives.component_sizes {
+        let s = &token.symbols.swift;
+        out.push_str(&format!(
+            "    public static let {s}: CGFloat = GeneratedAgentFlowComponentSize.{s}\n"
+        ));
+    }
+    out.push_str("}\npublic enum AgentFlowFont {\n");
+    for token in &bundle.primitives.typography {
+        let s = &token.symbols.swift;
+        out.push_str(&format!(
+            "    public static let {s} = Font.system(size: GeneratedAgentFlowTypeSize.{s}, weight: .regular)\n"
+        ));
+    }
+    out.push_str("}\n");
+    for (name, gen_ref) in [
+        ("dark", "GeneratedAgentFlowDarkColors"),
+        ("light", "GeneratedAgentFlowLightColors"),
+    ] {
+        out.push_str(&format!("public static let {name} = AgentFlowPalette(\n"));
+        for token in bundle.colors.tokens.iter().filter(|t| t.group != "agent") {
+            let s = &token.symbols.swift;
+            out.push_str(&format!("    {s}: {gen_ref}.{s},\n"));
+        }
+        let agent_refs: Vec<String> = bundle
+            .colors
+            .tokens
+            .iter()
+            .filter(|t| t.group == "agent")
+            .map(|t| format!("{gen_ref}.{}", t.symbols.swift))
+            .collect();
+        out.push_str(&format!("    agents: [{}]\n)\n", agent_refs.join(", ")));
+    }
+    out
+}
+
+#[test]
+fn strict_wiring_accepts_complete_delegation_and_md_card_and_rejects_color_or_size_overrides() {
+    let root = repo_root();
+    let tmp = TempDir::new().expect("tempdir");
+    seed_sources(&root, tmp.path());
+    let bundle = load_bundle(
+        &tmp.path().join(COLORS_SOURCE_REL),
+        &tmp.path().join(PRIMITIVES_SOURCE_REL),
+    )
+    .expect("load bundle");
+    write_design_tokens(tmp.path(), &bundle, &TokenTarget::ALL).expect("write all");
+
+    let valid_web = "@import \"./styles/generated-tokens.css\";\n.app { color: var(--fg); }\n";
+    let valid_gpui = build_valid_gpui_wiring(&bundle);
+    let valid_android = build_valid_android_wiring(&bundle);
+    let valid_ios = build_valid_ios_wiring(&bundle);
+
+    for (rel, body) in [
+        (WEB_WIRING_REL, valid_web),
+        (GPUI_WIRING_REL, valid_gpui.as_str()),
+        (ANDROID_WIRING_REL, valid_android.as_str()),
+        (IOS_WIRING_REL, valid_ios.as_str()),
+    ] {
+        let p = tmp.path().join(rel);
+        fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        fs::write(p, body).expect("write wiring");
+    }
+
+    let strict_opts = CheckOptions {
+        strict_wiring: true,
+        check_wiring: true,
+    };
+    let clean = check_design_tokens(tmp.path(), &bundle, &TokenTarget::ALL, strict_opts)
+        .expect("strict check on complete wiring");
+    assert!(
+        clean.is_empty(),
+        "complete 4-platform wiring (including GPUI MD_CARD) must pass strict wiring: {clean:?}"
+    );
+
+    fs::write(
+        tmp.path().join(WEB_WIRING_REL),
+        format!("{valid_web}:root {{ --running: oklch(0.5 0.1 240); }}\n"),
+    )
+    .expect("override web color");
+    fs::write(
+        tmp.path().join(GPUI_WIRING_REL),
+        valid_gpui.replacen(
+            "running: generated_tokens::palette::DARK.running,",
+            "running: 0x3cb2f9,",
+            1,
+        ),
+    )
+    .expect("override gpui color");
+    fs::write(
+        tmp.path().join(ANDROID_WIRING_REL),
+        valid_android.replacen(
+            "running = GeneratedAgentFlowDarkColors.running,",
+            "running = Color(0xFF70CFE8),",
+            1,
+        ),
+    )
+    .expect("override android color");
+    fs::write(
+        tmp.path().join(IOS_WIRING_REL),
+        valid_ios.replacen(
+            "running: GeneratedAgentFlowDarkColors.running,",
+            "running: Color(red: 0.4, green: 0.8, blue: 0.9),",
+            1,
+        ),
+    )
+    .expect("override ios color");
+
+    let color_drift = check_design_tokens(tmp.path(), &bundle, &TokenTarget::ALL, strict_opts)
+        .expect("check color override");
+    for rel in [
+        WEB_WIRING_REL,
+        GPUI_WIRING_REL,
+        ANDROID_WIRING_REL,
+        IOS_WIRING_REL,
+    ] {
+        assert!(
+            color_drift
+                .iter()
+                .any(|d| d.path == rel && d.kind == TokenDriftKind::WiringDrift),
+            "expected color WiringDrift for {rel}, got: {color_drift:?}"
+        );
+    }
+
+    fs::write(
+        tmp.path().join(WEB_WIRING_REL),
+        format!("{valid_web}:root {{ --sz-control-md: 34px; }}\n"),
+    )
+    .expect("override web size");
+    fs::write(
+        tmp.path().join(GPUI_WIRING_REL),
+        valid_gpui.replace(
+            "pub use super::generated_tokens::component_size::*;",
+            "pub use super::generated_tokens::component_size::*;\n    pub const CONTROL_MD: f32 = 34.0;",
+        ),
+    )
+    .expect("override gpui size");
+    fs::write(
+        tmp.path().join(ANDROID_WIRING_REL),
+        valid_android.replacen(
+            "val controlMd = GeneratedAgentFlowComponentSize.controlMd",
+            "val controlMd = 48.dp",
+            1,
+        ),
+    )
+    .expect("override android size");
+    fs::write(
+        tmp.path().join(IOS_WIRING_REL),
+        valid_ios.replacen(
+            "public static let controlMd: CGFloat = GeneratedAgentFlowComponentSize.controlMd",
+            "public static let controlMd: CGFloat = 48",
+            1,
+        ),
+    )
+    .expect("override ios size");
+
+    let size_drift = check_design_tokens(tmp.path(), &bundle, &TokenTarget::ALL, strict_opts)
+        .expect("check size override");
+    for rel in [
+        WEB_WIRING_REL,
+        GPUI_WIRING_REL,
+        ANDROID_WIRING_REL,
+        IOS_WIRING_REL,
+    ] {
+        assert!(
+            size_drift
+                .iter()
+                .any(|d| d.path == rel && d.kind == TokenDriftKind::WiringDrift),
+            "expected component_size WiringDrift for {rel}, got: {size_drift:?}"
+        );
+    }
+}

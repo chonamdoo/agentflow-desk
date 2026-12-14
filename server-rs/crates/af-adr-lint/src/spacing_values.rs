@@ -1187,7 +1187,7 @@ fn collect_web_local_spacing_consts(lexed: &LexedFile) -> LocalConstTable {
     out
 }
 
-fn collect_web_style_object_spans(code_no_strings: &str) -> Vec<(usize, usize)> {
+pub(crate) fn collect_web_style_object_spans(code_no_strings: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let bytes = code_no_strings.as_bytes();
     let mut i = 0usize;
@@ -1436,7 +1436,7 @@ fn extract_inline_prop_rhs(rest: &str) -> &str {
     &rest[s..e]
 }
 
-fn extract_inline_prop_rhs_span(rest: &str) -> (usize, usize) {
+pub(crate) fn extract_inline_prop_rhs_span(rest: &str) -> (usize, usize) {
     let trimmed = rest.trim_start();
     let lead = rest.len() - trimmed.len();
     let bytes = trimmed.as_bytes();
@@ -1560,7 +1560,7 @@ fn check_web_spacing_rhs_expr(
     None
 }
 
-fn extract_quoted_strings_with_offsets(text: &str) -> Vec<(usize, &str)> {
+pub(crate) fn extract_quoted_strings_with_offsets(text: &str) -> Vec<(usize, &str)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -1605,7 +1605,7 @@ fn extract_quoted_strings_with_offsets(text: &str) -> Vec<(usize, &str)> {
     out
 }
 
-fn find_expr_nonzero_numbers(expr: &str) -> Vec<(usize, String)> {
+pub(crate) fn find_expr_nonzero_numbers(expr: &str) -> Vec<(usize, String)> {
     let bytes = expr.as_bytes();
     let mut out = Vec::new();
     let mut bracket_depth = 0usize;
@@ -1909,7 +1909,11 @@ fn find_local_const_refs<'a>(
     out
 }
 
-fn find_call_open_parens(code: &str, name: &str, require_leading_dot: bool) -> Vec<usize> {
+pub(crate) fn find_call_open_parens(
+    code: &str,
+    name: &str,
+    require_leading_dot: bool,
+) -> Vec<usize> {
     let h = code.as_bytes();
     let w = name.as_bytes();
     let mut out = Vec::new();
@@ -1955,7 +1959,7 @@ fn is_preceded_by_fn_keyword(code: &str, end: usize) -> bool {
     false
 }
 
-fn find_matching_paren(code: &str, open_paren: usize) -> Option<usize> {
+pub(crate) fn find_matching_paren(code: &str, open_paren: usize) -> Option<usize> {
     let bytes = code.as_bytes();
     let mut depth = 0usize;
     let mut i = open_paren;
@@ -1975,7 +1979,7 @@ fn find_matching_paren(code: &str, open_paren: usize) -> Option<usize> {
     None
 }
 
-fn find_nonzero_dp_literals(text: &str) -> Vec<(usize, String)> {
+pub(crate) fn find_nonzero_dp_literals(text: &str) -> Vec<(usize, String)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -2039,7 +2043,7 @@ fn find_nonzero_dp_literals(text: &str) -> Vec<(usize, String)> {
     out
 }
 
-fn is_in_android_window_insets_context(slice: &str, offset: usize) -> bool {
+pub(crate) fn is_in_android_window_insets_context(slice: &str, offset: usize) -> bool {
     let prefix = &slice[..offset];
     if let Some(wi_pos) = prefix.rfind("WindowInsets") {
         let between = &prefix[wi_pos..];
@@ -2093,7 +2097,7 @@ fn find_android_named_spacing_args(code: &str) -> Vec<(&'static str, usize, usiz
     out
 }
 
-fn is_kotlin_decl_prefix(code: &str, end: usize) -> bool {
+pub(crate) fn is_kotlin_decl_prefix(code: &str, end: usize) -> bool {
     let prefix = code[..end].trim_end();
     for kw in ["val", "var"] {
         if let Some(before_kw) = prefix.strip_suffix(kw)
@@ -2108,7 +2112,7 @@ fn is_kotlin_decl_prefix(code: &str, end: usize) -> bool {
     false
 }
 
-fn find_kotlin_arg_end(code: &str, start: usize) -> usize {
+pub(crate) fn find_kotlin_arg_end(code: &str, start: usize) -> usize {
     let bytes = code.as_bytes();
     let mut paren = 0usize;
     let mut bracket = 0usize;
@@ -2544,7 +2548,7 @@ fn has_non_spacing_call(expr: &str, allowed_callees: &[&str]) -> bool {
     false
 }
 
-fn find_ternary_condition_ranges(expr: &str) -> Vec<(usize, usize)> {
+pub(crate) fn find_ternary_condition_ranges(expr: &str) -> Vec<(usize, usize)> {
     let bytes = expr.as_bytes();
     let mut ranges = Vec::new();
     for (q, &b) in bytes.iter().enumerate() {
@@ -2707,12 +2711,12 @@ fn find_kotlin_if_condition_ranges(expr: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
-fn mask_kotlin_if_conditions(expr: &str) -> String {
+pub(crate) fn mask_kotlin_if_conditions(expr: &str) -> String {
     let ranges = find_kotlin_if_condition_ranges(expr);
     mask_ranges_preserve_newlines(expr, &ranges)
 }
 
-fn mask_ranges_preserve_newlines(text: &str, ranges: &[(usize, usize)]) -> String {
+pub(crate) fn mask_ranges_preserve_newlines(text: &str, ranges: &[(usize, usize)]) -> String {
     if ranges.is_empty() {
         return text.to_string();
     }
@@ -2731,7 +2735,7 @@ fn mask_ranges_preserve_newlines(text: &str, ranges: &[(usize, usize)]) -> Strin
     String::from_utf8(bytes).unwrap_or_else(|_| text.to_string())
 }
 
-fn split_top_level_args(args: &str) -> Vec<(usize, &str)> {
+pub(crate) fn split_top_level_args(args: &str) -> Vec<(usize, &str)> {
     let bytes = args.as_bytes();
     let mut out = Vec::new();
     let mut start = 0usize;
@@ -2759,7 +2763,7 @@ fn split_top_level_args(args: &str) -> Vec<(usize, &str)> {
     out
 }
 
-fn split_swift_arg_label(seg: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_swift_arg_label(seg: &str) -> Option<(&str, &str)> {
     let bytes = seg.as_bytes();
     let mut paren = 0usize;
     let mut bracket = 0usize;
@@ -2788,7 +2792,7 @@ fn split_swift_arg_label(seg: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn strip_swift_arg_label(seg: &str) -> &str {
+pub(crate) fn strip_swift_arg_label(seg: &str) -> &str {
     match split_swift_arg_label(seg) {
         Some((_, expr)) => expr,
         None => seg,
@@ -2803,7 +2807,7 @@ fn is_ios_dynamic_geometry_expr(expr: &str) -> bool {
         || expr.contains("geo.")
 }
 
-fn find_swift_labeled_args(code: &str, label: &str) -> Vec<(usize, usize, usize)> {
+pub(crate) fn find_swift_labeled_args(code: &str, label: &str) -> Vec<(usize, usize, usize)> {
     let h = code.as_bytes();
     let w = label.as_bytes();
     let mut out = Vec::new();
@@ -2835,7 +2839,7 @@ fn find_swift_labeled_args(code: &str, label: &str) -> Vec<(usize, usize, usize)
     out
 }
 
-fn is_inside_parens(code: &str, pos: usize) -> bool {
+pub(crate) fn is_inside_parens(code: &str, pos: usize) -> bool {
     let bytes = code.as_bytes();
     let mut depth = 0isize;
     let mut i = pos;

@@ -275,3 +275,282 @@ fn ios_direct_static_literals_rejected_and_dynamic_exemptions_allowed_with_disab
         "token-backed and dynamic safe-area Swift lines must pass: {good_violations:?}"
     );
 }
+
+fn make_context_and_added_diff(
+    path: &str,
+    lines: &[(&str, bool)],
+) -> (String, String, BTreeSet<usize>) {
+    let old_count = lines.iter().filter(|(_, added)| !*added).count();
+    let new_count = lines.len();
+    let mut diff = format!(
+        "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,{old_count} +1,{new_count} @@\n"
+    );
+    let mut content = String::new();
+    let mut added_set = BTreeSet::new();
+    for (idx, (line, is_added)) in lines.iter().enumerate() {
+        if *is_added {
+            diff.push('+');
+            added_set.insert(idx + 1);
+        } else {
+            diff.push(' ');
+        }
+        diff.push_str(line);
+        diff.push('\n');
+        content.push_str(line);
+        content.push('\n');
+    }
+    (diff, content, added_set)
+}
+
+#[test]
+fn multiline_and_value_only_edits_caught_across_all_four_targets() {
+    let css_path = "app/apps/web/src/routes/panel.css";
+    let css_lines = [
+        ("/*", true),
+        ("  --running: oklch(0.52 0.16 245);", true),
+        ("  font-size: 14px;", true),
+        ("*/", true),
+        (":root {", false),
+        ("  --running:", false),
+        ("    oklch(0.52 0.16 245);", true),
+        ("}", false),
+        (".panel {", false),
+        ("  background:", false),
+        ("    oklab(0.6 0.1 -0.05);", true),
+        ("  font-size:", false),
+        ("    14px;", true),
+        ("}", false),
+    ];
+    let (css_diff, css_content, _) = make_context_and_added_diff(css_path, &css_lines);
+    let mut css_files = BTreeMap::new();
+    css_files.insert(css_path.to_string(), css_content);
+    let css_hits = lint_diff_text_with_files(&css_diff, &css_files, false);
+    assert!(
+        css_hits
+            .iter()
+            .any(|v| v.rule == COMMON_TOKEN_MANUAL_REDEF_RULE_ID && v.line == 7),
+        "expected multiline --running redefinition on line 7, got: {css_hits:?}"
+    );
+    assert!(
+        css_hits
+            .iter()
+            .any(|v| v.rule == WEB_COMMON_TOKEN_RULE_ID && v.line == 11),
+        "expected oklab literal on line 11, got: {css_hits:?}"
+    );
+    assert!(
+        css_hits
+            .iter()
+            .any(|v| v.rule == WEB_COMMON_TOKEN_RULE_ID && v.line == 13),
+        "expected multiline font-size on line 13, got: {css_hits:?}"
+    );
+    assert!(
+        css_hits.iter().all(|v| v.line > 4),
+        "CSS block comments must not produce violations: {css_hits:?}"
+    );
+
+    let tsx_path = "app/apps/web/src/components/multiline-card.tsx";
+    let tsx_lines = [
+        ("export function MultilineCard() {", false),
+        ("  return (", false),
+        ("    <div", false),
+        ("      style={{", false),
+        ("        borderRadius:", false),
+        ("          12,", true),
+        ("      }}", false),
+        ("    />", false),
+        ("  );", false),
+        ("}", false),
+    ];
+    let (tsx_diff, tsx_content, _) = make_context_and_added_diff(tsx_path, &tsx_lines);
+    let mut tsx_files = BTreeMap::new();
+    tsx_files.insert(tsx_path.to_string(), tsx_content);
+    let tsx_hits = lint_diff_text_with_files(&tsx_diff, &tsx_files, false);
+    assert!(
+        tsx_hits
+            .iter()
+            .any(|v| v.rule == WEB_COMMON_TOKEN_RULE_ID && v.line == 6),
+        "expected multiline TSX style value-only edit on line 6, got: {tsx_hits:?}"
+    );
+
+    let kt_path = "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/MultilineCard.kt";
+    let kt_lines = [
+        ("val c = Color(", false),
+        ("    color =", false),
+        ("        0xFF112233", true),
+        (")", false),
+        ("val s = RoundedCornerShape(", false),
+        ("    topStart = 12.dp,", true),
+        ("    bottomEnd = AgentFlowRadius.sm", false),
+        (")", false),
+        ("val t = TextStyle(", false),
+        ("    fontSize =", false),
+        ("        15.sp,", true),
+        ("    lineHeight =", false),
+        ("        22.sp", true),
+        (")", false),
+    ];
+    let (kt_diff, kt_content, _) = make_context_and_added_diff(kt_path, &kt_lines);
+    let mut kt_files = BTreeMap::new();
+    kt_files.insert(kt_path.to_string(), kt_content);
+    let kt_hits: Vec<_> = lint_diff_text_with_files(&kt_diff, &kt_files, false)
+        .into_iter()
+        .filter(|v| v.rule == ANDROID_COMMON_TOKEN_RULE_ID)
+        .collect();
+    let kt_hit_lines: Vec<usize> = kt_hits.iter().map(|v| v.line).collect();
+    assert_eq!(
+        kt_hit_lines,
+        vec![3, 6, 11, 13],
+        "expected Kotlin multiline/value-only violations on lines 3, 6, 11, 13: {kt_hits:?}"
+    );
+
+    let swift_path = "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowUI/MultilineCardView.swift";
+    let swift_lines = [
+        ("let c1 = Color(", false),
+        ("    .sRGB,", false),
+        ("    red: 0.1,", true),
+        ("    green: 0.2,", false),
+        ("    blue: 0.3", false),
+        (")", false),
+        ("let c2 = UIColor(", false),
+        ("    displayP3Red:", false),
+        ("        0.4,", true),
+        ("    green: 0.2,", false),
+        ("    blue: 0.3,", false),
+        ("    alpha: 1.0", false),
+        (")", false),
+        ("let r = RoundedRectangle(", false),
+        ("    cornerRadius:", false),
+        ("        12", true),
+        (")", false),
+        ("let f = Font.system(", false),
+        ("    size:", false),
+        ("        15,", true),
+        ("    weight: .medium", false),
+        (")", false),
+        ("let b = shape.strokeBorder(", false),
+        ("    palette.line,", false),
+        ("    lineWidth:", false),
+        ("        2", true),
+        (")", false),
+    ];
+    let (swift_diff, swift_content, _) = make_context_and_added_diff(swift_path, &swift_lines);
+    let mut swift_files = BTreeMap::new();
+    swift_files.insert(swift_path.to_string(), swift_content);
+    let swift_hits: Vec<_> = lint_diff_text_with_files(&swift_diff, &swift_files, false)
+        .into_iter()
+        .filter(|v| v.rule == IOS_COMMON_TOKEN_RULE_ID)
+        .collect();
+    let swift_hit_lines: Vec<usize> = swift_hits.iter().map(|v| v.line).collect();
+    assert_eq!(
+        swift_hit_lines,
+        vec![3, 9, 16, 20, 26],
+        "expected Swift multiline/value-only violations on lines 3, 9, 16, 20, 26: {swift_hits:?}"
+    );
+}
+
+#[test]
+fn unrelated_sibling_edit_in_legacy_multiline_call_produces_zero_false_positives() {
+    let kt_path = "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/LegacyCard.kt";
+    let kt_lines = [
+        ("val s = RoundedCornerShape(", false),
+        ("    topStart = 12.dp,", false),
+        ("    bottomEnd = AgentFlowRadius.md", true),
+        (")", false),
+        ("val b = BorderStroke(", false),
+        ("    width = 2.dp,", false),
+        ("    color = AgentFlowTokens.colors.line", true),
+        (")", false),
+    ];
+    let (kt_diff, kt_content, _) = make_context_and_added_diff(kt_path, &kt_lines);
+    let mut kt_files = BTreeMap::new();
+    kt_files.insert(kt_path.to_string(), kt_content);
+    let kt_hits: Vec<_> = lint_diff_text_with_files(&kt_diff, &kt_files, false)
+        .into_iter()
+        .filter(|v| v.rule == ANDROID_COMMON_TOKEN_RULE_ID)
+        .collect();
+    assert!(
+        kt_hits.is_empty(),
+        "editing unrelated sibling arg in legacy Kotlin call must not trigger: {kt_hits:?}"
+    );
+
+    let swift_path = "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowUI/LegacyCardView.swift";
+    let swift_lines = [
+        ("let f = Font.system(", false),
+        ("    size: 15,", false),
+        ("    weight: .semibold", true),
+        (")", false),
+        ("let b = shape.strokeBorder(", false),
+        ("    palette.line2,", true),
+        ("    lineWidth: 2", false),
+        (")", false),
+    ];
+    let (swift_diff, swift_content, _) = make_context_and_added_diff(swift_path, &swift_lines);
+    let mut swift_files = BTreeMap::new();
+    swift_files.insert(swift_path.to_string(), swift_content);
+    let swift_hits: Vec<_> = lint_diff_text_with_files(&swift_diff, &swift_files, false)
+        .into_iter()
+        .filter(|v| v.rule == IOS_COMMON_TOKEN_RULE_ID)
+        .collect();
+    assert!(
+        swift_hits.is_empty(),
+        "editing unrelated sibling arg in legacy Swift call must not trigger: {swift_hits:?}"
+    );
+}
+
+#[test]
+fn non_style_tsx_object_exempt_and_expression_scoped_mobile_exemptions_enforced() {
+    let tsx_path = "app/apps/web/src/components/terminal-view.tsx";
+    let tsx_lines = [
+        "export function initTerminal() {",
+        "  return new Terminal({ fontSize: 12, lineHeight: 1.35, borderRadius: 8 });",
+        "}",
+    ];
+    let (tsx_diff, tsx_content, _) = make_added_diff(tsx_path, &tsx_lines);
+    let mut tsx_files = BTreeMap::new();
+    tsx_files.insert(tsx_path.to_string(), tsx_content);
+    let tsx_hits: Vec<_> = lint_diff_text_with_files(&tsx_diff, &tsx_files, false)
+        .into_iter()
+        .filter(|v| v.rule == WEB_COMMON_TOKEN_RULE_ID)
+        .collect();
+    assert!(
+        tsx_hits.is_empty(),
+        "non-style objects like new Terminal({{ fontSize: 12 }}) must not false-positive: {tsx_hits:?}"
+    );
+
+    let kt_path = "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/InsetsBorder.kt";
+    let kt_lines = [
+        "val bad1 = Modifier.windowInsetsPadding(WindowInsets.navigationBars).border(2.dp, Color(0xFFFF0000))",
+        "val bad2 = Modifier.windowInsetsPadding(WindowInsets.navigationBars).border(2.dp, tokens.line)",
+    ];
+    let (kt_diff, kt_content, _) = make_added_diff(kt_path, &kt_lines);
+    let mut kt_files = BTreeMap::new();
+    kt_files.insert(kt_path.to_string(), kt_content);
+    let kt_hits: Vec<_> = lint_diff_text_with_files(&kt_diff, &kt_files, false)
+        .into_iter()
+        .filter(|v| v.rule == ANDROID_COMMON_TOKEN_RULE_ID)
+        .collect();
+    assert_eq!(
+        kt_hits.len(),
+        2,
+        "WindowInsets on same line must not exempt chained .border/.Color literals: {kt_hits:?}"
+    );
+
+    let swift_path = "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowUI/GeoRadius.swift";
+    let swift_lines = [
+        "let ok = RoundedRectangle(cornerRadius: geo.size.height * 0.5)",
+        "let bad = HStack { Text(\"x\").padding(geometry.safeAreaInsets.bottom) }.cornerRadius(12)",
+    ];
+    let (swift_diff, swift_content, _) = make_added_diff(swift_path, &swift_lines);
+    let mut swift_files = BTreeMap::new();
+    swift_files.insert(swift_path.to_string(), swift_content);
+    let swift_hits: Vec<_> = lint_diff_text_with_files(&swift_diff, &swift_files, false)
+        .into_iter()
+        .filter(|v| v.rule == IOS_COMMON_TOKEN_RULE_ID)
+        .collect();
+    assert_eq!(
+        swift_hits.len(),
+        1,
+        "geo.size.height * 0.5 must pass while chained .cornerRadius(12) on safeAreaInsets line must fail: {swift_hits:?}"
+    );
+    assert_eq!(swift_hits[0].line, 2);
+}

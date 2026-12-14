@@ -1774,53 +1774,233 @@ fn check_gpui_wiring(
             detail: "missing #[path = \"generated_tokens.rs\"] attribute".to_string(),
         });
     }
-    if let Some(radius_block) = extract_braced_block(&content, "pub mod radius") {
-        let top = strip_nested_block(radius_block, "pub mod legacy");
-        for token in &bundle.primitives.radii {
-            let manual = format!("pub const {}", token.symbols.rust);
-            if top.contains(&manual) {
+
+    let radius_syms: Vec<&str> = bundle
+        .primitives
+        .radii
+        .iter()
+        .map(|t| t.symbols.rust.as_str())
+        .collect();
+    check_gpui_mod_group(&content, "radius", &radius_syms, true, strict_wiring, drift);
+
+    let border_syms: Vec<&str> = bundle
+        .primitives
+        .borders
+        .iter()
+        .map(|t| t.symbols.rust.as_str())
+        .collect();
+    check_gpui_mod_group(
+        &content,
+        "border",
+        &border_syms,
+        false,
+        strict_wiring,
+        drift,
+    );
+
+    let mut type_syms = Vec::with_capacity(bundle.primitives.typography.len() * 2);
+    for token in &bundle.primitives.typography {
+        type_syms.push(token.symbols.rust_size.as_str());
+        type_syms.push(token.symbols.rust_line_height.as_str());
+    }
+    check_gpui_mod_group(
+        &content,
+        "type_scale",
+        &type_syms,
+        true,
+        strict_wiring,
+        drift,
+    );
+
+    let opacity_syms: Vec<&str> = bundle
+        .primitives
+        .opacity
+        .iter()
+        .map(|t| t.symbols.rust.as_str())
+        .collect();
+    check_gpui_mod_group(
+        &content,
+        "opacity",
+        &opacity_syms,
+        false,
+        strict_wiring,
+        drift,
+    );
+
+    let size_syms: Vec<&str> = bundle
+        .primitives
+        .component_sizes
+        .iter()
+        .map(|t| t.symbols.rust.as_str())
+        .collect();
+    check_gpui_mod_group(
+        &content,
+        "component_size",
+        &size_syms,
+        false,
+        strict_wiring,
+        drift,
+    );
+
+    let dur_syms: Vec<&str> = bundle
+        .primitives
+        .durations
+        .iter()
+        .map(|t| t.symbols.rust.as_str())
+        .collect();
+    let motion_syms = [bundle.primitives.motion.press_scale.symbols.rust.as_str()];
+    let dur_block = extract_braced_block(&content, "pub mod duration");
+    let motion_block = extract_braced_block(&content, "pub mod motion");
+    if let Some(block) = dur_block {
+        check_gpui_block_no_manual_consts(block, "duration", &dur_syms, drift);
+    }
+    if let Some(block) = motion_block {
+        check_gpui_block_no_manual_consts(block, "duration", &dur_syms, drift);
+        check_gpui_block_no_manual_consts(block, "motion", &motion_syms, drift);
+    }
+    if strict_wiring {
+        let dur_reexported = content.contains("generated_tokens::duration");
+        if dur_block.is_none() && motion_block.is_none() && !dur_reexported {
+            drift.push(TokenDriftEntry {
+                path: GPUI_WIRING_REL.to_string(),
+                kind: TokenDriftKind::WiringDrift,
+                detail: "missing pub mod duration (or generated_tokens::duration delegation)"
+                    .to_string(),
+            });
+        } else if !dur_reexported {
+            drift.push(TokenDriftEntry {
+                path: GPUI_WIRING_REL.to_string(),
+                kind: TokenDriftKind::WiringDrift,
+                detail: "duration tokens must delegate to generated_tokens::duration".to_string(),
+            });
+        }
+        let motion_reexported = content.contains("generated_tokens::motion");
+        if motion_block.is_none() && !motion_reexported {
+            drift.push(TokenDriftEntry {
+                path: GPUI_WIRING_REL.to_string(),
+                kind: TokenDriftKind::WiringDrift,
+                detail: "missing pub mod motion (or generated_tokens::motion delegation)"
+                    .to_string(),
+            });
+        } else if !motion_reexported {
+            drift.push(TokenDriftEntry {
+                path: GPUI_WIRING_REL.to_string(),
+                kind: TokenDriftKind::WiringDrift,
+                detail: "motion tokens must delegate to generated_tokens::motion".to_string(),
+            });
+        }
+    }
+
+    for (palette_header, palette_const) in [
+        ("pub const DARK_PALETTE", "DARK"),
+        ("pub const LIGHT_PALETTE", "LIGHT"),
+    ] {
+        let Some(block) = extract_braced_block(&content, palette_header) else {
+            if strict_wiring {
                 drift.push(TokenDriftEntry {
                     path: GPUI_WIRING_REL.to_string(),
                     kind: TokenDriftKind::WiringDrift,
-                    detail: format!(
-                        "manual declaration of radius::{} is forbidden",
-                        token.symbols.rust
-                    ),
+                    detail: format!("missing {palette_header} block"),
                 });
             }
-        }
-    }
-    if let Some(border_block) = extract_braced_block(&content, "pub mod border") {
-        for token in &bundle.primitives.borders {
-            let manual = format!("pub const {}", token.symbols.rust);
-            if border_block.contains(&manual) {
-                drift.push(TokenDriftEntry {
-                    path: GPUI_WIRING_REL.to_string(),
-                    kind: TokenDriftKind::WiringDrift,
-                    detail: format!(
-                        "manual declaration of border::{} is forbidden",
-                        token.symbols.rust
-                    ),
-                });
-            }
-        }
-    }
-    if let Some(type_block) = extract_braced_block(&content, "pub mod type_scale") {
-        let top = strip_nested_block(type_block, "pub mod legacy");
-        for token in &bundle.primitives.typography {
-            for sym in [&token.symbols.rust_size, &token.symbols.rust_line_height] {
-                let manual = format!("pub const {sym}");
-                if top.contains(&manual) {
+            continue;
+        };
+        for token in bundle.colors.tokens.iter().filter(|t| t.group != "agent") {
+            let sym = token.symbols.rust.as_str();
+            let expected_ref = format!("generated_tokens::palette::{palette_const}.{sym}");
+            match extract_colon_field_rhs(block, sym) {
+                Some(rhs) => {
+                    let norm = normalize_ws(rhs);
+                    let brand_amber_ok =
+                        sym == "brand_amber" && norm.contains("generated_tokens::BRAND_AMBER_HEX");
+                    if !norm.contains(&expected_ref) && !brand_amber_ok {
+                        drift.push(TokenDriftEntry {
+                            path: GPUI_WIRING_REL.to_string(),
+                            kind: TokenDriftKind::WiringDrift,
+                            detail: format!(
+                                "{palette_header}.{sym} must delegate to {expected_ref}"
+                            ),
+                        });
+                    }
+                }
+                None => {
                     drift.push(TokenDriftEntry {
                         path: GPUI_WIRING_REL.to_string(),
                         kind: TokenDriftKind::WiringDrift,
-                        detail: format!("manual declaration of type_scale::{sym} is forbidden"),
+                        detail: format!(
+                            "{palette_header} missing {sym} delegating to {expected_ref}"
+                        ),
                     });
                 }
             }
         }
+        let expected_agents = format!("generated_tokens::palette::{palette_const}.agents");
+        match extract_colon_field_rhs(block, "agents") {
+            Some(rhs) if normalize_ws(rhs).contains(&expected_agents) => {}
+            _ => {
+                drift.push(TokenDriftEntry {
+                    path: GPUI_WIRING_REL.to_string(),
+                    kind: TokenDriftKind::WiringDrift,
+                    detail: format!("{palette_header}.agents must delegate to {expected_agents}"),
+                });
+            }
+        }
     }
+
     Ok(())
+}
+
+fn check_gpui_mod_group(
+    content: &str,
+    mod_name: &str,
+    syms: &[&str],
+    strip_legacy: bool,
+    strict_wiring: bool,
+    drift: &mut Vec<TokenDriftEntry>,
+) {
+    let header = format!("pub mod {mod_name}");
+    let gen_prefix = format!("generated_tokens::{mod_name}");
+    if let Some(block) = extract_braced_block(content, &header) {
+        let top = if strip_legacy {
+            strip_nested_block(block, "pub mod legacy")
+        } else {
+            block.to_string()
+        };
+        check_gpui_block_no_manual_consts(&top, mod_name, syms, drift);
+        if strict_wiring && !top.contains(&gen_prefix) {
+            drift.push(TokenDriftEntry {
+                path: GPUI_WIRING_REL.to_string(),
+                kind: TokenDriftKind::WiringDrift,
+                detail: format!("{header} must delegate to {gen_prefix}"),
+            });
+        }
+    } else if strict_wiring && !content.contains(&gen_prefix) {
+        drift.push(TokenDriftEntry {
+            path: GPUI_WIRING_REL.to_string(),
+            kind: TokenDriftKind::WiringDrift,
+            detail: format!("missing {header} (or {gen_prefix} re-export)"),
+        });
+    }
+}
+
+fn check_gpui_block_no_manual_consts(
+    block: &str,
+    mod_name: &str,
+    syms: &[&str],
+    drift: &mut Vec<TokenDriftEntry>,
+) {
+    for &sym in syms {
+        if let Some(rhs) = find_rust_pub_const_rhs(block, sym) {
+            let expected = format!("generated_tokens::{mod_name}::{sym}");
+            if !normalize_ws(rhs).contains(&expected) {
+                drift.push(TokenDriftEntry {
+                    path: GPUI_WIRING_REL.to_string(),
+                    kind: TokenDriftKind::WiringDrift,
+                    detail: format!("manual declaration of {mod_name}::{sym} is forbidden"),
+                });
+            }
+        }
+    }
 }
 
 fn check_android_wiring(
@@ -1839,8 +2019,19 @@ fn check_android_wiring(
         }
         return Ok(());
     };
-    let wired = content.contains("GeneratedAgentFlowRadius")
-        || content.contains("GeneratedAgentFlowDarkColors");
+    let wired = [
+        "GeneratedAgentFlowRadius",
+        "GeneratedAgentFlowBorder",
+        "GeneratedAgentFlowDuration",
+        "GeneratedAgentFlowMotion",
+        "GeneratedAgentFlowOpacity",
+        "GeneratedAgentFlowComponentSize",
+        "GeneratedAgentFlowTypeScale",
+        "GeneratedAgentFlowDarkColors",
+        "GeneratedAgentFlowLightColors",
+    ]
+    .iter()
+    .any(|marker| content.contains(marker));
     if !wired {
         if strict_wiring {
             drift.push(TokenDriftEntry {
@@ -1851,61 +2042,248 @@ fn check_android_wiring(
         }
         return Ok(());
     }
-    if let Some(block) = extract_braced_block(&content, "object AgentFlowRadius") {
-        for token in &bundle.primitives.radii {
-            let expected = format!(
-                "val {} = GeneratedAgentFlowRadius.{}",
-                token.symbols.kotlin, token.symbols.kotlin
-            );
-            if !block.lines().any(|line| normalize_ws(line) == expected) {
+
+    let radius_syms: Vec<&str> = bundle
+        .primitives
+        .radii
+        .iter()
+        .map(|t| t.symbols.kotlin.as_str())
+        .collect();
+    check_android_object_delegations(
+        &content,
+        AndroidObjectDelegation {
+            header: "object AgentFlowRadius",
+            obj_label: "AgentFlowRadius",
+            gen_obj: "GeneratedAgentFlowRadius",
+            decl_prefix: "val",
+            syms: &radius_syms,
+        },
+        strict_wiring,
+        drift,
+    );
+
+    let border_syms: Vec<&str> = bundle
+        .primitives
+        .borders
+        .iter()
+        .map(|t| t.symbols.kotlin.as_str())
+        .collect();
+    check_android_object_delegations(
+        &content,
+        AndroidObjectDelegation {
+            header: "object AgentFlowBorder",
+            obj_label: "AgentFlowBorder",
+            gen_obj: "GeneratedAgentFlowBorder",
+            decl_prefix: "val",
+            syms: &border_syms,
+        },
+        strict_wiring,
+        drift,
+    );
+
+    let duration_syms: Vec<&str> = bundle
+        .primitives
+        .durations
+        .iter()
+        .map(|t| t.symbols.kotlin.as_str())
+        .collect();
+    check_android_object_delegations(
+        &content,
+        AndroidObjectDelegation {
+            header: "object AgentFlowDuration",
+            obj_label: "AgentFlowDuration",
+            gen_obj: "GeneratedAgentFlowDuration",
+            decl_prefix: "const val",
+            syms: &duration_syms,
+        },
+        strict_wiring,
+        drift,
+    );
+
+    let opacity_syms: Vec<&str> = bundle
+        .primitives
+        .opacity
+        .iter()
+        .map(|t| t.symbols.kotlin.as_str())
+        .collect();
+    check_android_object_delegations(
+        &content,
+        AndroidObjectDelegation {
+            header: "object AgentFlowOpacity",
+            obj_label: "AgentFlowOpacity",
+            gen_obj: "GeneratedAgentFlowOpacity",
+            decl_prefix: "const val",
+            syms: &opacity_syms,
+        },
+        strict_wiring,
+        drift,
+    );
+
+    let size_syms: Vec<&str> = bundle
+        .primitives
+        .component_sizes
+        .iter()
+        .map(|t| t.symbols.kotlin.as_str())
+        .collect();
+    check_android_object_delegations(
+        &content,
+        AndroidObjectDelegation {
+            header: "object AgentFlowComponentSize",
+            obj_label: "AgentFlowComponentSize",
+            gen_obj: "GeneratedAgentFlowComponentSize",
+            decl_prefix: "val",
+            syms: &size_syms,
+        },
+        strict_wiring,
+        drift,
+    );
+
+    let press_sym = bundle.primitives.motion.press_scale.symbols.kotlin.as_str();
+    match extract_braced_block(&content, "object AgentFlowMotion") {
+        Some(block) => {
+            let expected_rhs = format!("= GeneratedAgentFlowMotion.{press_sym}");
+            let has_delegation = block
+                .lines()
+                .any(|line| normalize_ws(line).contains(&expected_rhs));
+            if !has_delegation {
                 drift.push(TokenDriftEntry {
                     path: ANDROID_WIRING_REL.to_string(),
                     kind: TokenDriftKind::WiringDrift,
                     detail: format!(
-                        "AgentFlowRadius.{} must delegate to GeneratedAgentFlowRadius.{}",
-                        token.symbols.kotlin, token.symbols.kotlin
+                        "AgentFlowMotion.{press_sym} must delegate to GeneratedAgentFlowMotion.{press_sym}"
                     ),
                 });
             }
         }
+        None if strict_wiring => {
+            drift.push(TokenDriftEntry {
+                path: ANDROID_WIRING_REL.to_string(),
+                kind: TokenDriftKind::WiringDrift,
+                detail: "missing object AgentFlowMotion block".to_string(),
+            });
+        }
+        None => {}
     }
-    if let Some(block) = extract_braced_block(&content, "object AgentFlowBorder") {
-        for token in &bundle.primitives.borders {
-            let expected = format!(
-                "val {} = GeneratedAgentFlowBorder.{}",
-                token.symbols.kotlin, token.symbols.kotlin
-            );
-            if !block.lines().any(|line| normalize_ws(line) == expected) {
+
+    let type_block = extract_braced_block(&content, "object AgentFlowTypeScale")
+        .or_else(|| extract_paren_block(&content, "val AgentFlowTypography = Typography"));
+    match type_block {
+        Some(block) => {
+            for token in &bundle.primitives.typography {
+                let size_ref = format!("GeneratedAgentFlowTypeScale.{}Size", token.symbols.kotlin);
+                let lh_ref = format!(
+                    "GeneratedAgentFlowTypeScale.{}LineHeight",
+                    token.symbols.kotlin
+                );
+                if !block.contains(&size_ref) {
+                    drift.push(TokenDriftEntry {
+                        path: ANDROID_WIRING_REL.to_string(),
+                        kind: TokenDriftKind::WiringDrift,
+                        detail: format!("Android typography must delegate to {size_ref}"),
+                    });
+                }
+                if !block.contains(&lh_ref) {
+                    drift.push(TokenDriftEntry {
+                        path: ANDROID_WIRING_REL.to_string(),
+                        kind: TokenDriftKind::WiringDrift,
+                        detail: format!("Android typography must delegate to {lh_ref}"),
+                    });
+                }
+            }
+        }
+        None if strict_wiring => {
+            drift.push(TokenDriftEntry {
+                path: ANDROID_WIRING_REL.to_string(),
+                kind: TokenDriftKind::WiringDrift,
+                detail: "missing AgentFlowTypeScale or AgentFlowTypography block".to_string(),
+            });
+        }
+        None => {}
+    }
+
+    for (palette_header, palette_label, gen_obj) in [
+        (
+            "val AgentFlowDarkColors = AgentFlowColors",
+            "AgentFlowDarkColors",
+            "GeneratedAgentFlowDarkColors",
+        ),
+        (
+            "val AgentFlowLightColors = AgentFlowColors",
+            "AgentFlowLightColors",
+            "GeneratedAgentFlowLightColors",
+        ),
+    ] {
+        let Some(block) = extract_paren_block(&content, palette_header) else {
+            if strict_wiring {
                 drift.push(TokenDriftEntry {
                     path: ANDROID_WIRING_REL.to_string(),
                     kind: TokenDriftKind::WiringDrift,
-                    detail: format!(
-                        "AgentFlowBorder.{} must delegate to GeneratedAgentFlowBorder.{}",
-                        token.symbols.kotlin, token.symbols.kotlin
-                    ),
+                    detail: format!("missing {palette_label} block"),
                 });
+            }
+            continue;
+        };
+        for token in &bundle.colors.tokens {
+            let sym = token.symbols.kotlin.as_str();
+            let expected = format!("{gen_obj}.{sym}");
+            match extract_equals_arg_rhs(block, sym) {
+                Some(rhs) if normalize_ws(rhs) == expected => {}
+                _ => {
+                    drift.push(TokenDriftEntry {
+                        path: ANDROID_WIRING_REL.to_string(),
+                        kind: TokenDriftKind::WiringDrift,
+                        detail: format!("{palette_label}.{sym} must delegate to {expected}"),
+                    });
+                }
             }
         }
     }
-    if let Some(block) = extract_braced_block(&content, "object AgentFlowDuration") {
-        for token in &bundle.primitives.durations {
-            let expected = format!(
-                "const val {} = GeneratedAgentFlowDuration.{}",
-                token.symbols.kotlin, token.symbols.kotlin
-            );
-            if !block.lines().any(|line| normalize_ws(line) == expected) {
-                drift.push(TokenDriftEntry {
-                    path: ANDROID_WIRING_REL.to_string(),
-                    kind: TokenDriftKind::WiringDrift,
-                    detail: format!(
-                        "AgentFlowDuration.{} must delegate to GeneratedAgentFlowDuration.{}",
-                        token.symbols.kotlin, token.symbols.kotlin
-                    ),
-                });
-            }
-        }
-    }
+
     Ok(())
+}
+
+struct AndroidObjectDelegation<'a> {
+    header: &'a str,
+    obj_label: &'a str,
+    gen_obj: &'a str,
+    decl_prefix: &'a str,
+    syms: &'a [&'a str],
+}
+
+fn check_android_object_delegations(
+    content: &str,
+    spec: AndroidObjectDelegation<'_>,
+    strict_wiring: bool,
+    drift: &mut Vec<TokenDriftEntry>,
+) {
+    let Some(block) = extract_braced_block(content, spec.header) else {
+        if strict_wiring {
+            drift.push(TokenDriftEntry {
+                path: ANDROID_WIRING_REL.to_string(),
+                kind: TokenDriftKind::WiringDrift,
+                detail: format!("missing {} block", spec.header),
+            });
+        }
+        return;
+    };
+    for &sym in spec.syms {
+        let expected_primary = format!("{} {sym} = {}.{sym}", spec.decl_prefix, spec.gen_obj);
+        let expected_val = format!("val {sym} = {}.{sym}", spec.gen_obj);
+        let has_match = block.lines().any(|line| {
+            let norm = normalize_ws(line);
+            norm == expected_primary || (spec.decl_prefix == "const val" && norm == expected_val)
+        });
+        if !has_match {
+            drift.push(TokenDriftEntry {
+                path: ANDROID_WIRING_REL.to_string(),
+                kind: TokenDriftKind::WiringDrift,
+                detail: format!(
+                    "{}.{sym} must delegate to {}.{sym}",
+                    spec.obj_label, spec.gen_obj
+                ),
+            });
+        }
+    }
 }
 
 fn check_ios_wiring(
@@ -1924,8 +2302,19 @@ fn check_ios_wiring(
         }
         return Ok(());
     };
-    let wired = content.contains("GeneratedAgentFlowRadius")
-        || content.contains("GeneratedAgentFlowDarkColors");
+    let wired = [
+        "GeneratedAgentFlowRadius",
+        "GeneratedAgentFlowBorder",
+        "GeneratedAgentFlowDuration",
+        "GeneratedAgentFlowMotion",
+        "GeneratedAgentFlowOpacity",
+        "GeneratedAgentFlowComponentSize",
+        "GeneratedAgentFlowTypeSize",
+        "GeneratedAgentFlowDarkColors",
+        "GeneratedAgentFlowLightColors",
+    ]
+    .iter()
+    .any(|marker| content.contains(marker));
     if !wired {
         if strict_wiring {
             drift.push(TokenDriftEntry {
@@ -1936,43 +2325,408 @@ fn check_ios_wiring(
         }
         return Ok(());
     }
-    if let Some(block) = extract_braced_block(&content, "public enum AgentFlowRadius") {
-        for token in &bundle.primitives.radii {
-            let expected = format!(
-                "public static let {}: CGFloat = GeneratedAgentFlowRadius.{}",
-                token.symbols.swift, token.symbols.swift
-            );
-            if !block.lines().any(|line| normalize_ws(line) == expected) {
+
+    let radius_syms: Vec<&str> = bundle
+        .primitives
+        .radii
+        .iter()
+        .map(|t| t.symbols.swift.as_str())
+        .collect();
+    check_ios_enum_delegations(
+        &content,
+        IosEnumDelegation {
+            header: "public enum AgentFlowRadius",
+            enum_label: "AgentFlowRadius",
+            gen_enum: "GeneratedAgentFlowRadius",
+            swift_type: "CGFloat",
+            syms: &radius_syms,
+        },
+        strict_wiring,
+        drift,
+    );
+
+    let border_syms: Vec<&str> = bundle
+        .primitives
+        .borders
+        .iter()
+        .map(|t| t.symbols.swift.as_str())
+        .collect();
+    check_ios_enum_delegations(
+        &content,
+        IosEnumDelegation {
+            header: "public enum AgentFlowBorder",
+            enum_label: "AgentFlowBorder",
+            gen_enum: "GeneratedAgentFlowBorder",
+            swift_type: "CGFloat",
+            syms: &border_syms,
+        },
+        strict_wiring,
+        drift,
+    );
+
+    let duration_syms: Vec<&str> = bundle
+        .primitives
+        .durations
+        .iter()
+        .map(|t| t.symbols.swift.as_str())
+        .collect();
+    check_ios_enum_delegations(
+        &content,
+        IosEnumDelegation {
+            header: "public enum AgentFlowDuration",
+            enum_label: "AgentFlowDuration",
+            gen_enum: "GeneratedAgentFlowDuration",
+            swift_type: "TimeInterval",
+            syms: &duration_syms,
+        },
+        strict_wiring,
+        drift,
+    );
+
+    let motion_syms = [bundle.primitives.motion.press_scale.symbols.swift.as_str()];
+    check_ios_enum_delegations(
+        &content,
+        IosEnumDelegation {
+            header: "public enum AgentFlowMotion",
+            enum_label: "AgentFlowMotion",
+            gen_enum: "GeneratedAgentFlowMotion",
+            swift_type: "CGFloat",
+            syms: &motion_syms,
+        },
+        strict_wiring,
+        drift,
+    );
+
+    let opacity_syms: Vec<&str> = bundle
+        .primitives
+        .opacity
+        .iter()
+        .map(|t| t.symbols.swift.as_str())
+        .collect();
+    check_ios_enum_delegations(
+        &content,
+        IosEnumDelegation {
+            header: "public enum AgentFlowOpacity",
+            enum_label: "AgentFlowOpacity",
+            gen_enum: "GeneratedAgentFlowOpacity",
+            swift_type: "Double",
+            syms: &opacity_syms,
+        },
+        strict_wiring,
+        drift,
+    );
+
+    let size_syms: Vec<&str> = bundle
+        .primitives
+        .component_sizes
+        .iter()
+        .map(|t| t.symbols.swift.as_str())
+        .collect();
+    check_ios_enum_delegations(
+        &content,
+        IosEnumDelegation {
+            header: "public enum AgentFlowComponentSize",
+            enum_label: "AgentFlowComponentSize",
+            gen_enum: "GeneratedAgentFlowComponentSize",
+            swift_type: "CGFloat",
+            syms: &size_syms,
+        },
+        strict_wiring,
+        drift,
+    );
+
+    match extract_braced_block(&content, "public enum AgentFlowFont") {
+        Some(block) => {
+            for token in &bundle.primitives.typography {
+                let sym = token.symbols.swift.as_str();
+                let decl_prefix = format!("public static let {sym} =");
+                let expected_ref = format!("GeneratedAgentFlowTypeSize.{sym}");
+                let has_delegation = block.lines().any(|line| {
+                    let norm = normalize_ws(line);
+                    norm.starts_with(&decl_prefix) && norm.contains(&expected_ref)
+                });
+                if !has_delegation {
+                    drift.push(TokenDriftEntry {
+                        path: IOS_WIRING_REL.to_string(),
+                        kind: TokenDriftKind::WiringDrift,
+                        detail: format!("AgentFlowFont.{sym} must delegate to {expected_ref}"),
+                    });
+                }
+            }
+        }
+        None if strict_wiring => {
+            drift.push(TokenDriftEntry {
+                path: IOS_WIRING_REL.to_string(),
+                kind: TokenDriftKind::WiringDrift,
+                detail: "missing public enum AgentFlowFont block".to_string(),
+            });
+        }
+        None => {}
+    }
+
+    for (palette_header, palette_label, gen_enum) in [
+        (
+            "public static let dark = AgentFlowPalette",
+            "AgentFlowPalette.dark",
+            "GeneratedAgentFlowDarkColors",
+        ),
+        (
+            "public static let light = AgentFlowPalette",
+            "AgentFlowPalette.light",
+            "GeneratedAgentFlowLightColors",
+        ),
+    ] {
+        let Some(block) = extract_paren_block(&content, palette_header) else {
+            if strict_wiring {
                 drift.push(TokenDriftEntry {
                     path: IOS_WIRING_REL.to_string(),
                     kind: TokenDriftKind::WiringDrift,
-                    detail: format!(
-                        "AgentFlowRadius.{} must delegate to GeneratedAgentFlowRadius.{}",
-                        token.symbols.swift, token.symbols.swift
-                    ),
+                    detail: format!("missing {palette_label} block"),
+                });
+            }
+            continue;
+        };
+        for token in bundle.colors.tokens.iter().filter(|t| t.group != "agent") {
+            let sym = token.symbols.swift.as_str();
+            let expected = format!("{gen_enum}.{sym}");
+            match extract_colon_field_rhs(block, sym) {
+                Some(rhs) if normalize_ws(rhs) == expected => {}
+                _ => {
+                    drift.push(TokenDriftEntry {
+                        path: IOS_WIRING_REL.to_string(),
+                        kind: TokenDriftKind::WiringDrift,
+                        detail: format!("{palette_label}.{sym} must delegate to {expected}"),
+                    });
+                }
+            }
+        }
+        let agents_rhs = extract_colon_field_rhs(block, "agents");
+        let agent_tokens: Vec<&ColorToken> = bundle
+            .colors
+            .tokens
+            .iter()
+            .filter(|t| t.group == "agent")
+            .collect();
+        match agents_rhs {
+            Some(rhs) => {
+                if rhs.contains("Color(") {
+                    drift.push(TokenDriftEntry {
+                        path: IOS_WIRING_REL.to_string(),
+                        kind: TokenDriftKind::WiringDrift,
+                        detail: format!(
+                            "{palette_label}.agents must not define raw Color(...) literals"
+                        ),
+                    });
+                }
+                for token in agent_tokens {
+                    let expected = format!("{gen_enum}.{}", token.symbols.swift);
+                    if !rhs.contains(&expected) {
+                        drift.push(TokenDriftEntry {
+                            path: IOS_WIRING_REL.to_string(),
+                            kind: TokenDriftKind::WiringDrift,
+                            detail: format!("{palette_label}.agents must delegate to {expected}"),
+                        });
+                    }
+                }
+            }
+            None => {
+                drift.push(TokenDriftEntry {
+                    path: IOS_WIRING_REL.to_string(),
+                    kind: TokenDriftKind::WiringDrift,
+                    detail: format!("{palette_label} missing agents delegation to {gen_enum}"),
                 });
             }
         }
     }
-    if let Some(block) = extract_braced_block(&content, "public enum AgentFlowDuration") {
-        for token in &bundle.primitives.durations {
-            let expected = format!(
-                "public static let {}: TimeInterval = GeneratedAgentFlowDuration.{}",
-                token.symbols.swift, token.symbols.swift
-            );
-            if !block.lines().any(|line| normalize_ws(line) == expected) {
-                drift.push(TokenDriftEntry {
-                    path: IOS_WIRING_REL.to_string(),
-                    kind: TokenDriftKind::WiringDrift,
-                    detail: format!(
-                        "AgentFlowDuration.{} must delegate to GeneratedAgentFlowDuration.{}",
-                        token.symbols.swift, token.symbols.swift
-                    ),
-                });
-            }
-        }
-    }
+
     Ok(())
+}
+
+struct IosEnumDelegation<'a> {
+    header: &'a str,
+    enum_label: &'a str,
+    gen_enum: &'a str,
+    swift_type: &'a str,
+    syms: &'a [&'a str],
+}
+
+fn check_ios_enum_delegations(
+    content: &str,
+    spec: IosEnumDelegation<'_>,
+    strict_wiring: bool,
+    drift: &mut Vec<TokenDriftEntry>,
+) {
+    let Some(block) = extract_braced_block(content, spec.header) else {
+        if strict_wiring {
+            drift.push(TokenDriftEntry {
+                path: IOS_WIRING_REL.to_string(),
+                kind: TokenDriftKind::WiringDrift,
+                detail: format!("missing {} block", spec.header),
+            });
+        }
+        return;
+    };
+    for &sym in spec.syms {
+        let expected_typed = format!(
+            "public static let {sym}: {} = {}.{sym}",
+            spec.swift_type, spec.gen_enum
+        );
+        let expected_inferred = format!("public static let {sym} = {}.{sym}", spec.gen_enum);
+        let has_match = block.lines().any(|line| {
+            let norm = normalize_ws(line);
+            norm == expected_typed || norm == expected_inferred
+        });
+        if !has_match {
+            drift.push(TokenDriftEntry {
+                path: IOS_WIRING_REL.to_string(),
+                kind: TokenDriftKind::WiringDrift,
+                detail: format!(
+                    "{}.{sym} must delegate to {}.{sym}",
+                    spec.enum_label, spec.gen_enum
+                ),
+            });
+        }
+    }
+}
+
+fn find_rust_pub_const_rhs<'a>(block: &'a str, sym: &str) -> Option<&'a str> {
+    let bytes = block.as_bytes();
+    let sbytes = sym.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if block[i..].starts_with("pub const ") && is_ident_boundary_before(bytes, i) {
+            let mut cur = i + "pub const ".len();
+            while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                cur += 1;
+            }
+            if cur + sbytes.len() <= bytes.len()
+                && &bytes[cur..cur + sbytes.len()] == sbytes
+                && is_ident_boundary_after(bytes, cur + sbytes.len())
+            {
+                let mut after_sym = cur + sbytes.len();
+                while after_sym < bytes.len() && bytes[after_sym].is_ascii_whitespace() {
+                    after_sym += 1;
+                }
+                if after_sym < bytes.len() && bytes[after_sym] == b':' {
+                    let rest = &block[after_sym + 1..];
+                    if let Some(eq_rel) = rest.find('=') {
+                        let rhs_start = after_sym + 1 + eq_rel + 1;
+                        let rhs_end = block[rhs_start..]
+                            .find(';')
+                            .map(|rel| rhs_start + rel)
+                            .unwrap_or(block.len());
+                        return Some(&block[rhs_start..rhs_end]);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_paren_block<'a>(source: &'a str, header: &str) -> Option<&'a str> {
+    let start = source.find(header)?;
+    let after = &source[start + header.len()..];
+    let open_rel = after.find('(')?;
+    let body_start = start + header.len() + open_rel + 1;
+    let bytes = source.as_bytes();
+    let mut depth = 1usize;
+    let mut i = body_start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&source[body_start..i]);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_colon_field_rhs<'a>(block: &'a str, field: &str) -> Option<&'a str> {
+    extract_top_level_key_rhs(block, field, b':')
+}
+
+fn extract_equals_arg_rhs<'a>(block: &'a str, field: &str) -> Option<&'a str> {
+    extract_top_level_key_rhs(block, field, b'=')
+}
+
+fn extract_top_level_key_rhs<'a>(block: &'a str, field: &str, sep: u8) -> Option<&'a str> {
+    let bytes = block.as_bytes();
+    let fbytes = field.as_bytes();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if paren == 0
+            && bracket == 0
+            && brace == 0
+            && i + fbytes.len() <= bytes.len()
+            && &bytes[i..i + fbytes.len()] == fbytes
+            && is_ident_boundary_before(bytes, i)
+            && is_ident_boundary_after(bytes, i + fbytes.len())
+        {
+            let mut before = i;
+            while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+                before -= 1;
+            }
+            let preceded_by_dot = before > 0 && bytes[before - 1] == b'.';
+            if !preceded_by_dot {
+                let mut after = i + fbytes.len();
+                while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                    after += 1;
+                }
+                if after < bytes.len() && bytes[after] == sep && bytes.get(after + 1) != Some(&sep)
+                {
+                    let rhs_start = after + 1;
+                    let mut p = 0usize;
+                    let mut br = 0usize;
+                    let mut bc = 0usize;
+                    let mut j = rhs_start;
+                    while j < bytes.len() {
+                        match bytes[j] {
+                            b'(' => p += 1,
+                            b')' => p = p.saturating_sub(1),
+                            b'[' => br += 1,
+                            b']' => br = br.saturating_sub(1),
+                            b'{' => bc += 1,
+                            b'}' => bc = bc.saturating_sub(1),
+                            b',' if p == 0 && br == 0 && bc == 0 => break,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    return Some(&block[rhs_start..j]);
+                }
+            }
+        }
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_ident_boundary_before(bytes: &[u8], pos: usize) -> bool {
+    pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_')
+}
+
+fn is_ident_boundary_after(bytes: &[u8], pos: usize) -> bool {
+    pos >= bytes.len() || !(bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_')
 }
 
 fn strip_css_block_comments(content: &str) -> String {
