@@ -1007,6 +1007,70 @@ fn invoker_fake_af_progresses_only_through_scope_exec() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[test]
+fn invoker_fake_af_board_json_stays_valid_under_concurrent_turns() {
+    let root = temp_root("fake-board-race");
+    let af = FakeAf::install(&root.join("bin"));
+    af.knob("turns_to_done", "9999");
+    let run = af.start_run("card:t1ready", Some(FAKE_HOST_ID));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut pollers = Vec::new();
+    for _ in 0..4 {
+        let bin = af.bin.clone();
+        let run_id = run.clone();
+        let stop_flag = Arc::clone(&stop);
+        pollers.push(std::thread::spawn(move || {
+            let mut polls = 0usize;
+            while !stop_flag.load(Ordering::Relaxed) {
+                let out = Command::new(&bin)
+                    .args(["status", "--board", "--run", &run_id])
+                    .env_remove("AF_HUMAN_SURFACE")
+                    .output()
+                    .expect("poll board status");
+                assert_eq!(out.status.code(), Some(0), "{out:?}");
+                let val: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|err| {
+                    panic!(
+                        "board json parse failed ({err}): {}",
+                        String::from_utf8_lossy(&out.stdout)
+                    )
+                });
+                assert!(val["runs"][0]["turns"].is_u64(), "{val}");
+                polls += 1;
+            }
+            polls
+        }));
+    }
+    let status_file = root.join("status.json");
+    let status_str = status_file.display().to_string();
+    for _ in 0..30 {
+        let out = af.run(&[
+            "scope",
+            "exec",
+            "--run",
+            &run,
+            "--role",
+            "worker",
+            "--attempt",
+            "1",
+            "--status-file",
+            &status_str,
+            "--",
+            "/bin/sh",
+            "-c",
+            "exit 0",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+    }
+    stop.store(true, Ordering::Relaxed);
+    let total_polls: usize = pollers
+        .into_iter()
+        .map(|h| h.join().expect("poller thread"))
+        .sum();
+    assert!(total_polls > 0);
+    assert_eq!(af.board_run(&run)["turns"], 30);
+    let _ = fs::remove_dir_all(&root);
+}
+
 fn scope_exec_args<'a>(run: &'a str, status: &'a str, attempt: &'a str) -> Vec<&'a str> {
     vec![
         "scope",
