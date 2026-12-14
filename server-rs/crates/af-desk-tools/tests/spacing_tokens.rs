@@ -169,18 +169,18 @@ fn manual_override_in_any_platform_wiring_file_fails_check() {
         ),
         (
             WEB_WIRING_REL,
-            "--r-xs: 5px;",
-            "--s3u: 14px;\n  --r-xs: 5px;",
+            ":root,\n[data-theme=\"light\"] {",
+            ":root,\n[data-theme=\"light\"] {\n  --s3u: 14px;",
         ),
         (
             WEB_WIRING_REL,
-            "--r-xs: 5px;",
-            "--r-xs: 5px;\n}\n:root { --s3u: 99px; }\n:root {",
+            ":root,\n[data-theme=\"light\"] {",
+            ":root,\n[data-theme=\"light\"] {\n}\n:root { --s3u: 99px; }\n:root,\n[data-theme=\"light\"] {",
         ),
         (
             WEB_WIRING_REL,
-            "--r-xs: 5px;",
-            "--s3u : 99px;\n  --r-xs: 5px;",
+            ":root,\n[data-theme=\"light\"] {",
+            ":root,\n[data-theme=\"light\"] {\n  --s3u : 99px;",
         ),
         (
             GPUI_WIRING_REL,
