@@ -3,6 +3,7 @@ import { Menu } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
+import { TooltipDisabledProvider } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
@@ -54,7 +55,9 @@ export function MobileNavDrawer() {
       >
         <SheetTitle className="sr-only">{t("nav.navigation")}</SheetTitle>
         <SheetDescription className="sr-only">{t("nav.mobileDescription")}</SheetDescription>
-        <Sidebar width="100%" onClose={() => setOpen(false)} />
+        <TooltipDisabledProvider>
+          <Sidebar width="100%" onClose={() => setOpen(false)} />
+        </TooltipDisabledProvider>
       </SheetContent>
     </Sheet>
   );
