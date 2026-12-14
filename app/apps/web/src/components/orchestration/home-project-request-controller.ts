@@ -9,6 +9,7 @@ import { useClient } from "@/lib/api";
 import type { HomeProjectCandidate, HomeProjectRequestResult } from "@/lib/api/feature-apis";
 import { ApiRequestError } from "@/lib/api/http";
 import { useSnapshotData } from "@/lib/queries";
+import { getDraft, useComposerStore } from "@/stores/composer";
 
 export const HOME_PROJECT_ATTACHMENTS_UNSUPPORTED_MESSAGE =
   "PM 직접 요청에는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼고 보내거나 프로젝트 PM 대화에서 보내 주세요.";
@@ -80,17 +81,29 @@ export interface HomeProjectRequestController {
   dismiss: () => void;
 }
 
-export function useHomeProjectRequestController(): HomeProjectRequestController {
+export function useHomeProjectRequestController(
+  draftKey = "role:orchestrator",
+): HomeProjectRequestController {
   const client = useClient();
   const snapshotProjects = useSnapshotData((s) => s.projects, []);
-  const projects = useMemo<HomeProjectTargetOption[]>(
+  const projects = useMemo(
     () =>
       snapshotProjects
         .filter((p) => !p.archivedAt)
         .map((p) => ({ id: p.id, name: p.name, createdAt: p.createdAt })),
     [snapshotProjects],
   );
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const recipient = useComposerStore((s) => getDraft(s, draftKey).recipient);
+  const setSelectedProjectId = useCallback(
+    (id: string | null) => {
+      const project = projects.find((p) => p.id === id);
+      useComposerStore.getState().setRecipient(
+        draftKey,
+        project ? { id: project.id, createdAt: project.createdAt } : undefined,
+      );
+    },
+    [draftKey, projects],
+  );
   const [state, setState] = useState<HomeProjectRequestUiState>({ phase: "idle" });
   const [confirmingBindingId, setConfirmingBindingId] = useState<string | null>(null);
   const pendingSendRef = useRef(false);
@@ -99,10 +112,12 @@ export function useHomeProjectRequestController(): HomeProjectRequestController 
   const stateRef = useRef(state);
   stateRef.current = state;
 
-  const activeSelectedProject = useMemo(
-    () => (selectedProjectId ? (projects.find((p) => p.id === selectedProjectId) ?? null) : null),
-    [projects, selectedProjectId],
+  const activeSelectedProject = projects.find(
+    (p) => p.id === recipient?.id && p.createdAt === recipient.createdAt,
   );
+  const targetPaused =
+    activeSelectedProject &&
+    snapshotProjects.some((p) => p.id === activeSelectedProject.id && p.killSwitch);
 
   const projectNameFor = useCallback(
     (projectId: string, fallback?: string) =>
@@ -138,7 +153,23 @@ export function useHomeProjectRequestController(): HomeProjectRequestController 
     (input: UserInputInit): HomeProjectInterceptDecision => {
       const hasAttachments = (input.attachments?.length ?? 0) > 0;
       const trimmed = input.text.trim();
+      if (recipient && !activeSelectedProject) {
+        return {
+          kind: "blocked",
+          targetLabel: recipient.id,
+          content: trimmed,
+          message: "저장된 프로젝트를 찾을 수 없어요. 요청을 보낼 대상을 다시 선택해 주세요.",
+        };
+      }
       if (activeSelectedProject) {
+        if (targetPaused) {
+          return {
+            kind: "blocked",
+            targetLabel: activeSelectedProject.name,
+            content: trimmed,
+            message: "프로젝트가 일시 정지 상태예요. 정지를 해제한 뒤 다시 보내 주세요.",
+          };
+        }
         if (hasAttachments) {
           return {
             kind: "blocked",
@@ -161,7 +192,7 @@ export function useHomeProjectRequestController(): HomeProjectRequestController 
       }
       return { kind: "send" };
     },
-    [activeSelectedProject],
+    [activeSelectedProject, recipient, targetPaused],
   );
 
   const reportBlocked = useCallback((targetLabel: string, content: string, message: string) => {
@@ -292,8 +323,9 @@ export function useHomeProjectRequestController(): HomeProjectRequestController 
   }, []);
 
   return {
-    projects,
-    selectedProjectId: activeSelectedProject?.id ?? null,
+    projects:
+      recipient && !activeSelectedProject ? projects.filter((p) => p.id !== recipient.id) : projects,
+    selectedProjectId: recipient?.id ?? null,
     setSelectedProjectId,
     state,
     isBusy: state.phase === "sending" || confirmingBindingId !== null,

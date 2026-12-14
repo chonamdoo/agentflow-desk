@@ -5,6 +5,13 @@ import type { HostMode, HostStatusResponse } from "@/generated/contracts";
 export type SocketState = "connecting" | "open" | "closed";
 export type AuthState = "unknown" | "ok" | "unauthorized";
 
+export interface DraftScope {
+  readonly origin: string;
+  readonly hostEnvironmentId: string;
+  readonly accountScope: string | null;
+  readonly deviceId: string | null;
+}
+
 interface ConnectionState {
   socket: SocketState;
   auth: AuthState;
@@ -19,6 +26,8 @@ interface ConnectionState {
   hostCanResume: boolean;
   headlessHost: boolean;
   hostInstanceId: string | null;
+  draftScope: DraftScope | null;
+  checkingDrafts: boolean;
   setSocket: (socket: SocketState) => void;
   setAuth: (auth: AuthState) => void;
   setSeq: (seq: number) => void;
@@ -45,8 +54,11 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
   hostCanResume: false,
   headlessHost: false,
   hostInstanceId: null,
+  draftScope: null,
+  checkingDrafts: false,
   setSocket: (socket) => set({ socket }),
-  setAuth: (auth) => set({ auth }),
+  setAuth: (auth) =>
+    set(auth === "ok" ? { auth } : { auth, draftScope: null, checkingDrafts: false }),
   setSeq: (seq) => set({ seq }),
   setRunner: (runner, runners) => set(runners ? { runner, runners } : { runner }),
   markHealthy: (timestampMs, health) =>
@@ -104,5 +116,7 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
       hostCanResume: false,
       headlessHost: false,
       hostInstanceId: null,
+      draftScope: null,
+      checkingDrafts: false,
     }),
 }));

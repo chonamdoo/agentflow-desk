@@ -68,6 +68,7 @@ import {
   parseSetupCompleteResponse,
   parseSetupStatus,
 } from "@/lib/setup-compat";
+import { useConnectionStore } from "@/stores/connection";
 import { httpAutomationsApi } from "./automations-api";
 import type { BotRouteStepRecord, CodeDenClient, SendMode } from "./client";
 import { httpFactoryApi } from "./factory-api";
@@ -83,7 +84,7 @@ import {
 } from "./http-features";
 import { httpGithubApi, httpOrchestrationApi, httpSessionConflictApi } from "./http-orchestration";
 import { httpIncidentsApi } from "./incidents-api";
-import { httpAuthApi, httpNetworkApi } from "./network-api";
+import { httpAuthApi, httpDraftIdentity, httpNetworkApi } from "./network-api";
 import { createHttpProviderAccountsApi } from "./provider-accounts-api";
 import { httpQaApi } from "./qa-api";
 import { httpQueueApi } from "./queue-api";
@@ -148,11 +149,12 @@ function readStartReceipt(result: AfOperationResult) {
  * Request and response shapes come from `@codeden/contracts`; responses are validated.
  */
 export function createHttpClient(origin: string, opts: HttpClientOptions = {}): CodeDenClient {
-  const http = createFetcher(origin, opts.onUnauthorized ?? (() => {}));
+  const http = createFetcher(origin, opts.onUnauthorized);
   const { get, post, call } = http;
   const wsBase = origin.replace(/^http/, "ws");
   const socket = new RealtimeSocket(`${wsBase}/ws`, {
-    onAuthRevoked: (reason) => opts.onUnauthorized?.(reason),
+    onAuthRevoked:
+      opts.onUnauthorized ?? (() => useConnectionStore.getState().setAuth("unauthorized")),
   });
   const enc = encodeURIComponent;
   const parseFileList = (raw: unknown): SessionFileList => {
@@ -183,6 +185,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
 
   return {
     kind: "http",
+    draftIdentity: httpDraftIdentity(origin),
     getSnapshot: () => get("/snapshot", (v) => Snapshot.parse(v)),
     getSessionSnapshot: (id, query = {}) => {
       const params = new URLSearchParams();

@@ -86,6 +86,7 @@ import type {
 } from "@codeden/contracts";
 import type { ProviderBinding } from "@codeden/contracts/bots";
 import type { CommentPolicyReport } from "@/components/ui/decision-card";
+import type { DraftScope } from "@/stores/connection";
 import type { AutomationsApi } from "./automations-api";
 import type { FactoryApi } from "./factory-api";
 import type {
@@ -188,6 +189,13 @@ export interface SetBotRouteStepsBody {
  */
 export interface CodeDenClient extends AfCompositionsApi {
   readonly kind: "http" | "mock";
+  readonly draftIdentity?: {
+    readonly origin: string;
+    read(
+      signal: AbortSignal,
+      onUnauthorized: () => void,
+    ): Promise<{ scope: DraftScope; instanceId: string } | null>;
+  };
 
   // Realtime (§6): snapshot, then subscribe from its seq.
   getSnapshot(): Promise<Snapshot>;

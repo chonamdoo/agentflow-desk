@@ -1,0 +1,232 @@
+import {
+  AutonomyLevel,
+  ImageMediaType,
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  MAX_CHECK_ROUNDS,
+  ReasoningEffort,
+} from "@codeden/contracts";
+import { z } from "zod";
+import { name as webPackage } from "../../package.json";
+import type { ComposerAttachment, Draft } from "./composer";
+import { type DraftScope, useConnectionStore } from "./connection";
+import type { NewSessionDraft } from "./new-session";
+
+export const COMPOSER_SCOPED_DRAFT_STORAGE_KEY = "agentflow.session-drafts";
+export const MAX_PERSISTED_ATTACHMENT_BYTES = 512 * 1024;
+export const MAX_PERSISTED_TOTAL_ATTACHMENT_BYTES = 1024 * 1024;
+export const MAX_PERSISTED_ATTACHMENTS_PER_DRAFT = MAX_ATTACHMENTS_PER_MESSAGE;
+
+export type DraftStorageWarning = "quota_exceeded" | "cap_exceeded" | "unavailable" | null;
+
+export interface DraftBundle {
+  drafts: Record<string, Draft>;
+  newSessions: Record<string, NewSessionDraft>;
+}
+
+const attachment = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("image"),
+    id: z.string().min(1),
+    name: z.string().min(1),
+    mediaType: ImageMediaType,
+    data: z.base64(),
+  }),
+  z.object({
+    type: z.literal("file"),
+    id: z.string().min(1),
+    name: z.string().min(1),
+    path: z.string().min(1),
+    mediaType: z.string().optional(),
+    data: z.base64().optional(),
+  }),
+]);
+
+const issueRef = z.object({
+  repo: z.string().min(1),
+  number: z.int().positive(),
+  title: z.string(),
+  syncedAt: z.string().nullable(),
+});
+
+const envelope = z.object({
+  v: z.literal(2),
+  origin: z.string().min(1),
+  hostEnvironmentId: z.string().min(1),
+  accountScope: z.string().min(1).nullable(),
+  deviceId: z.string().min(1).nullable(),
+  drafts: z.record(
+    z.string().min(1),
+    z.object({
+      text: z.string(),
+      recipient: z.object({ id: z.string().min(1), createdAt: z.string().min(1) }).optional(),
+      pmIssue: issueRef.optional(),
+      attachments: z.array(attachment).max(MAX_PERSISTED_ATTACHMENTS_PER_DRAFT),
+    }),
+  ),
+  newSessions: z.record(
+    z.string().min(1),
+    z.object({
+      workKey: z.string(),
+      starterIssue: issueRef.nullish(),
+      choice: z.object({
+        provider: z.string().nullable(),
+        accountId: z.string().nullish(),
+        model: z.string().nullable(),
+        effort: ReasoningEffort.nullable(),
+        autonomy: AutonomyLevel.nullable(),
+        planMode: z.boolean(),
+        untilChecksPass: z.boolean().optional(),
+        checkRounds: z.int().min(1).max(MAX_CHECK_ROUNDS).optional(),
+      }),
+    }),
+  ),
+});
+
+let draftAuthEpoch = 1;
+
+export function getComposerDraftAuthEpoch(): number {
+  return draftAuthEpoch;
+}
+
+export function sameDraftScope(a: DraftScope, b: DraftScope): boolean {
+  return (
+    a.origin === b.origin &&
+    a.hostEnvironmentId === b.hostEnvironmentId &&
+    a.accountScope === b.accountScope &&
+    a.deviceId === b.deviceId
+  );
+}
+
+function storage(): Storage | undefined {
+  try {
+    return globalThis.sessionStorage;
+  } catch {
+    return undefined;
+  }
+}
+
+const legacyStorageScope = webPackage.slice(1, webPackage.indexOf("/"));
+
+export function clearLegacyComposerLocalStorage(): void {
+  try {
+    globalThis.localStorage?.removeItem(`${legacyStorageScope}.composer`);
+    globalThis.localStorage?.removeItem(`${legacyStorageScope}.new-session`);
+  } catch {
+    return;
+  }
+}
+
+function removeEnvelope() {
+  try {
+    storage()?.removeItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY);
+  } catch {
+    return;
+  }
+}
+
+export function clearScopedComposerDraftStorage(): void {
+  draftAuthEpoch += 1;
+  clearLegacyComposerLocalStorage();
+  removeEnvelope();
+}
+
+function attachmentBytes(data: string | undefined): number {
+  if (!data) return 0;
+  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  return Math.floor((data.length * 3) / 4) - padding;
+}
+
+export function readScopedComposerDrafts(): DraftBundle | null {
+  const { auth, draftScope } = useConnectionStore.getState();
+  if (auth !== "ok" || !draftScope) return null;
+  let raw: string | null | undefined;
+  try {
+    raw = storage()?.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  try {
+    const saved = envelope.parse(JSON.parse(raw));
+    if (!sameDraftScope(saved, draftScope)) {
+      removeEnvelope();
+      return null;
+    }
+    let total = 0;
+    const drafts: Record<string, Draft> = {};
+    for (const [key, draft] of Object.entries(saved.drafts)) {
+      const attachments: ComposerAttachment[] = [];
+      for (const item of draft.attachments) {
+        const bytes = attachmentBytes(item.data);
+        total += bytes;
+        if (
+          bytes > MAX_PERSISTED_ATTACHMENT_BYTES ||
+          total > MAX_PERSISTED_TOTAL_ATTACHMENT_BYTES
+        ) {
+          removeEnvelope();
+          return null;
+        }
+        attachments.push(
+          item.type === "image"
+            ? { ...item, previewUrl: `data:${item.mediaType};base64,${item.data}` }
+            : item,
+        );
+      }
+      drafts[key] = { ...draft, attachments };
+    }
+    return { drafts, newSessions: saved.newSessions };
+  } catch {
+    removeEnvelope();
+    return null;
+  }
+}
+
+export function writeScopedComposerDrafts({
+  drafts,
+  newSessions,
+}: DraftBundle): DraftStorageWarning {
+  const { auth, draftScope } = useConnectionStore.getState();
+  if (auth !== "ok" || !draftScope) return null;
+  const store = storage();
+  if (!store) return "unavailable";
+  const kept: z.infer<typeof envelope>["drafts"] = {};
+  let total = 0;
+  let capped = false;
+  for (const [key, draft] of Object.entries(drafts)) {
+    const attachments: z.infer<typeof attachment>[] = [];
+    for (const item of draft.attachments) {
+      const bytes = attachmentBytes(item.data);
+      if (
+        attachments.length >= MAX_PERSISTED_ATTACHMENTS_PER_DRAFT ||
+        bytes > MAX_PERSISTED_ATTACHMENT_BYTES ||
+        total + bytes > MAX_PERSISTED_TOTAL_ATTACHMENT_BYTES
+      ) {
+        capped = true;
+        continue;
+      }
+      total += bytes;
+      if (item.type === "image") {
+        const { previewUrl: _preview, ...image } = item;
+        attachments.push(image);
+      } else {
+        attachments.push(item);
+      }
+    }
+    if (draft.text || attachments.length || draft.pmIssue || draft.recipient) {
+      kept[key] = { ...draft, attachments };
+    }
+  }
+  if (!Object.keys(kept).length && !Object.keys(newSessions).length) {
+    removeEnvelope();
+  } else {
+    try {
+      store.setItem(
+        COMPOSER_SCOPED_DRAFT_STORAGE_KEY,
+        JSON.stringify({ v: 2, ...draftScope, drafts: kept, newSessions }),
+      );
+    } catch {
+      return "quota_exceeded";
+    }
+  }
+  return capped ? "cap_exceeded" : null;
+}

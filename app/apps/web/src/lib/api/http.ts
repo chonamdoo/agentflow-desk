@@ -1,4 +1,6 @@
 import { AfStartRefusalDiagnostic } from "@codeden/contracts";
+import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { useConnectionStore } from "@/stores/connection";
 
 export interface ApiRequestErrorDetails {
   readonly exitCode?: number;
@@ -72,9 +74,9 @@ export interface Fetcher {
 
 /**
  * JSON fetch against `<origin>/api`. Auth rides on the HttpOnly cookie set by the launch URL
- * (§15); a 401 calls `onUnauthorized` so the app can show the "open from the terminal" screen.
+ * (§15). Lock on the 401 headers, before waiting for an optional error body.
  */
-export function createFetcher(origin: string, onUnauthorized: (code: string) => void): Fetcher {
+export function createFetcher(origin: string, onUnauthorized?: (code: string) => void): Fetcher {
   const base = `${origin}/api`;
   async function send(
     method: string,
@@ -82,6 +84,7 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
     headers: Record<string, string>,
     body: BodyInit | undefined,
   ): Promise<Response> {
+    const epoch = getComposerDraftAuthEpoch();
     let res: Response;
     try {
       res = await fetch(`${base}${path}`, { method, credentials: "include", headers, body });
@@ -89,6 +92,9 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
       throw new ApiRequestError(0, "network", "Can't reach the AgentFlow server");
     }
     if (!res.ok) {
+      if (res.status === 401 && !onUnauthorized && epoch === getComposerDraftAuthEpoch()) {
+        useConnectionStore.getState().setAuth("unauthorized");
+      }
       const payload = (await res.json().catch(() => null)) as {
         error?: string | { code?: string; message?: string; deferReason?: string };
         feature?: string;
@@ -160,7 +166,9 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
               afDetails.timedOut ?? false,
             )
           : (errMessage ?? `${method} ${path} failed (${res.status})`);
-      if (res.status === 401) onUnauthorized(errCode ?? "unauthorized");
+      if (res.status === 401 && onUnauthorized && epoch === getComposerDraftAuthEpoch()) {
+        onUnauthorized(errCode ?? "unauthorized");
+      }
       throw new ApiRequestError(res.status, errCode ?? fallbackCode, finalMessage, afDetails);
     }
     return res;
