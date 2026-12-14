@@ -50,11 +50,10 @@ const GIT_C_ESCAPES: Record<string, number> = {
 };
 
 function decodeGitQuotedPath(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.length < 2 || !trimmed.startsWith('"') || !trimmed.endsWith('"')) {
-    return trimmed;
+  if (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"')) {
+    return raw;
   }
-  const inner = trimmed.slice(1, -1);
+  const inner = raw.slice(1, -1);
   const bytes: number[] = [];
   const encoder = new TextEncoder();
   for (let i = 0; i < inner.length; i++) {
@@ -84,32 +83,37 @@ function decodeGitQuotedPath(raw: string): string {
   return new TextDecoder("utf-8", { fatal: false }).decode(new Uint8Array(bytes));
 }
 
-function splitFilePath(path: string): {
+function parseGitStatusPath(raw: string): {
   name: string;
   dir: string;
   isDir: boolean;
   normalizedPath: string;
 } {
-  const decoded = decodeGitQuotedPath(path);
-  const normalized = decoded.replace(/\\/g, "/").trim();
+  const decoded = decodeGitQuotedPath(raw);
+  const normalized = decoded.replace(/\\/g, "/");
   const isDir = normalized.endsWith("/");
-  const trimmed = normalized.replace(/\/+$/, "");
-  const idx = trimmed.lastIndexOf("/");
+  const stripped = normalized.replace(/\/+$/, "");
+  const idx = stripped.lastIndexOf("/");
   if (idx === -1) {
     return {
-      name: isDir ? `${trimmed}/` : trimmed,
+      name: isDir ? `${stripped}/` : stripped,
       dir: "",
       isDir,
-      normalizedPath: trimmed,
+      normalizedPath: stripped,
     };
   }
-  const base = trimmed.slice(idx + 1);
+  const base = stripped.slice(idx + 1);
   return {
     name: isDir ? `${base}/` : base,
-    dir: trimmed.slice(0, idx),
+    dir: stripped.slice(0, idx),
     isDir,
-    normalizedPath: trimmed,
+    normalizedPath: stripped,
   };
+}
+
+function literalBasename(path: string): string {
+  const idx = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  return idx === -1 ? path : path.slice(idx + 1);
 }
 
 function gitChangeMeta(rawStatus: string): {
@@ -379,7 +383,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
 
   useEffect(() => {
     if (!git.data) return;
-    const normalizedEntries = git.data.files.map((f) => splitFilePath(f.path));
+    const normalizedEntries = git.data.files.map((f) => parseGitStatusPath(f.path));
     const currentKeys = normalizedEntries
       .map((p) => (p.isDir ? `${p.normalizedPath}/` : p.normalizedPath))
       .filter(Boolean);
@@ -405,7 +409,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const decodedGitFiles = useMemo(
     () =>
       git.data?.files.flatMap((f) => {
-        const parsed = splitFilePath(f.path);
+        const parsed = parseGitStatusPath(f.path);
         if (parsed.isDir || !parsed.normalizedPath) return [];
         return [{ ...f, path: parsed.normalizedPath }];
       }),
@@ -414,7 +418,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const gitMetaByPath = useMemo(() => {
     const map = new Map<string, { letter: GitChangeLetter; colorClass: string }>();
     for (const f of changedFiles) {
-      const parsed = splitFilePath(f.path);
+      const parsed = parseGitStatusPath(f.path);
       if (parsed.normalizedPath) {
         map.set(parsed.normalizedPath, gitChangeMeta(f.status));
       }
@@ -451,7 +455,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     if (!canAttach || !preview || attaching || preview.truncated) return;
     const targetSessionId = sessionId;
     const targetPath = preview.path;
-    const { name } = splitFilePath(targetPath);
+    const name = literalBasename(targetPath);
     const source = new window.File([preview.content], name);
     if (source.size !== preview.sizeBytes || preview.content.includes("\uFFFD")) {
       toast.error("원본 텍스트를 확인할 수 없어 첨부하지 않았습니다.");
@@ -506,12 +510,12 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   };
 
   const selectFile = (path: string) => {
-    const parsed = splitFilePath(path);
-    if (parsed.isDir) {
-      if (parsed.normalizedPath) revealDir(parsed.normalizedPath);
+    if (path.endsWith("/")) {
+      const dirPath = path.replace(/\/+$/, "");
+      if (dirPath) revealDir(dirPath);
       return;
     }
-    setSelected(parsed.normalizedPath || path);
+    setSelected(path);
     setMdMode("preview");
   };
 
@@ -606,7 +610,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
             </div>
             <div className="space-y-0.5">
               {topChanged.map((item) => {
-                const { name, dir, isDir, normalizedPath } = splitFilePath(item.path);
+                const { name, dir, isDir, normalizedPath } = parseGitStatusPath(item.path);
                 const meta = gitChangeMeta(item.status);
                 const displayName = name || normalizedPath || item.path;
                 return (

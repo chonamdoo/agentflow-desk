@@ -801,4 +801,130 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
       expect(within(tree).queryByText("untouched.txt")).toBeNull();
     });
   });
+
+  it("preserves literal leading-space and quoted filenames clicked from files-tree without trimming or unquoting", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => {
+      const content = `literal:${path}`;
+      return {
+        path,
+        content,
+        sizeBytes: new TextEncoder().encode(content).byteLength,
+        binary: false,
+        truncated: false,
+      };
+    });
+
+    const entries: SessionFileEntry[] = [
+      { path: " README.md", kind: "file", sizeBytes: 20 },
+      { path: '"report.md"', kind: "file", sizeBytes: 20 },
+    ];
+
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION], {
+        entries,
+        gitStatus: vi.fn<CodeDenClient["gitStatus"]>(async () => ({
+          branch: "feat/files-panel-r3",
+          baseBranch: "main",
+          ahead: 0,
+          behind: 0,
+          files: [],
+        })),
+      }),
+      readFile: readFileSpy,
+    };
+
+    renderWithClient(<FilesPanel sessionId={WORKTREE_SESSION.id} />, client);
+    const tree = await screen.findByTestId("files-tree");
+    const buttons = within(tree).getAllByRole("button");
+    const spaceBtn = buttons.find((b) => b.textContent === " README.md");
+    const quotedBtn = buttons.find((b) => b.textContent === '"report.md"');
+    if (!spaceBtn || !quotedBtn) throw new Error("expected literal filename buttons in tree");
+
+    fireEvent.click(spaceBtn);
+    await waitFor(() => {
+      expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, " README.md");
+    });
+
+    fireEvent.click(quotedBtn);
+    await waitFor(() => {
+      expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, '"report.md"');
+    });
+  });
+
+  it("decodes git-quoted escaped-quote and leading-space paths exactly once at the git status boundary", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => {
+      const content = `once:${path}`;
+      return {
+        path,
+        content,
+        sizeBytes: new TextEncoder().encode(content).byteLength,
+        binary: false,
+        truncated: false,
+      };
+    });
+
+    const entries: SessionFileEntry[] = [
+      { path: '"report.md"', kind: "file", sizeBytes: 20 },
+      { path: " lead.md", kind: "file", sizeBytes: 20 },
+    ];
+
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION], {
+        entries,
+        gitStatus: vi.fn<CodeDenClient["gitStatus"]>(async () => ({
+          branch: "feat/files-panel-r3",
+          baseBranch: "main",
+          ahead: 0,
+          behind: 0,
+          files: [
+            { path: '"\\"report.md\\""', status: "M" },
+            { path: '" lead.md"', status: "M" },
+          ],
+        })),
+      }),
+      readFile: readFileSpy,
+    };
+
+    const store = useComposerStore.getState();
+    try {
+      renderWithClient(<FilesPanel sessionId={WORKTREE_SESSION.id} />, client);
+      const card = await screen.findByTestId("changed-files-card");
+      const buttons = within(card).getAllByRole("button");
+      const quotedChanged = buttons.find(
+        (b) => b.getAttribute("data-changed-path") === '"report.md"',
+      );
+      const leadSpaceChanged = buttons.find(
+        (b) => b.getAttribute("data-changed-path") === " lead.md",
+      );
+      if (!quotedChanged || !leadSpaceChanged) {
+        throw new Error("expected single-decoded git status buttons");
+      }
+
+      fireEvent.click(quotedChanged);
+      await waitFor(() => {
+        expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, '"report.md"');
+      });
+
+      const attachBtn = await screen.findByRole("button", { name: '"report.md" 첨부' });
+      fireEvent.click(attachBtn);
+      await waitFor(() => {
+        expect(getDraft(useComposerStore.getState(), WORKTREE_SESSION.id).attachments).toHaveLength(
+          1,
+        );
+      });
+      expect(
+        getDraft(useComposerStore.getState(), WORKTREE_SESSION.id).attachments[0],
+      ).toMatchObject({
+        name: '"report.md"',
+        path: '"report.md"',
+      });
+
+      fireEvent.click(leadSpaceChanged);
+      await waitFor(() => {
+        expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, " lead.md");
+      });
+    } finally {
+      store.clear(WORKTREE_SESSION.id);
+    }
+  });
 });
