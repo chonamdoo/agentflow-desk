@@ -890,6 +890,7 @@ async fn b3_material_ref_guard_enforces_five_step_verification_across_all_five_r
     }
     assert_eq!(db_counts(&harness.open_db()), baseline);
 
+    let sess_a_messages_path = format!("/api/sessions/{sess_a}/messages");
     let routes_under_test: Vec<(&str, Value, Value, Value)> = vec![
         (
             "/api/sessions",
@@ -913,7 +914,7 @@ async fn b3_material_ref_guard_enforces_five_step_verification_across_all_five_r
             }),
         ),
         (
-            &format!("/api/sessions/{sess_a}/messages"),
+            sess_a_messages_path.as_str(),
             json!({ "content": "이 초안 문단을 다듬어줘" }),
             json!({ "content": "이 초안 문단을 다듬어줘", "projectId": "proj-b" }),
             json!({ "content": "이 원고로 코드 변경하고 PR 검토해줘" }),
@@ -1486,7 +1487,10 @@ async fn b2_bot_result_checklists_persist_without_approvals_and_enforce_guards()
 
     let approval_count_before: i64 = harness
         .open_db()
-        .with_conn(|conn| conn.query_row("SELECT COUNT(*) FROM bot_approvals", [], |r| r.get(0)))
+        .with_conn(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM bot_approvals", [], |r| r.get(0))
+                .map_err(af_desk_db::DbError::from)
+        })
         .expect("count approvals");
     assert_eq!(approval_count_before, 0);
 
@@ -1571,6 +1575,7 @@ async fn b2_bot_result_checklists_persist_without_approvals_and_enforce_guards()
                 [],
                 |r| r.get(0),
             )
+            .map_err(af_desk_db::DbError::from)
         })
         .expect("count archived checklist items");
     assert_eq!(archived_rows, 0);

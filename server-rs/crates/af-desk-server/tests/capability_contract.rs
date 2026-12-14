@@ -514,6 +514,7 @@ fn methods_for(verb: Verb) -> &'static [&'static str] {
         Verb::Get => &["GET", "HEAD"],
         Verb::Post => &["POST"],
         Verb::GetPost => &["GET", "HEAD", "POST"],
+        Verb::GetPatch => &["GET", "HEAD", "PATCH"],
         Verb::Any => &["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
     }
 }
