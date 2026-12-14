@@ -23,7 +23,7 @@
     "experiments/desk-gpui/crates/desk-gpui/src/features/workflows/af_workflow_modal.rs": { "P1": 34, "P2": 17, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/features/workflows/workflow_modal.rs": { "P1": 15, "P2": 0, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/features/workflows/workflow_progress.rs": { "P1": 1, "P2": 0, "P3": 0, "P4": 0 },
-    "experiments/desk-gpui/crates/desk-gpui/src/genui_view.rs": { "P1": 25, "P2": 2, "P3": 0, "P4": 32 },
+    "experiments/desk-gpui/crates/desk-gpui/src/genui_view.rs": { "P1": 25, "P2": 2, "P3": 0, "P4": 30 },
     "experiments/desk-gpui/crates/desk-gpui/src/global_search_modal.rs": { "P1": 19, "P2": 2, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/health_studio.rs": { "P1": 12, "P2": 0, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/icons.rs": { "P1": 2, "P2": 0, "P3": 0, "P4": 0 },

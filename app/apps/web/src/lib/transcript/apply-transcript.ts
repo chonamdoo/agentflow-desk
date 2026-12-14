@@ -1,5 +1,58 @@
-import type { TranscriptMessage } from "@codeden/contracts";
-import { byStart, hasEarlierTurns, type ThreadState, type TranscriptState } from "./reducer";
+import type { Item, TranscriptMessage } from "@codeden/contracts";
+import {
+  byStart,
+  hasEarlierTurns,
+  type ItemEntry,
+  isTerminalItemStatus,
+  isTerminalTurnStatus,
+  type ThreadState,
+  type TranscriptState,
+  type TurnState,
+} from "./reducer";
+
+function resolveTranscriptTurn(
+  existing: TurnState | undefined,
+  incoming: TranscriptMessage["turns"][number],
+  sameSeq: boolean,
+): TurnState {
+  if (existing && isTerminalTurnStatus(existing.status) && incoming.status === "running") {
+    return existing;
+  }
+  if (sameSeq && existing?.status === "interrupted" && incoming.status === "completed") {
+    return existing;
+  }
+  return {
+    id: incoming.id,
+    threadId: incoming.threadId,
+    status: incoming.status,
+    startedAt: incoming.startedAt,
+    rowId: incoming.rowId ?? existing?.rowId,
+    completedAt: incoming.completedAt,
+    error: incoming.error,
+    forkPoint: incoming.forkPoint ?? existing?.forkPoint ?? null,
+    kind: incoming.kind ?? null,
+  };
+}
+
+function resolveTranscriptItem(
+  ownerTurn: TurnState | undefined,
+  existing: ItemEntry | undefined,
+  incoming: Item,
+  sameSeq: boolean,
+): Item {
+  if (ownerTurn?.status === "interrupted") {
+    if (incoming.status === "in_progress") {
+      return { ...incoming, status: "cancelled" };
+    }
+    if (sameSeq && existing?.item.status === "cancelled" && incoming.status !== "cancelled") {
+      return existing.item;
+    }
+  }
+  if (existing && isTerminalItemStatus(existing.item.status) && incoming.status === "in_progress") {
+    return existing.item;
+  }
+  return incoming;
+}
 
 /**
  * Apply a `transcript` message from `watch_session`: the latest state of every thread, turn
@@ -10,6 +63,8 @@ export function applyTranscriptMessage(
   prev: TranscriptState,
   msg: TranscriptMessage,
 ): TranscriptState {
+  if (msg.seq < prev.seq) return prev;
+  const sameSeq = msg.seq === prev.seq;
   const state: TranscriptState = {
     ...prev,
     seq: Math.max(prev.seq, msg.seq),
@@ -61,18 +116,7 @@ export function applyTranscriptMessage(
       firstTurn !== undefined &&
       byStart(turn, firstTurn) <= 0;
     if (unloaded) continue;
-    state.turns[turn.id] = {
-      id: turn.id,
-      threadId: turn.threadId,
-      status: turn.status,
-      startedAt: turn.startedAt,
-      rowId: turn.rowId ?? prev.turns[turn.id]?.rowId,
-      completedAt: turn.completedAt,
-      error: turn.error,
-      // Where the conversation can be forked through this turn ("Fork from here", §9).
-      forkPoint: turn.forkPoint ?? null,
-      kind: turn.kind ?? null,
-    };
+    state.turns[turn.id] = resolveTranscriptTurn(prev.turns[turn.id], turn, sameSeq);
     const t = thread(turn.threadId);
     if (!t.turnIds.includes(turn.id)) {
       // Placed by start time, so the thread's last turn stays its latest one.
@@ -99,7 +143,7 @@ export function applyTranscriptMessage(
       continue;
     }
     state.items[r.item.id] = {
-      item: r.item,
+      item: resolveTranscriptItem(state.turns[r.turnId], existing, r.item, sameSeq),
       threadId: r.threadId,
       turnId: r.turnId,
       position: r.position,
@@ -146,17 +190,7 @@ export function applyTranscriptMessage(
     }
     for (const turn of msg.turns) {
       if (turn.threadId === root.id || !state.threads[turn.threadId]) continue;
-      state.turns[turn.id] = {
-        id: turn.id,
-        threadId: turn.threadId,
-        status: turn.status,
-        startedAt: turn.startedAt,
-        rowId: turn.rowId ?? prev.turns[turn.id]?.rowId,
-        completedAt: turn.completedAt,
-        error: turn.error,
-        forkPoint: turn.forkPoint ?? null,
-        kind: turn.kind ?? null,
-      };
+      state.turns[turn.id] = resolveTranscriptTurn(prev.turns[turn.id], turn, sameSeq);
       const t = thread(turn.threadId);
       if (!t.turnIds.includes(turn.id)) {
         const at = t.turnIds.findIndex((id) => {
@@ -172,7 +206,7 @@ export function applyTranscriptMessage(
       const existing = state.items[r.item.id];
       if (!existing && !state.threads[r.threadId]) continue;
       state.items[r.item.id] = {
-        item: r.item,
+        item: resolveTranscriptItem(state.turns[r.turnId], existing, r.item, sameSeq),
         threadId: r.threadId,
         turnId: r.turnId,
         position: r.position,
@@ -182,6 +216,14 @@ export function applyTranscriptMessage(
       const at = t.itemIds.findIndex((id) => (state.items[id]?.position ?? -1) > r.position);
       if (at === -1) t.itemIds.push(r.item.id);
       else t.itemIds.splice(at, 0, r.item.id);
+    }
+  }
+  for (const [id, entry] of Object.entries(state.items)) {
+    if (
+      state.turns[entry.turnId]?.status === "interrupted" &&
+      entry.item.status === "in_progress"
+    ) {
+      state.items[id] = { ...entry, item: { ...entry.item, status: "cancelled" } };
     }
   }
   if (msg.usage) state.usage = msg.usage;

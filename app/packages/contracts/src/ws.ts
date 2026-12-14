@@ -275,6 +275,25 @@ export const ExecutionDecision = z.object({
 export type ExecutionDecision = z.infer<typeof ExecutionDecision>;
 
 /** Everything the app shell needs on load. Transcripts are loaded per session. */
+export const SnapshotProviderCapabilities = z.looseObject({
+  reasoningEffort: z.boolean().optional(),
+  routingTools: z.boolean().optional(),
+  autoFallback: z.boolean().optional(),
+  afCodingDelegation: z.boolean().optional(),
+  af_coding_delegation: z.boolean().optional(),
+  readOnly: z.boolean().optional(),
+});
+export type SnapshotProviderCapabilities = z.infer<typeof SnapshotProviderCapabilities>;
+
+export const SnapshotProviderDescriptor = z.looseObject({
+  id: z.string().min(1),
+  displayName: z.string().optional(),
+  aliases: z.array(z.string()).optional(),
+  enabled: z.boolean().optional(),
+  capabilities: SnapshotProviderCapabilities.optional(),
+});
+export type SnapshotProviderDescriptor = z.infer<typeof SnapshotProviderDescriptor>;
+
 export const Snapshot = z.object({
   seq: z.int().nonnegative(),
   serverVersion: z.string(),
@@ -320,6 +339,7 @@ export const Snapshot = z.object({
     )
     .optional()
     .catch(undefined),
+  providers: z.array(SnapshotProviderDescriptor).optional(),
 });
 export type Snapshot = z.infer<typeof Snapshot>;
 

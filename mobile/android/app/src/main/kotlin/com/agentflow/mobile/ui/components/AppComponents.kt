@@ -3,11 +3,15 @@ package com.agentflow.mobile.ui.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
@@ -42,6 +46,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import com.agentflow.mobile.core.designsystem.components.BotCharacter
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotIdentity
@@ -49,8 +54,8 @@ import com.agentflow.mobile.core.model.BotIdentity
 @Composable
 fun ScreenList(
     modifier: Modifier = Modifier,
-    spacing: Dp = 12.dp,
-    bottomPadding: Dp = 48.dp,
+    spacing: Dp = AgentFlowSpacing.s3u,
+    bottomPadding: Dp = AgentFlowSpacing.s8u,
     applyImePadding: Boolean = true,
     state: LazyListState = rememberLazyListState(),
     content: LazyListScope.() -> Unit,
@@ -62,7 +67,12 @@ fun ScreenList(
             .fillMaxSize()
             .background(tokens.bg)
             .let { if (applyImePadding) it.imePadding() else it },
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = bottomPadding),
+        contentPadding = PaddingValues(
+            start = AgentFlowSpacing.s4u,
+            end = AgentFlowSpacing.s4u,
+            top = AgentFlowSpacing.s1u,
+            bottom = bottomPadding,
+        ),
         verticalArrangement = Arrangement.spacedBy(spacing),
         content = content,
     )
@@ -86,8 +96,8 @@ fun ChatScreenList(
     conversationKey: String?,
     hasMessages: Boolean,
     modifier: Modifier = Modifier,
-    spacing: Dp = 12.dp,
-    bottomPadding: Dp = 24.dp,
+    spacing: Dp = AgentFlowSpacing.s3u,
+    bottomPadding: Dp = AgentFlowSpacing.s6u,
     scrollToLatestSignal: Int = 0,
     content: LazyListScope.() -> Unit,
 ) {
@@ -95,8 +105,11 @@ fun ChatScreenList(
     val state = rememberLazyListState()
     val follow = remember(conversationKey) { ChatFollowState() }
     val scope = rememberCoroutineScope()
-    val showJumpToBottom by remember(state, follow) {
-        derivedStateOf { !follow.followLatest && state.canScrollForward }
+    val awayFromEnd by remember(state, follow) {
+        derivedStateOf {
+            !follow.followLatest && state.canScrollForward &&
+                state.layoutInfo.visibleItemsInfo.lastOrNull()?.key != "chat-end"
+        }
     }
     val gestures = remember(conversationKey, state) {
         object : NestedScrollConnection {
@@ -127,9 +140,13 @@ fun ChatScreenList(
             }
         }
     }
-    Box(modifier = modifier) {
+    val jumpSize = AgentFlowSpacing.s8u
+    val jumpBottomInset = AgentFlowSpacing.s3u
+    val jumpArea = AgentFlowSpacing.s1u + jumpSize + jumpBottomInset
+    BoxWithConstraints(modifier = modifier.fillMaxSize().background(tokens.bg).nestedScroll(gestures)) {
+        val showJumpToBottom = awayFromEnd && maxHeight >= jumpArea * 2
         ScreenList(
-            modifier = Modifier.fillMaxSize().nestedScroll(gestures),
+            modifier = Modifier.padding(bottom = if (showJumpToBottom) jumpArea else 0.dp),
             state = state,
             spacing = spacing,
             bottomPadding = bottomPadding,
@@ -139,11 +156,15 @@ fun ChatScreenList(
             item(key = "chat-end") { Spacer(Modifier.height(1.dp)) }
         }
         if (showJumpToBottom) {
+            Spacer(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(jumpArea)
+                    .scrollable(state, Orientation.Vertical, reverseDirection = true),
+            )
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 16.dp, bottom = 12.dp)
-                    .size(40.dp)
+                    .padding(end = AgentFlowSpacing.s4u, bottom = jumpBottomInset)
+                    .size(jumpSize)
                     .clip(CircleShape)
                     .background(tokens.s2, CircleShape)
                     .border(1.dp, tokens.line2, CircleShape)

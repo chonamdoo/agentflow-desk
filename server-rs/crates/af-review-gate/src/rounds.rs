@@ -11,11 +11,11 @@ use crate::submission::{
     FindingCloser, FindingOutcome, FindingRecord, FindingState, Lens, Severity, Verdict,
 };
 
-pub use af_protocol::MAX_REVIEW_ROUNDS;
-
-pub fn next_review_round(prior_rounds: usize) -> Option<u8> {
-    (prior_rounds < usize::from(MAX_REVIEW_ROUNDS)).then(|| prior_rounds as u8 + 1)
-}
+pub use af_protocol::review_policy::{
+    DEFAULT_REVIEW_ROUNDS, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, ReviewPolicyError,
+    default_review_max_rounds, is_review_round_cap_reached, is_review_round_exceeded,
+    next_review_round, next_review_round_within, validate_review_max_rounds,
+};
 pub const MAX_REJECTIONS_PER_ROUND: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +93,8 @@ pub struct RoundState {
     pub accepted_head_sha: Option<String>,
     pub round: u8,
     pub opened_rounds: u8,
+    #[serde(default = "default_review_max_rounds")]
+    pub max_rounds: u8,
     pub rejections_in_round: u8,
     #[serde(default)]
     pub reviewed_heads: Vec<String>,
@@ -122,6 +124,7 @@ impl Default for RoundState {
             accepted_head_sha: None,
             round: 0,
             opened_rounds: 0,
+            max_rounds: DEFAULT_REVIEW_ROUNDS,
             rejections_in_round: 0,
             reviewed_heads: Vec::new(),
             known_pr_paths: BTreeSet::new(),
@@ -138,6 +141,14 @@ impl Default for RoundState {
 }
 
 impl RoundState {
+    pub fn with_max_rounds(max_rounds: u8) -> Result<Self, ReviewPolicyError> {
+        let validated = validate_review_max_rounds(max_rounds)?;
+        Ok(Self {
+            max_rounds: validated,
+            ..Self::default()
+        })
+    }
+
     pub fn is_line_in_prior_hunks(&self, path: &str, line: u32) -> bool {
         let norm = normalize_posix_path(path);
         self.known_pr_hunks
@@ -154,7 +165,10 @@ impl RoundState {
 
     pub fn check_invariants(&self) -> Vec<&'static str> {
         let mut violations = Vec::new();
-        if self.opened_rounds > MAX_REVIEW_ROUNDS {
+        if validate_review_max_rounds(self.max_rounds).is_err() {
+            violations.push("I1: configured review max_rounds is outside 1..=3");
+        }
+        if is_review_round_exceeded(self.opened_rounds, self.max_rounds) {
             violations.push("I1: opened review rounds exceeded MAX_REVIEW_ROUNDS");
         }
         if self.stage == RoundStage::Accepted && self.accepted_head_sha != self.current_head_sha {
@@ -166,7 +180,8 @@ impl RoundState {
         if self.rejections_in_round > MAX_REJECTIONS_PER_ROUND {
             violations.push("I3: rejections_in_round exceeded MAX_REJECTIONS_PER_ROUND");
         }
-        if (self.round >= MAX_REVIEW_ROUNDS && self.stage == RoundStage::Revising)
+        if (is_review_round_cap_reached(self.round, self.max_rounds)
+            && self.stage == RoundStage::Revising)
             || (self.cap_reached_needs_human
                 && !matches!(
                     self.stage,
@@ -234,7 +249,16 @@ impl fmt::Display for RoundFoldError {
 impl std::error::Error for RoundFoldError {}
 
 pub fn fold_rounds(events: &[GateEvent]) -> Result<RoundState, RoundFoldError> {
-    let mut state = RoundState::default();
+    fold_rounds_with_max_rounds(events, DEFAULT_REVIEW_ROUNDS)
+}
+
+pub fn fold_rounds_with_max_rounds(
+    events: &[GateEvent],
+    max_rounds: u8,
+) -> Result<RoundState, RoundFoldError> {
+    let mut state = RoundState::with_max_rounds(max_rounds).map_err(|_| {
+        RoundFoldError::InvariantViolation("I1: configured review max_rounds is outside 1..=3")
+    })?;
     for event in events {
         state = apply_round_event(&state, event)?;
     }
@@ -245,6 +269,11 @@ pub fn apply_round_event(
     state: &RoundState,
     event: &GateEvent,
 ) -> Result<RoundState, RoundFoldError> {
+    if validate_review_max_rounds(state.max_rounds).is_err() {
+        return Err(RoundFoldError::InvariantViolation(
+            "I1: configured review max_rounds is outside 1..=3",
+        ));
+    }
     if matches!(state.stage, RoundStage::Merged | RoundStage::Closed) {
         return Err(RoundFoldError::AlreadyTerminal(state.stage));
     }
@@ -298,7 +327,12 @@ pub fn apply_round_event(
                 });
             }
 
-            if next_review_round(usize::from(state.opened_rounds.max(state.round))).is_none() {
+            if next_review_round_within(
+                usize::from(state.opened_rounds.max(state.round)),
+                state.max_rounds,
+            )
+            .is_none()
+            {
                 next.stage = RoundStage::NeedsHuman;
                 next.manifest_head_sha = None;
                 next.accepted_head_sha = None;
@@ -381,7 +415,7 @@ pub fn apply_round_event(
                         next.manifest_head_sha = None;
                         next.last_coverage_terminal = Some(CoverageTerminal::Failed);
                         next.terminal = Some(RoundTerminal::NeedsHuman);
-                        if state.round >= MAX_REVIEW_ROUNDS {
+                        if is_review_round_cap_reached(state.round, state.max_rounds) {
                             next.cap_reached_needs_human = true;
                         }
                     }
@@ -391,7 +425,7 @@ pub fn apply_round_event(
                     next.rejections_in_round = 0;
                     next.manifest_head_sha = None;
                     next.terminal = Some(RoundTerminal::NeedsHuman);
-                    if state.round >= MAX_REVIEW_ROUNDS {
+                    if is_review_round_cap_reached(state.round, state.max_rounds) {
                         next.cap_reached_needs_human = true;
                     }
                 }
@@ -455,7 +489,7 @@ pub fn apply_round_event(
                         Verdict::RequestChanges => {
                             next.manifest_head_sha = None;
                             next.rejections_in_round = 0;
-                            if state.round >= MAX_REVIEW_ROUNDS {
+                            if is_review_round_cap_reached(state.round, state.max_rounds) {
                                 next.stage = RoundStage::NeedsHuman;
                                 next.cap_reached_needs_human = true;
                                 next.terminal = Some(RoundTerminal::NeedsHuman);

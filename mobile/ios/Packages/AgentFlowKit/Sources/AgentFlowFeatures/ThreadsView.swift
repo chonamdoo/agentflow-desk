@@ -17,7 +17,38 @@ public struct ThreadsView: View {
     private let onDeleteBot: ((String) -> Void)?
     private let onPair: () -> Void
     @State private var createRoomPresented = false
+    @State private var botDetailPickerPresented = false
     @State private var pendingDeleteBot: BotSummary?
+    @State private var searchQuery = ""
+    @FocusState private var searchFocused: Bool
+
+    package static func filterBots(_ bots: [BotSummary], query: String) -> [BotSummary] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return bots }
+        return bots.filter {
+            $0.displayName.localizedCaseInsensitiveContains(trimmed)
+                || $0.role.localizedCaseInsensitiveContains(trimmed)
+        }
+    }
+
+    package static func filterRooms(_ rooms: [RoomSummary], query: String) -> [RoomSummary] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return rooms }
+        return rooms.filter {
+            $0.name.localizedCaseInsensitiveContains(trimmed)
+                || $0.metaLine.localizedCaseInsensitiveContains(trimmed)
+        }
+    }
+
+    package static func directBotDetailTarget(bots: [BotSummary], selectedBotId: String?) -> BotSummary? {
+        if let selectedBotId, let selected = bots.first(where: { $0.id == selectedBotId }) {
+            return selected
+        }
+        if bots.count == 1 {
+            return bots.first
+        }
+        return nil
+    }
 
     public init(
         bots: BotsStore,
@@ -46,210 +77,366 @@ public struct ThreadsView: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = bots.state
-        ScrollView {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                if connection.state.activeProfile == nil {
-                    EmptyStateCard(
-                        title: "연결된 Desk가 없습니다",
-                        detail: "기기를 연결하면 봇 대화와 그룹 대화가 여기에 표시됩니다.",
-                        actionTitle: "기기 연결",
-                        action: onPair
-                    )
-                } else {
-                    if let onOpenSchedules {
-                        Button(action: onOpenSchedules) {
-                            NavRowLabel(
-                                title: "예약 스케줄",
-                                subtitle: "전체 봇 스케줄 확인, 자연어 등록, 딥 드릴 및 지금 실행"
-                            )
-                            .agentFlowCard()
-                        }
-                        .buttonStyle(TactileCardButtonStyle())
-                        .accessibilityIdentifier("bots-open-schedules")
-                    }
-                    if let onOpenCatalog {
-                        Button(action: onOpenCatalog) {
-                            NavRowLabel(
-                                title: UserFacingCopy.botCatalogTitle,
-                                subtitle: "템플릿 구성을 읽기 전용으로 둘러보기"
-                            )
-                            .agentFlowCard()
-                        }
-                        .buttonStyle(TactileCardButtonStyle())
-                        .accessibilityIdentifier("bots-open-catalog")
-                    }
+        let canCreateRoom = connection.state.activeProfile != nil && MobileBotActionGate.canMutateRoom(
+            scope: connection.state.activeProfile?.scope,
+            estopActive: estopActive
+        )
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visibleBots = Self.filterBots(state.bots, query: trimmedQuery)
+        let visibleRooms = Self.filterRooms(state.rooms, query: trimmedQuery)
+        VStack(spacing: 0) {
+            AgentFlowMobileHeader(
+                title: "내 봇",
+                leading: {
                     if let onOpenHealthStudio {
-                        Button(action: onOpenHealthStudio) {
-                            NavRowLabel(
-                                title: "봇·스킬 운영 점검",
-                                subtitle: "실행 상태, 문제 재현, 스킬 자동 개선"
-                            )
-                            .agentFlowCard()
+                        AgentFlowCircleIconButton(systemName: "slider.horizontal.3", accessibilityLabel: "봇·스킬 운영 점검", action: onOpenHealthStudio)
+                    } else {
+                        Color.clear.frame(width: 44, height: 44)
+                    }
+                },
+                trailing: {
+                    if canCreateRoom {
+                        AgentFlowCircleIconButton(systemName: "plus", accessibilityLabel: UserFacingCopy.createRoomTitle) {
+                            bots.send(.clearRoomCreationNotice)
+                            createRoomPresented = true
                         }
-                        .buttonStyle(TactileCardButtonStyle())
-                        .accessibilityIdentifier("bots-open-health-studio")
-                    }
-                    if let error = state.errorMessage {
-                        RefusalNoticeBanner(title: "봇 목록을 불러오지 못했습니다", detail: error)
+                    } else {
+                        Color.clear.frame(width: 44, height: 44)
                     }
                 }
-                if let detail = state.detailError {
-                    RefusalNoticeBanner(title: "일부를 불러오지 못했습니다", detail: detail)
-                }
-                if connection.state.activeProfile != nil,
-                   (!state.resumableSessions.isEmpty || state.resumableNotice != nil || state.resumableError != nil) {
-                    ResumableSessionsBanner(
-                        sessions: state.resumableSessions,
-                        busySessionIds: state.resumableBusySessionIds,
-                        notice: state.resumableNotice,
-                        error: state.resumableError,
-                        canResume: MobileBotActionGate.canResumeRecovery(
-                            scope: connection.state.activeProfile?.scope,
-                            estopActive: false,
-                            hostMode: nil
-                        ),
-                        onResume: { sessionId in
-                            bots.send(.resumeSessionRecovery(sessionId: sessionId))
-                        },
-                        onDismissNotice: {
-                            bots.send(.dismissResumableNotice)
-                        }
-                    )
-                }
-                if connection.state.activeProfile != nil, state.errorMessage == nil, state.bots.isEmpty && !state.isLoading {
-                    EmptyStateCard(title: "봇이 없습니다", detail: "Desk에 등록된 봇이 생기면 여기에 표시됩니다.")
-                }
-
-                if connection.state.activeProfile != nil, (!state.bots.isEmpty || !state.rooms.isEmpty) {
-                    HStack {
-                        KindTag("봇 \(state.bots.count) · 그룹 \(state.rooms.count)")
-                        Spacer(minLength: 0)
-                    }
-                }
-
-                ForEach(state.bots) { bot in
-                    let canDelete = MobileBotActionGate.canDeleteBot(
-                        scope: connection.state.activeProfile?.scope,
-                        estopActive: estopActive
-                    ) && onDeleteBot != nil
-                    Button {
-                        onOpenBot(bot)
-                    } label: {
-                        HStack(spacing: AgentFlowSpace.u3) {
-                            RemoteAvatarView(url: bot.avatarURL, seed: bot.slug, state: bot.state, size: 36, groundColor: palette.s1)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(bot.displayName)
-                                    .font(AgentFlowFont.ui.weight(.semibold))
-                                    .foregroundStyle(palette.fg)
-                                Text("\(UserFacingCopy.botRoleLabelKo(bot.role)) · \(bot.approvalMode.labelKo)")
-                                    .font(AgentFlowFont.xxs)
-                                    .foregroundStyle(palette.fg3)
-                            }
-                            Spacer(minLength: 0)
-                            VStack(alignment: .trailing, spacing: 4) {
-                                CardStateBadge(state: bot.cardState)
-                                if bot.pendingApprovals > 0 {
-                                    Text("확인 \(bot.pendingApprovals)")
-                                        .font(AgentFlowFont.xxxs)
-                                        .foregroundStyle(palette.badgeTextColor(for: .needs, isDark: colorScheme == .dark))
-                                }
-                            }
-                        }
-                        .padding(AgentFlowSpace.u3)
-                        .frame(minHeight: 56)
-                        .agentFlowCard()
-                    }
-                    .buttonStyle(TactileCardButtonStyle())
-                    .contextMenu {
-                        if canDelete {
-                            Button(role: .destructive) {
-                                pendingDeleteBot = bot
-                            } label: {
-                                Label(UserFacingCopy.deleteBotLabel, systemImage: "trash")
-                            }
-                        }
-                    }
-                }
-
-                if connection.state.activeProfile != nil {
-                    let canCreateRoom = MobileBotActionGate.canMutateRoom(
-                        scope: connection.state.activeProfile?.scope,
-                        estopActive: estopActive
-                    )
-                    HStack {
-                        SectionHeading(text: "그룹 대화")
-                        Spacer(minLength: 0)
-                        if canCreateRoom {
-                            Button {
-                                bots.send(.clearRoomCreationNotice)
-                                createRoomPresented = true
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 11, weight: .semibold))
-                                    Text(UserFacingCopy.createRoomTitle)
-                                        .font(AgentFlowFont.xxs.weight(.semibold))
-                                }
-                                .foregroundStyle(palette.fg)
-                                .padding(.horizontal, 10)
-                                .frame(minHeight: 32)
-                                .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s2))
-                                .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
-                            }
-                            .buttonStyle(TactilePillButtonStyle())
-                            .padding(.top, AgentFlowSpace.u3)
-                            .accessibilityIdentifier("threads-create-room-button")
-                        }
-                    }
-
-                    if state.rooms.isEmpty {
+            )
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    if connection.state.activeProfile == nil {
                         EmptyStateCard(
-                            title: "그룹 대화가 없습니다",
-                            detail: "봇 2명 이상을 묶어 함께 논의하는 그룹 대화를 만들 수 있습니다."
+                            title: "연결된 Desk가 없습니다",
+                            detail: "기기를 연결하면 봇 대화와 그룹 대화가 여기에 표시됩니다.",
+                            actionTitle: "기기 연결",
+                            action: onPair
                         )
                     } else {
-                        ForEach(state.rooms) { room in
-                            Button {
-                                onOpenRoom?(room)
-                            } label: {
-                                HStack(spacing: AgentFlowSpace.u3) {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(room.name)
-                                            .font(AgentFlowFont.ui.weight(.semibold))
-                                            .foregroundStyle(palette.fg)
-                                        Text(room.metaLine)
-                                            .font(AgentFlowFont.xxs)
-                                            .foregroundStyle(palette.fg3)
-                                    }
-                                    Spacer(minLength: 0)
-                                    StatusPill(
-                                        text: UserFacingCopy.roomStateLabelKo(room.state),
-                                        tone: room.statusTone
-                                    )
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 12, weight: .semibold))
+                        HStack(spacing: AgentFlowSpace.u3) {
+                            Image(systemName: "list.bullet")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(palette.fg3)
+                            TextField("봇 또는 그룹 이름", text: $searchQuery)
+                                .font(AgentFlowFont.body)
+                                .foregroundStyle(palette.fg)
+                                .focused($searchFocused)
+                                .frame(minHeight: 44)
+                            if !searchQuery.isEmpty {
+                                Button {
+                                    searchQuery = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
                                         .foregroundStyle(palette.fg4)
+                                        .frame(minWidth: 44, minHeight: 44)
+                                        .contentShape(Rectangle())
                                 }
-                                .padding(13)
-                                .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                                .agentFlowCard()
+                                .buttonStyle(.plain)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                                .accessibilityLabel("검색어 지우기")
                             }
-                            .buttonStyle(TactileCardButtonStyle())
-                            .accessibilityIdentifier("threads-room-row-\(room.id)")
                         }
+                        .padding(.leading, AgentFlowSpace.u4)
+                        .padding(.trailing, searchQuery.isEmpty ? AgentFlowSpace.u4 : AgentFlowSpace.u1)
+                        .frame(minHeight: 47)
+                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s1))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                        .contentShape(Rectangle())
+                        .onTapGesture { searchFocused = true }
+
+                        HStack(spacing: AgentFlowSpace.u3) {
+                            if !state.bots.isEmpty {
+                                Button {
+                                    if let target = Self.directBotDetailTarget(bots: state.bots, selectedBotId: state.selectedBotId) {
+                                        onOpenBot(target)
+                                    } else {
+                                        botDetailPickerPresented = true
+                                    }
+                                } label: {
+                                    Text("봇 상세 · 설정")
+                                        .font(AgentFlowFont.ui.weight(.medium))
+                                        .foregroundStyle(palette.accent)
+                                        .frame(minHeight: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                                .accessibilityIdentifier("threads-bot-detail-button")
+                            }
+                            Spacer(minLength: 0)
+                            if canCreateRoom {
+                                Button {
+                                    bots.send(.clearRoomCreationNotice)
+                                    createRoomPresented = true
+                                } label: {
+                                    HStack(spacing: AgentFlowSpace.u1) {
+                                        Image(systemName: "plus")
+                                            .font(.system(size: 12, weight: .semibold))
+                                        Text(UserFacingCopy.createRoomTitle)
+                                            .font(AgentFlowFont.ui.weight(.medium))
+                                    }
+                                    .foregroundStyle(palette.accent)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                                .accessibilityIdentifier("threads-create-room-button")
+                            }
+                        }
+
+                        if let error = state.errorMessage {
+                            RefusalNoticeBanner(title: "봇 목록을 불러오지 못했습니다", detail: error)
+                        }
+                    }
+                    if let detail = state.detailError {
+                        RefusalNoticeBanner(title: "일부를 불러오지 못했습니다", detail: detail)
+                    }
+                    if connection.state.activeProfile != nil,
+                       (!state.resumableSessions.isEmpty || state.resumableNotice != nil || state.resumableError != nil) {
+                        ResumableSessionsBanner(
+                            sessions: state.resumableSessions,
+                            busySessionIds: state.resumableBusySessionIds,
+                            notice: state.resumableNotice,
+                            error: state.resumableError,
+                            canResume: MobileBotActionGate.canResumeRecovery(
+                                scope: connection.state.activeProfile?.scope,
+                                estopActive: estopActive,
+                                hostMode: nil
+                            ),
+                            onResume: { sessionId in
+                                bots.send(.resumeSessionRecovery(sessionId: sessionId))
+                            },
+                            onDismissNotice: {
+                                bots.send(.dismissResumableNotice)
+                            }
+                        )
+                    }
+                    if connection.state.activeProfile != nil, state.errorMessage == nil, state.bots.isEmpty && !state.isLoading {
+                        EmptyStateCard(title: "봇이 없습니다", detail: "Desk에 등록된 봇이 생기면 여기에 표시됩니다.")
+                    } else if connection.state.activeProfile != nil, !trimmedQuery.isEmpty, visibleBots.isEmpty && visibleRooms.isEmpty {
+                        EmptyStateCard(title: "일치하는 봇이 없습니다", detail: "다른 봇이나 그룹 이름으로 검색해 보세요.")
+                    }
+
+                    if !visibleBots.isEmpty {
+                        SectionHeading(text: "개인 봇")
+                        AgentFlowGroupedBox {
+                            ForEach(Array(visibleBots.enumerated()), id: \.element.id) { index, bot in
+                                if index > 0 {
+                                    AgentFlowGroupedRowDivider()
+                                }
+                                let canDelete = MobileBotActionGate.canDeleteBot(
+                                    scope: connection.state.activeProfile?.scope,
+                                    estopActive: estopActive
+                                ) && onDeleteBot != nil
+                                Button {
+                                    onOpenBot(bot)
+                                } label: {
+                                    HStack(spacing: AgentFlowSpace.u3) {
+                                        RemoteAvatarView(url: bot.avatarURL, seed: bot.slug, state: bot.state, size: 36, groundColor: palette.s1)
+                                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                            Text(bot.displayName)
+                                                .font(AgentFlowFont.ui.weight(.semibold))
+                                                .foregroundStyle(palette.fg)
+                                            Text("\(UserFacingCopy.botRoleLabelKo(bot.role)) · \(bot.approvalMode.labelKo)")
+                                                .font(AgentFlowFont.xxs)
+                                                .foregroundStyle(palette.fg3)
+                                        }
+                                        Spacer(minLength: 0)
+                                        if bot.pendingApprovals > 0 {
+                                            Text("확인 \(bot.pendingApprovals)")
+                                                .font(AgentFlowFont.xxxs)
+                                                .foregroundStyle(palette.badgeTextColor(for: .needs, isDark: colorScheme == .dark))
+                                        } else if bot.cardState != .idle {
+                                            CardStateBadge(state: bot.cardState)
+                                        }
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(palette.fg4)
+                                    }
+                                    .padding(.horizontal, AgentFlowSpace.u3)
+                                    .padding(.vertical, AgentFlowSpace.u3)
+                                    .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(TactileCardButtonStyle())
+                                .contextMenu {
+                                    if canDelete {
+                                        Button(role: .destructive) {
+                                            pendingDeleteBot = bot
+                                        } label: {
+                                            Label(UserFacingCopy.deleteBotLabel, systemImage: "trash")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if connection.state.activeProfile != nil {
+                        SectionHeading(text: "그룹 대화")
+                        if visibleRooms.isEmpty {
+                            EmptyStateCard(
+                                title: trimmedQuery.isEmpty ? "그룹 대화가 없습니다" : "일치하는 그룹 대화가 없습니다",
+                                detail: "봇 2명 이상을 묶어 함께 논의하는 그룹 대화를 만들 수 있습니다."
+                            )
+                        } else {
+                            AgentFlowGroupedBox {
+                                ForEach(Array(visibleRooms.enumerated()), id: \.element.id) { index, room in
+                                    if index > 0 {
+                                        AgentFlowGroupedRowDivider()
+                                    }
+                                    Button {
+                                        onOpenRoom?(room)
+                                    } label: {
+                                        HStack(spacing: AgentFlowSpace.u3) {
+                                            Image(systemName: "bubble.left.and.bubble.right")
+                                                .font(.system(size: 15, weight: .medium))
+                                                .foregroundStyle(palette.running)
+                                                .frame(width: 34, height: 34)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+                                                        .fill(palette.running.opacity(0.14))
+                                                )
+                                            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                                Text(room.name)
+                                                    .font(AgentFlowFont.ui.weight(.semibold))
+                                                    .foregroundStyle(palette.fg)
+                                                Text(room.metaLine)
+                                                    .font(AgentFlowFont.xxs)
+                                                    .foregroundStyle(palette.fg3)
+                                            }
+                                            Spacer(minLength: 0)
+                                            Image(systemName: "chevron.right")
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundStyle(palette.fg4)
+                                        }
+                                        .padding(.horizontal, AgentFlowSpace.u3)
+                                        .padding(.vertical, AgentFlowSpace.u3)
+                                        .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(TactileCardButtonStyle())
+                                    .accessibilityIdentifier("threads-room-row-\(room.id)")
+                                }
+                            }
+                        }
+
+                        if onOpenSchedules != nil || onOpenCatalog != nil || onOpenHealthStudio != nil {
+                            SectionHeading(text: "운영 도구")
+                            AgentFlowGroupedBox {
+                                if let onOpenSchedules {
+                                    Button(action: onOpenSchedules) {
+                                        NavRowLabel(
+                                            title: "예약 스케줄",
+                                            subtitle: "전체 봇 스케줄 확인, 자연어 등록, 딥 드릴 및 지금 실행"
+                                        )
+                                    }
+                                    .buttonStyle(TactileCardButtonStyle())
+                                    .accessibilityIdentifier("bots-open-schedules")
+                                }
+                                if let onOpenCatalog {
+                                    if onOpenSchedules != nil {
+                                        AgentFlowGroupedRowDivider(leadingInset: AgentFlowSpace.u4)
+                                    }
+                                    Button(action: onOpenCatalog) {
+                                        NavRowLabel(
+                                            title: UserFacingCopy.botCatalogTitle,
+                                            subtitle: "템플릿 구성을 읽기 전용으로 둘러보기"
+                                        )
+                                    }
+                                    .buttonStyle(TactileCardButtonStyle())
+                                    .accessibilityIdentifier("bots-open-catalog")
+                                }
+                                if let onOpenHealthStudio {
+                                    if onOpenSchedules != nil || onOpenCatalog != nil {
+                                        AgentFlowGroupedRowDivider(leadingInset: AgentFlowSpace.u4)
+                                    }
+                                    Button(action: onOpenHealthStudio) {
+                                        NavRowLabel(
+                                            title: "봇·스킬 운영 점검",
+                                            subtitle: "실행 상태, 문제 재현, 스킬 자동 개선"
+                                        )
+                                    }
+                                    .buttonStyle(TactileCardButtonStyle())
+                                    .accessibilityIdentifier("bots-open-health-studio")
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, AgentFlowLayout.screenHorizontalPadding)
+                .padding(.top, AgentFlowSpace.u1)
+                .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
+            }
+            .refreshable {
+                bots.send(.load)
+                bots.send(.loadResumableSessions)
+            }
+        }
+        .screenBackground(palette)
+        #if os(iOS)
+        .toolbar(.hidden, for: .navigationBar)
+        #endif
+        .sheet(isPresented: $botDetailPickerPresented) {
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                        SectionHeading(text: "상세 · 설정을 열 봇 선택")
+                        AgentFlowGroupedBox {
+                            ForEach(Array(state.bots.enumerated()), id: \.element.id) { index, bot in
+                                if index > 0 {
+                                    AgentFlowGroupedRowDivider()
+                                }
+                                Button {
+                                    botDetailPickerPresented = false
+                                    onOpenBot(bot)
+                                } label: {
+                                    HStack(spacing: AgentFlowSpace.u3) {
+                                        RemoteAvatarView(url: bot.avatarURL, seed: bot.slug, state: bot.state, size: 36, groundColor: palette.s1)
+                                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                            Text(bot.displayName)
+                                                .font(AgentFlowFont.ui.weight(.semibold))
+                                                .foregroundStyle(palette.fg)
+                                            Text("\(UserFacingCopy.botRoleLabelKo(bot.role)) · \(bot.approvalMode.labelKo)")
+                                                .font(AgentFlowFont.xxs)
+                                                .foregroundStyle(palette.fg3)
+                                        }
+                                        Spacer(minLength: 0)
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(palette.fg4)
+                                    }
+                                    .padding(.horizontal, AgentFlowSpace.u3)
+                                    .padding(.vertical, AgentFlowSpace.u3)
+                                    .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(TactileCardButtonStyle())
+                                .accessibilityIdentifier("threads-bot-detail-choice-\(bot.id)")
+                            }
+                        }
+                    }
+                    .padding(.horizontal, AgentFlowLayout.screenHorizontalPadding)
+                    .padding(.vertical, AgentFlowSpace.u3)
+                }
+                .screenBackground(palette)
+                .navigationTitle("봇 상세 · 설정")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("닫기") { botDetailPickerPresented = false }
                     }
                 }
             }
-            .padding(.horizontal, AgentFlowSpace.u4)
-            .padding(.top, AgentFlowSpace.u2)
-            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
-        .refreshable {
-            bots.send(.load)
-            bots.send(.loadResumableSessions)
-        }
-        .screenBackground(palette)
-        .navigationTitle(UserFacingCopy.botsTitle)
         .sheet(isPresented: $createRoomPresented) {
             CreateRoomSheetView(
                 bots: state.bots,
@@ -413,12 +600,15 @@ public struct BotLiveRunView: View {
     private let sentCount: Int
     private let initialDraft: String?
     private let onConsumeInitialDraft: (() -> Void)?
+    private let storedDraft: ComposerDraftSnapshot
+    private let onUpdateDraft: ((ComposerDraftSnapshot) -> Void)?
     private let onSendPrompt: (String, ComposerModel?, [ChatAttachmentDraft], Bool?) -> Void
     private let onSubmitForm: (String, [String: String]) -> Void
     private let onOpenApproval: (String) -> Void
     private let onOpenApprovals: () -> Void
     @State private var viewModel = BotLiveStreamViewModel()
     @State private var draft = ""
+    @State private var syncedDraftBotId: String
     @State private var deepDrill: Bool
     @State private var attachments: [ChatAttachmentDraft] = []
     @State private var attachmentError: String?
@@ -444,6 +634,8 @@ public struct BotLiveRunView: View {
         sentCount: Int = 0,
         initialDraft: String? = nil,
         onConsumeInitialDraft: (() -> Void)? = nil,
+        storedDraft: ComposerDraftSnapshot = .empty,
+        onUpdateDraft: ((ComposerDraftSnapshot) -> Void)? = nil,
         botSummary: BotSummary? = nil,
         activeConversationId: String? = nil,
         chatMessages: [BotChatMessage] = [],
@@ -591,7 +783,11 @@ public struct BotLiveRunView: View {
         self.sentCount = sentCount
         self.initialDraft = initialDraft
         self.onConsumeInitialDraft = onConsumeInitialDraft
-        self._draft = State(initialValue: Self.resolvedInitialDraft(initialDraft))
+        self.storedDraft = storedDraft
+        self.onUpdateDraft = onUpdateDraft
+        self._syncedDraftBotId = State(initialValue: botId)
+        self._draft = State(initialValue: storedDraft.text.isEmpty ? Self.resolvedInitialDraft(initialDraft) : storedDraft.text)
+        self._attachments = State(initialValue: storedDraft.attachments)
         self.onSendPrompt = onSendPrompt
         self.onSubmitForm = onSubmitForm
         self.onOpenApproval = onOpenApproval
@@ -600,6 +796,55 @@ public struct BotLiveRunView: View {
 
     nonisolated static func resolvedInitialDraft(_ raw: String?) -> String {
         raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    nonisolated static func reconciledDraftAfterSend(
+        currentDraft: String,
+        currentAttachments: [ChatAttachmentDraft],
+        storedDraft: ComposerDraftSnapshot,
+        usesStoredDraft: Bool,
+        lastSubmittedPrompt: String?,
+        lastSubmittedAttachments: [ChatAttachmentDraft]
+    ) -> ComposerDraftSnapshot {
+        if usesStoredDraft {
+            return storedDraft
+        }
+        let nextText = currentDraft.trimmingCharacters(in: .whitespacesAndNewlines) == lastSubmittedPrompt
+            ? ""
+            : currentDraft
+        let sentIds = Set(lastSubmittedAttachments.map(\.id))
+        let nextAttachments = currentAttachments.filter { !sentIds.contains($0.id) }
+        return ComposerDraftSnapshot(text: nextText, attachments: nextAttachments)
+    }
+
+    private func unpersistedStreamMessages(in sessionState: AgUiSessionState) -> [AgUiTranscriptMessage] {
+        let persistedIds = Set(chatMessages.map(\.messageId))
+        let lastPersistedText = chatMessages
+            .last(where: { $0.role == .assistant })?
+            .content
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return sessionState.messages.filter { msg in
+            guard !msg.text.isEmpty else { return false }
+            if persistedIds.contains(msg.id) { return false }
+            let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty || trimmed != lastPersistedText
+        }
+    }
+
+    private func handleSentCountChanged() {
+        let reconciled = Self.reconciledDraftAfterSend(
+            currentDraft: draft,
+            currentAttachments: attachments,
+            storedDraft: storedDraft,
+            usesStoredDraft: onUpdateDraft != nil,
+            lastSubmittedPrompt: lastSubmittedPrompt,
+            lastSubmittedAttachments: lastSubmittedAttachments
+        )
+        draft = reconciled.text
+        attachments = reconciled.attachments
+        lastSubmittedPrompt = nil
+        lastSubmittedAttachments = []
+        attachmentError = nil
     }
 
     nonisolated static func applyStagedInitialDraft(
@@ -614,6 +859,14 @@ public struct BotLiveRunView: View {
             return staged
         }
         return currentDraft
+    }
+
+    public nonisolated static func shouldAnchorToBottom(
+        persistedCount: Int,
+        streamCount: Int,
+        isRunning: Bool
+    ) -> Bool {
+        persistedCount > 0 || streamCount > 0 || isRunning
     }
 
     public var body: some View {
@@ -916,18 +1169,7 @@ public struct BotLiveRunView: View {
                     botChatMessageCard(message, sessionState: state, palette: palette)
                 }
 
-                let persistedIds = Set(chatMessages.map(\.messageId))
-                let lastPersistedText = chatMessages
-                    .last(where: { $0.role == .assistant })?
-                    .content
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let unpersistedStreamMessages = state.messages.filter { msg in
-                    guard !msg.text.isEmpty else { return false }
-                    if persistedIds.contains(msg.id) { return false }
-                    let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return trimmed.isEmpty || trimmed != lastPersistedText
-                }
-                ForEach(unpersistedStreamMessages) { message in
+                ForEach(unpersistedStreamMessages(in: state)) { message in
                     BotProseCard(agentName: botName, text: message.text)
                 }
             }
@@ -935,7 +1177,15 @@ public struct BotLiveRunView: View {
             .padding(.top, AgentFlowSpace.u4)
             .padding(.bottom, AgentFlowSpace.u3)
             #if os(iOS)
-            .background(ChatBottomAnchor())
+            .background(
+                ChatBottomAnchor(
+                    isEnabled: Self.shouldAnchorToBottom(
+                        persistedCount: chatMessages.count,
+                        streamCount: state.messages.count,
+                        isRunning: state.isRunning
+                    )
+                )
+            )
             #endif
         }
         .refreshable {
@@ -1003,12 +1253,25 @@ public struct BotLiveRunView: View {
                 )
             }
         }
+        .onChange(of: botId) { _, nextBotId in
+            syncedDraftBotId = nextBotId
+            draft = storedDraft.text.isEmpty ? Self.resolvedInitialDraft(initialDraft) : storedDraft.text
+            attachments = storedDraft.attachments
+        }
+        .onChange(of: draft) { _, updated in
+            guard syncedDraftBotId == botId else { return }
+            let nextSnapshot = ComposerDraftSnapshot(text: updated, attachments: attachments)
+            guard nextSnapshot != storedDraft else { return }
+            onUpdateDraft?(nextSnapshot)
+        }
+        .onChange(of: attachments) { _, updated in
+            guard syncedDraftBotId == botId else { return }
+            let nextSnapshot = ComposerDraftSnapshot(text: draft, attachments: updated)
+            guard nextSnapshot != storedDraft else { return }
+            onUpdateDraft?(nextSnapshot)
+        }
         .onChange(of: sentCount) { _, _ in
-            if draft.trimmingCharacters(in: .whitespacesAndNewlines) == lastSubmittedPrompt { draft = "" }
-            let sentIds = Set(lastSubmittedAttachments.map(\.id))
-            attachments.removeAll { sentIds.contains($0.id) }
-            lastSubmittedAttachments = []
-            attachmentError = nil
+            handleSentCountChanged()
         }
         .onChange(of: state.isRunning) { wasRunning, isRunning in
             if isRunning && !wasRunning {
@@ -1065,6 +1328,9 @@ public struct BotLiveRunView: View {
                 stagedInitialDraft: initialDraft,
                 consume: { onConsumeInitialDraft?() }
             )
+            if storedDraft.text.isEmpty && !draft.isEmpty {
+                onUpdateDraft?(ComposerDraftSnapshot(text: draft, attachments: attachments))
+            }
             if state.isRunning, runStartedAt == nil {
                 runStartedAt = Date()
                 lastEventAt = Date()

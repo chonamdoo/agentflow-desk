@@ -1,5 +1,15 @@
 package com.agentflow.mobile
 
+import com.agentflow.mobile.core.model.ActionClass
+import com.agentflow.mobile.core.model.ActionDescriptor
+import com.agentflow.mobile.core.model.AfExitCode
+import com.agentflow.mobile.core.model.ApprovalDecision
+import com.agentflow.mobile.core.model.ApprovalFeedState
+import com.agentflow.mobile.core.model.ApprovalOutcome
+import com.agentflow.mobile.core.model.ApprovalReadFailureKind
+import com.agentflow.mobile.core.model.ApprovalScopeChoice
+import com.agentflow.mobile.core.model.ApprovalScreenReadState
+import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ConfirmHomeProjectRequestInput
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
@@ -41,11 +51,17 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.VpnTransportState
+import com.agentflow.mobile.core.model.toSessionKey
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.data.repository.WorkspaceRepository
+import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
+import com.agentflow.mobile.domain.approval.ApprovalFeedStateStore
 import com.agentflow.mobile.domain.mvi.HomeContentState
+import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.mvi.InboxUiIntent
+import com.agentflow.mobile.domain.repository.ApprovalRepository
 import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
@@ -54,12 +70,18 @@ import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
+import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
 import com.agentflow.mobile.domain.usecase.LoadHomeDashboardUseCase
 import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
 import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
+import com.agentflow.mobile.domain.usecase.ResolveApprovalUseCase
 import com.agentflow.mobile.ui.screens.QrScanDebouncer
+import com.agentflow.mobile.ui.screens.approvalReadState
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
+import com.agentflow.mobile.viewmodel.ConnectionViewModel
 import com.agentflow.mobile.viewmodel.HomeViewModel
+import com.agentflow.mobile.viewmodel.InboxViewModel
+import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -138,6 +160,136 @@ class AppViewModelsTest {
         override suspend fun activeBearerToken(): String? = "tok"
         override suspend fun signOutActiveDevice() = Result.success(Unit)
         override suspend fun previewHost(baseUrl: String) = HostPreview()
+    }
+
+    @Test
+    fun onlyAuthoritativeApprovalFeedReportsAuthoritativeReadState() {
+        val loading = HomeUiState(activeHost = sampleHost())
+        assertEquals(ApprovalScreenReadState.Loading, loading.approvalReadState())
+        val loaded = loading.copy(snapshot = emptySnapshot())
+        assertEquals(ApprovalScreenReadState.Authoritative, loaded.approvalReadState())
+        assertEquals(ApprovalScreenReadState.AuthExpired, loaded.copy(authExpired = true).approvalReadState())
+        assertEquals(ApprovalScreenReadState.Disconnected, loaded.copy(activeHost = null).approvalReadState())
+        val forbidden = loaded.copy(
+            snapshot = emptySnapshot().copy(
+                approvalFeedState = ApprovalFeedState.Error(
+                    kind = ApprovalReadFailureKind.FORBIDDEN,
+                    message = "권한 없음",
+                    httpStatus = 403,
+                ),
+            ),
+        ).approvalReadState() as ApprovalScreenReadState.Error
+        assertEquals(ApprovalReadFailureKind.FORBIDDEN, forbidden.kind)
+        assertEquals(403, forbidden.httpStatus)
+        val offline = loaded.copy(errorMessage = "연결 실패").approvalReadState() as ApprovalScreenReadState.Error
+        assertEquals(ApprovalReadFailureKind.OFFLINE, offline.kind)
+        assertEquals("연결 실패", offline.message)
+    }
+
+    @Test
+    fun inboxViewModelTracksReadStateAndBlocksConcurrentAndReplayDispatches() = runTest(mainDispatcher) {
+        val host = sampleHost()
+        val hostRepo = FakeHostConnectionRepo(host)
+        val sessionExpiry = SessionExpiry()
+        val feedStore = ApprovalFeedStateStore()
+        val ledger = ApprovalDispatchLedger()
+        var resolveCalls = 0
+        val gate = CompletableDeferred<Unit>()
+        val fakeRepo = object : ApprovalRepository {
+            override suspend fun resolveApproval(decision: ApprovalDecision): Result<ApprovalOutcome> {
+                resolveCalls++
+                gate.await()
+                return Result.success(
+                    ApprovalOutcome(
+                        approvalId = decision.approvalId,
+                        accepted = true,
+                        exitCode = AfExitCode.OK,
+                        awaitingSnapshot = true,
+                        detail = "접수됨",
+                    ),
+                )
+            }
+        }
+        val vm = InboxViewModel(
+            resolveApproval = ResolveApprovalUseCase(fakeRepo),
+            approvalFeedStore = feedStore,
+            dispatchLedger = ledger,
+            hostRepository = hostRepo,
+            sessionExpiry = sessionExpiry,
+        )
+        runCurrent()
+        assertEquals(ApprovalScreenReadState.Loading, vm.state.value.readState)
+        assertEquals(0, vm.state.value.dispatchMetrics.totalDispatchAttempts)
+
+        feedStore.record(
+            host.toSessionKey(),
+            feedStore.nextGeneration(),
+            ApprovalFeedState.Error(
+                kind = ApprovalReadFailureKind.SERVER_ERROR,
+                message = "서버 오류 (HTTP 500)",
+                httpStatus = 500,
+            ),
+        )
+        runCurrent()
+        vm.setApprovals(emptyList())
+        assertTrue(vm.state.value.readState is ApprovalScreenReadState.Error)
+
+        val approvalItem = BotApprovalItem(
+            approvalId = "apr-vm-1",
+            botId = "bot-1",
+            botDisplayName = "Slack Bot",
+            runId = "run-1",
+            actionId = "slack.send",
+            descriptor = ActionDescriptor(
+                toolName = "slack.send",
+                actionClass = ActionClass.SEND,
+                target = "C_TEST",
+                payloadSha256 = "a".repeat(64),
+                policyEpoch = 1,
+                reversible = false,
+                tainted = false,
+            ),
+            botProseNote = "",
+            createdAtEpochMs = 1797077379232L,
+            expiresAtEpochMs = 1797078279232L,
+            cardId = "apr:apr-vm-1",
+        )
+        feedStore.record(host.toSessionKey(), feedStore.nextGeneration(), ApprovalFeedState.Loaded(listOf(approvalItem)))
+        runCurrent()
+        assertEquals(ApprovalScreenReadState.Authoritative, vm.state.value.readState)
+
+        vm.dispatch(InboxUiIntent.UpdateRejectDraft(approvalItem.approvalId, "임시 사유"))
+        vm.dispatch(InboxUiIntent.RequestDecision(approvalItem, ApprovalScopeChoice.ONCE))
+        vm.dispatch(InboxUiIntent.RequestDecision(approvalItem, ApprovalScopeChoice.REJECT))
+        runCurrent()
+        assertEquals(1, resolveCalls)
+        gate.complete(Unit)
+        runCurrent()
+        vm.dispatch(InboxUiIntent.RequestDecision(approvalItem, ApprovalScopeChoice.ONCE))
+        runCurrent()
+        assertEquals(1, resolveCalls)
+        assertTrue(approvalItem.approvalId in vm.state.value.awaitingSnapshotIds)
+        assertTrue(vm.state.value.lastOutcome != null)
+
+        val hostB = sampleHost(pairedAtEpochMs = 9_999L).copy(
+            id = "pair-host-b",
+            baseUrl = "https://host-b.tail9f.ts.net",
+        )
+        hostRepo.activeProfile.value = hostB
+        runCurrent()
+        assertEquals(ApprovalScreenReadState.Loading, vm.state.value.readState)
+        assertTrue(vm.state.value.awaitingSnapshotIds.isEmpty())
+        assertTrue(vm.state.value.pendingApprovalIds.isEmpty())
+        assertTrue(vm.state.value.rejectDraftById.isEmpty())
+        assertEquals(null, vm.state.value.lastOutcome)
+
+        feedStore.record(hostB.toSessionKey(), feedStore.nextGeneration(), ApprovalFeedState.Loaded(emptyList()))
+        runCurrent()
+        assertEquals(ApprovalScreenReadState.Authoritative, vm.state.value.readState)
+
+        sessionExpiry.expire(hostB)
+        runCurrent()
+        assertEquals(ApprovalScreenReadState.AuthExpired, vm.state.value.readState)
     }
 
     @Test
@@ -825,6 +977,116 @@ class AppViewModelsTest {
             assertEquals("p-b", vm.state.value.selectedProjectId)
         } finally {
             vmNormal.setVisible(false)
+            vm.setVisible(false)
+            runCurrent()
+        }
+    }
+
+    @Test
+    fun connectionViewModelPreviewCancelsStaleResponseAndGuardsAgainstOverwrite() = runTest(mainDispatcher) {
+        val qr1Deferred = CompletableDeferred<HostPreview>()
+        val qr2Deferred = CompletableDeferred<HostPreview>()
+        val requestedUrls = mutableListOf<String>()
+        val repo = object : HostConnectionRepository {
+            override val profiles = MutableStateFlow(emptyList<HostProfile>())
+            override val activeProfile = MutableStateFlow<HostProfile?>(null)
+            override val vpnState = MutableStateFlow(VpnTransportState())
+            override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) = Unit
+            override suspend fun switchActiveHost(profileId: String): HostProfile? = null
+            override suspend fun removeProfile(profileId: String) = Unit
+            override suspend fun pairFromPayload(payload: PairingPayload, deviceLabel: String) =
+                Result.failure<HostProfile>(UnsupportedOperationException())
+            override suspend fun probeHost(baseUrl: String, bearerToken: String?) = HostProbeResult(reachable = true)
+            override suspend fun activeBearerToken(): String? = null
+            override suspend fun signOutActiveDevice() = Result.success(Unit)
+            override suspend fun previewHost(baseUrl: String): HostPreview {
+                requestedUrls += baseUrl
+                return when (baseUrl) {
+                    "http://10.0.2.2:19121" -> qr1Deferred.await()
+                    else -> qr2Deferred.await()
+                }
+            }
+        }
+        val vm = ConnectionViewModel(repo, ConnectRemoteHostUseCase(repo))
+        val qr1 = "agentflow://pair?host=http%3A%2F%2F10.0.2.2%3A19121&code=afp_one_0123456789abcdef&env=env-1&version=0.1.0&scope=mobile%3Astandard"
+        val qr2 = "agentflow://pair?host=http%3A%2F%2F10.0.2.2%3A19122&code=afp_two_0123456789abcdef&env=env-2&version=0.1.0&scope=mobile%3Astandard"
+
+        vm.stagePairingPayload(qr1)
+        runCurrent()
+        assertEquals(listOf("http://10.0.2.2:19121"), requestedUrls)
+
+        vm.stagePairingPayload(qr2)
+        runCurrent()
+        assertEquals(listOf("http://10.0.2.2:19121", "http://10.0.2.2:19122"), requestedUrls)
+
+        qr2Deferred.complete(HostPreview(environmentId = "env-2", serverVersion = "0.7.14"))
+        runCurrent()
+        assertEquals("0.7.14", vm.state.value.hostPreview?.serverVersion)
+        assertEquals("env-2", vm.state.value.hostPreview?.environmentId)
+
+        qr1Deferred.complete(HostPreview(environmentId = "env-1", serverVersion = "0.7.10"))
+        runCurrent()
+        assertEquals("0.7.14", vm.state.value.hostPreview?.serverVersion)
+        assertEquals("env-2", vm.state.value.hostPreview?.environmentId)
+
+        vm.restartPairing()
+        runCurrent()
+        assertEquals(null, vm.state.value.hostPreview)
+    }
+
+    @Test
+    fun briefingViewModelMarksConnectionLostWhenResolveSessionFailsWithIoError() = runTest(mainDispatcher) {
+        var shouldFail = true
+        val repo = object : QuickInstructionRepository {
+            override suspend fun resolveSession(): Result<ProjectSessionSummary> =
+                if (shouldFail) {
+                    Result.failure(IOException("Failed to connect to /10.0.2.2:19122"))
+                } else {
+                    Result.success(
+                        ProjectSessionSummary(
+                            sessionId = "orch-1",
+                            projectId = "home",
+                            title = "홈 대화",
+                            status = "idle",
+                        ),
+                    )
+                }
+
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
+                Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary(
+                            sessionId = sessionId,
+                            projectId = "home",
+                            title = "홈 대화",
+                            status = "idle",
+                        ),
+                        messages = emptyList<ProjectSessionMessage>().toImmutableList(),
+                    ),
+                )
+
+            override suspend fun send(
+                sessionId: String?,
+                text: String,
+                selection: ChatModelOption?,
+            ): Result<HomeInstructionReceipt> = Result.success(HomeInstructionReceipt(status = "running", sessionId = sessionId))
+        }
+        val vm = BriefingViewModel(repo)
+        try {
+            vm.setVisible(true)
+            vm.syncSession(connected = true, snapshotSessionId = null)
+            runCurrent()
+
+            assertTrue(vm.state.value.resultIsError)
+            assertTrue(vm.state.value.connectionLost)
+
+            shouldFail = false
+            vm.refresh()
+            runCurrent()
+
+            assertFalse(vm.state.value.connectionLost)
+            assertFalse(vm.state.value.resultIsError)
+        } finally {
             vm.setVisible(false)
             runCurrent()
         }

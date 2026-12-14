@@ -309,6 +309,7 @@ export const enSettings = {
   "settings.network.signOut": "Sign out",
   "settings.network.thisDevice": "This device",
   "settings.network.unknownAddress": "Unknown address",
+  "settings.network.unknownLastSeen": "unknown",
   "settings.network.deviceMeta": "{address} · seen {seen} · signed in {created}",
   "settings.network.onlyThisComputer": "Only works on this computer.",
   "settings.network.copyAddress": "Copy address",

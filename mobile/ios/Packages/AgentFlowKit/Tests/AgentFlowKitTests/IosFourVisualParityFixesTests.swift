@@ -1,0 +1,142 @@
+import AgentFlowDesignSystem
+import AgentFlowDomain
+@testable import AgentFlowFeatures
+import SwiftUI
+import XCTest
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
+
+final class IosFourVisualParityFixesTests: XCTestCase {
+    func testTranscriptSearchEmptyPromptMatchesSelectedScope() {
+        XCTAssertEqual(
+            TranscriptSearch.emptyPromptText(projectName: nil),
+            "모든 프로젝트의 보관하지 않은 대화에서 검색합니다."
+        )
+        XCTAssertEqual(
+            TranscriptSearch.emptyPromptText(projectName: "   "),
+            "모든 프로젝트의 보관하지 않은 대화에서 검색합니다."
+        )
+        XCTAssertEqual(
+            TranscriptSearch.emptyPromptText(projectName: "agentflow-desk"),
+            "agentflow-desk의 보관하지 않은 대화에서 검색합니다."
+        )
+    }
+
+    func testBotLiveRunViewAnchorsToBottomOnlyWhenConversationHasActivity() {
+        XCTAssertFalse(
+            BotLiveRunView.shouldAnchorToBottom(persistedCount: 0, streamCount: 0, isRunning: false)
+        )
+        XCTAssertTrue(
+            BotLiveRunView.shouldAnchorToBottom(persistedCount: 1, streamCount: 0, isRunning: false)
+        )
+        XCTAssertTrue(
+            BotLiveRunView.shouldAnchorToBottom(persistedCount: 0, streamCount: 1, isRunning: false)
+        )
+        XCTAssertTrue(
+            BotLiveRunView.shouldAnchorToBottom(persistedCount: 0, streamCount: 0, isRunning: true)
+        )
+    }
+
+    func testRoomFooterLabelHidesRawRoomIdentifiersAndPreservesReadableNames() {
+        let rawId = "room_a8f3d4a4-a2f0-40b9-86db-4591518f4b36"
+        XCTAssertTrue(RoomDetailView.isRawRoomIdentifier(rawId))
+        XCTAssertTrue(RoomDetailView.isRawRoomIdentifier("room-a8f3d4a4-a2f0-40b9-86db-4591518f4b36"))
+        XCTAssertTrue(RoomDetailView.isRawRoomIdentifier("a8f3d4a4-a2f0-40b9-86db-4591518f4b36"))
+        XCTAssertTrue(RoomDetailView.isRawRoomIdentifier("room_deadbeef"))
+        XCTAssertFalse(RoomDetailView.isRawRoomIdentifier("room-w2"))
+        XCTAssertFalse(RoomDetailView.isRawRoomIdentifier("agentflow-desk"))
+        XCTAssertFalse(RoomDetailView.isRawRoomIdentifier("릴리즈 점검"))
+
+        let roomWithRawPath = RoomSummary(
+            id: rawId,
+            name: "릴리즈 점검",
+            mode: "coordinator",
+            state: "IDLE",
+            memberCount: 2,
+            maxHops: 4,
+            workspacePath: "/state/rooms/\(rawId)"
+        )
+        XCTAssertEqual(RoomDetailView.resolvedFooterLabel(for: roomWithRawPath), "릴리즈 점검")
+
+        let roomWithNamedWorkspace = RoomSummary(
+            id: rawId,
+            name: "릴리즈 점검",
+            mode: "coordinator",
+            state: "IDLE",
+            memberCount: 2,
+            maxHops: 4,
+            workspacePath: "/work/agentflow-desk",
+            workspaceLabel: "agentflow-desk"
+        )
+        XCTAssertEqual(RoomDetailView.resolvedFooterLabel(for: roomWithNamedWorkspace), "agentflow-desk")
+
+        let roomWithHumanShortLabel = RoomSummary(
+            id: rawId,
+            name: "릴리즈 점검",
+            mode: "coordinator",
+            state: "IDLE",
+            memberCount: 2,
+            maxHops: 4,
+            workspacePath: "/work/room-w2"
+        )
+        XCTAssertEqual(RoomDetailView.resolvedFooterLabel(for: roomWithHumanShortLabel), "room-w2")
+
+        let roomWithOnlyRawName = RoomSummary(
+            id: rawId,
+            name: rawId,
+            mode: "coordinator",
+            state: "IDLE",
+            memberCount: 2,
+            maxHops: 4,
+            workspacePath: "/state/rooms/\(rawId)"
+        )
+        XCTAssertNil(RoomDetailView.resolvedFooterLabel(for: roomWithOnlyRawName))
+    }
+
+    func testDisabledPrimaryButtonMeetsWcagContrastInDarkAndLightThemes() {
+        let darkColors = AchromaticPrimaryButtonStyle.disabledContrastColors(for: .dark)
+        let lightColors = AchromaticPrimaryButtonStyle.disabledContrastColors(for: .light)
+
+        let darkRatio = contrastRatio(foreground: darkColors.foreground, background: darkColors.background)
+        let lightRatio = contrastRatio(foreground: lightColors.foreground, background: lightColors.background)
+
+        XCTAssertGreaterThanOrEqual(darkRatio, 4.5)
+        XCTAssertGreaterThanOrEqual(lightRatio, 4.5)
+    }
+
+    private func contrastRatio(foreground: Color, background: Color) -> Double {
+        let l1 = relativeLuminance(foreground)
+        let l2 = relativeLuminance(background)
+        let lighter = max(l1, l2)
+        let darker = min(l1, l2)
+        return (lighter + 0.05) / (darker + 0.05)
+    }
+
+    private func relativeLuminance(_ color: Color) -> Double {
+        let comps = sRGBComponents(color)
+        func linearize(_ channel: Double) -> Double {
+            channel <= 0.03928 ? channel / 12.92 : pow((channel + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linearize(comps.r) + 0.7152 * linearize(comps.g) + 0.0722 * linearize(comps.b)
+    }
+
+    private func sRGBComponents(_ color: Color) -> (r: Double, g: Double, b: Double) {
+        #if canImport(AppKit)
+        let nsColor = NSColor(color).usingColorSpace(.sRGB) ?? NSColor.black
+        return (Double(nsColor.redComponent), Double(nsColor.greenComponent), Double(nsColor.blueComponent))
+        #elseif canImport(UIKit)
+        let uiColor = UIColor(color)
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        uiColor.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return (Double(r), Double(g), Double(b))
+        #else
+        return (0, 0, 0)
+        #endif
+    }
+}

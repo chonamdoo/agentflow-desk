@@ -367,4 +367,73 @@ class HostConnectionPairingTest {
             assertEquals(2, server.requestCount)
         }
     }
+
+    @Test
+    fun previewHostUsesRealServerVersionOverCratePlaceholderZeroOneZero() = runTest {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"ok":true,"schema":1,"version":"0.7.14","serverVersion":"0.1.0","environmentId":"env-real"}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"ok":true,"name":"agentflow-desk-server","version":"0.7.14"}""",
+                ),
+            )
+
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val okHttp = NetworkModule.provideUnauthenticatedOkHttpClient()
+            val api = NetworkModule.provideUnauthenticatedApiService(okHttp, NetworkModule.provideJson())
+            val repo = repository(api)
+
+            val preview = repo.previewHost(baseUrl)
+
+            assertEquals("env-real", preview.environmentId)
+            assertEquals("0.7.14", preview.serverVersion)
+        }
+    }
+
+    @Test
+    fun previewHostFallsBackToEnvironmentVersionWhenHealthUnavailable() = runTest {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"ok":true,"schema":1,"version":"0.7.14","serverVersion":"0.1.0","environmentId":"env-real"}""",
+                ),
+            )
+            server.enqueue(MockResponse().setResponseCode(503))
+
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val okHttp = NetworkModule.provideUnauthenticatedOkHttpClient()
+            val api = NetworkModule.provideUnauthenticatedApiService(okHttp, NetworkModule.provideJson())
+            val repo = repository(api)
+
+            val preview = repo.previewHost(baseUrl)
+
+            assertEquals("0.7.14", preview.serverVersion)
+        }
+    }
+
+    @Test
+    fun previewHostReturnsNullInsteadOfFakeZeroOneZeroWhenRealVersionMissing() = runTest {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"ok":true,"schema":1,"serverVersion":"0.1.0","environmentId":"env-only-placeholder"}""",
+                ),
+            )
+            server.enqueue(MockResponse().setResponseCode(503))
+
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val okHttp = NetworkModule.provideUnauthenticatedOkHttpClient()
+            val api = NetworkModule.provideUnauthenticatedApiService(okHttp, NetworkModule.provideJson())
+            val repo = repository(api)
+
+            val preview = repo.previewHost(baseUrl)
+
+            assertEquals("env-only-placeholder", preview.environmentId)
+            assertNull(preview.serverVersion)
+        }
+    }
 }

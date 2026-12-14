@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use url::Url;
 
-use crate::a2ui::{A2UiActionPayload, validate_and_classify_a2ui_surface};
+use crate::a2ui::{A2UiActionPayload, A2UiTextItem, validate_and_classify_a2ui_surface};
 use crate::client::{DeskClient, decode_json_response};
 use crate::decision_evidence::{
     CardEvidence, CardTriangulation, EvidenceClaim, OptionClaims, deserialize_claims_lossy,
@@ -597,6 +597,8 @@ pub struct GenUiOption {
     pub title: String,
     pub subtitle: String,
     pub selected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding_path: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub impact: Vec<EvidenceClaim>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -620,6 +622,8 @@ struct GenUiOptionWire {
     detail: String,
     #[serde(default, deserialize_with = "null_as_default")]
     selected: bool,
+    #[serde(default)]
+    binding_path: Option<String>,
     #[serde(default, deserialize_with = "deserialize_claims_lossy")]
     impact: Vec<EvidenceClaim>,
     #[serde(default, deserialize_with = "deserialize_claims_lossy")]
@@ -650,6 +654,7 @@ impl From<GenUiOptionWire> for GenUiOption {
             title,
             id,
             selected: wire.selected,
+            binding_path: wire.binding_path.filter(|s| !s.trim().is_empty()),
             impact: wire.impact,
             pros: wire.pros,
             cons: wire.cons,
@@ -1207,7 +1212,9 @@ impl GenUiBlock {
         {
             return false;
         }
-        if is_forbidden_title(&self.title) {
+        if is_forbidden_title(&self.title)
+            || self.subtitle.as_deref().is_some_and(is_forbidden_title)
+        {
             return false;
         }
         if self.kind == GenUiKind::ChoiceList {
@@ -1281,6 +1288,12 @@ impl GenUiBlock {
             .and_then(|c| c.get("titleExpr"))
             .or_else(|| self.payload.get("titleExpr"))
             .filter(|v| !v.is_null())
+    }
+
+    pub fn a2ui_subtitle_items(&self) -> Vec<A2UiTextItem> {
+        extract_vec_field(self.content.as_ref(), "subtitleItems")
+            .or_else(|| extract_vec_field(Some(&self.payload), "subtitleItems"))
+            .unwrap_or_default()
     }
 
     pub fn a2ui_data_model(&self) -> Option<&Value> {

@@ -1,0 +1,464 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, type Page, test } from "@playwright/test";
+
+const env = (name: string) => {
+  const value = process.env[name];
+  if (!value) throw new Error(`global setup did not set ${name}`);
+  return value;
+};
+
+async function api<T>(page: Page, method: string, path: string, body?: unknown): Promise<T> {
+  const res = await page.request.fetch(`${env("CODEDEN_E2E_URL")}/api${path}`, {
+    method,
+    headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
+    data: body,
+  });
+  expect(res.ok(), `${method} ${path}: ${res.status()} ${await res.text()}`).toBe(true);
+  return (await res.json()) as T;
+}
+
+async function ensureLocalProjectId(page: Page): Promise<string> {
+  const repo = env("CODEDEN_E2E_REPO");
+  const snap = await api<{ projects: { id: string; path: string }[] }>(page, "GET", "/snapshot");
+  const norm = (p: string) => p.replaceAll("\\", "/").toLowerCase();
+  const found = snap.projects.find((p) => norm(p.path) === norm(repo));
+  if (found) return found.id;
+  const created = await api<{ project: { id: string } }>(page, "POST", "/projects", {
+    source: { type: "local", path: repo },
+  });
+  return created.project.id;
+}
+
+function makeTempGithubRemoteRepo(dir: string): string {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "README.md"), "# sc2-pending-check\n", "utf8");
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir });
+  execFileSync("git", ["add", "README.md"], { cwd: dir });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: dir });
+  execFileSync(
+    "git",
+    ["remote", "add", "origin", "https://github.com/example/sc2-pending-check.git"],
+    { cwd: dir },
+  );
+  return dir;
+}
+
+async function expectNoHorizontalScroll(page: Page, label: string) {
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  );
+  expect(overflow, `${label} scrolls horizontally`).toBeLessThanOrEqual(0);
+}
+
+async function expectSymmetricPadding(page: Page, testId: string) {
+  const metrics = await page.getByTestId(testId).evaluate((el) => {
+    const style = getComputedStyle(el);
+    return {
+      top: Number.parseFloat(style.paddingTop),
+      bottom: Number.parseFloat(style.paddingBottom),
+    };
+  });
+  expect(Math.abs(metrics.top - metrics.bottom)).toBeLessThanOrEqual(1.5);
+}
+
+let localProjectId = "";
+
+test.beforeAll(async ({ browser }) => {
+  const page = await browser.newPage();
+  await api(page, "POST", "/setup/complete", {});
+  localProjectId = await ensureLocalProjectId(page);
+  await page.close();
+});
+
+test("local project desktop wide web (1440x900): starters, guide, draft/undo protection, policy block, reload recovery, and zero side effects before explicit send", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+  });
+  const page = await context.newPage();
+  const mutations: { method: string; url: string }[] = [];
+  const sessionPosts: string[] = [];
+  const githubIssueCalls: string[] = [];
+
+  try {
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${localProjectId}/new`);
+    const root = page.getByTestId("new-session");
+    await expect(root).toBeVisible();
+    await expect(page.getByTestId("new-session-starters-panel")).toBeVisible();
+
+    page.on("request", (req) => {
+      const method = req.method();
+      const url = req.url();
+      if (/\/api\/projects\/[^/]+\/github\/(issues|issue|sync)/.test(url)) {
+        githubIssueCalls.push(`${method} ${url}`);
+      }
+      if (url.includes("/api/") && ["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+        if (!url.includes("/api/policy/evaluate")) {
+          mutations.push({ method, url });
+        }
+        if (method === "POST" && /\/api\/sessions(\b|\/)/.test(url)) {
+          sessionPosts.push(url);
+        }
+      }
+    });
+
+    await expectNoHorizontalScroll(page, "desktop 1440x900 light");
+    await expectSymmetricPadding(page, "new-session-starters-panel");
+    await expectSymmetricPadding(page, "starter-card-guide");
+    await expectSymmetricPadding(page, "starter-card-run_project");
+
+    const gridCols = await page
+      .getByTestId("starter-examples-grid")
+      .evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(" ").length);
+    expect(gridCols).toBe(3);
+
+    const readTokenSpacing = () =>
+      page.evaluate(() => {
+        const panel = document.querySelector('[data-testid="new-session-starters-panel"]');
+        const guideCard = document.querySelector('[data-testid="starter-card-guide"]');
+        const runCardEl = document.querySelector('[data-testid="starter-card-run_project"]');
+        const grid = document.querySelector('[data-testid="starter-examples-grid"]');
+        if (!panel || !guideCard || !runCardEl || !grid) return null;
+        return {
+          panelPadTop: Number.parseFloat(getComputedStyle(panel).paddingTop),
+          guidePadTop: Number.parseFloat(getComputedStyle(guideCard).paddingTop),
+          runPadTop: Number.parseFloat(getComputedStyle(runCardEl).paddingTop),
+          gridRowGap: Number.parseFloat(getComputedStyle(grid).rowGap),
+          gridColGap: Number.parseFloat(getComputedStyle(grid).columnGap),
+        };
+      });
+
+    const baselineSpacing = await readTokenSpacing();
+    expect(baselineSpacing).toEqual({
+      panelPadTop: 16,
+      guidePadTop: 16,
+      runPadTop: 16,
+      gridRowGap: 12,
+      gridColGap: 12,
+    });
+
+    await page.evaluate(() => {
+      document.documentElement.style.setProperty("--s4u", "22px");
+      document.documentElement.style.setProperty("--s3u", "18px");
+    });
+    try {
+      const updatedSpacing = await readTokenSpacing();
+      expect(updatedSpacing).toEqual({
+        panelPadTop: 22,
+        guidePadTop: 22,
+        runPadTop: 22,
+        gridRowGap: 18,
+        gridColGap: 18,
+      });
+    } finally {
+      await page.evaluate(() => {
+        document.documentElement.style.removeProperty("--s4u");
+        document.documentElement.style.removeProperty("--s3u");
+      });
+    }
+
+    for (const id of [
+      "starter-card-guide",
+      "starter-card-run_project",
+      "starter-card-plan_change",
+    ]) {
+      const box = await page.getByTestId(id).boundingBox();
+      expect(box?.height ?? 0, id).toBeGreaterThanOrEqual(43.5);
+    }
+
+    const input = root.locator("textarea").first();
+    const inputBox = await input.boundingBox();
+    expect(inputBox).not.toBeNull();
+    expect((inputBox?.y ?? 0) + (inputBox?.height ?? 0)).toBeLessThanOrEqual(900);
+
+    await page.evaluate(() => {
+      document.documentElement.classList.add("dark");
+      document.documentElement.setAttribute("data-theme", "dark");
+    });
+    await expectNoHorizontalScroll(page, "desktop 1440x900 dark");
+    await expect(page.getByTestId("new-session-starters-panel")).toBeVisible();
+
+    await page.getByTestId("starter-card-guide").click();
+    const guide = page.getByTestId("new-session-guide");
+    await expect(guide).toBeVisible();
+    await expect(page.getByTestId("starter-guide-at")).toBeVisible();
+    await expect(page.getByTestId("starter-guide-slash")).toBeVisible();
+    await page.getByTestId("starter-guide-close").click();
+    await expect(guide).toBeHidden();
+    await expect(page.getByTestId("starter-card-guide")).toBeFocused();
+
+    const runCard = page.getByTestId("starter-card-run_project");
+    await runCard.dblclick();
+    const filledText = await input.inputValue();
+    expect(filledText.length).toBeGreaterThan(20);
+    const caretPos = await input.evaluate((el) => ({
+      start: (el as HTMLTextAreaElement).selectionStart,
+      end: (el as HTMLTextAreaElement).selectionEnd,
+      len: (el as HTMLTextAreaElement).value.length,
+    }));
+    expect(caretPos.start).toBe(caretPos.len);
+    expect(caretPos.end).toBe(caretPos.len);
+    await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
+    expect(mutations).toEqual([]);
+    expect(sessionPosts).toEqual([]);
+    expect(githubIssueCalls).toEqual([]);
+
+    await page.reload();
+    await expect(page.getByTestId("new-session")).toBeVisible();
+    await expect(input).toHaveValue(filledText);
+    await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
+
+    await page.getByTestId("starter-reopen").click();
+    await page.getByTestId("starter-card-plan_change").click();
+    const overwriteDialog = page.getByTestId("starter-overwrite-dialog");
+    await expect(overwriteDialog).toBeVisible();
+    await expect(input).toHaveValue(filledText);
+    await page.getByTestId("starter-overwrite-append").click();
+    const appendedText = await input.inputValue();
+    expect(appendedText).toContain(filledText);
+    expect(appendedText.length).toBeGreaterThan(filledText.length);
+
+    await page.getByTestId("starter-undo-replace").click();
+    await expect(input).toHaveValue(filledText);
+    await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
+
+    await page.getByTestId("starter-reopen").click();
+    await page.getByTestId("starter-card-plan_change").click();
+    await page.getByTestId("starter-overwrite-replace").click();
+    await expect(page.getByTestId("starter-undo-replace")).toBeVisible();
+    await input.fill(`${await input.inputValue()} edited`);
+    await expect(page.getByTestId("starter-undo-replace")).toBeHidden();
+
+    const snapBeforePolicy = await api<{
+      settings: { providers: { allowlist?: unknown } };
+    }>(page, "GET", "/snapshot");
+    const originalAllowlist = snapBeforePolicy.settings.providers.allowlist ?? null;
+    await api(page, "PATCH", "/settings", {
+      providers: {
+        allowlist: [{ provider: "codex", model: "unmatched-policy-model", account: "default" }],
+      },
+    });
+    try {
+      await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${localProjectId}/new`);
+      await expect(page.getByTestId("new-session")).toBeVisible();
+      await page.getByTestId("starter-reopen").click();
+      const blocked = page.getByTestId("starter-blocked-note");
+      await expect(blocked).toBeVisible();
+      await expect(blocked).toHaveAttribute("data-block-kind", "policy_blocked");
+      await expect(page.getByTestId("starter-card-run_project")).toBeDisabled();
+      await expect(page.getByTestId("starter-card-guide")).toBeEnabled();
+      await page.getByTestId("starter-card-guide").click();
+      await expect(page.getByTestId("new-session-guide")).toBeVisible();
+      await page.getByTestId("starter-guide-close").click();
+
+      await input.press("Enter");
+      await input.press("Enter");
+      expect(sessionPosts).toEqual([]);
+    } finally {
+      await api(page, "PATCH", "/settings", {
+        providers: { allowlist: originalAllowlist },
+      });
+    }
+
+    await context.setOffline(true);
+    await page.getByTestId("starter-card-guide").click();
+    await expect(page.getByTestId("new-session-guide")).toBeVisible();
+    await page.getByTestId("starter-guide-close").click();
+    await context.setOffline(false);
+
+    expect(mutations).toEqual([]);
+    expect(sessionPosts).toEqual([]);
+    expect(githubIssueCalls).toEqual([]);
+
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${localProjectId}/new`);
+    await expect(page.getByTestId("new-session")).toBeVisible();
+    await input.fill("Run explicit starter send check");
+    await input.press("Enter");
+    await expect(page).toHaveURL(/\/sessions\//);
+    const sessionPath = `/api${new URL(page.url()).pathname}`;
+    expect(
+      sessionPosts
+        .map((url) => new URL(url).pathname)
+        .filter((path) => path !== `${sessionPath}/diff`),
+    ).toEqual(["/api/sessions"]);
+    expect(githubIssueCalls).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
+test("github-kind project reads only starter issues before sync and never posts on suggestion selection", async ({
+  browser,
+}, testInfo) => {
+  const starterIssueCalls: string[] = [];
+  const repoDir = makeTempGithubRemoteRepo(testInfo.outputPath("sc2-gh-repo"));
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+  });
+  const page = await context.newPage();
+  const githubIssueCalls: string[] = [];
+  const sessionPosts: string[] = [];
+  let createdProjectId: string | null = null;
+
+  try {
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    const created = await api<{ project: { id: string; kind: string } }>(
+      page,
+      "POST",
+      "/projects",
+      {
+        source: { type: "local", path: repoDir },
+      },
+    );
+    createdProjectId = created.project.id;
+    expect(created.project.kind).toBe("github");
+
+    const linkedStart = await api<{ status: string; sessionId: string }>(
+      page,
+      "POST",
+      "/sessions",
+      {
+        projectId: createdProjectId,
+        purpose: "SC2 explicitly linked issue check",
+        issue: {
+          number: 42,
+          url: "https://github.com/example/sc2-pending-check/issues/42",
+          title: "Synthetic linked issue for SC1 boundary verification",
+        },
+      },
+    );
+    expect(linkedStart.status).toBe("started");
+
+    const snap = await api<{
+      sessions: { id: string; projectId: string | null; issue: { number: number } | null }[];
+    }>(page, "GET", "/snapshot");
+    expect(
+      snap.sessions.some(
+        (session) =>
+          session.id === linkedStart.sessionId &&
+          session.projectId === createdProjectId &&
+          session.issue?.number === 42,
+      ),
+    ).toBe(true);
+
+    page.on("request", (req) => {
+      const url = req.url();
+      if (/\/api\/projects\/[^/]+\/starter-issues/.test(url)) {
+        starterIssueCalls.push(req.method());
+      }
+      if (/\/api\/projects\/[^/]+\/github\/(issues|issue|sync)/.test(url)) {
+        githubIssueCalls.push(`${req.method()} ${url}`);
+      }
+      if (req.method() === "POST" && /\/api\/sessions(\b|\/)/.test(url)) {
+        sessionPosts.push(url);
+      }
+    });
+
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${createdProjectId}/new`);
+    await expect(page.getByTestId("new-session")).toBeVisible();
+    const status = page.getByTestId("starter-issue-status");
+    await expect(status).toBeVisible();
+    await expect(status).toHaveAttribute("data-issue-status", "never_synced");
+    expect([...new Set(starterIssueCalls)]).toEqual(["GET"]);
+
+    await page.getByTestId("starter-card-guide").click();
+    await expect(page.getByTestId("new-session-guide")).toBeVisible();
+    await page.getByTestId("starter-guide-close").click();
+    await page.getByTestId("starter-card-run_project").click();
+    await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
+
+    expect(githubIssueCalls).toEqual([]);
+    expect(sessionPosts).toEqual([]);
+  } finally {
+    if (createdProjectId) {
+      const delRes = await page.request.fetch(
+        `${env("CODEDEN_E2E_URL")}/api/projects/${createdProjectId}`,
+        {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
+        },
+      );
+      expect(delRes.ok(), `DELETE /projects/${createdProjectId}: ${delRes.status()}`).toBe(true);
+      const afterSnap = await api<{ projects: { id: string }[] }>(page, "GET", "/snapshot");
+      expect(afterSnap.projects.some((p) => p.id === createdProjectId)).toBe(false);
+    }
+    await context.close();
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("local project touch web (390x844, hasTouch: true): compact priority view, tap targets >= 44px, and zero side effects on tap", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+  });
+  const page = await context.newPage();
+  const sessionPosts: string[] = [];
+  const githubIssueCalls: string[] = [];
+
+  try {
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${localProjectId}/new`);
+    const root = page.getByTestId("new-session");
+    await expect(root).toBeVisible();
+    await expect(page.getByTestId("new-session-starters-panel")).toBeVisible();
+
+    page.on("request", (req) => {
+      const url = req.url();
+      if (/\/api\/projects\/[^/]+\/github\/(issues|issue|sync)/.test(url)) {
+        githubIssueCalls.push(`${req.method()} ${url}`);
+      }
+      if (req.method() === "POST" && /\/api\/sessions(\b|\/)/.test(url)) {
+        sessionPosts.push(url);
+      }
+    });
+
+    await expectNoHorizontalScroll(page, "touch 390x844 initial");
+    await expectSymmetricPadding(page, "new-session-starters-panel");
+
+    const input = root.locator("textarea").first();
+    const inputBox = await input.boundingBox();
+    expect(inputBox).not.toBeNull();
+    expect((inputBox?.y ?? 0) + (inputBox?.height ?? 0)).toBeLessThanOrEqual(844);
+
+    const expandBtn = page.getByTestId("starter-expand-mobile");
+    await expect(expandBtn).toBeVisible();
+    expect((await expandBtn.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(43.5);
+    await expect(page.getByTestId("starter-card-plan_change")).toBeHidden();
+
+    await expandBtn.tap();
+    await expect(page.getByTestId("starter-card-plan_change")).toBeVisible();
+    await expectNoHorizontalScroll(page, "touch 390x844 expanded");
+
+    for (const id of [
+      "starter-card-guide",
+      "starter-card-run_project",
+      "starter-card-plan_change",
+    ]) {
+      const box = await page.getByTestId(id).boundingBox();
+      expect(box?.height ?? 0, id).toBeGreaterThanOrEqual(43.5);
+    }
+
+    await page.getByTestId("starter-card-guide").tap();
+    await expect(page.getByTestId("new-session-guide")).toBeVisible();
+    await page.getByTestId("starter-guide-close").tap();
+    await expect(page.getByTestId("new-session-guide")).toBeHidden();
+
+    await page.getByTestId("starter-card-run_project").tap();
+    expect((await input.inputValue()).length).toBeGreaterThan(20);
+    await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
+    expect(sessionPosts).toEqual([]);
+    expect(githubIssueCalls).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});

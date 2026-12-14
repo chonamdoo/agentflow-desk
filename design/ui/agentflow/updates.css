@@ -1,0 +1,37 @@
+.phone{--accent:var(--purple);--wash:color-mix(in srgb,var(--purple) 15%,transparent);--soft:color-mix(in srgb,var(--muted) 14%,transparent);--line:color-mix(in srgb,var(--muted) 21%,transparent);--primary:#b69af8;--on:#211838}
+html.light .phone{--primary:#6745bf;--on:white}
+.release-card,.release-guide{font-size:14px;line-height:1.55;word-break:keep-all}
+.release-card{border:1px solid var(--line);border-radius:20px;background:var(--panel);padding:23px;margin:20px 0;display:grid;gap:16px}
+.release-top,.release-body,.release-card summary,.release-version,.release-controls,.release-btn{display:flex;align-items:center;gap:10px}
+.release-top,.release-card summary{justify-content:space-between;font-weight:600}
+.release-top span+span{color:var(--muted);font-size:12px;font-weight:500}
+.release-mark{display:grid;place-items:center;width:46px;height:46px;border-radius:15px;flex:none;background:var(--wash);color:var(--accent)}
+.release-mark.problem{background:var(--soft);color:inherit}
+.release-body{gap:14px}
+.release-body strong{font-size:20px;letter-spacing:-.035em;line-height:1.4}
+.release-version,.release-copy,.release-guide ol,.release-card ul,.release-wait{color:var(--muted)}
+.release-version{margin-top:4px;font-variant-numeric:tabular-nums}
+.release-version b{color:var(--accent)}
+.release-card summary{cursor:pointer;min-height:46px;list-style:none;border-block:1px solid var(--line);padding-right:6px}
+.release-card summary::-webkit-details-marker{display:none}
+.release-card details[open] summary svg{transform:rotate(90deg)}
+.release-guide ol,.release-card ul{padding-left:21px;margin:12px 0 0}
+.release-guide li,.release-card li{padding-left:3px;margin-bottom:8px}
+.release-guide{padding:12px 0 20px}
+.release-guide ol{margin:16px 0 22px}
+.release-guide .release-copy{border-top:1px solid var(--line);padding-top:14px}
+.release-controls{flex-wrap:wrap}
+.release-card .release-btn,.release-notice{padding:0 16px;min-height:44px;border-radius:12px;font-size:14px;background:var(--soft);color:inherit;font-weight:600;justify-content:center}
+.release-card .primary-release{background:var(--primary);color:var(--on)}
+.release-btn:hover{filter:brightness(1.08)}
+.release-btn:focus-visible,.release-card summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.release-notice,#view .rail .release-notice{color:var(--accent);background:var(--wash);margin:4px 12px 8px;padding-inline:12px;flex:none;gap:9px}
+#view .rail button.release-btn.release-notice{width:calc(100% - 24px);align-self:center;box-sizing:border-box;min-height:44px;justify-content:flex-start}
+.release-notice svg:last-child{margin-left:auto}
+.phone .release-notice{width:100%;margin:0 0 10px;min-height:48px}
+.phone .release-card{margin:8px 0 22px;padding:18px;gap:16px}
+.phone .release-body strong{font-size:18px}
+.phone .release-controls{display:grid;gap:8px}
+.phone .release-card .release-btn{min-height:48px}
+.phone .release-card .release-btn:not(.primary-release){background:transparent;color:var(--muted)}
+.phone .release-guide{font-size:15px}

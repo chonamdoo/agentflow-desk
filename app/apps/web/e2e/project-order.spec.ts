@@ -68,8 +68,8 @@ test("pin a project, reorder by drag, and keep the order after a reload", async 
   await page.goto(new URL("/", server.url).href);
 
   const sidebar = page.locator("aside").first();
-  const projects = sidebar.getByRole("region", { name: "Projects", exact: true });
-  const pinned = sidebar.getByRole("region", { name: "Pinned projects" });
+  const projects = sidebar.getByRole("region", { name: /^(Projects|프로젝트)$/ });
+  const pinned = sidebar.getByRole("region", { name: /^(Pinned projects|고정된 프로젝트)$/ });
   const head = (id: string) => sidebar.locator(`[data-project-id="${id}"] > div`).first();
   const ours = async (group: Locator) =>
     (await rowIds(group)).filter((id) => [alpha, beta, gamma].includes(id));
@@ -127,30 +127,142 @@ test("AF registration defines the project order and an empty registry hides SQLi
   const second = await addProject(page, "af-zeta");
   const legacy = await addProject(page, "sqlite-only");
   await api(page, "PATCH", `/projects/${first.id}`, { pinned: true });
-  const registered: string[] = [];
-  for (const project of [second, first]) {
+  const { sessionId } = await api<{ sessionId: string }>(page, "POST", "/sessions", {
+    projectId: first.id,
+    role: "agent",
+    provider: "claude",
+    purpose: "AF registration child task",
+    workKey: `task:e2e-registration-child-${Date.now()}`,
+  });
+  const register = async (path: string) => {
     const result = await api<{ registration: { project: { id: string } } }>(
       page,
       "POST",
       "/af/project-add",
-      { path: project.path },
+      { path },
     );
-    registered.push(result.registration.project.id);
-  }
+    return result.registration.project.id;
+  };
+  const secondAfId = await register(`${second.path}/`);
+  const firstAfId = await register(first.path);
+  const registered = [secondAfId, firstAfId];
+  expect(firstAfId).not.toBe(first.id);
 
   await page.goto(server.url);
   const sidebar = page.locator("aside").first();
-  const projects = sidebar.getByRole("region", { name: "Projects", exact: true });
+  const projects = sidebar.getByRole("region", { name: /^(Projects|프로젝트)$/ });
   await expect.poll(() => rowIds(projects)).toEqual(registered);
   await expect(sidebar.locator(`[data-project-id="${legacy.id}"]`)).toHaveCount(0);
   const listIds = async () =>
     (await api<{ id: string }[]>(page, "GET", "/projects")).map((project) => project.id);
-  const snapshotIds = async () =>
-    (await api<{ projects: { id: string }[] }>(page, "GET", "/snapshot")).projects.map(
-      (project) => project.id,
-    );
+  type Session = { id: string; projectId: string };
+  const snapshot = () =>
+    api<{ projects: { id: string }[]; sessions: Session[] }>(page, "GET", "/snapshot");
+  const projectDetail = (id: string) =>
+    api<{ id: string; path: string; pinned: boolean }>(page, "GET", `/projects/${id}`);
   expect(await listIds()).toEqual(registered);
-  expect(await snapshotIds()).toEqual(registered);
+  const repeated = await api<{ project: { id: string }; created: boolean }>(
+    page,
+    "POST",
+    "/projects",
+    { path: `${second.path}/.` },
+  );
+  expect(repeated).toMatchObject({ created: false, project: { id: secondAfId } });
+  const diagnostics = await api<{ projectId: string }>(
+    page,
+    "GET",
+    `/projects/${secondAfId}/config-diagnostics`,
+  );
+  expect(diagnostics.projectId).toBe(secondAfId);
+  const ordered = await api<{ projects: { id: string }[] }>(page, "PUT", "/projects/order", {
+    projectIds: [firstAfId, secondAfId],
+  });
+  expect(ordered.projects.map((project) => project.id)).toEqual(registered);
+  const active = await snapshot();
+  expect(active.projects.map((project) => project.id)).toEqual(registered);
+  expect(active.sessions.find((session) => session.id === sessionId)?.projectId).toBe(firstAfId);
+  expect(await projectDetail(firstAfId)).toMatchObject({ path: first.path, pinned: true });
+  const filtered = await api<Session[]>(page, "GET", `/sessions?projectId=${firstAfId}`);
+  expect(filtered).toContainEqual(expect.objectContaining({ id: sessionId, projectId: firstAfId }));
+  const path = `/sessions/${sessionId}`;
+  const publicProject = { projectId: firstAfId, scope: { projectId: firstAfId } };
+  const changed = await api<Session>(page, "PATCH", path, { title: "Registered task" });
+  expect(changed).toMatchObject({ ...publicProject, id: sessionId, title: "Registered task" });
+  const accountId = "qa-registry";
+  await api(page, "POST", "/provider-accounts", {
+    id: accountId,
+    label: accountId,
+    providerKind: "claude",
+    authMode: "subscription_cli",
+    profileIsolation: "isolated_dir",
+    profileDir: `profiles/${accountId}`,
+    enabled: true,
+  });
+  const switched = await api<{ session: Session }>(page, "POST", `${path}/switch-account`, {
+    accountId,
+  });
+  expect(switched.session).toMatchObject({ ...publicProject, id: sessionId, accountId });
+  for (const action of ["fork", "side-chat"]) {
+    const result = await api<{ session: Session }>(page, "POST", `${path}/${action}`, {});
+    expect(result.session).toMatchObject(publicProject);
+    expect(result.session.id).not.toBe(sessionId);
+  }
+  for (const action of ["archive", "unarchive"]) {
+    const result = await api<{ session: Session }>(page, "POST", `${path}/${action}`, {});
+    expect(result.session).toMatchObject({ ...publicProject, id: sessionId });
+  }
+  const text = "registeredTranscript1225";
+  await api(page, "POST", `${path}/messages`, { text });
+  await expect
+    .poll(async () => {
+      const detail = await api<{ turns: { status: string }[] }>(page, "GET", path);
+      return detail.turns.at(-1)?.status;
+    })
+    .toBe("completed");
+  const search = async (id: string) => {
+    const query = new URLSearchParams({ projectId: id, q: text });
+    const { hits } = await api<{ hits: { sessionId: string }[] }>(
+      page,
+      "GET",
+      `/search/transcripts?${query}`,
+    );
+    return hits.map((hit) => hit.sessionId);
+  };
+  expect(await search(firstAfId)).toEqual([sessionId]);
+  expect(await search(first.id)).toEqual([sessionId]);
+  expect(await search(secondAfId)).toEqual([]);
+  const updated = await api<{ id: string; pinned: boolean }>(
+    page,
+    "PATCH",
+    `/projects/${firstAfId}`,
+    {
+      pinned: false,
+    },
+  );
+  expect(updated).toMatchObject({ id: firstAfId, pinned: false });
+  expect((await projectDetail(first.id)).pinned).toBe(false);
+  await api(page, "PATCH", `/projects/${first.id}`, { pinned: true });
+  expect((await projectDetail(firstAfId)).pinned).toBe(true);
+  expect(await listIds()).toEqual(registered);
+
+  await api(page, "POST", "/af/project-remove", { id: firstAfId });
+  await expect.poll(listIds).toEqual([secondAfId]);
+  await expect.poll(() => rowIds(sidebar)).toEqual([secondAfId]);
+  await expect
+    .poll(() => projectDetail(first.id))
+    .toMatchObject({
+      id: first.id,
+      archivedAt: expect.any(String),
+    });
+  expect(await register(first.path)).toBe(firstAfId);
+  await expect.poll(listIds).toEqual(registered);
+  await expect.poll(() => rowIds(sidebar)).toEqual(registered);
+  expect(await projectDetail(firstAfId)).toMatchObject({
+    id: firstAfId,
+    pinned: true,
+    archivedAt: null,
+  });
+  expect(await search(firstAfId)).toEqual([sessionId]);
 
   writeFileSync(
     join(server.afStateDir, "board.json"),
@@ -161,7 +273,16 @@ test("AF registration defines the project order and an empty registry hides SQLi
     `${JSON.stringify({ event: "projects_removed" })}\n`,
   );
   await expect.poll(listIds).toEqual([]);
-  expect(await snapshotIds()).toEqual([]);
+  expect((await snapshot()).projects).toEqual([]);
   await expect.poll(() => rowIds(sidebar)).toEqual([]);
-  expect((await api<{ id: string }>(page, "GET", `/projects/${legacy.id}`)).id).toBe(legacy.id);
+  expect((await projectDetail(legacy.id)).id).toBe(legacy.id);
+  expect(await projectDetail(first.id)).toMatchObject({
+    id: first.id,
+    path: first.path,
+    pinned: true,
+  });
+  const child = await api<{ session: Session }>(page, "GET", `/sessions/${sessionId}/snapshot`);
+  expect(child.session).toMatchObject({ id: sessionId, projectId: first.id });
+  expect(await search(first.id)).toEqual([sessionId]);
+  expect(await search(firstAfId)).toEqual([]);
 });

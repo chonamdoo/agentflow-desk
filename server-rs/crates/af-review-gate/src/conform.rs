@@ -10,8 +10,9 @@ use crate::breaker::{
 use crate::eligibility::{HumanSlotEvidence, MergeEligibility, Principal};
 use crate::judge::{CoverageTerminal, GateDecision};
 use crate::rounds::{
-    GateEvent, HumanAction, MAX_REJECTIONS_PER_ROUND, MAX_REVIEW_ROUNDS, RoundFoldError,
-    RoundStage, RoundState, apply_round_event,
+    DEFAULT_REVIEW_ROUNDS, GateEvent, HumanAction, MAX_REJECTIONS_PER_ROUND, RoundFoldError,
+    RoundStage, RoundState, apply_round_event, is_review_round_cap_reached,
+    is_review_round_exceeded, next_review_round_within, validate_review_max_rounds,
 };
 use crate::sha256_hex;
 use crate::submission::{
@@ -104,6 +105,7 @@ struct ModelOracle {
     accepted_head: Option<String>,
     round: u8,
     opened_rounds: u8,
+    max_rounds: u8,
     rejections_in_round: u8,
     coverage: Option<CoverageTerminal>,
     open_blocking_ids: BTreeSet<String>,
@@ -133,6 +135,7 @@ impl Default for ModelOracle {
             accepted_head: None,
             round: 0,
             opened_rounds: 0,
+            max_rounds: DEFAULT_REVIEW_ROUNDS,
             rejections_in_round: 0,
             coverage: None,
             open_blocking_ids: BTreeSet::new(),
@@ -206,13 +209,14 @@ impl ModelOracle {
             GateEvent::ManifestBuilt {
                 head_sha, round, ..
             } => {
-                if *round > MAX_REVIEW_ROUNDS {
+                if is_review_round_exceeded(*round, self.max_rounds) {
                     violations.push(ConformViolation {
                         line: line_no,
                         stream: "round".to_string(),
                         code: "i1_round_cap_exceeded".to_string(),
                         message: format!(
-                            "I1: manifest_built round {round} exceeded MAX_REVIEW_ROUNDS ({MAX_REVIEW_ROUNDS})"
+                            "I1: manifest_built round {round} exceeded MAX_REVIEW_ROUNDS ({})",
+                            self.max_rounds
                         ),
                     });
                 }
@@ -247,7 +251,12 @@ impl ModelOracle {
                         });
                         return;
                     }
-                    if self.opened_rounds >= MAX_REVIEW_ROUNDS || self.round >= MAX_REVIEW_ROUNDS {
+                    if next_review_round_within(
+                        usize::from(self.opened_rounds.max(self.round)),
+                        self.max_rounds,
+                    )
+                    .is_none()
+                    {
                         self.stage = OracleStage::NeedsHuman;
                         self.manifest_head = None;
                         self.accepted_head = None;
@@ -340,7 +349,7 @@ impl ModelOracle {
                             self.rejections_in_round = 0;
                             self.manifest_head = None;
                             self.coverage = Some(CoverageTerminal::Failed);
-                            if self.round >= MAX_REVIEW_ROUNDS {
+                            if is_review_round_cap_reached(self.round, self.max_rounds) {
                                 self.cap_reached_needs_human = true;
                             }
                         }
@@ -349,7 +358,7 @@ impl ModelOracle {
                         self.stage = OracleStage::NeedsHuman;
                         self.rejections_in_round = 0;
                         self.manifest_head = None;
-                        if self.round >= MAX_REVIEW_ROUNDS {
+                        if is_review_round_cap_reached(self.round, self.max_rounds) {
                             self.cap_reached_needs_human = true;
                         }
                     }
@@ -436,7 +445,7 @@ impl ModelOracle {
                             Verdict::RequestChanges => {
                                 self.manifest_head = None;
                                 self.rejections_in_round = 0;
-                                if self.round >= MAX_REVIEW_ROUNDS {
+                                if is_review_round_cap_reached(self.round, self.max_rounds) {
                                     self.stage = OracleStage::NeedsHuman;
                                     self.cap_reached_needs_human = true;
                                 } else {
@@ -825,7 +834,9 @@ impl ModelOracle {
         stream: &str,
         violations: &mut Vec<ConformViolation>,
     ) {
-        if self.opened_rounds > MAX_REVIEW_ROUNDS {
+        if validate_review_max_rounds(self.max_rounds).is_err()
+            || is_review_round_exceeded(self.opened_rounds, self.max_rounds)
+        {
             violations.push(ConformViolation {
                 line: line_no,
                 stream: stream.to_string(),
@@ -849,7 +860,7 @@ impl ModelOracle {
                 message: "I3: rejection counter or round counter violated".to_string(),
             });
         }
-        if (self.round >= MAX_REVIEW_ROUNDS
+        if (is_review_round_cap_reached(self.round, self.max_rounds)
             && self.stage == OracleStage::Revising
             && !self.human_decision_seen)
             || (self.cap_reached_needs_human
@@ -916,6 +927,22 @@ pub fn check_trace_conformance_with_guards(
     policy_breaker_ack: Option<&str>,
     guards: &ConformGuards,
 ) -> ConformReport {
+    check_trace_conformance_with_policy_rounds(
+        jsonl,
+        thresholds,
+        policy_breaker_ack,
+        guards,
+        DEFAULT_REVIEW_ROUNDS,
+    )
+}
+
+pub fn check_trace_conformance_with_policy_rounds(
+    jsonl: &str,
+    thresholds: Option<&BreakerThresholds>,
+    policy_breaker_ack: Option<&str>,
+    guards: &ConformGuards,
+    max_rounds: u8,
+) -> ConformReport {
     let effective_thresholds = thresholds.cloned().unwrap_or_default();
     let mut violations = Vec::new();
     if let Err(err) = effective_thresholds.validate() {
@@ -926,16 +953,30 @@ pub fn check_trace_conformance_with_guards(
             message: err,
         });
     }
+    if let Err(err) = validate_review_max_rounds(max_rounds) {
+        violations.push(ConformViolation {
+            line: 0,
+            stream: "round".to_string(),
+            code: err.code.as_str().to_string(),
+            message: err.message,
+        });
+    }
 
     let mut entries_checked = 0usize;
     let mut parse_errors = 0usize;
     let mut saw_round = false;
     let mut saw_breaker = false;
     let mut final_eligibility: Option<MergeEligibility> = None;
-    let mut round_state = RoundState::default();
+    let mut round_state = RoundState {
+        max_rounds,
+        ..RoundState::default()
+    };
     let mut breaker_events: Vec<BreakerEvent> = Vec::new();
     let mut breaker_report: Option<BreakerReport> = None;
-    let mut oracle = ModelOracle::default();
+    let mut oracle = ModelOracle {
+        max_rounds,
+        ..ModelOracle::default()
+    };
 
     for (idx, raw_line) in jsonl.lines().enumerate() {
         let line_no = idx + 1;
