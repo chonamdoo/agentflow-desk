@@ -6310,7 +6310,7 @@ impl Render for ThreadPane {
             .flex_col()
             .when(compact_starter_composer, |d| d.w_full().flex_shrink_0())
             .when(!compact_starter_composer, |d| {
-                d.min_h_0().size_full().overflow_hidden()
+                d.flex_1().min_h_0().size_full().overflow_hidden()
             })
             .bg(rgb(palette.bg));
 
@@ -6693,6 +6693,7 @@ impl Render for ThreadPane {
                 .flex_1()
                 .w_full()
                 .min_h_0()
+                .overflow_hidden()
                 .when_some(self.layout_probe.clone(), |el, probe| {
                     el.on_children_prepainted(move |children, _, _| {
                         if let Ok(mut map) = probe.lock() {
