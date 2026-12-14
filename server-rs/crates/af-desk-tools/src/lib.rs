@@ -16,6 +16,7 @@ pub mod settings_effect_gate;
 pub mod size_speed_gate;
 pub mod skill_eval;
 pub mod skills_ci;
+pub mod spacing_tokens;
 pub mod third_party_notices;
 pub mod token_codemod;
 pub mod ts_contracts;

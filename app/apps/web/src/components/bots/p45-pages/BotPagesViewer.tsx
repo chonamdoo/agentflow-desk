@@ -16,6 +16,8 @@ import {
   AF_SURFACE_WELL,
   tonePillStyle,
 } from "../bot-design-tokens";
+import type { PagePreview } from "./page-preview";
+import { StoredPage } from "./StoredPage";
 
 export interface BlobUrlApi {
   createObjectURL: (blob: Blob) => string;
@@ -262,7 +264,7 @@ export function decodeDataUriToBlob(dataUri: string, mimeType: string): Blob | n
 }
 
 export interface BotPagesViewerProps {
-  bundle: CompiledPageBundle;
+  bundle: CompiledPageBundle | PagePreview;
   blobApi?: BlobUrlApi;
   onShareRequest?: () => void;
   onRevokeShare?: () => void;
@@ -536,13 +538,17 @@ export function BotPagesViewer({
         </div>
       ) : null}
 
-      <iframe
-        data-testid="sandboxed-page-iframe"
-        title={bundle.title}
-        sandbox={bundle.sandboxAttr}
-        srcDoc={bundle.html}
-        className="min-h-[280px] w-full rounded-[12px] border border-[var(--line,var(--border))] bg-white"
-      />
+      {"blocks" in bundle ? (
+        <StoredPage page={bundle} />
+      ) : (
+        <iframe
+          data-testid="sandboxed-page-iframe"
+          title={bundle.title}
+          sandbox=""
+          srcDoc={bundle.html}
+          className="min-h-[280px] w-full rounded-[12px] border border-[var(--line,var(--border))] bg-white"
+        />
+      )}
     </section>
   );
 }

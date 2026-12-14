@@ -142,10 +142,10 @@ pub fn resolve_named_target(db: &DeskDb, name: &str) -> Result<TargetResolution,
         });
     }
     let wanted = name.trim().to_lowercase();
-    let released = db.list_projects(true)?.iter().any(|p| {
-        p.archived_at.is_some()
-            && (p.name.trim().to_lowercase() == wanted || p.slug.to_lowercase() == wanted)
-    });
+    let released = db
+        .list_projects(true)?
+        .iter()
+        .any(|p| p.archived_at.is_some() && p.matches_normalized_target(&wanted));
     let candidates = db
         .list_projects(false)?
         .iter()
@@ -190,6 +190,48 @@ mod tests {
 
     fn date() -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 12, 8).expect("date")
+    }
+
+    #[test]
+    fn home_targets_resolve_legacy_slug_and_alias_until_archived() {
+        let db =
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+                 VALUES ('old', 'local', 'Original', ?1, '/old', '2026-01-01', '2026-01-01')",
+                ["\tLeGaCy 이름 "],
+            )?;
+            Ok(())
+        })
+        .expect("seed legacy project");
+        let old = db.get_project("old").expect("old");
+        let wire = json!(old);
+        let alias = wire["slug"].as_str().expect("alias");
+        let targets = ["  legacy 이름 ", alias];
+        for target in targets {
+            assert_eq!(
+                resolve_named_target(&db, target).expect("active"),
+                TargetResolution::Exact(candidate(&old))
+            );
+        }
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE projects SET archived_at = '2026-01-02' WHERE id = 'old'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("archive project");
+        for target in targets {
+            assert_eq!(
+                resolve_named_target(&db, target).expect("archived"),
+                TargetResolution::Ambiguous {
+                    reason: AmbiguityReason::ReleasedName,
+                    candidates: Vec::new(),
+                }
+            );
+        }
     }
 
     #[test]

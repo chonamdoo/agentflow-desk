@@ -13,7 +13,6 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { serverOrigin, useClient } from "@/lib/api";
 import { createFetcher } from "@/lib/api/http";
-import { useConnectionStore } from "@/stores/connection";
 import { mockUsageApi } from "./mock-data";
 
 /** The `/api/usage` endpoints (§12.6). */
@@ -78,7 +77,7 @@ function breakdownQueryString(q: UsageBreakdownQuery): string {
 }
 
 export function createHttpUsageApi(origin: string): UsageApi {
-  const http = createFetcher(origin, () => useConnectionStore.getState().setAuth("unauthorized"));
+  const http = createFetcher(origin);
   const enc = encodeURIComponent;
   return {
     report: (q) => http.get(`/usage/report?${queryString(q)}`, (v) => UsageReport.parse(v)),

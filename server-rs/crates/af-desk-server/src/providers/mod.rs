@@ -7,6 +7,7 @@ pub mod agy_usage_probe;
 pub mod claude;
 pub mod claude_isolation;
 pub mod codex;
+pub mod contract;
 pub mod drivers;
 pub mod live_progress;
 
@@ -57,6 +58,12 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub fn skill_transport(self) -> SkillTransport {
+                match self {
+                    $(SupportedProvider::$variant => <$adapter as ProviderAdapter>::SKILL_TRANSPORT),+
+                }
+            }
+
             /// Builds a `TurnTransport` for the given normalized `TurnRequest`.
             pub fn launch(self, request: &TurnRequest<'_>) -> TurnTransport {
                 match self {
@@ -71,8 +78,7 @@ macro_rules! supported_providers {
             pub(crate) fn try_launch_in(self, data_dir: Option<&Path>, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
                 ensure_provider_supports_permission(data_dir, self, request.permission)?;
                 match self {
-                    SupportedProvider::Claude => ClaudeAdapter.try_launch(request),
-                    SupportedProvider::Codex | SupportedProvider::Agy => Ok(self.launch(request)),
+                    $(SupportedProvider::$variant => $adapter.checked_launch(request)),+
                 }
             }
 
@@ -1086,6 +1092,10 @@ pub trait PermissionMapping {
 
 /// Builds the concrete process or ACP session launch plan for a turn request.
 pub trait TurnLauncher {
+    fn checked_launch(&self, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
+        Ok(self.launch(request))
+    }
+
     fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport;
 }
 
@@ -1117,7 +1127,16 @@ pub trait QuotaProbe {
 pub trait ProviderAdapter:
     PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
 {
+    const SKILL_TRANSPORT: SkillTransport = SkillTransport::Host;
     const DESCRIPTOR: ProviderDescriptor;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SkillTransport {
+    Host,
+    Stdio,
+    StdioConfig,
+    SandboxedStdio,
 }
 
 /// Clamped, non-bypassable permission state resolved for a single turn.

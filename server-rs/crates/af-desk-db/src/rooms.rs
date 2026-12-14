@@ -359,6 +359,8 @@ pub struct RoomSendKey {
     digest: String,
 }
 
+pub type RoomSendPublishHook<'a> = &'a mut dyn FnMut(&Connection) -> Result<Vec<String>, DbError>;
+
 #[derive(Serialize, Deserialize)]
 struct RoomSendReceipt<'a> {
     digest: &'a str,
@@ -400,6 +402,23 @@ impl RoomSendKey {
                 code: "room_message_id_conflict",
                 message: "clientMessageId already identifies a different room request".to_owned(),
             });
+        }
+        if let Some(id) = receipt.queue {
+            match crate::room_summary::replay_launch_state_on_conn(conn, room_id, id)? {
+                Some(crate::room_summary::QueueLaunchState::Unknown) => {
+                    return Err(DbError::Conflict {
+                        code: "room_queue_launch_uncertain",
+                        message: "Queued request execution outcome is unknown; re-check status before retrying".to_owned(),
+                    });
+                }
+                Some(crate::room_summary::QueueLaunchState::Reserved) => {
+                    return Err(DbError::Conflict {
+                        code: "room_queue_launch_reserved",
+                        message: "Queued request is currently reserved for execution".to_owned(),
+                    });
+                }
+                Some(crate::room_summary::QueueLaunchState::Accepted) | None => {}
+            }
         }
         let row = load_room_row(conn, room_id)?;
         let mut out = serialize_room_summary(conn, &row, true)?;
@@ -513,6 +532,36 @@ pub(crate) fn load_room_members(conn: &Connection, room_id: &str) -> Result<Vec<
         .query_map([room_id], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+pub(crate) fn active_room_member_on_conn(
+    conn: &Connection,
+    room_id: &str,
+    bot_id: &str,
+) -> Result<Option<Value>, DbError> {
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM p4_room_members WHERE room_id = ?1 AND bot_id = ?2)",
+        params![room_id, bot_id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
+    let bot = match crate::read_bots::get_bot_on_conn(conn, bot_id) {
+        Ok(bot) => bot,
+        Err(DbError::NotFound { .. }) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if bot["botId"] != bot_id || bot["state"] != "active" || bot["roomEligible"] != true {
+        return Ok(None);
+    }
+    match crate::read_bots::ensure_bot_exec_host_local_ready_on_conn(conn, bot_id) {
+        Ok(_) => Ok(Some(bot)),
+        Err(DbError::InvalidInput {
+            code: "host_unavailable",
+            ..
+        }) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 fn canonical_sender_role(origin_class: &str) -> &str {
@@ -1192,6 +1241,8 @@ pub(crate) fn open_fresh_chain_tx(
         params![chain_id, now_ms, room.room_id],
     )?;
     set_room_meta_tx(tx, &room.room_id, "halt_reason", None)?;
+    set_room_meta_tx(tx, &room.room_id, "active_queue_launch", None)?;
+    set_room_meta_tx(tx, &room.room_id, "queue_retry_scope", None)?;
     room.active_chain_id = Some(chain_id.clone());
     room.hops = 0;
     room.pending_pipeline_index = 0;
@@ -1463,12 +1514,24 @@ fn halt_room_budget_tx(
     Ok(())
 }
 
-fn halt_room_loop_tx(
+pub(crate) fn halt_room_loop_tx(
     tx: &Connection,
     room: &RoomRow,
     chain_id: &str,
     reason: &str,
     bot_id: Option<&str>,
+    now_ms: i64,
+) -> Result<(), DbError> {
+    halt_room_loop_with_evidence_tx(tx, room, chain_id, reason, bot_id, None, now_ms)
+}
+
+pub(crate) fn halt_room_loop_with_evidence_tx(
+    tx: &Connection,
+    room: &RoomRow,
+    chain_id: &str,
+    reason: &str,
+    bot_id: Option<&str>,
+    evidence_json: Option<&str>,
     now_ms: i64,
 ) -> Result<(), DbError> {
     let changed = tx.execute(
@@ -1499,7 +1562,7 @@ fn halt_room_loop_tx(
             prompt: None,
             status: "pending",
             options_json: None,
-            evidence_json: None,
+            evidence_json,
             expires_at: None,
             now_ms,
         },
@@ -2660,13 +2723,10 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let room = load_room_row(tx, room_id)?;
-                if matches!(
-                    room.state.as_str(),
-                    "ARCHIVED" | "ESTOPPED" | "HALTED_LOOP" | "HALTED_BUDGET"
-                ) {
+                if !matches!(room.state.as_str(), "TURN_ACTIVE" | "ROUTING") {
                     return Err(DbError::Conflict {
                         code: "room_not_active",
-                        message: format!("Room {room_id} is halted or archived ({})", room.state),
+                        message: format!("Room {room_id} is not active ({})", room.state),
                     });
                 }
                 if let Some(expected) = expected_chain_id
@@ -2676,6 +2736,21 @@ impl DeskDb {
                         code: "room_chain_superseded",
                         message: format!("Room {room_id} moved to a newer chain"),
                     });
+                }
+                if let Some(cid) = expected_chain_id.or(room.active_chain_id.as_deref()) {
+                    let status: Option<String> = tx
+                        .query_row(
+                            "SELECT status FROM p4_room_chains WHERE chain_id = ?1 LIMIT 1",
+                            [cid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if status.as_deref() != Some("open") {
+                        return Err(DbError::Conflict {
+                            code: "room_chain_superseded",
+                            message: format!("Room {room_id} chain {cid} is no longer open"),
+                        });
+                    }
                 }
                 tx.execute(
                     "UPDATE p4_rooms
@@ -3221,7 +3296,7 @@ impl DeskDb {
         body: &Value,
         grant_flags: &crate::room_summary::RoomGrantFlags,
         key: Option<&RoomSendKey>,
-        publish: Option<&mut dyn FnMut(&Connection) -> Result<Vec<String>, DbError>>,
+        publish: Option<RoomSendPublishHook<'_>>,
     ) -> Result<Value, DbError> {
         self.send_p4_room_message_inner(room_id, body, Some(grant_flags), key, publish)
     }
@@ -3232,7 +3307,7 @@ impl DeskDb {
         body: &Value,
         grant_flags: Option<&crate::room_summary::RoomGrantFlags>,
         key: Option<&RoomSendKey>,
-        publish: Option<&mut dyn FnMut(&Connection) -> Result<Vec<String>, DbError>>,
+        publish: Option<RoomSendPublishHook<'_>>,
     ) -> Result<Value, DbError> {
         if key.is_none() && body.get("clientMessageId").is_some_and(|id| !id.is_null()) {
             return Err(DbError::InvalidInput {

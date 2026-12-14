@@ -839,7 +839,7 @@ fn bot_mentions<'a, 'p>(
         let before = &prompt[..index];
         if masked[index]
             || before.ends_with(|ch: char| {
-                !is_mention_prefix_boundary(ch) && !(direct && matches!(ch, ',' | '，' | '、'))
+                !(is_mention_prefix_boundary(ch) || direct && matches!(ch, ',' | '，' | '、'))
             })
         {
             return None;
@@ -2167,23 +2167,6 @@ async fn load_turn_context(
     .map_err(bot_db_error)
 }
 
-pub(crate) fn collect_pinned_skill_events_from_db(db: &DeskDb, bot_id: &str, out: &mut Vec<Value>) {
-    let Ok(skills) = db.list_bot_skills(bot_id) else {
-        return;
-    };
-    for skill in skills {
-        let Some(name) = skill
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| skill.get("skillId").and_then(Value::as_str))
-        else {
-            continue;
-        };
-        push_activity_event(out, "skill", name, "활성 스킬");
-    }
-}
-
 #[derive(Clone)]
 struct BotUsageAttribution {
     session_id: String,
@@ -2977,7 +2960,7 @@ impl BotCliTurn {
                 }
                 let model = crate::policy_shadow::resolved_model_for_cli(&resolved.resolved_model);
                 let mut skill_events = Vec::new();
-                collect_pinned_skill_events_from_db(db, &bot_id_for_db, &mut skill_events);
+
                 let base_instructions = db.get_bot_effective_instructions_md(&bot_id_for_db)?;
                 let bot_tone_section = db
                     .get_bot_tone_file(&bot_id_for_db)?
@@ -3405,7 +3388,25 @@ impl BotCliTurn {
             staged_ro_attachments.as_ref(),
             &mut owned_launch_extra_dirs,
         );
-        let (exec_transport, readonly_mcp_session, _skill_mcp_session, _external_mcp_session) =
+        let transport = SupportedProvider::from_id(&self.provider)
+            .ok()
+            .map(|p| p.skill_transport())
+            .or_else(|| {
+                (LegacySubagentHarness::from_id(&self.provider).is_some()
+                    && tool_profile == ToolProfile::ReadOnlyExplorer)
+                    .then_some(crate::providers::SkillTransport::Host)
+            });
+        let skill_context = crate::skill_mcp::BotSkillContext::prepare(
+            Arc::clone(&self.db),
+            cancel_ctx.runtime.data_dir.clone(),
+            &self.bot_id,
+            transport,
+            effective_permission,
+            pass.pass_context,
+            (&effective_prompt, pass.prompt),
+        )
+        .await;
+        let (exec_transport, readonly_mcp_session, _external_mcp_session) =
             if let Ok(provider) = SupportedProvider::from_id(&self.provider) {
                 let session =
                     crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot_with_budget(
@@ -3416,18 +3417,6 @@ impl BotCliTurn {
                         Some(self.readonly_mcp_budget.clone()),
                     )
                     .await;
-                let skill_mcp_session =
-                    if effective_permission.allows_skill_mcp(IsolationScope::Bot) {
-                        crate::skill_mcp::maybe_prepare_bot_skill_mcp(
-                            Arc::clone(&self.db),
-                            cancel_ctx.runtime.data_dir.clone(),
-                            &self.bot_id,
-                            provider,
-                        )
-                        .await
-                    } else {
-                        None
-                    };
                 let external_mcp_session =
                     crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
                         &self.db,
@@ -3439,17 +3428,11 @@ impl BotCliTurn {
                         Some(&self.bot_id),
                     )
                     .await;
-                let effective_instructions = match skill_mcp_session.as_ref() {
-                    Some(active) if !active.compact_index_section.is_empty() => pass
-                        .instructions
-                        .clone()
-                        .with_section(&active.compact_index_section),
-                    _ => pass.instructions.clone(),
-                };
+                let effective_instructions = skill_context.instructions(pass.instructions);
                 let transport = match provider.try_launch_in(
                     Some(&cancel_ctx.runtime.data_dir),
                     &TurnRequest {
-                        prompt: &effective_prompt,
+                        prompt: &skill_context.prompt,
                         resume_token: pass.resume_token,
                         model: effective_model,
                         effort: self.effort.as_deref(),
@@ -3461,9 +3444,7 @@ impl BotCliTurn {
                         routing,
                         readonly_mcp: session.as_ref().map(|item| item.attachment.clone()),
                         session_work_items_mcp: None,
-                        skill_mcp: skill_mcp_session
-                            .as_ref()
-                            .map(|item| item.attachment.clone()),
+                        skill_mcp: skill_context.attachment(),
                         external_mcp: external_mcp_session
                             .as_ref()
                             .map(|item| item.attachment.clone()),
@@ -3486,13 +3467,12 @@ impl BotCliTurn {
                 (
                     BotPassTransport::Official(transport),
                     session,
-                    skill_mcp_session,
                     external_mcp_session,
                 )
             } else if let Some(legacy) = LegacySubagentHarness::from_id(&self.provider) {
                 let mut spawn = legacy_readonly_subagent_invocation(
                     legacy,
-                    &effective_prompt,
+                    &skill_context.prompt,
                     None,
                     effective_model,
                     pass.instructions.as_deref(),
@@ -3516,7 +3496,6 @@ impl BotCliTurn {
                         spawn,
                         harness: legacy,
                     },
-                    None,
                     None,
                     None,
                 )
@@ -3771,6 +3750,7 @@ impl BotCliTurn {
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: self.file_sink.clone(),
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: Some(acp_cancel_rx),
             };
             let evidence_for_turn = Arc::clone(&evidence_sink);
@@ -3861,7 +3841,7 @@ impl BotCliTurn {
                 }
                 Err((err, snapshot_evidence(&evidence_sink)))
             }
-            BotPassOutcome::Finished(Ok(output)) => {
+            BotPassOutcome::Finished(Ok(mut output)) => {
                 if !persisted.load(Ordering::Acquire) && output.usage.is_some() {
                     self.persist_pass_usage(target, output.usage.as_ref()).await;
                     persisted.store(true, Ordering::Release);
@@ -3876,6 +3856,10 @@ impl BotCliTurn {
                         snapshot_evidence(&evidence_sink),
                     ));
                 }
+                crate::session_runner::merge_activity_events(
+                    &mut output.parsed.tool_events,
+                    &skill_context.events,
+                );
                 Ok(BotPassOutput {
                     text: output.parsed.text,
                     resume_token: output.parsed.resume_token.filter(|_| {
@@ -11126,6 +11110,7 @@ done
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             |_| {},

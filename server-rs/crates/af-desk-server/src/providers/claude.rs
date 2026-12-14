@@ -766,6 +766,7 @@ pub use auto_mode_fallback::{
 pub struct ClaudeAdapter;
 
 impl ProviderAdapter for ClaudeAdapter {
+    const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::StdioConfig;
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: "claude",
         aliases: &["claude-code"],
@@ -1423,6 +1424,10 @@ impl ClaudeAdapter {
 }
 
 impl TurnLauncher for ClaudeAdapter {
+    fn checked_launch(&self, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
+        self.try_launch(request)
+    }
+
     fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport {
         self.try_launch(request)
             .unwrap_or_else(|err| panic!("claude isolation check failed closed: {err}"))

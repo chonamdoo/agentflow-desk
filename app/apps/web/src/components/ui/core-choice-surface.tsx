@@ -229,7 +229,12 @@ export function CoreChoiceSurface({
   const canPick = selectable && !pending && !submitted;
   const showUnverified = view.heading.length > 0;
   return (
-    <GenUiFrame agentName="에이전트" data-genui-kind="choice_list" className="min-w-0 max-w-full">
+    <GenUiFrame
+      agentName="에이전트"
+      data-genui-kind="choice_list"
+      data-readonly={!selectable ? "true" : undefined}
+      className="min-w-0 max-w-full"
+    >
       <div data-slot="genui-choice-list" className="flex min-w-0 flex-col gap-1.5">
         {view.title && <p className="mb-1.5 break-words t-ui text-fg">{view.title}</p>}
         <DecisionCardHeader

@@ -462,7 +462,7 @@ fn render_streaming_markdown_preview(
     };
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
-            MessageBlock::Prose(prose) => {
+            MessageBlock::Prose(prose) | MessageBlock::A2UiSentinel { raw: prose, .. } => {
                 content = content.child(
                     div()
                         .w_full()

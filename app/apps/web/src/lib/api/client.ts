@@ -57,7 +57,6 @@ import type {
   RestoreInboxResponse,
   ReviewSessionRequest,
   ReviewSessionResponse,
-  Role,
   RuntimeResponse,
   Session,
   SessionDetail,
@@ -72,12 +71,15 @@ import type {
   SlashCommand,
   Snapshot,
   SpeechSummaryResponse,
+  StarterIssueRevalidationResponse,
+  StarterIssuesListResponse,
   StartSessionRequestInit,
   StartSessionResponse,
   StartSideChatRequest,
   StartSideChatResponse,
   ToolOutputResponse,
   TranscriptSearchResponse,
+  TranscriptSearchRole,
   UiServerMessage,
   UpdateProjectRequest,
   UpdateSessionRequest,
@@ -86,6 +88,7 @@ import type {
 } from "@codeden/contracts";
 import type { ProviderBinding } from "@codeden/contracts/bots";
 import type { CommentPolicyReport } from "@/components/ui/decision-card";
+import type { DraftScope } from "@/stores/connection";
 import type { AutomationsApi } from "./automations-api";
 import type { FactoryApi } from "./factory-api";
 import type {
@@ -127,7 +130,7 @@ export interface TranscriptSearchRequest {
   q: string;
   projectId?: string;
   /** Only sessions with this role. */
-  role?: Role;
+  role?: TranscriptSearchRole;
   /** False leaves out archived sessions (they are included by default). */
   includeArchived?: boolean;
   /** The previous page's `nextCursor`. */
@@ -188,6 +191,13 @@ export interface SetBotRouteStepsBody {
  */
 export interface CodeDenClient extends AfCompositionsApi {
   readonly kind: "http" | "mock";
+  readonly draftIdentity?: {
+    readonly origin: string;
+    read(
+      signal: AbortSignal,
+      onUnauthorized: () => void,
+    ): Promise<{ scope: DraftScope; instanceId: string } | null>;
+  };
 
   // Realtime (§6): snapshot, then subscribe from its seq.
   getSnapshot(): Promise<Snapshot>;
@@ -242,6 +252,14 @@ export interface CodeDenClient extends AfCompositionsApi {
       >,
     ): Promise<ExecutionDecision>;
     candidates(): Promise<{ provider: string; model: string; account: string }[]>;
+  };
+  starterIssues?: {
+    list(projectId: string, opts?: { limit?: number }): Promise<StarterIssuesListResponse>;
+    revalidate(
+      projectId: string,
+      issueNumber: number,
+      opts?: { repo?: string; forSend?: boolean },
+    ): Promise<StarterIssueRevalidationResponse>;
   };
   stopSession(sessionId: string): Promise<"pending" | undefined>;
   /**

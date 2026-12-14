@@ -59,6 +59,8 @@ const MULTI_PLATFORM_UI_DESIGN_SKILL_ID: &str = "multi-platform-ui-design";
 const MULTI_PLATFORM_UI_DESIGN_SKILL_VERSION: &str = "1.0.1";
 const CODEBASE_GARDENER_SKILL_ID: &str = "codebase-gardener";
 const CODEBASE_GARDENER_SKILL_VERSION: &str = "1.0.0";
+const WRITING_EDITOR_SKILL_ID: &str = "write-for-work";
+const WRITING_EDITOR_SKILL_VERSION: &str = "1.0.0";
 
 pub fn is_market_research_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
     let template_match = origin_template_id
@@ -91,21 +93,45 @@ pub fn is_codebase_gardener_bot(slug: &str, origin_template_id: Option<&str>) ->
         || normalized_slug.starts_with("codebase-gardener-")
 }
 
-fn default_skill_spec_for_bot(
-    slug: &str,
-    origin_template_id: Option<&str>,
-) -> Option<(&'static str, &'static str)> {
-    if is_market_research_bot(slug, origin_template_id) {
-        Some((DEEP_RESEARCH_SKILL_ID, DEEP_RESEARCH_SKILL_VERSION))
+fn is_writing_editor_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
+    match origin_template_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        Some(id) => matches!(id, "writing-editor" | "writing_editor"),
+        None => {
+            let slug = slug.trim();
+            slug == "writing-editor"
+                || slug.strip_prefix("writing-editor-").is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                })
+        }
+    }
+}
+
+type SkillSpec = (&'static str, &'static str);
+
+pub(super) fn default_template_skills(id: &str) -> &'static [SkillSpec] {
+    default_skills_for_bot("", Some(id))
+}
+
+fn default_skills_for_bot(slug: &str, origin_template_id: Option<&str>) -> &'static [SkillSpec] {
+    if is_writing_editor_bot(slug, origin_template_id) {
+        &[
+            (WRITING_EDITOR_SKILL_ID, WRITING_EDITOR_SKILL_VERSION),
+            ("edit-manuscript", "1.0.0"),
+        ]
+    } else if is_market_research_bot(slug, origin_template_id) {
+        &[(DEEP_RESEARCH_SKILL_ID, DEEP_RESEARCH_SKILL_VERSION)]
     } else if is_ui_design_bot(slug, origin_template_id) {
-        Some((
+        &[(
             MULTI_PLATFORM_UI_DESIGN_SKILL_ID,
             MULTI_PLATFORM_UI_DESIGN_SKILL_VERSION,
-        ))
+        )]
     } else if is_codebase_gardener_bot(slug, origin_template_id) {
-        Some((CODEBASE_GARDENER_SKILL_ID, CODEBASE_GARDENER_SKILL_VERSION))
+        &[(CODEBASE_GARDENER_SKILL_ID, CODEBASE_GARDENER_SKILL_VERSION)]
     } else {
-        None
+        &[]
     }
 }
 
@@ -116,10 +142,20 @@ pub fn ensure_default_skills_for_bot(
     slug: &str,
     origin_template_id: Option<&str>,
 ) -> Result<bool, String> {
-    let Some((skill_id, skill_version)) = default_skill_spec_for_bot(slug, origin_template_id)
-    else {
-        return Ok(false);
-    };
+    let mut installed = false;
+    for &(skill_id, skill_version) in default_skills_for_bot(slug, origin_template_id) {
+        installed |= ensure_default_skill(db, bots_root, bot_id, skill_id, skill_version)?;
+    }
+    Ok(installed)
+}
+
+fn ensure_default_skill(
+    db: &af_desk_db::DeskDb,
+    bots_root: &Path,
+    bot_id: &str,
+    skill_id: &str,
+    skill_version: &str,
+) -> Result<bool, String> {
     let releases = af_skill_bundle::registry::reviewed_releases().map_err(|e| e.to_string())?;
     let existing = db.list_bot_skills(bot_id).map_err(|e| e.to_string())?;
     let installed_tree = existing
@@ -526,6 +562,12 @@ fn check_existing_dir_no_symlink(path: &Path) -> Result<bool, PathGuardError> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err((StatusCode::BAD_REQUEST, "invalid_path", err.to_string())),
     }
+}
+
+pub(super) fn default_bots_root(ctx: &Batch3Context<'_>) -> PathBuf {
+    desk_storage_root(ctx)
+        .map(|(_, canon)| canon.join("bots"))
+        .unwrap_or_else(|_| ctx.db.data_dir().unwrap_or(ctx.data_dir).join("bots"))
 }
 
 fn desk_storage_root(ctx: &Batch3Context<'_>) -> Result<(PathBuf, PathBuf), PathGuardError> {
@@ -2288,6 +2330,52 @@ fn room_sender(ctx: &Batch3Context<'_>, room: &str) -> Option<RoomSender> {
     })
 }
 
+fn room_send_error_response(
+    err: af_desk_db::DbError,
+    ctx: &Batch3Context<'_>,
+    b1: &crate::routes_batch1::Batch1Context<'_>,
+) -> Response<Full<Bytes>> {
+    match err {
+        af_desk_db::DbError::Conflict { code, message }
+            if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+        {
+            crate::providers::agy_read_only_unavailable_response_with_message(
+                Some(ctx.data_dir),
+                &message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
+        af_desk_db::DbError::Conflict { code, message }
+            if matches!(
+                code,
+                "room_queue_launch_uncertain" | "room_queue_launch_reserved"
+            ) =>
+        {
+            let launch_state = if code == "room_queue_launch_uncertain" {
+                "unknown"
+            } else {
+                "reserved"
+            };
+            json_response_opts(
+                StatusCode::CONFLICT,
+                &json!({
+                    "error": {
+                        "code": code,
+                        "message": message,
+                        "state": launch_state,
+                    },
+                    "state": launch_state,
+                    "launchState": launch_state,
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
+        other => db_error_response(other, b1),
+    }
+}
+
 async fn handle_rooms_route(
     method: &Method,
     sub: &str,
@@ -2417,9 +2505,19 @@ async fn handle_rooms_route(
         let rid = rest.to_string();
         return match *method {
             Method::GET => {
-                let res = run_db(ctx.db, move |db| db.get_p4_room(&rid)).await;
+                let data_dir = ctx.data_dir.to_path_buf();
+                let res = run_db(ctx.db, move |db| {
+                    let (_, reconciled) = crate::room_runner::reconcile_room_unknown_queue_launches(
+                        db, &data_dir, &rid,
+                    );
+                    Ok((db.get_p4_room(&rid)?, reconciled))
+                })
+                .await;
                 Some(match res {
-                    Ok(mut v) => {
+                    Ok((mut v, reconciled)) => {
+                        if reconciled {
+                            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        }
                         if let Some(sender) = room_sender(ctx, rest) {
                             v["roomSendScope"] = Value::String(sender.scope);
                         }
@@ -2569,7 +2667,7 @@ async fn handle_rooms_route(
                         ));
                     }
                     Ok((None, key)) => Some(key),
-                    Err(err) => return Some(db_error_response(err, &b1)),
+                    Err(err) => return Some(room_send_error_response(err, ctx, &b1)),
                 }
             } else {
                 None
@@ -2749,17 +2847,7 @@ async fn handle_rooms_route(
             .unwrap_or_else(|err| Err(af_desk_db::DbError::Io(std::io::Error::other(err))));
             Some(match res {
                 Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-                Err(af_desk_db::DbError::Conflict { code, message })
-                    if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
-                {
-                    crate::providers::agy_read_only_unavailable_response_with_message(
-                        Some(ctx.data_dir),
-                        &message,
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    )
-                }
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => room_send_error_response(err, ctx, &b1),
             })
         }
         "advance" => {
@@ -3911,9 +3999,7 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let bots_root = desk_storage_root(ctx)
-                .map(|(_, canon)| canon.join("bots"))
-                .unwrap_or_else(|_| ctx.db.data_dir().unwrap_or(ctx.data_dir).join("bots"));
+            let bots_root = default_bots_root(ctx);
             let create_actor = ctx.actor.to_string();
             let res = run_db(ctx.db, move |db| {
                 let bot = db.create_bot_with_actor(&body, &create_actor)?;

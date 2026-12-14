@@ -12,6 +12,7 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::{db_error_response, resolve_contained_path, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
@@ -92,7 +93,13 @@ pub async fn handle(
             }
             detected_pre = Some(det);
         }
-        let res = run_db(ctx.db, move |db| db.create_project(&normalized)).await;
+        let res = run_db(ctx.db, move |db| {
+            let registry = Registry::aliases(db)?;
+            let (mut project, created) = db.create_project(&normalized)?;
+            registry.public_id(&mut project.id);
+            Ok((project, created))
+        })
+        .await;
         return Some(match res {
             Ok((project, created)) => {
                 if created && let Some(ref srv) = ctx.server_state {
@@ -184,7 +191,7 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let ids: Vec<String> = body
+        let mut ids: Vec<String> = body
             .get("projectIds")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -194,7 +201,15 @@ pub async fn handle(
                     .collect()
             })
             .unwrap_or_default();
-        let res = run_db(ctx.db, move |db| db.reorder_projects(&ids)).await;
+        let res = run_db(ctx.db, move |db| {
+            let registry = Registry::aliases(db)?;
+            for id in &mut ids {
+                registry.storage_id(id);
+            }
+            db.reorder_projects(&ids)?;
+            Ok(Registry::load(db, false)?.projects)
+        })
+        .await;
         return Some(match res {
             Ok(projects) => json_response_opts(
                 StatusCode::OK,
@@ -221,15 +236,21 @@ pub async fn handle(
 
     if let Some(rest) = path.strip_prefix("/projects/") {
         let mut parts = rest.splitn(2, '/');
-        let id = parts.next().unwrap_or_default().to_string();
+        let mut id = parts.next().unwrap_or_default().to_string();
         if !id.is_empty() {
+            let registry = match run_db(ctx.db, Registry::aliases).await {
+                Ok(registry) => registry,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            registry.storage_id(&mut id);
             match (method, parts.next()) {
                 (&Method::GET | &Method::HEAD, Some("config-diagnostics")) => {
                     let project = match run_db(ctx.db, move |db| db.get_project(&id)).await {
                         Ok(proj) => proj,
                         Err(err) => return Some(db_error_response(err, &b1)),
                     };
-                    let project_id = project.id.clone();
+                    let mut project_id = project.id;
+                    registry.public_id(&mut project_id);
                     let project_path = PathBuf::from(&project.path);
                     let diag = match tokio::task::spawn_blocking(move || {
                         diagnose_project_config(&project_path)
@@ -307,7 +328,8 @@ pub async fn handle(
                     }
                     let res = run_db(ctx.db, move |db| db.update_project(&id, &body)).await;
                     return Some(match res {
-                        Ok(proj) => {
+                        Ok(mut proj) => {
+                            registry.public_id(&mut proj.id);
                             json_response_opts(StatusCode::OK, &proj, ctx.csp_host, ctx.skip_csp)
                         }
                         Err(err) => db_error_response(err, &b1),
@@ -316,7 +338,8 @@ pub async fn handle(
                 (&Method::POST, Some("refresh")) => {
                     let res = run_db(ctx.db, move |db| db.refresh_project_git(&id)).await;
                     return Some(match res {
-                        Ok(proj) => {
+                        Ok(mut proj) => {
+                            registry.public_id(&mut proj.id);
                             json_response_opts(StatusCode::OK, &proj, ctx.csp_host, ctx.skip_csp)
                         }
                         Err(err) => db_error_response(err, &b1),
@@ -331,7 +354,8 @@ pub async fn handle(
                             .await;
                     }
                     return Some(match res {
-                        Ok(proj) => {
+                        Ok(mut proj) => {
+                            registry.public_id(&mut proj.id);
                             json_response_opts(StatusCode::OK, &proj, ctx.csp_host, ctx.skip_csp)
                         }
                         Err(err) => db_error_response(err, &b1),
@@ -526,7 +550,7 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
                     ctx.skip_csp,
                 );
             };
-            let proj = match run_db(ctx.db, move |db| db.get_project(&pid)).await {
+            let proj = match run_db(ctx.db, move |db| Registry::project(db, &pid)).await {
                 Ok(p) => p,
                 Err(err) => return db_error_response(err, &b1),
             };

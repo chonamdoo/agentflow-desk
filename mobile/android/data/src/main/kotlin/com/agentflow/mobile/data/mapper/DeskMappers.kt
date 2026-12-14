@@ -438,6 +438,7 @@ object DeskMappers {
         approvals: List<BotApprovalItem>,
         nowMs: Long,
         zone: ZoneId = ZoneId.systemDefault(),
+        parallelReviewAvailable: Boolean = false,
     ): List<BoardCard> {
         val cards = mutableListOf<BoardCard>()
         approvals.forEach { item ->
@@ -478,6 +479,7 @@ object DeskMappers {
                         run.attempt?.takeIf { it.n > 0 }?.let { append(" · ").append(it.task).append(" #").append(it.n) }
                     }
                 }
+                val headSha = project.prs.firstOrNull { it.run == run.run }?.sha?.takeIf { it.isNotBlank() }
                 cards += BoardCard(
                     id = "run:${project.id}:${run.run}",
                     title = title,
@@ -490,6 +492,13 @@ object DeskMappers {
                     projectId = project.id,
                     runId = run.run,
                     avatarSeed = "${project.id}/${run.run}",
+                    parallelReview = ParallelReviewMapper.mapRunReview(
+                        runId = run.run,
+                        projectId = project.id,
+                        headSha = headSha,
+                        dto = run.review,
+                        parallelReviewAvailable = parallelReviewAvailable,
+                    ),
                 )
             }
             project.cards.filter { it.run == null }.forEach { card ->
@@ -897,18 +906,23 @@ object DeskMappers {
         )
     }
 
-    fun mapEvidenceTargets(af: AfStateDto?, sessions: List<SessionDto>): List<EvidenceTarget> {
+    fun mapEvidenceTargets(
+        af: AfStateDto?,
+        sessions: List<SessionDto>,
+        parallelReviewAvailable: Boolean = false,
+    ): List<EvidenceTarget> {
         val out = mutableListOf<EvidenceTarget>()
         af?.projects.orEmpty().forEach { project ->
             val titlesByRun = project.cards.mapNotNull { card -> card.run?.let { it to card } }.toMap()
             project.runs.forEach { run ->
+                val headSha = project.prs.firstOrNull { it.run == run.run }?.sha?.takeIf { it.isNotBlank() }
                 out += EvidenceTarget(
                     runId = run.run,
                     projectId = project.id,
                     title = titlesByRun[run.run]?.title?.takeIf { it.isNotBlank() } ?: run.run,
                     cardState = mapCardState(run.cardState),
                     sessionId = sessions.firstOrNull { (it.afRun ?: it.afRunCamel) == run.run }?.id,
-                    headSha = project.prs.firstOrNull { it.run == run.run }?.sha?.takeIf { it.isNotBlank() },
+                    headSha = headSha,
                     actions = run.actions.mapIndexedNotNull { index, action ->
                         if (action.op.isBlank()) {
                             null
@@ -916,6 +930,13 @@ object DeskMappers {
                             AfActionRef(index, action.op, PrimaryUiLabels.actionOpLabelKo(action.op, action.label ?: action.decision))
                         }
                     },
+                    parallelReview = ParallelReviewMapper.mapRunReview(
+                        runId = run.run,
+                        projectId = project.id,
+                        headSha = headSha,
+                        dto = run.review,
+                        parallelReviewAvailable = parallelReviewAvailable,
+                    ),
                 )
             }
         }
