@@ -67,6 +67,8 @@ describe("capability contract", () => {
       "settings.utility_model",
       "channels.webhook_bot_wake",
       "af.unverified_start_models",
+      "sessions.conversation_quote",
+      "sessions.approved_recall",
       "lsp.manager",
       "lsp.bridge",
     ] as const) {

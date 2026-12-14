@@ -1519,6 +1519,7 @@ pub enum SessionReseedReason {
     ContextThresholdExceeded,
     PriorTurnPoisoned,
     AccountChanged,
+    OneShotQuoteIsolation,
 }
 
 /// Outcome of evaluating whether a session turn should keep `--resume` or reseed cleanly.
@@ -2945,6 +2946,15 @@ async fn drain_next_queued_turn(
     data_dir: &Path,
     session_id: &str,
 ) {
+    let drain_host_mode = state.current_host_mode();
+    let stop_blocked = run_db(db, move |d| {
+        Ok(crate::policy_shadow::enforce_stop_policy(d, drain_host_mode, false, false).is_err())
+    })
+    .await
+    .unwrap_or(true);
+    if stop_blocked {
+        return;
+    }
     let next_queued = match retry_queue_drain_db(
         session_id,
         "next_queued_session_turn",
@@ -6709,6 +6719,7 @@ struct GatedSessionAttemptCtx<'a> {
     thread_id: &'a str,
     turn_id: &'a str,
     session_af_bound: bool,
+    authorized_estop_epoch: i64,
     provider_label: &'a str,
     requested_model: Option<&'a str>,
     requested_account: Option<&'a str>,
@@ -6744,10 +6755,16 @@ async fn run_gated_session_turn_attempt(
     let gate_account = ctx.requested_account.map(ToString::to_string);
     let gate_sid = ctx.session_id.to_string();
     let gate_provenance = ctx.provenance;
+    let gate_authorized_estop_epoch = ctx.authorized_estop_epoch;
     let gate_cli_cwd = cli.cwd.clone();
     let policy_check = run_db(ctx.db, move |d| {
         let fresh_session = d.get_session(&gate_sid)?;
-        let fresh_settings = read_settings_json(&gate_data_dir);
+        let fresh_settings = crate::policy_shadow::seed_provider_policy_logged(
+            d,
+            &gate_data_dir,
+            "session_turn_attempt",
+        )
+        .unwrap_or_else(|| read_settings_json(&gate_data_dir));
         let fresh_raw = resolve_raw_session_autonomy_on_db(d, &fresh_settings, &fresh_session);
         let fresh_autonomy = crate::policy_shadow::build_session_autonomy_input(
             d,
@@ -6768,13 +6785,25 @@ async fn run_gated_session_turn_attempt(
         {
             write_targets.push_path(gate_cli_cwd);
         }
-        Ok(crate::policy_shadow::enforce_provider_policy(
-            crate::policy_shadow::ProviderPolicyParams {
-                db: d,
+        let (estop_now, _, epoch_now) = d.get_estop_state()?;
+        let estop_fenced =
+            estop_now || (!fresh_session.is_af_bound() && epoch_now != gate_authorized_estop_epoch);
+        let (scope_paused, project_paused) =
+            crate::policy_shadow::resolve_unattended_automation_stop_flags(
+                d,
+                &gate_data_dir,
+                &fresh_session,
+                gate_provenance,
+            );
+        Ok(crate::policy_shadow::enforce_provider_policy_with_stop(
+            crate::policy_shadow::ProviderPolicyStopParams {
+                stop: af_protocol::policy::StopInput {
+                    host_mode,
+                    estop: estop_fenced,
+                    scope_paused,
+                    project_paused,
+                },
                 data_dir: &gate_data_dir,
-                host_mode,
-                scope_paused: false,
-                project_paused: false,
                 requested_provider: &gate_provider,
                 requested_model: gate_model.as_deref(),
                 requested_account: gate_account.as_deref(),
@@ -7863,12 +7892,25 @@ pub fn spawn_session_turn_with_provenance(
     mut params: SpawnTurnParams,
     mut provenance: crate::policy_shadow::TurnProvenance,
 ) {
-    if let Err(reason) = crate::policy_shadow::enforce_stop_policy(
-        &params.db,
-        params.state.current_host_mode(),
-        false,
-        false,
-    ) {
+    let (estop_active, authorized_estop_epoch) = match params.db.get_estop_state() {
+        Ok((active, _, epoch)) => (active, epoch),
+        Err(_) => (true, -1),
+    };
+    let (initial_scope_paused, initial_project_paused) =
+        crate::policy_shadow::resolve_unattended_automation_stop_flags(
+            &params.db,
+            &params.data_dir,
+            &params.session,
+            provenance,
+        );
+    if let Err(reason) =
+        crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
+            host_mode: params.state.current_host_mode(),
+            estop: estop_active,
+            scope_paused: initial_scope_paused,
+            project_paused: initial_project_paused,
+        })
+    {
         if let Err(err) = params.db.append_session_turn_message(
             &params.session.id,
             "interrupt",
@@ -7992,6 +8034,43 @@ pub fn spawn_session_turn_with_provenance(
                 af_bound: params.session.is_af_bound(),
             },
         );
+    }
+
+    let post_register_estop_blocked = match params.db.get_estop_state() {
+        Ok((active, _, epoch_now)) => {
+            active || (!params.session.is_af_bound() && epoch_now != authorized_estop_epoch)
+        }
+        Err(_) => true,
+    };
+    if post_register_estop_blocked {
+        {
+            let mut guard = params
+                .state
+                .active_turns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard
+                .get(&params.session.id)
+                .is_some_and(|h| h.turn_id == params.turn_id)
+            {
+                guard.remove(&params.session.id);
+            }
+        }
+        let reason = af_protocol::policy::PolicyDenyReason::EstopActive;
+        let _ = params.db.append_session_turn_message(
+            &params.session.id,
+            "interrupt",
+            &json!({
+                "reason": reason.as_str(),
+                "message": crate::policy_shadow::stop_deny_message(reason),
+            }),
+            TurnOrigin::Host,
+        );
+        params.state.clear_queued_turn_wakes(&params.session.id);
+        crate::policy_shadow::clear_queued_turn_provenance_db(&params.db, &params.session.id);
+        let (db, realtime) = (params.db, params.realtime);
+        tokio::spawn(async move { sync_db_events_and_notify(&db, &realtime).await });
+        return;
     }
 
     tokio::spawn(async move {
@@ -8130,13 +8209,25 @@ pub fn spawn_session_turn_with_provenance(
                 &policy_session,
                 &autonomy_input,
             );
-            let enforced = crate::policy_shadow::enforce_provider_policy(
-                crate::policy_shadow::ProviderPolicyParams {
-                    db: d,
+            let (estop_now, _, epoch_now) = d.get_estop_state()?;
+            let estop_fenced =
+                estop_now || (!policy_session.is_af_bound() && epoch_now != authorized_estop_epoch);
+            let (scope_paused, project_paused) =
+                crate::policy_shadow::resolve_unattended_automation_stop_flags(
+                    d,
+                    &policy_data_dir,
+                    &policy_session,
+                    provenance,
+                );
+            let enforced = crate::policy_shadow::enforce_provider_policy_with_stop(
+                crate::policy_shadow::ProviderPolicyStopParams {
+                    stop: af_protocol::policy::StopInput {
+                        host_mode: policy_host_mode,
+                        estop: estop_fenced,
+                        scope_paused,
+                        project_paused,
+                    },
                     data_dir: &policy_data_dir,
-                    host_mode: policy_host_mode,
-                    scope_paused: false,
-                    project_paused: false,
                     requested_provider: &policy_provider,
                     requested_model: policy_session.model.as_deref(),
                     requested_account: policy_session.account_id.as_deref(),
@@ -8360,7 +8451,7 @@ pub fn spawn_session_turn_with_provenance(
                 }
             };
 
-        let (resume_decision, prev_last_context_tokens, pending_compaction) =
+        let (mut resume_decision, prev_last_context_tokens, pending_compaction) =
             match resolve_session_resume_decision(
                 &db,
                 &data_dir,
@@ -8395,6 +8486,32 @@ pub fn spawn_session_turn_with_provenance(
             release_active_turn_slot(&state, &session.id, &turn_id);
             return;
         }
+        let initial_quote_block = match crate::conversation_recall::build_turn_one_shot_quote_block(
+            &db, &data_dir, &session, &turn_id,
+        )
+        .await
+        {
+            Ok(block) => block,
+            Err(err) => {
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    return;
+                }
+                fail_turn_and_notify(&db, &realtime, &turn, err.code, &err.message, None, None)
+                    .await;
+                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                return;
+            }
+        };
+        let has_one_shot_quotes = initial_quote_block.is_some();
+        if has_one_shot_quotes {
+            resume_decision = SessionResumeDecision {
+                effective_resume_token: None,
+                reseed_reason: Some(SessionReseedReason::OneShotQuoteIsolation),
+                use_structured_handoff: true,
+            };
+        }
         if resume_decision.reseed_reason.is_some() {
             let sid_clear = session.id.clone();
             let pending_compaction_rec = pending_compaction;
@@ -8419,6 +8536,8 @@ pub fn spawn_session_turn_with_provenance(
                         sync_db_events_and_notify(&db, &realtime).await;
                     }
                     session.resume_token = None;
+                    instruction_receipts::invalidate_session_turn_context(&session.id);
+                    crate::work_items::invalidate_session_work_items_delivery(&session.id);
                 }
                 Err(err) => {
                     let session_lock = state.session_lock(&session.id);
@@ -8523,6 +8642,13 @@ pub fn spawn_session_turn_with_provenance(
                 effective_prompt = format!("{unseen_delta}\n\n{effective_prompt}");
                 anchor_seen_turn_ids.extend(unseen.delta_turn_ids);
             }
+        }
+        let mut base_unquoted_effective_prompt = effective_prompt.clone();
+        if let Some(ref quote_block) = initial_quote_block {
+            effective_prompt = crate::conversation_recall::prepend_one_shot_quote_block(
+                &effective_prompt,
+                quote_block,
+            );
         }
 
         let runtime_account_env = AccountRuntimeEnv {
@@ -8854,6 +8980,7 @@ pub fn spawn_session_turn_with_provenance(
             thread_id: turn.thread_id,
             turn_id: &turn_id,
             session_af_bound: session.is_af_bound(),
+            authorized_estop_epoch,
             provider_label: provider.id(),
             requested_model: effective_session_model.as_deref(),
             requested_account: resolved_account_id.as_deref(),
@@ -8954,13 +9081,28 @@ pub fn spawn_session_turn_with_provenance(
                 Ok(()) | Err(oneshot::error::TryRecvError::Closed)
             );
             let reseed_host_mode = state.current_host_mode();
+            let reseed_data_dir = data_dir.clone();
+            let reseed_session_check = session.clone();
             let stop_active = crate::policy_shadow::enforce_stop_run_db_result(
                 run_db(&db, move |d| {
-                    Ok(crate::policy_shadow::enforce_stop_policy(
-                        d,
-                        reseed_host_mode,
-                        false,
-                        false,
+                    let (estop_now, _, epoch_now) = d.get_estop_state()?;
+                    let estop_fenced = estop_now
+                        || (!reseed_session_check.is_af_bound()
+                            && epoch_now != authorized_estop_epoch);
+                    let (scope_paused, project_paused) =
+                        crate::policy_shadow::resolve_unattended_automation_retry_stop_flags(
+                            d,
+                            &reseed_data_dir,
+                            &reseed_session_check,
+                            provenance,
+                        );
+                    Ok(crate::policy_shadow::enforce_stop_with_input(
+                        af_protocol::policy::StopInput {
+                            host_mode: reseed_host_mode,
+                            estop: estop_fenced,
+                            scope_paused,
+                            project_paused,
+                        },
                     ))
                 })
                 .await,
@@ -9029,103 +9171,129 @@ pub fn spawn_session_turn_with_provenance(
                     &reseed_prepared.effective_prompt,
                     reseed_work_items.as_deref(),
                 );
-                let (reseed_handoff, reseed_floor) =
-                    resolve_handoff_context_for_session(&db, &reseed_session, &turn_id, true)
-                        .await
-                        .unwrap_or((None, 0));
-                handoff_context = reseed_handoff;
-                anchor_seen_turn_ids = vec![turn_id.clone()];
-                anchor_floor_position = reseed_floor;
-                spawn_session_turn_shadow(SessionTurnShadowArgs {
-                    db: &db,
-                    state: &state,
-                    data_dir: &data_dir,
-                    site: "session_turn_reseed",
-                    session: &reseed_session,
-                    autonomy_input: session_autonomy_input,
-                    enforced_autonomy,
-                    enforced_ask,
-                    permission,
-                    requested_provider: provider.id(),
-                    requested_model: effective_session_model.as_deref(),
-                    requested_account: resolved_account_id.as_deref(),
-                    account_ready: true,
-                    backup_accounts: Vec::new(),
-                    actual_provider: provider.id(),
-                    actual_model: effective_session_model.as_deref(),
-                    actual_account: resolved_account_id.as_deref(),
-                    cwd: Some(cli.cwd.as_path()),
-                    will_start: true,
-                    deny_reason: None,
-                });
-                if let Ok(reseed_base) = provider.try_launch_in(
-                    Some(&data_dir),
-                    &TurnRequest {
-                        prompt: &effective_prompt,
-                        resume_token: None,
-                        model: effective_session_model.as_deref(),
-                        effort: session.effort.as_deref(),
-                        instructions: &instructions,
-                        handoff_context: handoff_context.as_deref(),
-                        permission,
-                        isolation: IsolationScope::Session,
-                        account_env: &runtime_account_env,
-                        routing: None,
-                        readonly_mcp: session_readonly_mcp
-                            .as_ref()
-                            .map(|active| active.attachment.clone()),
-                        session_work_items_mcp: session_work_items_mcp
-                            .as_ref()
-                            .map(|active| active.attachment.clone()),
-                        lsp_bridge_mcp: session_lsp_bridge_mcp
-                            .as_ref()
-                            .map(|active| active.attachment.clone()),
-                        skill_mcp: session_skill_mcp
-                            .as_ref()
-                            .map(|active| active.attachment.clone()),
-                        external_mcp: session_external_mcp
-                            .as_ref()
-                            .map(|active| active.attachment.clone()),
-                        attachments: &attachments,
-                        extra_readable_dirs: &extra_readable_dirs,
-                        cwd: Some(cli.cwd.as_path()),
-                    },
-                ) {
-                    let reseed_launched = reseed_base.with_trace(&trace);
-                    let (reseed_transport, _) =
-                        crate::providers::claude::ClaudeAutoFallbackSession::prepare(
-                            crate::providers::claude::ClaudeAutoFallbackRequest {
-                                provider,
-                                permission,
-                                resolved_account_id: resolved_account_id.as_deref(),
-                                account_env: &runtime_account_env,
-                                cli_binary: &cli.binary,
-                                model: effective_session_model.as_deref(),
-                            },
-                            reseed_launched,
-                        );
-                    active_transport = reseed_transport;
-                    evidence_sink = Arc::new(std::sync::Mutex::new(
-                        TurnExecutionEvidence::for_turn(false),
-                    ));
-                    let (reseed_fut_cli, reseed_fut_transport) =
-                        role_extras.exec_target(&cli, &active_transport);
-                    maybe_outcome = match run_gated_session_turn_attempt(
-                        &attempt_ctx,
-                        &reseed_fut_cli,
-                        &reseed_fut_transport,
-                        &evidence_sink,
-                        &mut cancel_rx,
+                base_unquoted_effective_prompt = effective_prompt.clone();
+                let reseed_quote_ready =
+                    match crate::conversation_recall::build_turn_one_shot_quote_block(
+                        &db,
+                        &data_dir,
+                        &reseed_session,
+                        &turn_id,
                     )
                     .await
                     {
-                        GatedSessionAttemptOutcome::Finished(result) => Some(*result),
-                        GatedSessionAttemptOutcome::Cancelled => None,
-                        GatedSessionAttemptOutcome::PolicyDenied(reason) => {
-                            policy_stop_reason = Some(reason);
-                            None
+                        Ok(Some(quote_block)) => {
+                            effective_prompt =
+                                crate::conversation_recall::prepend_one_shot_quote_block(
+                                    &effective_prompt,
+                                    &quote_block,
+                                );
+                            true
+                        }
+                        Ok(None) => true,
+                        Err(err) => {
+                            maybe_outcome = Some(Err(CliTurnError::new(err.code, err.message)));
+                            false
                         }
                     };
+                if reseed_quote_ready {
+                    let (reseed_handoff, reseed_floor) =
+                        resolve_handoff_context_for_session(&db, &reseed_session, &turn_id, true)
+                            .await
+                            .unwrap_or((None, 0));
+                    handoff_context = reseed_handoff;
+                    anchor_seen_turn_ids = vec![turn_id.clone()];
+                    anchor_floor_position = reseed_floor;
+                    spawn_session_turn_shadow(SessionTurnShadowArgs {
+                        db: &db,
+                        state: &state,
+                        data_dir: &data_dir,
+                        site: "session_turn_reseed",
+                        session: &reseed_session,
+                        autonomy_input: session_autonomy_input,
+                        enforced_autonomy,
+                        enforced_ask,
+                        permission,
+                        requested_provider: provider.id(),
+                        requested_model: effective_session_model.as_deref(),
+                        requested_account: resolved_account_id.as_deref(),
+                        account_ready: true,
+                        backup_accounts: Vec::new(),
+                        actual_provider: provider.id(),
+                        actual_model: effective_session_model.as_deref(),
+                        actual_account: resolved_account_id.as_deref(),
+                        cwd: Some(cli.cwd.as_path()),
+                        will_start: true,
+                        deny_reason: None,
+                    });
+                    if let Ok(reseed_base) = provider.try_launch_in(
+                        Some(&data_dir),
+                        &TurnRequest {
+                            prompt: &effective_prompt,
+                            resume_token: None,
+                            model: effective_session_model.as_deref(),
+                            effort: session.effort.as_deref(),
+                            instructions: &instructions,
+                            handoff_context: handoff_context.as_deref(),
+                            permission,
+                            isolation: IsolationScope::Session,
+                            account_env: &runtime_account_env,
+                            routing: None,
+                            readonly_mcp: session_readonly_mcp
+                                .as_ref()
+                                .map(|active| active.attachment.clone()),
+                            session_work_items_mcp: session_work_items_mcp
+                                .as_ref()
+                                .map(|active| active.attachment.clone()),
+                            lsp_bridge_mcp: session_lsp_bridge_mcp
+                                .as_ref()
+                                .map(|active| active.attachment.clone()),
+                            skill_mcp: session_skill_mcp
+                                .as_ref()
+                                .map(|active| active.attachment.clone()),
+                            external_mcp: session_external_mcp
+                                .as_ref()
+                                .map(|active| active.attachment.clone()),
+                            attachments: &attachments,
+                            extra_readable_dirs: &extra_readable_dirs,
+                            cwd: Some(cli.cwd.as_path()),
+                        },
+                    ) {
+                        let reseed_launched = reseed_base.with_trace(&trace);
+                        let (reseed_transport, _) =
+                            crate::providers::claude::ClaudeAutoFallbackSession::prepare(
+                                crate::providers::claude::ClaudeAutoFallbackRequest {
+                                    provider,
+                                    permission,
+                                    resolved_account_id: resolved_account_id.as_deref(),
+                                    account_env: &runtime_account_env,
+                                    cli_binary: &cli.binary,
+                                    model: effective_session_model.as_deref(),
+                                },
+                                reseed_launched,
+                            );
+                        active_transport = reseed_transport;
+                        evidence_sink = Arc::new(std::sync::Mutex::new(
+                            TurnExecutionEvidence::for_turn(false),
+                        ));
+                        let (reseed_fut_cli, reseed_fut_transport) =
+                            role_extras.exec_target(&cli, &active_transport);
+                        maybe_outcome = match run_gated_session_turn_attempt(
+                            &attempt_ctx,
+                            &reseed_fut_cli,
+                            &reseed_fut_transport,
+                            &evidence_sink,
+                            &mut cancel_rx,
+                        )
+                        .await
+                        {
+                            GatedSessionAttemptOutcome::Finished(result) => Some(*result),
+                            GatedSessionAttemptOutcome::Cancelled => None,
+                            GatedSessionAttemptOutcome::PolicyDenied(reason) => {
+                                policy_stop_reason = Some(reason);
+                                None
+                            }
+                        };
+                    }
                 }
             }
         }
@@ -9150,6 +9318,28 @@ pub fn spawn_session_turn_with_provenance(
                 if sleep_cancelled {
                     maybe_outcome = None;
                     break;
+                }
+                if has_one_shot_quotes {
+                    match crate::conversation_recall::build_turn_one_shot_quote_block(
+                        &db, &data_dir, &session, &turn_id,
+                    )
+                    .await
+                    {
+                        Ok(Some(quote_block)) => {
+                            effective_prompt =
+                                crate::conversation_recall::prepend_one_shot_quote_block(
+                                    &base_unquoted_effective_prompt,
+                                    &quote_block,
+                                );
+                        }
+                        Ok(None) => {
+                            effective_prompt = base_unquoted_effective_prompt.clone();
+                        }
+                        Err(err) => {
+                            maybe_outcome = Some(Err(CliTurnError::new(err.code, err.message)));
+                            break;
+                        }
+                    }
                 }
                 spawn_session_turn_shadow(SessionTurnShadowArgs {
                     db: &db,
@@ -9527,7 +9717,12 @@ pub fn spawn_session_turn_with_provenance(
         if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
             persist_interrupted_files(&db, &realtime, &turn, files).await;
             let (resume_tok, usage) = match &outcome {
-                Ok(output) => (output.parsed.resume_token.as_deref(), output.usage.clone()),
+                Ok(output) => (
+                    (!has_one_shot_quotes)
+                        .then_some(output.parsed.resume_token.as_deref())
+                        .flatten(),
+                    output.usage.clone(),
+                ),
                 Err(error) => (None, error.usage.as_deref().cloned()),
             };
             let fallback = usage.or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
@@ -9552,12 +9747,16 @@ pub fn spawn_session_turn_with_provenance(
         }
         match outcome {
             Ok(output) => {
-                let delivered_resume_token = resolve_delivered_resume_token(
-                    output.parsed.resume_token.as_deref(),
-                    session.resume_token.as_deref(),
-                    stale_resume_cleared,
-                    model_downgrade_clear_stale_resume,
-                );
+                let delivered_resume_token = if has_one_shot_quotes {
+                    None
+                } else {
+                    resolve_delivered_resume_token(
+                        output.parsed.resume_token.as_deref(),
+                        session.resume_token.as_deref(),
+                        stale_resume_cleared,
+                        model_downgrade_clear_stale_resume,
+                    )
+                };
 
                 if let Some(ts_delivery) = token_saver_delivery {
                     ts_delivery.commit_delivered(delivered_resume_token);
@@ -9575,7 +9774,11 @@ pub fn spawn_session_turn_with_provenance(
                     .lock()
                     .ok()
                     .is_some_and(|ev| ev.prompt_dispatched);
-                if prompt_dispatched && persist_loaded_receipt && !loaded_receipt.is_empty() {
+                if prompt_dispatched
+                    && persist_loaded_receipt
+                    && !loaded_receipt.is_empty()
+                    && !has_one_shot_quotes
+                {
                     let receipt_dir = data_dir.clone();
                     let receipt_sid = session.id.clone();
                     let receipts_to_persist = loaded_receipt;
@@ -9610,7 +9813,9 @@ pub fn spawn_session_turn_with_provenance(
                         resolved_account_id: resolved_account_id.as_deref(),
                         thread_id: &thread_id,
                         turn_id: &turn_id,
-                        parsed_resume_token: output.parsed.resume_token.as_deref(),
+                        parsed_resume_token: (!has_one_shot_quotes)
+                            .then_some(output.parsed.resume_token.as_deref())
+                            .flatten(),
                         prefix_sha256: prefix_sha256.as_deref(),
                         started_at: Some(turn_started_at_ms),
                         executed_model: model_executed.as_deref(),
@@ -9664,7 +9869,14 @@ pub fn spawn_session_turn_with_provenance(
                     reset_session_skill_receipts_async(&data_dir, &session.id, reason).await;
                 }
                 if output.machine_fallback || output.parsed.text.trim().is_empty() {
-                    if let Some(tok) = output
+                    if has_one_shot_quotes {
+                        let sid_clear = session.id.clone();
+                        let _ = run_db(&db, move |d| {
+                            let _ = d.clear_session_resume_token(&sid_clear)?;
+                            Ok(())
+                        })
+                        .await;
+                    } else if let Some(tok) = output
                         .parsed
                         .resume_token
                         .as_deref()
@@ -9733,17 +9945,26 @@ pub fn spawn_session_turn_with_provenance(
                     )
                     .await;
                 } else {
-                    let anchor_token = output.parsed.resume_token.clone().or_else(|| {
-                        (!model_downgrade_clear_stale_resume && !stale_resume_cleared)
-                            .then(|| session.resume_token.clone())
-                            .flatten()
-                    });
+                    let persisted_resume_token = if has_one_shot_quotes {
+                        None
+                    } else {
+                        output.parsed.resume_token
+                    };
+                    let anchor_token = if has_one_shot_quotes {
+                        None
+                    } else {
+                        persisted_resume_token.clone().or_else(|| {
+                            (!model_downgrade_clear_stale_resume && !stale_resume_cleared)
+                                .then(|| session.resume_token.clone())
+                                .flatten()
+                        })
+                    };
                     let observed_for_telemetry = output
                         .usage
                         .as_ref()
                         .and_then(|u| normalize_optional_model(u.model.as_deref()));
-                    let clear_stale_resume =
-                        model_downgrade_clear_stale_resume && output.parsed.resume_token.is_none();
+                    let clear_stale_resume = has_one_shot_quotes
+                        || (model_downgrade_clear_stale_resume && persisted_resume_token.is_none());
                     if let Err(err) =
                         finalize_open_todo_items_for_turn(&db, &realtime, &session.id, turn.turn_id)
                             .await
@@ -9764,7 +9985,7 @@ pub fn spawn_session_turn_with_provenance(
                             &realtime,
                             &turn,
                             output.parsed.text,
-                            output.parsed.resume_token,
+                            persisted_resume_token,
                             files,
                             genui_blocks,
                         )
@@ -10112,15 +10333,19 @@ async fn maybe_schedule_usage_limit_auto_retry(
             .unwrap_or(Duration::ZERO),
     };
     let (sid_check, tid_check) = (session_id.to_string(), failed_turn_id.to_string());
-    if !run_db(db, move |d| {
-        is_eligible_for_usage_limit_retry(d, &sid_check, &tid_check)
+    let Ok((true, scheduled_estop_epoch)) = run_db(db, move |d| {
+        let (estop_now, _, estop_epoch) = d.get_estop_state()?;
+        if estop_now {
+            return Ok((false, estop_epoch));
+        }
+        let eligible = is_eligible_for_usage_limit_retry(d, &sid_check, &tid_check)?;
+        Ok((eligible, estop_epoch))
     })
     .await
-    .unwrap_or(false)
-    {
+    else {
         return;
-    }
-    let epoch = state.current_session_limit_retry_epoch(session_id);
+    };
+    let epoch = state.register_session_limit_retry_epoch(session_id);
     let (db_c, state_c, realtime_c, data_dir_c) = (
         Arc::clone(db),
         Arc::clone(state),
@@ -10184,15 +10409,31 @@ async fn maybe_schedule_usage_limit_auto_retry(
             let write_targets =
                 crate::policy_shadow::resolve_session_write_targets_on_db(d, &current, &autonomy);
             let af_bound = current.is_af_bound();
+            let (estop_now, _, epoch_now) = d.get_estop_state()?;
+            let estop_fenced = estop_now || (!af_bound && epoch_now != scheduled_estop_epoch);
+            let (scope_paused, project_paused) =
+                crate::policy_shadow::resolve_unattended_automation_retry_stop_flags(
+                    d,
+                    &retry_data_dir,
+                    &current,
+                    retry_provenance,
+                );
+            crate::policy_shadow::seed_provider_policy_logged(
+                d,
+                &retry_data_dir,
+                "usage_limit_retry",
+            );
             Ok((
                 af_bound,
-                crate::policy_shadow::enforce_provider_policy(
-                    crate::policy_shadow::ProviderPolicyParams {
-                        db: d,
+                crate::policy_shadow::enforce_provider_policy_with_stop(
+                    crate::policy_shadow::ProviderPolicyStopParams {
+                        stop: af_protocol::policy::StopInput {
+                            host_mode: host_mode_retry,
+                            estop: estop_fenced,
+                            scope_paused,
+                            project_paused,
+                        },
                         data_dir: &retry_data_dir,
-                        host_mode: host_mode_retry,
-                        scope_paused: false,
-                        project_paused: false,
                         requested_provider: &current.provider,
                         requested_model: current.model.as_deref(),
                         requested_account: current.account_id.as_deref(),
@@ -10584,20 +10825,43 @@ async fn execute_session_failover_attempt(
         backup_extra_readable_dirs.push(staged_dir.clone());
     }
     let backup_prefix_sha256 = compute_static_prefix_sha256(prepared.instructions.as_deref());
+    let failover_quote_block = match crate::conversation_recall::build_turn_one_shot_quote_block(
+        ctx.db,
+        ctx.data_dir,
+        &attempt_session,
+        ctx.turn_id,
+    )
+    .await
+    {
+        Ok(block) => block,
+        Err(err) => {
+            return FailoverAttemptOutcome::OtherError {
+                err: CliTurnError::new(err.code, err.message),
+                files: None,
+            };
+        }
+    };
+    let failover_reseed = reseed_context || failover_quote_block.is_some();
     let (work_items_block, backup_work_items_delivery) =
         crate::work_items::build_open_work_items_block(
             ctx.db,
             &attempt_session,
             is_compacted_turn(&attempt_session, ctx.prompt),
-            reseed_context,
+            failover_reseed,
         )
         .await;
-    let effective_prompt = crate::work_items::prepend_open_work_items_block(
+    let mut effective_prompt = crate::work_items::prepend_open_work_items_block(
         &prepared.effective_prompt,
         work_items_block.as_deref(),
     );
+    if let Some(ref quote_block) = failover_quote_block {
+        effective_prompt = crate::conversation_recall::prepend_one_shot_quote_block(
+            &effective_prompt,
+            quote_block,
+        );
+    }
     let (handoff_context, handoff_floor_position) =
-        resolve_handoff_context_for_session(ctx.db, &attempt_session, ctx.turn_id, reseed_context)
+        resolve_handoff_context_for_session(ctx.db, &attempt_session, ctx.turn_id, failover_reseed)
             .await
             .unwrap_or((None, 0));
     let runtime_account_env = AccountRuntimeEnv {

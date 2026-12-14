@@ -21,6 +21,7 @@ import { setupKey, snapshotKey, useSnapshot } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
 import { startReadAloud } from "@/lib/voice/read-aloud";
 import { useLocaleStore } from "@/stores/locale";
+import { getThemeRuntimeMeta, hydrateThemeFromServer, type ThemePreference } from "@/stores/theme";
 import { describeProviderFailover } from "./failover-toast";
 import { useAttention } from "./use-attention";
 
@@ -43,16 +44,32 @@ export function LiveEffects() {
   const { data } = useSnapshot();
   const openCount = data?.inbox.filter((i) => i.status === "open").length ?? 0;
   const serverLanguage = data?.settings.appearance.language;
+  const serverTheme = data?.settings.appearance.theme;
   const lastSyncedLanguageRef = useRef<UiLanguage | null>(null);
+  const lastSyncedThemeRef = useRef<ThemePreference | null>(null);
   const grouper = useMemo(() => createUpdateGrouper(), []);
 
   useEffect(() => {
-    if (!serverLanguage || lastSyncedLanguageRef.current === serverLanguage) return;
-    lastSyncedLanguageRef.current = serverLanguage;
-    if (useLocaleStore.getState().language !== serverLanguage) {
-      useLocaleStore.getState().setLanguage(serverLanguage);
+    if (serverLanguage && lastSyncedLanguageRef.current !== serverLanguage) {
+      lastSyncedLanguageRef.current = serverLanguage;
+      if (useLocaleStore.getState().language !== serverLanguage) {
+        useLocaleStore.getState().setLanguage(serverLanguage);
+      }
     }
-  }, [serverLanguage]);
+    if (serverTheme) {
+      const meta = getThemeRuntimeMeta();
+      if (
+        lastSyncedThemeRef.current !== serverTheme ||
+        meta.source === "default" ||
+        meta.pendingUserPreference === serverTheme
+      ) {
+        hydrateThemeFromServer(serverTheme);
+        if (getThemeRuntimeMeta().pendingUserPreference === null) {
+          lastSyncedThemeRef.current = serverTheme;
+        }
+      }
+    }
+  }, [serverLanguage, serverTheme]);
 
   useEffect(() => platform.setBadge(openCount), [openCount]);
   // After the badge, so a flashing title is redrawn on top of it.

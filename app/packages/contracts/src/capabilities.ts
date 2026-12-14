@@ -62,6 +62,8 @@ export const CapabilityId = z.enum([
   "channels.webhook_bot_wake",
   "af.unverified_start_models",
   "providers.cli_update",
+  "sessions.conversation_quote",
+  "sessions.approved_recall",
   "sessions.starter_issues",
   "lsp.manager",
   "lsp.bridge",

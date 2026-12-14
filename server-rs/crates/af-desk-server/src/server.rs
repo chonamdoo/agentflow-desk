@@ -480,6 +480,11 @@ impl ServerState {
                     let _ =
                         crate::room_runner::reconcile_all_unknown_room_queue_launches(&opened, dir);
                     let _ = opened.reconcile_orphaned_bot_routine_runs_on_boot()?;
+                    let _ = opened.expire_pending_session_tool_approvals(
+                        false,
+                        "server_restarted",
+                        &chrono::Utc::now().to_rfc3339(),
+                    )?;
                     let _ = opened.revoke_all_session_work_items_tokens()?;
                     crate::policy_shadow::log_provider_policy_seed(
                         "boot",
@@ -712,6 +717,11 @@ impl ServerState {
         if config.legacy_upstream.is_none()
             && let Some(notify_db) = &db
         {
+            crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
+                notify_db,
+                &batch3_state.orchestration().fleet,
+            )
+            .await;
             model_discovery.set_on_updated(Some(build_providers_updated_notifier(
                 Arc::clone(notify_db),
                 Arc::clone(&batch4_state),
@@ -3810,6 +3820,7 @@ async fn dispatch_authenticated(
         }
         let batch1_ctx = Batch1Context {
             grant: crate::policy_shadow::elevation_grant_for_actor(&actor),
+            actor: &actor,
             db,
             af_attach: Some(state.af_attach_read_view()),
             data_dir,

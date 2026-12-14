@@ -20,6 +20,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(SidebarTasks, SOURCES;
     "long-text", LongText, long_text, || sv(&["AgentFlow", LONG_SIDEBAR_ERROR]), None;
     "capability-hidden", Typical, capability_hidden, || sv(&["run-rev-1", "!id:af-run-reviewers", "!id:af-run-review-independence", "!text:단일 리뷰"]), None;
     "reviewers-enabled", Typical, reviewers_enabled, || sv(&["run-rev-1", "id:af-run-reviewers", "id:af-run-review-independence", "단일 리뷰"]), None;
+    "update-notice", Typical, update_notice, || sv(&["AgentFlow", "id:sidebar-update-notice", "새 버전 1.1.0"]), None;
 );
 
 fn noop_callbacks() -> SidebarCallbacks {
@@ -151,6 +152,14 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
     build_pane(fx, |p| {
         p.projects = vec![sample_project("proj-1", "코어 저장소", 1, false)];
         p.error_message = Some(LONG_SIDEBAR_ERROR.into());
+    })
+}
+
+fn update_notice(fx: &mut FixtureCx) -> GalleryView {
+    build_pane(fx, |p| {
+        p.active_selection = SidebarSelection::Project("proj-1".into());
+        p.projects = vec![sample_project("proj-1", "코어 저장소", 1, false)];
+        p.update_notice_version = Some("1.1.0".to_string());
     })
 }
 

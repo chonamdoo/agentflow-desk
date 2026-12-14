@@ -1908,14 +1908,99 @@ pub fn extract_explicit_worker_model(argv: &[String]) -> Option<String> {
 }
 
 pub fn is_bot_scope_paused(db: &DeskDb, bot_id: &str) -> bool {
-    db.get_bot(bot_id)
-        .ok()
-        .and_then(|v| {
-            v.get("state")
-                .and_then(Value::as_str)
-                .map(|s| s.eq_ignore_ascii_case("paused"))
-        })
-        .unwrap_or(false)
+    match db.get_bot(bot_id) {
+        Ok(v) => v
+            .get("state")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("paused")),
+        Err(DbError::NotFound { .. }) => false,
+        Err(_) => true,
+    }
+}
+
+pub fn resolve_unattended_automation_stop_flags(
+    db: &DeskDb,
+    data_dir: &Path,
+    session: &SessionRecord,
+    provenance: TurnProvenance,
+) -> (bool, bool) {
+    resolve_unattended_automation_stop_flags_inner(db, data_dir, session, provenance, false)
+}
+
+pub fn resolve_unattended_automation_retry_stop_flags(
+    db: &DeskDb,
+    data_dir: &Path,
+    session: &SessionRecord,
+    provenance: TurnProvenance,
+) -> (bool, bool) {
+    resolve_unattended_automation_stop_flags_inner(db, data_dir, session, provenance, true)
+}
+
+fn resolve_unattended_automation_stop_flags_inner(
+    db: &DeskDb,
+    data_dir: &Path,
+    session: &SessionRecord,
+    provenance: TurnProvenance,
+    is_auto_retry: bool,
+) -> (bool, bool) {
+    if provenance.attended {
+        return (false, false);
+    }
+    let started_by_auto_id = session
+        .started_by
+        .get("automationId")
+        .or_else(|| session.started_by.get("automation_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let (auto_id, is_manual_run) = match db.find_automation_run_for_session(&session.id) {
+        Ok(Some((run_auto_id, triggered_by))) => (
+            started_by_auto_id.unwrap_or(run_auto_id),
+            triggered_by.eq_ignore_ascii_case("manual"),
+        ),
+        Ok(None) => match started_by_auto_id {
+            Some(id) => (id, false),
+            None => return (false, false),
+        },
+        Err(_) => return (true, false),
+    };
+    let settings = read_settings_json(data_dir);
+    let auto_global_paused = if is_auto_retry || !is_manual_run {
+        db.load_automation_schedule_snapshot()
+            .map(|snap| {
+                snap.schedules
+                    .get(&(auto_id.clone(), "_global".to_string()))
+                    .is_some_and(|r| r.paused)
+            })
+            .unwrap_or(true)
+    } else {
+        false
+    };
+    let scope_paused = read_automations_globally_paused(&settings) || auto_global_paused;
+    let project_paused = match session
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(pid) => db
+            .is_automation_project_paused(&auto_id, pid)
+            .unwrap_or(true),
+        None => match db.get_automation(&auto_id) {
+            Ok(auto) => {
+                match crate::automation_engine::resolve_effective_project_id(db, &auto, None) {
+                    Some(pid) => db
+                        .is_automation_project_paused(&auto_id, &pid)
+                        .unwrap_or(true),
+                    None => false,
+                }
+            }
+            Err(DbError::NotFound { .. }) => false,
+            Err(_) => true,
+        },
+    };
+    (scope_paused, project_paused)
 }
 
 pub fn bot_requested_harness_and_model(
@@ -2380,7 +2465,11 @@ pub async fn activate_estop_and_sweep(
     state: &crate::routes_batch3::Batch3State,
     realtime: &Arc<crate::event_hub::Batch4State>,
 ) -> Result<Value, DbError> {
-    let set_res = crate::routes_batch1::run_db(db, |d| d.set_estop(true)).await;
+    let (res, expired_tool_approval_ids) =
+        crate::routes_batch1::run_db(db, |d| d.set_estop_with_expired_approvals(true)).await?;
+    for aid in &expired_tool_approval_ids {
+        state.tool_approvals.notify_decided(aid);
+    }
     state.notify_estop_sweep();
     let (cancelled_session_ids, done_waiters) =
         crate::session_runner::cancel_non_af_active_turns_on_estop(state);
@@ -2398,7 +2487,6 @@ pub async fn activate_estop_and_sweep(
         );
     }
 
-    let res = set_res?;
     crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
         db,
         &state.orchestration().fleet,

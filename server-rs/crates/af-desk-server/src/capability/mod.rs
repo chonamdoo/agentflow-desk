@@ -7,6 +7,8 @@ mod mobile;
 mod sessions;
 mod studio;
 
+pub(crate) use sessions::{conversation_quote_state, conversation_quote_state_for_data_dir};
+
 pub use af_protocol::capabilities::{
     CAPABILITIES_SCHEMA, CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId as Capability,
     CapabilityState, CapabilityUnavailableReason as Reason,
@@ -129,6 +131,14 @@ impl<'a> ProbeCtx<'a> {
             lsp_runtime_disabled: Some(disabled),
             ..self
         }
+    }
+
+    pub(crate) fn data_dir_path(&self) -> Option<&'a std::path::Path> {
+        self.data_dir
+    }
+
+    pub(crate) fn settings_value(&self) -> Option<&'a serde_json::Value> {
+        self.settings
     }
 
     fn computer_use_helper_installed(&self) -> bool {

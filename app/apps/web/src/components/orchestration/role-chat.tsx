@@ -95,9 +95,11 @@ export function StartComposer({
     return (roleProvider !== "auto" ? roleProvider : null) ?? s.runner.providers[0]?.id ?? null;
   }, null);
   const { lang, t } = useI18n();
+  const { drawerNav } = useViewport();
   const fallbackHomeController = useHomeProjectRequestController(roleDraftKey(role, projectId));
   const activeHomeController =
     role === "orchestrator" ? (homeController ?? fallbackHomeController) : null;
+  const effectiveProjectId = projectId ?? activeHomeController?.selectedProjectId ?? null;
   const key = roleDraftKey(role, projectId);
   const draft = useComposerStore((s) => getDraft(s, key));
   const { setText } = useComposerStore.getState();
@@ -122,7 +124,7 @@ export function StartComposer({
   const provider = project?.defaultProvider ?? defaultProvider;
   const sideChatDisabledReason = t("composer.sideChatNeedsReply");
   const suggestions = useSuggestions(
-    { kind: "role", role, projectId, provider, sideChatDisabledReason },
+    { kind: "role", role, projectId: effectiveProjectId, provider, sideChatDisabledReason },
     draft.text,
     caret,
   );
@@ -376,6 +378,7 @@ export function StartComposer({
         textareaRef={ref}
         pinnedBanner={pinnedBanner}
         shortcuts={projectId ? "all" : "commands"}
+        focusOnMount={role === "orchestrator" && !drawerNav}
         combobox={
           suggestions.open
             ? {

@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use af_desk_db::write::{new_uuid, now_iso, sha256_lower_hex, write_json_atomic};
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
-use http::{HeaderName, Method, StatusCode};
+use http::{HeaderMap, HeaderName, Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
@@ -21,6 +21,15 @@ pub async fn handle(
     path: &str,
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
+    handle_with_headers(method, path, None, ctx).await
+}
+
+pub async fn handle_with_headers(
+    method: &Method,
+    path: &str,
+    headers: Option<&HeaderMap>,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
     if path == "/studios" || path.starts_with("/studios/") {
         return handle_studios(method, path, ctx);
     }
@@ -31,7 +40,7 @@ pub async fn handle(
         return handle_harness_qa_evidence(method, path, ctx).await;
     }
     if path.starts_with("/factory") || path.starts_with("/projects/") {
-        return crate::factory::handle(method, path, ctx).await;
+        return crate::factory::handle_with_headers(method, path, headers, ctx).await;
     }
     None
 }
