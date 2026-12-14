@@ -1,6 +1,7 @@
 import type { AutonomyLevel, ImageMediaType, ReasoningEffort } from "@codeden/contracts";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import type { StarterIssueDraftRef } from "./new-session";
 
 export type ComposerAttachment =
   | {
@@ -26,6 +27,8 @@ export type ComposerAttachment =
 export interface Draft {
   text: string;
   attachments: ComposerAttachment[];
+  recipient?: { readonly id: string; readonly createdAt: string };
+  pmIssue?: StarterIssueDraftRef;
 }
 
 export interface TurnOptions {
@@ -41,6 +44,8 @@ interface ComposerState {
   /** Bumped when something outside the composer wants it focused. */
   focusToken: number;
   setText: (sessionId: string, text: string) => void;
+  setRecipient: (sessionId: string, recipient: Draft["recipient"]) => void;
+  setPmIssue: (sessionId: string, issue: Draft["pmIssue"]) => void;
   addAttachments: (sessionId: string, items: ComposerAttachment[]) => void;
   removeAttachment: (sessionId: string, id: string) => void;
   clear: (sessionId: string) => void;
@@ -129,15 +134,26 @@ export function persistedDrafts(drafts: Record<string, Draft>): Record<string, D
 /** Composer drafts and per-session turn options (provider, model, effort, autonomy). */
 export const useComposerStore = create<ComposerState>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       drafts: readSessionDrafts(),
       options: {},
       focusToken: 0,
       setText: (sessionId, text) => {
-        writeSessionDraft(sessionId, text);
+        const draft = getDraft(get(), sessionId);
+        writeSessionDraft(sessionId, draft.recipient || draft.pmIssue ? "" : text);
         set((s) => ({
           drafts: { ...s.drafts, [sessionId]: { ...getDraft(s, sessionId), text } },
         }));
+      },
+      setRecipient: (sessionId, recipient) => {
+        const draft = getDraft(get(), sessionId);
+        writeSessionDraft(sessionId, recipient || draft.pmIssue ? "" : draft.text);
+        set((s) => ({ drafts: { ...s.drafts, [sessionId]: { ...draft, recipient } } }));
+      },
+      setPmIssue: (sessionId, pmIssue) => {
+        const draft = getDraft(get(), sessionId);
+        writeSessionDraft(sessionId, pmIssue || draft.recipient ? "" : draft.text);
+        set((s) => ({ drafts: { ...s.drafts, [sessionId]: { ...draft, pmIssue } } }));
       },
       addAttachments: (sessionId, items) =>
         set((s) => {
@@ -161,7 +177,10 @@ export const useComposerStore = create<ComposerState>()(
         }),
       clear: (sessionId) => {
         writeSessionDraft(sessionId, "");
-        set((s) => ({ drafts: { ...s.drafts, [sessionId]: empty } }));
+        set((s) => {
+          const { recipient } = getDraft(s, sessionId);
+          return { drafts: { ...s.drafts, [sessionId]: recipient ? { ...empty, recipient } : empty } };
+        });
       },
       setOptions: (sessionId, options, fallback) =>
         set((s) => ({
