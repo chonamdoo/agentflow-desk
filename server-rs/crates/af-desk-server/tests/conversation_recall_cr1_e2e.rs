@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_desk_db::conversation_recall::MAX_ONE_SHOT_QUOTE_BYTES;
-use af_desk_db::rusqlite::params;
+use af_desk_db::rusqlite::{Connection, params};
 use af_desk_db::write_sessions::TurnOrigin;
 use af_desk_server::agent_instructions::RESPONSE_STYLE_SECTION_HEADER;
 use af_desk_server::config::{Config, HostMode};
@@ -2711,6 +2711,158 @@ async fn cr1_redesign_unified_reseed_handoff_claude_codex_and_fail_closed() {
             path.display()
         );
     }
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn cr1_r2_af_aliased_project_id_bidirectional_search_source_and_role_filter_parity() {
+    let root = temp_dir("r2-alias-role");
+    let data_dir = root.join("data");
+    let repo = root.join("repo-aliased");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&repo).expect("repo dir");
+    set_conversation_quote_enabled(&data_dir, true);
+
+    let af_public_id = "af-public-alias-proj";
+    let canonical_repo = fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
+    af_desk_db::ProjectionWriter::for_data_dir(&data_dir)
+        .apply_snapshot_value(&json!({
+            "schema": "af-board/1",
+            "projects": [
+                {
+                    "id": af_public_id,
+                    "path": canonical_repo.display().to_string(),
+                    "board": { "runs": [] }
+                }
+            ]
+        }))
+        .expect("register aliased project");
+
+    let server = spawn_test_server(&root, None).await;
+    let port = server.port();
+    let db_path = data_dir.join("agentflow.db");
+
+    let (st, created_proj, _) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Aliased Project",
+            "slug": "aliased-project",
+            "path": repo.display().to_string(),
+        })),
+    )
+    .await;
+    assert!(st.is_success(), "st={st} body={created_proj}");
+    let storage_proj_id = created_proj["project"]["id"]
+        .as_str()
+        .expect("storage project id")
+        .to_string();
+    assert_ne!(storage_proj_id, af_public_id);
+
+    let (st, created_sess, _) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": storage_proj_id,
+            "role": "agent",
+            "provider": "claude",
+            "title": "Aliased Agent Session",
+            "cwd": repo.display().to_string(),
+        })),
+    )
+    .await;
+    assert!(st.is_success(), "st={st} body={created_sess}");
+    let agent_sid = created_sess["sessionId"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+
+    let (agent_item_id, non_wire_sid, non_wire_item_id) = {
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+        let agent_msg = db
+            .append_session_turn_message(
+                &agent_sid,
+                "messages",
+                &json!({ "text": "ALIAS_BIDIR_TOKEN_ALPHA keep canonical public id" }),
+                TurnOrigin::Owner,
+            )
+            .expect("append agent owner item");
+        let agent_iid = agent_msg["itemId"]
+            .as_str()
+            .expect("agent itemId")
+            .to_string();
+
+        let (non_wire_sess, _) = db
+            .create_session(&json!({
+                "projectId": storage_proj_id,
+                "role": "agent",
+                "provider": "claude",
+                "title": "Bot Internal Session",
+                "cwd": repo.display().to_string(),
+            }))
+            .expect("create non-wire session");
+        let non_wire_msg = db
+            .append_session_turn_message(
+                &non_wire_sess.id,
+                "messages",
+                &json!({ "text": "ALIAS_BIDIR_TOKEN_ALPHA non wire role must be excluded" }),
+                TurnOrigin::Owner,
+            )
+            .expect("append non-wire owner item");
+        let non_wire_iid = non_wire_msg["itemId"]
+            .as_str()
+            .expect("non-wire itemId")
+            .to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET role = 'bot' WHERE id = ?1",
+                params![non_wire_sess.id],
+            )?;
+            Ok(())
+        })
+        .expect("set non-wire role");
+        (agent_iid, non_wire_sess.id, non_wire_iid)
+    };
+
+    let (st, search_resp, _) = http_req(
+        port,
+        Method::GET,
+        &format!(
+            "/api/search/transcripts?q=ALIAS_BIDIR_TOKEN_ALPHA&projectId={af_public_id}&speaker=owner&limit=10"
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{search_resp}");
+    let hits = search_resp["hits"].as_array().expect("hits array");
+    assert_eq!(hits.len(), 1, "expected only wire-role hit: {search_resp}");
+    assert_eq!(hits[0]["sessionId"], json!(agent_sid));
+    assert_eq!(hits[0]["itemId"], json!(agent_item_id));
+    assert_eq!(hits[0]["projectId"], json!(af_public_id));
+
+    let (st, source_resp, _) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{agent_sid}/items/{agent_item_id}/source"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{source_resp}");
+    assert_eq!(source_resp["projectId"], json!(af_public_id));
+
+    let (st, denied_non_wire, _) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{non_wire_sid}/items/{non_wire_item_id}/source"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{denied_non_wire}");
+    assert_eq!(denied_non_wire["error"]["code"], "source_item_not_found");
 
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);

@@ -171,13 +171,25 @@ pub async fn handle_owner_transcript_search(
         );
     }
     let res = run_db(ctx.db, move |db| {
+        let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+        let mut project_id = req.project_id;
+        if let Some(id) = project_id.as_mut() {
+            aliases.storage_id(id);
+        }
         let scope = OwnerTranscriptSearchScope {
-            project_id: req.project_id.as_deref(),
+            project_id: project_id.as_deref(),
             session_id: req.session_id.as_deref(),
             role: req.role.as_deref(),
             exclude_archived: req.exclude_archived,
         };
-        db.search_owner_transcripts(req.query_text.trim(), scope, req.limit, req.cursor)
+        let mut resp =
+            db.search_owner_transcripts(req.query_text.trim(), scope, req.limit, req.cursor)?;
+        for hit in &mut resp.hits {
+            if let Some(id) = hit.project_id.as_mut() {
+                aliases.public_id(id);
+            }
+        }
+        Ok(resp)
     })
     .await;
     match res {
@@ -286,7 +298,13 @@ pub async fn handle_get_item_source(
     let iid = item_id.to_string();
     let actor = ctx.actor.to_string();
     let res = run_db(ctx.db, move |db| {
-        let outcome = db.get_owner_item_source(&sid, &iid);
+        let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+        let outcome = db.get_owner_item_source(&sid, &iid).map(|mut source| {
+            if let Some(id) = source.project_id.as_mut() {
+                aliases.public_id(id);
+            }
+            source
+        });
         let mut entry = match &outcome {
             Ok(_) => RecallAuditEntry::new(actor, "source_read", "allow", None),
             Err(err) => RecallAuditEntry::new(

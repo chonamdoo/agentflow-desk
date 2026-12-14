@@ -364,7 +364,8 @@ pub fn get_owner_item_source_on_conn(
     }
     let session_row: Option<Option<String>> = conn
         .query_row(
-            "SELECT project_id FROM sessions WHERE id = ?1 LIMIT 1",
+            "SELECT project_id FROM sessions \
+             WHERE id = ?1 AND TRIM(role) IN ('orchestrator', 'pm', 'agent', 'worker') LIMIT 1",
             params![session_id],
             |r| r.get(0),
         )
@@ -545,6 +546,7 @@ impl DeskDb {
                 |r| r.get(0),
             )?;
             let mut clauses = vec![
+                "TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string(),
                 "i.kind = 'user_message'".to_string(),
                 "json_extract(i.data, '$.input.origin') = 'owner'".to_string(),
                 "json_type(i.data, '$.input.text') = 'text'".to_string(),
