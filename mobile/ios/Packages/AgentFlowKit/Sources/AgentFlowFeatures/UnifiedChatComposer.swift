@@ -39,6 +39,13 @@ struct UnifiedComposerModelConfig {
     }
 }
 
+struct ComposerRoomToolAction: Identifiable {
+    let id: String
+    let title: String
+    let systemImage: String
+    let action: () -> Void
+}
+
 struct UnifiedComposerReplyTargetConfig {
     let selection: RoomReplyTarget
     let candidates: [RoomMentionParser.MentionCandidate]
@@ -142,6 +149,7 @@ struct UnifiedChatComposer: View {
     let onQuickAction: ((HomeComposerQuickAction.Destination) -> Void)?
     let attachments: Binding<[ChatAttachmentDraft]>?
     let onAttachmentError: ((String) -> Void)?
+    let roomTools: [ComposerRoomToolAction]
     let modelConfig: UnifiedComposerModelConfig?
     let replyTargetConfig: UnifiedComposerReplyTargetConfig?
     let footerLabel: String?
@@ -164,6 +172,7 @@ struct UnifiedChatComposer: View {
         onQuickAction: ((HomeComposerQuickAction.Destination) -> Void)? = nil,
         attachments: Binding<[ChatAttachmentDraft]>? = nil,
         onAttachmentError: ((String) -> Void)? = nil,
+        roomTools: [ComposerRoomToolAction] = [],
         modelConfig: UnifiedComposerModelConfig? = nil,
         replyTargetConfig: UnifiedComposerReplyTargetConfig? = nil,
         footerLabel: String? = nil,
@@ -185,6 +194,7 @@ struct UnifiedChatComposer: View {
         self.onQuickAction = onQuickAction
         self.attachments = attachments
         self.onAttachmentError = onAttachmentError
+        self.roomTools = roomTools
         self.modelConfig = modelConfig
         self.replyTargetConfig = replyTargetConfig
         self.footerLabel = footerLabel
@@ -192,6 +202,10 @@ struct UnifiedChatComposer: View {
         self.sendButtonIdentifier = sendButtonIdentifier
         self.voiceButtonIdentifier = voiceButtonIdentifier
         self.onSubmit = onSubmit
+    }
+
+    private var usesSingleRowRoomLayout: Bool {
+        replyTargetConfig != nil && modelConfig == nil
     }
 
     var body: some View {
@@ -203,6 +217,10 @@ struct UnifiedChatComposer: View {
         let shadowColor = AgentFlowElevation.lift2.shadowColor(isDark: isDark)
         let shadowRadius = AgentFlowElevation.lift2.shadowRadius(isDark: isDark)
         let shadowY = AgentFlowElevation.lift2.shadowY()
+        let singleRow = usesSingleRowRoomLayout
+        let currentAttachments = attachments?.wrappedValue ?? []
+        let showInlineVoiceInSingleRow = voiceController.state.isListening
+            || (text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && currentAttachments.isEmpty)
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             VoiceStatusBanner(
@@ -317,12 +335,14 @@ struct UnifiedChatComposer: View {
                         HStack(spacing: AgentFlowSpace.u2) {
                             ForEach(attachmentsBinding.wrappedValue) { item in
                                 HStack(alignment: .center, spacing: AgentFlowSpace.u1) {
-                                    Image(systemName: item.isImage ? "photo" : "doc")
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(palette.fg2)
+                                    if !singleRow {
+                                        Image(systemName: item.isImage ? "photo" : "doc")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(palette.fg2)
+                                    }
                                     Text(item.name)
-                                        .font(AgentFlowFont.xxs)
-                                        .foregroundStyle(palette.fg)
+                                        .font(singleRow ? AgentFlowFont.xxs.weight(.medium) : AgentFlowFont.xxs)
+                                        .foregroundStyle(singleRow ? palette.accent : palette.fg)
                                         .lineLimit(1)
                                         .frame(maxWidth: 150, alignment: .leading)
                                     Button {
@@ -330,7 +350,7 @@ struct UnifiedChatComposer: View {
                                     } label: {
                                         Image(systemName: "xmark")
                                             .font(.system(size: 10, weight: .bold))
-                                            .foregroundStyle(palette.fg3)
+                                            .foregroundStyle(singleRow ? palette.accent : palette.fg3)
                                             .frame(
                                                 minWidth: ComposerLayoutMetrics.buttonTouchTarget,
                                                 minHeight: ComposerLayoutMetrics.buttonTouchTarget
@@ -349,305 +369,80 @@ struct UnifiedChatComposer: View {
                                     .accessibilityLabel("첨부 삭제")
                                     .accessibilityIdentifier("composer-attachment-remove-\(item.id)")
                                 }
-                                .padding(.leading, ComposerLayoutMetrics.buttonTextGap)
+                                .padding(.leading, singleRow ? AgentFlowSpace.u1 : ComposerLayoutMetrics.buttonTextGap)
                                 .padding(.trailing, 0)
                                 .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
                                 .background(
                                     RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                        .fill(chipFill)
+                                        .fill(singleRow ? Color.clear : chipFill)
                                 )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                        .strokeBorder(palette.line, lineWidth: 1)
+                                        .strokeBorder(singleRow ? Color.clear : palette.line, lineWidth: 1)
                                 )
                             }
                         }
                         .padding(.horizontal, AgentFlowSpace.u1)
-                        .padding(.top, 2)
                     }
                 }
 
-                Text(text.isEmpty ? " " : text)
-                    .lineLimit(ComposerLayoutMetrics.visibleLines)
-                    .modifier(ComposerTypography())
-                    .frame(
-                        maxWidth: .infinity,
-                        minHeight: ComposerLayoutMetrics.inputMinHeight,
-                        maxHeight: ComposerLayoutMetrics.inputMaxHeight,
-                        alignment: .topLeading
-                    )
-                    .fixedSize(horizontal: false, vertical: true)
-                    .opacity(0)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                    .overlay(alignment: .topLeading) {
-                        TextField(placeholder, text: $text, axis: .vertical)
-                            .textFieldStyle(.plain)
-                            .focusEffectDisabled(true)
-                            .focused(isFocused)
-                            .lineLimit(nil)
-                            .submitLabel(.send)
-                            .onSubmit {
-                                submitWithVoiceStop()
-                            }
-                            .onChange(of: text) { _, updated in
-                                voiceController.handleManualEdit(updatedText: updated)
-                            }
-                            .composerDisabled(isInputDisabled)
-                            .modifier(ComposerTypography())
-                            .foregroundStyle(palette.fg)
-                            .frame(
-                                maxWidth: .infinity,
-                                maxHeight: .infinity,
-                                alignment: .topLeading
-                            )
-                            .clipped()
-                            .accessibilityIdentifier(textFieldIdentifier)
-                    }
-                    .background(
-                        GeometryReader { proxy in
-                            Color.clear.preference(
-                                key: ComposerActionFramePreferenceKey.self,
-                                value: [textFieldIdentifier: proxy.frame(in: .global)]
-                            )
-                        }
-                    )
+                if singleRow {
+                    HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
+                        plusMenuButton(palette: palette, chipFill: chipFill, singleRow: true)
 
-                HStack(alignment: .center, spacing: ComposerLayoutMetrics.buttonTextGap) {
-                    if (!quickActions.isEmpty && onQuickAction != nil) || (attachments != nil && !isInputDisabled) {
-                        Menu {
-                            if attachments != nil && !isInputDisabled {
-                                #if os(iOS)
-                                if CameraImagePickerSheet.isCameraAvailable {
-                                    Button {
-                                        showCameraSheet = true
-                                    } label: {
-                                        Label("카메라 촬영", systemImage: "camera")
-                                    }
-                                }
-                                Button {
-                                    showPhotosPicker = true
-                                } label: {
-                                    Label("사진 선택", systemImage: "photo.on.rectangle")
-                                }
-                                #endif
-                                Button {
-                                    showFileImporter = true
-                                } label: {
-                                    Label("파일 선택", systemImage: "paperclip")
-                                }
+                        composerInputField(palette: palette)
+
+                        HStack(spacing: AgentFlowSpace.u1) {
+                            if showInlineVoiceInSingleRow {
+                                voiceMicControl
                             }
-                            if !quickActions.isEmpty, let onQuickAction {
-                                if attachments != nil && !isInputDisabled {
-                                    Divider()
-                                }
-                                ForEach(quickActions) { item in
-                                    Button {
-                                        onQuickAction(item.destination)
-                                    } label: {
-                                        Label(item.title, systemImage: item.systemImage)
-                                    }
-                                }
-                            }
-                        } label: {
-                            Circle()
-                                .fill(chipFill)
-                                .overlay(Circle().strokeBorder(palette.line, lineWidth: 1))
-                                .frame(width: 34, height: 34)
-                                .overlay {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundStyle(palette.fg2)
-                                }
-                                .frame(
-                                    minWidth: ComposerLayoutMetrics.buttonTouchTarget,
-                                    minHeight: ComposerLayoutMetrics.buttonTouchTarget
-                                )
-                                .contentShape(Circle())
+                            primaryActionControl(palette: palette, isDark: isDark, currentAttachments: currentAttachments)
                         }
-                        #if os(macOS)
-                        .menuStyle(.button)
-                        .buttonStyle(.plain)
-                        #endif
-                        .menuIndicator(.hidden)
-                        .frame(
-                            minWidth: ComposerLayoutMetrics.buttonTouchTarget,
-                            minHeight: ComposerLayoutMetrics.buttonTouchTarget
-                        )
-                        .background(
-                            GeometryReader { proxy in
-                                Color.clear.preference(
-                                    key: ComposerActionFramePreferenceKey.self,
-                                    value: ["composer-plus": proxy.frame(in: .global)]
-                                )
-                            }
-                        )
-                        .accessibilityLabel(attachments != nil ? "첨부 및 빠른 작업" : "빠른 작업 메뉴")
-                        .accessibilityIdentifier(attachments != nil ? "composer-plus" : "home-composer-plus")
                         .fixedSize(horizontal: true, vertical: false)
                         .layoutPriority(1)
                     }
+                    .frame(minHeight: 50)
+                } else {
+                    composerInputField(palette: palette)
 
-                    if let modelConfig {
-                        if let target = modelConfig.target {
-                            ComposerModelPicker(
-                                repository: modelConfig.repository,
-                                target: target,
-                                currentModel: modelConfig.currentModel,
-                                selection: modelConfig.selection
-                            )
-                            .composerDisabled(modelConfig.isDisabled)
-                        } else {
-                            ComposerModelChipLabel(
-                                title: modelConfig.selection.wrappedValue?.label
-                                    ?? modelConfig.currentModel
-                                    ?? "기본 모델",
-                                isDisabled: true
-                            )
-                            .frame(minHeight: 44)
+                    HStack(alignment: .center, spacing: ComposerLayoutMetrics.buttonTextGap) {
+                        if (!quickActions.isEmpty && onQuickAction != nil) || (attachments != nil && !isInputDisabled) {
+                            plusMenuButton(palette: palette, chipFill: chipFill, singleRow: false)
                         }
-                    }
 
-                    Spacer(minLength: 0)
-
-                    HStack(spacing: AgentFlowSpace.u1) {
-                        VoiceMicButton(
-                            isListening: voiceController.state.isActive,
-                            isDisabled: isInputDisabled || isSending,
-                            identifier: voiceButtonIdentifier,
-                            onTap: {
-                                voiceController.toggleListening(currentText: text) { updated in
-                                    text = updated
-                                }
-                            }
-                        )
-                        .background(
-                            GeometryReader { proxy in
-                                Color.clear.preference(
-                                    key: ComposerActionFramePreferenceKey.self,
-                                    value: [voiceButtonIdentifier: proxy.frame(in: .global)]
+                        if let modelConfig {
+                            if let target = modelConfig.target {
+                                ComposerModelPicker(
+                                    repository: modelConfig.repository,
+                                    target: target,
+                                    currentModel: modelConfig.currentModel,
+                                    selection: modelConfig.selection
                                 )
+                                .composerDisabled(modelConfig.isDisabled)
+                            } else {
+                                ComposerModelChipLabel(
+                                    title: modelConfig.selection.wrappedValue?.label
+                                        ?? modelConfig.currentModel
+                                        ?? "기본 모델",
+                                    isDisabled: true
+                                )
+                                .frame(minHeight: 44)
                             }
-                        )
-
-                        let currentAttachments = attachments?.wrappedValue ?? []
-                        if Self.showsStoppingIndicator(
-                            isStopping: isStopping,
-                            isSending: isSending,
-                            text: text,
-                            attachments: currentAttachments
-                        ) {
-                            Button {} label: {
-                                Circle()
-                                    .fill(isDark ? palette.s3 : palette.action.opacity(0.28))
-                                    .overlay(
-                                        Circle()
-                                            .strokeBorder(isDark ? palette.line2 : Color.clear, lineWidth: 1)
-                                    )
-                                    .frame(width: 34, height: 34)
-                                    .overlay {
-                                        ProgressView()
-                                            .controlSize(.small)
-                                            .tint(isDark ? palette.fg : palette.actionInk)
-                                    }
-                                    .frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(TactilePillButtonStyle())
-                            .composerDisabled(true)
-                            .background(
-                                GeometryReader { proxy in
-                                    Color.clear.preference(
-                                        key: ComposerActionFramePreferenceKey.self,
-                                        value: ["composer-stopping-indicator": proxy.frame(in: .global)]
-                                    )
-                                }
-                            )
-                            .accessibilityLabel("중단 중")
-                            .accessibilityIdentifier("composer-stopping-indicator")
-                        } else if Self.showsStopButton(
-                            isRunning: isRunning,
-                            isSending: isSending,
-                            isStopping: isStopping,
-                            text: text,
-                            attachments: currentAttachments,
-                            hasStopHandler: onStop != nil
-                        ), let onStop {
-                            Button {
-                                voiceController.stopListening()
-                                onStop()
-                            } label: {
-                                Circle()
-                                    .fill(isDark ? palette.s3 : palette.action)
-                                    .overlay(
-                                        Circle()
-                                            .strokeBorder(isDark ? palette.line2 : Color.clear, lineWidth: 1)
-                                    )
-                                    .frame(width: 34, height: 34)
-                                    .overlay {
-                                        Image(systemName: "stop.fill")
-                                            .font(.system(size: 12, weight: .semibold))
-                                            .foregroundStyle(isDark ? palette.fg : palette.actionInk)
-                                    }
-                                    .frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(TactilePillButtonStyle())
-                            .background(
-                                GeometryReader { proxy in
-                                    Color.clear.preference(
-                                        key: ComposerActionFramePreferenceKey.self,
-                                        value: ["composer-stop-button": proxy.frame(in: .global)]
-                                    )
-                                }
-                            )
-                            .accessibilityLabel("멈추기")
-                            .accessibilityIdentifier("composer-stop-button")
-                        } else {
-                            Button {
-                                submitWithVoiceStop()
-                            } label: {
-                                Circle()
-                                    .fill(canSend ? palette.action : palette.s3)
-                                    .overlay(
-                                        Circle()
-                                            .strokeBorder(canSend ? Color.clear : palette.line, lineWidth: 1)
-                                    )
-                                    .frame(width: 34, height: 34)
-                                    .overlay {
-                                        if isSending {
-                                            ProgressView()
-                                                .controlSize(.small)
-                                                .tint(canSend ? palette.actionInk : palette.fg3)
-                                        } else {
-                                            Image(systemName: "arrow.up")
-                                                .font(.system(size: 15, weight: .semibold))
-                                                .foregroundStyle(canSend ? palette.actionInk : palette.fg3)
-                                        }
-                                    }
-                                    .frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(TactilePillButtonStyle())
-                            .composerDisabled(!canSend)
-                            .background(
-                                GeometryReader { proxy in
-                                    Color.clear.preference(
-                                        key: ComposerActionFramePreferenceKey.self,
-                                        value: [sendButtonIdentifier: proxy.frame(in: .global)]
-                                    )
-                                }
-                            )
-                            .accessibilityLabel("보내기")
-                            .accessibilityIdentifier(sendButtonIdentifier)
                         }
+
+                        Spacer(minLength: 0)
+
+                        HStack(spacing: AgentFlowSpace.u1) {
+                            voiceMicControl
+                            primaryActionControl(palette: palette, isDark: isDark, currentAttachments: currentAttachments)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
                     }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .layoutPriority(1)
                 }
             }
-            .padding(.horizontal, AgentFlowSpace.u3)
-            .padding(.top, AgentFlowSpace.u2)
+            .padding(.horizontal, singleRow ? AgentFlowSpace.u2_5 : AgentFlowSpace.u3)
+            .padding(.top, singleRow ? AgentFlowSpace.u1_5 : AgentFlowSpace.u2)
             .padding(.bottom, AgentFlowSpace.u2)
             .background(
                 shape.fill(cardFill.shadow(.drop(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY)))
@@ -681,9 +476,9 @@ struct UnifiedChatComposer: View {
                 .accessibilityIdentifier("room-workspace-footer")
             }
         }
-        .padding(.horizontal, AgentFlowSpace.u4)
+        .padding(.horizontal, singleRow ? AgentFlowSpace.u3_5 : AgentFlowSpace.u4)
         .padding(.top, AgentFlowSpace.u1)
-        .padding(.bottom, AgentFlowSpace.u2)
+        .padding(.bottom, singleRow ? AgentFlowSpace.u1 : AgentFlowSpace.u2)
         .onChange(of: scenePhase) { _, newPhase in
             if VoiceLifecyclePolicy.shouldStop(for: newPhase, state: voiceController.state) {
                 voiceController.stopListening()
@@ -726,6 +521,308 @@ struct UnifiedChatComposer: View {
             allowsMultipleSelection: true
         ) { result in
             handleImportedFiles(result)
+        }
+    }
+
+    @ViewBuilder
+    private func composerInputField(palette: AgentFlowPalette) -> some View {
+        Text(text.isEmpty ? " " : text)
+            .lineLimit(ComposerLayoutMetrics.visibleLines)
+            .modifier(ComposerTypography())
+            .frame(
+                maxWidth: .infinity,
+                minHeight: ComposerLayoutMetrics.inputMinHeight,
+                maxHeight: ComposerLayoutMetrics.inputMaxHeight,
+                alignment: .topLeading
+            )
+            .fixedSize(horizontal: false, vertical: true)
+            .opacity(0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .overlay(alignment: .topLeading) {
+                TextField(placeholder, text: $text, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .focusEffectDisabled(true)
+                    .focused(isFocused)
+                    .lineLimit(nil)
+                    .submitLabel(.send)
+                    .onSubmit {
+                        submitWithVoiceStop()
+                    }
+                    .onChange(of: text) { _, updated in
+                        voiceController.handleManualEdit(updatedText: updated)
+                    }
+                    .composerDisabled(isInputDisabled)
+                    .modifier(ComposerTypography())
+                    .foregroundStyle(palette.fg)
+                    .frame(
+                        maxWidth: .infinity,
+                        maxHeight: .infinity,
+                        alignment: .topLeading
+                    )
+                    .clipped()
+                    .accessibilityIdentifier(textFieldIdentifier)
+            }
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: ComposerActionFramePreferenceKey.self,
+                        value: [textFieldIdentifier: proxy.frame(in: .global)]
+                    )
+                }
+            )
+    }
+
+    @ViewBuilder
+    private func plusMenuButton(palette: AgentFlowPalette, chipFill: Color, singleRow: Bool) -> some View {
+        Menu {
+            if attachments != nil && !isInputDisabled {
+                #if os(iOS)
+                if CameraImagePickerSheet.isCameraAvailable {
+                    Button {
+                        showCameraSheet = true
+                    } label: {
+                        Label("카메라 촬영", systemImage: "camera")
+                    }
+                }
+                Button {
+                    showPhotosPicker = true
+                } label: {
+                    Label("사진 선택", systemImage: "photo.on.rectangle")
+                }
+                #endif
+                Button {
+                    showFileImporter = true
+                } label: {
+                    Label("파일 선택", systemImage: "paperclip")
+                }
+            }
+            if singleRow && !isInputDisabled && !isSending {
+                Divider()
+                Button {
+                    voiceController.toggleListening(currentText: text) { updated in
+                        text = updated
+                    }
+                } label: {
+                    Label(
+                        voiceController.state.isActive ? "음성 입력 중지" : "음성 입력",
+                        systemImage: voiceController.state.isActive ? "mic.slash" : "mic"
+                    )
+                }
+                .accessibilityIdentifier("room-composer-voice-menu-item")
+            }
+            if !roomTools.isEmpty {
+                Divider()
+                ForEach(roomTools) { tool in
+                    Button {
+                        tool.action()
+                    } label: {
+                        Label(tool.title, systemImage: tool.systemImage)
+                    }
+                    .accessibilityIdentifier(tool.id)
+                }
+            }
+            if !quickActions.isEmpty, let onQuickAction {
+                if attachments != nil && !isInputDisabled {
+                    Divider()
+                }
+                ForEach(quickActions) { item in
+                    Button {
+                        onQuickAction(item.destination)
+                    } label: {
+                        Label(item.title, systemImage: item.systemImage)
+                    }
+                }
+            }
+        } label: {
+            Group {
+                if singleRow {
+                    Image(systemName: "plus")
+                        .font(.system(size: 19, weight: .regular))
+                        .foregroundStyle(palette.fg)
+                        .frame(
+                            minWidth: ComposerLayoutMetrics.buttonTouchTarget,
+                            minHeight: ComposerLayoutMetrics.buttonTouchTarget
+                        )
+                        .contentShape(Circle())
+                } else {
+                    Circle()
+                        .fill(chipFill)
+                        .overlay(Circle().strokeBorder(palette.line, lineWidth: 1))
+                        .frame(width: 34, height: 34)
+                        .overlay {
+                            Image(systemName: "plus")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(palette.fg2)
+                        }
+                        .frame(
+                            minWidth: ComposerLayoutMetrics.buttonTouchTarget,
+                            minHeight: ComposerLayoutMetrics.buttonTouchTarget
+                        )
+                        .contentShape(Circle())
+                }
+            }
+        }
+        #if os(macOS)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        #endif
+        .menuIndicator(.hidden)
+        .frame(
+            minWidth: ComposerLayoutMetrics.buttonTouchTarget,
+            minHeight: ComposerLayoutMetrics.buttonTouchTarget
+        )
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: ComposerActionFramePreferenceKey.self,
+                    value: ["composer-plus": proxy.frame(in: .global)]
+                )
+            }
+        )
+        .accessibilityLabel(attachments != nil ? "첨부 및 빠른 작업" : "빠른 작업 메뉴")
+        .accessibilityIdentifier(attachments != nil ? "composer-plus" : "home-composer-plus")
+        .fixedSize(horizontal: true, vertical: false)
+        .layoutPriority(1)
+    }
+
+    @ViewBuilder
+    private var voiceMicControl: some View {
+        VoiceMicButton(
+            isListening: voiceController.state.isActive,
+            isDisabled: isInputDisabled || isSending,
+            identifier: voiceButtonIdentifier,
+            onTap: {
+                voiceController.toggleListening(currentText: text) { updated in
+                    text = updated
+                }
+            }
+        )
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: ComposerActionFramePreferenceKey.self,
+                    value: [voiceButtonIdentifier: proxy.frame(in: .global)]
+                )
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func primaryActionControl(
+        palette: AgentFlowPalette,
+        isDark: Bool,
+        currentAttachments: [ChatAttachmentDraft]
+    ) -> some View {
+        if Self.showsStoppingIndicator(
+            isStopping: isStopping,
+            isSending: isSending,
+            text: text,
+            attachments: currentAttachments
+        ) {
+            Button {} label: {
+                Circle()
+                    .fill(isDark ? palette.s3 : palette.action.opacity(0.28))
+                    .overlay(
+                        Circle()
+                            .strokeBorder(isDark ? palette.line2 : Color.clear, lineWidth: 1)
+                    )
+                    .frame(width: 34, height: 34)
+                    .overlay {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(isDark ? palette.fg : palette.actionInk)
+                    }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(TactilePillButtonStyle())
+            .composerDisabled(true)
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: ComposerActionFramePreferenceKey.self,
+                        value: ["composer-stopping-indicator": proxy.frame(in: .global)]
+                    )
+                }
+            )
+            .accessibilityLabel("중단 중")
+            .accessibilityIdentifier("composer-stopping-indicator")
+        } else if Self.showsStopButton(
+            isRunning: isRunning,
+            isSending: isSending,
+            isStopping: isStopping,
+            text: text,
+            attachments: currentAttachments,
+            hasStopHandler: onStop != nil
+        ), let onStop {
+            Button {
+                voiceController.stopListening()
+                onStop()
+            } label: {
+                Circle()
+                    .fill(isDark ? palette.s3 : palette.action)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(isDark ? palette.line2 : Color.clear, lineWidth: 1)
+                    )
+                    .frame(width: 34, height: 34)
+                    .overlay {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(isDark ? palette.fg : palette.actionInk)
+                    }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(TactilePillButtonStyle())
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: ComposerActionFramePreferenceKey.self,
+                        value: ["composer-stop-button": proxy.frame(in: .global)]
+                    )
+                }
+            )
+            .accessibilityLabel("멈추기")
+            .accessibilityIdentifier("composer-stop-button")
+        } else {
+            Button {
+                submitWithVoiceStop()
+            } label: {
+                Circle()
+                    .fill(canSend ? palette.action : palette.s3)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(canSend ? Color.clear : palette.line, lineWidth: 1)
+                    )
+                    .frame(width: usesSingleRowRoomLayout ? 40 : 34, height: usesSingleRowRoomLayout ? 40 : 34)
+                    .overlay {
+                        if isSending {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(canSend ? palette.actionInk : palette.fg3)
+                        } else {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(canSend ? palette.actionInk : palette.fg3)
+                        }
+                    }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(TactilePillButtonStyle())
+            .composerDisabled(!canSend)
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: ComposerActionFramePreferenceKey.self,
+                        value: [sendButtonIdentifier: proxy.frame(in: .global)]
+                    )
+                }
+            )
+            .accessibilityLabel("보내기")
+            .accessibilityIdentifier(sendButtonIdentifier)
         }
     }
 

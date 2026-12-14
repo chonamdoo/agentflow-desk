@@ -363,6 +363,7 @@ public struct RoomDetailView: View {
     private let sessionScope: MobileScope?
     private let estopActive: Bool
     private let onOpenBotHandoff: ((RoomBotHandoff) -> Void)?
+    private let onOpenConnection: (() -> Void)?
 
     @Environment(\.scenePhase) private var scenePhase
     @State private var editSheetPresented = false
@@ -376,7 +377,8 @@ public struct RoomDetailView: View {
         realtimeClient: any RoomRealtimeClient,
         sessionScope: MobileScope? = .standard,
         estopActive: Bool = false,
-        onOpenBotHandoff: ((RoomBotHandoff) -> Void)? = nil
+        onOpenBotHandoff: ((RoomBotHandoff) -> Void)? = nil,
+        onOpenConnection: (() -> Void)? = nil
     ) {
         self.roomId = roomId
         self.initialRoomName = initialRoomName
@@ -386,6 +388,7 @@ public struct RoomDetailView: View {
         self.sessionScope = sessionScope
         self.estopActive = estopActive
         self.onOpenBotHandoff = onOpenBotHandoff
+        self.onOpenConnection = onOpenConnection
     }
 
     private var canMutate: Bool {
@@ -453,7 +456,18 @@ public struct RoomDetailView: View {
                 }
 
                 if let room {
-                    roomHeaderCard(room, palette: palette)
+                    let isIdleStarterRoom = room.messages.isEmpty
+                        && !room.isActive
+                        && !room.isHalted
+                        && state.liveProgress == nil
+                        && room.activeChainTokensUsed == 0
+                        && room.ownerCards.isEmpty
+                        && state.pendingCommitHandoff == nil
+                        && (state.commitStatusBanner?.isEmpty ?? true)
+                        && (room.starterPrompt?.isEmpty ?? true)
+                    if !isIdleStarterRoom {
+                        roomHeaderCard(room, palette: palette)
+                    }
 
                     let now = Date()
                     let hasActiveHaltedCard = room.ownerCards.contains {
@@ -538,10 +552,14 @@ public struct RoomDetailView: View {
 
                 if let room {
                     if room.messages.isEmpty && state.liveProgress == nil {
-                        EmptyStateCard(
-                            title: "아직 메시지가 없습니다",
-                            detail: "아래 입력창에서 @봇 이름으로 특정 봇을 부르거나 전체 그룹에 메시지를 보내 보세요."
-                        )
+                        let participantCount = max(resolvedMemberDetails(for: room).count, room.memberCount)
+                        Text(Self.participantIntroCopy(memberCount: participantCount))
+                            .font(AgentFlowFont.body)
+                            .foregroundStyle(palette.fg)
+                            .lineSpacing(AgentFlowSpace.u1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, AgentFlowSpace.u1)
+                            .accessibilityIdentifier("room-participant-intro")
                     } else {
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                             if state.hasMoreMessages {
@@ -641,7 +659,44 @@ public struct RoomDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
-            if canMutate, room != nil {
+            ToolbarItem(placement: .principal) {
+                let subtitle = Self.memberSubtitle(
+                    for: room,
+                    resolvedNames: room.map { currentRoom in
+                        resolvedMemberDetails(for: currentRoom).map { member in
+                            member.displayName ?? botById[member.botId]?.displayName ?? member.botId
+                        }
+                    } ?? []
+                )
+                VStack(spacing: AgentFlowSpace.u0_5) {
+                    Text(room?.name ?? initialRoomName)
+                        .font(AgentFlowFont.title)
+                        .foregroundStyle(palette.fg)
+                        .lineLimit(1)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg3)
+                            .lineLimit(1)
+                            .accessibilityIdentifier("room-member-subtitle")
+                    }
+                }
+            }
+            if onOpenConnection != nil {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        onOpenConnection?()
+                    } label: {
+                        Image(systemName: "laptopcomputer")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(palette.fg)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Circle())
+                    }
+                    .accessibilityLabel("기기 연결")
+                    .accessibilityIdentifier("room-connection-button")
+                }
+            } else if canMutate, room != nil {
                 ToolbarItem(placement: .primaryAction) {
                     Button(UserFacingCopy.editRoomMembersTitle) {
                         editSheetPresented = true
@@ -1260,6 +1315,35 @@ public struct RoomDetailView: View {
         let hasDraft = !store.state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !store.state.attachments.isEmpty
         let visibilityCount = max(candidates.count, room?.memberCount ?? 0)
+        let composerRoomTools: [ComposerRoomToolAction] = {
+            var tools: [ComposerRoomToolAction] = []
+            if canCompose {
+                tools.append(
+                    ComposerRoomToolAction(
+                        id: "room-deep-drill-toggle",
+                        title: store.state.deepDrill ? "딥 드릴 끄기" : "딥 드릴 켜기",
+                        systemImage: "scope",
+                        action: { store.send(.toggleDeepDrill) }
+                    )
+                )
+            }
+            if canMutate, room != nil {
+                tools.append(
+                    ComposerRoomToolAction(
+                        id: "room-edit-members-button",
+                        title: UserFacingCopy.editRoomMembersTitle,
+                        systemImage: "person.2",
+                        action: { editSheetPresented = true }
+                    )
+                )
+            }
+            return tools
+        }()
+        let resolvedWorkspaceFooter: String? = {
+            guard let label = Self.resolvedFooterLabel(for: room) else { return nil }
+            let roomTitle = room?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return label == roomTitle ? nil : label
+        }()
 
         VStack(spacing: 0) {
             if let record = store.state.pending {
@@ -1289,12 +1373,12 @@ public struct RoomDetailView: View {
                     }
                     .disabled(store.state.isSending)
                 }
-                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.horizontal, AgentFlowSpace.u3_5)
                 .padding(.top, AgentFlowSpace.u2)
             }
             if isRoomRunning && canCompose {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: AgentFlowSpace.u1_5) {
                         ForEach(RoomSendMode.allCases, id: \.rawValue) { mode in
                             FilterChip(
                                 title: mode.labelKo,
@@ -1305,39 +1389,43 @@ public struct RoomDetailView: View {
                             .accessibilityIdentifier("room-send-mode-\(mode.rawValue)")
                         }
                     }
-                    .padding(.horizontal, AgentFlowSpace.u4)
+                    .padding(.horizontal, AgentFlowSpace.u3_5)
                 }
                 .padding(.top, AgentFlowSpace.u2)
             }
 
-            if canCompose {
+            if canCompose && (activeQuery != nil || store.state.deepDrill) {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        FilterChip(
-                            title: store.state.deepDrill ? "딥 드릴 ON" : "딥 드릴",
-                            isSelected: store.state.deepDrill
-                        ) {
-                            store.send(.toggleDeepDrill)
-                        }
-                        .accessibilityIdentifier("room-deep-drill-toggle")
-
-                        ForEach(suggestionList) { candidate in
-                            Button {
-                                store.send(.insertMention(token: candidate.insertToken))
-                            } label: {
-                                Text("@\(candidate.displayName)")
-                                    .font(AgentFlowFont.xxxs.weight(.semibold))
-                                    .foregroundStyle(palette.fg2)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 5)
-                                    .background(Capsule(style: .continuous).fill(palette.s1))
-                                    .overlay(Capsule(style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                    HStack(spacing: AgentFlowSpace.u1_5) {
+                        if store.state.deepDrill {
+                            FilterChip(
+                                title: "딥 드릴 ON",
+                                isSelected: true
+                            ) {
+                                store.send(.toggleDeepDrill)
                             }
-                            .buttonStyle(TactilePillButtonStyle())
-                            .accessibilityIdentifier("room-mention-chip-\(candidate.botId)")
+                            .accessibilityIdentifier("room-deep-drill-active-badge")
+                        }
+
+                        if activeQuery != nil {
+                            ForEach(suggestionList) { candidate in
+                                Button {
+                                    store.send(.insertMention(token: candidate.insertToken))
+                                } label: {
+                                    Text("@\(candidate.displayName)")
+                                        .font(AgentFlowFont.xxxs.weight(.semibold))
+                                        .foregroundStyle(palette.fg2)
+                                        .padding(.horizontal, AgentFlowSpace.u2_5)
+                                        .padding(.vertical, AgentFlowSpace.u1_5)
+                                        .background(Capsule(style: .continuous).fill(palette.s1))
+                                        .overlay(Capsule(style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                                }
+                                .buttonStyle(TactilePillButtonStyle())
+                                .accessibilityIdentifier("room-mention-chip-\(candidate.botId)")
+                            }
                         }
                     }
-                    .padding(.horizontal, AgentFlowSpace.u4)
+                    .padding(.horizontal, AgentFlowSpace.u3_5)
                 }
                 .padding(.top, AgentFlowSpace.u2)
             }
@@ -1358,7 +1446,7 @@ public struct RoomDetailView: View {
                     .accessibilityIdentifier("room-offline-reconnect")
                     Spacer(minLength: 0)
                 }
-                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.horizontal, AgentFlowSpace.u3_5)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("room-offline-banner")
             }
@@ -1386,6 +1474,7 @@ public struct RoomDetailView: View {
                     set: { store.send(.updateAttachments($0)) }
                 ),
                 onAttachmentError: { store.send(.reportAttachmentError($0)) },
+                roomTools: composerRoomTools,
                 replyTargetConfig: UnifiedComposerReplyTargetConfig(
                     selection: store.state.replyTarget,
                     candidates: activeReplyCandidates(for: room, from: candidates),
@@ -1393,7 +1482,7 @@ public struct RoomDetailView: View {
                     isDisabled: !canCompose || store.state.isSending,
                     onSelect: { store.send(.selectReplyTarget($0)) }
                 ),
-                footerLabel: Self.resolvedFooterLabel(for: room),
+                footerLabel: resolvedWorkspaceFooter,
                 textFieldIdentifier: "room-composer-field",
                 sendButtonIdentifier: "room-composer-send",
                 voiceButtonIdentifier: "room-composer-voice-mic",
@@ -1404,6 +1493,19 @@ public struct RoomDetailView: View {
                 }
             )
         }
+    }
+
+    public nonisolated static func memberSubtitle(for room: RoomSummary?, resolvedNames: [String]) -> String? {
+        let cleaned = resolvedNames
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return nil }
+        return cleaned.joined(separator: " · ")
+    }
+
+    public nonisolated static func participantIntroCopy(memberCount: Int) -> String {
+        let count = max(1, memberCount)
+        return "\(count)명이 함께 보는 대화입니다. 답장할 봇은 아래에서 지정하세요."
     }
 
     public nonisolated static func isOfflineConnectionError(_ errorMessage: String?) -> Bool {

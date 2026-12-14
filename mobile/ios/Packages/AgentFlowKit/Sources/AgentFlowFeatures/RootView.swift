@@ -475,6 +475,9 @@ public struct RootView: View {
                     }
                     stores.bots.send(.selectBot(handoff.botId))
                     router.push(.botThread(botId: handoff.botId, botName: resolvedName, runId: matchedBot?.activeRunId))
+                },
+                onOpenConnection: {
+                    router.push(.settings)
                 }
             )
         case .botCatalog:

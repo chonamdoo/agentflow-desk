@@ -675,7 +675,49 @@ final class AppUpdateAndComposerTests: XCTestCase {
             onSelect: { _ in }
         )
         XCTAssertEqual(botConfig.contextLabelKo, "PR 리뷰만 답장")
+        XCTAssertEqual(RoomDetailView.memberSubtitle(for: nil, resolvedNames: ["PR 리뷰", "UI 디자인"]), "PR 리뷰 · UI 디자인")
+        XCTAssertNil(RoomDetailView.memberSubtitle(for: nil, resolvedNames: ["", "  "]))
+        XCTAssertEqual(
+            RoomDetailView.participantIntroCopy(memberCount: 2),
+            "2명이 함께 보는 대화입니다. 답장할 봇은 아래에서 지정하세요."
+        )
     }
+
+    #if os(macOS)
+    @MainActor
+    func testSingleRowRoomComposerAlignsToolsInputSendAndPreservesVoiceWhenEmpty() throws {
+        let attachment = ChatAttachmentDraft(
+            id: "att-1",
+            name: "note.txt",
+            mimeType: "text/plain",
+            dataBase64: Data("hello".utf8).base64EncodedString(),
+            sizeBytes: 5
+        )
+        let draftFrames = Self.measureSingleRowRoomComposerFrames(
+            text: "@PR 리뷰 재연결 테스트를 확인해 줘.",
+            attachments: [attachment],
+            scheme: .dark
+        )
+        let plusRect = try XCTUnwrap(draftFrames["composer-plus"])
+        let fieldRect = try XCTUnwrap(draftFrames["room-composer-field"])
+        let sendRect = try XCTUnwrap(draftFrames["room-composer-send"])
+        XCTAssertGreaterThanOrEqual(plusRect.width, 44)
+        XCTAssertGreaterThanOrEqual(sendRect.width, 44)
+        XCTAssertLessThanOrEqual(abs(plusRect.midY - sendRect.midY), 1.0)
+        XCTAssertLessThanOrEqual(abs(plusRect.midY - fieldRect.midY), 14.0)
+        XCTAssertLessThanOrEqual(plusRect.maxX, fieldRect.minX + 1.0)
+        XCTAssertLessThanOrEqual(fieldRect.maxX, sendRect.minX + 1.0)
+
+        let emptyFrames = Self.measureSingleRowRoomComposerFrames(
+            text: "",
+            attachments: [],
+            scheme: .dark
+        )
+        let voiceRect = try XCTUnwrap(emptyFrames["room-composer-voice-mic"])
+        XCTAssertGreaterThanOrEqual(voiceRect.width, 44)
+        XCTAssertGreaterThanOrEqual(voiceRect.height, 44)
+    }
+    #endif
 
     #if os(macOS)
     @MainActor
@@ -720,7 +762,64 @@ final class AppUpdateAndComposerTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         return box.frames
     }
+
+    @MainActor
+    private static func measureSingleRowRoomComposerFrames(
+        text: String,
+        attachments: [ChatAttachmentDraft],
+        scheme: ColorScheme
+    ) -> [String: CGRect] {
+        final class Box: @unchecked Sendable {
+            var frames: [String: CGRect] = [:]
+        }
+        let box = Box()
+        let view = SingleRowRoomComposerGeometryHarness(initialText: text, initialAttachments: attachments)
+            .frame(width: 390)
+            .environment(\.colorScheme, scheme)
+            .onPreferenceChange(ComposerActionFramePreferenceKey.self) { next in
+                box.frames = next
+            }
+        let host = NSHostingView(rootView: view)
+        let fitting = host.fittingSize
+        host.frame = CGRect(x: 0, y: 0, width: 390, height: max(220, fitting.height))
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        host.layoutSubtreeIfNeeded()
+        return box.frames
+    }
     #endif
+}
+
+private struct SingleRowRoomComposerGeometryHarness: View {
+    @State private var text: String
+    @State private var attachments: [ChatAttachmentDraft]
+    @FocusState private var isFocused: Bool
+
+    init(initialText: String, initialAttachments: [ChatAttachmentDraft]) {
+        _text = State(initialValue: initialText)
+        _attachments = State(initialValue: initialAttachments)
+    }
+
+    var body: some View {
+        UnifiedChatComposer(
+            text: $text,
+            placeholder: "답장을 입력하세요",
+            isSending: false,
+            canSend: !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            isFocused: $isFocused,
+            attachments: $attachments,
+            replyTargetConfig: UnifiedComposerReplyTargetConfig(
+                selection: .bot(botId: "b1", displayName: "PR 리뷰"),
+                candidates: [RoomMentionParser.MentionCandidate(botId: "b1", slug: "pr-review", displayName: "PR 리뷰")],
+                visibilityMemberCount: 2,
+                onSelect: { _ in }
+            ),
+            textFieldIdentifier: "room-composer-field",
+            sendButtonIdentifier: "room-composer-send",
+            voiceButtonIdentifier: "room-composer-voice-mic",
+            onSubmit: {}
+        )
+    }
 }
 
 private struct ComposerGeometryHarness: View {
