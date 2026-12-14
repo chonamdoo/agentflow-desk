@@ -27,24 +27,47 @@ export function useSettings(): {
   const queryClient = useQueryClient();
   const settings = useSnapshotData((s) => s.settings, fallback);
   const m = useMutation({
-    mutationFn: async (patch: SettingsPatch) => {
-      const themeGeneration =
-        patch.appearance?.theme !== undefined ? getThemeRuntimeMeta().choiceGeneration : undefined;
+    mutationFn: async ({
+      patch,
+      themeGeneration,
+    }: {
+      patch: SettingsPatch;
+      themeGeneration: number;
+    }) => {
+      const hasThemePatch = patch.appearance?.theme !== undefined;
       const next = await client.updateSettings(patch);
-      return { next, themeGeneration };
+      return { next, hasThemePatch, themeGeneration };
     },
-    onSuccess: ({ next, themeGeneration }) => {
-      if (themeGeneration !== undefined) {
+    onSuccess: ({ next, hasThemePatch, themeGeneration }) => {
+      const staleTheme = getThemeRuntimeMeta().choiceGeneration !== themeGeneration;
+      if (hasThemePatch && !staleTheme) {
         hydrateThemeFromServer(next.appearance.theme, themeGeneration);
       }
-      queryClient.setQueryData<Snapshot>(snapshotKey, (s) => (s ? { ...s, settings: next } : s));
+      queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
+        if (!s) return s;
+        if (staleTheme) {
+          return {
+            ...s,
+            settings: {
+              ...next,
+              appearance: {
+                ...next.appearance,
+                theme: s.settings.appearance.theme,
+              },
+            },
+          };
+        }
+        return { ...s, settings: next };
+      });
     },
     onError: (e) => toast.error(t("settings.saveError"), { description: e.message }),
   });
   return {
     settings,
-    update: (patch) => m.mutate(patch),
-    updateAsync: async (patch) => (await m.mutateAsync(patch)).next,
+    update: (patch) => m.mutate({ patch, themeGeneration: getThemeRuntimeMeta().choiceGeneration }),
+    updateAsync: async (patch) =>
+      (await m.mutateAsync({ patch, themeGeneration: getThemeRuntimeMeta().choiceGeneration }))
+        .next,
     isPending: m.isPending,
   };
 }

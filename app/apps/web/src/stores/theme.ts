@@ -25,6 +25,17 @@ const runtimeMeta: ThemeRuntimeMeta = {
   pendingUserPreference: null,
 };
 
+const useSystemSchemeStore = create<{ scheme: "dark" | "light" }>(() => ({
+  scheme: runtimeMeta.systemScheme,
+}));
+
+function setSystemScheme(scheme: "dark" | "light"): void {
+  runtimeMeta.systemScheme = scheme;
+  if (useSystemSchemeStore.getState().scheme !== scheme) {
+    useSystemSchemeStore.setState({ scheme });
+  }
+}
+
 interface ThemeState {
   preference: ThemePreference;
   setPreference: (preference: ThemePreference) => void;
@@ -56,7 +67,7 @@ export function getThemeRuntimeMeta(): Readonly<ThemeRuntimeMeta> {
 }
 
 export function resetThemeRuntimeMetaForTest(source: ThemeSource = "default"): void {
-  runtimeMeta.systemScheme = readSystemScheme();
+  setSystemScheme(readSystemScheme());
   runtimeMeta.source = source;
   runtimeMeta.choiceGeneration = 0;
   runtimeMeta.pendingUserPreference = null;
@@ -90,7 +101,8 @@ export function hydrateThemeFromServer(
 /** The theme actually applied right now (`system` resolved). */
 export function useResolvedTheme(): "dark" | "light" {
   const preference = useThemeStore((s) => s.preference);
-  return resolveTheme(preference);
+  const systemScheme = useSystemSchemeStore((s) => s.scheme);
+  return resolveTheme(preference, systemScheme);
 }
 
 /** Theme preference, persisted per browser (dark-first). */
@@ -128,8 +140,9 @@ if (typeof window !== "undefined") {
   if (typeof window.matchMedia === "function") {
     const media = window.matchMedia("(prefers-color-scheme: light)");
     const onChange = (event: MediaQueryListEvent) => {
-      runtimeMeta.systemScheme = event.matches ? "light" : "dark";
-      applyTheme(useThemeStore.getState().preference, runtimeMeta.systemScheme);
+      const nextScheme = event.matches ? "light" : "dark";
+      setSystemScheme(nextScheme);
+      applyTheme(useThemeStore.getState().preference, nextScheme);
     };
     if (typeof media.addEventListener === "function") {
       media.addEventListener("change", onChange);
