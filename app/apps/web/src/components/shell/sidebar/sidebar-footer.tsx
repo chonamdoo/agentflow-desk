@@ -48,7 +48,7 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
   const runner = useConnectionStore((s) => s.runner);
   const socket = useConnectionStore((s) => s.socket);
   const preference = useThemeStore((s) => s.preference);
-  const toggleTheme = useThemeStore((s) => s.toggle);
+  const setThemePreference = useThemeStore((s) => s.setPreference);
   const openShortcuts = useUiStore((s) => s.setShortcutsOpen);
   const { lang, setLanguage, t } = useI18n();
   const { update } = useSettings();
@@ -59,6 +59,11 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
     const next: UiLanguage = lang === "en" ? "ko" : "en";
     setLanguage(next);
     update({ appearance: { language: next } });
+  };
+  const handleToggleTheme = () => {
+    const next = dark ? "light" : "dark";
+    setThemePreference(next);
+    update({ appearance: { theme: next } });
   };
 
   return (
@@ -101,7 +106,7 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
       </IconButton>
       <IconButton
         label={dark ? t("footer.lightTheme") : t("footer.darkTheme")}
-        onClick={toggleTheme}
+        onClick={handleToggleTheme}
       >
         {dark ? <Sun /> : <Moon />}
       </IconButton>

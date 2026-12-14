@@ -12,6 +12,7 @@ import { useClient } from "@/lib/api";
 import { t } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { getThemeRuntimeMeta, hydrateThemeFromServer } from "@/stores/theme";
 
 const fallback = defaultSettings();
 
@@ -26,8 +27,16 @@ export function useSettings(): {
   const queryClient = useQueryClient();
   const settings = useSnapshotData((s) => s.settings, fallback);
   const m = useMutation({
-    mutationFn: (patch: SettingsPatch) => client.updateSettings(patch),
-    onSuccess: (next) => {
+    mutationFn: async (patch: SettingsPatch) => {
+      const themeGeneration =
+        patch.appearance?.theme !== undefined ? getThemeRuntimeMeta().choiceGeneration : undefined;
+      const next = await client.updateSettings(patch);
+      return { next, themeGeneration };
+    },
+    onSuccess: ({ next, themeGeneration }) => {
+      if (themeGeneration !== undefined) {
+        hydrateThemeFromServer(next.appearance.theme, themeGeneration);
+      }
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) => (s ? { ...s, settings: next } : s));
     },
     onError: (e) => toast.error(t("settings.saveError"), { description: e.message }),
@@ -35,7 +44,7 @@ export function useSettings(): {
   return {
     settings,
     update: (patch) => m.mutate(patch),
-    updateAsync: (patch) => m.mutateAsync(patch),
+    updateAsync: async (patch) => (await m.mutateAsync(patch)).next,
     isPending: m.isPending,
   };
 }
