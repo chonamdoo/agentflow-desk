@@ -156,6 +156,11 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "projects.materials",
     ),
     (
+        "POST",
+        "/api/orchestration/home/project-request",
+        "sessions.material_ref_guard",
+    ),
+    (
         "GET",
         "/api/bots/b-1/result-checklists/blk-1",
         "bots.result_checklists",
