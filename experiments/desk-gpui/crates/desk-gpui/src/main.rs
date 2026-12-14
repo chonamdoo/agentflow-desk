@@ -2326,7 +2326,8 @@ pub struct DeskApp {
         Arc<Mutex<Option<ui_components::home_project_request::HomeProjectTarget>>>,
     home_project_request_state: ui_components::home_project_request::HomeProjectRequestUiState,
     project_home_drafts: project_home_starters::IsolatedDraftStore,
-    bots_drafts: project_home_starters::IsolatedDraftStore,
+    thread_draft_origin: Option<thread_pane::chat_send::Origin>,
+    _draft_owner_subscriptions: Vec<gpui::Subscription>,
     pre_send_readiness_slot: Arc<Mutex<project_home_confirm::PreSendReadiness>>,
     pre_send_blocked_requests: Arc<Mutex<HashSet<u64>>>,
     pending_starter_prompt: Option<project_home_starters::PendingStarterPrompt>,
@@ -5105,7 +5106,8 @@ impl DeskApp {
             home_project_request_state:
                 ui_components::home_project_request::HomeProjectRequestUiState::Idle,
             project_home_drafts: project_home_starters::IsolatedDraftStore::new(),
-            bots_drafts: project_home_starters::IsolatedDraftStore::empty(),
+            thread_draft_origin: None,
+            _draft_owner_subscriptions: Vec::new(),
             pre_send_readiness_slot,
             pre_send_blocked_requests,
             pending_starter_prompt: None,
@@ -5165,6 +5167,13 @@ impl DeskApp {
         {
             app.load_session_surfaces(&sid, cx);
         }
+        app.settle_thread_draft_owner(None, cx);
+        app._draft_owner_subscriptions = vec![
+            cx.observe(&app.thread_pane, |app, _, cx| {
+                app.settle_thread_draft_owner(None, cx);
+            }),
+            cx.observe_self(|app, cx| app.settle_thread_draft_owner(None, cx)),
+        ];
 
         app.sync_factory_stop(cx);
         if initial_server_error.is_none() && app.remote_attach_progress.is_none() {
@@ -5206,6 +5215,7 @@ impl DeskApp {
             while let Ok(msg) = ui_rx.recv().await {
                 let updated = this.update(cx, |app, cx| {
                     app.handle_backend_msg(msg, &session_slot, cx);
+                    app.settle_thread_draft_owner(None, cx);
                     app.sync_bot_computer_stream(cx);
                 });
                 if updated.is_err() {
@@ -5360,8 +5370,7 @@ impl DeskApp {
 
         self.pending_starter_prompt = None;
         self.pending_target_suggestion = None;
-        self.save_active_thread_draft(cx);
-        self.save_active_bots_draft(cx);
+        self.checkpoint_thread_draft(cx);
         self.show_new_session_modal = false;
         self.new_task_draft_mode = true;
         self.active_project_id = target_pid.clone();
@@ -5399,9 +5408,7 @@ impl DeskApp {
                 cx.notify();
             }
         });
-        if let Some(next_target) = self.current_thread_draft_target_key() {
-            self.restore_isolated_thread_draft_for(next_target, cx);
-        }
+        self.settle_thread_draft_owner(None, cx);
         self.sync_pre_send_readiness_slot();
         self.sync_sidebar_projects(cx);
         self.sync_thread_pending_approvals(cx);
@@ -6821,7 +6828,9 @@ impl DeskApp {
             self.starter_undo_snapshot = None;
             self.pending_target_suggestion = None;
             self.project_home_drafts = project_home_starters::IsolatedDraftStore::new();
-            self.bots_drafts = project_home_starters::IsolatedDraftStore::empty();
+            self.thread_draft_origin = None;
+            self.bots_pane
+                .update(cx, |pane, _| pane.reset_composer_drafts());
             self.pre_send_blocked_requests
                 .lock()
                 .expect("pre_send_blocked")
@@ -7870,8 +7879,7 @@ impl DeskApp {
             BackendMsg::SelectProject(project_id) => {
                 self.pending_starter_prompt = None;
                 self.pending_target_suggestion = None;
-                self.save_active_thread_draft(cx);
-                self.save_active_bots_draft(cx);
+                self.checkpoint_thread_draft(cx);
                 self.project_overview = None;
                 let pending_task = self
                     .pending_project_task_slot
@@ -7971,14 +7979,8 @@ impl DeskApp {
                         }
                     }
                 }
-                let next_target = self.current_thread_draft_target_key().unwrap_or_else(|| {
-                    project_home_starters::DraftTargetKey::Project(project_id.clone())
-                });
-                if has_explicit_prefill {
-                    self.adopt_prefilled_thread_draft_target(next_target);
-                } else {
-                    self.restore_isolated_thread_draft_for(next_target, cx);
-                }
+                let adopted = has_explicit_prefill.then(|| self.thread_draft_owner());
+                self.settle_thread_draft_owner(adopted, cx);
                 self.sync_pre_send_readiness_slot();
                 self.sync_sidebar_projects(cx);
                 self.sync_thread_pending_approvals(cx);
@@ -7993,15 +7995,11 @@ impl DeskApp {
             BackendMsg::NavigateHome => {
                 self.pending_starter_prompt = None;
                 self.pending_target_suggestion = None;
-                self.save_active_thread_draft(cx);
-                self.save_active_bots_draft(cx);
+                self.checkpoint_thread_draft(cx);
                 self.center_mode = CenterMode::Home;
                 self.last_workspace_mode = CenterMode::Home;
                 self.activate_home_session(session_slot, cx);
-                self.restore_isolated_thread_draft_for(
-                    project_home_starters::DraftTargetKey::Home,
-                    cx,
-                );
+                self.settle_thread_draft_owner(None, cx);
                 self.sync_pre_send_readiness_slot();
                 self.sync_status_bar_usage(false);
                 cx.notify();
@@ -8691,8 +8689,9 @@ impl DeskApp {
                         self.active_session_id = Some(sid.clone());
                         self.initial_session_loaded = true;
                         *session_slot.lock().expect("sid") = Some(sid.clone());
-                        self.adopt_prefilled_thread_draft_target(
-                            project_home_starters::DraftTargetKey::Session(sid.clone()),
+                        self.settle_thread_draft_owner(
+                            Some(project_home_starters::DraftTargetKey::Session(sid.clone())),
+                            cx,
                         );
                         self.load_session_surfaces(&sid, cx);
                         self.sync_pre_send_readiness_slot();
@@ -9233,11 +9232,6 @@ impl DeskApp {
             BackendMsg::SelectBot(bot_id) => {
                 self.pending_starter_prompt = None;
                 self.pending_target_suggestion = None;
-                self.save_active_thread_draft(cx);
-                self.switch_bots_composer_draft(
-                    project_home_starters::DraftTargetKey::Bot(bot_id.clone()),
-                    cx,
-                );
                 self.active_bot_id = Some(bot_id.clone());
                 self.center_mode = CenterMode::Bots;
                 self.pending_bot_focus = true;
@@ -9265,11 +9259,6 @@ impl DeskApp {
             BackendMsg::SelectRoom(room_id) => {
                 self.pending_starter_prompt = None;
                 self.pending_target_suggestion = None;
-                self.save_active_thread_draft(cx);
-                self.switch_bots_composer_draft(
-                    project_home_starters::DraftTargetKey::Room(room_id.clone()),
-                    cx,
-                );
                 self.center_mode = CenterMode::Bots;
                 self.pending_bot_focus = true;
                 self.bots_pane.update(cx, |pane, cx| {
@@ -14621,13 +14610,15 @@ impl DeskApp {
 
     fn current_thread_draft_target_key(&self) -> Option<project_home_starters::DraftTargetKey> {
         match self.center_mode {
-            CenterMode::Home => Some(project_home_starters::DraftTargetKey::Home),
-            CenterMode::Project => Some(project_home_starters::resolve_project_thread_target(
-                self.active_project_id.as_deref(),
-                self.active_session_id.as_deref(),
-                self.orchestrator_session_id.as_deref(),
-                self.new_task_draft_mode,
-            )),
+            CenterMode::Home | CenterMode::Project => {
+                Some(project_home_starters::resolve_thread_draft_owner(
+                    self.center_mode == CenterMode::Project,
+                    self.active_project_id.as_deref(),
+                    self.active_session_id.as_deref(),
+                    self.orchestrator_session_id.as_deref(),
+                    self.new_task_draft_mode,
+                ))
+            }
             _ => None,
         }
     }
@@ -14636,13 +14627,15 @@ impl DeskApp {
         &self,
         cx: &Context<Self>,
     ) -> Option<project_home_starters::DraftTargetKey> {
-        if let Some(room_id) = self.bots_pane.read(cx).active_room_id() {
+        let pane = self.bots_pane.read(cx);
+        if let Some(room_id) = pane.active_room_id() {
             Some(project_home_starters::DraftTargetKey::Room(
                 room_id.to_string(),
             ))
         } else {
-            self.active_bot_id
-                .clone()
+            pane.selected_bot_id()
+                .map(str::to_string)
+                .or_else(|| self.active_bot_id.clone())
                 .map(project_home_starters::DraftTargetKey::Bot)
         }
     }
@@ -14662,73 +14655,76 @@ impl DeskApp {
         project_home_starters::DraftTargetKey::Home
     }
 
-    fn save_active_thread_draft(&mut self, cx: &mut Context<Self>) {
-        let target = self
-            .current_thread_draft_target_key()
-            .or_else(|| self.project_home_drafts.active_target().cloned());
-        let Some(target) = target else {
-            return;
+    fn thread_draft_owner(&self) -> project_home_starters::DraftTargetKey {
+        let project_mode = match self.center_mode {
+            CenterMode::Project => true,
+            CenterMode::Home => false,
+            _ => self.last_workspace_mode == CenterMode::Project,
         };
-        let mut drafts = std::mem::take(&mut self.project_home_drafts);
+        project_home_starters::resolve_thread_draft_owner(
+            project_mode,
+            self.active_project_id.as_deref(),
+            self.active_session_id.as_deref(),
+            self.orchestrator_session_id.as_deref(),
+            self.new_task_draft_mode,
+        )
+    }
+
+    fn checkpoint_thread_draft(&mut self, cx: &mut Context<Self>) {
         let pane = self.thread_pane.read(cx);
-        if !pane.composer.is_composing() {
-            drafts.save_current(target, &pane.composer, &pane.pending_attachments);
-        }
-        self.project_home_drafts = drafts;
+        self.project_home_drafts
+            .checkpoint(&pane.composer, &pane.pending_attachments);
     }
 
-    fn restore_isolated_thread_draft_for(
+    fn settle_thread_draft_owner(
         &mut self,
-        next: project_home_starters::DraftTargetKey,
+        adopted: Option<project_home_starters::DraftTargetKey>,
         cx: &mut Context<Self>,
     ) {
+        let adopt = adopted.is_some();
+        let next = adopted.unwrap_or_else(|| self.thread_draft_owner());
+        let synced = self.thread_draft_origin.clone();
         let mut drafts = std::mem::take(&mut self.project_home_drafts);
-        self.thread_pane.update(cx, |pane, cx| {
-            if drafts.restore_target(next, &mut pane.composer, &mut pane.pending_attachments) {
+        let settled = self.thread_pane.update(cx, |pane, cx| {
+            let now = pane.draft_origin();
+            if !adopt
+                && now == synced
+                && !drafts.is_checkpointed()
+                && drafts.active_target() == Some(&next)
+            {
+                return Some(now);
+            }
+            let change = project_home_starters::classify_pane_draft_change(
+                synced.as_ref(),
+                now.as_ref(),
+                |origin| pane.saved_draft_for(origin),
+            );
+            let applied = if adopt {
+                drafts.adopt_owner(
+                    next,
+                    change,
+                    &mut pane.composer,
+                    &mut pane.pending_attachments,
+                )
+            } else {
+                drafts.transfer_owner(
+                    next,
+                    change,
+                    &mut pane.composer,
+                    &mut pane.pending_attachments,
+                )
+            };
+            if applied {
                 cx.notify();
+                Some(now)
+            } else {
+                None
             }
         });
         self.project_home_drafts = drafts;
-    }
-
-    fn adopt_prefilled_thread_draft_target(&mut self, next: project_home_starters::DraftTargetKey) {
-        self.project_home_drafts.adopt_prefilled_target(next);
-    }
-
-    fn save_active_bots_draft(&mut self, cx: &mut Context<Self>) {
-        let target = self
-            .current_bots_draft_target_key(cx)
-            .or_else(|| self.bots_drafts.active_target().cloned());
-        let Some(target) = target else {
-            return;
-        };
-        let mut drafts = std::mem::replace(
-            &mut self.bots_drafts,
-            project_home_starters::IsolatedDraftStore::empty(),
-        );
-        let pane = self.bots_pane.read(cx);
-        if !pane.composer.is_composing() {
-            drafts.save_current(target, &pane.composer, &[]);
+        if let Some(now) = settled {
+            self.thread_draft_origin = now;
         }
-        self.bots_drafts = drafts;
-    }
-
-    fn switch_bots_composer_draft(
-        &mut self,
-        next: project_home_starters::DraftTargetKey,
-        cx: &mut Context<Self>,
-    ) {
-        let mut drafts = std::mem::replace(
-            &mut self.bots_drafts,
-            project_home_starters::IsolatedDraftStore::empty(),
-        );
-        self.bots_pane.update(cx, |pane, cx| {
-            let mut no_attachments = Vec::new();
-            if drafts.switch_target(next, &mut pane.composer, &mut no_attachments) {
-                cx.notify();
-            }
-        });
-        self.bots_drafts = drafts;
     }
 
     fn current_thread_pre_send_readiness(&self) -> project_home_confirm::PreSendReadiness {
@@ -15454,8 +15450,7 @@ impl DeskApp {
     fn select_session(&mut self, sid: String, cx: &mut Context<Self>) {
         self.pending_starter_prompt = None;
         self.pending_target_suggestion = None;
-        self.save_active_thread_draft(cx);
-        self.save_active_bots_draft(cx);
+        self.checkpoint_thread_draft(cx);
         self.project_overview = None;
         self.new_task_draft_mode = false;
         *self.draft_project_slot.lock().expect("draft_project") = None;
@@ -15504,9 +15499,7 @@ impl DeskApp {
             self.center_mode = CenterMode::Home;
             self.last_workspace_mode = CenterMode::Home;
         }
-        if let Some(next_target) = self.current_thread_draft_target_key() {
-            self.restore_isolated_thread_draft_for(next_target, cx);
-        }
+        self.settle_thread_draft_owner(None, cx);
         self.sync_pre_send_readiness_slot();
         self.sync_sidebar_projects(cx);
         self.sync_thread_pending_approvals(cx);

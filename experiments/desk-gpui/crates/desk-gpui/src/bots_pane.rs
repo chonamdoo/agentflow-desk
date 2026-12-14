@@ -2459,7 +2459,8 @@ pub struct BotsPane {
     busy: bool,
     error_message: Option<String>,
     pub(crate) composer: ComposerBuffer,
-    pending_attachments: Vec<ComposerAttachment>,
+    pub(crate) pending_attachments: Vec<ComposerAttachment>,
+    composer_drafts: crate::project_home_starters::IsolatedDraftStore,
     last_submitted_draft: Option<(String, Vec<ComposerAttachment>)>,
     last_working_attachments_by_bot: HashMap<String, Vec<ComposerAttachment>>,
     cursor_blink: CursorBlink,
@@ -2645,6 +2646,7 @@ impl BotsPane {
             error_message: None,
             composer: ComposerBuffer::new(),
             pending_attachments: Vec::new(),
+            composer_drafts: crate::project_home_starters::IsolatedDraftStore::empty(),
             last_submitted_draft: None,
             last_working_attachments_by_bot: HashMap::new(),
             cursor_blink: CursorBlink::default(),
@@ -3011,6 +3013,7 @@ impl BotsPane {
             .collect();
         self.bots = bots;
         self.selected_bot_id = next_selected;
+        self.sync_composer_owner();
 
         for removed_id in &removed_bot_ids {
             self.prune_bot_caches(removed_id);
@@ -4061,6 +4064,7 @@ impl BotsPane {
             || self.selected_bot_id.as_deref() != Some(bot_id.as_str());
         self.active_room_id = None;
         self.selected_bot_id = Some(bot_id.clone());
+        self.sync_composer_owner();
         self.computer_action_in_flight = false;
         self.selected_run_id = None;
         self.diagnostics_open = false;
@@ -4134,6 +4138,7 @@ impl BotsPane {
             && !self.rooms.iter().any(|r| &r.room_id == active)
         {
             self.active_room_id = None;
+            self.sync_composer_owner();
             self.room_reply_picker_open = false;
             self.composer_drag.end_drag();
             self.reset_room_list_state();
@@ -4777,6 +4782,7 @@ impl BotsPane {
             }
         }
         self.active_room_id = room_id.clone();
+        self.sync_composer_owner();
         self.context_menu = None;
         self.model_picker_open = false;
         self.room_reply_picker_open = false;
@@ -4818,6 +4824,36 @@ impl BotsPane {
 
     pub fn active_room_id(&self) -> Option<&str> {
         self.active_room_id.as_deref()
+    }
+
+    fn composer_owner(&self) -> Option<crate::project_home_starters::DraftTargetKey> {
+        if let Some(room_id) = self.active_room_id.as_deref() {
+            return Some(crate::project_home_starters::DraftTargetKey::Room(
+                room_id.to_string(),
+            ));
+        }
+        self.selected_bot_id
+            .clone()
+            .map(crate::project_home_starters::DraftTargetKey::Bot)
+    }
+
+    fn sync_composer_owner(&mut self) {
+        if let Some(next) = self.composer_owner() {
+            self.composer_drafts.transfer_owner(
+                next,
+                crate::project_home_starters::PaneDraftChange::Unchanged,
+                &mut self.composer,
+                &mut self.pending_attachments,
+            );
+        }
+    }
+
+    pub fn reset_composer_drafts(&mut self) {
+        self.composer_drafts = crate::project_home_starters::IsolatedDraftStore::empty();
+    }
+
+    pub fn selected_bot_id(&self) -> Option<&str> {
+        self.selected_bot_id.as_deref()
     }
 
     pub fn room_summary_by_id(&self, room_id: &str) -> Option<&RoomSummary> {
@@ -5109,6 +5145,7 @@ impl BotsPane {
             self.room_send_mode_by_room.remove(&room_id);
             if self.active_room_id.as_deref() == Some(room_id.as_str()) {
                 self.active_room_id = None;
+                self.sync_composer_owner();
                 self.reset_room_list_state();
                 self.reset_bot_list_state();
             }
@@ -6718,7 +6755,7 @@ impl BotsPane {
         cx.notify();
     }
 
-    fn handoff_to_bot(
+    pub(crate) fn handoff_to_bot(
         &mut self,
         target_bot_id: String,
         source_bot_title: &str,
@@ -6732,6 +6769,7 @@ impl BotsPane {
         self.search_focused = false;
         self.active_room_id = None;
         self.selected_bot_id = Some(target_bot_id.clone());
+        self.sync_composer_owner();
         self.selected_run_id = None;
         self.pending_scroll_to_bottom = false;
         self.follow_submitted_scroll_bot_id = None;
@@ -6760,8 +6798,13 @@ impl BotsPane {
         let excerpt = excerpt_for_followup(text, 220);
         let prefill = format!("[{source_bot_title} 전달]\n{excerpt}");
         self.auto_fill.mark_manual_edit(Some(&target_bot_id));
-        self.composer.clear();
-        self.composer.replace_text_in_range(None, &prefill);
+        let existing = self.composer.text().trim().to_string();
+        let next_text = if existing.is_empty() {
+            prefill
+        } else {
+            format!("{existing}\n\n{prefill}")
+        };
+        set_composer_text(&mut self.composer, &next_text);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();

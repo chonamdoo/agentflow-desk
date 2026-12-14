@@ -182,3 +182,8 @@ harness = false
 name = "af_review_status_open_gate"
 path = "tests/entrypoints/run_af_review_status_open_gate.rs"
 harness = false
+
+[[test]]
+name = "project_home_owner_transitions_real_server_journey"
+path = "tests/entrypoints/run_project_home_owner_transitions_real_server_journey.rs"
+harness = false

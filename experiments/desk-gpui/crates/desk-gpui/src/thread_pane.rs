@@ -3247,6 +3247,23 @@ impl ThreadPane {
         self.on_toggle_diff = on_toggle_diff;
     }
 
+    pub fn draft_origin(&self) -> Option<Origin> {
+        self.outbox.active.clone()
+    }
+
+    pub fn saved_draft_for(
+        &self,
+        origin: &Origin,
+    ) -> Option<crate::project_home_starters::IsolatedComposerDraft> {
+        self.saved_inputs.get(origin).map(|saved| {
+            crate::project_home_starters::IsolatedComposerDraft {
+                text: saved.composer.text().to_string(),
+                cursor_utf8: saved.composer.cursor_utf8(),
+                attachments: saved.files.clone(),
+            }
+        })
+    }
+
     pub fn begin_new_task_draft(&mut self, project_name: Option<String>) {
         self.composer_drag.end_drag();
         let chat = self.outbox.fresh_chat();

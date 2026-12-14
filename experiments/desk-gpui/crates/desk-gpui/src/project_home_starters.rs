@@ -15,6 +15,10 @@ use crate::theme::{
     StatusTone, ThemePalette, modal_layout, primary_action_style, radius, space, thread_layout,
     type_scale,
 };
+#[cfg(feature = "test-support")]
+pub use crate::thread_pane::chat_send::{Chat, Origin};
+#[cfg(not(feature = "test-support"))]
+use crate::thread_pane::chat_send::{Chat, Origin};
 use crate::ui_components::{render_modal_scrim, render_secondary_button};
 
 pub const HOME_TITLE: &str = "무엇을 도와드릴까요?";
@@ -145,6 +149,26 @@ pub fn resolve_project_thread_target(
         .unwrap_or(DraftTargetKey::Home)
 }
 
+pub fn resolve_thread_draft_owner(
+    project_mode: bool,
+    project_id: Option<&str>,
+    active_session_id: Option<&str>,
+    orchestrator_session_id: Option<&str>,
+    new_task_draft_mode: bool,
+) -> DraftTargetKey {
+    if !new_task_draft_mode && let Some(sid) = active_session_id {
+        return if orchestrator_session_id == Some(sid) {
+            DraftTargetKey::Home
+        } else {
+            DraftTargetKey::Session(sid.to_string())
+        };
+    }
+    if project_mode || new_task_draft_mode {
+        return resolve_project_thread_target(project_id, None, None, new_task_draft_mode);
+    }
+    DraftTargetKey::Home
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IsolatedComposerDraft {
     pub text: String,
@@ -156,6 +180,41 @@ pub struct IsolatedComposerDraft {
 pub struct IsolatedDraftStore {
     drafts: HashMap<DraftTargetKey, IsolatedComposerDraft>,
     active_target: Option<DraftTargetKey>,
+    checkpointed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneDraftChange {
+    Unchanged,
+    FromDraft(Option<IsolatedComposerDraft>),
+    FromSession(Option<IsolatedComposerDraft>),
+    ServerChanged,
+}
+
+pub fn classify_pane_draft_change(
+    synced: Option<&Origin>,
+    now: Option<&Origin>,
+    outgoing: impl FnOnce(&Origin) -> Option<IsolatedComposerDraft>,
+) -> PaneDraftChange {
+    let (Some(synced), Some(now)) = (synced, now) else {
+        return PaneDraftChange::Unchanged;
+    };
+    if synced == now {
+        return PaneDraftChange::Unchanged;
+    }
+    if synced.server != now.server {
+        return PaneDraftChange::ServerChanged;
+    }
+    match synced.chat {
+        Chat::New(_) => PaneDraftChange::FromDraft(outgoing(synced)),
+        Chat::Existing(_) => PaneDraftChange::FromSession(outgoing(synced)),
+    }
+}
+
+enum OwnerSettle {
+    Keep,
+    Restore,
+    RestoreOrKeep,
 }
 
 impl Default for IsolatedDraftStore {
@@ -173,6 +232,7 @@ impl IsolatedDraftStore {
         Self {
             drafts: HashMap::new(),
             active_target: None,
+            checkpointed: false,
         }
     }
 
@@ -180,16 +240,12 @@ impl IsolatedDraftStore {
         Self {
             drafts: HashMap::new(),
             active_target: Some(target),
+            checkpointed: false,
         }
     }
 
     pub fn active_target(&self) -> Option<&DraftTargetKey> {
         self.active_target.as_ref()
-    }
-
-    pub fn adopt_prefilled_target(&mut self, next: DraftTargetKey) {
-        self.drafts.remove(&next);
-        self.active_target = Some(next);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -232,6 +288,7 @@ impl IsolatedDraftStore {
         );
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn switch_target(
         &mut self,
         next: DraftTargetKey,
@@ -250,6 +307,120 @@ impl IsolatedDraftStore {
         self.restore_target(next, composer, attachments)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn switch_target_from(
+        &mut self,
+        current_owner: Option<DraftTargetKey>,
+        next: DraftTargetKey,
+        composer: &mut ComposerBuffer,
+        attachments: &mut Vec<ComposerAttachment>,
+    ) -> bool {
+        if self.active_target.is_none() {
+            self.active_target = current_owner;
+        }
+        self.switch_target(next, composer, attachments)
+    }
+
+    pub fn is_checkpointed(&self) -> bool {
+        self.checkpointed
+    }
+
+    pub fn checkpoint(&mut self, composer: &ComposerBuffer, attachments: &[ComposerAttachment]) {
+        if composer.is_composing() {
+            return;
+        }
+        if let Some(active) = self.active_target.clone() {
+            self.save_current(active, composer, attachments);
+            self.checkpointed = true;
+        }
+    }
+
+    pub fn transfer_owner(
+        &mut self,
+        next: DraftTargetKey,
+        change: PaneDraftChange,
+        composer: &mut ComposerBuffer,
+        attachments: &mut Vec<ComposerAttachment>,
+    ) -> bool {
+        self.settle_owner(next, change, composer, attachments, true)
+    }
+
+    pub fn adopt_owner(
+        &mut self,
+        next: DraftTargetKey,
+        change: PaneDraftChange,
+        composer: &mut ComposerBuffer,
+        attachments: &mut Vec<ComposerAttachment>,
+    ) -> bool {
+        self.settle_owner(next, change, composer, attachments, false)
+    }
+
+    fn save_draft(&mut self, target: DraftTargetKey, draft: Option<IsolatedComposerDraft>) {
+        match draft {
+            Some(draft) if !draft.text.is_empty() || !draft.attachments.is_empty() => {
+                self.drafts.insert(target, draft);
+            }
+            _ => {
+                self.drafts.remove(&target);
+            }
+        }
+    }
+
+    fn settle_owner(
+        &mut self,
+        next: DraftTargetKey,
+        change: PaneDraftChange,
+        composer: &mut ComposerBuffer,
+        attachments: &mut Vec<ComposerAttachment>,
+        restore: bool,
+    ) -> bool {
+        if composer.is_composing() {
+            return false;
+        }
+        let prev = self.active_target.clone();
+        let checkpointed = std::mem::take(&mut self.checkpointed);
+        let settle = match change {
+            PaneDraftChange::Unchanged => match prev {
+                Some(prev) if prev != next => {
+                    if restore && !checkpointed {
+                        self.save_current(prev, composer, attachments);
+                    }
+                    OwnerSettle::Restore
+                }
+                _ => OwnerSettle::Keep,
+            },
+            PaneDraftChange::FromDraft(outgoing) => {
+                if let Some(prev) = prev {
+                    self.save_draft(prev, outgoing);
+                }
+                OwnerSettle::RestoreOrKeep
+            }
+            PaneDraftChange::FromSession(outgoing) => match prev {
+                Some(prev) if prev != next => {
+                    self.save_draft(prev, outgoing);
+                    OwnerSettle::RestoreOrKeep
+                }
+                _ => OwnerSettle::Keep,
+            },
+            PaneDraftChange::ServerChanged => OwnerSettle::Keep,
+        };
+        let saved = self.drafts.remove(&next);
+        match (restore, settle, saved) {
+            (true, OwnerSettle::Restore | OwnerSettle::RestoreOrKeep, Some(saved)) => {
+                set_composer_text_exact(composer, &saved.text, saved.cursor_utf8);
+                *attachments = saved.attachments;
+            }
+            (true, OwnerSettle::Restore, None) => {
+                composer.clear();
+                attachments.clear();
+            }
+            _ => {}
+        }
+        self.active_target = Some(next);
+        true
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn restore_target(
         &mut self,
         next: DraftTargetKey,
@@ -1605,6 +1776,396 @@ mod tests {
 
         assert!(store.switch_target(new_draft, &mut composer, &mut attachments));
         assert_eq!(composer.text(), "같은 프로젝트 새 작업 초안");
+    }
+
+    #[test]
+    fn thread_draft_owner_follows_loaded_session_across_home_and_project_modes() {
+        assert_eq!(
+            resolve_thread_draft_owner(false, Some("proj-a"), None, None, false),
+            DraftTargetKey::Home
+        );
+        assert_eq!(
+            resolve_thread_draft_owner(false, None, Some("orch"), Some("orch"), false),
+            DraftTargetKey::Home
+        );
+        assert_eq!(
+            resolve_thread_draft_owner(false, Some("proj-a"), Some("sess-a"), Some("orch"), false),
+            DraftTargetKey::Session("sess-a".to_string())
+        );
+        assert_eq!(
+            resolve_thread_draft_owner(true, Some("proj-a"), Some("orch"), Some("orch"), false),
+            DraftTargetKey::Home
+        );
+        assert_eq!(
+            resolve_thread_draft_owner(true, Some("proj-a"), Some("sess-a"), Some("orch"), false),
+            DraftTargetKey::Session("sess-a".to_string())
+        );
+        assert_eq!(
+            resolve_thread_draft_owner(true, Some("proj-a"), None, Some("orch"), false),
+            DraftTargetKey::Project("proj-a".to_string())
+        );
+        assert_eq!(
+            resolve_thread_draft_owner(false, Some("proj-a"), None, Some("orch"), true),
+            DraftTargetKey::Project("proj-a".to_string())
+        );
+        assert_eq!(
+            resolve_thread_draft_owner(false, None, None, Some("orch"), true),
+            DraftTargetKey::Home
+        );
+    }
+
+    #[test]
+    fn home_shortcut_with_project_session_loaded_keeps_session_draft_out_of_home() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+
+        let session_a =
+            resolve_thread_draft_owner(true, Some("proj-a"), Some("sess-a"), Some("orch"), false);
+        assert!(store.switch_target(session_a.clone(), &mut composer, &mut attachments));
+        composer.replace_text_in_range(None, "세션 A 초안");
+        attachments.push(sample_attachment("sess-a.txt"));
+
+        let owner_after_home_shortcut =
+            resolve_thread_draft_owner(false, Some("proj-a"), Some("sess-a"), Some("orch"), false);
+        assert_eq!(owner_after_home_shortcut, session_a);
+        store.save_current(owner_after_home_shortcut, &composer, &attachments);
+
+        let home = resolve_thread_draft_owner(false, None, Some("orch"), Some("orch"), false);
+        assert!(store.restore_target(home, &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "");
+        assert!(attachments.is_empty());
+
+        assert!(store.restore_target(session_a, &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "세션 A 초안");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].name, "sess-a.txt");
+    }
+
+    #[test]
+    fn first_bot_switch_after_entering_bots_without_selection_keeps_preselected_bot_draft() {
+        let mut bots = IsolatedDraftStore::empty();
+        let mut composer = ComposerBuffer::new();
+        let mut no_attachments: Vec<ComposerAttachment> = Vec::new();
+        composer.replace_text_in_range(None, "미리 선택된 봇 초안");
+
+        assert!(bots.switch_target_from(
+            Some(DraftTargetKey::Bot("bot-x".to_string())),
+            DraftTargetKey::Bot("bot-y".to_string()),
+            &mut composer,
+            &mut no_attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        composer.replace_text_in_range(None, "두 번째 봇 초안");
+
+        assert!(bots.switch_target_from(
+            Some(DraftTargetKey::Bot("bot-y".to_string())),
+            DraftTargetKey::Bot("bot-x".to_string()),
+            &mut composer,
+            &mut no_attachments,
+        ));
+        assert_eq!(composer.text(), "미리 선택된 봇 초안");
+
+        assert!(bots.switch_target_from(
+            Some(DraftTargetKey::Bot("bot-x".to_string())),
+            DraftTargetKey::Bot("bot-y".to_string()),
+            &mut composer,
+            &mut no_attachments,
+        ));
+        assert_eq!(composer.text(), "두 번째 봇 초안");
+    }
+
+    #[test]
+    fn initial_home_to_bot_to_home_keeps_thread_and_bot_drafts_in_separate_stores() {
+        let mut thread = IsolatedDraftStore::new();
+        let mut bots = IsolatedDraftStore::empty();
+        let mut thread_composer = ComposerBuffer::new();
+        let mut thread_attachments = vec![sample_attachment("home.txt")];
+        let mut bot_composer = ComposerBuffer::new();
+        let mut no_attachments: Vec<ComposerAttachment> = Vec::new();
+        thread_composer.replace_text_in_range(None, "최초 홈 초안");
+
+        let home_owner = resolve_thread_draft_owner(false, None, None, None, false);
+        thread.save_current(home_owner, &thread_composer, &thread_attachments);
+        assert!(bots.switch_target_from(
+            None,
+            DraftTargetKey::Bot("bot-x".to_string()),
+            &mut bot_composer,
+            &mut no_attachments,
+        ));
+        bot_composer.replace_text_in_range(None, "봇 초안");
+
+        let fallback = thread.active_target().cloned().expect("thread owner");
+        assert_eq!(fallback, DraftTargetKey::Home);
+        thread.save_current(fallback, &thread_composer, &thread_attachments);
+        bots.save_current(
+            DraftTargetKey::Bot("bot-x".to_string()),
+            &bot_composer,
+            &no_attachments,
+        );
+        assert!(thread.restore_target(
+            DraftTargetKey::Home,
+            &mut thread_composer,
+            &mut thread_attachments,
+        ));
+        assert_eq!(thread_composer.text(), "최초 홈 초안");
+        assert_eq!(thread_attachments.len(), 1);
+        assert_eq!(thread_attachments[0].name, "home.txt");
+        assert_eq!(bot_composer.text(), "봇 초안");
+    }
+
+    fn origin(server: &str, chat: Chat) -> Origin {
+        Origin {
+            server: Arc::from(server),
+            chat,
+        }
+    }
+
+    fn existing(sid: &str) -> Chat {
+        Chat::Existing(Arc::from(sid))
+    }
+
+    fn draft_of(text: &str, attachment: Option<&str>) -> IsolatedComposerDraft {
+        IsolatedComposerDraft {
+            text: text.to_string(),
+            cursor_utf8: text.len(),
+            attachments: attachment.map(sample_attachment).into_iter().collect(),
+        }
+    }
+
+    #[test]
+    fn classify_pane_draft_change_separates_draft_session_and_server_swaps() {
+        let fresh = origin("srv-a", Chat::New(1));
+        let sess_a = origin("srv-a", existing("sess-a"));
+        let other_server = origin("srv-b", existing("sess-a"));
+        let outgoing = |_: &Origin| Some(draft_of("나가는 초안", None));
+
+        assert_eq!(
+            classify_pane_draft_change(None, Some(&sess_a), outgoing),
+            PaneDraftChange::Unchanged
+        );
+        assert_eq!(
+            classify_pane_draft_change(Some(&sess_a), Some(&sess_a), outgoing),
+            PaneDraftChange::Unchanged
+        );
+        assert_eq!(
+            classify_pane_draft_change(Some(&fresh), Some(&sess_a), outgoing),
+            PaneDraftChange::FromDraft(Some(draft_of("나가는 초안", None)))
+        );
+        assert_eq!(
+            classify_pane_draft_change(Some(&sess_a), Some(&fresh), outgoing),
+            PaneDraftChange::FromSession(Some(draft_of("나가는 초안", None)))
+        );
+        assert_eq!(
+            classify_pane_draft_change(Some(&sess_a), Some(&other_server), outgoing),
+            PaneDraftChange::ServerChanged
+        );
+    }
+
+    #[test]
+    fn bypassed_session_change_keeps_each_session_draft_with_its_session() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+        let sess_a = DraftTargetKey::Session("sess-a".to_string());
+        let sess_n = DraftTargetKey::Session("sess-n".to_string());
+
+        assert!(store.transfer_owner(
+            sess_a.clone(),
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        composer.replace_text_in_range(None, "세션 A 초안");
+        attachments.push(sample_attachment("a.txt"));
+
+        composer.clear();
+        attachments.clear();
+        composer.replace_text_in_range(None, "세션 N 이전 입력");
+        assert!(store.transfer_owner(
+            sess_n.clone(),
+            PaneDraftChange::FromSession(Some(draft_of("세션 A 초안", Some("a.txt")))),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "세션 N 이전 입력");
+        assert!(attachments.is_empty());
+
+        composer.clear();
+        assert!(store.transfer_owner(
+            sess_a,
+            PaneDraftChange::FromSession(Some(draft_of("세션 N 이전 입력", None))),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "세션 A 초안");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].name, "a.txt");
+
+        assert!(store.transfer_owner(
+            sess_n,
+            PaneDraftChange::FromSession(Some(draft_of("세션 A 초안", Some("a.txt")))),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "세션 N 이전 입력");
+        assert!(attachments.is_empty());
+    }
+
+    #[test]
+    fn late_orchestrator_attach_brings_home_draft_out_of_the_fresh_chat() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+
+        assert!(store.transfer_owner(
+            DraftTargetKey::Home,
+            PaneDraftChange::FromDraft(Some(draft_of("연결 전 홈 초안", Some("home.txt")))),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "연결 전 홈 초안");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].name, "home.txt");
+        assert_eq!(store.active_target(), Some(&DraftTargetKey::Home));
+    }
+
+    #[test]
+    fn fresh_home_conversation_and_server_change_do_not_carry_drafts() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+
+        assert!(store.transfer_owner(
+            DraftTargetKey::Home,
+            PaneDraftChange::FromSession(Some(draft_of("이전 홈 대화 초안", None))),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+
+        let sess_a = DraftTargetKey::Session("sess-a".to_string());
+        assert!(store.transfer_owner(
+            sess_a.clone(),
+            PaneDraftChange::ServerChanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        assert_eq!(store.active_target(), Some(&sess_a));
+
+        assert!(store.transfer_owner(
+            DraftTargetKey::Home,
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+    }
+
+    #[test]
+    fn bot_panel_reselection_moves_draft_and_attachments_with_their_owner() {
+        let mut bots = IsolatedDraftStore::empty();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments = vec![sample_attachment("bot-x.png")];
+        composer.replace_text_in_range(None, "선택 전 입력");
+        let bot_x = DraftTargetKey::Bot("bot-x".to_string());
+        let room = DraftTargetKey::Room("room-1".to_string());
+
+        assert!(bots.transfer_owner(
+            bot_x.clone(),
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "선택 전 입력");
+        assert_eq!(attachments.len(), 1);
+
+        assert!(bots.transfer_owner(
+            room.clone(),
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        assert!(attachments.is_empty());
+        composer.replace_text_in_range(None, "방 초안");
+
+        assert!(bots.transfer_owner(
+            bot_x,
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "선택 전 입력");
+        assert_eq!(attachments[0].name, "bot-x.png");
+
+        assert!(bots.transfer_owner(
+            room,
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "방 초안");
+        assert!(attachments.is_empty());
+    }
+
+    #[test]
+    fn checkpointed_prefill_adopt_keeps_previous_owner_draft_and_new_prefill() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments = vec![sample_attachment("home.txt")];
+        composer.replace_text_in_range(None, "홈 작성 중");
+        let project = DraftTargetKey::Project("proj-a".to_string());
+
+        store.checkpoint(&composer, &attachments);
+        assert!(store.is_checkpointed());
+        composer.clear();
+        attachments.clear();
+        composer.replace_text_in_range(None, "시작 문구");
+        assert!(store.adopt_owner(
+            project.clone(),
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert!(!store.is_checkpointed());
+        assert_eq!(composer.text(), "시작 문구");
+
+        assert!(store.transfer_owner(
+            DraftTargetKey::Home,
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "홈 작성 중");
+        assert_eq!(attachments[0].name, "home.txt");
+
+        assert!(store.transfer_owner(
+            project,
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "시작 문구");
+    }
+
+    #[test]
+    fn owner_transfer_waits_while_ime_is_composing() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+        composer.replace_and_mark_text_in_range(None, "한", None);
+        assert!(composer.is_composing());
+
+        assert!(!store.transfer_owner(
+            DraftTargetKey::Session("sess-a".to_string()),
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(store.active_target(), Some(&DraftTargetKey::Home));
+        assert_eq!(composer.text(), "한");
     }
 
     #[test]
