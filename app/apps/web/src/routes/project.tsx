@@ -601,7 +601,7 @@ export function ProjectPage({
             aria-controls="project-work-drawer"
             aria-expanded={drawerOpen}
             data-testid="project-work-drawer-toggle"
-            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ember)]"
+            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ember)] max-sm:min-h-11"
             onClick={(event) => {
               if (drawerOpen) {
                 closeDrawer("top", true);
@@ -1012,6 +1012,21 @@ export function ProjectPage({
                   data-selected-run={selectedRunId ?? ""}
                   className={drawerClassName}
                 >
+                  <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] pb-3">
+                    <span className="text-xs font-semibold text-[var(--fg)]">
+                      {isKo ? "작업 상세" : "Task details"}
+                    </span>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      data-testid="project-work-drawer-topbar-close"
+                      className="min-h-11 px-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ember)]"
+                      onClick={() => closeDrawer("top", true)}
+                    >
+                      <PanelRightClose className="size-3.5" />
+                      <span>{isKo ? "상세 닫기" : "Close details"}</span>
+                    </Button>
+                  </div>
                   {drawerContent}
                 </div>
               ) : (

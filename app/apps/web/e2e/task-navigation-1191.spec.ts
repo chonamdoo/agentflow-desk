@@ -902,6 +902,15 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
       expect(drawerOpacity).toBe("1");
       await expectNoHorizontalOverflow(page, `mobile 390x844 drawer ${theme}`);
 
+      const topbarCloseBox = await page
+        .getByTestId("project-work-drawer-topbar-close")
+        .boundingBox();
+      expect(topbarCloseBox?.height ?? 0).toBeGreaterThanOrEqual(43.5);
+      await page.getByTestId("project-work-drawer-topbar-close").click();
+      await expect(drawer).toHaveCount(0);
+
+      await page.getByTestId("af-card-title-card:047").click();
+      await expect(drawer).toBeVisible();
       const closeBox = await page.getByTestId("af-run-panel-close").boundingBox();
       expect(closeBox?.width ?? 0).toBeGreaterThanOrEqual(43.5);
       expect(closeBox?.height ?? 0).toBeGreaterThanOrEqual(43.5);

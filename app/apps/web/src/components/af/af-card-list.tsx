@@ -657,7 +657,7 @@ export function AfCardList({
               data-testid="af-task-search-bar"
               className="flex flex-wrap items-center gap-2 bg-[var(--s1)] px-4 py-2.5 [box-shadow:inset_0_-1px_0_var(--line)]"
             >
-              <div className="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--bg)] px-[var(--s3u)] transition-colors focus-within:border-[var(--ember)] focus-within:ring-2 focus-within:ring-inset focus-within:ring-[color-mix(in_oklch,var(--ember)_36%,transparent)] md:min-h-9">
+              <div className="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--bg)] px-[var(--s3u)] transition-colors focus-within:border-[var(--ember)] focus-within:ring-2 focus-within:ring-inset focus-within:ring-[color-mix(in_oklch,var(--ember)_36%,transparent)] max-sm:min-w-full md:min-h-9">
                 <Search className="size-3.5 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
                 <input
                   ref={searchInputRefCallback}
