@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod host_mode;
+pub mod review_entitlement;
 pub mod review_policy;
 pub mod review_quota;
 mod scalars;
