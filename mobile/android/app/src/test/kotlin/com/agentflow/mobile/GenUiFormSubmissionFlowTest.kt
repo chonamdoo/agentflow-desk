@@ -473,7 +473,7 @@ class GenUiFormSubmissionFlowTest {
         val effects = mutableListOf<String>()
         val approvals = mutableListOf<String>()
         val c1 = launch { vm.deletedBots.collect { deletedEvents += it } }
-        val c2 = launch { vm.effects.collect { effects += it } }
+        val c2 = launch { vm.messages.collect { effects += it } }
         val c3 = launch { vm.submittedApprovals.collect { approvals += it } }
 
         vm.attach(bot)
@@ -550,7 +550,7 @@ class GenUiFormSubmissionFlowTest {
         val effects = mutableListOf<String>()
         val c1 = launch { vm.submittedApprovals.collect { approvals += it } }
         val c2 = launch { vm.deletedBots.collect { deleted += it } }
-        val c3 = launch { vm.effects.collect { effects += it } }
+        val c3 = launch { vm.messages.collect { effects += it } }
         runCurrent()
 
         assertTrue(approvals.isEmpty())
