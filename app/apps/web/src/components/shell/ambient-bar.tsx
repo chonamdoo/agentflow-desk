@@ -6,8 +6,10 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowUpDown,
+  ChevronDown,
   Ellipsis,
   Lock,
+  Monitor,
   Search,
   Shield,
   Square,
@@ -27,13 +29,14 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { usageKeys, useUsageApi } from "@/components/usage/api";
+import { usageKeys, useUsageApi, useUsageReport } from "@/components/usage/api";
 import { PROVIDER_NAMES } from "@/components/usage/format";
 import { isMockMode, serverOrigin, useClient } from "@/lib/api";
 import { statusTone, until } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useProject, useSession, useSnapshot } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
+import { runnerStatusText } from "@/lib/runner-status";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
@@ -63,9 +66,12 @@ export function AmbientTopBar({
   const routeSession = useSession(params.sessionId);
   const shellRoute = useShellRoute(routeSession);
   const { data: snapshot } = useSnapshot();
+  const socket = useConnectionStore((s) => s.socket);
+  const runner = useConnectionStore((s) => s.runner);
   const { t } = useI18n();
   const queryClient = useQueryClient();
   const openPalette = useUiStore((s) => s.setPaletteOpen);
+  const [connectionOpen, setConnectionOpen] = useState(false);
   const [actionsOpen, setActionsOpen] = useState(false);
   const [estopDialogOpen, setEstopDialogOpen] = useState(false);
   const [releaseConfirmed, setReleaseConfirmed] = useState(false);
@@ -165,19 +171,73 @@ export function AmbientTopBar({
               <span>{t("ambient.estopLatched")}</span>
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--fg3)] tabular-nums">
-              <span
-                className="size-[7px] rounded-full"
-                style={{
-                  background: runningCount > 0 ? "var(--running)" : "var(--done)",
-                }}
-              />
-              <span>
-                {runningCount > 0
-                  ? t("ambient.workingCount", { count: runningCount })
-                  : t("ambient.ready")}
-              </span>
-            </span>
+            <Popover open={connectionOpen} onOpenChange={setConnectionOpen}>
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  data-testid="ambient-connection-menu"
+                  aria-label={t("ambient.connectionMenu")}
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[9px] px-2 text-[13px] font-medium text-[var(--fg3)] tabular-nums transition-colors hover:bg-[var(--s2)] hover:text-[var(--fg)]"
+                >
+                  <span
+                    className="size-[7px] rounded-full"
+                    style={{
+                      background:
+                        socket === "closed"
+                          ? "var(--failed)"
+                          : socket === "connecting"
+                            ? "var(--needs)"
+                            : runningCount > 0
+                              ? "var(--running)"
+                              : "var(--done)",
+                    }}
+                  />
+                  <span>
+                    {socket === "closed"
+                      ? t("ambient.offline")
+                      : socket === "connecting"
+                        ? t("ambient.connecting")
+                        : runningCount > 0
+                          ? t("ambient.workingCount", { count: runningCount })
+                          : t("ambient.ready")}
+                  </span>
+                  <ChevronDown className="size-3.5 opacity-70" />
+                </button>
+              </PopoverTrigger>
+              <PopoverContent
+                align="start"
+                data-testid="ambient-connection-popover"
+                className="w-72 space-y-3 p-3.5 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-semibold text-foreground">
+                    <Monitor className="size-4 text-muted-foreground" />
+                    <span>{t("ambient.connectionMenu")}</span>
+                  </div>
+                  <span className="rounded-full bg-[var(--wash)] px-2 py-0.5 text-[11px] font-medium text-[var(--on-wash)]">
+                    {runnerStatusText(socket, runner).label}
+                  </span>
+                </div>
+                <p className="text-muted-foreground">{t("ambient.connectionDesc")}</p>
+                <div className="flex flex-col gap-1 pt-0.5">
+                  <Link
+                    to="/settings/$section"
+                    params={{ section: "network" }}
+                    onClick={() => setConnectionOpen(false)}
+                    className="rounded-lg px-2.5 py-2 text-left text-[13px] font-medium text-foreground transition-colors hover:bg-[var(--s2)]"
+                  >
+                    {t("ambient.deviceSettings")}
+                  </Link>
+                  <Link
+                    to="/channels"
+                    onClick={() => setConnectionOpen(false)}
+                    className="rounded-lg px-2.5 py-2 text-left text-[13px] font-medium text-foreground transition-colors hover:bg-[var(--s2)]"
+                  >
+                    {t("ambient.channelSettings")}
+                  </Link>
+                </div>
+              </PopoverContent>
+            </Popover>
           )}
 
           {openInbox.length > 0 && (
@@ -413,6 +473,18 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
     retry: false,
   });
 
+  const todayIso = useMemo(() => {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, "0");
+    const d = String(now.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }, []);
+
+  const todayUsage = useUsageReport(shouldFetchQuota ? { from: todayIso, to: todayIso } : null);
+  const todayTurns = todayUsage.data?.totals.turns ?? 0;
+  const todayCostFormatted = `$${(todayUsage.data?.totals.costUsd ?? 0).toFixed(2)}`;
+
   const quotas = useMemo(
     () => summarizeProviderQuotas(rateLimits.data?.windows ?? []),
     [rateLimits.data?.windows],
@@ -444,9 +516,19 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
         ? t("ambient.connecting")
         : t("ambient.offline");
 
+  const hasActionableStatus =
+    socket !== "open" ||
+    Boolean(limitedGrade) ||
+    quotas.length > 0 ||
+    Boolean(lastFailover?.to) ||
+    openInboxCount > 0 ||
+    activeRuns > 0 ||
+    Boolean(snapshot?.af?.hold);
+
   return (
     <footer
       data-testid="ambient-footer"
+      data-idle={hasActionableStatus ? undefined : "true"}
       className="statusbar hidden h-[30px] shrink-0 tabular-nums md:flex"
     >
       <span className="sb" data-testid="statusbar-connection">
@@ -570,25 +652,36 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
 
       <span className="flex-1" />
 
-      {openInboxCount > 0 && (
-        <Link
-          to="/inbox"
-          data-testid="statusbar-needs-you"
-          className="sb transition-opacity hover:opacity-90"
-          style={{ color: "var(--needs)" }}
-        >
-          <AlertCircle className="size-3 shrink-0" />
-          <span className="tabular-nums">
-            {t("ambient.needsYouCompact", { count: openInboxCount })}
-          </span>
-        </Link>
-      )}
+      <Link
+        to="/reports"
+        data-testid="statusbar-today"
+        className="sb text-fg4 transition-colors hover:text-fg2"
+      >
+        <span className="tabular-nums">
+          {t("ambient.todayCompact", { count: todayTurns, cost: todayCostFormatted })}
+        </span>
+      </Link>
+
+      <Link
+        to="/inbox"
+        data-testid="statusbar-needs-you"
+        className={cn(
+          "sb transition-opacity hover:opacity-90",
+          openInboxCount === 0 && "text-fg4 hover:text-fg2",
+        )}
+        style={openInboxCount > 0 ? { color: "var(--needs)" } : undefined}
+      >
+        {openInboxCount > 0 && <AlertCircle className="size-3 shrink-0" />}
+        <span className="tabular-nums">
+          {t("ambient.confirmCompact", { count: openInboxCount })}
+        </span>
+      </Link>
 
       <span
         data-testid="statusbar-working-count"
         className={cn("sb tabular-nums", activeRuns > 0 ? "text-fg2" : "text-fg4")}
       >
-        <Activity className="size-3 shrink-0" />
+        {activeRuns > 0 && <Activity className="size-3 shrink-0" />}
         <span>{t("ambient.workingCompact", { count: activeRuns })}</span>
       </span>
 

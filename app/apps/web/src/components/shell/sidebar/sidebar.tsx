@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import {
   Activity,
+  Calendar,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -25,7 +26,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
 import type { BotApiSummaryRow } from "@/components/bots/bots-api";
-import { SectionLabel } from "@/components/common/bits";
+import { Hotkey, SectionLabel } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
 import { DsContextMenu, type DsContextMenuEntry } from "@/components/ui/context-menu";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -302,7 +303,8 @@ export function Sidebar({
   const term = filter.trim().toLowerCase();
   const compact = others.length > 5 && !term;
   const selectedProjectId =
-    projectId ?? (sessionId && data?.sessions.find((session) => session.id === sessionId)?.projectId);
+    projectId ??
+    (sessionId && data?.sessions.find((session) => session.id === sessionId)?.projectId);
 
   return (
     <aside
@@ -358,12 +360,14 @@ export function Sidebar({
         </button>
         <input
           type="search"
+          data-testid="sidebar-filter-input"
           className="h-11 min-w-0 flex-1 bg-transparent pr-2 text-[13px] outline-none"
           aria-label={t("nav.filterProjects")}
           placeholder={t("nav.filterProjects")}
           value={filter}
           onChange={(event) => setFilter(event.target.value)}
         />
+        <Hotkey keys={formatCombo(shortcut("filterSidebar").combo)} className="mr-2.5 shrink-0" />
       </div>
       <nav className="flex flex-col px-2.5 pt-3" data-testid="sidebar-tree-root">
         <NavRow href="/" link={{ to: "/" }}>
@@ -395,6 +399,13 @@ export function Sidebar({
             data-testid="sidebar-workflows"
           />
           <span className="min-w-0 flex-1 truncate font-medium">작업 흐름</span>
+        </NavRow>
+        <NavRow href="/schedules" link={{ to: "/schedules" }}>
+          <Calendar
+            className="size-4 shrink-0 text-muted-foreground"
+            data-testid="sidebar-schedules"
+          />
+          <span className="min-w-0 flex-1 truncate font-medium">{t("nav.schedules")}</span>
         </NavRow>
         <NavRow href="/health-studio" link={{ to: "/health-studio" }}>
           <Activity
