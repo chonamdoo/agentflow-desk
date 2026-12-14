@@ -71,6 +71,24 @@ export function SessionCostText({ sessionId }: { sessionId: string }) {
   );
 }
 
+export function SessionTotalTokensText({ sessionId }: { sessionId: string }) {
+  const { data } = useLiveSessionUsage(sessionId);
+  if (!data || data.totals.turns === 0 || data.totals.usageStatus === "no_data") {
+    return null;
+  }
+  const t = data.totals;
+  const cumulative = t.totalTokens ?? totalTokens(t);
+  return (
+    <span
+      data-testid="details-total-tokens"
+      className="tabular-nums"
+      title={`${tokens(t.inputTokens)} input · ${tokens(t.outputTokens)} output · ${tokens(t.cacheReadTokens)} cache reads · ${tokens(t.cacheWriteTokens)} cache writes`}
+    >
+      {tokens(cumulative)} tok · {t.turns} {t.turns === 1 ? "turn" : "turns"}
+    </span>
+  );
+}
+
 /** Cost and tokens chip for the session header, with a breakdown on hover. */
 export function SessionCostChip({
   sessionId,
@@ -82,6 +100,7 @@ export function SessionCostChip({
   const { data } = useLiveSessionUsage(sessionId);
   if (!data || data.totals.turns === 0 || data.totals.usageStatus === "no_data") return null;
   const t = data.totals;
+  const cumulative = t.totalTokens ?? totalTokens(t);
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -92,10 +111,10 @@ export function SessionCostChip({
             className,
           )}
         >
-          <Coins className="size-3" />
-          <span className="text-foreground/90">{costLabel(data)}</span>
-          <span className="text-muted-foreground/60">·</span>
-          {tokens(totalTokens(t))} tok
+          <Coins className="size-3 shrink-0" />
+          <span className="hidden text-foreground/90 @[32rem]:inline">{costLabel(data)}</span>
+          <span className="hidden text-muted-foreground/60 @[32rem]:inline">·</span>
+          {tokens(cumulative)} tok
         </span>
       </TooltipTrigger>
       <TooltipContent className="space-y-1 text-2xs">

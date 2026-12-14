@@ -49,7 +49,6 @@ import {
   useComposerDraftAuthEpoch,
 } from "@/stores/composer-draft-storage";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
-import { clearSubmittedDraft } from "./submitted-draft";
 import { useLayoutStore } from "@/stores/layout";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import {
@@ -62,6 +61,7 @@ import {
 import { useAccountRecovery } from "./session-account";
 import { SessionOptions } from "./session-options";
 import { hasCompletedAssistantReply, parseSideChatDraft } from "./side-chat-command";
+import { clearSubmittedDraft } from "./submitted-draft";
 import { SuggestionMenu, suggestionOptionId, suggestionStatus } from "./suggestion-menu";
 import { applyTrigger } from "./trigger";
 import { type SuggestionSource, useSuggestions } from "./use-suggestions";
@@ -692,13 +692,16 @@ export function SessionComposer({
         }
         pinnedBanner={
           missingContext ? (
-            <div role="alert" className="text-sm">
+            <div role="alert" className="px-[var(--s3u)] py-[var(--s2u)] text-sm">
               {t(missingContext)}
             </div>
           ) : recovery.data ? (
             <>
               {pinnedBanner}
-              <div role="alert" className="flex items-center justify-between gap-2 text-sm">
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] text-sm"
+              >
                 전송 전에 서버에서 계정을 확인해 주세요.
                 <Button
                   type="button"
