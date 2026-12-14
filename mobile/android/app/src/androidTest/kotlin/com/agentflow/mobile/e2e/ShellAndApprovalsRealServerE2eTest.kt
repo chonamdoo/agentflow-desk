@@ -73,16 +73,40 @@ class ShellAndApprovalsRealServerE2eTest {
                     waitForNode("봇", 20_000L),
             )
             assertTrue(
-                "Home screen must show live connected status ('연결됨') before capture",
-                waitForCondition(20_000L) {
+                "Home screen must show live connected status, canonical title, 2 starter cards, and prior session",
+                waitForCondition(25_000L) {
                     hasAnyNodeWithText("연결됨") &&
                         !hasAnyNodeWithText("재연결 필요") &&
-                        !hasAnyNodeWithText("기기 다시 연결")
+                        !hasAnyNodeWithText("기기 다시 연결") &&
+                        hasAnyNodeWithText("무엇을 맡길까요?") &&
+                        hasAnyNodeWithText("주요 폴더와 처음 읽을 파일을 알려 줘") &&
+                        hasAnyNodeWithText("최근 변경에서 주의할 부분을 짚어 줘") &&
+                        hasAnyNodeWithText("회귀 점검 1")
                 },
             )
             composeRule.onAllNodesWithText("홈").onFirst().assertIsSelected()
             Thread.sleep(600L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-home")
+
+            composeRule.onAllNodesWithText("주요 폴더와 처음 읽을 파일을 알려 줘").onFirst().performClick()
+            composeRule.waitForIdle()
+            assertTrue(
+                "Tapping starter card must populate draft without auto-sending",
+                waitForCondition(10_000L) {
+                    composeRule.onAllNodesWithText("주요 폴더와 처음 읽을 파일을 알려 줘").fetchSemanticsNodes().size >= 2
+                },
+            )
+            postControl(ctrlUrl, "/__test_ctrl/verify_zero_autosend")
+
+            composeRule.onAllNodesWithText("회귀 점검 1").onFirst().performClick()
+            composeRule.waitForIdle()
+            assertTrue(
+                "Tapping prior session must open ProjectSessionScreen",
+                waitForCondition(15_000L) { hasAnyNodeWithText("회귀 점검 1") && !hasAnyNodeWithText("무엇을 맡길까요?") },
+            )
+            Espresso.pressBack()
+            composeRule.waitForIdle()
+            assertTrue("Must return to Home after prior session re-entry", waitForNode("홈", 15_000L))
 
             composeRule.onAllNodesWithText("확인").onFirst().performClick()
             composeRule.waitForIdle()
@@ -92,6 +116,7 @@ class ShellAndApprovalsRealServerE2eTest {
                     hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
                 },
             )
+            composeRule.onAllNodesWithText("정지").assertCountEquals(0)
             assertTrue(
                 "Unified top bar must exist on 확인 tab",
                 composeRule.onAllNodesWithTag("agentflow-top-bar").fetchSemanticsNodes().isNotEmpty(),
@@ -107,7 +132,12 @@ class ShellAndApprovalsRealServerE2eTest {
 
             composeRule.onAllNodesWithText("봇").onFirst().performClick()
             composeRule.waitForIdle()
-            assertTrue("봇 tab must load top bar", waitForCondition(15_000L) { hasAnyNodeWithText("봇") })
+            assertTrue(
+                "봇 tab must prioritize 개인 봇 and 그룹 대화",
+                waitForCondition(15_000L) {
+                    hasAnyNodeWithText("개인 봇") && hasAnyNodeWithText("PR 리뷰") && hasAnyNodeWithText("그룹 대화")
+                },
+            )
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-bots")
 
@@ -239,11 +269,14 @@ class ShellAndApprovalsRealServerE2eTest {
             composeRule.onAllNodesWithText("홈").onFirst().performClick()
             composeRule.waitForIdle()
             assertTrue(
-                "Light Home screen must show live connected status ('연결됨') before capture",
-                waitForCondition(20_000L) {
+                "Light Home screen must show live connected status and 2 starter cards before capture",
+                waitForCondition(25_000L) {
                     hasAnyNodeWithText("연결됨") &&
                         !hasAnyNodeWithText("재연결 필요") &&
-                        !hasAnyNodeWithText("기기 다시 연결")
+                        !hasAnyNodeWithText("기기 다시 연결") &&
+                        hasAnyNodeWithText("무엇을 맡길까요?") &&
+                        hasAnyNodeWithText("주요 폴더와 처음 읽을 파일을 알려 줘") &&
+                        hasAnyNodeWithText("최근 변경에서 주의할 부분을 짚어 줘")
                 },
             )
             Thread.sleep(600L)
@@ -252,9 +285,10 @@ class ShellAndApprovalsRealServerE2eTest {
             composeRule.onAllNodesWithText("확인").onFirst().performClick()
             composeRule.waitForIdle()
             assertTrue(
-                "Light theme 확인 tab must preserve empty state",
+                "Light theme 확인 tab must preserve empty state without fixed top global stop",
                 waitForCondition(15_000L) { hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다") },
             )
+            composeRule.onAllNodesWithText("정지").assertCountEquals(0)
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-confirm-empty")
 

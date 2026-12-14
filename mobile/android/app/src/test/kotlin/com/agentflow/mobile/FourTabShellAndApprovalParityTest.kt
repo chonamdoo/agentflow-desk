@@ -97,8 +97,34 @@ class FourTabShellAndApprovalParityTest {
         assertTrue((bar.bottom - bar.top).value >= 61.5f)
         val settings = composeRule.onNodeWithContentDescription("설정").assertIsDisplayed().getUnclippedBoundsInRoot()
         assertTrue((settings.bottom - settings.top).value >= 47.5f || (bar.bottom - bar.top).value >= 61.5f)
+        composeRule.onAllNodesWithText("정지").assertCountEquals(0)
         composeRule.onNodeWithText("확인 0").assertIsDisplayed()
         composeRule.onNodeWithText("확인할 항목이 없습니다").assertIsDisplayed()
+    }
+
+    @Test
+    fun boardHeaderShowsGlobalHaltIndicatorOnlyWhenEstopActive() {
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(360.dp).fillMaxSize()) {
+                    BoardScreen(
+                        state = HomeUiState(activeHost = host(), snapshot = emptySnapshot()),
+                        unreadCount = 0,
+                        estopActive = true,
+                        nowMs = 1_797_077_679_232L,
+                        onSelectFilter = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenCard = {},
+                        onRetry = {},
+                        onOpenPairing = {},
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("정지 중").assertIsDisplayed()
     }
 
     @Test

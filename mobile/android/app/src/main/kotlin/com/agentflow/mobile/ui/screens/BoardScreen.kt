@@ -98,15 +98,17 @@ fun BoardHeader(
                 contentDescription = if (unreadCount > 0) "알림함, 안 읽음 $unreadCount" else "알림함",
                 onClick = onOpenNotifications,
             )
-            HeaderActionButton(
-                icon = DsIcons.Stop,
-                label = if (estopActive) "정지 중" else "정지",
-                contentDescription = "전체 봇 멈춤 열기",
-                onClick = onOpenHalt,
-                tint = if (estopActive) tokens.fg else tokens.failed,
-                container = if (estopActive) tokens.failed else tokens.failed.copy(alpha = 0.14f),
-                border = tokens.failed.copy(alpha = 0.42f),
-            )
+            if (estopActive) {
+                HeaderActionButton(
+                    icon = DsIcons.Stop,
+                    label = "정지 중",
+                    contentDescription = "전체 봇 멈춤 열기",
+                    onClick = onOpenHalt,
+                    tint = tokens.fg,
+                    container = tokens.failed,
+                    border = tokens.failed.copy(alpha = 0.42f),
+                )
+            }
         },
     )
 }
