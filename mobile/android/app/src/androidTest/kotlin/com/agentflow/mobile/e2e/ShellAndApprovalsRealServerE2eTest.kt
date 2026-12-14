@@ -24,6 +24,7 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
@@ -92,12 +93,17 @@ class ShellAndApprovalsRealServerE2eTest {
             composeRule.onAllNodesWithText("주요 폴더와 처음 읽을 파일을 알려 줘").onFirst().performClick()
             composeRule.waitForIdle()
             assertTrue(
-                "Tapping starter card must populate draft without auto-sending",
+                "Tapping starter card must populate draft in composer without auto-sending",
                 waitForCondition(10_000L) {
-                    composeRule.onAllNodesWithText("주요 폴더와 처음 읽을 파일을 알려 줘").fetchSemanticsNodes().size >= 2
+                    runCatching {
+                        composeRule.onAllNodes(hasSetTextAction().and(hasText("주요 폴더와 처음 읽을 파일을 알려 줘")))
+                            .fetchSemanticsNodes().isNotEmpty()
+                    }.getOrDefault(false)
                 },
             )
             postControl(ctrlUrl, "/__test_ctrl/verify_zero_autosend")
+            composeRule.onAllNodes(hasSetTextAction()).onFirst().performTextClearance()
+            composeRule.waitForIdle()
 
             composeRule.onAllNodesWithText("회귀 점검 1").onFirst().performClick()
             composeRule.waitForIdle()
