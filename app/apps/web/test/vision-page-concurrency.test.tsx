@@ -4,6 +4,7 @@ import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
+import { factoryKeys } from "@/lib/factory";
 import { VisionPage } from "@/routes/vision";
 import { renderWithClient } from "./utils";
 
@@ -234,5 +235,110 @@ describe("VisionPage conditional save and request generation separation", () => 
     expect(textarea.value).toBe("# Vision From Project B");
     expect(screen.getByText("Saved")).toBeTruthy();
     expect(screen.queryByTestId("vision-conflict-banner")).toBeNull();
+  });
+
+  it("keeps 409 exists:false conflict snapshot in shared vision cache when delayed equal-seq or rotated-boot GET arrives", async () => {
+    const client = createMockClient();
+    const initialDoc = doc("# Vision A", 1);
+    const staleEqualSeqGet: VisionResponse = {
+      ...initialDoc,
+      rev: `v1:testboot:1:1:${"b".repeat(64)}`,
+    };
+    const deletedOnDiskConflict: VisionResponse = {
+      projectId: "p-storefront",
+      path: ".agent-flow/VISION.md",
+      exists: false,
+      vision: "",
+      rev: `v1:testboot:1:0:${"0".repeat(64)}`,
+    };
+    const staleRotatedBootGet: VisionResponse = {
+      ...initialDoc,
+      rev: `v1:rotatedboot:1:1:${"c".repeat(64)}`,
+    };
+
+    const delayedEqualSeq = deferred<VisionResponse>();
+    const delayedRotatedBoot = deferred<VisionResponse>();
+    const freshAfterConflict = doc("# Vision Fresh", 2);
+    const pendingPut = deferred<PutVisionResponse>();
+    let getCalls = 0;
+
+    vi.spyOn(client.factory, "vision").mockImplementation(() => {
+      getCalls += 1;
+      if (getCalls === 1) return Promise.resolve(initialDoc);
+      if (getCalls === 2) return delayedEqualSeq.promise;
+      if (getCalls === 3) return delayedRotatedBoot.promise;
+      return Promise.resolve(freshAfterConflict);
+    });
+    vi.spyOn(client.factory, "saveVision").mockImplementation(() => pendingPut.promise);
+
+    const { queryClient } = renderWithClient(<VisionPage projectId="p-storefront" />, client, {
+      withRouter: true,
+    });
+
+    const textarea = (await screen.findByTestId("mock-vision-textarea")) as HTMLTextAreaElement;
+    expect(textarea.value).toBe("# Vision A");
+
+    fireEvent.change(textarea, { target: { value: "# My Local Draft" } });
+    fireEvent.click(screen.getByRole("button", { name: /Review & save/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Save to file/i }));
+
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+    expect(getCalls).toBe(2);
+
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+    expect(getCalls).toBe(3);
+
+    await act(async () => {
+      pendingPut.reject(
+        new ApiRequestError(
+          409,
+          "vision_conflict",
+          "Vision changed since it was loaded; review the latest version before saving.",
+          { conflictBody: deletedOnDiskConflict },
+        ),
+      );
+      await pendingPut.promise.catch(() => {});
+    });
+
+    expect(await screen.findByTestId("vision-conflict-banner")).toBeTruthy();
+    await waitFor(() => {
+      expect(queryClient.getQueryData<VisionResponse>(factoryKeys.vision("p-storefront"))).toEqual(
+        deletedOnDiskConflict,
+      );
+    });
+
+    await act(async () => {
+      delayedEqualSeq.resolve(staleEqualSeqGet);
+      await delayedEqualSeq.promise;
+    });
+
+    expect(queryClient.getQueryData<VisionResponse>(factoryKeys.vision("p-storefront"))).toEqual(
+      deletedOnDiskConflict,
+    );
+    expect(textarea.value).toBe("# My Local Draft");
+
+    await act(async () => {
+      delayedRotatedBoot.resolve(staleRotatedBootGet);
+      await delayedRotatedBoot.promise;
+    });
+
+    expect(queryClient.getQueryData<VisionResponse>(factoryKeys.vision("p-storefront"))).toEqual(
+      deletedOnDiskConflict,
+    );
+    expect(textarea.value).toBe("# My Local Draft");
+
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+    expect(getCalls).toBe(4);
+    await waitFor(() => {
+      expect(queryClient.getQueryData<VisionResponse>(factoryKeys.vision("p-storefront"))).toEqual(
+        freshAfterConflict,
+      );
+    });
   });
 });

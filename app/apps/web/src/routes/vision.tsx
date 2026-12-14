@@ -17,9 +17,9 @@ import { useProject } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import {
   createVisionEditorState,
-  latestVisionResponse,
   reduceVisionEditorState,
   selectVisionEditorView,
+  type VisionEditorAction,
 } from "@/lib/vision-editor-state";
 import { PageHeader } from "./page-header";
 
@@ -161,12 +161,22 @@ export function VisionPage({ projectId }: { projectId: string }) {
   const stateRef = useRef(state);
   stateRef.current = state;
 
-  const syncQueryCache = useCallback(
-    (targetProjectId: string, doc: VisionResponse) => {
-      if (doc.projectId !== targetProjectId) return;
-      queryClient.setQueryData<VisionResponse>(factoryKeys.vision(targetProjectId), (prev) =>
-        latestVisionResponse(prev, doc),
-      );
+  const applyAction = useCallback(
+    (action: VisionEditorAction) => {
+      const prev = stateRef.current;
+      const next = reduceVisionEditorState(prev, action);
+      stateRef.current = next;
+      dispatch(action);
+      if (
+        next.serverDoc &&
+        next.serverDoc !== prev.serverDoc &&
+        next.serverDoc.projectId === next.projectId
+      ) {
+        queryClient.setQueryData<VisionResponse>(
+          factoryKeys.vision(next.projectId),
+          next.serverDoc,
+        );
+      }
     },
     [queryClient],
   );
@@ -183,18 +193,17 @@ export function VisionPage({ projectId }: { projectId: string }) {
     queryFn: async ({ signal }) => {
       const readGen = ++nextGenRef.current;
       advanceProjectVisionGeneration(projectId);
-      dispatch({ type: "read_started", readGen });
+      applyAction({ type: "read_started", readGen });
       try {
         const doc = await client.factory.vision(projectId, { signal });
         if (!signal.aborted && mountedRef.current && activeProjectIdRef.current === projectId) {
-          dispatch({ type: "read_succeeded", readGen, doc });
-          syncQueryCache(projectId, doc);
+          applyAction({ type: "read_succeeded", readGen, doc });
         }
         return readGen;
       } catch (err: unknown) {
         if (!signal.aborted && mountedRef.current && activeProjectIdRef.current === projectId) {
           const message = err instanceof Error ? err.message : "Could not load the project vision.";
-          dispatch({ type: "read_failed", readGen, message });
+          applyAction({ type: "read_failed", readGen, message });
         }
         throw err;
       }
@@ -209,14 +218,14 @@ export function VisionPage({ projectId }: { projectId: string }) {
     if (activeProjectIdRef.current !== projectId) {
       activeProjectIdRef.current = projectId;
       const switchGen = ++nextGenRef.current;
-      dispatch({ type: "project_switched", projectId, switchGen });
+      applyAction({ type: "project_switched", projectId, switchGen });
     }
     window.addEventListener("online", loadVision);
     return () => {
       mountedRef.current = false;
       window.removeEventListener("online", loadVision);
     };
-  }, [loadVision, projectId]);
+  }, [applyAction, loadVision, projectId]);
 
   const view = selectVisionEditorView(state);
   const parsed = useMemo(
@@ -232,21 +241,20 @@ export function VisionPage({ projectId }: { projectId: string }) {
     const submittedText = currentView.draftText;
     const expectedRev = current.serverDoc.rev;
     const saveGen = ++nextGenRef.current;
-    dispatch({ type: "save_started", saveGen });
+    applyAction({ type: "save_started", saveGen });
     void client.factory
       .saveVision(targetProjectId, submittedText, { expectedRev })
       .then((res) => {
         if (!mountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
         const commitGen = ++nextGenRef.current;
         advanceProjectVisionGeneration(targetProjectId);
-        dispatch({
+        applyAction({
           type: "save_succeeded",
           saveGen,
           commitGen,
           submittedText,
           doc: res,
         });
-        syncQueryCache(targetProjectId, res);
         void queryClient.invalidateQueries({ queryKey: ["factory", "status", targetProjectId] });
         toast.success("Vision saved", { description: res.path });
       })
@@ -260,7 +268,7 @@ export function VisionPage({ projectId }: { projectId: string }) {
           advanceProjectVisionGeneration(targetProjectId);
           const message =
             "Save conflict: another change was saved first. Your draft is preserved. Review the latest saved version before saving again.";
-          dispatch({
+          applyAction({
             type: "save_conflict",
             saveGen,
             commitGen,
@@ -269,19 +277,17 @@ export function VisionPage({ projectId }: { projectId: string }) {
             latestDoc,
             message,
           });
-          if (latestDoc) {
-            syncQueryCache(targetProjectId, latestDoc);
-          } else {
+          if (!latestDoc) {
             loadVision();
           }
           toast.error("Vision changed before save", { description: err.message });
           return;
         }
         const message = err instanceof Error ? err.message : "Couldn't save the vision";
-        dispatch({ type: "save_failed", saveGen, message });
+        applyAction({ type: "save_failed", saveGen, message });
         toast.error("Couldn't save the vision", { description: message });
       });
-  }, [client, loadVision, projectId, queryClient, syncQueryCache]);
+  }, [applyAction, client, loadVision, projectId, queryClient]);
 
   const data = state.serverDoc;
   const filePath = data?.path ?? project?.visionPath ?? "VISION.md";
@@ -303,7 +309,7 @@ export function VisionPage({ projectId }: { projectId: string }) {
               size="sm"
               variant="action"
               disabled={!view.canReview}
-              onClick={() => dispatch({ type: "review_toggled", open: true })}
+              onClick={() => applyAction({ type: "review_toggled", open: true })}
             >
               <Check /> {view.exists ? "Review & save" : "Create vision file"}
             </Button>
@@ -325,21 +331,33 @@ export function VisionPage({ projectId }: { projectId: string }) {
         <div
           role="alert"
           data-testid="vision-conflict-banner"
-          className="flex flex-wrap items-center gap-3 px-4 py-2 text-sm"
+          className="banner bg-[color-mix(in_oklch,var(--needs)_8%,var(--s1))]"
         >
-          {state.conflict?.message ??
-            "The saved vision changed. Your draft is still here. Review both versions before saving."}
-          <Button size="sm" variant="outline" onClick={() => dispatch({ type: "discard_draft" })}>
-            Discard draft and load saved version
-          </Button>
+          <div className="banner-row flex-wrap gap-[var(--s3u)] text-2xs text-fg2">
+            <AlertTriangle className="size-4 shrink-0 text-[var(--needs)]" aria-hidden />
+            <span>
+              {state.conflict?.message ??
+                "The saved vision changed. Your draft is still here. Review both versions before saving."}
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => applyAction({ type: "discard_draft" })}
+            >
+              Discard draft and load saved version
+            </Button>
+          </div>
         </div>
       )}
       {state.readError !== null && (
-        <div role="alert" className="flex flex-wrap items-center gap-3 px-4 py-2 text-sm">
-          Could not load the project vision.
-          <Button size="sm" variant="outline" onClick={loadVision}>
-            Retry
-          </Button>
+        <div role="alert" className="banner bg-[color-mix(in_oklch,var(--failed)_8%,var(--s1))]">
+          <div className="banner-row flex-wrap gap-[var(--s3u)] text-2xs text-fg2">
+            <AlertTriangle className="size-4 shrink-0 text-[var(--failed)]" aria-hidden />
+            <span>Could not load the project vision.</span>
+            <Button size="sm" variant="outline" onClick={loadVision}>
+              Retry
+            </Button>
+          </div>
         </div>
       )}
       <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto max-lg:grid-rows-[minmax(18rem,55dvh)_auto] lg:grid-cols-[minmax(0,1fr)_360px]">
@@ -374,9 +392,9 @@ export function VisionPage({ projectId }: { projectId: string }) {
                 <CodeEditor
                   docKey={`vision-${projectId}`}
                   value={view.draftText}
-                  onChange={(text) => dispatch({ type: "draft_changed", text })}
+                  onChange={(text) => applyAction({ type: "draft_changed", text })}
                   onSave={() => {
-                    if (view.canReview) dispatch({ type: "review_toggled", open: true });
+                    if (view.canReview) applyAction({ type: "review_toggled", open: true });
                   }}
                 />
               )}
@@ -398,7 +416,7 @@ export function VisionPage({ projectId }: { projectId: string }) {
       </div>
       <SaveDiffDialog
         open={state.reviewOpen}
-        onOpenChange={(open) => dispatch({ type: "review_toggled", open })}
+        onOpenChange={(open) => applyAction({ type: "review_toggled", open })}
         path={data?.path ?? "VISION.md"}
         before={view.savedText ?? ""}
         after={view.draftText ?? ""}
