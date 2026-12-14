@@ -470,7 +470,7 @@ class HomeProjectStarterDPhaseATest {
             id = "blk-deg",
             botDisplayName = "홈 에이전트",
             requestedType = "Tabs",
-            forbiddenKind = GenUiForbiddenKind.CUSTOM_HTML,
+            forbiddenKind = null,
             reasonKo = "허용되지 않은 형식",
             plainText = "일반 글로 표시한 결과",
         )
