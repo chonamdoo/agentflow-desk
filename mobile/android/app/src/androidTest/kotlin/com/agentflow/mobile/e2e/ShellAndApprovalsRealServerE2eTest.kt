@@ -10,7 +10,9 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -90,21 +92,43 @@ class ShellAndApprovalsRealServerE2eTest {
             Thread.sleep(600L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-home")
 
+            val starter1 = "주요 폴더와 처음 읽을 파일을 알려 줘"
+            val starter2 = "최근 변경에서 주의할 부분을 짚어 줘"
             postControl(ctrlUrl, "/__test_ctrl/mark_before_starter")
-            composeRule.onAllNodesWithText("주요 폴더와 처음 읽을 파일을 알려 줘").onFirst().performClick()
+            composeRule.onAllNodesWithText(starter1).onFirst().performClick()
             composeRule.waitForIdle()
             assertTrue(
-                "Tapping starter card must populate draft in composer without auto-sending",
+                "Tapping starter card 1 must populate focused draft and hide starter card 2",
                 waitForCondition(10_000L) {
                     runCatching {
-                        composeRule.onAllNodes(hasSetTextAction().and(hasText("주요 폴더와 처음 읽을 파일을 알려 줘")))
-                            .fetchSemanticsNodes().isNotEmpty()
+                        composeRule.onAllNodes(hasSetTextAction()).onFirst().assertTextEquals(starter1).assertIsFocused()
+                        composeRule.onAllNodesWithText(starter2).fetchSemanticsNodes().isEmpty()
                     }.getOrDefault(false)
                 },
             )
             postControl(ctrlUrl, "/__test_ctrl/verify_zero_autosend")
             composeRule.onAllNodes(hasSetTextAction()).onFirst().performTextClearance()
+            Espresso.closeSoftKeyboard()
             composeRule.waitForIdle()
+            assertTrue("Starter cards must reappear after clearing draft", waitForNode(starter2, 10_000L))
+
+            postControl(ctrlUrl, "/__test_ctrl/mark_before_starter")
+            composeRule.onAllNodesWithText(starter2).onFirst().performClick()
+            composeRule.waitForIdle()
+            assertTrue(
+                "Tapping starter card 2 must populate focused draft and hide starter card 1",
+                waitForCondition(10_000L) {
+                    runCatching {
+                        composeRule.onAllNodes(hasSetTextAction()).onFirst().assertTextEquals(starter2).assertIsFocused()
+                        composeRule.onAllNodesWithText(starter1).fetchSemanticsNodes().isEmpty()
+                    }.getOrDefault(false)
+                },
+            )
+            postControl(ctrlUrl, "/__test_ctrl/verify_zero_autosend")
+            composeRule.onAllNodes(hasSetTextAction()).onFirst().performTextClearance()
+            Espresso.closeSoftKeyboard()
+            composeRule.waitForIdle()
+            assertTrue("Starter cards must reappear after clearing draft 2", waitForNode(starter1, 10_000L))
 
             composeRule.onAllNodesWithText("회귀 점검 1").onFirst().performClick()
             composeRule.waitForIdle()
