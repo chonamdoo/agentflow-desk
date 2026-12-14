@@ -67,8 +67,10 @@ export function SetupFixDialogHost() {
   const fixing = useSetupFixStore((s) => s.fixing);
   const recheck = useRecheckSetup();
   const close = () => {
-    useSetupFixStore.getState().close();
+    const { close, onRechecked } = useSetupFixStore.getState();
+    close();
     recheck.mutate(undefined, {
+      onSuccess: onRechecked,
       onError: (e) => toast.error(t("setup.recheckError"), { description: (e as Error).message }),
     });
   };

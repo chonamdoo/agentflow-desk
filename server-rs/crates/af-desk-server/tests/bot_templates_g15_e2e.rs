@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::write::sha256_lower_hex;
+use af_desk_server::bot_chat_runner::tool_profile_for_bot;
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::providers::{IsolationScope, ResolvedPermission};
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -236,13 +238,13 @@ async fn g15_catalog_preview_two_step_approval_commit_and_tamper_guards() {
     let (st, list) = req_json(p, "GET", "/api/bots/templates", None).await;
     assert_eq!(st, StatusCode::OK, "{list}");
     assert_eq!(list["categories"].as_array().map(Vec::len), Some(7));
-    assert_eq!(list["templates"].as_array().map(Vec::len), Some(35));
+    assert_eq!(list["templates"].as_array().map(Vec::len), Some(36));
     assert_eq!(list["rolePacks"].as_array().map(Vec::len), Some(6));
     for (cat, expected) in [
         ("coding", 7),
         ("releases_ci", 4),
         ("support_triage", 6),
-        ("planning_docs", 7),
+        ("planning_docs", 8),
         ("ops", 4),
         ("personal_assistant", 7),
     ] {
@@ -290,10 +292,121 @@ async fn g15_catalog_preview_two_step_approval_commit_and_tamper_guards() {
     assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_tpl}");
     assert_eq!(bad_tpl["error"]["code"], "invalid_template_id");
 
+    check_builtin_install(p, "pr_review").await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn writing_editor_direct_creation_equips_only_matching_bots() {
+    let h = Harness::start("writing-direct").await;
+    for (slug, origin, expected) in [
+        ("writing-editor", None, true),
+        ("writing-editor-2", None, true),
+        ("custom-editor", Some("writing-editor"), true),
+        ("writing-editor-personal", None, false),
+        ("writing-editor-3", Some("pr_review"), false),
+    ] {
+        let mut body =
+            json!({"slug":slug,"displayName":slug,"role":"글쓰기","writeMode":"read_only"});
+        if let Some(template) = origin {
+            body["originTemplateId"] = json!(template);
+        }
+        let (status, created) = req_json(h.port(), "POST", "/api/bots", Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["bot"]["botId"].as_str().unwrap();
+        let (status, pins) =
+            req_json(h.port(), "GET", &format!("/api/bots/{id}/skills"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let skills = pins["skills"].as_array().unwrap();
+        assert_eq!(skills.len(), if expected { 2 } else { 0 }, "{slug}");
+        if expected {
+            for skill in ["write-for-work", "edit-manuscript"] {
+                assert!(skills.iter().any(|pin| pin["skillId"] == skill));
+            }
+        }
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn writing_editor_is_available_without_setup_and_installs_read_only() {
+    let h = Harness::start("writing-editor").await;
+    let p = h.port();
+    let (status, list) =
+        req_json(p, "GET", "/api/bots/templates?category=planning_docs", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = list["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["templateId"] == "writing-editor")
+        .collect::<Vec<_>>();
+    assert_eq!(entries.len(), 1);
+    let item = entries[0];
+    assert_eq!(item["titleKo"], "글쓰기");
+    assert_eq!(item["source"], "builtin");
+    assert_eq!(item["needsSetup"], false);
+    assert_eq!(item["integrations"], json!([]));
+    assert_eq!(item["bundledSkills"][0]["skillId"], "write-for-work");
+    assert_eq!(item["defaultTriggers"][0]["label"], "first_chat");
+    let bot = check_builtin_install(p, "writing-editor").await;
+    assert_eq!(bot["displayName"], "글쓰기");
+    assert_eq!(bot["originTemplateId"], "writing-editor");
+    assert_eq!(bot["role"], item["summaryKo"]);
+    let permission = ResolvedPermission::for_bot(tool_profile_for_bot(&bot));
+    assert!(permission.allows_skill_mcp(IsolationScope::Bot));
+    let mut disabled = bot.clone();
+    disabled["toolProfile"] = json!("no_tools");
+    assert!(
+        !ResolvedPermission::for_bot(tool_profile_for_bot(&disabled))
+            .allows_skill_mcp(IsolationScope::Bot)
+    );
+    let id = bot["botId"].as_str().unwrap();
+    let (status, detail) = req_json(p, "GET", &format!("/api/bots/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["firstChatProposal"]["accepted"], false);
+    assert_eq!(detail["routines"], json!([]));
+    let (status, skills) = req_json(p, "GET", &format!("/api/bots/{id}/skills"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let pinned = skills["skills"].as_array().unwrap();
+    let displayed = item["bundledSkills"].as_array().unwrap();
+    assert_eq!(displayed.len(), 2);
+    assert_eq!(pinned.len(), displayed.len());
+    for skill in displayed {
+        assert!(
+            pinned
+                .iter()
+                .any(|pin| pin["skillId"] == skill["skillId"] && pin["version"] == "1.0.0")
+        );
+    }
+    let skill_root = h
+        .root
+        .join("data/bots")
+        .join(id)
+        .join("skills/write-for-work");
+    assert!(skill_root.join("SKILL.md").is_file());
+    assert!(skill_root.join("references/plain-language.md").is_file());
+    let instructions = bot["instructionsMd"].as_str().expect("saved instructions");
+    for clause in [
+        "메모",
+        "첫 독자",
+        "말투",
+        "원문과 수정안",
+        "전송·게시하지",
+        "독자의 반론",
+        "3~4가지",
+        "다시 읽고",
+    ] {
+        assert!(instructions.contains(clause), "missing {clause}");
+    }
+    h.shutdown().await;
+}
+
+async fn check_builtin_install(p: u16, template: &str) -> Value {
     let (st, prev_resp) = req_json(
         p,
         "POST",
-        "/api/bots/templates/pr_review/preview",
+        &format!("/api/bots/templates/{template}/preview"),
         Some(json!({ "packVersion": 1 })),
     )
     .await;
@@ -303,6 +416,41 @@ async fn g15_catalog_preview_two_step_approval_commit_and_tamper_guards() {
     assert_eq!(prev_resp["preview"]["forced"]["routinesPaused"], true);
     assert_eq!(prev_resp["preview"]["forced"]["scriptsInert"], true);
     assert!(prev_resp["preview"]["pack"]["skills"].is_array());
+    if template == "writing-editor" {
+        assert_eq!(
+            prev_resp["defaultSkills"],
+            json!([
+                {"skillId":"write-for-work","version":"1.0.0"},
+                {"skillId":"edit-manuscript","version":"1.0.0"}
+            ])
+        );
+        assert_eq!(
+            prev_resp["defaultSkill"],
+            json!({"skillId":"write-for-work","version":"1.0.0"})
+        );
+        let (status, imported) = req_json(
+            p,
+            "POST",
+            "/api/bots/packs/preview",
+            Some(json!({"format":"bot_md","files":prev_resp["files"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{imported}");
+        assert_eq!(
+            imported["preview"]["bundleSha256"],
+            prev_resp["preview"]["bundleSha256"]
+        );
+        assert_ne!(
+            imported["preview"]["intentId"],
+            prev_resp["preview"]["intentId"]
+        );
+        assert_ne!(
+            imported["preview"]["previewSha256"],
+            prev_resp["preview"]["previewSha256"]
+        );
+    } else {
+        assert!(prev_resp.get("defaultSkill").is_none());
+    }
 
     let intent_id = prev_resp["preview"]["intentId"].as_str().expect("intentId");
     let preview_sha = prev_resp["preview"]["previewSha256"]
@@ -425,8 +573,7 @@ async fn g15_catalog_preview_two_step_approval_commit_and_tamper_guards() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{replay}");
     assert_eq!(replay["error"]["code"], "approval_already_consumed");
-
-    h.shutdown().await;
+    bot_obj.clone()
 }
 
 #[tokio::test]

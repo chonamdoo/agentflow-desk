@@ -742,6 +742,9 @@ struct HomeQuickAccessSheet: View {
     let onClose: () -> Void
     var projects: [ProjectSummary] = []
     var onTarget: ((ProjectSummary) -> Void)?
+    var installedVersion: String = InstalledAppIdentity.current().version
+    var availableUpdateVersion: String?
+    var onOpenAppUpdates: (() -> Void)?
     @State private var query = ""
 
     var body: some View {
@@ -824,6 +827,54 @@ struct HomeQuickAccessSheet: View {
                         }
                     }
                     .agentFlowCard(cornerRadius: AgentFlowRadius.xl)
+                    if let onOpenAppUpdates,
+                       query.isEmpty
+                        || "앱 업데이트".localizedStandardContains(query)
+                        || "버전".localizedStandardContains(query) {
+                        Button(action: onOpenAppUpdates) {
+                            HStack(spacing: AgentFlowSpace.u3) {
+                                RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+                                    .fill(palette.merged.opacity(0.15))
+                                    .frame(width: 34, height: 34)
+                                    .overlay {
+                                        Image(systemName: "arrow.down.to.line")
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(palette.merged)
+                                    }
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                    Text("앱 업데이트")
+                                        .font(AgentFlowFont.ui.weight(.semibold))
+                                        .foregroundStyle(palette.fg)
+                                    Text(
+                                        availableUpdateVersion.map { "새 버전 \($0) · 현재 v\(installedVersion)" }
+                                            ?? "이 휴대폰에 설치한 버전 확인 · v\(installedVersion)"
+                                    )
+                                    .font(AgentFlowFont.xxs)
+                                    .foregroundStyle(palette.fg3)
+                                    .lineLimit(1)
+                                }
+                                Spacer(minLength: 0)
+                                if let availableUpdateVersion {
+                                    Text(availableUpdateVersion)
+                                        .font(AgentFlowFont.xxs.weight(.bold))
+                                        .foregroundStyle(palette.merged)
+                                        .padding(.horizontal, AgentFlowSpace.u2)
+                                        .padding(.vertical, AgentFlowSpace.u1)
+                                        .background(Capsule(style: .continuous).fill(palette.merged.opacity(0.15)))
+                                }
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(palette.fg4)
+                            }
+                            .padding(.horizontal, AgentFlowSpace.u3)
+                            .padding(.vertical, AgentFlowSpace.u3)
+                            .frame(minHeight: 56)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(TactileCardButtonStyle())
+                        .agentFlowCard(cornerRadius: AgentFlowRadius.xl)
+                        .accessibilityIdentifier("quick-access-app-updates")
+                    }
                     if let onTarget, !matches.isEmpty {
                         SectionHeading(text: "프로젝트로 전환 · \(matches.count)개")
                         LazyVStack(alignment: .leading) {

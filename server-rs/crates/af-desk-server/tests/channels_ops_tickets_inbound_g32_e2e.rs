@@ -1657,10 +1657,13 @@ async fn g32_ingress_email_preview_inbound_delivery_and_signed_webhooks() {
         "sha256={}",
         hmac_sha256_lower_hex(wh_secret.as_bytes(), fresh_signed.as_bytes())
     );
-    for wh_path in [
+    for (idx, wh_path) in [
         "/api/webhooks/slack",
         "/api/channels/connectors/slack/webhook",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let (st, _, ok_wh) = send_raw(
             p,
             "POST",
@@ -1673,8 +1676,17 @@ async fn g32_ingress_email_preview_inbound_delivery_and_signed_webhooks() {
             Some(wh_payload.clone()),
         )
         .await;
+        let expected_accepted = idx == 0;
+        let expected_outcome = if expected_accepted {
+            "accepted"
+        } else {
+            "duplicate"
+        };
         assert_eq!(st, StatusCode::OK, "{wh_path}: {ok_wh}");
         assert_eq!(ok_wh["verified"], true);
+        assert_eq!(ok_wh["accepted"], expected_accepted, "{wh_path}: {ok_wh}");
+        assert_eq!(ok_wh["duplicate"], !expected_accepted, "{wh_path}: {ok_wh}");
+        assert_eq!(ok_wh["outcome"], expected_outcome, "{wh_path}: {ok_wh}");
     }
 
     mock.shutdown();

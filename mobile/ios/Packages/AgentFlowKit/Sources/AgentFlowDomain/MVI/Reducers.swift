@@ -2289,7 +2289,11 @@ public struct ProjectSessionReducer: MviReducer {
                 sessionId: sentSessionId,
                 sendToken: sendToken
             )
-            guard next.sessionId == sentSessionId, next.activeSendToken == sendToken else {
+            let returnedToSameSessionMidSend = next.sessionId == sentSessionId
+                && next.activeSendToken == nil
+                && reconciledFromPending
+            guard (next.sessionId == sentSessionId && next.activeSendToken == sendToken)
+                || returnedToSameSessionMidSend else {
                 return ReduceResult(state: next)
             }
             next.activeSendToken = nil

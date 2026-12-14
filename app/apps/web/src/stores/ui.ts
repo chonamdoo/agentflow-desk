@@ -18,6 +18,7 @@ export interface ReviewTarget {
 
 interface UiState {
   paletteOpen: boolean;
+  paletteReturnFocus: HTMLElement | null;
   /** The open handoff dialog, or null. */
   handoff: HandoffTarget | null;
   /** The open review dialog, or null. */
@@ -30,7 +31,8 @@ interface UiState {
   nativeBrowserShown: boolean;
   /** Where the composer on screen is (toasts are lifted clear of it), or null without one. */
   composerBounds: ComposerBounds | null;
-  setPaletteOpen: (open: boolean) => void;
+  setPaletteOpen: (open: boolean, returnFocusTarget?: HTMLElement | null) => void;
+  clearPaletteReturnFocus: () => void;
   /** Open the handoff dialog for a session, optionally with a provider chosen; null closes it. */
   setHandoff: (target: HandoffTarget | null) => void;
   /** Open the review dialog for a session, optionally with a provider chosen; null closes it. */
@@ -52,9 +54,26 @@ const sameBounds = (a: ComposerBounds | null, b: ComposerBounds | null) =>
     a.viewportWidth === b.viewportWidth &&
     a.viewportHeight === b.viewportHeight);
 
+const resolveReturnFocusCandidate = (explicit?: HTMLElement | null): HTMLElement | null => {
+  const candidate =
+    explicit ??
+    (typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null);
+  if (!candidate) return null;
+  if (
+    typeof document !== "undefined" &&
+    (candidate === document.body || candidate === document.documentElement)
+  ) {
+    return null;
+  }
+  return candidate;
+};
+
 /** Transient UI state (dialogs, palette). Not persisted. */
 export const useUiStore = create<UiState>()((set, get) => ({
   paletteOpen: false,
+  paletteReturnFocus: null,
   handoff: null,
   review: null,
   addProjectOpen: false,
@@ -62,7 +81,21 @@ export const useUiStore = create<UiState>()((set, get) => ({
   navOpen: false,
   nativeBrowserShown: false,
   composerBounds: null,
-  setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
+  setPaletteOpen: (paletteOpen, returnFocusTarget) => {
+    if (paletteOpen && !get().paletteOpen) {
+      set({
+        paletteOpen: true,
+        paletteReturnFocus: resolveReturnFocusCandidate(returnFocusTarget),
+      });
+      return;
+    }
+    set({ paletteOpen });
+  },
+  clearPaletteReturnFocus: () => {
+    if (get().paletteReturnFocus !== null) {
+      set({ paletteReturnFocus: null });
+    }
+  },
   setHandoff: (handoff) => set({ handoff }),
   setReview: (review) => set({ review }),
   setAddProjectOpen: (addProjectOpen) => set({ addProjectOpen }),

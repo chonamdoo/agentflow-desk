@@ -1,4 +1,5 @@
 import AgentFlowAGUI
+import AgentFlowData
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import Foundation
@@ -417,6 +418,61 @@ final class HomeProjectStartPhaseATests: XCTestCase {
             blockedDirective.state.errorMessage,
             "프로젝트 담당자에게는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼거나 홈에서 먼저 보내 주세요."
         )
+
+        XCTAssertTrue(
+            HomeComposerStateHelper.allowsHomeAttachments(
+                selectedProjectId: nil,
+                composerText: "일반 질문",
+                attachments: []
+            )
+        )
+        XCTAssertFalse(
+            HomeComposerStateHelper.allowsHomeAttachments(
+                selectedProjectId: "p-alpha",
+                composerText: "이슈 확인해 줘",
+                attachments: []
+            )
+        )
+        XCTAssertFalse(
+            HomeComposerStateHelper.allowsHomeAttachments(
+                selectedProjectId: nil,
+                composerText: "/pm Alpha 이슈 확인해 줘",
+                attachments: []
+            )
+        )
+        XCTAssertTrue(
+            HomeComposerStateHelper.allowsHomeAttachments(
+                selectedProjectId: "p-alpha",
+                composerText: "이슈 확인해 줘",
+                attachments: [att1]
+            )
+        )
+
+        let encodedWithAttachment = try? JSONEncoder().encode(
+            OrchestratorMessageRequestDTO(
+                input: OrchestratorInput(text: "첨부 확인", attachments: [att1]),
+                whenBusy: "queue",
+                model: nil
+            )
+        )
+        let decodedObj = encodedWithAttachment.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let encodedInput = decodedObj?["input"] as? [String: Any]
+        let encodedAttachments = encodedInput?["attachments"] as? [[String: Any]]
+        XCTAssertEqual(encodedAttachments?.count, 1)
+        XCTAssertEqual(encodedAttachments?.first?["name"] as? String, "spec.md")
+        XCTAssertEqual(encodedAttachments?.first?["mimeType"] as? String, "text/plain")
+        XCTAssertEqual(encodedAttachments?.first?["dataBase64"] as? String, att1.dataBase64)
+
+        let encodedWithoutAttachment = try? JSONEncoder().encode(
+            OrchestratorMessageRequestDTO(
+                input: OrchestratorInput(text: "텍스트만", attachments: []),
+                whenBusy: "queue",
+                model: nil
+            )
+        )
+        let decodedEmptyObj = encodedWithoutAttachment.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let encodedEmptyInput = decodedEmptyObj?["input"] as? [String: Any]
+        XCTAssertNil(encodedEmptyInput?["attachments"])
     }
 
     func testBotsResetForConnectionChangePurgesDraftsAndPerHostState() {
@@ -599,6 +655,39 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         XCTAssertEqual(state.draftsBySessionId["s-1"]?.text, "후속 메모")
         XCTAssertEqual(state.draftsBySessionId["s-1"]?.attachments, [att2])
         XCTAssertTrue(state.pendingSubmissionsBySessionId.isEmpty)
+
+        state = reducer.reduce(
+            state: state,
+            intent: .open(sessionId: "s-1", projectName: "Alpha", cachedSession: nil)
+        ).state
+        let send4 = reducer.reduce(state: state, intent: .sendMessage)
+        guard case .postMessage(_, _, let token4, _, _)? = send4.effects.first else {
+            return XCTFail("Expected fourth postMessage effect for s-1")
+        }
+        state = reducer.reduce(
+            state: send4.state,
+            intent: .open(sessionId: "s-2", projectName: "Beta", cachedSession: nil)
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .open(sessionId: "s-1", projectName: "Alpha", cachedSession: nil)
+        ).state
+        XCTAssertNil(state.activeSendToken)
+        XCTAssertEqual(state.composerText, "후속 메모")
+        XCTAssertEqual(state.attachments, [att2])
+
+        let returnedAccept = reducer.reduce(
+            state: state,
+            intent: .messageSent(sessionId: "s-1", sentText: "후속 메모", sendToken: token4)
+        )
+        XCTAssertEqual(returnedAccept.state.composerText, "")
+        XCTAssertTrue(returnedAccept.state.attachments.isEmpty)
+        XCTAssertNil(returnedAccept.state.draftsBySessionId["s-1"])
+        XCTAssertTrue(returnedAccept.state.isAwaitingReply)
+        XCTAssertTrue(returnedAccept.effects.contains { effect in
+            if case .fetchSession(sessionId: "s-1", generation: _) = effect { return true }
+            return false
+        })
     }
 
     func testBotSwitchMidSendReconcilesCachedDraftWithoutMountedViewAndPreservesNewerEdits() {
@@ -667,6 +756,27 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         XCTAssertEqual(state.draftsByBotId["bot-1"]?.text, "후속 지시")
         XCTAssertEqual(state.draftsByBotId["bot-1"]?.attachments, [att2])
         XCTAssertNil(state.pendingSubmissionsByBotId["bot-1"])
+
+        let remountCleared = BotLiveRunView.reconciledDraftAfterSend(
+            currentDraft: "봇 1 전송",
+            currentAttachments: [att1],
+            storedDraft: .empty,
+            usesStoredDraft: true,
+            lastSubmittedPrompt: "",
+            lastSubmittedAttachments: []
+        )
+        XCTAssertEqual(remountCleared, .empty)
+
+        let remountPreserved = BotLiveRunView.reconciledDraftAfterSend(
+            currentDraft: "후속 지시",
+            currentAttachments: [att1, att2],
+            storedDraft: ComposerDraftSnapshot(text: "후속 지시", attachments: [att2]),
+            usesStoredDraft: true,
+            lastSubmittedPrompt: "",
+            lastSubmittedAttachments: []
+        )
+        XCTAssertEqual(remountPreserved.text, "후속 지시")
+        XCTAssertEqual(remountPreserved.attachments, [att2])
     }
 
     func testA2UiRejectedCatalogComponentsEnforceSixComponentParityFailClosed() {

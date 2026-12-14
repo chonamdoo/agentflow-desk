@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,26 +36,36 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
@@ -110,16 +121,21 @@ internal fun UnifiedChatComposer(
     focusRequester: FocusRequester? = null,
     leadingActionSlot: (@Composable RowScope.() -> Unit)? = null,
     footerSlot: (@Composable () -> Unit)? = null,
+    showVoiceButton: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     val activeVoice = voiceController ?: rememberVoiceInputController(
         currentText = value,
         onEdit = onEdit,
     )
-    val cardShape = RoundedCornerShape(24.dp)
+    val cardShape = RoundedCornerShape(AgentFlowSpacing.s6u)
     val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.55f) else tokens.fg.copy(alpha = 0.14f)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
+    val actionFocused by interactionSource.collectIsFocusedAsState()
+    var isInputFocused by remember { mutableStateOf(false) }
+    val hasModelPicker = showModelPicker && onLoadModels != null && onSelectModel != null
+    val hasContextRow = leadingActionSlot != null || hasModelPicker
     val primaryAction = resolveComposerPrimaryAction(
         value = value,
         attachmentsCount = attachments.size,
@@ -149,8 +165,8 @@ internal fun UnifiedChatComposer(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(horizontal = 14.dp, vertical = AgentFlowSpacing.s2u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
         errorBanner?.invoke()
         VoiceStatusBanner(
@@ -161,33 +177,87 @@ internal fun UnifiedChatComposer(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .testTag("composer-container")
+                .semantics {
+                    stateDescription = if (isInputFocused) "focused" else "unfocused"
+                }
                 .shadow(
-                    elevation = 8.dp,
+                    elevation = AgentFlowSpacing.s2u,
                     shape = cardShape,
                     ambientColor = shadowColor,
                     spotColor = shadowColor,
                 )
                 .clip(cardShape)
                 .background(tokens.s2, cardShape)
-                .innerTopHighlight(
-                    highlightColor = tokens.hl2,
-                    shape = cardShape,
-                    borderColor = tokens.line2,
-                )
-                .padding(start = 14.dp, end = 10.dp, top = 12.dp, bottom = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+                .then(
+                    if (isInputFocused) {
+                        Modifier.border(
+                            width = 1.5.dp,
+                            color = tokens.merged,
+                            shape = cardShape,
+                        )
+                    } else {
+                        Modifier.innerTopHighlight(
+                            highlightColor = tokens.hl2,
+                            shape = cardShape,
+                            borderColor = tokens.line2,
+                        )
+                    },
+                ),
         ) {
+            if (hasContextRow) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp)
+                        .testTag("composer-context-row")
+                        .padding(start = 17.dp, end = AgentFlowSpacing.s3u, top = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f, fill = true)
+                            .padding(end = AgentFlowSpacing.s2u),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        leadingActionSlot?.invoke(this)
+                        if (showModelPicker && onLoadModels != null && onSelectModel != null) {
+                            ChatModelPicker(
+                                threadId = modelTargetId,
+                                selected = selectedModel,
+                                currentModel = currentModel,
+                                enabled = modelEnabled,
+                                onLoad = onLoadModels,
+                                onSelect = onSelectModel,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                        }
+                    }
+                    if (showVoiceButton) {
+                        VoiceMicButton(
+                            isListening = activeVoice.state.isListening,
+                            enabled = !isSending,
+                            onClick = activeVoice::toggleListening,
+                        )
+                    }
+                }
+            }
+
             VoiceListeningStrip(
                 visible = activeVoice.state.isListening,
                 onStop = activeVoice::stopListening,
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
             )
+
             if (attachments.isNotEmpty()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState())
-                        .padding(vertical = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     attachments.forEach { attachment ->
@@ -198,78 +268,89 @@ internal fun UnifiedChatComposer(
                     }
                 }
             }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 24.dp)
-                    .padding(end = 4.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                if (value.isEmpty()) {
-                    Text(
-                        text = placeholder,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg4,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                BasicTextField(
-                    value = value,
-                    onValueChange = { updated ->
-                        activeVoice.cancelForManualEdit()
-                        onEdit(updated)
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = tokens.fg),
-                    cursorBrush = SolidColor(tokens.fg),
-                    maxLines = 5,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { if (canSend) handleSend() }),
-                )
-            }
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 62.dp)
+                    .testTag("composer-ask-row")
+                    .padding(AgentFlowSpacing.s2u),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.Bottom,
             ) {
-                Row(
-                    modifier = Modifier.weight(1f, fill = true).padding(end = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                if (onOpenPlus != null) {
+                    PlusActionButton(onClick = onOpenPlus)
+                }
+
+                val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+                val minInputHeight = if (fontScale == 1f) AgentFlowSpacing.s6u else (24f * fontScale).dp
+                val maxInputHeight = (96f * fontScale).dp
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp)
+                        .testTag("composer-input-viewport"),
+                    contentAlignment = Alignment.CenterStart,
                 ) {
-                    if (onOpenPlus != null) {
-                        PlusActionButton(onClick = onOpenPlus)
-                    }
-                    leadingActionSlot?.invoke(this)
-                    if (showModelPicker && onLoadModels != null && onSelectModel != null) {
-                        ChatModelPicker(
-                            threadId = modelTargetId,
-                            selected = selectedModel,
-                            currentModel = currentModel,
-                            enabled = modelEnabled,
-                            onLoad = onLoadModels,
-                            onSelect = onSelectModel,
-                            modifier = Modifier.weight(1f, fill = false),
+                    if (value.isEmpty()) {
+                        Text(
+                            text = placeholder,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontSize = 16.sp,
+                                lineHeight = 24.sp,
+                                lineHeightStyle = LineHeightStyle(
+                                    alignment = LineHeightStyle.Alignment.Center,
+                                    trim = LineHeightStyle.Trim.None,
+                                ),
+                            ),
+                            color = tokens.fg3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    BasicTextField(
+                        value = value,
+                        onValueChange = { updated ->
+                            activeVoice.cancelForManualEdit()
+                            onEdit(updated)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = minInputHeight, max = maxInputHeight)
+                            .testTag("composer-input")
+                            .onFocusChanged { isInputFocused = it.isFocused }
+                            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 16.sp,
+                            lineHeight = 24.sp,
+                            lineHeightStyle = LineHeightStyle(
+                                alignment = LineHeightStyle.Alignment.Center,
+                                trim = LineHeightStyle.Trim.None,
+                            ),
+                            color = tokens.fg,
+                        ),
+                        cursorBrush = SolidColor(tokens.merged),
+                        maxLines = 4,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(onSend = { if (canSend) handleSend() }),
+                    )
                 }
 
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    verticalAlignment = Alignment.Bottom,
                 ) {
-                    VoiceMicButton(
-                        isListening = activeVoice.state.isListening,
-                        enabled = !isSending,
-                        onClick = activeVoice::toggleListening,
-                    )
+                    if (!hasContextRow && showVoiceButton) {
+                        VoiceMicButton(
+                            isListening = activeVoice.state.isListening,
+                            enabled = !isSending,
+                            onClick = activeVoice::toggleListening,
+                        )
+                    }
                     val actionBg = when (primaryAction) {
                         ComposerPrimaryActionMode.STOP -> if (tokens.isDark) tokens.s3 else tokens.action
-                        ComposerPrimaryActionMode.SEND_ENABLED -> tokens.action
+                        ComposerPrimaryActionMode.SEND_ENABLED -> tokens.merged
                         ComposerPrimaryActionMode.SENDING,
                         ComposerPrimaryActionMode.STOPPING,
                         ComposerPrimaryActionMode.SEND_DISABLED,
@@ -277,28 +358,38 @@ internal fun UnifiedChatComposer(
                     }
                     val actionFg = when (primaryAction) {
                         ComposerPrimaryActionMode.STOP -> if (tokens.isDark) tokens.fg else tokens.actionInk
-                        ComposerPrimaryActionMode.SEND_ENABLED -> tokens.actionInk
+                        ComposerPrimaryActionMode.SEND_ENABLED -> if (tokens.isDark) tokens.bg else tokens.s1
                         ComposerPrimaryActionMode.SENDING,
                         ComposerPrimaryActionMode.STOPPING,
                         ComposerPrimaryActionMode.SEND_DISABLED,
                         -> tokens.fg4
                     }
-                    val actionBorderColor = when (primaryAction) {
-                        ComposerPrimaryActionMode.STOP -> if (tokens.isDark) tokens.line2 else null
-                        ComposerPrimaryActionMode.SEND_ENABLED -> null
-                        ComposerPrimaryActionMode.SENDING,
-                        ComposerPrimaryActionMode.STOPPING,
-                        ComposerPrimaryActionMode.SEND_DISABLED,
-                        -> tokens.line
+                    val actionBorderColor = when {
+                        actionFocused -> tokens.merged
+                        primaryAction == ComposerPrimaryActionMode.STOP && tokens.isDark -> tokens.line2
+                        else -> null
                     }
                     Box(
                         modifier = Modifier
                             .size(44.dp)
+                            .testTag("composer-primary-action")
                             .graphicsLayer {
                                 scaleX = actionScale
                                 scaleY = actionScale
                             }
                             .clip(CircleShape)
+                            .background(actionBg, CircleShape)
+                            .then(
+                                if (actionBorderColor != null) {
+                                    Modifier.border(
+                                        width = if (actionFocused) 2.dp else AgentFlowBorder.hairline,
+                                        color = actionBorderColor,
+                                        shape = CircleShape,
+                                    )
+                                } else {
+                                    Modifier
+                                },
+                            )
                             .then(
                                 when (primaryAction) {
                                     ComposerPrimaryActionMode.STOP -> Modifier.clickable(
@@ -325,48 +416,33 @@ internal fun UnifiedChatComposer(
                             ),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .background(actionBg, CircleShape)
-                                .then(
-                                    if (actionBorderColor != null) {
-                                        Modifier.border(1.dp, actionBorderColor, CircleShape)
-                                    } else {
-                                        Modifier
-                                    },
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            when (primaryAction) {
-                                ComposerPrimaryActionMode.SENDING,
-                                ComposerPrimaryActionMode.STOPPING,
-                                -> {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp,
-                                        color = actionFg,
-                                    )
-                                }
-                                ComposerPrimaryActionMode.STOP -> {
-                                    Icon(
-                                        imageVector = DsIcons.Stop,
-                                        contentDescription = "멈추기",
-                                        tint = actionFg,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                                ComposerPrimaryActionMode.SEND_ENABLED,
-                                ComposerPrimaryActionMode.SEND_DISABLED,
-                                -> {
-                                    Icon(
-                                        imageVector = Icons.Rounded.ArrowUpward,
-                                        contentDescription = "보내기",
-                                        tint = actionFg,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
+                        when (primaryAction) {
+                            ComposerPrimaryActionMode.SENDING,
+                            ComposerPrimaryActionMode.STOPPING,
+                            -> {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(AgentFlowSpacing.s4u),
+                                    strokeWidth = 2.dp,
+                                    color = actionFg,
+                                )
+                            }
+                            ComposerPrimaryActionMode.STOP -> {
+                                Icon(
+                                    imageVector = DsIcons.Stop,
+                                    contentDescription = "멈추기",
+                                    tint = actionFg,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            ComposerPrimaryActionMode.SEND_ENABLED,
+                            ComposerPrimaryActionMode.SEND_DISABLED,
+                            -> {
+                                Icon(
+                                    imageVector = Icons.Rounded.ArrowUpward,
+                                    contentDescription = "보내기",
+                                    tint = actionFg,
+                                    modifier = Modifier.size(AgentFlowSpacing.s5u),
+                                )
                             }
                         }
                     }
@@ -380,28 +456,35 @@ internal fun UnifiedChatComposer(
 @Composable
 private fun PlusActionButton(onClick: () -> Unit) {
     val tokens = AgentFlowTokens.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
     Box(
         modifier = Modifier
             .size(44.dp)
+            .testTag("composer-plus-button")
             .clip(CircleShape)
-            .clickable(role = Role.Button, onClickLabel = "빠른 동작", onClick = onClick),
+            .then(
+                if (focused) {
+                    Modifier.border(2.dp, tokens.merged, CircleShape)
+                } else {
+                    Modifier
+                },
+            )
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClickLabel = "빠른 동작",
+                onClick = onClick,
+            ),
         contentAlignment = Alignment.Center,
     ) {
-        Box(
-            modifier = Modifier
-                .size(34.dp)
-                .clip(CircleShape)
-                .background(tokens.s3, CircleShape)
-                .border(1.dp, tokens.line, CircleShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = DsIcons.Plus,
-                contentDescription = "빠른 동작",
-                tint = tokens.fg2,
-                modifier = Modifier.size(18.dp),
-            )
-        }
+        Icon(
+            imageVector = DsIcons.Plus,
+            contentDescription = "빠른 동작",
+            tint = tokens.fg2,
+            modifier = Modifier.size(22.dp),
+        )
     }
 }
 
@@ -416,7 +499,7 @@ private fun ComposerAttachmentChip(
         modifier = Modifier
             .clip(shape)
             .background(tokens.s3, shape)
-            .border(1.dp, tokens.line, shape)
+            .border(AgentFlowBorder.hairline, tokens.line, shape)
             .padding(
                 start = 10.dp,
                 end = if (onRemove != null) 0.dp else 10.dp,
@@ -441,18 +524,33 @@ private fun ComposerAttachmentChip(
             modifier = Modifier.widthIn(max = 160.dp),
         )
         if (onRemove != null) {
+            val removeInteraction = remember { MutableInteractionSource() }
+            val removeFocused by removeInteraction.collectIsFocusedAsState()
             Box(
                 modifier = Modifier
                     .size(44.dp)
                     .clip(CircleShape)
-                    .clickable(role = Role.Button, onClickLabel = "첨부 삭제", onClick = onRemove),
+                    .then(
+                        if (removeFocused) {
+                            Modifier.border(2.dp, tokens.merged, CircleShape)
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .clickable(
+                        interactionSource = removeInteraction,
+                        indication = null,
+                        role = Role.Button,
+                        onClickLabel = "첨부 삭제",
+                        onClick = onRemove,
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = "첨부 삭제",
                     tint = tokens.fg3,
-                    modifier = Modifier.size(16.dp),
+                    modifier = Modifier.size(AgentFlowSpacing.s4u),
                 )
             }
         }

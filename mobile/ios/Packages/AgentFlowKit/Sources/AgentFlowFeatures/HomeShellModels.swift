@@ -231,6 +231,16 @@ public enum HomeComposerStateHelper {
         isConnected && !isSending && (!trimmedPrompt(text).isEmpty || !attachments.isEmpty)
     }
 
+    public static func allowsHomeAttachments(
+        selectedProjectId: String?,
+        composerText: String,
+        attachments: [ChatAttachmentDraft]
+    ) -> Bool {
+        let hasProject = selectedProjectId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let hasDirective = !hasProject && parseHomeProjectDirective(composerText) != nil
+        return (!hasProject && !hasDirective) || !attachments.isEmpty
+    }
+
     public static func footerStyle(
         selectedProjectName: String?,
         hasDirective: Bool,
