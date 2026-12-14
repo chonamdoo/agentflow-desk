@@ -621,6 +621,86 @@ export function NewSessionStarters({
                   );
                 })}
               </div>
+              {selectedIssue && (
+                <section
+                  data-testid="starter-issue-detail"
+                  data-issue-number={selectedIssue.number}
+                  aria-label={copy.issueDetailTitle}
+                  className="mt-[var(--s3u)] rounded-[var(--r-xl)] border border-[var(--line-2)] bg-[var(--s2)] p-[var(--s4u)] text-left shadow-[var(--lift-1)]"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-[var(--s2u)]">
+                    <div className="flex min-w-0 flex-1 flex-col gap-[var(--s1u)]">
+                      <div className="flex flex-wrap items-center gap-[var(--s2u)]">
+                        <span className="rounded-full border border-[var(--line)] bg-[var(--s1)] px-[var(--s2u)] py-[var(--s1u)] text-3xs text-[var(--fg3)]">
+                          {copy.actionKindReadOnly}
+                        </span>
+                        <span className="font-mono text-xs font-medium text-[var(--ember)]">
+                          #{selectedIssue.number}
+                        </span>
+                        <span className="text-3xs text-[var(--fg3)]">
+                          {copy.issueReasonLabels[selectedIssue.reasonKind]}
+                        </span>
+                      </div>
+                      <h4 className="break-words text-sm font-medium text-[var(--fg)]">
+                        {selectedIssue.title}
+                      </h4>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      data-testid="starter-issue-detail-close"
+                      className="h-11 min-h-11 shrink-0"
+                      onClick={() => handleCloseIssueDetail(selectedIssue.number)}
+                    >
+                      {copy.issueDetailClose}
+                    </Button>
+                  </div>
+                  <div className="mt-[var(--s3u)] flex flex-wrap gap-x-[var(--s4u)] gap-y-[var(--s1u)] text-xs text-[var(--fg3)]">
+                    <span>
+                      {copy.issueDetailRepoLabel}:{" "}
+                      <span className="font-mono">{selectedIssue.repo}</span>
+                    </span>
+                    <span>
+                      {copy.issueDetailLastCheckedLabel}:{" "}
+                      {ago(starterIssuesData?.syncedAt ?? selectedIssue.lastActivityAt)}
+                    </span>
+                    {selectedIssue.latestSessionTitle && (
+                      <span className="truncate">{selectedIssue.latestSessionTitle}</span>
+                    )}
+                  </div>
+                  <div className="mt-[var(--s4u)] flex flex-wrap items-center gap-[var(--s2u)] border-t border-[var(--line)] pt-[var(--s3u)]">
+                    {selectedIssue.latestSessionId ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        data-testid="starter-issue-open-session"
+                        className="h-11 min-h-11"
+                        onClick={() =>
+                          handleOpenLinkedSession(selectedIssue.latestSessionId as string)
+                        }
+                      >
+                        <ArrowUpRight className="size-3.5" />
+                        {copy.issueDetailOpenSession}
+                      </Button>
+                    ) : (
+                      <span className="text-xs text-[var(--fg3)]">{copy.issueDetailNoSession}</span>
+                    )}
+                    <Button
+                      type="button"
+                      variant="default"
+                      size="sm"
+                      data-testid="starter-issue-draft-from-detail"
+                      disabled={!canFillDraft}
+                      className="h-11 min-h-11"
+                      onClick={() => requestIssueQuestionDraft(selectedIssue)}
+                    >
+                      {copy.issueActionDraft}
+                    </Button>
+                  </div>
+                </section>
+              )}
             </div>
           )}
 
@@ -723,84 +803,6 @@ export function NewSessionStarters({
             )}
           </div>
         </div>
-      )}
-
-      {selectedIssue && (
-        <section
-          data-testid="starter-issue-detail"
-          data-issue-number={selectedIssue.number}
-          aria-label={copy.issueDetailTitle}
-          className="mt-[var(--s3u)] rounded-[var(--r-xl)] border border-[var(--line-2)] bg-[var(--s2)] p-[var(--s4u)] text-left shadow-[var(--lift-1)]"
-        >
-          <div className="flex flex-wrap items-start justify-between gap-[var(--s2u)]">
-            <div className="flex min-w-0 flex-1 flex-col gap-[var(--s1u)]">
-              <div className="flex flex-wrap items-center gap-[var(--s2u)]">
-                <span className="rounded-full border border-[var(--line)] bg-[var(--s1)] px-[var(--s2u)] py-[var(--s1u)] text-3xs text-[var(--fg3)]">
-                  {copy.actionKindReadOnly}
-                </span>
-                <span className="font-mono text-xs font-medium text-[var(--ember)]">
-                  #{selectedIssue.number}
-                </span>
-                <span className="text-3xs text-[var(--fg3)]">
-                  {copy.issueReasonLabels[selectedIssue.reasonKind]}
-                </span>
-              </div>
-              <h4 className="break-words text-sm font-medium text-[var(--fg)]">
-                {selectedIssue.title}
-              </h4>
-            </div>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              data-testid="starter-issue-detail-close"
-              className="h-11 min-h-11 shrink-0"
-              onClick={() => handleCloseIssueDetail(selectedIssue.number)}
-            >
-              {copy.issueDetailClose}
-            </Button>
-          </div>
-          <div className="mt-[var(--s3u)] flex flex-wrap gap-x-[var(--s4u)] gap-y-[var(--s1u)] text-xs text-[var(--fg3)]">
-            <span>
-              {copy.issueDetailRepoLabel}: <span className="font-mono">{selectedIssue.repo}</span>
-            </span>
-            <span>
-              {copy.issueDetailLastCheckedLabel}:{" "}
-              {ago(starterIssuesData?.syncedAt ?? selectedIssue.lastActivityAt)}
-            </span>
-            {selectedIssue.latestSessionTitle && (
-              <span className="truncate">{selectedIssue.latestSessionTitle}</span>
-            )}
-          </div>
-          <div className="mt-[var(--s4u)] flex flex-wrap items-center gap-[var(--s2u)] border-t border-[var(--line)] pt-[var(--s3u)]">
-            {selectedIssue.latestSessionId ? (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                data-testid="starter-issue-open-session"
-                className="h-11 min-h-11"
-                onClick={() => handleOpenLinkedSession(selectedIssue.latestSessionId as string)}
-              >
-                <ArrowUpRight className="size-3.5" />
-                {copy.issueDetailOpenSession}
-              </Button>
-            ) : (
-              <span className="text-xs text-[var(--fg3)]">{copy.issueDetailNoSession}</span>
-            )}
-            <Button
-              type="button"
-              variant="default"
-              size="sm"
-              data-testid="starter-issue-draft-from-detail"
-              disabled={!canFillDraft}
-              className="h-11 min-h-11"
-              onClick={() => requestIssueQuestionDraft(selectedIssue)}
-            >
-              {copy.issueActionDraft}
-            </Button>
-          </div>
-        </section>
       )}
 
       {guideOpen && (
