@@ -32,7 +32,13 @@ import {
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
 import { useProject, useSnapshotData } from "@/lib/queries";
-import { getDraft, useComposerStore } from "@/stores/composer";
+import {
+  draftActionAllowed,
+  getDraft,
+  restoreFailedDraft,
+  useComposerStore,
+} from "@/stores/composer";
+import { getComposerDraftAuthEpoch, useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import {
   formatHomeProjectRequestError,
   type HomeProjectRequestController,
@@ -92,12 +98,13 @@ export function StartComposer({
     return (roleProvider !== "auto" ? roleProvider : null) ?? s.runner.providers[0]?.id ?? null;
   }, null);
   const { lang, t } = useI18n();
-  const fallbackHomeController = useHomeProjectRequestController();
+  const epoch = useComposerDraftAuthEpoch();
+  const fallbackHomeController = useHomeProjectRequestController(roleDraftKey(role, projectId));
   const activeHomeController =
     role === "orchestrator" ? (homeController ?? fallbackHomeController) : null;
   const key = roleDraftKey(role, projectId);
   const draft = useComposerStore((s) => getDraft(s, key));
-  const { setText, addAttachments, clear } = useComposerStore.getState();
+  const { setText, clear } = useComposerStore.getState();
   const ref = useRef<HTMLTextAreaElement>(null);
   const sendTokenRef = useRef(0);
   const sendInFlightRef = useRef(0);
@@ -112,29 +119,18 @@ export function StartComposer({
   );
   const activeItem = suggestions.items[suggestions.active];
   const [startedAt, setStartedAt] = useState<number | null>(null);
-  const restoreFailedDraft = (
-    targetDraftKey: string,
-    fallbackText: string,
-    snapshot: ReturnType<typeof getDraft> | undefined,
-  ) => {
-    const live = getDraft(useComposerStore.getState(), targetDraftKey);
-    if (!live.text) {
-      setText(targetDraftKey, snapshot?.text ?? fallbackText);
-    }
-    if (live.attachments.length === 0 && snapshot?.attachments.length) {
-      addAttachments(targetDraftKey, snapshot.attachments);
-    }
-  };
+  type PendingSend = { input: UserInputInit; token: number; draftKey: string; epoch: number };
   const send = useMutation({
     networkMode: "always",
     retry: false,
-    mutationFn: ({ input }: { input: UserInputInit; token: number; draftKey: string }) => {
-      if (isClientDisconnected()) {
+    mutationFn: ({ input, epoch }: PendingSend) => {
+      if (!draftActionAllowed(epoch) || isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
       return client.orchestration.send(role, projectId, input);
     },
-    onMutate: ({ draftKey: targetDraftKey }) => {
+    onMutate: ({ draftKey: targetDraftKey, epoch }) => {
+      if (!draftActionAllowed(epoch)) return;
       const snapshot = getDraft(useComposerStore.getState(), targetDraftKey);
       setStartedAt(Date.now());
       clear(targetDraftKey);
@@ -146,23 +142,25 @@ export function StartComposer({
       }
       setStartedAt(null);
     },
-    onError: (e, { input, draftKey: targetDraftKey }, context) => {
-      restoreFailedDraft(context?.draftKey ?? targetDraftKey, input.text, context?.snapshot);
+    onError: (e, { epoch }, context) => {
+      if (!context || epoch !== getComposerDraftAuthEpoch()) return;
+      restoreFailedDraft(context.draftKey, context.snapshot);
       toast.error(t("role.sendError"), { description: e.message });
     },
   });
   const sendHomeProject = useMutation({
     networkMode: "always",
     retry: false,
-    mutationFn: ({ input }: { input: UserInputInit; token: number; draftKey: string }) => {
-      if (isClientDisconnected()) {
+    mutationFn: ({ input, epoch }: PendingSend) => {
+      if (!draftActionAllowed(epoch) || isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
       return activeHomeController
         ? activeHomeController.sendTargeted(input)
         : Promise.resolve(null);
     },
-    onMutate: ({ draftKey: targetDraftKey }) => {
+    onMutate: ({ draftKey: targetDraftKey, epoch }) => {
+      if (!draftActionAllowed(epoch)) return;
       const snapshot = getDraft(useComposerStore.getState(), targetDraftKey);
       clear(targetDraftKey);
       return { snapshot, draftKey: targetDraftKey };
@@ -172,8 +170,9 @@ export function StartComposer({
         sendInFlightRef.current = 0;
       }
     },
-    onError: (e, { input, draftKey: targetDraftKey }, context) => {
-      restoreFailedDraft(context?.draftKey ?? targetDraftKey, input.text, context?.snapshot);
+    onError: (e, { epoch }, context) => {
+      if (!context || epoch !== getComposerDraftAuthEpoch()) return;
+      restoreFailedDraft(context.draftKey, context.snapshot);
       toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
     },
   });
@@ -182,6 +181,7 @@ export function StartComposer({
   const canSend = canSendDraft(draft);
   const submit = () => {
     if (!canSend || isBusy || sendInFlightRef.current !== 0) return;
+    if (!draftActionAllowed(epoch) || project?.killSwitch) return;
     if (parseSideChatDraft(draft.text)) {
       toast.error(sideChatDisabledReason);
       return;
@@ -204,10 +204,10 @@ export function StartComposer({
     const token = ++sendTokenRef.current;
     sendInFlightRef.current = token;
     if (decision?.kind === "send") {
-      sendHomeProject.mutate({ input, token, draftKey: targetDraftKey });
+      sendHomeProject.mutate({ input, token, draftKey: targetDraftKey, epoch });
       return;
     }
-    send.mutate({ input, token, draftKey: targetDraftKey });
+    send.mutate({ input, token, draftKey: targetDraftKey, epoch });
   };
   const pick = (insert: string) => {
     if (!suggestions.trigger) return;
@@ -386,7 +386,9 @@ export function RoleChat({
   const session = useRoleSession(role, projectId);
   const project = useProject(projectId);
   const { t } = useI18n();
-  const homeController = useHomeProjectRequestController();
+  const homeController = useHomeProjectRequestController(
+    session?.id ?? roleDraftKey(role, projectId),
+  );
   const isHome = role === "orchestrator";
   if (session) {
     return (

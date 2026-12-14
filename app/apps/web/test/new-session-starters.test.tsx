@@ -395,13 +395,20 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     });
     fireEvent.click(replaceBtn);
 
-    expect(box.value).toBe("보존할 초안");
+    expect(box.value).toBe("");
     expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
     expect(startSession).not.toHaveBeenCalled();
 
     act(() => {
-      useConnectionStore.setState({ auth: "ok", hostMode: "boot-hold" });
+      useConnectionStore.setState({ auth: "ok" });
     });
+    expect(box.value).toBe("");
+    fireEvent.change(box, { target: { value: "보존할 초안" } });
+    act(() => {
+      useConnectionStore.setState({ hostMode: "boot-hold" });
+    });
+    expect(box.value).toBe("보존할 초안");
+    expect(startSession).not.toHaveBeenCalled();
     const note = await screen.findByTestId("starter-blocked-note");
     expect(note.getAttribute("data-block-kind")).toBe("stopped_or_paused");
     expect((screen.getByTestId("starter-card-run_project") as HTMLButtonElement).disabled).toBe(

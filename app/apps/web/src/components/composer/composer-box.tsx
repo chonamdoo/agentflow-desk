@@ -19,6 +19,8 @@ import { useComposerBounds } from "@/lib/toast-placement";
 import { cn } from "@/lib/utils";
 import type { SpeechToText } from "@/lib/voice/engines";
 import { type Draft, getDraft, useComposerStore } from "@/stores/composer";
+import { getComposerDraftAuthEpoch, useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import {
   AttachmentStrip,
   filesToAttachments,
@@ -91,14 +93,19 @@ export function ComposerBox({
   children: ReactNode;
   dictationEngine?: SpeechToText;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const draft = useComposerStore((s) => getDraft(s, draftKey));
   const focusToken = useComposerStore((s) => s.focusToken);
+  const storageWarning = useComposerStore((s) => s.storageWarning);
+  const locked = useConnectionStore(draftsLocked);
+  const epoch = useComposerDraftAuthEpoch();
   const { setText, addAttachments, removeAttachment } = useComposerStore.getState();
   const dictationLanguage = useSnapshotData((s) => s.settings.voice.dictation.language, null);
   const dictation = useDictation({
     baseText: draft.text,
-    onText: (t) => setText(draftKey, t),
+    onText: (t) => {
+      if (getComposerDraftAuthEpoch() === epoch) setText(draftKey, t);
+    },
     language: dictationLanguage,
     engine: dictationEngine,
   });
@@ -119,10 +126,13 @@ export function ComposerBox({
   }, [focusToken, ref]);
 
   const attach = async (files: File[]) => {
-    if (files.length === 0) return;
+    const connection = useConnectionStore.getState();
+    if (files.length === 0 || draftsLocked(connection)) return;
+    const { draftScope } = connection;
     const current = getDraft(useComposerStore.getState(), draftKey).attachments;
     const { attachments, tooLarge, issues } = await filesToAttachments(files, current);
-    if (attachments.length > 0) addAttachments(draftKey, attachments);
+    if (epoch !== getComposerDraftAuthEpoch()) return;
+    if (attachments.length > 0) addAttachments(draftKey, attachments, draftScope);
     if (tooLarge.length > 0) {
       toast.error(t("composer.tooLargeTitle", { maxMb: MAX_ATTACHMENT_MB }), {
         description: tooLarge.join(", "),
@@ -151,6 +161,7 @@ export function ComposerBox({
         {pinnedBanner}
         <fieldset
           ref={box}
+          disabled={locked}
           aria-label={t("composer.boxAria")}
           onDragOver={(e) => {
             e.preventDefault();
@@ -169,6 +180,22 @@ export function ComposerBox({
             items={draft.attachments}
             onRemove={(id) => removeAttachment(draftKey, id)}
           />
+          {storageWarning && (draft.text || draft.attachments.length > 0) && (
+            <div
+              role="status"
+              data-testid="composer-draft-storage-warning"
+              data-warning-kind={storageWarning}
+              className="mx-3 mt-2 rounded-lg border border-status-waiting/35 bg-status-waiting/10 px-3 py-1.5 text-2xs text-status-waiting"
+            >
+              {storageWarning === "cap_exceeded"
+                ? lang === "ko"
+                  ? "저장 한도를 넘은 첨부 파일은 새로고침하면 사라집니다. 새로고침 전에 전송해 주세요."
+                  : "Attachments over the storage limit won't survive a reload. Send before reloading."
+                : lang === "ko"
+                  ? "임시 저장 공간을 사용할 수 없어 최근 변경사항은 새로고침하면 사라집니다."
+                  : "Temporary storage is unavailable. Your latest changes won't survive a reload."}
+            </div>
+          )}
           <textarea
             ref={ref}
             value={draft.text}

@@ -36,6 +36,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const { lang, t } = useI18n();
   const draftKey = newSessionDraftKey(projectId);
   const auth = useConnectionStore((s) => s.auth);
+  const checkingDrafts = useConnectionStore((s) => s.checkingDrafts);
   const hostMode = useConnectionStore((s) => s.hostMode);
   const defaultAutonomy = useSnapshotData<AutonomyLevel>(
     (s) => s.settings.autonomy.default,
@@ -153,6 +154,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   return (
     <div
       ref={mountRef}
+      inert={checkingDrafts}
       className="flex min-h-0 flex-1 flex-col"
       data-testid="new-session"
       onCompositionStart={() => setComposingProjectId(projectId)}

@@ -1,4 +1,6 @@
 import { AfStartRefusalDiagnostic } from "@codeden/contracts";
+import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { useConnectionStore } from "@/stores/connection";
 
 export interface ApiRequestErrorDetails {
   readonly exitCode?: number;
@@ -66,29 +68,36 @@ export interface Fetcher {
   raw(
     method: string,
     path: string,
-    init?: { body?: BodyInit; contentType?: string },
+    init?: { body?: BodyInit; contentType?: string; acceptConflict?: boolean },
   ): Promise<Response>;
 }
 
 /**
  * JSON fetch against `<origin>/api`. Auth rides on the HttpOnly cookie set by the launch URL
- * (§15); a 401 calls `onUnauthorized` so the app can show the "open from the terminal" screen.
+ * (§15). Lock on the 401 headers, before waiting for an optional error body.
  */
-export function createFetcher(origin: string, onUnauthorized: (code: string) => void): Fetcher {
+export function createFetcher(origin: string, onUnauthorized?: (code: string) => void): Fetcher {
   const base = `${origin}/api`;
   async function send(
     method: string,
     path: string,
     headers: Record<string, string>,
     body: BodyInit | undefined,
+    acceptConflict = false,
   ): Promise<Response> {
+    const epoch = getComposerDraftAuthEpoch();
     let res: Response;
     try {
       res = await fetch(`${base}${path}`, { method, credentials: "include", headers, body });
     } catch {
       throw new ApiRequestError(0, "network", "Can't reach the AgentFlow server");
     }
-    if (!res.ok) {
+    if (!res.ok && !(acceptConflict && res.status === 409)) {
+      let lockedEpoch: number | undefined;
+      if (res.status === 401 && epoch === getComposerDraftAuthEpoch()) {
+        useConnectionStore.getState().setAuth("unauthorized");
+        lockedEpoch = getComposerDraftAuthEpoch();
+      }
       const payload = (await res.json().catch(() => null)) as {
         error?: string | { code?: string; message?: string; deferReason?: string };
         feature?: string;
@@ -105,7 +114,7 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
           : null;
       const diagnostic = parsedDiagnostic?.success ? parsedDiagnostic.data : undefined;
       const currentSha256 =
-        payload && "currentSha256" in payload
+        payload && typeof payload === "object" && "currentSha256" in payload
           ? typeof payload.currentSha256 === "string" || payload.currentSha256 === null
             ? payload.currentSha256
             : undefined
@@ -160,7 +169,13 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
               afDetails.timedOut ?? false,
             )
           : (errMessage ?? `${method} ${path} failed (${res.status})`);
-      if (res.status === 401) onUnauthorized(errCode ?? "unauthorized");
+      if (
+        onUnauthorized &&
+        lockedEpoch === getComposerDraftAuthEpoch() &&
+        useConnectionStore.getState().auth === "unauthorized"
+      ) {
+        onUnauthorized(errCode ?? "unauthorized");
+      }
       throw new ApiRequestError(res.status, errCode ?? fallbackCode, finalMessage, afDetails);
     }
     return res;
@@ -188,7 +203,13 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
     get: (path, parse) => call("GET", path, undefined, parse),
     post: (path, body, parse) => call("POST", path, body ?? {}, parse),
     raw: (method, path, init) =>
-      send(method, path, init?.contentType ? { "content-type": init.contentType } : {}, init?.body),
+      send(
+        method,
+        path,
+        init?.contentType ? { "content-type": init.contentType } : {},
+        init?.body,
+        init?.acceptConflict,
+      ),
   };
 }
 

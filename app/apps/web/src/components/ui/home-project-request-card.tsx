@@ -85,7 +85,7 @@ export function HomeProjectTargetPicker({
   disabled?: boolean;
   onSelect: (projectId: string | null) => void;
 }) {
-  if (projects.length === 0) return null;
+  if (projects.length === 0 && !selectedProjectId) return null;
   const selected = selectedProjectId
     ? (projects.find((p) => p.id === selectedProjectId) ?? null)
     : null;
@@ -96,12 +96,17 @@ export function HomeProjectTargetPicker({
         <select
           aria-label="프로젝트 대상 선택"
           data-testid="home-project-target-select"
-          value={selected?.id ?? ""}
+          value={selectedProjectId ?? ""}
           disabled={disabled}
           onChange={(e) => onSelect(e.target.value || null)}
           className="max-w-44 cursor-pointer bg-transparent text-2xs font-medium text-[var(--fg,var(--foreground))] outline-none disabled:cursor-not-allowed disabled:opacity-60"
         >
           <option value="">홈 전체</option>
+          {selectedProjectId && !selected && (
+            <option value={selectedProjectId} disabled>
+              프로젝트 다시 선택
+            </option>
+          )}
           {projects.map((project) => (
             <option key={project.id} value={project.id}>
               {project.name} · PM 직접 요청
@@ -109,7 +114,7 @@ export function HomeProjectTargetPicker({
           ))}
         </select>
       </label>
-      {selected ? (
+      {selectedProjectId ? (
         <button
           type="button"
           aria-label="프로젝트 지정 해제"
