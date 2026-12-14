@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use serde_json::{Map, Value, json};
 
 use af_protocol::a2ui_express::{
-    A2UiCompileOptions, A2UiCompiledSurface, ExtractedA2UiBlock, compile_a2ui_express,
-    extract_a2ui_document_blocks, validate_stored_record,
+    A2UI_WIRE_VERSION, A2UiCompileOptions, A2UiCompiledSurface, A2UiReplayMode, ExtractedA2UiBlock,
+    compile_a2ui_express, extract_a2ui_document_blocks, validate_wire_messages,
 };
 use af_redact::strip_untrusted_control_and_bidi_chars;
 
@@ -314,6 +314,16 @@ fn redact_block_strings(value: &mut Value) {
     }
 }
 
+fn has_unredacted_secret_object_key(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(has_unredacted_secret_object_key),
+        Value::Object(map) => map.iter().any(|(key, val)| {
+            redact_clean_text(key).as_str() != key.as_str() || has_unredacted_secret_object_key(val)
+        }),
+        _ => false,
+    }
+}
+
 fn hoist_root_kind(block: &mut Value, kind: DecisionKind) {
     let Some(root) = block.as_object_mut() else {
         return;
@@ -448,15 +458,29 @@ struct DocumentA2UiBlock {
     block: ExtractedA2UiBlock,
 }
 
-fn compiled_a2ui_surface_value(compiled: &A2UiCompiledSurface) -> Option<Value> {
+fn compiled_a2ui_surface_value(compiled: &A2UiCompiledSurface, surface_id: &str) -> Option<Value> {
     let components = serde_json::to_value(&compiled.components).ok()?;
     Some(json!({
         "version": compiled.version,
-        "surfaceId": compiled.surface_id,
+        "surfaceId": surface_id,
         "catalogId": compiled.catalog_id,
         "root": compiled.root,
         "components": components,
         "dataModel": compiled.data_model,
+    }))
+}
+
+fn create_surface_wire_message(surface: &Value) -> Option<Value> {
+    let obj = surface.as_object()?;
+    Some(json!({
+        "version": A2UI_WIRE_VERSION,
+        "createSurface": {
+            "surfaceId": obj.get("surfaceId")?.clone(),
+            "catalogId": obj.get("catalogId")?.clone(),
+            "root": obj.get("root")?.clone(),
+            "components": obj.get("components")?.clone(),
+            "dataModel": obj.get("dataModel")?.clone(),
+        }
     }))
 }
 
@@ -467,13 +491,27 @@ fn compile_document_a2ui_surface(item: &DocumentA2UiBlock, surface_id: &str) -> 
             compile_a2ui_express(&item.block.source, &options).ok()?
         }
         DocumentA2UiBlockKind::DirectJson => {
+            if item.block.source.len() > options.input_limits.max_source_bytes {
+                return None;
+            }
             let raw = serde_json::from_str::<Value>(item.block.source.trim()).ok()?;
-            validate_stored_record(&raw, &options).ok()?.surface
+            let messages = match raw {
+                Value::Array(msgs) => msgs,
+                Value::Object(_) => vec![raw],
+                _ => return None,
+            };
+            validate_wire_messages(&messages, &options, A2UiReplayMode::Live)
+                .ok()?
+                .surface
         }
     };
-    let mut surface = compiled_a2ui_surface_value(&compiled)?;
+    let mut surface = compiled_a2ui_surface_value(&compiled, &options.surface_id)?;
+    if has_unredacted_secret_object_key(&surface) {
+        return None;
+    }
     redact_block_strings(&mut surface);
-    validate_stored_record(&surface, &options).ok()?;
+    let wire_message = create_surface_wire_message(&surface)?;
+    validate_wire_messages(&[wire_message], &options, A2UiReplayMode::Live).ok()?;
     Some(surface)
 }
 
@@ -575,12 +613,44 @@ pub fn build_session_genui_blocks(
 }
 
 pub fn has_target_fence_open(text: &str) -> bool {
-    text.contains("<a2ui>")
-        || text.contains("<a2ui-json>")
-        || text.lines().any(|line| {
-            parse_fence_open(line.trim_start())
-                .is_some_and(|(_, _, rest)| is_a2ui_lang(rest.trim()))
-        })
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut open_express = false;
+    let mut open_direct_json = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some((fc, flen)) = in_fence {
+            if is_fence_close(trimmed, fc, flen) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some((fc, flen, rest)) = parse_fence_open(trimmed) {
+            if is_a2ui_lang(rest.trim()) {
+                return true;
+            }
+            in_fence = Some((fc, flen));
+            continue;
+        }
+        if open_express && line.contains("</a2ui>") {
+            return true;
+        }
+        if open_direct_json && line.contains("</a2ui-json>") {
+            return true;
+        }
+        if let Some(pos) = line.find("<a2ui>") {
+            if line[pos + "<a2ui>".len()..].contains("</a2ui>") {
+                return true;
+            }
+            open_express = true;
+        }
+        if let Some(pos) = line.find("<a2ui-json>") {
+            if line[pos + "<a2ui-json>".len()..].contains("</a2ui-json>") {
+                return true;
+            }
+            open_direct_json = true;
+        }
+    }
+    false
 }
 
 pub async fn build_session_genui_blocks_in(
@@ -607,6 +677,7 @@ pub async fn build_session_genui_blocks_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use af_protocol::a2ui_express::validate_stored_record;
     use std::fs;
     use std::path::Path;
 
@@ -1121,8 +1192,6 @@ mod tests {
 
     #[test]
     fn express_valid_block_compiles_validates_and_preserves_wire_surface() {
-        use af_protocol::a2ui_express::{A2UI_WIRE_VERSION, A2UiReplayMode};
-
         let text = r#"다음 단계를 골라 주세요.
 <a2ui>
   $/heading = "할 일 정리"
@@ -1297,7 +1366,99 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0]["fenceIndex"], 0);
         assert_eq!(blocks[0]["a2ui"]["version"], "1.0");
+        assert_eq!(blocks[0]["a2ui"]["surfaceId"], "express-0");
+        assert_eq!(blocks[0]["block"]["surfaceId"], "express-0");
         assert_eq!(blocks[0]["a2ui"]["dataModel"]["summary"], "호환 요약");
+
+        let single_envelope = r#"<a2ui-json>
+{"version":"1.0","createSurface":{"surfaceId":"model-spoofed","catalogId":"agentflow.a2ui.v1","root":"root","components":[{"id":"root","component":"Card","child":"body"},{"id":"body","component":"Text","text":"단일 메시지"}],"dataModel":{}}}
+</a2ui-json>"#;
+        let single_blocks = build(single_envelope);
+        assert_eq!(single_blocks.len(), 1);
+        assert_eq!(single_blocks[0]["a2ui"]["surfaceId"], "express-0");
+        assert_eq!(single_blocks[0]["block"]["surfaceId"], "express-0");
+    }
+
+    #[test]
+    fn express_and_direct_json_secret_object_keys_are_rejected() {
+        let secret = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKl";
+        let data_path_doc =
+            format!("<a2ui>\n$/{secret} = \"ok\"\nroot = Card(Text(\"안전\"))\n</a2ui>");
+        let object_literal_doc = format!(
+            "<a2ui>\n$/meta = {{ \"{secret}\": \"ok\" }}\nroot = Card(Text(\"안전\"))\n</a2ui>"
+        );
+        let event_context_doc = format!(
+            "<a2ui>\nroot = Card(Button(Text(\"다음\"), action=Event(\"checklist.next\", {{ \"{secret}\": \"ok\" }})))\n</a2ui>"
+        );
+        let direct_json_doc = format!(
+            "<a2ui-json>\n[{{\"version\":\"1.0\",\"createSurface\":{{\"surfaceId\":\"s1\",\"catalogId\":\"agentflow.a2ui.v1\",\"root\":\"root\",\"components\":[{{\"id\":\"root\",\"component\":\"Card\",\"child\":\"body\"}},{{\"id\":\"body\",\"component\":\"Text\",\"text\":\"안전\"}}],\"dataModel\":{{\"{secret}\":\"ok\"}}}}}}]\n</a2ui-json>"
+        );
+        for doc in [
+            data_path_doc,
+            object_literal_doc,
+            event_context_doc,
+            direct_json_doc,
+        ] {
+            let blocks = build(&doc);
+            assert!(
+                blocks.is_empty(),
+                "secret object key must be rejected: {doc}"
+            );
+            let stored = serde_json::to_string(&blocks).expect("json");
+            assert!(!stored.contains(secret), "{stored}");
+        }
+    }
+
+    #[test]
+    fn direct_json_enforces_live_validation_max_source_bytes_and_rejects_flat_legacy() {
+        use af_protocol::a2ui_express::A2UI_MAX_SOURCE_BYTES;
+
+        let regex_password_bypass = r#"<a2ui-json>
+[{"version":"1.0","createSurface":{"surfaceId":"bypass-0","catalogId":"agentflow.a2ui.v1","root":"root","components":[{"id":"root","component":"Card","child":"field"},{"id":"field","component":"TextField","label":"메모","value":{"@path":"/note"},"type":{"@call":"if","args":{"condition":{"@call":"regex","args":{"value":{"@path":"/note"},"pattern":".*"}},"then":"password","else":"text"}}}],"dataModel":{"note":"abc"}}}]
+</a2ui-json>"#;
+        assert!(build(regex_password_bypass).is_empty());
+
+        let flat_legacy_choice_list = r#"<a2ui-json>
+{"kind":"choice_list","title":"근거 우회","content":{"options":[{"id":"a","title":"안 A"}]}}
+</a2ui-json>"#;
+        assert!(build(flat_legacy_choice_list).is_empty());
+
+        let legacy_stored_surface = r#"<a2ui-json>
+{"root":"root","catalogId":"agentflow.a2ui.v1","components":[{"id":"root","component":"Card","child":"body"},{"id":"body","component":"Text","text":"raw"}],"dataModel":{}}
+</a2ui-json>"#;
+        assert!(build(legacy_stored_surface).is_empty());
+
+        let oversized_direct_json = format!(
+            "<a2ui-json>\n{}[{{\"version\":\"1.0\",\"createSurface\":{{\"surfaceId\":\"s1\",\"catalogId\":\"agentflow.a2ui.v1\",\"root\":\"root\",\"components\":[{{\"id\":\"root\",\"component\":\"Card\",\"child\":\"body\"}},{{\"id\":\"body\",\"component\":\"Text\",\"text\":\"ok\"}}],\"dataModel\":{{}}}}}}]\n</a2ui-json>",
+            " ".repeat(A2UI_MAX_SOURCE_BYTES)
+        );
+        assert!(build(&oversized_direct_json).is_empty());
+    }
+
+    #[test]
+    fn target_fence_precheck_ignores_a2ui_tags_inside_fences_and_unclosed_tags() {
+        assert!(!has_target_fence_open(
+            "```rust\nlet x = \"<a2ui>root = Card(Text(\\\"no\\\"))</a2ui>\";\n```"
+        ));
+        assert!(!has_target_fence_open(
+            "```rust\nlet j = \"<a2ui-json>[]</a2ui-json>\";\n```"
+        ));
+        assert!(!has_target_fence_open(
+            "<a2ui>\nroot = Card(Text(\"unclosed\"))"
+        ));
+        assert!(!has_target_fence_open("<a2ui-json>\n[]"));
+        assert!(!has_target_fence_open("<a2ui>\n```rust\n</a2ui>\n```"));
+        assert!(!has_target_fence_open("</a2ui><a2ui>"));
+        assert!(has_target_fence_open(
+            "요약\n<a2ui>\nroot = Card(Text(\"ok\"))\n</a2ui>"
+        ));
+        assert!(has_target_fence_open(
+            "<a2ui>root = Card(Text(\"ok\"))</a2ui>"
+        ));
+        assert!(has_target_fence_open("<a2ui-json>\n[]\n</a2ui-json>"));
+        assert!(has_target_fence_open(
+            "```rust\nlet x = 1;\n```\n<a2ui>\nroot = Card(Text(\"ok\"))\n</a2ui>"
+        ));
     }
 
     #[test]
@@ -1340,8 +1501,7 @@ mod tests {
     fn express_blocks_never_spoof_approvals_trust_or_run_done_truth() {
         use af_protocol::a2ui_express::{
             A2UiActionAuthorizationRequest, A2UiActionDenyReason, A2UiActorSessionKind,
-            A2UiReplayMode, A2UiServerApprovalRecord, A2UiSurfaceIssuer,
-            authorize_privileged_action,
+            A2UiServerApprovalRecord, A2UiSurfaceIssuer, authorize_privileged_action,
         };
 
         for privileged in [
