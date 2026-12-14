@@ -1834,7 +1834,7 @@ async fn c13_bot_pages_persist_both_formats_hashes_fail_closed_and_stream_live_e
         Some(&json!({ "scope": "mobile:readonly", "allowLoopback": true })),
     )
     .await;
-    assert_eq!(st_pair, StatusCode::OK, "{pair_resp}");
+    assert_eq!(st_pair, StatusCode::OK, "mobile-pair must return 200 OK");
     let code = pair_resp["code"].as_str().expect("pair code");
     let (st_ex, ex_resp) = send_request(
         port2,
@@ -1844,7 +1844,7 @@ async fn c13_bot_pages_persist_both_formats_hashes_fail_closed_and_stream_live_e
         Some(&json!({ "code": code, "deviceName": "C13 Reader", "scope": "mobile:readonly" })),
     )
     .await;
-    assert_eq!(st_ex, StatusCode::OK, "{ex_resp}");
+    assert_eq!(st_ex, StatusCode::OK, "pair-exchange must return 200 OK");
     let ro_token = ex_resp["sessionToken"].as_str().expect("ro token");
 
     let (st_ro_get, _) = send_request(
