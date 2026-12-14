@@ -1,13 +1,18 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use af_desk_db::automations_schedule::AutomationScheduleSnapshot;
 use af_desk_db::write::{AutomationRunSpec, now_millis};
 use af_desk_db::write_sessions::{TurnEffortPatch, TurnOrigin};
-use af_desk_db::{AutomationRecord, AutomationRunRecord, DbError, DeskDb};
+use af_desk_db::{
+    AutomationRecord, AutomationRunRecord, DbError, DeskDb, read_automations_enabled,
+    read_settings_json,
+};
+use chrono::SecondsFormat;
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, watch};
 use url::Url;
@@ -21,6 +26,7 @@ use crate::session_runner::{SpawnTurnParams, cancel_active_turn};
 
 const AUTOMATION_SCHEDULER_TICK_SECS: u64 = 15;
 const RUN_WATCHER_TIMEOUT_SECS: u64 = 600;
+const LIST_UPCOMING_HORIZON_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 const MAX_IMPORT_ITEMS: usize = 200;
 const MAX_IMPORT_FILES: usize = 50;
 const MAX_IMPORT_FILE_CHARS: usize = 128 * 1024;
@@ -305,6 +311,77 @@ pub fn run_to_contract(r: &AutomationRunRecord) -> Value {
     v
 }
 
+pub(crate) fn target_project_id(target: &Value) -> Option<&str> {
+    target
+        .get("projectId")
+        .or_else(|| target.get("project_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn compute_next_run_iso(
+    auto: &AutomationRecord,
+    pid: &str,
+    project_tz: &HashMap<String, Option<String>>,
+    now_ms: i64,
+) -> Option<String> {
+    let is_cron = jstr(&auto.trigger, "type").is_some_and(|t| t.eq_ignore_ascii_case("cron"));
+    if !is_cron {
+        return None;
+    }
+    let expr = jstr(&auto.trigger, "expression").or_else(|| jstr(&auto.trigger, "cron"))?;
+    let parsed = ParsedCron::parse(expr).ok()?;
+    let tz_name =
+        jstr(&auto.trigger, "timezone").or_else(|| project_tz.get(pid).and_then(|t| t.as_deref()));
+    let offset = resolve_timezone_offset(tz_name, 0);
+    let start_ms = now_ms.saturating_add(1);
+    let end_ms = now_ms.saturating_add(LIST_UPCOMING_HORIZON_MS);
+    let ts = parsed
+        .expand_in_range(start_ms, end_ms, offset, 1)
+        .into_iter()
+        .next()?;
+    chrono::DateTime::from_timestamp_millis(ts)
+        .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+
+fn build_project_state_value(
+    auto: &AutomationRecord,
+    pid: &str,
+    snap: &AutomationScheduleSnapshot,
+    project_tz: &HashMap<String, Option<String>>,
+    automations_enabled: bool,
+    now_ms: i64,
+) -> Value {
+    let project_enabled = snap.project_enabled.get(pid).copied().unwrap_or(true);
+    let proj_row = snap.schedules.get(&(auto.id.clone(), pid.to_string()));
+    let global_row = snap
+        .schedules
+        .get(&(auto.id.clone(), "_global".to_string()));
+    let enabled_override = proj_row.and_then(|r| r.enabled_override);
+    let effective_auto_enabled = enabled_override
+        .or_else(|| global_row.and_then(|r| r.enabled_override))
+        .unwrap_or(auto.enabled);
+    let paused = proj_row.is_some_and(|r| r.paused) || global_row.is_some_and(|r| r.paused);
+    let enabled = project_enabled && effective_auto_enabled && !paused;
+    let has_skip = proj_row.is_some_and(|r| r.skip_at.is_some())
+        || global_row.is_some_and(|r| r.skip_at.is_some());
+    let next_run_at = if automations_enabled && enabled {
+        compute_next_run_iso(auto, pid, project_tz, now_ms)
+    } else {
+        None
+    };
+    let skip_next_at = if has_skip { next_run_at.clone() } else { None };
+    json!({
+        "projectId": pid,
+        "enabled": enabled,
+        "enabledOverride": enabled_override,
+        "paused": paused,
+        "nextRunAt": next_run_at,
+        "skipNextAt": skip_next_at,
+    })
+}
+
 pub(crate) fn automation_to_contract(auto: &AutomationRecord) -> Value {
     let source = match auto.source.as_str() {
         "builtin" | "global_file" | "project_file" | "database" => auto.source.as_str(),
@@ -314,7 +391,7 @@ pub(crate) fn automation_to_contract(auto: &AutomationRecord) -> Value {
         .created_by
         .as_deref()
         .or_else(|| (auto.source == "imported").then_some("import"));
-    let target = match jstr(&auto.target, "projectId") {
+    let target = match target_project_id(&auto.target) {
         Some(pid) => json!({ "type": "project", "projectId": pid }),
         None => json!({ "type": "all_projects" }),
     };
@@ -336,40 +413,153 @@ pub(crate) fn automation_to_contract(auto: &AutomationRecord) -> Value {
     auto_json
 }
 
+fn automation_to_list_item_with_context(
+    auto: &AutomationRecord,
+    last_run: Option<&AutomationRunRecord>,
+    scope_project_id: Option<&str>,
+    snap: &AutomationScheduleSnapshot,
+    active_project_ids: &[String],
+    project_tz: &HashMap<String, Option<String>>,
+    automations_enabled: bool,
+    now_ms: i64,
+) -> Value {
+    let source = match auto.source.as_str() {
+        "builtin" | "global_file" | "project_file" | "database" => auto.source.as_str(),
+        _ => "database",
+    };
+    let target_pid = target_project_id(&auto.target);
+    let state_pids: Vec<&str> = if let Some(pid) = target_pid {
+        vec![pid]
+    } else if let Some(pid) = scope_project_id {
+        vec![pid]
+    } else {
+        active_project_ids.iter().map(String::as_str).collect()
+    };
+    let states: Vec<Value> = state_pids
+        .into_iter()
+        .map(|pid| {
+            build_project_state_value(auto, pid, snap, project_tz, automations_enabled, now_ms)
+        })
+        .collect();
+    json!({
+        "automation": automation_to_contract(auto),
+        "states": states,
+        "lastRun": last_run.map(run_to_contract),
+        "path": Value::Null,
+        "readOnly": source != "database",
+    })
+}
+
 pub fn automation_to_list_item(
     db: &DeskDb,
     auto: &AutomationRecord,
     last_run: Option<&AutomationRunRecord>,
-) -> Value {
-    let states: Vec<Value> = jstr(&auto.target, "projectId")
-        .map(|pid| {
-            let paused = db.is_automation_paused(&auto.id, Some(pid)).unwrap_or(false);
-            json!({ "projectId": pid, "enabled": auto.enabled && !paused, "enabledOverride": Value::Null, "paused": paused, "nextRunAt": Value::Null, "skipNextAt": Value::Null })
-        })
-        .into_iter()
-        .collect();
-    json!({ "automation": automation_to_contract(auto), "states": states, "lastRun": last_run.map(run_to_contract), "path": Value::Null, "readOnly": false })
+) -> Result<Value, DbError> {
+    let snap = db.load_automation_schedule_snapshot()?;
+    let all_projects = db.list_projects(true)?;
+    let mut active_project_ids = Vec::new();
+    let mut project_tz: HashMap<String, Option<String>> = HashMap::new();
+    for proj in all_projects {
+        if proj.archived_at.is_none() {
+            project_tz.insert(proj.id.clone(), proj.timezone);
+            active_project_ids.push(proj.id);
+        }
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    Ok(automation_to_list_item_with_context(
+        auto,
+        last_run,
+        None,
+        &snap,
+        &active_project_ids,
+        &project_tz,
+        true,
+        now_ms,
+    ))
 }
 
-pub fn build_automation_list_response(db: &DeskDb) -> Result<(usize, Vec<Value>), DbError> {
-    let list = db.list_automations()?;
+pub(crate) fn automation_matches_project(auto: &AutomationRecord, project_id: &str) -> bool {
+    if let Some(target_pid) = target_project_id(&auto.target) {
+        return target_pid == project_id;
+    }
+    if auto
+        .target
+        .get("botId")
+        .or_else(|| auto.target.get("bot_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return false;
+    }
+    auto.target
+        .as_object()
+        .is_some_and(|o| o.is_empty() || jstr(&auto.target, "type") == Some("all_projects"))
+}
+
+pub(crate) fn build_automation_list_items(
+    db: &DeskDb,
+    data_dir: Option<&Path>,
+    list: &[AutomationRecord],
+    scope_project_id: Option<&str>,
+) -> Result<Vec<Value>, DbError> {
     let runs = db.list_scheduled_runs(200)?;
     let mut latest: BTreeMap<String, &AutomationRunRecord> = BTreeMap::new();
     for r in &runs {
+        if let Some(pid) = scope_project_id
+            && r.project_id.as_deref() != Some(pid)
+        {
+            continue;
+        }
         latest.entry(r.automation_id.clone()).or_insert(r);
     }
-    let mut active = 0usize;
-    let mut items = Vec::with_capacity(list.len());
-    for auto in &list {
-        if auto.enabled && !db.is_automation_paused(&auto.id, jstr(&auto.target, "projectId"))? {
-            active += 1;
+    let snap = db.load_automation_schedule_snapshot()?;
+    let all_projects = db.list_projects(true)?;
+    let mut active_project_ids = Vec::new();
+    let mut project_tz: HashMap<String, Option<String>> = HashMap::new();
+    for proj in all_projects {
+        if proj.archived_at.is_none() {
+            project_tz.insert(proj.id.clone(), proj.timezone);
+            active_project_ids.push(proj.id);
         }
-        items.push(automation_to_list_item(
-            db,
+    }
+    let automations_enabled =
+        data_dir.is_none_or(|dir| read_automations_enabled(&read_settings_json(dir)));
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let mut items = Vec::with_capacity(list.len());
+    for auto in list {
+        items.push(automation_to_list_item_with_context(
             auto,
             latest.get(&auto.id).copied(),
+            scope_project_id,
+            &snap,
+            &active_project_ids,
+            &project_tz,
+            automations_enabled,
+            now_ms,
         ));
     }
+    Ok(items)
+}
+
+pub fn build_automation_list_response(
+    db: &DeskDb,
+    data_dir: Option<&Path>,
+) -> Result<(usize, Vec<Value>), DbError> {
+    let list = db.list_automations()?;
+    let items = build_automation_list_items(db, data_dir, &list, None)?;
+    let active = items
+        .iter()
+        .filter(|item| {
+            item.get("states")
+                .and_then(Value::as_array)
+                .is_some_and(|states| {
+                    states
+                        .iter()
+                        .any(|st| st.get("enabled").and_then(Value::as_bool) == Some(true))
+                })
+        })
+        .count();
     Ok((active, items))
 }
 
@@ -797,7 +987,7 @@ pub fn import_sharing_source(
             }),
             actor,
         )?;
-        created.push(automation_to_list_item(db, &rec, None));
+        created.push(automation_to_list_item(db, &rec, None)?);
     }
     Ok((created, failed))
 }

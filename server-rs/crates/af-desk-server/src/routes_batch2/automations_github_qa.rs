@@ -1053,6 +1053,10 @@ async fn handle_automations(
     ctx: &Batch2Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
+    let format_list = parse_query_map(ctx.raw_query)
+        .get("format")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|s| s == "list");
 
     if path == "/automations" {
         return match *method {
@@ -1062,17 +1066,38 @@ async fn handle_automations(
                     .get("botId")
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
+                let project_filter = q
+                    .get("projectId")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let want_list_envelope = project_filter.is_some() || format_list;
+                let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
                     let mut list = db.list_automations()?;
                     if let Some(ref bid) = bot_filter {
                         list.retain(|a| automation_matches_bot(a, bid));
                     }
-                    Ok(list)
+                    if let Some(ref pid) = project_filter {
+                        list.retain(|a| {
+                            crate::automation_engine::automation_matches_project(a, pid)
+                        });
+                    }
+                    if want_list_envelope {
+                        let items = crate::automation_engine::build_automation_list_items(
+                            db,
+                            Some(&data_dir),
+                            &list,
+                            project_filter.as_deref(),
+                        )?;
+                        Ok(json!({ "automations": items, "errors": [] }))
+                    } else {
+                        Ok(serde_json::to_value(&list)?)
+                    }
                 })
                 .await;
                 Some(match res {
-                    Ok(list) => {
-                        json_response_opts(StatusCode::OK, &list, ctx.csp_host, ctx.skip_csp)
+                    Ok(payload) => {
+                        json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
                     }
                     Err(err) => db_error_response(err, &b1),
                 })
@@ -1098,13 +1123,37 @@ async fn handle_automations(
                     }
                 };
                 let create_actor = ctx.actor.to_string();
+                let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
-                    db.create_automation_with_actor(&resolved, &create_actor)
+                    let auto = db.create_automation_with_actor(&resolved, &create_actor)?;
+                    if format_list {
+                        let mut items = crate::automation_engine::build_automation_list_items(
+                            db,
+                            Some(&data_dir),
+                            std::slice::from_ref(&auto),
+                            None,
+                        )?;
+                        Ok(items.pop().unwrap_or_else(|| json!({})))
+                    } else {
+                        Ok(serde_json::to_value(&auto)?)
+                    }
                 })
                 .await;
                 Some(match res {
-                    Ok(auto) => {
-                        json_response_opts(StatusCode::CREATED, &auto, ctx.csp_host, ctx.skip_csp)
+                    Ok(payload) => {
+                        if let Some(ref server_state) = ctx.server_state {
+                            crate::event_hub::sync_db_events_and_notify(
+                                ctx.db,
+                                &server_state.batch4_state,
+                            )
+                            .await;
+                        }
+                        json_response_opts(
+                            StatusCode::CREATED,
+                            &payload,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        )
                     }
                     Err(err) => db_error_response(err, &b1),
                 })
@@ -1347,10 +1396,10 @@ async fn handle_automations(
         );
     }
     if path == "/automations/reload" && *method == Method::POST {
-        let res = run_db(
-            ctx.db,
-            crate::automation_engine::build_automation_list_response,
-        )
+        let data_dir = ctx.data_dir.to_path_buf();
+        let res = run_db(ctx.db, move |db| {
+            crate::automation_engine::build_automation_list_response(db, Some(&data_dir))
+        })
         .await;
         return Some(match res {
             Ok((active_count, automations)) => json_response_opts(
@@ -1485,7 +1534,31 @@ async fn handle_automations(
             .get("limit")
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(100);
-        let res = run_db(ctx.db, move |db| db.list_scheduled_runs(limit)).await;
+        let project_filter = q
+            .get("projectId")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let automation_filter = q
+            .get("automationId")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let status_filter = q
+            .get("status")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let res = run_db(ctx.db, move |db| {
+            let runs = db.list_scheduled_runs_filtered(
+                project_filter.as_deref(),
+                automation_filter.as_deref(),
+                status_filter.as_deref(),
+                limit,
+            )?;
+            Ok(runs
+                .iter()
+                .map(crate::automation_engine::run_to_contract)
+                .collect::<Vec<_>>())
+        })
+        .await;
         return Some(match res {
             Ok(runs) => json_response_opts(StatusCode::OK, &runs, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),
@@ -1620,9 +1693,26 @@ async fn handle_automations(
         let sub = parts.next();
         match (method, sub) {
             (&Method::GET, None) => {
-                let res = run_db(ctx.db, move |db| db.get_automation(&id)).await;
+                let data_dir = ctx.data_dir.to_path_buf();
+                let res = run_db(ctx.db, move |db| {
+                    let auto = db.get_automation(&id)?;
+                    if format_list {
+                        let mut items = crate::automation_engine::build_automation_list_items(
+                            db,
+                            Some(&data_dir),
+                            std::slice::from_ref(&auto),
+                            None,
+                        )?;
+                        Ok(items.pop().unwrap_or_else(|| json!({})))
+                    } else {
+                        Ok(serde_json::to_value(&auto)?)
+                    }
+                })
+                .await;
                 return Some(match res {
-                    Ok(a) => json_response_opts(StatusCode::OK, &a, ctx.csp_host, ctx.skip_csp),
+                    Ok(payload) => {
+                        json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                    }
                     Err(err) => db_error_response(err, &b1),
                 });
             }
@@ -1644,35 +1734,107 @@ async fn handle_automations(
                 }
                 let patch_actor = ctx.actor.to_string();
                 let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
+                let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
-                    db.update_automation_with_actor(&id, &body, &patch_actor, is_owner)
+                    let auto =
+                        db.update_automation_with_actor(&id, &body, &patch_actor, is_owner)?;
+                    if format_list {
+                        let mut items = crate::automation_engine::build_automation_list_items(
+                            db,
+                            Some(&data_dir),
+                            std::slice::from_ref(&auto),
+                            None,
+                        )?;
+                        Ok(items.pop().unwrap_or_else(|| json!({})))
+                    } else {
+                        Ok(serde_json::to_value(&auto)?)
+                    }
                 })
                 .await;
                 return Some(match res {
-                    Ok(a) => json_response_opts(StatusCode::OK, &a, ctx.csp_host, ctx.skip_csp),
+                    Ok(payload) => {
+                        if let Some(ref server_state) = ctx.server_state {
+                            crate::event_hub::sync_db_events_and_notify(
+                                ctx.db,
+                                &server_state.batch4_state,
+                            )
+                            .await;
+                        }
+                        json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                    }
                     Err(err) => db_error_response(err, &b1),
                 });
             }
             (&Method::DELETE, None) => {
                 let res = run_db(ctx.db, move |db| db.delete_automation(&id)).await;
                 return Some(match res {
-                    Ok(()) => json_response_opts(
-                        StatusCode::OK,
-                        &json!({ "ok": true }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ),
+                    Ok(()) => {
+                        if let Some(ref server_state) = ctx.server_state {
+                            crate::event_hub::sync_db_events_and_notify(
+                                ctx.db,
+                                &server_state.batch4_state,
+                            )
+                            .await;
+                        }
+                        json_response_opts(
+                            StatusCode::OK,
+                            &json!({ "ok": true }),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        )
+                    }
                     Err(err) => db_error_response(err, &b1),
                 });
             }
             (&Method::POST, Some("enable" | "disable")) => {
                 let enabled = sub == Some("enable");
+                let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+                    Ok(v) => v,
+                    Err(r) => return Some(*r),
+                };
+                let project_id = body
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
-                    db.update_automation(&id, &json!({ "enabled": enabled }))
+                    let current = db.get_automation(&id)?;
+                    let is_all_projects =
+                        crate::automation_engine::target_project_id(&current.target).is_none();
+                    let auto = if let Some(ref pid) = project_id
+                        && is_all_projects
+                    {
+                        db.set_automation_enabled_override(&id, pid, enabled)?;
+                        current
+                    } else {
+                        db.update_automation(&id, &json!({ "enabled": enabled }))?
+                    };
+                    if format_list {
+                        let mut items = crate::automation_engine::build_automation_list_items(
+                            db,
+                            Some(&data_dir),
+                            std::slice::from_ref(&auto),
+                            project_id.as_deref(),
+                        )?;
+                        Ok(items.pop().unwrap_or_else(|| json!({})))
+                    } else {
+                        Ok(serde_json::to_value(&auto)?)
+                    }
                 })
                 .await;
                 return Some(match res {
-                    Ok(a) => json_response_opts(StatusCode::OK, &a, ctx.csp_host, ctx.skip_csp),
+                    Ok(payload) => {
+                        if let Some(ref server_state) = ctx.server_state {
+                            crate::event_hub::sync_db_events_and_notify(
+                                ctx.db,
+                                &server_state.batch4_state,
+                            )
+                            .await;
+                        }
+                        json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                    }
                     Err(err) => db_error_response(err, &b1),
                 });
             }
@@ -1813,23 +1975,75 @@ async fn handle_automations(
                     None
                 };
                 let clear = sub == Some("clear-override");
-                let body = parse_json_body_or_empty_obj(ctx.body, ctx).ok()?;
+                let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+                    Ok(v) => v,
+                    Err(r) => return Some(*r),
+                };
                 let pid = body
                     .get("projectId")
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .unwrap_or("_global")
                     .to_string();
+                let data_dir = ctx.data_dir.to_path_buf();
+                let action_kind = sub.unwrap_or_default().to_string();
                 let res = run_db(ctx.db, move |db| {
-                    db.set_automation_schedule_flag(&id, &pid, paused, skip, clear)
+                    let auto = db.get_automation(&id)?;
+                    db.set_automation_schedule_flag(&id, &pid, paused, skip, clear)?;
+                    let scope_pid = (pid != "_global").then_some(pid.as_str());
+                    if action_kind == "skip-next" || action_kind == "unskip-next" {
+                        let upcoming = crate::automations_catalog::list_upcoming_runs(
+                            db, &data_dir, scope_pid, 100,
+                        )?;
+                        let want_skipped = action_kind == "skip-next";
+                        let matched = upcoming
+                            .as_array()
+                            .and_then(|arr| {
+                                arr.iter().find(|item| {
+                                    item.get("automationId").and_then(Value::as_str)
+                                        == Some(id.as_str())
+                                        && scope_pid.is_none_or(|sp| {
+                                            item.get("projectId").and_then(Value::as_str)
+                                                == Some(sp)
+                                        })
+                                        && item.get("skipped").and_then(Value::as_bool)
+                                            == Some(want_skipped)
+                                })
+                            })
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        if want_skipped {
+                            Ok(json!({ "ok": true, "skipped": matched }))
+                        } else {
+                            Ok(json!({ "ok": true, "next": matched }))
+                        }
+                    } else {
+                        let mut items = crate::automation_engine::build_automation_list_items(
+                            db,
+                            Some(&data_dir),
+                            std::slice::from_ref(&auto),
+                            scope_pid,
+                        )?;
+                        let mut out = items.pop().unwrap_or_else(|| json!({}));
+                        if let Some(obj) = out.as_object_mut() {
+                            obj.insert("ok".to_string(), json!(true));
+                        }
+                        Ok(out)
+                    }
                 })
                 .await;
                 return Some(match res {
-                    Ok(()) => json_response_opts(
-                        StatusCode::OK,
-                        &json!({ "ok": true }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ),
+                    Ok(payload) => {
+                        if let Some(ref server_state) = ctx.server_state {
+                            crate::event_hub::sync_db_events_and_notify(
+                                ctx.db,
+                                &server_state.batch4_state,
+                            )
+                            .await;
+                        }
+                        json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                    }
                     Err(err) => db_error_response(err, &b1),
                 });
             }
@@ -1842,9 +2056,10 @@ async fn handle_automations(
             }
             (&Method::POST, Some("duplicate")) => {
                 let dup_actor = ctx.actor.to_string();
+                let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
                     let orig = db.get_automation(&id)?;
-                    db.create_automation_with_actor(
+                    let auto = db.create_automation_with_actor(
                         &json!({
                             "name": format!("{} (copy)", orig.name),
                             "description": orig.description,
@@ -1855,13 +2070,27 @@ async fn handle_automations(
                             "guards": orig.guards,
                         }),
                         &dup_actor,
-                    )
+                    )?;
+                    if format_list {
+                        let mut items = crate::automation_engine::build_automation_list_items(
+                            db,
+                            Some(&data_dir),
+                            std::slice::from_ref(&auto),
+                            None,
+                        )?;
+                        Ok(items.pop().unwrap_or_else(|| json!({})))
+                    } else {
+                        Ok(serde_json::to_value(&auto)?)
+                    }
                 })
                 .await;
                 return Some(match res {
-                    Ok(a) => {
-                        json_response_opts(StatusCode::CREATED, &a, ctx.csp_host, ctx.skip_csp)
-                    }
+                    Ok(payload) => json_response_opts(
+                        StatusCode::CREATED,
+                        &payload,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
                     Err(err) => db_error_response(err, &b1),
                 });
             }

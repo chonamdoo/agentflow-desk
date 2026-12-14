@@ -1814,6 +1814,13 @@ impl DeskDb {
                          WHERE automation_id = ?3 AND project_id = ?4",
                         params![skip_val, now, aid, pid],
                     )?;
+                    if !s && pid != "_global" {
+                        tx.execute(
+                            "UPDATE automation_schedules SET skip_at = NULL, updated_at = ?1
+                             WHERE automation_id = ?2 AND project_id = '_global' AND skip_at IS NOT NULL",
+                            params![now, aid],
+                        )?;
+                    }
                 }
                 if clear_override {
                     tx.execute(
@@ -1831,6 +1838,46 @@ impl DeskDb {
                         "automationId": aid,
                         "projectId": pid,
                         "paused": paused,
+                        "botId": Value::Null,
+                        "routineId": Value::Null,
+                        "runId": Value::Null,
+                        "estop": Value::Null,
+                    }),
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    pub fn set_automation_enabled_override(
+        &self,
+        automation_id: &str,
+        project_id: &str,
+        enabled: bool,
+    ) -> Result<(), DbError> {
+        let _ = self.get_automation(automation_id)?;
+        let now = now_iso();
+        let aid = automation_id.to_string();
+        let pid = project_id.to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO automation_schedules (automation_id, project_id, enabled_override, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(automation_id, project_id) DO UPDATE SET
+                       enabled_override = excluded.enabled_override,
+                       updated_at = excluded.updated_at",
+                    params![aid, pid, i64::from(enabled), now],
+                )?;
+                let _ = append_event_on_conn(
+                    tx,
+                    None,
+                    "schedule.updated",
+                    &json!({
+                        "action": "automation_schedule_updated",
+                        "automationId": aid,
+                        "projectId": pid,
+                        "paused": Value::Null,
                         "botId": Value::Null,
                         "routineId": Value::Null,
                         "runId": Value::Null,

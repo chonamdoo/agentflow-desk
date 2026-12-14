@@ -335,7 +335,7 @@ pub fn create_starter_set(
             });
             db.create_automation_with_actor(&payload, actor)?
         };
-        let item = automation_to_list_item(db, &record, None);
+        let item = automation_to_list_item(db, &record, None)?;
         if let Some(auto_json) = item.get("automation") {
             created_or_existing.push(auto_json.clone());
         }
