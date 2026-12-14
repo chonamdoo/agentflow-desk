@@ -36,7 +36,7 @@ fn readonly_denied(ctx: &Batch3Context<'_>) -> Option<Response<Full<Bytes>>> {
     if is_readonly_actor(ctx.actor) {
         return Some(ctx.err(
             StatusCode::FORBIDDEN,
-            "readonly_forbidden",
+            "forbidden",
             "Read-only session cannot mutate bot dashboard",
         ));
     }

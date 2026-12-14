@@ -431,7 +431,7 @@ async fn n01_metrics_unknown_vs_zero_dedup_stale_secrets_decisions_delete_restor
     )
     .await;
     assert_eq!(st_ro_prev, StatusCode::FORBIDDEN, "{ro_prev}");
-    assert_eq!(ro_prev["error"]["code"], "readonly_forbidden");
+    assert_eq!(ro_prev["error"]["code"], "forbidden");
 
     let now = now_millis();
     let stale_ts = now - 3_600_000;
@@ -1179,7 +1179,7 @@ async fn n01_r2_preview_isolation_confirm_binding_receipt_replay_milestone_reval
         )
         .await;
         assert_eq!(st_ro, StatusCode::FORBIDDEN, "{suffix}: {ro_resp}");
-        assert_eq!(ro_resp["error"]["code"], "readonly_forbidden");
+        assert_eq!(ro_resp["error"]["code"], "forbidden");
     }
 
     server.shutdown().await;
