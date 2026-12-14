@@ -31,10 +31,10 @@ export function GlobalHaltControl({
     <div
       data-slot="global-halt-control"
       data-active={active ? "true" : "false"}
-      className={cn("flex flex-col gap-4", className)}
+      className={cn("flex flex-col gap-[var(--s4u)]", className)}
     >
       {!active ? (
-        <Card className="p-5">
+        <Card className="p-[var(--s5u)]">
           <p className="mb-3.5 t-2xs caps ink4">쉬는 중</p>
           <Button variant="danger" size="lg" onClick={onTrigger}>
             <DsIcon name="stop" size={16} />
@@ -48,9 +48,9 @@ export function GlobalHaltControl({
       ) : (
         <div
           role="alert"
-          className="rounded-[var(--r-xl)] bg-[color-mix(in_oklch,var(--failed)_9%,transparent)] p-5 shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_color-mix(in_oklch,var(--failed)_44%,transparent)]"
+          className="rounded-[var(--r-xl)] bg-[color-mix(in_oklch,var(--failed)_9%,transparent)] p-[var(--s5u)] shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_color-mix(in_oklch,var(--failed)_44%,transparent)]"
         >
-          <p className="mb-3 flex items-center gap-[7px] t-2xs caps text-failed">
+          <p className="mb-[var(--s3u)] flex items-center gap-[var(--s2u)] t-2xs caps text-failed">
             <DsIcon name="warn" size={14} />
             <span>멈춤 고정됨</span>
           </p>
@@ -58,7 +58,7 @@ export function GlobalHaltControl({
           <p className="mt-[9px] t-2xs ink2">
             대기 승인과 티켓, 브로커 토큰 전량 폐기. 재기동해도 fail-closed로 부팅합니다.
           </p>
-          <div className="mt-5 flex flex-col items-start gap-[9px]">
+          <div className="mt-[var(--s5u)] flex flex-col items-start gap-[var(--s2u)]">
             <Button
               variant="secondary"
               aria-pressed={confirmedRelease}
@@ -82,12 +82,12 @@ export function GlobalHaltControl({
       )}
 
       {showBoundaryNote && (
-        <Card className="p-3">
+        <Card className="p-[var(--s3u)]">
           <p className="flex items-start gap-[9px]">
             <span className="mt-px shrink-0 text-refusal">
               <DsIcon name="info" size={15} />
             </span>
-            <span className="grid min-w-0 flex-1 gap-1">
+            <span className="grid min-w-0 flex-1 gap-[var(--s1u)]">
               <span className="t-2xs font-bold text-fg">안전 경계</span>
               <span className="t-2xs ink2">
                 전체 봇 멈춤은 실행 중인 작업 기록을 직접 수정하지 않습니다. 코딩 작업 끝내기는{" "}
@@ -119,8 +119,8 @@ export function HoldControls({
   className,
 }: HoldControlsProps) {
   return (
-    <Card data-slot="hold-controls" className={cn("p-5", className)}>
-      <div className="mb-4 flex items-center gap-[11px]">
+    <Card data-slot="hold-controls" className={cn("p-[var(--s5u)]", className)}>
+      <div className="mb-[var(--s4u)] flex items-center gap-[var(--s3u)]">
         <span className="min-w-0 flex-1 t-ui text-fg">자동 작업 잠김 · {repoName}</span>
         {generation !== undefined && <Chip>gen {generation}</Chip>}
       </div>
@@ -138,7 +138,7 @@ export function HoldControls({
           <span>잠김 해제</span>
         </Button>
       </div>
-      <p className="mt-4 t-2xs ink3">
+      <p className="mt-[var(--s4u)] t-2xs ink3">
         작업 끝내기 · 잠김 상태에서는 멈춤으로 전환할 수 없습니다. 해제는 끝나지 않은 run이 있으면{" "}
         <code>hold_unfulfilled</code>로 막힙니다.
       </p>
@@ -162,7 +162,7 @@ export function ContainmentGradeBanner({
       data-slot="containment-grade-banner"
       data-grade={grade}
       className={cn(
-        "rounded-[var(--r-xl)] bg-[color-mix(in_oklch,var(--refusal)_8%,transparent)] p-3 shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_color-mix(in_oklch,var(--refusal)_34%,transparent)]",
+        "rounded-[var(--r-xl)] bg-[color-mix(in_oklch,var(--refusal)_8%,transparent)] p-[var(--s3u)] shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_color-mix(in_oklch,var(--refusal)_34%,transparent)]",
         className,
       )}
     >
@@ -170,7 +170,7 @@ export function ContainmentGradeBanner({
         <span className="mt-px shrink-0 text-refusal">
           <DsIcon name="shield" size={15} />
         </span>
-        <span className="grid min-w-0 flex-1 gap-1">
+        <span className="grid min-w-0 flex-1 gap-[var(--s1u)]">
           <span className="t-2xs font-bold text-refusal">
             범위 등급 {grade} · containment: {containment}
           </span>
