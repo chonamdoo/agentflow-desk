@@ -74,7 +74,11 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
           </button>
         </RailItem>
         <RailItem label={t("nav.searchTip", { shortcut: formatCombo(shortcut("palette").combo) })}>
-          <button type="button" onClick={() => openPalette(true)} aria-label={t("nav.search")}>
+          <button
+            type="button"
+            onClick={(event) => openPalette(true, event.currentTarget)}
+            aria-label={t("nav.search")}
+          >
             <Search className="size-4" />
           </button>
         </RailItem>
