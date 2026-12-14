@@ -625,10 +625,309 @@ fn parse_safe_action_argv(val: Option<&Value>) -> Option<Vec<String>> {
     Some(out)
 }
 
-fn has_flag_value(argv: &[String], flag: &str, expected: Option<&str>) -> bool {
-    argv.windows(2).any(|pair| {
-        pair[0] == flag && !pair[1].is_empty() && expected.is_none_or(|want| pair[1] == want)
-    })
+fn worktree_matches_run(candidate: &str, run_id: &str, run_json: &Value) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    let expected_int = format!("int-{run_id}");
+    match run_json
+        .get("worktree")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        Some(wt) => candidate == wt || candidate == expected_int,
+        None => candidate == expected_int,
+    }
+}
+
+fn json_field_as_string(val: Option<&Value>) -> Option<String> {
+    match val {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn is_valid_approve_argv(argv: &[String], run_id: &str, action: &Value, run_json: &Value) -> bool {
+    if argv.first().map(String::as_str) != Some("continue") {
+        return false;
+    }
+    let mut run_count = 0usize;
+    let mut approve_token: Option<&str> = None;
+    let mut approve_count = 0usize;
+    let mut worktree_count = 0usize;
+    let mut i = 1usize;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--run" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if val != run_id {
+                    return false;
+                }
+                run_count += 1;
+                i += 2;
+            }
+            "--approve" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if val.is_empty() {
+                    return false;
+                }
+                approve_token = Some(val.as_str());
+                approve_count += 1;
+                i += 2;
+            }
+            "--worktree" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if !worktree_matches_run(val, run_id, run_json) {
+                    return false;
+                }
+                worktree_count += 1;
+                i += 2;
+            }
+            _ => return false,
+        }
+    }
+    if run_count != 1 || approve_count != 1 || worktree_count > 1 {
+        return false;
+    }
+    let Some(token) = approve_token else {
+        return false;
+    };
+    if let Some(expected) = action
+        .get("approval_id")
+        .or_else(|| action.get("token"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        && token != expected
+    {
+        return false;
+    }
+    true
+}
+
+fn is_valid_spec_confirm_argv(
+    argv: &[String],
+    run_id: &str,
+    action: &Value,
+    run_json: &Value,
+) -> bool {
+    if argv.first().map(String::as_str) != Some("spec")
+        || argv.get(1).map(String::as_str) != Some("confirm")
+    {
+        return false;
+    }
+    let mut worktree_count = 0usize;
+    let mut run_count = 0usize;
+    let mut rev_val: Option<&str> = None;
+    let mut rev_count = 0usize;
+    let mut delta_val: Option<&str> = None;
+    let mut delta_count = 0usize;
+    let mut i = 2usize;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--worktree" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if !worktree_matches_run(val, run_id, run_json) {
+                    return false;
+                }
+                worktree_count += 1;
+                i += 2;
+            }
+            "--run" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if val != run_id {
+                    return false;
+                }
+                run_count += 1;
+                i += 2;
+            }
+            "--spec-rev" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                rev_val = Some(val.as_str());
+                rev_count += 1;
+                i += 2;
+            }
+            "--delta" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if val.is_empty() {
+                    return false;
+                }
+                delta_val = Some(val.as_str());
+                delta_count += 1;
+                i += 2;
+            }
+            _ => return false,
+        }
+    }
+    if worktree_count != 1 || run_count > 1 || rev_count != 1 || delta_count != 1 {
+        return false;
+    }
+    if let Some(expected_rev) = json_field_as_string(action.get("spec_rev"))
+        && rev_val != Some(expected_rev.as_str())
+    {
+        return false;
+    }
+    if let Some(expected_delta) = action
+        .get("delta")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        && delta_val != Some(expected_delta)
+    {
+        return false;
+    }
+    true
+}
+
+fn is_valid_spec_approve_argv(
+    argv: &[String],
+    run_id: &str,
+    action: &Value,
+    run_json: &Value,
+) -> bool {
+    if argv.first().map(String::as_str) != Some("spec")
+        || argv.get(1).map(String::as_str) != Some("approve")
+    {
+        return false;
+    }
+    let mut worktree_count = 0usize;
+    let mut run_count = 0usize;
+    let mut rev_val: Option<&str> = None;
+    let mut rev_count = 0usize;
+    let mut spec_id: Option<&str> = None;
+    let mut i = 2usize;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--worktree" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if !worktree_matches_run(val, run_id, run_json) {
+                    return false;
+                }
+                worktree_count += 1;
+                i += 2;
+            }
+            "--run" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if val != run_id {
+                    return false;
+                }
+                run_count += 1;
+                i += 2;
+            }
+            "--spec-rev" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                rev_val = Some(val.as_str());
+                rev_count += 1;
+                i += 2;
+            }
+            "--" => {
+                if spec_id.is_some() || i + 2 != argv.len() || argv[i + 1].is_empty() {
+                    return false;
+                }
+                spec_id = Some(argv[i + 1].as_str());
+                i += 2;
+            }
+            raw if !raw.starts_with('-') => {
+                if spec_id.is_some() || raw.is_empty() {
+                    return false;
+                }
+                spec_id = Some(raw);
+                i += 1;
+            }
+            _ => return false,
+        }
+    }
+    if worktree_count != 1 || run_count > 1 || rev_count != 1 {
+        return false;
+    }
+    let Some(id) = spec_id else {
+        return false;
+    };
+    if let Some(expected_id) = action
+        .get("spec_id")
+        .or_else(|| action.get("spec"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        && id != expected_id
+    {
+        return false;
+    }
+    if let Some(expected_rev) = json_field_as_string(action.get("spec_rev"))
+        && rev_val != Some(expected_rev.as_str())
+    {
+        return false;
+    }
+    true
+}
+
+fn extract_live_needs_you_run(
+    snapshot: &Value,
+    project_id: &str,
+    run_id: &str,
+    machine_state_root: Option<&str>,
+) -> Option<Value> {
+    let top_state_root = snapshot.get("state_root").and_then(Value::as_str);
+    let projects = snapshot.get("projects").and_then(Value::as_array)?;
+    let proj = projects.iter().find(|entry| {
+        let board = entry
+            .get("board")
+            .filter(|v| v.is_object())
+            .unwrap_or(entry);
+        entry.get("id").and_then(Value::as_str) == Some(project_id)
+            || board
+                .get("project")
+                .and_then(|p| p.get("id"))
+                .and_then(Value::as_str)
+                == Some(project_id)
+    })?;
+    let board = proj.get("board").filter(|v| v.is_object()).unwrap_or(proj);
+    let proj_state_root = board
+        .get("project")
+        .and_then(|p| p.get("state_root"))
+        .and_then(Value::as_str)
+        .or(top_state_root);
+    if af_desk_db::state_roots_differ(proj_state_root, machine_state_root) {
+        return None;
+    }
+    let cards = board.get("cards").and_then(Value::as_array)?;
+    let has_needs_you_card = cards.iter().any(|card| {
+        card.get("run").and_then(Value::as_str) == Some(run_id)
+            && card.get("card_state").and_then(Value::as_str) == Some("NEEDS_YOU")
+    });
+    if !has_needs_you_card {
+        return None;
+    }
+    let runs = board.get("runs").and_then(Value::as_array)?;
+    let run_val = runs.iter().find(|run| {
+        run.get("run").and_then(Value::as_str) == Some(run_id)
+            && run.get("card_state").and_then(Value::as_str) == Some("NEEDS_YOU")
+    })?;
+    Some(run_val.clone())
 }
 
 fn resolve_validated_act_command(
@@ -639,9 +938,7 @@ fn resolve_validated_act_command(
     body: &Value,
     run_json: &Value,
 ) -> Result<(Vec<String>, Option<String>), (StatusCode, &'static str, &'static str)> {
-    if let Some(card_state) = run_json.get("card_state").and_then(Value::as_str)
-        && card_state != "NEEDS_YOU"
-    {
+    if run_json.get("card_state").and_then(Value::as_str) != Some("NEEDS_YOU") {
         return Err((
             StatusCode::CONFLICT,
             "action_unavailable",
@@ -680,10 +977,7 @@ fn resolve_validated_act_command(
                     "Approval action has invalid argv on the latest board.",
                 ));
             };
-            if argv.first().map(String::as_str) != Some("continue")
-                || !has_flag_value(&argv, "--run", Some(run_id))
-                || !has_flag_value(&argv, "--approve", None)
-            {
+            if !is_valid_approve_argv(&argv, run_id, action, run_json) {
                 return Err((
                     StatusCode::CONFLICT,
                     "action_unavailable",
@@ -692,7 +986,7 @@ fn resolve_validated_act_command(
             }
             Ok((argv, None))
         }
-        "spec_approve" | "spec_confirm" => {
+        "spec_approve" => {
             let Some(argv) = parse_safe_action_argv(action.get("argv")) else {
                 return Err((
                     StatusCode::CONFLICT,
@@ -700,13 +994,28 @@ fn resolve_validated_act_command(
                     "Spec action has invalid argv on the latest board.",
                 ));
             };
-            if argv.first().map(String::as_str) != Some("spec")
-                || !matches!(argv.get(1).map(String::as_str), Some("approve" | "confirm"))
-            {
+            if !is_valid_spec_approve_argv(&argv, run_id, action, run_json) {
                 return Err((
                     StatusCode::CONFLICT,
                     "action_unavailable",
-                    "Spec action argv does not match the allowed spec approval contract.",
+                    "Spec action argv does not match the allowed spec approve contract.",
+                ));
+            }
+            Ok((argv, None))
+        }
+        "spec_confirm" => {
+            let Some(argv) = parse_safe_action_argv(action.get("argv")) else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Spec action has invalid argv on the latest board.",
+                ));
+            };
+            if !is_valid_spec_confirm_argv(&argv, run_id, action, run_json) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Spec action argv does not match the allowed spec confirm contract.",
                 ));
             }
             Ok((argv, None))
@@ -743,6 +1052,7 @@ fn resolve_validated_act_command(
                     ));
                 };
                 if !super::attach_inbox::is_valid_text_decision_argv(&argv)
+                    || !worktree_matches_run(&argv[3], run_id, run_json)
                     || argv[5] != run_id
                     || argv[7] != decision_id
                 {
@@ -803,6 +1113,7 @@ fn resolve_validated_act_command(
                 ));
             };
             if !super::attach_inbox::is_valid_conditional_choice_argv(&argv)
+                || !worktree_matches_run(&argv[3], run_id, run_json)
                 || argv[5] != run_id
                 || argv[10] != decision_id
             {
@@ -908,8 +1219,13 @@ async fn handle_af_act(ctx: &Batch2Context<'_>, body: &Value) -> Response<Full<B
             ctx.skip_csp,
         );
     };
+    let machine_state_root = std::env::var("AGENT_FLOW_STATE_ROOT")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let reader = ProjectionReader::for_data_dir(ctx.data_dir);
-    let Some(run_json) = reader.lookup_run_board_json(project, run_id) else {
+    let Some(run_json) =
+        reader.lookup_run_board_json(project, run_id, machine_state_root.as_deref())
+    else {
         return json_error_opts(
             StatusCode::CONFLICT,
             "action_unavailable",
@@ -926,11 +1242,85 @@ async fn handle_af_act(ctx: &Batch2Context<'_>, body: &Value) -> Response<Full<B
             }
         };
     let publish_cred = ctx_publish_credential(ctx);
+    let board_argv = vec![
+        "status".to_string(),
+        "--all".to_string(),
+        "--board".to_string(),
+    ];
+    let live_board = invoke_af_with_options(AfInvokeOptions {
+        home_dir: ctx.data_dir,
+        cwd: &cwd,
+        argv: &board_argv,
+        kind: AfCallKind::Read,
+        human: false,
+        timeout_override: None,
+        kill_grace_override: None,
+        state_root_override: None,
+        publish_credential: publish_cred,
+    })
+    .await;
+    let Ok(board_out) = live_board else {
+        return json_error_opts(
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Live board revalidation failed before executing action.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    if board_out.timed_out || board_out.code != Some(0) {
+        return json_error_opts(
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Live board refresh failed before executing action.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let Ok(live_snapshot) = serde_json::from_str::<Value>(board_out.stdout.trim()) else {
+        return json_error_opts(
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Live board snapshot was not valid JSON.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let Some(live_run_json) = extract_live_needs_you_run(
+        &live_snapshot,
+        project,
+        run_id,
+        machine_state_root.as_deref(),
+    ) else {
+        return json_error_opts(
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Run is no longer waiting for human action on the live board.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let (live_argv, live_stdin) =
+        match resolve_validated_act_command(run_id, op, index, action_key, body, &live_run_json) {
+            Ok(v) => v,
+            Err((status, code, msg)) => {
+                return json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp);
+            }
+        };
+    if live_argv != argv || live_stdin != stdin_text {
+        return json_error_opts(
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Action changed on the live board before execution.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
     let res = invoke_af_with_options_and_stdin(
         AfInvokeOptions {
             home_dir: ctx.data_dir,
             cwd: &cwd,
-            argv: &argv,
+            argv: &live_argv,
             kind: AfCallKind::Write,
             human: true,
             timeout_override: None,
@@ -938,7 +1328,7 @@ async fn handle_af_act(ctx: &Batch2Context<'_>, body: &Value) -> Response<Full<B
             state_root_override: None,
             publish_credential: publish_cred,
         },
-        stdin_text.as_deref().map(str::as_bytes),
+        live_stdin.as_deref().map(str::as_bytes),
     )
     .await;
     let mutated = res
@@ -5334,6 +5724,165 @@ mod tests {
             build_af_op_argv("unknown-op-700", &json!({ "project": "/tmp/demo" }))
                 .expect("unknown op returns None"),
             None
+        );
+    }
+
+    #[test]
+    fn act_validation_enforces_strict_card_state_spec_binding_and_live_snapshot_guards() {
+        let approve_action = json!({
+            "op": "approve",
+            "approval_id": "tok-1",
+            "argv": ["continue", "--run", "run-1", "--approve", "tok-1"]
+        });
+        let approve_key = super::super::attach_inbox::af_action_key(&approve_action).unwrap();
+
+        for bad_run in [
+            json!({ "actions": [approve_action.clone()] }),
+            json!({ "card_state": null, "actions": [approve_action.clone()] }),
+            json!({ "card_state": 42, "actions": [approve_action.clone()] }),
+            json!({ "card_state": "WORKING", "actions": [approve_action.clone()] }),
+        ] {
+            let err = super::resolve_validated_act_command(
+                "run-1",
+                "approve",
+                0,
+                &approve_key,
+                &json!({}),
+                &bad_run,
+            )
+            .expect_err("missing or non-NEEDS_YOU card_state must fail closed");
+            assert_eq!(err.1, "action_unavailable");
+        }
+
+        let dup_run_action = json!({
+            "op": "approve",
+            "approval_id": "tok-1",
+            "argv": ["continue", "--run", "run-1", "--run", "run-other", "--approve", "tok-1"]
+        });
+        let dup_key = super::super::attach_inbox::af_action_key(&dup_run_action).unwrap();
+        let err = super::resolve_validated_act_command(
+            "run-1",
+            "approve",
+            0,
+            &dup_key,
+            &json!({}),
+            &json!({ "card_state": "NEEDS_YOU", "actions": [dup_run_action] }),
+        )
+        .expect_err("duplicate --run must be rejected");
+        assert_eq!(err.1, "action_unavailable");
+
+        let wrong_tok_action = json!({
+            "op": "approve",
+            "approval_id": "tok-expected",
+            "argv": ["continue", "--run", "run-1", "--approve", "tok-other"]
+        });
+        let wrong_tok_key = super::super::attach_inbox::af_action_key(&wrong_tok_action).unwrap();
+        let err = super::resolve_validated_act_command(
+            "run-1",
+            "approve",
+            0,
+            &wrong_tok_key,
+            &json!({}),
+            &json!({ "card_state": "NEEDS_YOU", "actions": [wrong_tok_action] }),
+        )
+        .expect_err("mismatched approval_id token must be rejected");
+        assert_eq!(err.1, "action_unavailable");
+
+        let spec_approve_ok = json!({
+            "op": "spec_approve",
+            "spec_id": "spec-1",
+            "spec_rev": 2,
+            "argv": ["spec", "approve", "spec-1", "--worktree", "/tmp/wt-1", "--run", "run-1", "--spec-rev", "2"]
+        });
+        let spec_approve_key = super::super::attach_inbox::af_action_key(&spec_approve_ok).unwrap();
+        let (argv, stdin) = super::resolve_validated_act_command(
+            "run-1",
+            "spec_approve",
+            0,
+            &spec_approve_key,
+            &json!({}),
+            &json!({
+                "card_state": "NEEDS_YOU",
+                "worktree": "/tmp/wt-1",
+                "actions": [spec_approve_ok]
+            }),
+        )
+        .expect("strict spec_approve should pass");
+        assert_eq!(argv[0], "spec");
+        assert_eq!(argv[1], "approve");
+        assert!(stdin.is_none());
+
+        let cross_spec = json!({
+            "op": "spec_approve",
+            "spec_rev": 2,
+            "delta": "abc",
+            "argv": ["spec", "confirm", "--worktree", "/tmp/wt-1", "--run", "run-1", "--spec-rev", "2", "--delta", "abc"]
+        });
+        let cross_key = super::super::attach_inbox::af_action_key(&cross_spec).unwrap();
+        let err = super::resolve_validated_act_command(
+            "run-1",
+            "spec_approve",
+            0,
+            &cross_key,
+            &json!({}),
+            &json!({
+                "card_state": "NEEDS_YOU",
+                "worktree": "/tmp/wt-1",
+                "actions": [cross_spec]
+            }),
+        )
+        .expect_err("spec_approve must not execute spec confirm");
+        assert_eq!(err.1, "action_unavailable");
+
+        let wrong_wt_confirm = json!({
+            "op": "spec_confirm",
+            "spec_rev": 2,
+            "delta": "abc",
+            "argv": ["spec", "confirm", "--worktree", "/tmp/wt-evil", "--run", "run-1", "--spec-rev", "2", "--delta", "abc"]
+        });
+        let wrong_wt_key = super::super::attach_inbox::af_action_key(&wrong_wt_confirm).unwrap();
+        let err = super::resolve_validated_act_command(
+            "run-1",
+            "spec_confirm",
+            0,
+            &wrong_wt_key,
+            &json!({}),
+            &json!({
+                "card_state": "NEEDS_YOU",
+                "worktree": "/tmp/wt-1",
+                "actions": [wrong_wt_confirm]
+            }),
+        )
+        .expect_err("spec_confirm must reject mismatched worktree");
+        assert_eq!(err.1, "action_unavailable");
+
+        let revoked_snapshot = json!({
+            "state_root": "/tmp/state",
+            "projects": [{
+                "id": "p1",
+                "board": {
+                    "cards": [{ "run": "run-1", "card_state": "WORKING" }],
+                    "runs": [{ "run": "run-1", "card_state": "NEEDS_YOU", "actions": [approve_action] }]
+                }
+            }]
+        });
+        assert!(
+            super::extract_live_needs_you_run(&revoked_snapshot, "p1", "run-1", Some("/tmp/state"))
+                .is_none()
+        );
+        let mismatched_root = json!({
+            "state_root": "/tmp/other-state",
+            "projects": [{
+                "id": "p1",
+                "board": {
+                    "cards": [{ "run": "run-1", "card_state": "NEEDS_YOU" }],
+                    "runs": [{ "run": "run-1", "card_state": "NEEDS_YOU", "actions": [] }]
+                }
+            }]
+        });
+        assert!(
+            super::extract_live_needs_you_run(&mismatched_root, "p1", "run-1", Some("/tmp/state"))
+                .is_none()
         );
     }
 }

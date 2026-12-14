@@ -311,14 +311,35 @@ impl ProjectionReader {
         out
     }
 
-    pub fn lookup_run_board_json(&self, project_id: &str, run_id: &str) -> Option<Value> {
+    pub fn lookup_run_board_json(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        machine_state_root: Option<&str>,
+    ) -> Option<Value> {
         let conn = self.open_readonly()?;
         if require_projection_tables(&conn, true).is_err() {
             return None;
         }
+        let state_root = read_meta(&conn, "state_root");
+        let board_meta = read_meta(&conn, &format!("project_board:{project_id}"))
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        let proj_state_root = board_meta
+            .as_ref()
+            .and_then(|m| m.get("project"))
+            .and_then(|p| p.get("state_root"))
+            .and_then(Value::as_str)
+            .or(state_root.as_deref());
+        if state_roots_differ(proj_state_root, machine_state_root) {
+            return None;
+        }
         let raw: String = conn
             .query_row(
-                "SELECT row_json FROM runs WHERE project = ?1 AND run = ?2 LIMIT 1",
+                "SELECT r.row_json \
+                 FROM runs r \
+                 JOIN cards c ON c.project = r.project AND c.run = r.run \
+                 WHERE r.project = ?1 AND r.run = ?2 AND c.card_state = 'NEEDS_YOU' \
+                 LIMIT 1",
                 [project_id, run_id],
                 |r| r.get(0),
             )
@@ -415,7 +436,8 @@ impl ProjectionReader {
                 .as_ref()
                 .and_then(|m| m.get("project"))
                 .and_then(|p| p.get("state_root"))
-                .and_then(Value::as_str);
+                .and_then(Value::as_str)
+                .or(state_root.as_deref());
             let proj_mismatch = state_roots_differ(proj_state_root, machine_state_root);
 
             board_meta_cache.insert(id.clone(), board_meta);
@@ -508,7 +530,7 @@ fn normalize_state_root_for_compare(raw: &str) -> Option<String> {
     }
 }
 
-fn state_roots_differ(af_root: Option<&str>, host_root: Option<&str>) -> bool {
+pub fn state_roots_differ(af_root: Option<&str>, host_root: Option<&str>) -> bool {
     match (
         af_root.and_then(normalize_state_root_for_compare),
         host_root.and_then(normalize_state_root_for_compare),
@@ -844,14 +866,21 @@ mod tests {
         let reader = ProjectionReader::for_data_dir(&dir);
         let mismatch = reader.build_af_state_json(Some("/host/af/state"));
         assert_eq!(mismatch["state_root_mismatch"], true);
+        assert_eq!(mismatch["projects"][0]["state_root_mismatch"], true);
         assert!(
             mismatch["state_root_warning"]
                 .as_str()
                 .unwrap_or("")
                 .contains("differs from af state root")
         );
+        assert!(
+            reader
+                .lookup_run_board_json("proj-1", "run-1", Some("/host/af/state"))
+                .is_none()
+        );
         let aligned = reader.build_af_state_json(Some("/custom/af/state/"));
         assert_eq!(aligned["state_root_mismatch"], false);
+        assert_eq!(aligned["projects"][0]["state_root_mismatch"], false);
         assert!(aligned["state_root_warning"].is_null());
 
         let entries = reader.list_needs_you_board_entries();
@@ -860,9 +889,22 @@ mod tests {
         assert_eq!(entries[0].card_key, "card-1");
         assert_eq!(entries[0].run.as_deref(), Some("run-1"));
         let run_json = reader
-            .lookup_run_board_json("proj-1", "run-1")
+            .lookup_run_board_json("proj-1", "run-1", Some("/custom/af/state/"))
             .expect("run json");
         assert_eq!(run_json["actions"][0]["op"], "approve");
+
+        let conn = rusqlite::Connection::open(dir.join("projection.db")).expect("open proj db");
+        conn.execute(
+            "UPDATE cards SET card_state = 'WORKING' WHERE project = 'proj-1' AND run = 'run-1'",
+            [],
+        )
+        .expect("revoke card");
+        drop(conn);
+        assert!(
+            reader
+                .lookup_run_board_json("proj-1", "run-1", Some("/custom/af/state/"))
+                .is_none()
+        );
         fs::remove_dir_all(dir).expect("cleanup");
     }
 }

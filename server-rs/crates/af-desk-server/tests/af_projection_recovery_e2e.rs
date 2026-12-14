@@ -1351,6 +1351,36 @@ async fn af_act_board_revalidation_and_computed_inbox_e2e() {
         af_desk_server::features::af_cli::attach_inbox::af_action_key(&approve_action)
             .expect("action key");
 
+    let decide_choice_argv = json!([
+        "decision",
+        "answer",
+        "--worktree",
+        "int-run-act-e2e",
+        "--run",
+        "run-act-e2e",
+        "--option",
+        "1",
+        "--if-unanswered",
+        "--",
+        "dec-e2e-1"
+    ]);
+    let decide_choice = json!({
+        "label": "Safe path",
+        "argv": decide_choice_argv
+    });
+    let decide_choice_key =
+        af_desk_server::features::af_cli::attach_inbox::af_action_choice_key(&decide_choice)
+            .expect("choice key");
+    let decide_action = json!({
+        "op": "decide",
+        "label": "Choose rollout",
+        "decision": "dec-e2e-1",
+        "question": "Which rollout?",
+        "choices": [decide_choice]
+    });
+    let decide_key = af_desk_server::features::af_cli::attach_inbox::af_action_key(&decide_action)
+        .expect("decide key");
+
     let board_file = root.join("board.json");
     let board_json = json!({
         "schema": "af-board/1",
@@ -1368,7 +1398,7 @@ async fn af_act_board_revalidation_and_computed_inbox_e2e() {
                     "origin": "card:act-1",
                     "desired": "live",
                     "card_state": "NEEDS_YOU",
-                    "actions": [approve_action]
+                    "actions": [approve_action, decide_action]
                 }],
                 "requests": [],
                 "cards": [{
@@ -1443,14 +1473,126 @@ async fn af_act_board_revalidation_and_computed_inbox_e2e() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{ok_act}");
+
+    let (st, ok_decide) = http_req(
+        port,
+        Method::POST,
+        "/api/af/act",
+        Some(json!({
+            "project": "proj-act-e2e",
+            "run": "run-act-e2e",
+            "op": "decide",
+            "index": 1,
+            "action_key": decide_key,
+            "choice": "Safe path",
+            "choice_key": decide_choice_key
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_decide}");
+
     let calls = fs::read_to_string(data_dir.join("af-calls.jsonl")).expect("af-calls.jsonl");
-    let matched = calls
+    let count_writes = |raw: &str| {
+        raw.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|v| v["kind"] == "write")
+            .count()
+    };
+    let matched_approve = calls
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .any(|v| v["kind"] == "write" && v["human"] == true && v["argv"] == approve_argv);
     assert!(
-        matched,
+        matched_approve,
         "af-calls.jsonl must log original approve argv with human:true"
+    );
+    let matched_decide = calls
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|v| v["kind"] == "write" && v["human"] == true && v["argv"] == decide_choice_argv);
+    assert!(
+        matched_decide,
+        "af-calls.jsonl must log original decide argv with human:true"
+    );
+    let writes_after_ok = count_writes(&calls);
+
+    fs::remove_file(&board_file).expect("break live board refresh");
+    let (st, refresh_fail_resp) = http_req(
+        port,
+        Method::POST,
+        "/api/af/act",
+        Some(json!({
+            "project": "proj-act-e2e",
+            "run": "run-act-e2e",
+            "op": "approve",
+            "index": 0,
+            "action_key": approve_key
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{refresh_fail_resp}");
+    assert_eq!(refresh_fail_resp["error"]["code"], "action_unavailable");
+
+    let revoked_board = json!({
+        "schema": "af-board/1",
+        "state_root": state_root.display().to_string(),
+        "global": { "hold": null, "roles": [] },
+        "self": { "version": "0.1.0" },
+        "projects": [{
+            "id": "proj-act-e2e",
+            "path": repo_dir.display().to_string(),
+            "kit": { "version": "2.0.0-alpha.2" },
+            "board": {
+                "schema": "af-board/1",
+                "runs": [{
+                    "run": "run-act-e2e",
+                    "origin": "card:act-1",
+                    "desired": "live",
+                    "card_state": "NEEDS_YOU",
+                    "actions": [approve_action]
+                }],
+                "requests": [],
+                "cards": [{
+                    "key": "act-1",
+                    "origin": "card:act-1",
+                    "title": "Act Card",
+                    "provider": "claude",
+                    "host": "host-1",
+                    "request_id": "req-act-1",
+                    "run": "run-act-e2e",
+                    "card_state": "WORKING"
+                }],
+                "prs": [],
+                "roles": [],
+                "scope": null,
+                "control": { "hold": null },
+                "project": { "id": "proj-act-e2e" },
+                "capacity": { "max_live_runs": 2, "counted": 1 }
+            }
+        }]
+    });
+    fs::write(&board_file, revoked_board.to_string()).expect("write revoked board");
+    let (st, revoked_resp) = http_req(
+        port,
+        Method::POST,
+        "/api/af/act",
+        Some(json!({
+            "project": "proj-act-e2e",
+            "run": "run-act-e2e",
+            "op": "approve",
+            "index": 0,
+            "action_key": approve_key
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{revoked_resp}");
+    assert_eq!(revoked_resp["error"]["code"], "action_unavailable");
+
+    let calls_after = fs::read_to_string(data_dir.join("af-calls.jsonl")).expect("af-calls.jsonl");
+    assert_eq!(
+        count_writes(&calls_after),
+        writes_after_ok,
+        "revoked live card and failed live refresh must produce 0 write CLI calls"
     );
     srv.shutdown().await;
 }

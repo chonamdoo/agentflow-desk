@@ -858,6 +858,62 @@ async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_compu
         assert_eq!(last_call["kind"], "write", "{endpoint}");
     }
 
+    let (st, hold_set) = h
+        .request(
+            Method::POST,
+            "/api/af/hold-global",
+            Some(json!({ "mode": "pause" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{hold_set}");
+    assert_eq!(
+        hold_set["code"], 0,
+        "real pinned af hold --global --pause must exit 0: {hold_set}"
+    );
+    let (st, compare_held) = h
+        .request(
+            Method::POST,
+            "/api/af/diagnostics/compare",
+            Some(json!({ "projectId": project_id })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{compare_held}");
+    assert_eq!(compare_held["code"], 0, "{compare_held}");
+    let board_held: Value = serde_json::from_str(compare_held["stdout"].as_str().unwrap().trim())
+        .expect("held board json");
+    assert_eq!(
+        board_held["control"]["hold"]["mode"], "pause",
+        "real pinned af ledger must reflect active hold: {board_held}"
+    );
+    let (st, hold_cleared) = h
+        .request(
+            Method::POST,
+            "/api/af/hold-global",
+            Some(json!({ "mode": "clear" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{hold_cleared}");
+    assert_eq!(
+        hold_cleared["code"], 0,
+        "real pinned af hold --global --clear must exit 0: {hold_cleared}"
+    );
+    let (st, compare_cleared) = h
+        .request(
+            Method::POST,
+            "/api/af/diagnostics/compare",
+            Some(json!({ "projectId": project_id })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{compare_cleared}");
+    assert_eq!(compare_cleared["code"], 0, "{compare_cleared}");
+    let board_cleared: Value =
+        serde_json::from_str(compare_cleared["stdout"].as_str().unwrap().trim())
+            .expect("cleared board json");
+    assert!(
+        board_cleared["control"]["hold"].is_null(),
+        "real pinned af ledger must reflect cleared hold: {board_cleared}"
+    );
+
     let (st, issued) = h
         .request(
             Method::POST,
@@ -882,7 +938,48 @@ async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_compu
     assert_eq!(st, StatusCode::OK, "{exchanged}");
     let std_token = exchanged["sessionToken"].as_str().unwrap().to_string();
 
+    let (st, issued_ro) = h
+        .request(
+            Method::POST,
+            "/api/network/mobile-pair",
+            Some(json!({ "scope": "mobile:readonly", "allowLoopback": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{issued_ro}");
+    let ro_code = issued_ro["code"].as_str().unwrap().to_string();
+    let (st, exchanged_ro) = send_with_bearer(
+        h.server().port(),
+        Method::POST,
+        "/api/auth/pair/exchange",
+        None,
+        Some(json!({
+            "code": ro_code,
+            "deviceName": "ReadonlyActPhone",
+            "scope": "mobile:readonly"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{exchanged_ro}");
+    let ro_token = exchanged_ro["sessionToken"].as_str().unwrap().to_string();
+
     let calls_before_rejections = count_af_calls(&h.data_dir);
+
+    let (st, ro_denied) = send_with_bearer(
+        h.server().port(),
+        Method::POST,
+        "/api/af/act",
+        Some(&ro_token),
+        Some(json!({
+            "project": project_id,
+            "run": "019a1b2c-3d4e-7f80-9123-456789abcd01",
+            "op": "approve",
+            "index": 0,
+            "action_key": approve_key
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{ro_denied}");
+    assert_ne!(ro_denied["error"]["code"], "owner_approval_required");
 
     let (st, non_owner) = send_with_bearer(
         h.server().port(),
@@ -902,6 +999,16 @@ async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_compu
     assert_eq!(non_owner["error"]["code"], "owner_approval_required");
 
     for (expected_status, expected_code, payload) in [
+        (
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            json!({
+                "project": project_id,
+                "run": "019a1b2c-3d4e-7f80-9123-456789abcd01",
+                "op": "approve",
+                "index": 0
+            }),
+        ),
         (
             StatusCode::BAD_REQUEST,
             "invalid_request",
@@ -983,7 +1090,17 @@ async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_compu
         "rejected /api/af/act calls must produce 0 CLI invocations"
     );
 
-    let (st, act_approve) = h
+    let count_write_calls = |dir: &Path| {
+        fs::read_to_string(dir.join("af-calls.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|v| v["kind"] == "write")
+            .count()
+    };
+    let writes_before_forged = count_write_calls(&h.data_dir);
+
+    let (st, forged_approve) = h
         .request(
             Method::POST,
             "/api/af/act",
@@ -996,22 +1113,10 @@ async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_compu
             })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{act_approve}");
-    let audit = fs::read_to_string(h.data_dir.join("af-calls.jsonl")).unwrap();
-    let approve_call: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
-    assert_eq!(approve_call["argv"], approve_argv);
-    assert_eq!(approve_call["human"], true);
-    assert_eq!(approve_call["kind"], "write");
-    assert_ne!(approve_call["argv"][0], "act");
-    assert!(
-        !act_approve["stderr"]
-            .as_str()
-            .unwrap_or("")
-            .contains("unknown or unsupported command"),
-        "{act_approve}"
-    );
+    assert_eq!(st, StatusCode::CONFLICT, "{forged_approve}");
+    assert_eq!(forged_approve["error"]["code"], "action_unavailable");
 
-    let (st, act_decide) = h
+    let (st, forged_decide) = h
         .request(
             Method::POST,
             "/api/af/act",
@@ -1026,18 +1131,12 @@ async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_compu
             })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{act_decide}");
-    let audit = fs::read_to_string(h.data_dir.join("af-calls.jsonl")).unwrap();
-    let decide_call: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
-    assert_eq!(decide_call["argv"], valid_choice_argv);
-    assert_eq!(decide_call["human"], true);
-    assert_eq!(decide_call["kind"], "write");
-    assert!(
-        !act_decide["stderr"]
-            .as_str()
-            .unwrap_or("")
-            .contains("unknown or unsupported command"),
-        "{act_decide}"
+    assert_eq!(st, StatusCode::CONFLICT, "{forged_decide}");
+    assert_eq!(forged_decide["error"]["code"], "action_unavailable");
+    assert_eq!(
+        count_write_calls(&h.data_dir),
+        writes_before_forged,
+        "stale/forged projection rows absent from real pinned af ledger must produce 0 write CLI calls"
     );
 
     h.shutdown().await;

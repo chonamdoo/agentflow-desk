@@ -350,11 +350,28 @@ fn build_board_action_resolution(
     json!({ "af": Value::Object(af) })
 }
 
+fn deterministic_board_entry_timestamp(entry: &ProjectedNeedsYouRun) -> String {
+    entry
+        .row_json
+        .as_ref()
+        .and_then(|row| {
+            row.get("waiting")
+                .and_then(|w| w.get("since"))
+                .and_then(Value::as_str)
+                .or_else(|| row.get("updated_at").and_then(Value::as_str))
+                .or_else(|| row.get("created_at").and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
+}
+
 fn computed_board_inbox(data_dir: &Path) -> Vec<InboxItemRecord> {
     let entries = ProjectionReader::for_data_dir(data_dir).list_needs_you_board_entries();
     let mut items = Vec::new();
-    let now = now_iso();
     for entry in entries {
+        let timestamp = deterministic_board_entry_timestamp(&entry);
         let actions = entry
             .row_json
             .as_ref()
@@ -416,8 +433,8 @@ fn computed_board_inbox(data_dir: &Path) -> Vec<InboxItemRecord> {
                     pr: None,
                     automation_run_id: None,
                     attempts: 1,
-                    created_at: now.clone(),
-                    updated_at: now.clone(),
+                    created_at: timestamp.clone(),
+                    updated_at: timestamp.clone(),
                     resolved_at: None,
                     resolution: Some(resolution),
                 });
@@ -454,8 +471,8 @@ fn computed_board_inbox(data_dir: &Path) -> Vec<InboxItemRecord> {
                     pr: None,
                     automation_run_id: None,
                     attempts: 1,
-                    created_at: now.clone(),
-                    updated_at: now.clone(),
+                    created_at: timestamp.clone(),
+                    updated_at: timestamp.clone(),
                     resolved_at: None,
                     resolution: Some(json!({
                         "af": {
@@ -639,5 +656,69 @@ mod tests {
         assert_eq!(slow_version["serverId"], fast_version["serverId"]);
         assert_eq!(slow_version["revision"], 1);
         assert_eq!(fast_version["revision"], 2);
+    }
+
+    #[test]
+    fn computed_board_inbox_is_deterministic_across_repeated_polls() {
+        let dir =
+            std::env::temp_dir().join(format!("af-computed-inbox-stable-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let snapshot = json!({
+            "schema": "af-board/1",
+            "state_root": "/tmp/state",
+            "global": { "hold": null, "roles": [] },
+            "self": { "version": "2.0.0-alpha.2" },
+            "projects": [{
+                "id": "proj-det",
+                "path": "/tmp/proj-det",
+                "kit": { "version": "2.0.0-alpha.2" },
+                "board": {
+                    "schema": "af-board/1",
+                    "runs": [{
+                        "run": "run-det-1",
+                        "origin": "card:det-1",
+                        "desired": "live",
+                        "card_state": "NEEDS_YOU",
+                        "waiting": { "kind": "human", "since": "2026-12-15T01:02:03Z" },
+                        "actions": [{
+                            "op": "approve",
+                            "label": "Approve deterministic",
+                            "approval_id": "tok-det",
+                            "argv": ["continue", "--run", "run-det-1", "--approve", "tok-det"]
+                        }]
+                    }],
+                    "requests": [],
+                    "cards": [{
+                        "key": "det-1",
+                        "origin": "card:det-1",
+                        "title": "Det Card",
+                        "provider": "claude",
+                        "host": "host-1",
+                        "request_id": "req-det-1",
+                        "run": "run-det-1",
+                        "card_state": "NEEDS_YOU"
+                    }],
+                    "prs": [],
+                    "roles": [],
+                    "scope": null,
+                    "control": { "hold": null },
+                    "project": { "id": "proj-det" },
+                    "capacity": { "max_live_runs": 2, "counted": 1 }
+                }
+            }]
+        });
+        assert!(
+            af_desk_db::ProjectionWriter::for_data_dir(&dir)
+                .apply_snapshot_json(&snapshot.to_string())
+                .expect("apply snapshot")
+                .is_complete()
+        );
+        let first = serde_json::to_value(computed_board_inbox(&dir)).expect("first");
+        std::thread::sleep(Duration::from_millis(15));
+        let second = serde_json::to_value(computed_board_inbox(&dir)).expect("second");
+        assert_eq!(first, second);
+        assert_eq!(first[0]["createdAt"], "2026-12-15T01:02:03Z");
+        assert_eq!(first[0]["updatedAt"], "2026-12-15T01:02:03Z");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 }
