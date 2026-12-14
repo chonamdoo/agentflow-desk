@@ -27,6 +27,7 @@ import {
 import { checksRunning } from "@/lib/transcript/checks";
 import { activeTurn, hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { latestFollowups } from "@/lib/transcript/timeline";
+import { cn } from "@/lib/utils";
 import { useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
 import { useNewSessionStore } from "@/stores/new-session";
@@ -328,7 +329,11 @@ export function ThreadView({
                     <>
                       {pinnedQuestion ? (
                         <div
-                          className="flex items-center gap-2 rounded-t-[16px] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_9%,var(--s1,var(--card)))] px-3.5 py-2 text-xs"
+                          className={cn(
+                            "flex items-center gap-[var(--s2u)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_9%,var(--s1,var(--card)))] px-[var(--s3_5u)] py-[var(--s2u)] text-xs",
+                            pinnedBanner &&
+                              "border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)]",
+                          )}
                           data-testid="pinned-question-strip"
                         >
                           <MessageCircleQuestion className="size-3.5 shrink-0 text-[var(--needs,var(--status-waiting))]" />
