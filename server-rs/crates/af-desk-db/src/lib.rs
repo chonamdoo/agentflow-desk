@@ -23,6 +23,7 @@ pub mod doctor_probe;
 pub mod factory;
 pub mod factory_duration;
 pub mod history_paging;
+pub mod lsp_install_intents;
 pub mod memory_scope;
 pub mod migrate;
 pub mod mobile_push;
@@ -100,6 +101,9 @@ pub use doctor_probe::{
 };
 pub use factory::{
     FACTORY_AUTONOMY_MODES, is_factory_autonomy_mode, normalize_factory_autonomy_mode,
+};
+pub use lsp_install_intents::{
+    ConsumeLspInstallCasInput, LspInstallCasOutcome, StoredLspInstallIntent,
 };
 pub use migrate::{DbError, DeskDb};
 pub use models::*;

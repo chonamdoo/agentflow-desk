@@ -238,6 +238,7 @@ fn init_git_repo(dir: &Path) {
 
 async fn wait_for_session_idle(harness: &DerivedHarness, session_id: &str) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut last_status = String::from("<missing>");
     loop {
         let (status, snap) = harness.call(Method::GET, "/api/snapshot", None).await;
         assert_eq!(status, StatusCode::OK);
@@ -246,14 +247,24 @@ async fn wait_for_session_idle(harness: &DerivedHarness, session_id: &str) -> Va
             .and_then(|arr| arr.iter().find(|s| s["id"] == session_id))
         {
             let st = sess["status"].as_str().unwrap_or("");
+            last_status = st.to_string();
             if matches!(st, "idle" | "completed" | "failed" | "interrupted") {
                 return sess.clone();
             }
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for session {session_id} to settle"
-        );
+        if tokio::time::Instant::now() >= deadline {
+            let (_, detail) = harness
+                .call(
+                    Method::GET,
+                    &format!("/api/sessions/{session_id}/snapshot"),
+                    None,
+                )
+                .await;
+            panic!(
+                "timed out waiting for session {session_id} to settle (last_status={last_status}, turns={})",
+                detail["turns"]
+            );
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -1392,18 +1403,30 @@ set -eu
 printf '%s\n' "$@" >> "{root_str}/agy-calls"
 if [ "${{1:-}}" = "acp" ]; then
   while IFS= read -r line; do
-    id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+    case "$line" in
+      *'"id":'*)
+        id=${{line#*'"id":'}}
+        id=${{id%%[!0-9]*}}
+        ;;
+      *)
+        id=""
+        ;;
+    esac
     case "$line" in
       *'"method":"initialize"'*)
+        printf 'initialize\n' >> "{root_str}/agy-acp-methods"
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
         ;;
       *'"method":"session/new"'*)
+        printf 'session/new\n' >> "{root_str}/agy-acp-methods"
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-c56-1","modes":{{"availableModes":[{{"id":"code","name":"Code"}},{{"id":"plan","name":"Plan"}}]}},"configOptions":[{{"id":"mode","type":"select","options":[{{"value":"code"}},{{"value":"plan"}}]}}]}}}}\n' "$id"
         ;;
       *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+        printf 'session/set\n' >> "{root_str}/agy-acp-methods"
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
         ;;
       *'"method":"session/prompt"'*)
+        printf 'session/prompt\n' >> "{root_str}/agy-acp-methods"
         printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-c56-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"AGY_C56_OK"}}}}}}}}\n'
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
         ;;
@@ -1590,14 +1613,48 @@ async fn c56_derived_handoff_and_review_enforce_permissions_lifecycle_and_zero_s
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{agy_writable_ho}");
-    let agy_child = wait_for_session_idle(
-        &harness,
-        agy_writable_ho["sessionId"].as_str().expect("agy child id"),
-    )
-    .await;
+    let agy_child_id = agy_writable_ho["sessionId"].as_str().expect("agy child id");
+    let agy_child = wait_for_session_idle(&harness, agy_child_id).await;
+    assert_eq!(agy_child["status"], "idle", "{agy_child}");
     assert_eq!(agy_child["provider"], "agy");
     assert_eq!(agy_child["autonomy"], "supervised");
     assert!(harness.root.join("agy-calls").exists());
+    let acp_methods = fs::read_to_string(harness.root.join("agy-acp-methods"))
+        .expect("fake agy must complete ACP JSON-RPC handshake");
+    let methods: Vec<&str> = acp_methods.lines().collect();
+    assert_eq!(
+        methods,
+        vec!["initialize", "session/new", "session/prompt"],
+        "unexpected ACP handshake methods: {methods:?}"
+    );
+    let (st, agy_detail) = harness
+        .call(
+            Method::GET,
+            &format!("/api/sessions/{agy_child_id}/snapshot"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{agy_detail}");
+    assert_eq!(
+        agy_detail["session"]["resumeToken"], "acp-c56-1",
+        "{agy_detail}"
+    );
+    let agy_turns = agy_detail["turns"].as_array().expect("agy turns");
+    assert_eq!(agy_turns.len(), 1, "{agy_detail}");
+    assert_eq!(agy_turns[0]["status"], "completed", "{agy_detail}");
+    assert!(agy_turns[0]["error"].is_null(), "{agy_detail}");
+    assert!(
+        agy_detail["items"].as_array().is_some_and(|items| {
+            items.iter().any(|entry| {
+                entry["item"]["kind"] == "assistant_message"
+                    && entry["item"]["status"] == "completed"
+                    && entry["item"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("AGY_C56_OK"))
+            })
+        }),
+        "expected completed AGY ACP reply in {agy_detail}"
+    );
 
     let db = Arc::clone(harness.server().state().db.as_ref().expect("server db"));
     db.set_estop(true).expect("enable estop");
