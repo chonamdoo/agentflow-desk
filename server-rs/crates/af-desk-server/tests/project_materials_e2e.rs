@@ -711,6 +711,22 @@ async fn b3_material_ref_guard_enforces_five_step_verification_across_all_five_r
     .await;
     assert_eq!(st, StatusCode::CREATED, "{room_b}");
 
+    let (st, _, room_mixed) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        "/api/bots/rooms",
+        Some(&json!({
+            "roomId": "room-mixed",
+            "name": "Mixed Room",
+            "mode": "coordinator",
+            "members": ["bot-a", "bot-b"],
+            "autoRun": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{room_mixed}");
+
     let (st, _, sess_a_resp) = request_with_body(
         harness.port(),
         Some(TOKEN),
@@ -807,6 +823,43 @@ async fn b3_material_ref_guard_enforces_five_step_verification_across_all_five_r
     });
 
     let baseline = db_counts(&harness.open_db());
+
+    af_desk_server::test_support::set_test_material_ref_guard_disabled(&harness.server, true);
+    for malformed_ref in [
+        json!("not-an-object"),
+        json!({ "id": doc_id, "projectId": "proj-a", "kind": "document" }),
+    ] {
+        let (unavail_st, _, unavail_resp) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::POST,
+            "/api/sessions",
+            Some(&json!({
+                "projectId": "proj-a",
+                "role": "agent",
+                "provider": "codex",
+                "purpose": "Summarize event draft",
+                "materialRef": malformed_ref
+            })),
+        )
+        .await;
+        assert_eq!(
+            unavail_st,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{unavail_resp}"
+        );
+        assert_eq!(
+            unavail_resp["error"]["code"],
+            json!("capability_unavailable")
+        );
+        assert_eq!(
+            unavail_resp["error"]["capability"],
+            json!("sessions.material_ref_guard")
+        );
+        assert_eq!(unavail_resp["error"]["reason"], json!("disabled"));
+    }
+    af_desk_server::test_support::set_test_material_ref_guard_disabled(&harness.server, false);
+    assert_eq!(db_counts(&harness.open_db()), baseline);
 
     for bad_material_ref in [
         json!("not-an-object"),
@@ -1001,6 +1054,31 @@ async fn b3_material_ref_guard_enforces_five_step_verification_across_all_five_r
 
     for (path, body) in [
         (
+            "/api/rooms/room-a/messages",
+            json!({
+                "body": "이 원고로 코드 변경하고 PR 검토해줘",
+                "autoRun": false,
+                "materialRef": valid_ref
+            }),
+        ),
+        (
+            "/api/bots/rooms/room-a/messages",
+            json!({
+                "body": "이 원고로 코드 변경하고 PR 검토해줘",
+                "autoRun": false,
+                "materialRef": valid_ref
+            }),
+        ),
+    ] {
+        let (st, _, resp) =
+            request_with_body(harness.port(), Some(TOKEN), Method::POST, path, Some(&body)).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{path} body step 5: {resp}");
+        assert_eq!(resp["error"]["code"], json!("material_request_mismatch"));
+    }
+    assert_eq!(db_counts(&harness.open_db()), baseline);
+
+    for (path, body) in [
+        (
             format!("/api/sessions/{sess_b}/messages"),
             json!({ "content": "요약해줘", "materialRef": valid_ref }),
         ),
@@ -1015,6 +1093,19 @@ async fn b3_material_ref_guard_enforces_five_step_verification_across_all_five_r
         (
             "/api/bots/rooms/room-b/messages".to_string(),
             json!({ "content": "요약해줘", "autoRun": false, "materialRef": valid_ref }),
+        ),
+        (
+            "/api/bots/rooms/room-mixed/messages".to_string(),
+            json!({ "content": "요약해줘", "autoRun": false, "materialRef": valid_ref }),
+        ),
+        (
+            "/api/rooms/room-mixed/messages".to_string(),
+            json!({
+                "content": "요약해줘",
+                "autoRun": false,
+                "replyTarget": { "mode": "all" },
+                "materialRef": valid_ref
+            }),
         ),
     ] {
         let (st, _, resp) = request_with_body(
@@ -1247,6 +1338,8 @@ async fn b2_bot_result_checklists_persist_without_approvals_and_enforce_guards()
     assert_eq!(patched["items"][0]["itemId"], json!("item-venue"));
     assert_eq!(patched["items"][0]["checked"], json!(true));
     assert!(patched["items"][0]["updatedAt"].as_str().is_some());
+    assert!(patched["items"][0].get("updatedByActor").is_none());
+    assert_eq!(patched["items"][0].as_object().expect("item obj").len(), 3);
 
     let (extra_field_st, _, extra_body) = request_with_body(
         harness.port(),
@@ -1432,6 +1525,55 @@ async fn b2_bot_result_checklists_persist_without_approvals_and_enforce_guards()
             json!("checklist_approval_block_conflict")
         );
     }
+
+    let (st, _, archived_bot_body) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        "/api/bots",
+        Some(&json!({
+            "botId": "bot-archived",
+            "slug": "bot-archived",
+            "displayName": "Archived Bot",
+            "role": "general",
+            "agentHarness": "codex",
+            "projectId": "proj-a"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{archived_bot_body}");
+    harness
+        .open_db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots SET state = 'archived' WHERE bot_id = 'bot-archived'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("archive bot");
+
+    let (arch_st, _, arch_body) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::PATCH,
+        "/api/bots/bot-archived/result-checklists/blk-archived/items/item-1",
+        Some(&json!({ "checked": true })),
+    )
+    .await;
+    assert_eq!(arch_st, StatusCode::CONFLICT, "{arch_body}");
+    assert_eq!(arch_body["error"]["code"], json!("bot_not_active"));
+    let archived_rows: i64 = harness
+        .open_db()
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM bot_result_checklist_items WHERE bot_id = 'bot-archived'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .expect("count archived checklist items");
+    assert_eq!(archived_rows, 0);
 
     harness.restart().await;
 

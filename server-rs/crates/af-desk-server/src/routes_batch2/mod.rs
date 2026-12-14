@@ -178,6 +178,8 @@ pub struct Batch2State {
     pub claude_sdk: Mutex<smalls::ClaudeSdkRuntimeState>,
     #[cfg(any(test, feature = "test-support"))]
     pub image_test_overrides: Mutex<smalls::ImageTestOverrides>,
+    #[cfg(any(test, feature = "test-support"))]
+    material_ref_guard_disabled: std::sync::atomic::AtomicBool,
 }
 
 impl Batch2State {
@@ -223,6 +225,23 @@ impl Batch2State {
         if let Ok(mut guard) = self.remote_image_grant_ttl.lock() {
             *guard = ttl;
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_test_material_ref_guard_disabled(&self, disabled: bool) {
+        self.material_ref_guard_disabled
+            .store(disabled, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn is_material_ref_guard_test_disabled(&self) -> bool {
+        self.material_ref_guard_disabled
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    pub(crate) fn is_material_ref_guard_test_disabled(&self) -> bool {
+        false
     }
 
     #[cfg(any(test, feature = "test-support"))]

@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 #[cfg(unix)]
@@ -32,6 +31,8 @@ pub const MAX_PREVIEW_BYTES: usize = 65_536;
 pub const MAX_TITLE_CHARS: usize = 140;
 pub const MAX_EXCERPT_CHARS: usize = 280;
 const MAX_HASH_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_QUERY_SCAN_FILES: usize = 250;
+const MAX_QUERY_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_WALK_ENTRIES: usize = 10_000;
 const MAX_WALK_DEPTH: usize = 12;
 const MAX_MATERIAL_REL_PATH_BYTES: usize = 4_096;
@@ -791,7 +792,7 @@ fn list_project_materials_on_disk(
     let scope = ProtectedScope::for_data_dir(data_dir);
     let mut visited = 0usize;
     let mut walk_truncated = false;
-    let mut candidates: Vec<(u128, String)> = Vec::new();
+    let mut candidates: Vec<(u128, String, u64)> = Vec::new();
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(canon_root.clone(), String::new(), 0)];
 
     while let Some((dir, rel_prefix, depth)) = stack.pop() {
@@ -854,7 +855,7 @@ fn list_project_materials_on_disk(
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_nanos())
                     .unwrap_or(0);
-                candidates.push((mtime_nanos, rel_posix));
+                candidates.push((mtime_nanos, rel_posix, meta.len()));
             }
         }
         if walk_truncated {
@@ -870,10 +871,30 @@ fn list_project_materials_on_disk(
 
     let mut matched: Vec<(u128, MaterialListItem)> = Vec::new();
     let mut more_available = walk_truncated;
-    for (_, rel_posix) in candidates {
+    let mut scanned_files = 0usize;
+    let mut scanned_bytes = 0u64;
+    for (_, rel_posix, approx_size) in candidates {
+        if query_lower.is_some() {
+            if scanned_files >= MAX_QUERY_SCAN_FILES || scanned_bytes >= MAX_QUERY_SCAN_BYTES {
+                more_available = true;
+                break;
+            }
+            let next_bytes = scanned_bytes.saturating_add(approx_size);
+            if next_bytes > MAX_QUERY_SCAN_BYTES {
+                more_available = true;
+                if approx_size > MAX_QUERY_SCAN_BYTES {
+                    continue;
+                }
+                break;
+            }
+            scanned_files += 1;
+        }
         let Ok(snap) = read_safe_material_file(&canon_root, &scope, &rel_posix) else {
             continue;
         };
+        if query_lower.is_some() {
+            scanned_bytes = scanned_bytes.saturating_add(snap.size_bytes.max(approx_size));
+        }
         if let Some(ref needle) = query_lower {
             let hit = snap.rel_path.to_lowercase().contains(needle)
                 || snap.title.to_lowercase().contains(needle)
@@ -1325,6 +1346,14 @@ fn parse_material_ref(
 fn material_ref_guard_capability_rejection(
     ctx: &MaterialGuardContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
+    if ctx.b2.is_material_ref_guard_test_disabled() {
+        return Some(crate::capability::unavailable_response(
+            crate::capability::Capability::SessionsMaterialRefGuard,
+            crate::capability::Reason::Disabled,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
     let row = crate::capability::rows()
         .find(|r| r.capability == crate::capability::Capability::SessionsMaterialRefGuard)?;
     let probe = crate::capability::ProbeCtx::default().with_data_dir(Some(ctx.data_dir));
@@ -1344,7 +1373,8 @@ fn material_ref_guard_capability_rejection(
 fn extract_request_text(body: &Value) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for key in [
-        "prompt", "content", "message", "bodyText", "text", "purpose", "title",
+        "prompt", "content", "message", "body", "bodyText", "text", "purpose", "title", "brief",
+        "task",
     ] {
         if let Some(s) = body
             .get(key)
@@ -1356,7 +1386,7 @@ fn extract_request_text(body: &Value) -> String {
         }
     }
     if let Some(input) = body.get("input").and_then(Value::as_object) {
-        for key in ["text", "prompt", "content"] {
+        for key in ["text", "prompt", "content", "body", "brief", "task"] {
             if let Some(s) = input
                 .get(key)
                 .and_then(Value::as_str)
@@ -1590,13 +1620,12 @@ fn verify_recipient_match_on_db(
                     "materialRef.projectId does not match the room coordinator bot's project.",
                 ));
             }
-            let bound_pids: BTreeSet<&str> = active_members
-                .iter()
-                .filter_map(|(_, pid)| pid.as_deref())
-                .collect();
-            if !bound_pids.is_empty() && !bound_pids.contains(material_project_id) {
+            if active_members.iter().any(|(_, pid)| {
+                pid.as_deref()
+                    .is_some_and(|bpid| bpid != material_project_id)
+            }) {
                 return Err(mismatch(
-                    "materialRef.projectId does not match any bound project in this room.",
+                    "materialRef.projectId conflicts with a targeted active room bot's bound project.",
                 ));
             }
             Ok(())
@@ -1609,12 +1638,15 @@ pub async fn verify_material_ref_for_send(
     body: &Value,
     target: MaterialSendTarget<'_>,
 ) -> Result<(), Box<Response<Full<Bytes>>>> {
-    let Some(material_ref) = parse_material_ref(body, ctx)? else {
+    if !body.get("materialRef").is_some_and(|v| !v.is_null()) {
         return Ok(());
-    };
+    }
     if let Some(resp) = material_ref_guard_capability_rejection(ctx) {
         return Err(Box::new(resp));
     }
+    let Some(material_ref) = parse_material_ref(body, ctx)? else {
+        return Ok(());
+    };
 
     if ctx.actor == SCOPE_MOBILE_READONLY {
         return Err(Box::new(json_error_opts(
@@ -1987,6 +2019,52 @@ mod tests {
             MaterialKind::Document,
             classify_request_intent(&edit_doc_req)
         ));
+
+        for field_req in [
+            json!({ "body": "이 원고로 코드 변경하고 PR 검토해줘" }),
+            json!({ "brief": "Please review pr and merge branch" }),
+            json!({ "task": "Apply patch and refactor code" }),
+        ] {
+            assert_eq!(
+                classify_request_intent(&field_req),
+                RequestExecutionClass::CodeModificationOrGitOps,
+                "{field_req}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_scan_budget_bounds_full_file_hashing_and_marks_truncated() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "af-materials-query-budget-{}-{nanos}",
+            std::process::id()
+        ));
+        let data_dir = root.join("data");
+        let proj_dir = root.join("proj");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        fs::create_dir_all(&proj_dir).expect("proj dir");
+        for idx in 0..=MAX_QUERY_SCAN_FILES {
+            fs::write(
+                proj_dir.join(format!("doc-{idx:03}.md")),
+                format!("# Note {idx}\nbody"),
+            )
+            .expect("write doc");
+        }
+        let resp = list_project_materials_on_disk(
+            "proj-budget",
+            &proj_dir,
+            &data_dir,
+            20,
+            Some("never-matching-needle-xyz"),
+        )
+        .expect("list materials");
+        assert!(resp.items.is_empty());
+        assert!(resp.truncated);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

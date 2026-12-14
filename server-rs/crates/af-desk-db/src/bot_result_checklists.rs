@@ -18,6 +18,8 @@ pub struct BotResultChecklistItemRecord {
     pub item_id: String,
     pub checked: bool,
     pub updated_at: String,
+    #[serde(skip_serializing, default)]
+    pub updated_by_actor: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,7 +202,7 @@ fn load_checklist_on_conn(
     block_id: &str,
 ) -> Result<BotResultChecklistResponse, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT item_id, conversation_id, checked, updated_at \
+        "SELECT item_id, conversation_id, checked, updated_at, updated_by_actor \
          FROM bot_result_checklist_items \
          WHERE bot_id = ?1 AND block_id = ?2 \
          ORDER BY item_id ASC",
@@ -210,12 +212,14 @@ fn load_checklist_on_conn(
         let conversation_id: Option<String> = r.get(1)?;
         let checked_int: i64 = r.get(2)?;
         let updated_at: String = r.get(3)?;
+        let updated_by_actor: String = r.get(4)?;
         Ok((
             conversation_id,
             BotResultChecklistItemRecord {
                 item_id,
                 checked: checked_int != 0,
                 updated_at,
+                updated_by_actor,
             },
         ))
     })?;
@@ -318,6 +322,14 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let bot = get_bot_on_conn(tx, input.bot_id)?;
                 let canonical_bot_id = bot["botId"].as_str().unwrap_or(input.bot_id).to_string();
+                if let Some(state) = bot.get("state").and_then(Value::as_str)
+                    && matches!(state, "archived" | "deleted")
+                {
+                    return Err(DbError::Conflict {
+                        code: "bot_not_active",
+                        message: format!("Bot {canonical_bot_id} is not active (state={state})"),
+                    });
+                }
                 ensure_not_approval_bearing_block_on_conn(tx, &canonical_bot_id, input.block_id)?;
 
                 if let Some(ref cid) = requested_conv {
