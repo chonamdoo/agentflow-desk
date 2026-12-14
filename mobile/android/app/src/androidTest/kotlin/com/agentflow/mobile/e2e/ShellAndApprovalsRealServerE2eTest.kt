@@ -14,6 +14,7 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -84,7 +85,7 @@ class ShellAndApprovalsRealServerE2eTest {
                         hasAnyNodeWithText("회귀 점검 1")
                 },
             )
-            composeRule.onAllNodesWithText("홈").onFirst().assertIsSelected()
+            composeRule.onNode(hasText("홈").and(isSelectable())).assertIsSelected()
             Thread.sleep(600L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-home")
 
@@ -108,8 +109,7 @@ class ShellAndApprovalsRealServerE2eTest {
             composeRule.waitForIdle()
             assertTrue("Must return to Home after prior session re-entry", waitForNode("홈", 15_000L))
 
-            composeRule.onAllNodesWithText("확인").onFirst().performClick()
-            composeRule.waitForIdle()
+            clickTab("확인")
             assertTrue(
                 "Authoritative empty approvals must render '확인 0' and '확인할 항목이 없습니다'",
                 waitForCondition(20_000L) {
@@ -124,14 +124,12 @@ class ShellAndApprovalsRealServerE2eTest {
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-confirm-empty")
 
-            composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
-            composeRule.waitForIdle()
+            clickTab("프로젝트")
             assertTrue("프로젝트 tab must load top bar", waitForCondition(15_000L) { hasAnyNodeWithText("프로젝트") })
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-projects")
 
-            composeRule.onAllNodesWithText("봇").onFirst().performClick()
-            composeRule.waitForIdle()
+            clickTab("봇")
             assertTrue(
                 "봇 tab must prioritize 개인 봇 and 그룹 대화",
                 waitForCondition(15_000L) {
@@ -142,8 +140,7 @@ class ShellAndApprovalsRealServerE2eTest {
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-bots")
 
             postControl(ctrlUrl, "/__test_ctrl/error500")
-            composeRule.onAllNodesWithText("확인").onFirst().performClick()
-            composeRule.waitForIdle()
+            clickTab("확인")
             assertTrue(
                 "HTTP 500 on /api/bots/approvals must render error card and NEVER collapse to empty",
                 waitForCondition(25_000L) {
@@ -166,10 +163,8 @@ class ShellAndApprovalsRealServerE2eTest {
             )
 
             postControl(ctrlUrl, "/__test_ctrl/cut")
-            composeRule.onAllNodesWithText("홈").onFirst().performClick()
-            composeRule.waitForIdle()
-            composeRule.onAllNodesWithText("확인").onFirst().performClick()
-            composeRule.waitForIdle()
+            clickTab("홈")
+            clickTab("확인")
             assertTrue(
                 "Network outage must show localized error with retry and NEVER collapse to empty",
                 waitForCondition(25_000L) {
@@ -194,10 +189,8 @@ class ShellAndApprovalsRealServerE2eTest {
             )
 
             postControl(ctrlUrl, "/__test_ctrl/create_approvals")
-            composeRule.onAllNodesWithText("홈").onFirst().performClick()
-            composeRule.waitForIdle()
-            composeRule.onAllNodesWithText("확인").onFirst().performClick()
-            composeRule.waitForIdle()
+            clickTab("홈")
+            clickTab("확인")
             assertTrue(
                 "Real pending approvals must appear with count 2",
                 waitForCondition(25_000L) {
@@ -266,8 +259,7 @@ class ShellAndApprovalsRealServerE2eTest {
             Thread.sleep(600L)
             composeRule.waitForIdle()
 
-            composeRule.onAllNodesWithText("홈").onFirst().performClick()
-            composeRule.waitForIdle()
+            clickTab("홈")
             assertTrue(
                 "Light Home screen must show live connected status and 2 starter cards before capture",
                 waitForCondition(25_000L) {
@@ -282,8 +274,7 @@ class ShellAndApprovalsRealServerE2eTest {
             Thread.sleep(600L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-home")
 
-            composeRule.onAllNodesWithText("확인").onFirst().performClick()
-            composeRule.waitForIdle()
+            clickTab("확인")
             assertTrue(
                 "Light theme 확인 tab must preserve empty state without fixed top global stop",
                 waitForCondition(15_000L) { hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다") },
@@ -292,13 +283,11 @@ class ShellAndApprovalsRealServerE2eTest {
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-confirm-empty")
 
-            composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
-            composeRule.waitForIdle()
+            clickTab("프로젝트")
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-projects")
 
-            composeRule.onAllNodesWithText("봇").onFirst().performClick()
-            composeRule.waitForIdle()
+            clickTab("봇")
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-bots")
         } finally {
@@ -311,6 +300,11 @@ class ShellAndApprovalsRealServerE2eTest {
                 }
             }
         }
+    }
+
+    private fun clickTab(label: String) {
+        composeRule.onNode(hasText(label).and(isSelectable())).assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
     }
 
     private fun completeInitialPairing() {
