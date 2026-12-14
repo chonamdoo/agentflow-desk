@@ -218,7 +218,6 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case realtimeEvent(DeskRoomEvent, receivedAt: Date)
     case awaitingReplyTimedOut(since: Date)
     case dismissError
-    case resetForConnectionChange
 }
 
 public enum RoomDetailEffect: Sendable, Equatable {
@@ -1160,9 +1159,6 @@ public struct RoomDetailReducer: MviReducer {
         case .dismissError:
             next.errorMessage = nil
             return ReduceResult(state: next)
-
-        case .resetForConnectionChange:
-            return ReduceResult(state: RoomDetailState())
         }
     }
 
