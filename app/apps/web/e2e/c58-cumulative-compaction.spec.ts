@@ -477,6 +477,27 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
           document.documentElement.style.colorScheme = mode;
         }, theme);
         await expect(tpage.getByTestId("right-sheet")).toBeVisible();
+        await expect
+          .poll(async () =>
+            tpage.evaluate(() => {
+              const vw = window.innerWidth;
+              const sheet = document.querySelector('[data-testid="right-sheet"]');
+              const sr = sheet?.getBoundingClientRect();
+              const tot = document.querySelector('[data-testid="details-total-tokens"]');
+              const tr = tot?.getBoundingClientRect();
+              return Boolean(
+                sr &&
+                  sr.width > 0 &&
+                  sr.right <= vw + 1 &&
+                  tr &&
+                  tr.width > 0 &&
+                  tr.height > 0 &&
+                  tr.left >= -1 &&
+                  tr.right <= vw + 1,
+              );
+            }),
+          )
+          .toBe(true);
         const sheetMetrics = await tpage.evaluate(() => {
           const vw = window.innerWidth;
           const sheet = document.querySelector('[data-testid="right-sheet"]');
@@ -485,8 +506,10 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
           const tr = tot?.getBoundingClientRect();
           return {
             overflowX: Math.max(0, document.documentElement.scrollWidth - vw),
-            sheetVisible: Boolean(sr && sr.width > 0 && sr.height > 0),
-            totInViewport: Boolean(tr && tr.width > 0 && tr.height > 0 && tr.right <= vw + 1),
+            sheetVisible: Boolean(sr && sr.width > 0 && sr.height > 0 && sr.right <= vw + 1),
+            totInViewport: Boolean(
+              tr && tr.width > 0 && tr.height > 0 && tr.left >= -1 && tr.right <= vw + 1,
+            ),
             bodyBg: getComputedStyle(document.body).backgroundColor,
           };
         });
