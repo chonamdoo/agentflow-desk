@@ -386,12 +386,7 @@ fn render_starter_cards_grid(
     on_select: StarterSelectAction,
 ) -> Div {
     let mut grid = match layout {
-        StarterGridLayout::ThreeColumn => div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_stretch()
-            .gap(px(space::S2_5U)),
+        StarterGridLayout::ThreeColumn => div().w_full().flex().flex_row().gap(px(space::S2_5U)),
         StarterGridLayout::SingleColumn => div().w_full().flex().flex_col().gap(px(space::S2U)),
     };
 
