@@ -2349,6 +2349,7 @@ pub struct DeskApp {
     pending_project_draft_prefill: Option<(String, String)>,
     project_tasks_scroll: ScrollHandle,
     home_starter_scroll: ScrollHandle,
+    home_request_banner_scroll: ScrollHandle,
     project_starter_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
     setup_state: SetupViewState,
@@ -5135,6 +5136,7 @@ impl DeskApp {
             pending_project_draft_prefill: None,
             project_tasks_scroll: ScrollHandle::new(),
             home_starter_scroll: ScrollHandle::new(),
+            home_request_banner_scroll: ScrollHandle::new(),
             project_starter_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             setup_state: SetupViewState::default(),
@@ -15676,10 +15678,9 @@ impl DeskApp {
                     .block()
                     .flex_shrink_0()
                     .w_full()
-                    .max_h(px(
-                        theme::space::S9U + theme::space::S9U + theme::space::S9U,
-                    ))
+                    .max_h(px(theme::space::S9U + theme::space::S8U))
                     .overflow_y_scroll()
+                    .track_scroll(&self.home_request_banner_scroll)
                     .child(status_wrap),
             );
         }
@@ -15689,6 +15690,9 @@ impl DeskApp {
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
                 .child(self.thread_pane.clone()),
         )
     }
@@ -16324,6 +16328,9 @@ impl DeskApp {
                         .flex_1()
                         .min_h_0()
                         .w_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
                         .child(self.thread_pane.clone()),
                 )
             }
