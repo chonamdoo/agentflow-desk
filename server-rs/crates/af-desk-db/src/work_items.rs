@@ -844,17 +844,31 @@ fn lookup_mutation_receipt_on_tx<T: for<'de> Deserialize<'de>>(
     Ok(Some(parsed))
 }
 
+struct MutationReceiptRecord<'a, T> {
+    session_id: &'a str,
+    idempotency_key: &'a str,
+    operation: &'a str,
+    actor: WorkItemActor,
+    request_fingerprint: &'a str,
+    response: &'a T,
+    seq: i64,
+    created_at: &'a str,
+}
+
 fn store_mutation_receipt_on_tx<T: Serialize>(
     tx: &Connection,
-    session_id: &str,
-    idempotency_key: &str,
-    operation: &str,
-    actor: WorkItemActor,
-    request_fingerprint: &str,
-    response: &T,
-    seq: i64,
-    created_at: &str,
+    receipt: MutationReceiptRecord<'_, T>,
 ) -> Result<(), DbError> {
+    let MutationReceiptRecord {
+        session_id,
+        idempotency_key,
+        operation,
+        actor,
+        request_fingerprint,
+        response,
+        seq,
+        created_at,
+    } = receipt;
     let response_json = serde_json::to_string(response).map_err(|err| DbError::InvalidInput {
         code: "invalid_work_item_payload",
         message: format!("Failed to encode idempotency receipt: {err}"),
@@ -1538,14 +1552,16 @@ impl DeskDb {
                     let now = now_iso();
                     store_mutation_receipt_on_tx(
                         tx,
-                        session_id,
-                        key,
-                        "upsert",
-                        actor,
-                        &fingerprint,
-                        &outcome,
-                        outcome.seq,
-                        &now,
+                        MutationReceiptRecord {
+                            session_id,
+                            idempotency_key: key,
+                            operation: "upsert",
+                            actor,
+                            request_fingerprint: &fingerprint,
+                            response: &outcome,
+                            seq: outcome.seq,
+                            created_at: &now,
+                        },
                     )?;
                 }
                 Ok(outcome)
@@ -1657,14 +1673,16 @@ impl DeskDb {
                     let now = now_iso();
                     store_mutation_receipt_on_tx(
                         tx,
-                        session_id,
-                        key,
-                        "batch_upsert",
-                        batch_actor,
-                        &fingerprint,
-                        &result,
-                        last_seq,
-                        &now,
+                        MutationReceiptRecord {
+                            session_id,
+                            idempotency_key: key,
+                            operation: "batch_upsert",
+                            actor: batch_actor,
+                            request_fingerprint: &fingerprint,
+                            response: &result,
+                            seq: last_seq,
+                            created_at: &now,
+                        },
                     )?;
                 }
                 Ok(result)
@@ -1854,14 +1872,16 @@ impl DeskDb {
                         let now = now_iso();
                         store_mutation_receipt_on_tx(
                             tx,
-                            session_id,
-                            key,
-                            "transition",
-                            input.actor,
-                            &fingerprint,
-                            &outcome,
-                            seq,
-                            &now,
+                            MutationReceiptRecord {
+                                session_id,
+                                idempotency_key: key,
+                                operation: "transition",
+                                actor: input.actor,
+                                request_fingerprint: &fingerprint,
+                                response: &outcome,
+                                seq,
+                                created_at: &now,
+                            },
                         )?;
                     }
                     return Ok(outcome);
@@ -1928,14 +1948,16 @@ impl DeskDb {
                 if let Some(ref key) = idempotency_key {
                     store_mutation_receipt_on_tx(
                         tx,
-                        session_id,
-                        key,
-                        "transition",
-                        input.actor,
-                        &fingerprint,
-                        &outcome,
-                        seq,
-                        &now,
+                        MutationReceiptRecord {
+                            session_id,
+                            idempotency_key: key,
+                            operation: "transition",
+                            actor: input.actor,
+                            request_fingerprint: &fingerprint,
+                            response: &outcome,
+                            seq,
+                            created_at: &now,
+                        },
                     )?;
                 }
                 Ok(outcome)

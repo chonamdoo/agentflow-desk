@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type BotRoomSummary,
@@ -17,6 +18,7 @@ import {
   postBotRoomMessage,
   postStopBotRoom,
 } from "@/components/bots/bots-api";
+import * as roomOutboxModule from "@/components/bots/room-outbox";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { newSessionDraftKey, useComposerStore } from "@/stores/composer";
@@ -218,30 +220,80 @@ describe("Group Room API clients (commitRoomCard, postBotRoomMessage, fetchBotRo
       );
 
     await postBotRoomMessage("room-alpha", {
+      clientMessageId: "intent-bot",
       content: "설계 확인",
       replyTarget: { mode: "bot", botId: "bot-architect" },
     });
     await postBotRoomMessage("room-alpha", {
+      clientMessageId: "intent-all",
       content: "모두 의견 주세요",
       replyTarget: { mode: "all" },
     });
     await postBotRoomMessage("room-alpha", {
+      clientMessageId: "intent-auto",
       content: "자동 라우팅",
     });
 
     expect(JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body))).toEqual({
+      clientMessageId: "intent-bot",
       content: "설계 확인",
       sendMode: "steer",
       replyTarget: { mode: "bot", botId: "bot-architect" },
     });
     expect(JSON.parse(String(fetchSpy.mock.calls[1]?.[1]?.body))).toEqual({
+      clientMessageId: "intent-all",
       content: "모두 의견 주세요",
       sendMode: "steer",
       replyTarget: { mode: "all" },
     });
     expect(JSON.parse(String(fetchSpy.mock.calls[2]?.[1]?.body))).toEqual({
+      clientMessageId: "intent-auto",
       content: "자동 라우팅",
       sendMode: "steer",
+    });
+  });
+
+  it("treats an empty 200 room send body as uncertain delivery and preserves 409 launchState", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            error: {
+              code: "room_queue_launch_uncertain",
+              message: "launch uncertain",
+              state: "unknown",
+            },
+            state: "unknown",
+            launchState: "unknown",
+          },
+          409,
+        ),
+      );
+
+    expect(
+      await postBotRoomMessage("room-alpha", {
+        clientMessageId: "intent-empty-200",
+        roomSendScope: "a".repeat(64),
+        content: "확인 불가 응답",
+      }),
+    ).toEqual({
+      ok: false,
+      error: "전송 결과를 확인하지 못했어요.",
+    });
+
+    expect(
+      await postBotRoomMessage("room-alpha", {
+        clientMessageId: "intent-unknown-409",
+        roomSendScope: "a".repeat(64),
+        content: "결과 불명",
+      }),
+    ).toEqual({
+      ok: false,
+      error: "launch uncertain",
+      statusCode: 409,
+      code: "room_queue_launch_uncertain",
+      launchState: "unknown",
     });
   });
 
@@ -253,6 +305,7 @@ describe("Group Room API clients (commitRoomCard, postBotRoomMessage, fetchBotRo
       );
 
     await postBotRoomMessage("room-att", {
+      clientMessageId: "intent-file",
       content: "첨부 확인",
       replyTarget: { mode: "bot", botId: "bot-research" },
       attachments: [
@@ -267,6 +320,7 @@ describe("Group Room API clients (commitRoomCard, postBotRoomMessage, fetchBotRo
     });
 
     expect(JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body))).toEqual({
+      clientMessageId: "intent-file",
       content: "첨부 확인",
       sendMode: "steer",
       replyTarget: { mode: "bot", botId: "bot-research" },
@@ -763,6 +817,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     fireEvent.submit(composerForm);
     await waitFor(() => {
       expect(onSendRoomMessage).toHaveBeenCalledWith("room-ux-1", {
+        clientMessageId: expect.stringMatching(/^[a-f0-9]{32}$/),
         content: "이 부분 조금 더 다듬어 주세요",
         sendMode: "steer",
         replyTarget: { mode: "bot", botId: "bot-architect" },
@@ -778,11 +833,15 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     fireEvent.submit(composerForm);
     await waitFor(() => {
       expect(onSendRoomMessage).toHaveBeenCalledWith("room-ux-1", {
+        clientMessageId: expect.stringMatching(/^[a-f0-9]{32}$/),
         content: "전체 의견 부탁드립니다",
         sendMode: "steer",
         replyTarget: { mode: "all" },
       });
     });
+    expect(onSendRoomMessage.mock.calls[0]?.[1]?.clientMessageId).not.toBe(
+      onSendRoomMessage.mock.calls[1]?.[1]?.clientMessageId,
+    );
   });
 
   it("hides workspace footer when neither workspaceLabel nor workspacePath is present", () => {
@@ -882,6 +941,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     fireEvent.submit(composerForm);
     await waitFor(() => {
       expect(onSendRoomMessage).toHaveBeenCalledTimes(2);
+      expect(onSendRoomMessage.mock.calls[1]).toEqual(firstCall);
     });
     await waitFor(() => {
       expect((roomInput as HTMLTextAreaElement).value).toBe("");
@@ -889,6 +949,324 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
       expect(screen.queryByText("plan.md")).toBeNull();
       expect(screen.queryByAltText("shot.png")).toBeNull();
     });
+  });
+
+  it("isolates a pending send by sender scope, blocks duplicate in-flight submits, and retries unchanged after halt", async () => {
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, error: "offline" })
+      .mockResolvedValueOnce({ ok: false, statusCode: 409, error: "conflict" })
+      .mockResolvedValueOnce({ ok: false, error: "lost" })
+      .mockResolvedValueOnce({ ok: false, statusCode: 403, error: "revoked" });
+    const client = createMockClient();
+    const view = (scope: string, state = "IDLE") => (
+      <ClientProvider client={client}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[
+            {
+              roomId: "same",
+              name: "same",
+              memberCount: 1,
+              activeChainStatus: "idle",
+              roomSendScope: scope,
+              state,
+              turnSeq: 4,
+            },
+          ]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="same"
+          onSendRoomMessage={send}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>
+    );
+    const scopeA = "a".repeat(64);
+    const { rerender } = render(view(scopeA));
+    const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+    const form = screen.getByTestId("room-composer-form");
+    await waitFor(() => expect(input.disabled).toBe(false));
+    fireEvent.change(input, { target: { value: "동일한 요청" } });
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+    await screen.findByText("같은 요청 다시 보내기");
+    expect(send).toHaveBeenCalledTimes(1);
+    rerender(view("b".repeat(64)));
+    await waitFor(() => expect(input.disabled).toBe(false));
+    expect(input.value).toBe("");
+    expect(screen.queryByText("같은 요청 다시 보내기")).toBeNull();
+    rerender(view(scopeA, "HALTED_LOOP"));
+    fireEvent.click(screen.getByText("같은 요청 다시 보내기"));
+    await screen.findByText("conflict");
+    expect(send.mock.calls[1]).toEqual(send.mock.calls[0]);
+    expect(screen.queryByText("같은 요청 다시 보내기")).toBeNull();
+    rerender(view(scopeA));
+    fireEvent.submit(form);
+    fireEvent.click(await screen.findByText("새 요청으로 편집"));
+    await waitFor(() => expect(input.disabled).toBe(false));
+    fireEvent.submit(form);
+    await screen.findByText("revoked");
+    expect(screen.queryByText("같은 요청 다시 보내기")).toBeNull();
+    expect(input.value).toBe("동일한 요청");
+    expect(new Set(send.mock.calls.map(([, payload]) => payload.clientMessageId)).size).toBe(3);
+  });
+
+  it("blocks re-POST on §39 409 unknown/reserved and exposes read-only status recheck only", async () => {
+    const refresh = vi.fn();
+    const send = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      statusCode: 409,
+      code: "room_queue_launch_uncertain",
+      launchState: "unknown" as const,
+      error: "launch state unknown",
+    });
+    const scope = "e".repeat(64);
+    render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[
+            {
+              roomId: "unknown-room",
+              name: "unknown-room",
+              memberCount: 1,
+              activeChainStatus: "idle",
+              roomSendScope: scope,
+            },
+          ]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="unknown-room"
+          onSendRoomMessage={send}
+          onRefreshRoom={refresh}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+    const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+    const form = screen.getByTestId("room-composer-form");
+    await waitFor(() => expect(input.disabled).toBe(false));
+    fireEvent.change(input, { target: { value: "불확정 요청" } });
+    fireEvent.submit(form);
+
+    const recheckBtn = await screen.findByTestId("room-composer-recheck-btn");
+    expect(screen.queryByTestId("room-composer-retry-btn")).toBeNull();
+    fireEvent.submit(form);
+    expect(send).toHaveBeenCalledTimes(1);
+
+    const beforeRefreshCalls = refresh.mock.calls.length;
+    fireEvent.click(recheckBtn);
+    expect(refresh).toHaveBeenCalledTimes(beforeRefreshCalls + 1);
+    expect(send).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByText("새 요청으로 편집"));
+    await waitFor(() => expect(input.disabled).toBe(false));
+    expect(input.value).toBe("불확정 요청");
+  });
+
+  it("reconciles §39.2 unknown/reserved via optional onRecheckRoomDelivery without auto-sending or fabricating endpoints", async () => {
+    const refresh = vi.fn();
+    const recheck = vi
+      .fn()
+      .mockResolvedValueOnce({ status: "unknown" as const, statusMessage: "still checking" })
+      .mockResolvedValueOnce({ status: "not_executed" as const });
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        statusCode: 409,
+        code: "room_queue_launch_uncertain",
+        launchState: "unknown" as const,
+        error: "launch state unknown",
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        statusCode: 409,
+        code: "room_queue_launch_reserved",
+        launchState: "reserved" as const,
+        error: "launch reserved",
+      });
+    const scope = "f".repeat(64);
+    render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[
+            {
+              roomId: "reconcile-room",
+              name: "reconcile-room",
+              memberCount: 1,
+              activeChainStatus: "idle",
+              roomSendScope: scope,
+            },
+          ]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="reconcile-room"
+          onSendRoomMessage={send}
+          onRefreshRoom={refresh}
+          onRecheckRoomDelivery={recheck}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+    const form = screen.getByTestId("room-composer-form");
+    await waitFor(() => expect(input.disabled).toBe(false));
+    fireEvent.change(input, { target: { value: "상태 조회 수렴 메시지" } });
+    fireEvent.submit(form);
+
+    const recheckBtn = await screen.findByTestId("room-composer-recheck-btn");
+    fireEvent.click(recheckBtn);
+    await waitFor(() => expect(recheck).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId("room-composer-retry-btn")).toBeNull();
+    expect(send).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(recheckBtn);
+    const retryBtn = await screen.findByTestId("room-composer-retry-btn");
+    expect(retryBtn).toBeTruthy();
+    expect(send).toHaveBeenCalledTimes(1);
+
+    fireEvent.submit(form);
+    const recheckBtn2 = await screen.findByTestId("room-composer-recheck-btn");
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1]?.[1]?.clientMessageId).toBe(send.mock.calls[0]?.[1]?.clientMessageId);
+
+    recheck.mockResolvedValueOnce({ status: "accepted" as const });
+    fireEvent.click(recheckBtn2);
+    await waitFor(() => expect(screen.queryByTestId("room-composer-recheck-btn")).toBeNull());
+    await waitFor(() => expect(input.disabled).toBe(false));
+    expect(input.value).toBe("");
+  });
+
+  it("deduplicates outbox hydration under React StrictMode so recoveryLost notice is preserved", async () => {
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce({ payload: null, recoveryLost: true, clonedFromParent: false })
+      .mockResolvedValue({ payload: null, recoveryLost: false, clonedFromParent: false });
+    const openSpy = vi.spyOn(roomOutboxModule, "openRoomOutbox").mockResolvedValue({
+      clonedFromParent: false,
+      read,
+      preSendCheck: vi
+        .fn()
+        .mockResolvedValue({ ok: true, clonedFromParent: false, keyLost: false }),
+      save: vi.fn().mockResolvedValue(undefined),
+      clear: vi.fn().mockResolvedValue(undefined),
+    });
+    const scope = "c".repeat(64);
+    const client = createMockClient();
+
+    render(
+      <StrictMode>
+        <ClientProvider client={client}>
+          <BotWorkspace
+            bots={SAMPLE_BOTS}
+            rooms={[
+              {
+                roomId: "strict-room",
+                name: "strict-room",
+                memberCount: 1,
+                activeChainStatus: "idle",
+                roomSendScope: scope,
+              },
+            ]}
+            needsYouCards={[]}
+            studios={[]}
+            afProjects={[]}
+            selectedRoomId="strict-room"
+            onSendRoomMessage={vi.fn()}
+            onDispatchTicket={vi.fn()}
+          />
+        </ClientProvider>
+      </StrictMode>,
+    );
+
+    const notice = await screen.findByTestId("room-outbox-recovery-lost-notice");
+    expect(notice.textContent).toContain("이전 전송 키가 유실되어");
+    expect(openSpy).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("re-persists active retry on bfcache resume and isolates ownership_conflict without throwing", async () => {
+    let resumeCallback: (() => void) | null = null;
+    const unsub = vi.fn(() => {
+      resumeCallback = null;
+    });
+    const save = vi.fn().mockResolvedValue(undefined);
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce({ payload: null, recoveryLost: false, clonedFromParent: false })
+      .mockResolvedValueOnce({ payload: null, recoveryLost: true, clonedFromParent: false })
+      .mockRejectedValueOnce(new roomOutboxModule.OutboxUnavailableError("ownership_conflict"));
+    const preSendCheck = vi
+      .fn()
+      .mockResolvedValue({ ok: true, clonedFromParent: false, keyLost: false });
+    vi.spyOn(roomOutboxModule, "openRoomOutbox").mockResolvedValue({
+      clonedFromParent: false,
+      read,
+      preSendCheck,
+      save,
+      clear: vi.fn().mockResolvedValue(undefined),
+      onResume: (listener) => {
+        resumeCallback = listener;
+        return unsub;
+      },
+    });
+    const send = vi.fn().mockResolvedValueOnce({ ok: false, error: "offline" });
+    const scope = "d".repeat(64);
+    const client = createMockClient();
+
+    render(
+      <ClientProvider client={client}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[
+            {
+              roomId: "bfcache-room",
+              name: "bfcache-room",
+              memberCount: 1,
+              activeChainStatus: "idle",
+              roomSendScope: scope,
+            },
+          ]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="bfcache-room"
+          onSendRoomMessage={send}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+    const form = screen.getByTestId("room-composer-form");
+    await waitFor(() => expect(input.disabled).toBe(false));
+    fireEvent.change(input, { target: { value: "bfcache 재저장 검증" } });
+    fireEvent.submit(form);
+    await screen.findByText("같은 요청 다시 보내기");
+    expect(save).toHaveBeenCalledTimes(1);
+
+    const firstResume = resumeCallback as (() => void) | null;
+    expect(firstResume).not.toBeNull();
+    firstResume?.();
+    await waitFor(() => {
+      expect(save).toHaveBeenCalledTimes(2);
+    });
+    expect(save.mock.calls[1]?.[0]).toEqual(save.mock.calls[0]?.[0]);
+
+    const secondResume = resumeCallback as (() => void) | null;
+    secondResume?.();
+    const isolatedNotice = await screen.findByTestId("room-outbox-unavailable-notice");
+    expect(isolatedNotice.textContent).toContain(
+      "다른 탭이 이 세션의 전송 기록을 소유하고 있어요.",
+    );
+    expect(unsub).toHaveBeenCalledTimes(1);
   });
 
   it("enforces 0-byte, 8 MB single, 12 MB total, and max-4 attachment limits in room composer", async () => {
@@ -1064,6 +1442,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     fireEvent.submit(screen.getByTestId("room-composer-form"));
     await waitFor(() => {
       expect(onSendRoomMessage).toHaveBeenCalledWith("room-reconcile", {
+        clientMessageId: expect.stringMatching(/^[a-f0-9]{32}$/),
         content: "다시 보내기",
         sendMode: "steer",
       });
@@ -1461,10 +1840,25 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     await screen.findByTestId("room-composer-error");
     expect(input.value).toBe("새 요청");
     expect(send.mock.calls.map(([, payload]) => payload)).toEqual([
-      { content: "추가 지시", sendMode: "steer" },
-      { content: "다음 요청", sendMode: "queue", turnSeq: 6 },
-      { content: "새 요청", sendMode: "stop_and_send", turnSeq: 6 },
+      {
+        clientMessageId: expect.stringMatching(/^[a-f0-9]{32}$/),
+        content: "추가 지시",
+        sendMode: "steer",
+      },
+      {
+        clientMessageId: expect.stringMatching(/^[a-f0-9]{32}$/),
+        content: "다음 요청",
+        sendMode: "queue",
+        turnSeq: 6,
+      },
+      {
+        clientMessageId: expect.stringMatching(/^[a-f0-9]{32}$/),
+        content: "새 요청",
+        sendMode: "stop_and_send",
+        turnSeq: 6,
+      },
     ]);
+    expect(new Set(send.mock.calls.map(([, payload]) => payload.clientMessageId)).size).toBe(3);
   });
 
   it("unifies Group Room Stop into the composer only and omits Stop buttons on WorkingRoom", async () => {

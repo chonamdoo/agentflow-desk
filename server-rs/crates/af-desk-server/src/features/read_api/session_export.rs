@@ -293,9 +293,7 @@ pub fn build_session_export_payload(
 
 #[cfg(test)]
 mod tests {
-    use af_desk_db::models::{
-        ItemRecord, SessionRecord, SessionWireRole, ThreadRecord, TurnRecord,
-    };
+    use af_desk_db::models::{ItemRecord, SessionRecord, ThreadRecord, TurnRecord};
     use serde_json::json;
 
     use super::build_session_export_payload;

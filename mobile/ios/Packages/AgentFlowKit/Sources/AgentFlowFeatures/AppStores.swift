@@ -44,6 +44,8 @@ public final class AppStores {
     public let qa: QaStore
     public let healthStudio: HealthStudioStore
     public let accountFailover: AccountFailoverStore
+    public let appUpdates: AppUpdateStore
+    public let networkReachability: NetworkReachabilityObserver
 
     public var onQaPushNavigation: ((QaPushNotificationPayload) -> Void)?
 
@@ -55,6 +57,9 @@ public final class AppStores {
     private let evidenceRepo: any EvidenceRepository
     private let pushRepo: any PushRegistrationRepository
     private let qaRepo: any QaRepository
+    private var lastConnectionProfileId: String?
+    private var lastConnectionEnvironmentId: String?
+    private var lastConnectionRequiresRepair = false
     #if canImport(UserNotifications)
     private var alertDelegate: ForegroundAlertDelegate?
     #endif
@@ -143,6 +148,8 @@ public final class AppStores {
         self.evidenceRepo = evidenceRepo
         self.pushRepo = pushRepo
         self.qaRepo = qaRepo
+        self.appUpdates = AppUpdateStoreFactory.make()
+        self.networkReachability = NetworkReachabilityObserver()
         let readStore = ReadNotificationStore()
         let qaAnchorStore = QaResumeAnchorStore()
         let approvalAlerts = ApprovalAlertService()
@@ -213,6 +220,8 @@ public final class AppStores {
                 case .fetchBots:
                     do {
                         dispatch(.loaded(try await botRepo.fetchBots()))
+                    } catch DomainError.noActiveProfile {
+                        dispatch(.resetForConnectionChange)
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(error.localizedDescription))
@@ -670,10 +679,20 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
                     }
-                case .sendPrompt(let text, let model, let sendToken):
+                case .sendPrompt(let text, let attachments, let model, let sendToken):
                     do {
-                        let receipt = try await projectRepo.sendOrchestratorPrompt(text, model: model)
-                        dispatch(.promptAccepted(sessionId: receipt.sessionId, status: receipt.status, sentText: text, sendToken: sendToken))
+                        let receipt = try await projectRepo.sendOrchestratorPrompt(text, model: model, attachments: attachments)
+                        dispatch(
+                            .promptAccepted(
+                                sessionId: receipt.sessionId,
+                                status: receipt.status,
+                                sentText: text,
+                                sendToken: sendToken,
+                                turnId: receipt.turnId,
+                                itemId: receipt.itemId,
+                                clientMessageId: receipt.clientMessageId
+                            )
+                        )
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.sendFailed(message: Self.errorMessage(error), sentText: text, sendToken: sendToken))
@@ -990,6 +1009,25 @@ public final class AppStores {
         #endif
     }
 
+    public func syncConnectionBoundary() {
+        let currentProfileId = connection.state.activeProfile?.id
+        let currentEnvironmentId = connection.state.activeProfile?.environmentId
+        let currentRequiresRepair = connection.state.requiresRepair
+        let switchedHost = currentProfileId != lastConnectionProfileId
+            || currentEnvironmentId != lastConnectionEnvironmentId
+        let repairedSession = lastConnectionRequiresRepair && !currentRequiresRepair
+        lastConnectionProfileId = currentProfileId
+        lastConnectionEnvironmentId = currentEnvironmentId
+        lastConnectionRequiresRepair = currentRequiresRepair
+        if switchedHost || repairedSession {
+            bots.send(.resetForConnectionChange)
+            orchestrator.send(.resetForConnectionChange)
+            projectSession.send(.resetForConnectionChange)
+            healthStudio.send(.resetForConnectionChange)
+            accountFailover.send(.resetForConnectionChange)
+        }
+    }
+
     public func syncSessionScope() {
         let scope = connection.state.activeProfile?.scope
         hostMode.send(.updateScope(scope))
@@ -1000,6 +1038,7 @@ public final class AppStores {
     public func refreshAll() {
         if let token = PushTokenCenter.shared.currentToken { registerPush(token: token) }
         connection.send(.load)
+        syncConnectionBoundary()
         syncSessionScope()
         board.send(.load)
         inbox.send(.load)
@@ -1151,6 +1190,7 @@ public final class AppStores {
             case .fetchSession(let sessionId, let generation):
                 fetchBox.activeFetch?.cancel()
                 fetchBox.activeFetch = Task {
+                    guard !Task.isCancelled else { return }
                     do {
                         let detail = try await projectRepo.fetchSessionDetail(sessionId: sessionId)
                         guard !Task.isCancelled else { return }
@@ -1368,6 +1408,7 @@ extension AppStores {
     }
 
     public func refreshData() {
+        syncConnectionBoundary()
         guard !connection.state.requiresRepair else { return }
         syncSessionScope()
         board.send(.load)

@@ -14,15 +14,20 @@ function Switch({
       data-slot="switch"
       data-size={size}
       className={cn(
-        "peer group/switch relative inline-flex shrink-0 items-center rounded-full border border-transparent transition-[background-color,box-shadow] duration-[var(--dur-1)] ease-[var(--e-out)] outline-none group-has-[:focus-visible]/field-label:border-transparent group-has-[:focus-visible]/field-label:ring-0 after:absolute after:-inset-x-3 after:-inset-y-2 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50 aria-invalid:border-failed aria-invalid:ring-2 aria-invalid:ring-failed/25 data-[size=default]:h-[20px] data-[size=default]:w-[36px] data-[size=sm]:h-[15px] data-[size=sm]:w-[26px] data-checked:bg-ember data-unchecked:bg-s3 data-unchecked:shadow-[inset_0_0_0_1px_var(--line-2)] data-disabled:cursor-not-allowed data-disabled:opacity-45",
+        "peer group/switch relative inline-flex shrink-0 items-center justify-center rounded-full border-0 outline-none data-disabled:cursor-not-allowed data-disabled:opacity-45 pointer-coarse:min-h-[calc(var(--s8u)-var(--s1u))] pointer-coarse:min-w-[calc(var(--s8u)-var(--s1u))]",
         className,
       )}
       {...props}
     >
-      <SwitchPrimitive.Thumb
-        data-slot="switch-thumb"
-        className="pointer-events-none block rounded-full bg-fg ring-0 transition-transform duration-[var(--dur-1)] ease-[var(--e-out)] group-data-[size=default]/switch:size-4 group-data-[size=sm]/switch:size-3 group-data-[size=default]/switch:data-checked:translate-x-[calc(100%+2px)] group-data-[size=sm]/switch:data-checked:translate-x-[calc(100%)] data-checked:bg-ember-ink group-data-[size=default]/switch:data-unchecked:translate-x-[1px] group-data-[size=sm]/switch:data-unchecked:translate-x-[1px]"
-      />
+      <span
+        data-slot="switch-track"
+        className="inline-flex shrink-0 items-center rounded-full border border-transparent transition-[background-color,box-shadow] duration-[var(--dur-1)] ease-[var(--e-out)] group-focus-visible/switch:border-ring group-focus-visible/switch:ring-2 group-focus-visible/switch:ring-ring/50 group-aria-invalid/switch:border-failed group-aria-invalid/switch:ring-2 group-aria-invalid/switch:ring-failed/25 group-data-[size=default]/switch:h-[20px] group-data-[size=default]/switch:w-[36px] group-data-[size=sm]/switch:h-[15px] group-data-[size=sm]/switch:w-[26px] group-data-[state=checked]/switch:bg-ember group-data-[state=unchecked]/switch:bg-s3 group-data-[state=unchecked]/switch:shadow-[inset_0_0_0_1px_var(--line-2)]"
+      >
+        <SwitchPrimitive.Thumb
+          data-slot="switch-thumb"
+          className="pointer-events-none block rounded-full bg-fg ring-0 transition-transform duration-[var(--dur-1)] ease-[var(--e-out)] group-data-[size=default]/switch:size-4 group-data-[size=sm]/switch:size-3 group-data-[size=default]/switch:data-checked:translate-x-[calc(100%+2px)] group-data-[size=sm]/switch:data-checked:translate-x-[calc(100%)] data-checked:bg-ember-ink group-data-[size=default]/switch:data-unchecked:translate-x-[1px] group-data-[size=sm]/switch:data-unchecked:translate-x-[1px]"
+        />
+      </span>
     </SwitchPrimitive.Root>
   );
 }

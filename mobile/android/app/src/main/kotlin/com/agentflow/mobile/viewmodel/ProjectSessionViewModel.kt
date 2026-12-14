@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.domain.mvi.ComposerDraftSnapshot
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
@@ -95,6 +96,13 @@ class ProjectSessionViewModel internal constructor(
     private val effectChannel = Channel<String>(Channel.BUFFERED)
     val messages: Flow<String> = effectChannel.receiveAsFlow()
 
+    private data class PendingSend(
+        val sessionId: String,
+        val submittedText: String,
+        val submittedAttachmentIds: Set<String>,
+        val preservesDraft: Boolean,
+    )
+
     private var loadJob: Job? = null
     private var pollJob: Job? = null
     private var pollJobIsActiveMode: Boolean = false
@@ -106,6 +114,39 @@ class ProjectSessionViewModel internal constructor(
     private var loadGeneration: Long = 0L
     private var lastProgressTurnId: String? = null
     private val terminalTurnIds = ArrayDeque<String>()
+    private val pendingSendsById = mutableMapOf<Long, PendingSend>()
+    private val draftsBySessionId = mutableMapOf<String, ComposerDraftSnapshot>()
+
+    fun resetConnection() {
+        visibleSessionId = null
+        activeSendId = null
+        loadGeneration += 1L
+        expectActivePollsRemaining = 0
+        lastProgressTurnId = null
+        terminalTurnIds.clear()
+        pendingSendsById.clear()
+        draftsBySessionId.clear()
+        loadJob?.cancel()
+        loadJob = null
+        pollJob?.cancel()
+        pollJob = null
+        pollJobIsActiveMode = false
+        realtimeJob?.cancel()
+        realtimeJob = null
+        mutableState.value = ProjectSessionUiState()
+    }
+
+    private fun saveCurrentSessionDraft() {
+        val current = mutableState.value
+        val sid = current.sessionId.trim()
+        if (sid.isEmpty()) return
+        val snapshot = ComposerDraftSnapshot(text = current.inputText, attachments = current.attachments)
+        if (snapshot.hasContent) {
+            draftsBySessionId[sid] = snapshot
+        } else {
+            draftsBySessionId.remove(sid)
+        }
+    }
 
     fun openSession(
         sessionId: String,
@@ -124,6 +165,7 @@ class ProjectSessionViewModel internal constructor(
                 isConnectionLost = false,
             )
         } else {
+            saveCurrentSessionDraft()
             activeSendId = null
             loadGeneration += 1L
             expectActivePollsRemaining = 0
@@ -136,10 +178,13 @@ class ProjectSessionViewModel internal constructor(
             pollJobIsActiveMode = false
             realtimeJob?.cancel()
             realtimeJob = null
+            val restoredDraft = draftsBySessionId[sessionId] ?: ComposerDraftSnapshot()
             ProjectSessionUiState(
                 sessionId = sessionId,
                 projectName = projectName,
                 session = cachedSession,
+                inputText = restoredDraft.text,
+                attachments = restoredDraft.attachments,
                 isLoading = true,
                 turnStartedAtEpochMs = cachedSession?.takeIf { it.isActiveTurn }?.let { resolveTurnStartMs(it.updatedAtEpochMs) },
             )
@@ -284,6 +329,7 @@ class ProjectSessionViewModel internal constructor(
 
     fun editInput(text: String) {
         mutableState.value = mutableState.value.copy(inputText = text, errorMessage = null)
+        saveCurrentSessionDraft()
     }
 
     fun addAttachment(attachment: ChatAttachmentDraft) {
@@ -301,6 +347,7 @@ class ProjectSessionViewModel internal constructor(
             attachments = (current.attachments + attachment).toImmutableList(),
             errorMessage = null,
         )
+        saveCurrentSessionDraft()
     }
 
     fun removeAttachment(attachmentId: String) {
@@ -309,6 +356,7 @@ class ProjectSessionViewModel internal constructor(
             attachments = current.attachments.filterNot { it.id == attachmentId }.toImmutableList(),
             errorMessage = null,
         )
+        saveCurrentSessionDraft()
     }
 
     fun reportAttachmentError(message: String) {
@@ -371,8 +419,15 @@ class ProjectSessionViewModel internal constructor(
         val sentSessionId = current.sessionId
         if (sentSessionId.isBlank() || (sentText.isEmpty() && sentAttachments.isEmpty()) || current.isSending) return
 
+        val sentAttachmentIds = sentAttachments.mapTo(mutableSetOf()) { it.id }
         val sendId = ++nextSendId
         activeSendId = sendId
+        pendingSendsById[sendId] = PendingSend(
+            sessionId = sentSessionId,
+            submittedText = sentText,
+            submittedAttachmentIds = sentAttachmentIds,
+            preservesDraft = preservesDraft,
+        )
         loadGeneration += 1L
         mutableState.value = current.copy(
             isSending = true,
@@ -383,14 +438,14 @@ class ProjectSessionViewModel internal constructor(
         viewModelScope.launch {
             repository.sendMessage(sentSessionId, sentText, current.selectedModel, sentAttachments)
                 .onSuccess {
+                    val pending = pendingSendsById.remove(sendId) ?: return@onSuccess
                     val latest = mutableState.value
-                    if (latest.sessionId == sentSessionId && activeSendId == sendId) {
+                    if (latest.sessionId == pending.sessionId && activeSendId == sendId) {
                         activeSendId = null
-                        val shouldClearInput = !preservesDraft && latest.inputText.trim() == sentText
-                        val sentIds = sentAttachments.mapTo(mutableSetOf()) { it.id }
+                        val shouldClearInput = !pending.preservesDraft && latest.inputText.trim() == pending.submittedText
                         mutableState.value = latest.copy(
                             inputText = if (shouldClearInput) "" else latest.inputText,
-                            attachments = latest.attachments.filterNot { it.id in sentIds }.toImmutableList(),
+                            attachments = latest.attachments.filterNot { it.id in pending.submittedAttachmentIds }.toImmutableList(),
                             isSending = false,
                             sendingAttachmentCount = 0,
                             submittedChoiceMessageId = choiceMessageId ?: latest.submittedChoiceMessageId,
@@ -399,20 +454,53 @@ class ProjectSessionViewModel internal constructor(
                             errorMessage = null,
                             isConnectionLost = false,
                         )
-                        if (visibleSessionId == sentSessionId) {
+                        saveCurrentSessionDraft()
+                        if (visibleSessionId == pending.sessionId) {
                             expectActivePollsRemaining = POST_SEND_EXPECT_ACTIVE_POLLS
                             loadInternal(
-                                sessionId = sentSessionId,
+                                sessionId = pending.sessionId,
                                 forcePoll = true,
                                 suppressFailureUi = mutableState.value.messages.isNotEmpty(),
                             )
+                        }
+                    } else if (!pending.preservesDraft) {
+                        if (latest.sessionId == pending.sessionId) {
+                            if (!latest.isSending) {
+                                val remainingText = if (latest.inputText.trim() == pending.submittedText) "" else latest.inputText
+                                val remainingAttachments = latest.attachments
+                                    .filterNot { it.id in pending.submittedAttachmentIds }
+                                    .toImmutableList()
+                                mutableState.value = latest.copy(
+                                    inputText = remainingText,
+                                    attachments = remainingAttachments,
+                                )
+                                saveCurrentSessionDraft()
+                            }
+                        } else {
+                            val saved = draftsBySessionId[pending.sessionId]
+                            if (saved != null) {
+                                val remainingText = if (saved.text.trim() == pending.submittedText) "" else saved.text
+                                val remainingAttachments = saved.attachments
+                                    .filterNot { it.id in pending.submittedAttachmentIds }
+                                    .toImmutableList()
+                                val reconciled = ComposerDraftSnapshot(
+                                    text = remainingText,
+                                    attachments = remainingAttachments,
+                                )
+                                if (reconciled.hasContent) {
+                                    draftsBySessionId[pending.sessionId] = reconciled
+                                } else {
+                                    draftsBySessionId.remove(pending.sessionId)
+                                }
+                            }
                         }
                     }
                 }
                 .onFailure { error ->
                     if (error is CancellationException) throw error
+                    val pending = pendingSendsById.remove(sendId) ?: return@onFailure
                     val latest = mutableState.value
-                    if (latest.sessionId == sentSessionId && activeSendId == sendId) {
+                    if (latest.sessionId == pending.sessionId && activeSendId == sendId) {
                         activeSendId = null
                         val msg = error.message ?: "메시지를 보내지 못했습니다"
                         val offlineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)

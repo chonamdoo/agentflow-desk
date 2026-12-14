@@ -1,7 +1,14 @@
 import type { GithubPrDetails } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { ArrowUpRight, ExternalLink, GitMerge, MessageSquare } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  ExternalLink,
+  GitMerge,
+  MessageSquare,
+  RefreshCw,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { Markdown } from "@/components/thread/markdown";
@@ -114,20 +121,57 @@ export function PrDetailsView({
     data: pr,
     error,
     isLoading,
+    isFetching,
+    refetch,
   } = useQuery({
     queryKey: ["github", "pr", prId],
     queryFn: () => client.github.pr(prId),
     refetchInterval: 30_000,
+    networkMode: "always",
+    retry: false,
   });
   if (isLoading)
     return (
-      <div className="space-y-2">
+      <div className="space-y-2" data-testid="pr-detail-loading">
         <Skeleton className="h-5 w-2/3" />
         <Skeleton className="h-24" />
       </div>
     );
-  if (error || !pr)
-    return <p className="text-xs text-status-failed">{error?.message ?? "PR not found"}</p>;
+  const mismatched = Boolean(pr && pr.id !== prId);
+  if (error || !pr || mismatched)
+    return (
+      <div
+        role="alert"
+        data-testid="pr-detail-error"
+        className="space-y-3 rounded-[var(--r-lg)] border border-[var(--line-2)] bg-[var(--sunk)] p-4"
+      >
+        <div className="flex items-start gap-2.5">
+          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-[var(--failed)]" />
+          <div className="min-w-0 flex-1 space-y-1">
+            <p className="text-xs font-medium text-[var(--fg)]">Couldn't load pull request</p>
+            <p className="break-words text-2xs text-[var(--fg3)]">
+              {error?.message ?? "PR not found"}
+            </p>
+            <p className="text-3xs text-[var(--fg4)]">
+              Retry only re-reads this pull request. No merge or state change is performed.
+            </p>
+          </div>
+        </div>
+        <Button
+          size="xs"
+          variant="outline"
+          data-testid="pr-detail-retry"
+          disabled={isFetching}
+          className="max-sm:min-h-11"
+          onClick={() => {
+            void refetch();
+          }}
+        >
+          <RefreshCw className={cn("size-3.5", isFetching && "animate-spin")} />
+          {isFetching ? "Retrying…" : "Retry"}
+        </Button>
+      </div>
+    );
 
   return (
     <div className="space-y-5" data-testid="pr-details">
