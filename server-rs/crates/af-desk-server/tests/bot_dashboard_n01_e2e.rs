@@ -2185,20 +2185,21 @@ async fn c13_r2_legacy_hash_upgrade_and_concurrent_publish_rollback_parity() {
         "sourceKind": "html_subset",
         "htmlSource": "<section><p>writer-two-payload</p></section>"
     });
+    let pages_path = format!("/api/bots/{bot_a}/pages");
     let ((st_r1, r1), (st_r2, r2)) = tokio::join!(
         send_request(
             port,
             "POST",
-            &format!("/api/bots/{bot_a}/pages"),
+            &pages_path,
             Some(TEST_TOKEN),
-            Some(&race_body_1),
+            Some(&race_body_1)
         ),
         send_request(
             port,
             "POST",
-            &format!("/api/bots/{bot_a}/pages"),
+            &pages_path,
             Some(TEST_TOKEN),
-            Some(&race_body_2),
+            Some(&race_body_2)
         )
     );
     assert_eq!(st_r1, StatusCode::CREATED, "{r1}");
