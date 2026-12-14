@@ -55,6 +55,7 @@
 | Web (모바일 하단 탭) | `testid:mobile-tab-home`, `testid:mobile-tab-inbox`, `testid:mobile-tab-projects`, `testid:mobile-tab-bots` | 좁은 뷰포트(`md:hidden`, `mobile-nav.tsx`) | 하단 탭 바에서 홈(`/`), 인박스(`/inbox`), 프로젝트(활성 프로젝트 경로 `/projects/$projectId` 또는 활성 프로젝트가 없으면 모바일 탐색 서랍 열기), 봇(`/bots`)으로 전환하며 현재 탭에 `data-active="true"`와 `aria-current="page"`를 반영한다. |
 | Web (세션 작업 기록) | `testid:work-items-tab-list`, `testid:work-items-tab-history`, `testid:work-items-refresh-btn`, `testid:work-item-title-input`, `testid:work-item-constraint-input`, `testid:work-item-create-btn` | 세션 상세 작업 기록 패널(`work-items-panel.tsx`, `run.done`과 분리된 복구 보조 원장) | `testid:work-items-tab-list`와 `testid:work-items-tab-history`로 열린 항목과 종결·변경 이력을 전환하고 `testid:work-items-refresh-btn`으로 목록·이력 쿼리를 새로고침한다. 쓰기 가능 세션에서 `testid:work-item-title-input`과 선택적 `testid:work-item-constraint-input`을 입력해 `testid:work-item-create-btn`으로 항목을 저장한다(읽기 전용 세션에서는 입력과 저장이 비활성화된다). |
 | Web (세션 자동 압축) | `testid:compaction-threshold-input`, `testid:compaction-apply-custom`, `testid:compaction-delegate-provider`, `testid:compaction-release-override` | 열린 세션의 상세 패널(`details-panel.tsx`, `PATCH /api/sessions/{id}`) | `testid:compaction-threshold-input`에 1–100% 임계값을 입력하고 `testid:compaction-apply-custom`으로 세션별 임계값(`autoCompactMode: "custom"`)을 저장한다. `testid:compaction-delegate-provider`로 프로바이더 기본 압축에 위임하거나 `testid:compaction-release-override`로 세션 덮어쓰기를 해제(`inherit`)하고 세션 사용량·스냅샷 상태를 갱신한다. |
+| Web (대화 최신 이동) | `testid:transcript-latest-btn` | 대화 타임라인을 위로 스크롤해 최하단이 아닌 상태(`transcript.tsx`) | 하단 고정 바(`transcript-latest-bar`)에 노출된 `testid:transcript-latest-btn`을 클릭하면 자동 스크롤 추적을 복원하고 최신 메시지로 이동한다. |
 
 ## 2. 1:1 봇 대화·스트리밍·단계 상태 (1:1 Bot Chat + Phase / Streaming)
 
@@ -114,6 +115,16 @@
 | iOS | `ios-id:deny-open`, `ios-id:deny-reason-field`, `ios-id:deny-send`, `ios-id:outbound-send-preview-card`, `ios-id:outbound-send-gate-notice`, `ios-id:halt-recheck`, `ios-id:host-boot-hold-resume-button`, `ios-id:host-remote-alive-banner` | 페어링된 iOS 세션(`mobile:standard` 권한) | 승인 상세에서 외부 전송 미리보기(`ios-id:outbound-send-preview-card`) 확인, 거절 시 `ios-id:deny-open` → `ios-id:deny-reason-field` → `ios-id:deny-send` → 전체 정지 시 `ios-id:halt-recheck` 표시, `boot-hold` 시 `ios-id:host-boot-hold-resume-button` 표시 |
 | Android | 전용 `testTag` 없음 (Compose 의미 라벨·텍스트 계층으로 확인) | 페어링된 Android 세션 | 인박스 승인·거절·전체 정지 배너 상태를 Android UI 계층에서 확인(읽기 전용 권한에서는 승인 버튼 비활성/차단 확인) |
 | Server API | `api:/api/inbox`, `api:/api/inbox/counts`, `api:/api/bots/estop`, `api:/api/host/resume` | 인증된 소유자 세션 | 인박스 집계·승인, E-Stop 래치 토글, `boot-hold` 해제 처리 |
+
+### 4.1 승인 검토 카드·확인 대화창·수정 제안 초안·모호 식별자 복귀 (#1299)
+
+세션 대화·인박스 승인 카드에서 근거 게이트를 확인한 뒤 1회 승인(확인 대화창 포함)·거절을 제출하고, 수정 제안을 원래 대화 입력창 초안으로만 전달하며, 식별자를 안전하게 확인할 수 없을 때 목록으로 복귀하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web (승인·확인·거절) | `testid:approval-allow-once-btn`, `testid:approval-confirm-once-btn`, `testid:approval-confirm-cancel-btn`, `testid:approval-deny-btn` | 대기 중인 승인 요청 카드(`approval-card.tsx`), 근거 차단 사유 없음 | `testid:approval-allow-once-btn` 클릭 시 `file_change`·`outside_worktree` 또는 상세 검토 화면에서는 확인 대화창(`approval-confirm-dialog`)을 열어 `testid:approval-confirm-once-btn`으로 1회 승인을 제출하거나 `testid:approval-confirm-cancel-btn`으로 닫고 트리거로 포커스를 복원한다. `testid:approval-deny-btn`은 거절을 제출해 인박스 항목을 정리하며, 오류 시 `stale_resync` 전환 후 스냅샷·세션을 재조회한다. |
+| Web (수정 제안 초안) | `testid:approval-revision-input`, `testid:approval-revision-fill-btn` | 비압축 승인 카드(`approval-card.tsx`) | `testid:approval-revision-input`에 수정 제안을 입력하고 `testid:approval-revision-fill-btn`을 누르면 원래 세션 컴포저 초안에 `[수정 요청 · {requestId}]` 형식으로 이어 붙여 포커스를 옮긴다(빈 입력 시 비활성, 자동 거절·즉시 전송 없음). |
+| Web (모호 식별자 복귀) | `testid:approval-review-fallback-btn` | 인박스 승인 요청 식별자를 안전하게 확인할 수 없는 상태(`approval-review-detail.tsx`) | `approval-review-ambiguous-fallback` 안내에서 `testid:approval-review-fallback-btn`을 클릭해 안전한 목록 화면으로 돌아간다. |
 
 ---
 
