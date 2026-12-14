@@ -1,7 +1,7 @@
 import type { AfCard, Snapshot } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
-import { GitBranch, Plus, ShieldAlert, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { ChevronDown, GitBranch, Plus, Search, ShieldAlert, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useHostControlLocks } from "@/components/shell/host-mode-banner";
 import { Button } from "@/components/ui/button";
@@ -30,6 +30,16 @@ import {
 } from "./af-request-banner-state";
 import { BEST_EFFORT_NOTICE, isBestEffortGrade, isBestEffortStdout } from "./af-scope-badge";
 import { AfStartDialog, type AfStartRefusalState } from "./af-start-dialog";
+import {
+  collectTaskStateOptions,
+  EMPTY_WORK_NAV_STATE,
+  escapeAttrValue,
+  formatTaskStateLabel,
+  isImeComposingEvent,
+  matchesAfCardFilter,
+  type TaskDetailTrigger,
+  useAfTaskNavStore,
+} from "./af-task-navigation";
 import { AfWorkflowDialog } from "./af-workflow-dialog";
 
 export { CardStateGlyph, cardStateBadgeClass } from "./af-card-row";
@@ -38,11 +48,13 @@ export function AfCardList({
   projectId,
   selectedRunId,
   onSelectRun,
+  onFilterChange,
   abortDeadlineMs = DEFAULT_ABORT_REQUEST_DEADLINE_MS,
 }: {
   projectId: string;
   selectedRunId?: string | null;
-  onSelectRun?: (runId: string | null) => void;
+  onSelectRun?: (runId: string | null, trigger?: TaskDetailTrigger) => void;
+  onFilterChange?: () => void;
   abortDeadlineMs?: number;
 }) {
   const client = useClient();
@@ -64,6 +76,14 @@ export function AfCardList({
     seq: number;
     trigger: "start" | "cancel";
   } | null>(null);
+  const [keyboardHint, setKeyboardHint] = useState<string | null>(null);
+  const navState = useAfTaskNavStore((s) => s.byProject[projectId] ?? EMPTY_WORK_NAV_STATE);
+  const setSearchQuery = useAfTaskNavStore((s) => s.setQuery);
+  const setStateFilter = useAfTaskNavStore((s) => s.setStateFilter);
+  const resetNavFilters = useAfTaskNavStore((s) => s.resetFilters);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const listContainerRef = useRef<HTMLDivElement>(null);
+  const isComposingRef = useRef(false);
   const attemptSeqRef = useRef(0);
   const deadlineTimersRef = useRef(
     new Map<string, { attemptId: number; timer: ReturnType<typeof setTimeout> }>(),
@@ -80,6 +100,7 @@ export function AfCardList({
     setWorkflowDialogCompositionId(null);
     setHasShownStartNotice(false);
     setBestEffortNotice(null);
+    setKeyboardHint(null);
     setRequestBanners({});
   }
 
@@ -104,6 +125,175 @@ export function AfCardList({
     ["WORKING", "QUEUED", "NEEDS_YOU", "IDLE", "PAUSED"].includes(card.card_state.toUpperCase()),
   );
   const empty = cards.length === 0 && runs.length === 0;
+  const stateOptions = collectTaskStateOptions(cards);
+  const hasActiveFilter = Boolean(navState.query.trim() || navState.stateFilter);
+  const filteredCards = cards.filter((card) =>
+    matchesAfCardFilter(
+      card,
+      card.run ? prMap.get(card.run) : undefined,
+      navState.query,
+      navState.stateFilter,
+    ),
+  );
+
+  const searchInputRefCallback = useCallback((node: HTMLInputElement | null) => {
+    searchInputRef.current = node;
+    if (!node) return;
+    const handleSlashShortcut = (event: KeyboardEvent) => {
+      if (
+        event.key !== "/" ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        isImeComposingEvent(event)
+      ) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"][data-state="open"], dialog[open]')) {
+        return;
+      }
+      event.preventDefault();
+      node.focus();
+      node.select();
+    };
+    document.addEventListener("keydown", handleSlashShortcut);
+    return () => {
+      document.removeEventListener("keydown", handleSlashShortcut);
+      if (searchInputRef.current === node) {
+        searchInputRef.current = null;
+      }
+    };
+  }, []);
+
+  const focusRowTriggerAt = (index: number) => {
+    const container = listContainerRef.current;
+    if (!container) return false;
+    const rows = container.querySelectorAll<HTMLElement>("[data-af-card-row]");
+    const targetRow = rows[index];
+    if (!targetRow) return false;
+    const trigger =
+      targetRow.querySelector<HTMLElement>('[data-af-nav-control="title"]') ??
+      targetRow.querySelector<HTMLElement>('[data-af-nav-control="run"]');
+    if (trigger) {
+      trigger.focus();
+      return true;
+    }
+    return false;
+  };
+
+  const handleQueryChange = (value: string) => {
+    setSearchQuery(projectId, value);
+    setKeyboardHint(null);
+    onFilterChange?.();
+  };
+
+  const handleStateFilterChange = (value: string) => {
+    setStateFilter(projectId, value);
+    setKeyboardHint(null);
+    onFilterChange?.();
+  };
+
+  const handleResetFilters = (resetAll: boolean) => {
+    if (resetAll) {
+      resetNavFilters(projectId);
+    } else {
+      setSearchQuery(projectId, "");
+    }
+    setKeyboardHint(null);
+    onFilterChange?.();
+    searchInputRef.current?.focus();
+  };
+
+  const handleSearchKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (
+      isImeComposingEvent(event, isComposingRef.current) ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey
+    ) {
+      return;
+    }
+    if (event.key === "Escape" && navState.query) {
+      event.preventDefault();
+      event.stopPropagation();
+      handleResetFilters(false);
+      return;
+    }
+    if (event.key === "ArrowDown" && filteredCards.length > 0) {
+      event.preventDefault();
+      focusRowTriggerAt(0);
+      return;
+    }
+    if (event.key === "Enter" && !event.repeat) {
+      if (filteredCards.length === 0) return;
+      event.preventDefault();
+      if (filteredCards.length === 1) {
+        const onlyCard = filteredCards[0];
+        if (!onlyCard?.run) {
+          setKeyboardHint("연결된 실행이 없는 작업입니다.");
+          return;
+        }
+        const escapedKey = escapeAttrValue(onlyCard.key);
+        const button =
+          listContainerRef.current?.querySelector<HTMLButtonElement>(
+            `[data-af-card-key="${escapedKey}"][data-af-nav-control="title"]`,
+          ) ??
+          listContainerRef.current?.querySelector<HTMLButtonElement>(
+            `[data-af-card-key="${escapedKey}"][data-af-nav-control="run"]`,
+          ) ??
+          null;
+        onSelectRun?.(onlyCard.run, {
+          cardKey: onlyCard.key,
+          runId: onlyCard.run,
+          control: button?.dataset.afNavControl === "run" ? "run" : "title",
+          element: button,
+        });
+        return;
+      }
+      if (focusRowTriggerAt(0)) {
+        setKeyboardHint("실행 번호를 확인하고 선택하세요.");
+      }
+    }
+  };
+
+  const handleRowsKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (
+      (event.key !== "ArrowDown" && event.key !== "ArrowUp") ||
+      isImeComposingEvent(event, isComposingRef.current) ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey
+    ) {
+      return;
+    }
+    const target = event.currentTarget;
+    const currentRow = target.closest<HTMLElement>("[data-af-card-row]");
+    if (!currentRow) return;
+    const neighbor =
+      event.key === "ArrowDown" ? currentRow.nextElementSibling : currentRow.previousElementSibling;
+    if (!(neighbor instanceof HTMLElement) || !neighbor.hasAttribute("data-af-card-row")) {
+      return;
+    }
+    const preferredControl = target.getAttribute("data-af-nav-control") === "run" ? "run" : "title";
+    const nextButton =
+      neighbor.querySelector<HTMLElement>(`[data-af-nav-control="${preferredControl}"]`) ??
+      neighbor.querySelector<HTMLElement>('[data-af-nav-control="title"]') ??
+      neighbor.querySelector<HTMLElement>('[data-af-nav-control="run"]');
+    if (nextButton) {
+      event.preventDefault();
+      nextButton.focus();
+    }
+  };
   const scopeGrade =
     project?.scope?.grade ??
     runs.find((run) => run.scope?.grade)?.scope?.grade ??
@@ -452,54 +642,157 @@ export function AfCardList({
           <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--sunk)] px-4 py-2.5 [box-shadow:inset_0_-1px_0_var(--line)]">
             <div className="flex flex-wrap items-center gap-2">
               <span className="t-3xs caps text-[var(--fg4)]">작업 카드 목록</span>
+              <span
+                data-testid="af-task-count"
+                className="chip t-3xs py-0.5 font-mono tabular-nums text-[var(--fg3)]"
+              >
+                {hasActiveFilter ? `${filteredCards.length} / ${cards.length}` : `${cards.length}`}
+              </span>
               {capacityBadge}
             </div>
             {startButton}
           </div>
-          {cards.map((card) => {
-            const run = card.run ? runMap.get(card.run) : undefined;
-            const pr = card.run ? prMap.get(card.run) : undefined;
-            const cancelTarget = card.run
-              ? `run:${card.run}`
-              : card.request_id
-                ? `request:${card.request_id}`
-                : `key:${card.key}`;
-            const actionKey = `${projectId}:card:${card.key}:${cancelTarget}`;
-            const cancelKey = `${projectId}:cancel:${cancelTarget}`;
-            const cancelBusy = pending.has(cancelKey);
-            const cardBanners = allBanners.filter((banner) => banner.target.cardKey === card.key);
-            const attachBlocked = findCardAttachBlocked(afState?.attach, projectId, card);
-            return (
-              <AfCardRow
-                key={`${projectId}:${card.key}`}
-                projectId={projectId}
-                card={card}
-                matchingRun={run}
-                matchingPr={pr}
-                attachBlocked={attachBlocked}
-                capacity={capacity}
-                grade={run?.scope?.grade ?? project?.scope?.grade ?? afState?.scope?.grade}
-                containment={project?.scope?.containment ?? afState?.scope?.containment}
-                selectedRunId={selectedRunId}
-                onSelectRun={onSelectRun}
-                onRestart={() => {
-                  setStartRefusal(null);
-                  setStartCard(card);
-                }}
-                busy={pending.has(actionKey) || cancelBusy}
-                cancelBusy={cancelBusy}
-                startLocked={startLocked}
-                mutationsLocked={mutationsLocked}
-                reachable={reachable}
-                requestBanners={cardBanners}
-                onAbortTarget={(target) => void runPinnedAbort(target, card.origin)}
-                onRetryBanner={(banner) => void runPinnedAbort(banner.target, card.origin)}
-                onRereadBoard={rereadBoard}
-                executeAf={executeAf(actionKey, cancelKey, card)}
-                onRenderReport={(report) => void client.reportAfRender(report).catch(() => {})}
-              />
-            );
-          })}
+          {cards.length > 0 && (
+            <div
+              data-testid="af-task-search-bar"
+              className="flex flex-wrap items-center gap-2 bg-[var(--s1)] px-4 py-2.5 [box-shadow:inset_0_-1px_0_var(--line)]"
+            >
+              <div className="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--bg)] px-[var(--s3u)] transition-colors focus-within:border-[var(--ember)] focus-within:ring-2 focus-within:ring-[color-mix(in_oklch,var(--ember)_28%,transparent)] md:min-h-9">
+                <Search className="size-3.5 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+                <input
+                  ref={searchInputRefCallback}
+                  type="search"
+                  value={navState.query}
+                  autoComplete="off"
+                  aria-label="작업 검색"
+                  aria-keyshortcuts="/"
+                  placeholder="제목, 실행 번호, PR #번호"
+                  data-testid="af-task-search-input"
+                  onChange={(event) => handleQueryChange(event.target.value)}
+                  onCompositionStart={() => {
+                    isComposingRef.current = true;
+                  }}
+                  onCompositionEnd={() => {
+                    isComposingRef.current = false;
+                  }}
+                  onKeyDown={handleSearchKeyDown}
+                  className="min-w-0 flex-1 bg-transparent py-1.5 text-xs text-[var(--fg)] placeholder:text-[var(--fg4)] focus:outline-none"
+                />
+                {navState.query ? (
+                  <button
+                    type="button"
+                    aria-label="검색어 지우기"
+                    data-testid="af-task-search-clear"
+                    onClick={() => handleResetFilters(false)}
+                    className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-[var(--fg3)] transition-colors hover:bg-[var(--s2)] hover:text-[var(--fg)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ember)]"
+                  >
+                    <X className="size-3.5" aria-hidden="true" />
+                  </button>
+                ) : (
+                  <kbd className="hidden shrink-0 rounded border border-[var(--line)] px-1.5 py-0.5 font-mono text-3xs text-[var(--fg4)] sm:inline-flex">
+                    /
+                  </kbd>
+                )}
+              </div>
+              <div className="relative shrink-0 max-md:max-w-[160px]">
+                <select
+                  aria-label="작업 상태"
+                  data-testid="af-task-state-filter"
+                  value={navState.stateFilter}
+                  onChange={(event) => handleStateFilterChange(event.target.value)}
+                  className="min-h-11 w-full cursor-pointer appearance-none rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--bg)] pl-[var(--s3u)] pr-9 text-xs text-[var(--fg)] transition-colors focus-visible:border-[var(--ember)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color-mix(in_oklch,var(--ember)_28%,transparent)] md:min-h-9"
+                >
+                  <option value="">모든 상태</option>
+                  {stateOptions.map((state) => (
+                    <option key={state} value={state}>
+                      {formatTaskStateLabel(state)}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown
+                  className="pointer-events-none absolute top-1/2 right-[var(--s3u)] size-3.5 -translate-y-1/2 text-[var(--fg3)]"
+                  aria-hidden="true"
+                />
+              </div>
+              {keyboardHint && (
+                <p
+                  role="status"
+                  data-testid="af-task-search-status"
+                  className="w-full text-2xs text-[var(--fg3)]"
+                >
+                  {keyboardHint}
+                </p>
+              )}
+            </div>
+          )}
+          <div ref={listContainerRef} data-testid="af-card-rows">
+            {filteredCards.length > 0 ? (
+              filteredCards.map((card) => {
+                const run = card.run ? runMap.get(card.run) : undefined;
+                const pr = card.run ? prMap.get(card.run) : undefined;
+                const cancelTarget = card.run
+                  ? `run:${card.run}`
+                  : card.request_id
+                    ? `request:${card.request_id}`
+                    : `key:${card.key}`;
+                const actionKey = `${projectId}:card:${card.key}:${cancelTarget}`;
+                const cancelKey = `${projectId}:cancel:${cancelTarget}`;
+                const cancelBusy = pending.has(cancelKey);
+                const cardBanners = allBanners.filter(
+                  (banner) => banner.target.cardKey === card.key,
+                );
+                const attachBlocked = findCardAttachBlocked(afState?.attach, projectId, card);
+                return (
+                  <AfCardRow
+                    key={`${projectId}:${card.key}`}
+                    projectId={projectId}
+                    card={card}
+                    matchingRun={run}
+                    matchingPr={pr}
+                    attachBlocked={attachBlocked}
+                    capacity={capacity}
+                    grade={run?.scope?.grade ?? project?.scope?.grade ?? afState?.scope?.grade}
+                    containment={project?.scope?.containment ?? afState?.scope?.containment}
+                    selectedRunId={selectedRunId}
+                    onSelectRun={onSelectRun}
+                    onNavKeyDown={handleRowsKeyDown}
+                    onRestart={() => {
+                      setStartRefusal(null);
+                      setStartCard(card);
+                    }}
+                    busy={pending.has(actionKey) || cancelBusy}
+                    cancelBusy={cancelBusy}
+                    startLocked={startLocked}
+                    mutationsLocked={mutationsLocked}
+                    reachable={reachable}
+                    requestBanners={cardBanners}
+                    onAbortTarget={(target) => void runPinnedAbort(target, card.origin)}
+                    onRetryBanner={(banner) => void runPinnedAbort(banner.target, card.origin)}
+                    onRereadBoard={rereadBoard}
+                    executeAf={executeAf(actionKey, cancelKey, card)}
+                    onRenderReport={(report) => void client.reportAfRender(report).catch(() => {})}
+                  />
+                );
+              })
+            ) : cards.length > 0 ? (
+              <div
+                data-testid="af-cards-search-empty"
+                className="flex flex-col items-center gap-2.5 px-4 py-10 text-center text-xs text-[var(--fg3)]"
+              >
+                <Search className="size-4 text-[var(--fg4)]" aria-hidden="true" />
+                <p className="font-medium text-[var(--fg)]">일치하는 작업이 없습니다</p>
+                <p>검색어나 상태를 바꿔 보세요.</p>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  data-testid="af-task-search-reset"
+                  onClick={() => handleResetFilters(true)}
+                >
+                  조건 초기화
+                </Button>
+              </div>
+            ) : null}
+          </div>
         </div>
       )}
       {startCard !== undefined && (

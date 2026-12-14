@@ -39,10 +39,10 @@ export function PageHeader({
       )}
       {icon && <span className="pi shrink-0 text-fg3 [&_svg]:size-[18px]">{icon}</span>}
       <h1 className="t min-w-[5rem] flex-1 truncate t-title text-fg sm:flex-none">{title}</h1>
-      {badges && <div className="flex shrink-0 items-center gap-1.5">{badges}</div>}
+      {badges && <div className="flex max-w-full flex-wrap items-center gap-1.5">{badges}</div>}
       {meta && <div className="m hidden truncate sm:block">{meta}</div>}
       {actions && (
-        <div className="ml-auto flex max-w-full shrink-0 items-center gap-1.5 overflow-x-auto">
+        <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center gap-[var(--s2u)] sm:flex-nowrap">
           {actions}
         </div>
       )}

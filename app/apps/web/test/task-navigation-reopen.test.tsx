@@ -1,0 +1,609 @@
+import {
+  type AfCard,
+  type AfPr,
+  type AfProjectState,
+  type AfRun,
+  Snapshot,
+} from "@codeden/contracts";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  extractPrNumber,
+  extractRunNumber,
+  matchesAfCardFilter,
+  useAfTaskNavStore,
+} from "@/components/af/af-task-navigation";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ClientProvider, type CodeDenClient } from "@/lib/api";
+import { createHttpClient } from "@/lib/api/http-client";
+import { createMockClient } from "@/lib/api/mock";
+import { snapshotKey } from "@/lib/queries";
+import { ProjectPage, type ProjectTab } from "@/routes/project";
+import { useConnectionStore } from "@/stores/connection";
+import { useLocaleStore } from "@/stores/locale";
+
+const PROJ_A = "proj-atlas-a";
+const PROJ_B = "proj-atlas-b";
+
+function padRun(n: number): string {
+  return String(n).padStart(3, "0");
+}
+
+function makeTaskFixture(projectId: string, count = 120): AfProjectState {
+  const states = ["WORKING", "NEEDS_YOU", "BLOCKED", "READY_TO_MERGE"] as const;
+  const cards: AfCard[] = [];
+  const runs: AfRun[] = [];
+  const prs: AfPr[] = [];
+  for (let i = 1; i <= count; i += 1) {
+    const run = padRun(i);
+    const dup = i === 47 || i === 107;
+    const cardState = dup ? "NEEDS_YOU" : (states[(i - 1) % states.length] ?? "WORKING");
+    const title = dup
+      ? "로그인 화면 검토"
+      : i === 12
+        ? "아주 긴 작업 제목이 모바일 390px 화면에서도 가로 넘침 없이 줄바꿈되고 닫기와 실행 번호 버튼과 겹치지 않아야 합니다"
+        : `작업 항목 ${run} 점검`;
+    cards.push({
+      key: `card:${run}`,
+      origin: `card:${run}`,
+      title,
+      provider: "codex",
+      host: "local",
+      run,
+      card_state: cardState,
+      project: projectId,
+    });
+    runs.push({
+      run,
+      project: projectId,
+      card_state: cardState,
+      worktree: `/repos/${projectId}/.worktrees/${run}`,
+    });
+    prs.push({
+      run,
+      sha: `sha${run}0000`,
+      url: `https://github.com/org/${projectId}/pull/${800 + i}`,
+      merged: false,
+    });
+  }
+  return {
+    id: projectId,
+    path: `/repos/${projectId}`,
+    cards,
+    runs,
+    prs,
+  };
+}
+
+async function buildSnapshot(afProjects: AfProjectState[]): Promise<Snapshot> {
+  const base = await createMockClient().getSnapshot();
+  const templateProject = base.projects.find((p) => p.kind === "local") ?? base.projects[0];
+  if (!templateProject) {
+    throw new Error("Mock snapshot must include at least one project");
+  }
+  const { github: _github, ...localBase } =
+    templateProject.kind === "github" ? templateProject : { ...templateProject, github: undefined };
+  const projects = afProjects.map((afProj, idx) => ({
+    ...localBase,
+    id: afProj.id,
+    name: idx === 0 ? "Atlas API" : "Atlas Web",
+    path: afProj.path ?? `/repos/${afProj.id}`,
+    kind: "local" as const,
+    autonomyMode: "assisted" as const,
+  }));
+  return Snapshot.parse({
+    ...base,
+    projects,
+    sessions: [],
+    af: {
+      projects: afProjects,
+      cards: afProjects.flatMap((p) => p.cards),
+      runs: afProjects.flatMap((p) => p.runs),
+    },
+  });
+}
+
+interface HarnessController {
+  setState?: (next: { projectId: string; tab: ProjectTab }) => void;
+}
+
+function ProjectHarnessView({
+  initialProjectId,
+  initialTab,
+  controller,
+}: {
+  initialProjectId: string;
+  initialTab: ProjectTab;
+  controller: HarnessController;
+}) {
+  const [state, setState] = useState<{ projectId: string; tab: ProjectTab }>({
+    projectId: initialProjectId,
+    tab: initialTab,
+  });
+  controller.setState = setState;
+  return <ProjectPage projectId={state.projectId} tab={state.tab} />;
+}
+
+function renderProjectHarness(
+  client: CodeDenClient,
+  initial: { projectId?: string; tab?: ProjectTab } = {},
+) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const controller: HarnessController = {};
+  const initialProjectId = initial.projectId ?? PROJ_A;
+  const initialTab = initial.tab ?? "work";
+
+  const router = createRouter({
+    routeTree: createRootRoute({
+      component: () => (
+        <ProjectHarnessView
+          initialProjectId={initialProjectId}
+          initialTab={initialTab}
+          controller={controller}
+        />
+      ),
+    }),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+
+  const view = render(
+    <ClientProvider client={client}>
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <RouterProvider router={router} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    </ClientProvider>,
+  );
+
+  return {
+    ...view,
+    queryClient,
+    setHarness(next: { projectId: string; tab: ProjectTab }) {
+      act(() => {
+        controller.setState?.(next);
+      });
+    },
+  };
+}
+
+beforeEach(() => {
+  useAfTaskNavStore.getState().resetAll();
+  useConnectionStore.getState().resetHostConnection();
+  act(() => {
+    useLocaleStore.getState().setLanguage("ko");
+  });
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe("Task navigation pure helpers (G2 run vs PR disambiguation)", () => {
+  it("distinguishes run numbers from linked PR numbers", () => {
+    const card047: AfCard = {
+      key: "card:047",
+      title: "로그인 화면 검토",
+      run: "047",
+      card_state: "NEEDS_YOU",
+      project: PROJ_A,
+    };
+    const pr847: AfPr = {
+      run: "047",
+      sha: "abcdef1",
+      url: "https://github.com/org/repo/pull/847",
+      merged: false,
+    };
+    const card847: AfCard = {
+      key: "card:847",
+      title: "다른 작업",
+      run: "847",
+      card_state: "WORKING",
+      project: PROJ_A,
+    };
+    const pr047: AfPr = {
+      run: "847",
+      sha: "fedcba1",
+      url: "https://github.com/org/repo/pull/47",
+      merged: false,
+    };
+
+    expect(extractRunNumber("047")).toBe("047");
+    expect(extractRunNumber("run-047")).toBe("047");
+    expect(extractPrNumber(pr847)).toBe("847");
+
+    expect(matchesAfCardFilter(card047, pr847, "047", "")).toBe(true);
+    expect(matchesAfCardFilter(card847, pr047, "047", "")).toBe(false);
+    expect(matchesAfCardFilter(card047, pr847, "run: 047", "")).toBe(true);
+    expect(matchesAfCardFilter(card847, pr047, "run: 047", "")).toBe(false);
+
+    expect(matchesAfCardFilter(card047, pr847, "PR #847", "")).toBe(true);
+    expect(matchesAfCardFilter(card847, pr047, "PR #847", "")).toBe(false);
+    expect(matchesAfCardFilter(card047, pr847, "#847", "")).toBe(true);
+    expect(matchesAfCardFilter(card847, pr047, "#847", "")).toBe(false);
+  });
+});
+
+describe("Task detail open, unified close, reopen, and focus restoration (W1 · W2 · U1)", () => {
+  it("opens detail from both title and run number, ignores independent row buttons, and does not substitute missing runs", async () => {
+    const fixture = makeTaskFixture(PROJ_A, 5);
+    fixture.cards.push({
+      key: "card:no-run",
+      title: "실행 미연결 작업",
+      run: null,
+      card_state: "IDLE",
+      project: PROJ_A,
+    });
+    const snapshot = await buildSnapshot([fixture]);
+    const afOps: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+        if (url.includes("/api/af/")) {
+          afOps.push(`${init?.method ?? "GET"} ${url}`);
+        }
+        return Response.json({ code: 0, stdout: "", stderr: "", timedOut: false });
+      }),
+    );
+
+    renderProjectHarness(createHttpClient("http://desk"));
+
+    const title001 = await screen.findByTestId("af-card-title-card:001");
+    expect(title001.tagName).toBe("BUTTON");
+    const noRunTitle = screen.getByTestId("af-card-title-card:no-run");
+    expect(noRunTitle.tagName).toBe("SPAN");
+    expect(screen.queryByTestId("af-card-select-run-null")).toBeNull();
+
+    const row001 = screen.getByTestId("af-card-card:001");
+    const pauseBtn = within(row001).getByTestId("af-action-pause");
+    expect(pauseBtn.closest("[data-af-nav-control]")).toBeNull();
+    fireEvent.click(pauseBtn);
+    expect(screen.queryByTestId("project-work-drawer")).toBeNull();
+
+    fireEvent.click(title001);
+    const drawer = await screen.findByTestId("project-work-drawer");
+    expect(within(drawer).getByText("Run 001")).toBeTruthy();
+    expect(within(drawer).getByTestId("af-run-panel-title").textContent).toBe("작업 항목 001 점검");
+
+    fireEvent.click(screen.getByTestId("af-run-panel-close"));
+    expect(screen.queryByTestId("project-work-drawer")).toBeNull();
+    expect(document.activeElement).toBe(title001);
+
+    const runBtn002 = screen.getByTestId("af-card-select-run-002");
+    expect(runBtn002.className).toContain("pr-[var(--s3u)]");
+    expect(runBtn002.className).toContain("min-h-11");
+    fireEvent.click(runBtn002);
+    const drawer2 = await screen.findByTestId("project-work-drawer");
+    expect(within(drawer2).getByText("Run 002")).toBeTruthy();
+
+    fireEvent.click(noRunTitle);
+    expect(within(drawer2).getByText("Run 002")).toBeTruthy();
+    expect(afOps.length).toBe(1);
+  });
+
+  it("reopens 047 on the very first click after topbar close, panel X, and Esc while restoring exact focus and scroll", async () => {
+    const fixture = makeTaskFixture(PROJ_A, 120);
+    const snapshot = await buildSnapshot([fixture]);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+        return Response.json({ code: 0, stdout: "", stderr: "", timedOut: false });
+      }),
+    );
+
+    renderProjectHarness(createHttpClient("http://desk"));
+
+    const title047 = await screen.findByTestId("af-card-title-card:047");
+    const runBtn047 = screen.getByTestId("af-card-select-run-047");
+    const scrollBox = screen.getByTestId("project-work-scroll");
+    scrollBox.scrollTop = 360;
+    fireEvent.scroll(scrollBox);
+
+    fireEvent.click(title047);
+    const drawer = await screen.findByTestId("project-work-drawer");
+    expect(drawer.className).toContain("max-md:absolute");
+    expect(drawer.className).toContain("max-md:inset-0");
+    expect(within(drawer).getByText("Run 047")).toBeTruthy();
+
+    const topToggle = screen.getByTestId("project-work-drawer-toggle");
+    expect(topToggle.className).not.toContain("max-md:hidden");
+    expect(topToggle.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(topToggle);
+
+    expect(screen.queryByTestId("project-work-drawer")).toBeNull();
+    expect(document.activeElement).toBe(title047);
+    expect(Math.abs(scrollBox.scrollTop - 360)).toBeLessThan(1);
+
+    fireEvent.click(title047);
+    expect(
+      within(await screen.findByTestId("project-work-drawer")).getByText("Run 047"),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("af-run-panel-close"));
+    expect(screen.queryByTestId("project-work-drawer")).toBeNull();
+    expect(document.activeElement).toBe(title047);
+
+    fireEvent.click(runBtn047);
+    expect(
+      within(await screen.findByTestId("project-work-drawer")).getByText("Run 047"),
+    ).toBeTruthy();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByTestId("project-work-drawer")).toBeNull();
+    expect(document.activeElement).toBe(runBtn047);
+    expect(Math.abs(scrollBox.scrollTop - 360)).toBeLessThan(1);
+
+    fireEvent.click(runBtn047);
+    expect(
+      within(await screen.findByTestId("project-work-drawer")).getByText("Run 047"),
+    ).toBeTruthy();
+  });
+
+  it("falls back to a safe focusable element when the trigger item disappears on refresh, and matches by stable ID on reorder", async () => {
+    const fixture = makeTaskFixture(PROJ_A, 3);
+    const initialSnapshot = await buildSnapshot([fixture]);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(initialSnapshot);
+        return Response.json({ code: 0, stdout: "", stderr: "", timedOut: false });
+      }),
+    );
+
+    const { queryClient } = renderProjectHarness(createHttpClient("http://desk"));
+
+    const title002 = await screen.findByTestId("af-card-title-card:002");
+    fireEvent.click(title002);
+    expect(await screen.findByTestId("project-work-drawer")).toBeTruthy();
+
+    const reorderedSnapshot = await buildSnapshot([
+      {
+        ...fixture,
+        cards: [...fixture.cards].reverse(),
+      },
+    ]);
+    act(() => {
+      queryClient.setQueryData(snapshotKey, reorderedSnapshot);
+    });
+    await waitFor(() => {
+      const rows = screen.getByTestId("af-card-rows").querySelectorAll("[data-af-card-row]");
+      expect(rows[0]?.getAttribute("data-af-card-key")).toBe("card:003");
+    });
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByTestId("project-work-drawer")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByTestId("af-card-title-card:002"));
+
+    fireEvent.click(screen.getByTestId("af-card-title-card:002"));
+    expect(await screen.findByTestId("project-work-drawer")).toBeTruthy();
+
+    const removedSnapshot = await buildSnapshot([
+      {
+        ...fixture,
+        cards: fixture.cards.filter((c) => c.key !== "card:002"),
+        runs: fixture.runs.filter((r) => r.run !== "002"),
+      },
+    ]);
+    act(() => {
+      queryClient.setQueryData(snapshotKey, removedSnapshot);
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("af-card-card:002")).toBeNull();
+    });
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByTestId("project-work-drawer")).toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement?.getAttribute("data-af-nav-control")).toBeTruthy();
+  });
+});
+
+describe("Task search, anti-mis-selection, IME safety, and empty reset (G2)", () => {
+  it("disambiguates same-title 047 and 107 without auto-opening multiple hits, respects IME, and resets empty search", async () => {
+    const fixture = makeTaskFixture(PROJ_A, 120);
+    const snapshot = await buildSnapshot([fixture]);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+        return Response.json({ code: 0, stdout: "", stderr: "", timedOut: false });
+      }),
+    );
+
+    renderProjectHarness(createHttpClient("http://desk"));
+
+    const searchInput = await screen.findByTestId<HTMLInputElement>("af-task-search-input");
+    const stateSelect = screen.getByTestId<HTMLSelectElement>("af-task-state-filter");
+    expect(screen.getByTestId("af-task-count").textContent).toBe("120");
+
+    fireEvent.change(searchInput, { target: { value: "로그인 화면 검토" } });
+    fireEvent.change(stateSelect, { target: { value: "NEEDS_YOU" } });
+    expect(screen.getByTestId("af-task-count").textContent).toBe("2 / 120");
+
+    const title047 = screen.getByTestId("af-card-title-card:047");
+    const title107 = screen.getByTestId("af-card-title-card:107");
+
+    searchInput.focus();
+    fireEvent.keyDown(searchInput, { key: "Enter" });
+    expect(screen.queryByTestId("project-work-drawer")).toBeNull();
+    expect(document.activeElement).toBe(title047);
+
+    fireEvent.keyDown(title047, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(title107);
+
+    fireEvent.click(title107);
+    expect(
+      within(await screen.findByTestId("project-work-drawer")).getByText("Run 107"),
+    ).toBeTruthy();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByTestId("project-work-drawer")).toBeNull();
+    expect(searchInput.value).toBe("로그인 화면 검토");
+    expect(stateSelect.value).toBe("NEEDS_YOU");
+    expect(document.activeElement).toBe(title107);
+
+    fireEvent.change(searchInput, { target: { value: "107" } });
+    fireEvent.keyDown(searchInput, { key: "Enter", keyCode: 229 });
+    expect(screen.queryByTestId("project-work-drawer")).toBeNull();
+
+    fireEvent.compositionStart(searchInput);
+    fireEvent.keyDown(searchInput, { key: "Enter" });
+    expect(screen.queryByTestId("project-work-drawer")).toBeNull();
+    fireEvent.compositionEnd(searchInput);
+
+    fireEvent.keyDown(searchInput, { key: "Enter" });
+    expect(
+      within(await screen.findByTestId("project-work-drawer")).getByText("Run 107"),
+    ).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    fireEvent.change(stateSelect, { target: { value: "" } });
+    fireEvent.change(searchInput, { target: { value: "PR #847" } });
+    expect(screen.getByTestId("af-task-count").textContent).toBe("1 / 120");
+    expect(screen.getByTestId("af-card-card:047")).toBeTruthy();
+
+    fireEvent.change(searchInput, { target: { value: "존재하지 않는 작업" } });
+    expect(screen.getByTestId("af-cards-search-empty")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("af-task-search-reset"));
+    expect(searchInput.value).toBe("");
+    expect(stateSelect.value).toBe("");
+    expect(screen.getByTestId("af-task-count").textContent).toBe("120");
+    expect(document.activeElement).toBe(searchInput);
+  });
+});
+
+describe("Per-project/tab state persistence & safe read-only detail recovery (G3 · R1)", () => {
+  it("isolates search, filter, and scroll per project and restores them across project and tab switches", async () => {
+    const fixtureA = makeTaskFixture(PROJ_A, 20);
+    const fixtureB = makeTaskFixture(PROJ_B, 10);
+    const snapshot = await buildSnapshot([fixtureA, fixtureB]);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+        return Response.json({ code: 0, stdout: "", stderr: "", timedOut: false });
+      }),
+    );
+
+    const harness = renderProjectHarness(createHttpClient("http://desk"));
+    const searchA = await screen.findByTestId<HTMLInputElement>("af-task-search-input");
+    const filterA = screen.getByTestId<HTMLSelectElement>("af-task-state-filter");
+    const scrollA = screen.getByTestId("project-work-scroll");
+
+    fireEvent.change(searchA, { target: { value: "012" } });
+    fireEvent.change(filterA, { target: { value: "READY_TO_MERGE" } });
+    scrollA.scrollTop = 240;
+    fireEvent.scroll(scrollA);
+
+    harness.setHarness({ projectId: PROJ_B, tab: "work" });
+    const searchB = await screen.findByTestId<HTMLInputElement>("af-task-search-input");
+    const filterB = screen.getByTestId<HTMLSelectElement>("af-task-state-filter");
+    const scrollB = screen.getByTestId("project-work-scroll");
+    expect(searchB.value).toBe("");
+    expect(filterB.value).toBe("");
+    expect(scrollB.scrollTop).toBe(0);
+
+    harness.setHarness({ projectId: PROJ_A, tab: "chat" });
+    expect(await screen.findByTestId("project-chat-view")).toBeTruthy();
+
+    harness.setHarness({ projectId: PROJ_A, tab: "work" });
+    const restoredSearch = await screen.findByTestId<HTMLInputElement>("af-task-search-input");
+    const restoredFilter = screen.getByTestId<HTMLSelectElement>("af-task-state-filter");
+    const restoredScroll = screen.getByTestId("project-work-scroll");
+    expect(restoredSearch.value).toBe("012");
+    expect(restoredFilter.value).toBe("READY_TO_MERGE");
+    expect(Math.abs(restoredScroll.scrollTop - 240)).toBeLessThan(1);
+  });
+
+  it("recovers missing detail, refetch failure, offline, and read-only using read-only GET only (zero POSTs) and ignores stale responses", async () => {
+    const fixtureA = makeTaskFixture(PROJ_A, 50);
+    const fixtureB = makeTaskFixture(PROJ_B, 5);
+    const missing047: AfProjectState = {
+      ...fixtureA,
+      runs: fixtureA.runs.filter((r) => r.run !== "047"),
+    };
+    const missingSnapshot = await buildSnapshot([missing047, fixtureB]);
+    const fullSnapshot = await buildSnapshot([fixtureA, fixtureB]);
+
+    let snapshotAttempt = 0;
+    let delayedReject: ((reason?: unknown) => void) | null = null;
+    const requests: Array<{ method: string; url: string }> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        requests.push({ method, url });
+        if (url.endsWith("/api/snapshot")) {
+          snapshotAttempt += 1;
+          if (snapshotAttempt === 1) return Response.json(missingSnapshot);
+          if (snapshotAttempt === 2) {
+            return new Response("upstream error", { status: 503 });
+          }
+          if (snapshotAttempt === 3) return Response.json(fullSnapshot);
+          return new Promise<Response>((_resolve, reject) => {
+            delayedReject = reject;
+          });
+        }
+        return Response.json({ code: 0, stdout: "", stderr: "", timedOut: false });
+      }),
+    );
+
+    const harness = renderProjectHarness(createHttpClient("http://desk"));
+
+    fireEvent.click(await screen.findByTestId("af-card-title-card:047"));
+    const missingPanel = await screen.findByTestId("af-run-detail-missing");
+    expect(within(missingPanel).getByText("상세를 불러오지 못했습니다")).toBeTruthy();
+    expect(
+      within(missingPanel).getByText("상세 정보만 다시 조회합니다. 작업은 다시 실행하지 않습니다."),
+    ).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.getState().markDisconnected(Date.now());
+    });
+    expect(screen.getByTestId("af-run-detail-offline")).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.getState().markHealthy(Date.now());
+      useConnectionStore.getState().setHostMode("quarantine");
+    });
+    expect(screen.getByTestId("af-run-detail-readonly")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("af-run-detail-retry"));
+    expect(await screen.findByTestId("af-run-detail-error")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("af-run-detail-retry"));
+    await waitFor(() => {
+      expect(screen.getByTestId("af-run-panel")).toBeTruthy();
+    });
+    expect(within(screen.getByTestId("af-run-panel")).getByText("Run 047")).toBeTruthy();
+    expect(screen.getByTestId("af-run-detail-readonly")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("af-run-detail-refresh"));
+    await waitFor(() => {
+      expect(delayedReject).not.toBeNull();
+    });
+
+    harness.setHarness({ projectId: PROJ_B, tab: "work" });
+    await screen.findByTestId("af-card-title-card:001");
+    act(() => {
+      delayedReject?.(new Error("stale project A failure"));
+    });
+    expect(screen.queryByTestId("af-run-detail-error")).toBeNull();
+    expect(screen.queryByTestId("project-work-drawer")).toBeNull();
+
+    const postRequests = requests.filter((r) => r.method.toUpperCase() !== "GET");
+    expect(postRequests).toEqual([]);
+  });
+});

@@ -1,4 +1,5 @@
 import { isFactoryMode } from "@codeden/contracts";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
   AlertTriangle,
@@ -10,14 +11,25 @@ import {
   MessageSquarePlus,
   PanelRightClose,
   PanelRightOpen,
+  RotateCcw,
   Settings2,
+  WifiOff,
+  X,
 } from "lucide-react";
-import { type CSSProperties, useEffect, useRef, useState } from "react";
+import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
 import { AfCardList } from "@/components/af/af-card-list";
 import { AfHoldBanner, AfHoldButton } from "@/components/af/af-hold-banner";
 import { AfKitInstallButton } from "@/components/af/af-kit-install-button";
 import { AfRunPanel } from "@/components/af/af-run-panel";
 import { AfScopeHeaderBadge, resolveAfScopeHeader } from "@/components/af/af-scope-badge";
+import {
+  getProjectWorkNavState,
+  isImeComposingEvent,
+  resolveRestoreFocusTarget,
+  type TaskDetailControl,
+  type TaskDetailTrigger,
+  useAfTaskNavStore,
+} from "@/components/af/af-task-navigation";
 import { AutomationsPanel } from "@/components/automations/automations-panel";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
 import { AutonomyModeButton } from "@/components/factory/autonomy-dialog";
@@ -28,13 +40,15 @@ import { ArchivedSessionsList, SessionsList } from "@/components/project/lists";
 import { NowNext } from "@/components/project/now-next";
 import { ProjectExecution } from "@/components/project/project-execution";
 import { ProjectSettings } from "@/components/project/project-settings";
+import { useHostControlLocks } from "@/components/shell/host-mode-banner";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { Button } from "@/components/ui/button";
 import { ProjectSpendCard } from "@/components/usage/project-spend-card";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useProjectStatus } from "@/lib/orchestration";
-import { useSnapshot } from "@/lib/queries";
+import { snapshotKey, useSnapshot } from "@/lib/queries";
 import { activeSessions, type SessionView, sessionCounts } from "@/lib/session-filter";
+import { cn } from "@/lib/utils";
 import { PageHeader } from "./page-header";
 import { PmPage } from "./pm";
 
@@ -64,19 +78,48 @@ export function ProjectPage({
   sessionView?: SessionView;
 }) {
   const { data } = useSnapshot();
+  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { t } = useI18n();
   const { work } = useProjectStatus(projectId);
+  const { disconnected, mutationsLocked } = useHostControlLocks();
+  const readOnly = mutationsLocked && !disconnected;
   const sessionsRef = useRef<HTMLElement>(null);
+  const workScrollRef = useRef<HTMLDivElement>(null);
+  const drawerRef = useRef<HTMLElement>(null);
+  const drawerCloseBtnRef = useRef<HTMLButtonElement>(null);
+  const originTriggerRef = useRef<{
+    projectId: string;
+    cardKey: string | null;
+    runId: string | null;
+    control: TaskDetailControl;
+    element: HTMLElement | null;
+  } | null>(null);
+  const pendingRestoreRef = useRef<{
+    origin: {
+      projectId: string;
+      cardKey: string | null;
+      runId: string | null;
+      control: TaskDetailControl;
+      element: HTMLElement | null;
+    } | null;
+    scrollTop: number;
+  } | null>(null);
+  const savedScrollTopRef = useRef(0);
+  const retrySeqRef = useRef(0);
+  const activeScopeRef = useRef<{ projectId: string; runId: string | null }>({
+    projectId: "",
+    runId: null,
+  });
+  const setWorkScrollTop = useAfTaskNavStore((s) => s.setScrollTop);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [detailRetrying, setDetailRetrying] = useState(false);
+  const [detailRetryError, setDetailRetryError] = useState<string | null>(null);
+  const [trackedScope, setTrackedScope] = useState({ projectId, tab });
   const showArchived = sessionView === "archived";
   const isSettingsView = tab === "settings";
   const primaryTab = normalizePrimaryTab(tab);
-
-  useEffect(() => {
-    if (showArchived) sessionsRef.current?.scrollIntoView({ block: "start" });
-  }, [showArchived]);
 
   const normPath = (p?: string | null) => (p || "").replace(/\\/g, "/").replace(/\/+$/, "");
   const project =
@@ -85,6 +128,162 @@ export function ProjectPage({
       const afProj = data.af?.projects?.find((af) => af.id === projectId);
       return Boolean(afProj && normPath(p.path) === normPath(afProj.path));
     });
+  const afProject = data?.af?.projects?.find(
+    (p) =>
+      p.id === projectId || Boolean(project?.path && normPath(p.path) === normPath(project.path)),
+  );
+  const effectiveAfProjId = afProject?.id ?? projectId;
+
+  if (trackedScope.projectId !== projectId || trackedScope.tab !== tab) {
+    setTrackedScope({ projectId, tab });
+    setSelectedRunId(null);
+    setDrawerOpen(false);
+    setDetailRetrying(false);
+    setDetailRetryError(null);
+    originTriggerRef.current = null;
+    pendingRestoreRef.current = null;
+    retrySeqRef.current += 1;
+  }
+
+  activeScopeRef.current = { projectId: effectiveAfProjId, runId: selectedRunId };
+
+  const closeDrawer = useCallback(
+    (_source: "top" | "x" | "esc" | "filter" | "switch", restoreFocus = true) => {
+      const origin = originTriggerRef.current;
+      const savedTop = savedScrollTopRef.current;
+      originTriggerRef.current = null;
+      retrySeqRef.current += 1;
+      setSelectedRunId(null);
+      setDrawerOpen(false);
+      setDetailRetrying(false);
+      setDetailRetryError(null);
+      if (restoreFocus) {
+        pendingRestoreRef.current = { origin, scrollTop: savedTop };
+      } else {
+        pendingRestoreRef.current = null;
+      }
+    },
+    [],
+  );
+
+  const handleRetryDetail = useCallback(async () => {
+    const targetProjectId = activeScopeRef.current.projectId;
+    const targetRunId = activeScopeRef.current.runId;
+    if (!targetRunId) return;
+    const seq = retrySeqRef.current + 1;
+    retrySeqRef.current = seq;
+    setDetailRetrying(true);
+    setDetailRetryError(null);
+    try {
+      await queryClient.refetchQueries({ queryKey: snapshotKey }, { throwOnError: true });
+    } catch (err) {
+      if (
+        retrySeqRef.current !== seq ||
+        activeScopeRef.current.projectId !== targetProjectId ||
+        activeScopeRef.current.runId !== targetRunId
+      ) {
+        return;
+      }
+      setDetailRetryError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (
+        retrySeqRef.current === seq &&
+        activeScopeRef.current.projectId === targetProjectId &&
+        activeScopeRef.current.runId === targetRunId
+      ) {
+        setDetailRetrying(false);
+      }
+    }
+  }, [queryClient]);
+
+  const workScrollRefCallback = useCallback(
+    (node: HTMLDivElement | null) => {
+      workScrollRef.current = node;
+      if (!node || showArchived) return;
+      const targetTop = getProjectWorkNavState(effectiveAfProjId).scrollTop;
+      node.scrollTop = targetTop;
+      savedScrollTopRef.current = targetTop;
+      const rafId = requestAnimationFrame(() => {
+        if (workScrollRef.current === node) {
+          node.scrollTop = targetTop;
+        }
+      });
+      return () => {
+        cancelAnimationFrame(rafId);
+        if (workScrollRef.current === node) {
+          workScrollRef.current = null;
+        }
+      };
+    },
+    [effectiveAfProjId, showArchived],
+  );
+
+  const drawerRefCallback = useCallback(
+    (node: HTMLElement | null) => {
+      drawerRef.current = node;
+      if (!node) return;
+      const initialFocus = drawerCloseBtnRef.current ?? node;
+      initialFocus.focus({ preventScroll: true });
+
+      const handleEscape = (event: KeyboardEvent) => {
+        if (
+          event.key !== "Escape" ||
+          isImeComposingEvent(event) ||
+          event.altKey ||
+          event.ctrlKey ||
+          event.metaKey
+        ) {
+          return;
+        }
+        const openDialogs = document.querySelectorAll(
+          '[role="dialog"][data-state="open"], dialog[open]',
+        );
+        for (const dialog of openDialogs) {
+          if (dialog !== node) return;
+        }
+        event.preventDefault();
+        closeDrawer("esc", true);
+      };
+      document.addEventListener("keydown", handleEscape);
+      return () => {
+        document.removeEventListener("keydown", handleEscape);
+        if (drawerRef.current === node) {
+          drawerRef.current = null;
+        }
+        const pending = pendingRestoreRef.current;
+        if (!pending) return;
+        pendingRestoreRef.current = null;
+        const scrollEl = workScrollRef.current;
+        if (scrollEl) {
+          scrollEl.scrollTop = pending.scrollTop;
+        }
+        const target = resolveRestoreFocusTarget(scrollEl, pending.origin);
+        target?.focus({ preventScroll: true });
+        if (scrollEl) {
+          scrollEl.scrollTop = pending.scrollTop;
+        }
+        queueMicrotask(() => {
+          const currentScrollEl = workScrollRef.current;
+          if (!currentScrollEl || drawerRef.current) return;
+          if (
+            document.activeElement === document.body ||
+            !document.activeElement ||
+            !document.activeElement.isConnected
+          ) {
+            const fallbackTarget = resolveRestoreFocusTarget(currentScrollEl, pending.origin);
+            fallbackTarget?.focus({ preventScroll: true });
+            currentScrollEl.scrollTop = pending.scrollTop;
+          }
+        });
+      };
+    },
+    [closeDrawer],
+  );
+
+  useEffect(() => {
+    if (showArchived) sessionsRef.current?.scrollIntoView({ block: "start" });
+  }, [showArchived]);
+
   if (!data) return null;
   if (!project) {
     return (
@@ -116,22 +315,49 @@ export function ProjectPage({
     ...(showArchived ? { archived: true } : {}),
   };
 
-  const afProject = data.af?.projects?.find(
-    (p) =>
-      p.id === projectId || Boolean(project?.path && normPath(p.path) === normPath(project.path)),
-  );
-  const effectiveAfProjId = afProject?.id ?? projectId;
   const kit = afProject?.kit;
+  const cards =
+    afProject?.cards ??
+    data.af?.cards?.filter((c) => c.project === effectiveAfProjId || c.project === projectId) ??
+    [];
   const runs =
     afProject?.runs ??
     data.af?.runs?.filter((r) => r.project === effectiveAfProjId || r.project === projectId) ??
     [];
   const selectedRun = selectedRunId ? runs.find((r) => r.run === selectedRunId) : null;
+  const selectedCard = selectedRunId ? cards.find((c) => c.run === selectedRunId) : null;
   const scopeHeaderInfo = resolveAfScopeHeader(data.af, afProject, runs, selectedRun);
 
-  const handleSelectRun = (runId: string | null) => {
+  const handleSelectRun = (runId: string | null, trigger?: TaskDetailTrigger) => {
+    if (!runId) {
+      closeDrawer("x", true);
+      return;
+    }
+    const scrollEl = workScrollRef.current;
+    const currentTop = scrollEl?.scrollTop ?? 0;
+    savedScrollTopRef.current = currentTop;
+    setWorkScrollTop(effectiveAfProjId, currentTop);
+    const activeEl =
+      trigger?.element ??
+      (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    originTriggerRef.current = {
+      projectId: effectiveAfProjId,
+      cardKey: trigger?.cardKey ?? null,
+      runId,
+      control: trigger?.control ?? "run",
+      element: activeEl,
+    };
+    pendingRestoreRef.current = null;
+    retrySeqRef.current += 1;
+    setDetailRetrying(false);
+    setDetailRetryError(null);
     setSelectedRunId(runId);
-    setDrawerOpen(Boolean(runId));
+    setDrawerOpen(true);
+    if (drawerOpen) {
+      queueMicrotask(() => {
+        (drawerCloseBtnRef.current ?? drawerRef.current)?.focus({ preventScroll: true });
+      });
+    }
   };
 
   return (
@@ -190,7 +416,7 @@ export function ProjectPage({
         }
       />
 
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--s1)]/60 px-6 py-2">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--s1)]/60 px-4 py-2 md:px-6">
         <div
           className="seg"
           role="tablist"
@@ -223,15 +449,34 @@ export function ProjectPage({
           <Button
             size="xs"
             variant="outline"
+            aria-controls="project-work-drawer"
+            aria-expanded={drawerOpen}
             data-testid="project-work-drawer-toggle"
-            onClick={() => setDrawerOpen((prev) => !prev)}
+            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ember)]"
+            onClick={(event) => {
+              if (drawerOpen) {
+                closeDrawer("top", true);
+              } else {
+                const currentTop = workScrollRef.current?.scrollTop ?? 0;
+                savedScrollTopRef.current = currentTop;
+                setWorkScrollTop(effectiveAfProjId, currentTop);
+                originTriggerRef.current = {
+                  projectId: effectiveAfProjId,
+                  cardKey: null,
+                  runId: null,
+                  control: "run",
+                  element: event.currentTarget,
+                };
+                setDrawerOpen(true);
+              }
+            }}
           >
             {drawerOpen ? (
               <PanelRightClose className="size-3.5" />
             ) : (
               <PanelRightOpen className="size-3.5" />
             )}
-            <span>{drawerOpen ? "상세 서랍 닫기" : "상세 서랍"}</span>
+            <span>{drawerOpen ? "상세 닫기" : "상세 서랍"}</span>
           </Button>
         )}
       </div>
@@ -302,9 +547,21 @@ export function ProjectPage({
           <PmPage projectId={projectId} embedded />
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 overflow-hidden" data-testid="project-work-view">
-          <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
-            <div className="mx-auto w-full max-w-[1120px] space-y-8 px-6 pt-6 pb-14">
+        <div
+          className="relative flex min-h-0 flex-1 overflow-hidden"
+          data-testid="project-work-view"
+        >
+          <div
+            ref={workScrollRefCallback}
+            data-testid="project-work-scroll"
+            onScroll={(event) => {
+              const top = event.currentTarget.scrollTop;
+              savedScrollTopRef.current = top;
+              setWorkScrollTop(effectiveAfProjId, top);
+            }}
+            className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto scroll-pb-14 scroll-thin"
+          >
+            <div className="mx-auto w-full max-w-[1120px] space-y-8 px-4 pt-6 pb-14 md:px-6">
               <AfHoldBanner projectId={effectiveAfProjId} />
               <NowNext work={work} projectId={projectId} titleOf={titleOf} />
               <section className="space-y-3" aria-label={t("project.tab.work")}>
@@ -316,6 +573,11 @@ export function ProjectPage({
                   projectId={effectiveAfProjId}
                   selectedRunId={selectedRunId}
                   onSelectRun={handleSelectRun}
+                  onFilterChange={() => {
+                    if (drawerOpen) {
+                      closeDrawer("filter", false);
+                    }
+                  }}
                 />
               </section>
               {factory && <FactoryPanel project={project} />}
@@ -378,27 +640,123 @@ export function ProjectPage({
 
           {drawerOpen && (
             <section
+              ref={drawerRefCallback}
+              id="project-work-drawer"
+              tabIndex={-1}
               aria-label="작업 상세 서랍"
               data-testid="project-work-drawer"
-              className="ds-drawer-enter flex min-h-0 w-[360px] shrink-0 flex-col gap-3 overflow-y-auto border-l border-[var(--line)] bg-[var(--s1)] p-4 pb-12 shadow-[var(--lift-2)] scroll-pb-12 scroll-thin max-lg:w-full max-lg:max-w-sm"
+              data-selected-run={selectedRunId ?? ""}
+              className="ds-drawer-enter flex min-h-0 w-[360px] shrink-0 flex-col gap-3 overflow-y-auto border-l border-[var(--line)] bg-[var(--s1)] p-4 pb-12 shadow-[var(--lift-2)] scroll-pb-12 scroll-thin focus:outline-none max-md:absolute max-md:inset-0 max-md:z-20 max-md:w-full max-md:max-w-none max-md:border-l-0 max-md:shadow-none"
             >
               {selectedRun ? (
                 <AfRunPanel
                   run={selectedRun}
                   projectId={effectiveAfProjId}
+                  title={selectedCard?.title ?? null}
                   prs={afProject?.prs}
-                  onClose={() => {
-                    setSelectedRunId(null);
-                    setDrawerOpen(false);
-                  }}
+                  disconnected={disconnected}
+                  readOnly={readOnly}
+                  retrying={detailRetrying}
+                  retryError={detailRetryError}
+                  onRetry={() => void handleRetryDetail()}
+                  closeButtonRef={drawerCloseBtnRef}
+                  onClose={() => closeDrawer("x", true)}
                 />
+              ) : selectedRunId ? (
+                <div data-testid="af-run-detail-missing" className="authority space-y-4 p-4">
+                  <div className="flex items-center justify-between gap-2 border-b border-[var(--line)] pb-3">
+                    <span className="font-mono text-sm font-semibold text-[var(--fg)]">
+                      Run {selectedRunId}
+                    </span>
+                    <Button
+                      ref={drawerCloseBtnRef}
+                      size="icon"
+                      variant="ghost"
+                      aria-label="상세 닫기"
+                      data-testid="af-run-panel-close"
+                      className="min-h-11 min-w-11 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ember)] md:size-8 md:min-h-8 md:min-w-8"
+                      onClick={() => closeDrawer("x", true)}
+                    >
+                      <X className="size-4" />
+                    </Button>
+                  </div>
+                  {disconnected ? (
+                    <div
+                      role="status"
+                      data-testid="af-run-detail-offline"
+                      className="flex items-start gap-2 rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--needs)_36%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,var(--s1))] px-[var(--s3u)] py-2 text-xs text-[var(--needs)]"
+                    >
+                      <WifiOff className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        오프라인 상태입니다. 연결이 복구되면 상세 정보만 다시 조회할 수 있습니다.
+                      </span>
+                    </div>
+                  ) : readOnly ? (
+                    <div
+                      role="status"
+                      data-testid="af-run-detail-readonly"
+                      className="rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--sunk)] px-[var(--s3u)] py-2 text-xs text-[var(--fg2)]"
+                    >
+                      읽기 전용 모드입니다. 상세 조회만 가능하며 상태 변경은 잠겨 있습니다.
+                    </div>
+                  ) : null}
+                  <div
+                    role="alert"
+                    className="space-y-2.5 rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--needs)_36%,transparent)] bg-[var(--sunk)] p-4 text-xs"
+                  >
+                    <div className="flex items-center gap-1.5 font-semibold text-[var(--fg)]">
+                      <AlertTriangle className="size-4 shrink-0 text-[var(--needs)]" />
+                      <span>상세를 불러오지 못했습니다</span>
+                    </div>
+                    <p className="text-[var(--fg3)]">
+                      {project.name} · 실행 {selectedRunId}
+                    </p>
+                    <p className="text-[var(--fg3)]">
+                      상세 정보만 다시 조회합니다. 작업은 다시 실행하지 않습니다.
+                    </p>
+                    {detailRetryError && (
+                      <p
+                        data-testid="af-run-detail-error"
+                        className="rounded-[var(--r-sm)] border border-[color-mix(in_oklch,var(--failed)_36%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,var(--s1))] px-2.5 py-1.5 text-[var(--failed)] [overflow-wrap:anywhere]"
+                      >
+                        {detailRetryError}
+                      </p>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={detailRetrying}
+                      data-testid="af-run-detail-retry"
+                      onClick={() => void handleRetryDetail()}
+                    >
+                      <RotateCcw className={cn("mr-1 size-3", detailRetrying && "animate-spin")} />
+                      다시 조회
+                    </Button>
+                  </div>
+                </div>
               ) : (
-                <div className="flex flex-col gap-2 rounded-[var(--r-lg)] border border-dashed border-[var(--line-2)] bg-[var(--sunk)] p-4 text-xs text-[var(--fg3)]">
-                  <p className="font-medium text-[var(--fg)]">작업을 선택하세요</p>
-                  <p>
-                    목록에서 작업을 선택하면 워크트리, 변경 내용(Diff), 검증 상태와 머지·중단 제어가
-                    여기에 표시됩니다.
-                  </p>
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between border-b border-[var(--line)] pb-2">
+                    <span className="text-xs font-semibold text-[var(--fg)]">작업 상세</span>
+                    <Button
+                      ref={drawerCloseBtnRef}
+                      size="icon"
+                      variant="ghost"
+                      aria-label="상세 닫기"
+                      data-testid="af-run-panel-close"
+                      className="min-h-11 min-w-11 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ember)] md:size-8 md:min-h-8 md:min-w-8"
+                      onClick={() => closeDrawer("x", true)}
+                    >
+                      <X className="size-4" />
+                    </Button>
+                  </div>
+                  <div className="flex flex-col gap-2 rounded-[var(--r-lg)] border border-dashed border-[var(--line-2)] bg-[var(--sunk)] p-4 text-xs text-[var(--fg3)]">
+                    <p className="font-medium text-[var(--fg)]">작업을 선택하세요</p>
+                    <p>
+                      목록에서 작업을 선택하면 워크트리, 변경 내용(Diff), 검증 상태와 머지·중단
+                      제어가 여기에 표시됩니다.
+                    </p>
+                  </div>
                 </div>
               )}
             </section>

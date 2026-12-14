@@ -8,6 +8,7 @@ import type {
 } from "@codeden/contracts";
 import {
   AlertTriangle,
+  ChevronRight,
   GitMerge,
   GitPullRequest,
   Pause,
@@ -33,6 +34,7 @@ import {
 } from "./af-request-banner-state";
 import { AfRunReviewersView } from "./af-review-panel";
 import { ABORTING_SLOW_HEADING, ABORTING_THRESHOLD_MS } from "./af-scope-badge";
+import type { TaskDetailTrigger } from "./af-task-navigation";
 
 export function cardStateBadgeClass(state: string): string {
   switch (state.toUpperCase()) {
@@ -156,6 +158,7 @@ export function AfCardRow({
   containment,
   selectedRunId,
   onSelectRun,
+  onNavKeyDown,
   onRestart,
   busy,
   cancelBusy = busy,
@@ -178,7 +181,8 @@ export function AfCardRow({
   grade?: string;
   containment?: string;
   selectedRunId?: string | null;
-  onSelectRun?: (runId: string | null) => void;
+  onSelectRun?: (runId: string | null, trigger?: TaskDetailTrigger) => void;
+  onNavKeyDown?: (event: React.KeyboardEvent<HTMLButtonElement>) => void;
   onRestart: () => void;
   busy: boolean;
   cancelBusy?: boolean;
@@ -244,6 +248,9 @@ export function AfCardRow({
   return (
     <div
       data-testid={`af-card-${cardKey}`}
+      data-af-card-row={cardKey}
+      data-af-card-key={cardKey}
+      data-af-run-id={card.run ?? undefined}
       data-state={card.card_state}
       className={cn(
         "px-4 py-3.5 transition-colors duration-[var(--dur-1)] ease-[var(--e-out)] hover:bg-[var(--s2)]/45 [box-shadow:inset_0_-1px_0_var(--line)] last:[box-shadow:none]",
@@ -252,8 +259,8 @@ export function AfCardRow({
           "bg-[var(--s2)] [box-shadow:inset_2px_0_0_var(--ember),inset_0_-1px_0_var(--line)]",
       )}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="flex items-start justify-between gap-3 max-md:gap-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
           <span
             data-testid="af-card-state"
             className={cn(
@@ -264,7 +271,37 @@ export function AfCardRow({
             <CardStateGlyph state={card.card_state} />
             {card.card_state}
           </span>
-          <span className="t-ui font-semibold text-[var(--fg)]">{card.title || cardKey}</span>
+          {card.run ? (
+            <button
+              type="button"
+              data-testid={`af-card-title-${cardKey}`}
+              data-af-nav-control="title"
+              data-af-card-key={cardKey}
+              data-af-run-id={card.run}
+              aria-controls="project-work-drawer"
+              aria-label={`${card.title || cardKey} · 실행 ${card.run} 상세 열기`}
+              onKeyDown={onNavKeyDown}
+              onClick={(event) => {
+                if (!card.run) return;
+                onSelectRun?.(card.run, {
+                  cardKey,
+                  runId: card.run,
+                  control: "title",
+                  element: event.currentTarget,
+                });
+              }}
+              className="t-ui inline-flex min-h-11 max-w-full cursor-pointer items-center rounded-[var(--r-sm)] text-left font-semibold leading-snug text-[var(--fg)] [overflow-wrap:anywhere] transition-colors hover:text-[var(--ember)] hover:underline hover:underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ember)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--s1)] md:min-h-0"
+            >
+              {card.title || cardKey}
+            </button>
+          ) : (
+            <span
+              data-testid={`af-card-title-${cardKey}`}
+              className="t-ui max-w-full font-semibold leading-snug text-[var(--fg)] [overflow-wrap:anywhere]"
+            >
+              {card.title || cardKey}
+            </span>
+          )}
           {card.refused && (
             <span
               data-testid="af-card-refused"
@@ -306,14 +343,29 @@ export function AfCardRow({
           <button
             type="button"
             data-testid={`af-card-select-run-${card.run}`}
-            onClick={() => onSelectRun?.(card.run === selectedRunId ? null : (card.run ?? null))}
+            data-af-nav-control="run"
+            data-af-card-key={cardKey}
+            data-af-run-id={card.run}
+            aria-controls="project-work-drawer"
+            aria-label={`실행 ${card.run} 상세`}
+            onKeyDown={onNavKeyDown}
+            onClick={(event) => {
+              if (!card.run) return;
+              onSelectRun?.(card.run, {
+                cardKey,
+                runId: card.run,
+                control: "run",
+                element: event.currentTarget,
+              });
+            }}
             className={cn(
-              "chip ds-press t-3xs cursor-pointer py-0.5 font-mono",
+              "chip ds-press t-3xs inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-[var(--s3u)] py-1 pl-2.5 pr-[var(--s3u)] font-mono focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ember)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--s1)] max-md:gap-1.5 md:min-h-8",
               isSelected &&
                 "text-[var(--fg)] [box-shadow:inset_0_0_0_1px_color-mix(in_oklch,var(--ember)_48%,transparent)]",
             )}
           >
-            run: {card.run}
+            <span>run: {card.run}</span>
+            <ChevronRight className="size-3.5 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
           </button>
         )}
       </div>
