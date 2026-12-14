@@ -12,7 +12,9 @@ export async function sendToSession(
   input: UserInputInit,
   mode: SendMode,
 ): Promise<void> {
-  if (session.role === "agent") return client.sendMessage(session.id, input, mode);
+  if (session.role === "agent" || session.role === "worker") {
+    return client.sendMessage(session.id, input, mode);
+  }
   await client.orchestration.send(
     session.role,
     session.projectId,

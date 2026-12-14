@@ -34,7 +34,7 @@ Options:
   --require-skillevaluator     Fail if skillevaluator CLI is not installed
   --enable-tier2-embeddings    Opt in to running embedding-backed skillevaluator Tier 2 checks when available
   --require-tier2-embeddings   Opt in and fail if skillevaluator Tier 2 embeddings extra/provider is unavailable
-  --skip-cargo-tests           Skip cargo test -p af-skill-bundle -p af-skills-mcp (for fixture smoke tests)
+  --skip-cargo-tests           Skip cargo tests for skill bundles, MCP, and server routing (for fixture smoke tests)
   -h, --help                   Show this help message
 EOF
 }
@@ -126,7 +126,12 @@ TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/server-rs/target}"
 
 echo "==> [1/4] Verifying skill bundle tests and building overlap & MCP catalog binaries"
 if [[ "${SKIP_CARGO_TESTS}" -eq 0 ]]; then
-  cargo test --manifest-path "${CARGO_MANIFEST}" -p af-skill-bundle -p af-skills-mcp
+  cargo test --locked --manifest-path "${CARGO_MANIFEST}" -p af-skill-bundle -p af-skills-mcp
+  cargo test --locked --manifest-path "${CARGO_MANIFEST}" -p af-desk-server --features test-support --lib -- skill_mcp:: prompt_compaction::
+  cargo test --locked --manifest-path "${CARGO_MANIFEST}" -p af-desk-server --features test-support \
+    --test skill_mcp_bridge_e2e --test room_skill_mcp_e2e --test skills_auto_loader_e2e \
+    --test bot_resume_reseed_e2e --test history_paging \
+    --test response_style_redelivery_e2e --test bot_tone_g1_e2e
 fi
 cargo build --manifest-path "${CARGO_MANIFEST}" \
   -p af-skills-mcp --bin desk-skills \

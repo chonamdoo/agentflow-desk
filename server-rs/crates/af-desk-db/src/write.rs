@@ -1814,6 +1814,13 @@ impl DeskDb {
                          WHERE automation_id = ?3 AND project_id = ?4",
                         params![skip_val, now, aid, pid],
                     )?;
+                    if !s && pid != "_global" {
+                        tx.execute(
+                            "UPDATE automation_schedules SET skip_at = NULL, updated_at = ?1
+                             WHERE automation_id = ?2 AND project_id = '_global' AND skip_at IS NOT NULL",
+                            params![now, aid],
+                        )?;
+                    }
                 }
                 if clear_override {
                     tx.execute(
@@ -1831,6 +1838,46 @@ impl DeskDb {
                         "automationId": aid,
                         "projectId": pid,
                         "paused": paused,
+                        "botId": Value::Null,
+                        "routineId": Value::Null,
+                        "runId": Value::Null,
+                        "estop": Value::Null,
+                    }),
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    pub fn set_automation_enabled_override(
+        &self,
+        automation_id: &str,
+        project_id: &str,
+        enabled: bool,
+    ) -> Result<(), DbError> {
+        let _ = self.get_automation(automation_id)?;
+        let now = now_iso();
+        let aid = automation_id.to_string();
+        let pid = project_id.to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO automation_schedules (automation_id, project_id, enabled_override, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(automation_id, project_id) DO UPDATE SET
+                       enabled_override = excluded.enabled_override,
+                       updated_at = excluded.updated_at",
+                    params![aid, pid, i64::from(enabled), now],
+                )?;
+                let _ = append_event_on_conn(
+                    tx,
+                    None,
+                    "schedule.updated",
+                    &json!({
+                        "action": "automation_schedule_updated",
+                        "automationId": aid,
+                        "projectId": pid,
+                        "paused": Value::Null,
                         "botId": Value::Null,
                         "routineId": Value::Null,
                         "runId": Value::Null,
@@ -1982,27 +2029,6 @@ impl DeskDb {
         })
     }
 
-    pub fn is_automation_paused(
-        &self,
-        automation_id: &str,
-        project_id: Option<&str>,
-    ) -> Result<bool, DbError> {
-        self.with_conn(|conn| {
-            if let Some(project) = project_id {
-                let pe: Option<i64> = conn.query_row("SELECT enabled FROM automation_projects WHERE project_id = ?1 LIMIT 1", [project], |r| r.get(0)).optional()?;
-                if pe == Some(0) {
-                    return Ok(true);
-                }
-                let sp: Option<i64> = conn.query_row("SELECT paused FROM automation_schedules WHERE automation_id = ?1 AND project_id = ?2 LIMIT 1", params![automation_id, project], |r| r.get(0)).optional()?;
-                if sp.unwrap_or(0) != 0 {
-                    return Ok(true);
-                }
-            }
-            let gp: Option<i64> = conn.query_row("SELECT paused FROM automation_schedules WHERE automation_id = ?1 AND project_id = '_global' LIMIT 1", [automation_id], |r| r.get(0)).optional()?;
-            Ok(gp.unwrap_or(0) != 0)
-        })
-    }
-
     pub fn consume_automation_skip_next(
         &self,
         auto: &AutomationRecord,
@@ -2054,6 +2080,35 @@ impl DeskDb {
                 params![aid, wk],
                 |r| r.get(0),
             )?;
+            Ok(count > 0)
+        })
+    }
+
+    pub fn has_automation_run_for_work_key_and_project(
+        &self,
+        automation_id: &str,
+        work_key: &str,
+        project_id: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let aid = automation_id.to_string();
+        let wk = work_key.to_string();
+        let pid = project_id.map(ToString::to_string);
+        self.with_conn(|conn| {
+            let count: i64 = match pid.as_deref() {
+                Some(p) => conn.query_row(
+                    "SELECT COUNT(*) FROM automation_runs
+                     WHERE automation_id = ?1 AND work_key = ?2
+                       AND (project_id = ?3 OR project_id IS NULL)",
+                    params![aid, wk, p],
+                    |r| r.get(0),
+                )?,
+                None => conn.query_row(
+                    "SELECT COUNT(*) FROM automation_runs
+                     WHERE automation_id = ?1 AND work_key = ?2",
+                    params![aid, wk],
+                    |r| r.get(0),
+                )?,
+            };
             Ok(count > 0)
         })
     }
@@ -4431,6 +4486,7 @@ fn apply_settings_patch_on_conn(
     merge_settings_value(&mut base, patch);
     crate::settings::sync_setup_completion_fields(&mut base, Some(patch), true);
     crate::settings::sync_appearance_fields(&mut base, Some(patch));
+    crate::settings::sync_compaction_fields(&mut base, Some(patch));
     crate::settings::dedup_disabled_providers(&mut base);
     crate::settings::normalize_account_failover_in_place(&mut base);
     crate::settings::normalize_provider_policy_in_place(&mut base);

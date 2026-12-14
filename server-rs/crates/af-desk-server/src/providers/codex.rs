@@ -184,6 +184,7 @@ impl CodexPermissionPlan {
 pub struct CodexAdapter;
 
 impl ProviderAdapter for CodexAdapter {
+    const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: "codex",
         aliases: &[],
@@ -1057,9 +1058,24 @@ pub(crate) fn codex_assistant_message_text(val: &Value) -> Option<String> {
         .or_else(|| non_empty_trimmed(val.get("result")))
 }
 
-fn apply_codex_usage_object(usage: &Value, snapshot: &mut CliUsageSnapshot) {
-    let raw_input = json_i64(usage, &["input_tokens", "inputTokens"]).unwrap_or(0);
-    let cached = json_i64(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodexUsageApply {
+    Missing,
+    RetainedExisting,
+    Applied,
+}
+
+fn apply_codex_usage_object(usage: &Value, snapshot: &mut CliUsageSnapshot) -> CodexUsageApply {
+    let raw_input_opt = json_i64(
+        usage,
+        &[
+            "input_tokens",
+            "inputTokens",
+            "prompt_tokens",
+            "promptTokens",
+        ],
+    );
+    let cached_opt = json_i64(
         usage,
         &[
             "cached_input_tokens",
@@ -1067,10 +1083,17 @@ fn apply_codex_usage_object(usage: &Value, snapshot: &mut CliUsageSnapshot) {
             "cache_read_input_tokens",
             "cache_read_tokens",
         ],
-    )
-    .unwrap_or(0);
-    let output = json_i64(usage, &["output_tokens", "outputTokens"]).unwrap_or(0);
-    let reasoning = json_i64(
+    );
+    let output_opt = json_i64(
+        usage,
+        &[
+            "output_tokens",
+            "outputTokens",
+            "completion_tokens",
+            "completionTokens",
+        ],
+    );
+    let reasoning_opt = json_i64(
         usage,
         &[
             "reasoning_output_tokens",
@@ -1078,22 +1101,42 @@ fn apply_codex_usage_object(usage: &Value, snapshot: &mut CliUsageSnapshot) {
             "reasoning_tokens",
             "reasoningTokens",
         ],
-    )
-    .unwrap_or(0);
-    let cache_write = json_i64(
+    );
+    let cache_write_opt = json_i64(
         usage,
         &[
             "cache_write_input_tokens",
             "cacheWriteInputTokens",
             "cache_write_tokens",
         ],
-    )
-    .unwrap_or(0);
-    snapshot.input_tokens = raw_input.saturating_sub(cached);
-    snapshot.output_tokens = output;
-    snapshot.cache_read_tokens = cached;
-    snapshot.cache_write_tokens = cache_write;
-    snapshot.reasoning_tokens = reasoning;
+    );
+    let any_present = raw_input_opt.is_some()
+        || cached_opt.is_some()
+        || output_opt.is_some()
+        || reasoning_opt.is_some()
+        || cache_write_opt.is_some();
+    if !any_present {
+        return CodexUsageApply::Missing;
+    }
+    let raw_input = raw_input_opt.unwrap_or(0);
+    let cached = cached_opt.unwrap_or(0);
+    let output = output_opt.unwrap_or(0);
+    let reasoning = reasoning_opt.unwrap_or(0);
+    let cache_write = cache_write_opt.unwrap_or(0);
+    let next_input = raw_input.saturating_sub(cached);
+    let next_has_tokens =
+        next_input > 0 || output > 0 || cached > 0 || cache_write > 0 || reasoning > 0;
+    snapshot.usage_observed = true;
+    if next_has_tokens || !snapshot.has_tokens() {
+        snapshot.input_tokens = next_input;
+        snapshot.output_tokens = output;
+        snapshot.cache_read_tokens = cached;
+        snapshot.cache_write_tokens = cache_write;
+        snapshot.reasoning_tokens = reasoning;
+        CodexUsageApply::Applied
+    } else {
+        CodexUsageApply::RetainedExisting
+    }
 }
 
 fn is_codex_token_count_event(val: &Value) -> bool {
@@ -1204,28 +1247,83 @@ pub(crate) fn ingest_codex_value(
     ) {
         snapshot.cache_metrics_mut().compact_boundary_seen = true;
     }
-    if val.get("type").and_then(Value::as_str) == Some("turn.completed")
-        && let Some(usage) = val.get("usage").filter(|u| u.is_object())
-    {
-        *saw_turn_completed = true;
-        if let Some(m) = non_empty_trimmed(val.get("model")) {
+    let is_completed_event = matches!(
+        ev_type,
+        Some("turn.completed" | "response.completed" | "turn.finished")
+    ) || matches!(
+        payload_type,
+        Some("turn.completed" | "response.completed" | "turn.finished")
+    ) || matches!(
+        msg_type,
+        Some("turn.completed" | "response.completed" | "turn.finished")
+    );
+    if is_completed_event {
+        let completed_usage = val
+            .get("usage")
+            .or_else(|| val.pointer("/turn/usage"))
+            .or_else(|| val.pointer("/payload/usage"))
+            .or_else(|| val.pointer("/response/usage"))
+            .or_else(|| val.pointer("/msg/usage"))
+            .filter(|u| u.is_object());
+        if let Some(m) = non_empty_trimmed(val.get("model"))
+            .or_else(|| non_empty_trimmed(val.pointer("/turn/model")))
+            .or_else(|| non_empty_trimmed(val.pointer("/payload/model")))
+            .or_else(|| non_empty_trimmed(val.pointer("/response/model")))
+        {
             snapshot.model = Some(m);
         }
         if let Some(cost) = json_f64(val, &["total_cost_usd", "cost_usd", "costUsd"])
+            .or_else(|| {
+                val.get("turn")
+                    .and_then(|v| json_f64(v, &["total_cost_usd", "cost_usd", "costUsd"]))
+            })
+            .or_else(|| {
+                val.get("payload")
+                    .and_then(|v| json_f64(v, &["total_cost_usd", "cost_usd", "costUsd"]))
+            })
+            .or_else(|| {
+                val.get("response")
+                    .and_then(|v| json_f64(v, &["total_cost_usd", "cost_usd", "costUsd"]))
+            })
             && cost >= 0.0
         {
             snapshot.reported_cost_usd = Some(cost);
         }
-        apply_codex_usage_object(usage, snapshot);
-        snapshot.is_cumulative = true;
-        return;
+        if let Some(usage) = completed_usage {
+            match apply_codex_usage_object(usage, snapshot) {
+                CodexUsageApply::Applied => {
+                    *saw_turn_completed = true;
+                    snapshot.is_cumulative = true;
+                }
+                CodexUsageApply::RetainedExisting => {
+                    *saw_turn_completed = true;
+                }
+                CodexUsageApply::Missing => {}
+            }
+            return;
+        }
     }
     if let Some(last_usage) = extract_codex_last_token_usage(val) {
         apply_codex_last_context_usage(last_usage, snapshot);
     }
-    if !*saw_turn_completed && let Some((usage, is_cum)) = extract_codex_token_count_usage(val) {
-        apply_codex_usage_object(usage, snapshot);
-        snapshot.is_cumulative = is_cum;
+    if (!*saw_turn_completed || !snapshot.has_tokens())
+        && let Some((usage, is_cum)) = extract_codex_token_count_usage(val)
+    {
+        if apply_codex_usage_object(usage, snapshot) == CodexUsageApply::Applied {
+            snapshot.is_cumulative = is_cum;
+        }
+        return;
+    }
+    if !*saw_turn_completed
+        && !snapshot.has_tokens()
+        && ev_type == Some("result")
+        && let Some(usage) = val
+            .get("usage")
+            .or_else(|| val.pointer("/result/usage"))
+            .filter(|u| u.is_object())
+        && apply_codex_usage_object(usage, snapshot) == CodexUsageApply::Applied
+    {
+        snapshot.is_cumulative = false;
     }
 }
 
@@ -1318,7 +1416,7 @@ pub(crate) async fn initialize_codex_metadata(
         let response = read_json_line_matching(lines, |v| v["id"] == 42).await?;
         let a = &response["result"]["account"];
         if a["type"] != "chatgpt"
-            || !non_empty_str(a.get("planType")).is_some_and(|p| !matches!(p, "free" | "unknown"))
+            || non_empty_str(a.get("planType")).is_none_or(|p| matches!(p, "free" | "unknown"))
         {
             return Err("No active ChatGPT subscription login".to_owned());
         }

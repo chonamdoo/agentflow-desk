@@ -51,11 +51,88 @@ pub struct ProjectRecord {
     pub archived_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionWireRole {
+    Orchestrator,
+    Pm,
+    Agent,
+    Worker,
+}
+
+impl SessionWireRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Orchestrator => "orchestrator",
+            Self::Pm => "pm",
+            Self::Agent => "agent",
+            Self::Worker => "worker",
+        }
+    }
+}
+
+pub fn classify_session_wire_role(role: &str) -> Option<SessionWireRole> {
+    match role.trim() {
+        "orchestrator" => Some(SessionWireRole::Orchestrator),
+        "pm" => Some(SessionWireRole::Pm),
+        "agent" => Some(SessionWireRole::Agent),
+        "worker" => Some(SessionWireRole::Worker),
+        _ => None,
+    }
+}
+
+pub fn session_wire_role(role: &str) -> Option<&'static str> {
+    classify_session_wire_role(role).map(SessionWireRole::as_str)
+}
+
+pub fn validate_session_role(role: &str) -> Result<SessionWireRole, crate::DbError> {
+    classify_session_wire_role(role).ok_or_else(|| crate::DbError::InvalidInput {
+        code: "invalid_session_role",
+        message: "Unsupported session role".to_string(),
+    })
+}
+
+pub fn serialize_session_record_value(session: &SessionRecord) -> Result<Value, crate::DbError> {
+    validate_session_role(&session.role)?;
+    serde_json::to_value(session).map_err(|e| crate::DbError::InvalidInput {
+        code: "invalid_session_role",
+        message: e.to_string(),
+    })
+}
+
+pub fn normalize_session_event_payload(event_type: &str, payload: &mut Value) -> bool {
+    let is_session_lifecycle = matches!(
+        event_type,
+        "session.created" | "session.updated" | "session.archived"
+    );
+    let Some(session_obj) = payload.get_mut("session").and_then(Value::as_object_mut) else {
+        return !is_session_lifecycle || payload.get("session").is_none();
+    };
+    let Some(raw_role) = session_obj.get("role").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(wire_role) = session_wire_role(raw_role) else {
+        return false;
+    };
+    session_obj.insert("role".to_string(), Value::String(wire_role.to_string()));
+    true
+}
+
+fn serialize_session_role<S: serde::Serializer>(
+    role: &str,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match session_wire_role(role) {
+        Some(wire) => serializer.serialize_str(wire),
+        None => Err(serde::ser::Error::custom("Unsupported session role")),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionRecord {
     pub id: String,
     pub project_id: Option<String>,
+    #[serde(serialize_with = "serialize_session_role")]
     pub role: String,
     pub parent_session_id: Option<String>,
     pub started_by: Value,
@@ -109,6 +186,14 @@ pub struct SessionRecord {
 pub const AF_SESSION_ID_PREFIX: &str = "af:";
 
 impl SessionRecord {
+    pub fn wire_role(&self) -> Option<SessionWireRole> {
+        classify_session_wire_role(&self.role)
+    }
+
+    pub fn validate_wire_role(&self) -> Result<SessionWireRole, crate::DbError> {
+        validate_session_role(&self.role)
+    }
+
     pub fn is_af_bound(&self) -> bool {
         self.af_run.as_deref().is_some_and(|v| !v.trim().is_empty())
             || self.id.starts_with(AF_SESSION_ID_PREFIX)
@@ -201,12 +286,19 @@ pub struct ResumableSessionItem {
     pub id: String,
     pub project_id: Option<String>,
     pub title: Option<String>,
+    #[serde(serialize_with = "serialize_session_role")]
     pub role: String,
     pub status: String,
     pub provider: String,
     pub account_id: Option<String>,
     pub updated_at: String,
     pub reason: String,
+}
+
+impl ResumableSessionItem {
+    pub fn validate_wire_role(&self) -> Result<SessionWireRole, crate::DbError> {
+        validate_session_role(&self.role)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -382,6 +474,12 @@ pub struct TokenCountsSummary {
     pub total_tokens: i64,
     pub cost_usd: f64,
     #[serde(default)]
+    pub resolved_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cost_status: String,
+    #[serde(default)]
+    pub usage_status: String,
+    #[serde(default)]
     pub estimated_cost_usd: f64,
     #[serde(default)]
     pub unpriced_turns: i64,
@@ -423,11 +521,19 @@ pub struct UsageSeriesRecord {
     pub key: String,
     pub label: String,
     pub cost_usd: f64,
+    #[serde(default)]
+    pub resolved_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cost_status: String,
     pub estimated_cost_usd: f64,
+    #[serde(default)]
+    pub unpriced_turns: i64,
     pub tokens: i64,
     pub turns: i64,
     pub sessions: i64,
     pub daily_cost_usd: Vec<f64>,
+    #[serde(default)]
+    pub daily_resolved_cost_usd: Vec<Option<f64>>,
     pub daily_tokens: Vec<i64>,
 }
 
@@ -443,6 +549,12 @@ pub struct UsageSessionRowRecord {
     pub role: String,
     pub source: String,
     pub cost_usd: f64,
+    #[serde(default)]
+    pub resolved_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cost_status: String,
+    #[serde(default)]
+    pub unpriced_turns: i64,
     pub estimated: bool,
     pub tokens: i64,
     pub turns: i64,
@@ -456,6 +568,12 @@ pub struct AutomationSpendRecord {
     pub automation_id: String,
     pub name: String,
     pub cost_usd: f64,
+    #[serde(default)]
+    pub resolved_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cost_status: String,
+    #[serde(default)]
+    pub unpriced_turns: i64,
     pub sessions: i64,
 }
 
@@ -463,8 +581,20 @@ pub struct AutomationSpendRecord {
 #[serde(rename_all = "camelCase")]
 pub struct UsageAutomationsSummary {
     pub manual_cost_usd: f64,
+    #[serde(default)]
+    pub manual_resolved_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub manual_unpriced_turns: i64,
     pub automation_cost_usd: f64,
+    #[serde(default)]
+    pub automation_resolved_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub automation_unpriced_turns: i64,
     pub factory_cost_usd: f64,
+    #[serde(default)]
+    pub factory_resolved_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub factory_unpriced_turns: i64,
     pub by_automation: Vec<AutomationSpendRecord>,
 }
 
@@ -474,6 +604,10 @@ pub struct UsageAveragesSummary {
     pub per_session_usd: Option<f64>,
     pub per_merged_pr_usd: Option<f64>,
     pub merged_prs: i64,
+    #[serde(default)]
+    pub unpriced_turns: i64,
+    #[serde(default)]
+    pub cost_status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -501,12 +635,40 @@ pub use af_protocol::{AfRunUsageBreakdown, AfRunUsageRow, AfRunUsageSummary, AfT
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SessionCompactionPolicySummary {
+    pub owner: String,
+    pub source: String,
+    pub inherited_from: Option<String>,
+    pub threshold_percent: Option<u8>,
+    pub threshold_tokens: Option<i64>,
+    pub would_trigger: Option<bool>,
+    pub auto_compact_count: u64,
+    pub manual_compact_count: u64,
+    pub total_compact_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionContextUsageSummary {
+    pub model: Option<String>,
+    pub usage_status: String,
+    pub used_tokens: Option<i64>,
+    pub remaining_tokens: Option<i64>,
+    pub context_window_tokens: Option<i64>,
+    pub used_percent: Option<f64>,
+    pub compaction: SessionCompactionPolicySummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UsageSessionSummary {
     pub session_id: String,
     pub totals: TokenCountsSummary,
     pub turns: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_turn_context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<SessionContextUsageSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

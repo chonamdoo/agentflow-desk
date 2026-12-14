@@ -347,6 +347,7 @@ pub struct CliUsageSnapshot {
     pub codex_thread_id: Option<String>,
     pub acp_session_id: Option<String>,
     pub acp_is_resumed: bool,
+    pub usage_observed: bool,
     pub cache_metrics: Option<Box<CliCacheMetrics>>,
 }
 
@@ -401,7 +402,7 @@ impl CliUsageSnapshot {
     }
 
     pub fn has_usage(&self) -> bool {
-        self.has_tokens() || self.reported_cost_usd.is_some()
+        self.has_tokens() || self.reported_cost_usd.is_some() || self.usage_observed
     }
 }
 
@@ -2027,6 +2028,9 @@ pub(crate) fn extract_claude_or_agy_tool_events(val: &Value, out: &mut Vec<Value
                 extract_tool_entry_from_object(val, out);
             }
             for list_key in ["tool_calls", "toolCalls", "tools", "tool_uses", "toolUses"] {
+                if list_key == "tools" && (val["type"] == "system" || val["subtype"] == "init") {
+                    continue;
+                }
                 if let Some(Value::Array(entries)) = map.get(list_key) {
                     for entry in entries {
                         if let Some(name) = entry.as_str() {
@@ -5005,18 +5009,38 @@ async fn resolve_role_prompt_for_session(
         .map(ToString::to_string)
 }
 
+#[derive(Debug, Clone)]
+struct PendingAutoCompactionRecord {
+    owner: &'static str,
+    threshold_tokens: Option<i64>,
+    context_tokens: Option<i64>,
+}
+
 async fn resolve_session_resume_decision(
     db: &Arc<DeskDb>,
+    data_dir: &Path,
     session: &SessionRecord,
     turn_id: &str,
     resolved_account_id: Option<&str>,
-) -> Result<(SessionResumeDecision, Option<i64>), DbError> {
+) -> Result<
+    (
+        SessionResumeDecision,
+        Option<i64>,
+        Option<PendingAutoCompactionRecord>,
+    ),
+    DbError,
+> {
     let sid = session.id.clone();
     let tid = turn_id.to_string();
     let role = session.role.clone();
     let provider = session.provider.clone();
     let model = session.model.clone();
     let incoming_token = session.resume_token.clone();
+    let start_meta_str = session
+        .start_meta
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok());
+    let data_dir_owned = data_dir.to_path_buf();
     let is_floating_account = session
         .account_id
         .as_deref()
@@ -5036,14 +5060,84 @@ async fn resolve_session_resume_decision(
         let prior_ref = prior_outcome
             .as_ref()
             .map(|(status, err_code)| (status.as_str(), err_code.as_deref()));
-        let mut decision = evaluate_session_resume_policy(
+        let explicit_model = model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+            .map(ToString::to_string);
+        let eff_model = match explicit_model {
+            Some(m) => Some(m),
+            None => d.latest_session_usage_model(&sid, Some(&tid))?,
+        };
+        let session_override =
+            af_desk_db::parse_session_auto_compact_override(start_meta_str.as_deref());
+        let global_pct =
+            af_desk_db::read_global_auto_compact_threshold_percent(Some(&data_dir_owned));
+        let known_window =
+            af_desk_db::resolve_known_model_context_window(&provider, eff_model.as_deref());
+        let resolved = af_desk_db::resolve_effective_compaction_threshold(
             &role,
-            &provider,
-            model.as_deref(),
-            incoming_token.as_deref(),
-            latest_usage.as_ref(),
-            prior_ref,
+            known_window,
+            session_override,
+            global_pct,
         );
+        let mut observed_compaction_tokens = prev_last_context_tokens;
+        let mut decision = if resolved.source == "session_provider_delegation" {
+            evaluate_session_resume_policy(
+                "worker",
+                &provider,
+                eff_model.as_deref(),
+                incoming_token.as_deref(),
+                None,
+                prior_ref,
+            )
+        } else if resolved.owner == "session" || resolved.owner == "user" {
+            let mut base = evaluate_session_resume_policy(
+                "worker",
+                &provider,
+                eff_model.as_deref(),
+                incoming_token.as_deref(),
+                None,
+                prior_ref,
+            );
+            if base.reseed_reason.is_none()
+                && base.effective_resume_token.is_some()
+                && let Some(limit) = resolved.threshold_tokens.filter(|&v| v > 0)
+                && let Some(usage) = latest_usage.as_ref()
+            {
+                let observed_tokens = if usage.last_context_tokens > 0 {
+                    Some(usage.last_context_tokens)
+                } else if usage.peak_context_tokens > 0 {
+                    Some(usage.peak_context_tokens)
+                } else {
+                    let total_in = usage
+                        .input_tokens
+                        .saturating_add(usage.cache_read_tokens)
+                        .saturating_add(usage.cache_write_tokens);
+                    (total_in > 0).then_some(total_in)
+                };
+                if let Some(tokens) = observed_tokens
+                    && tokens >= limit
+                {
+                    observed_compaction_tokens = Some(tokens);
+                    base = SessionResumeDecision {
+                        effective_resume_token: None,
+                        reseed_reason: Some(SessionReseedReason::ContextThresholdExceeded),
+                        use_structured_handoff: true,
+                    };
+                }
+            }
+            base
+        } else {
+            evaluate_session_resume_policy(
+                &role,
+                &provider,
+                eff_model.as_deref(),
+                incoming_token.as_deref(),
+                latest_usage.as_ref(),
+                prior_ref,
+            )
+        };
         if d.has_session_account_reseed(&sid)? {
             decision = SessionResumeDecision {
                 effective_resume_token: None,
@@ -5065,7 +5159,14 @@ async fn resolve_session_resume_decision(
         {
             decision.use_structured_handoff = true;
         }
-        Ok((decision, prev_last_context_tokens))
+        let pending_compaction = (decision.reseed_reason
+            == Some(SessionReseedReason::ContextThresholdExceeded))
+        .then_some(PendingAutoCompactionRecord {
+            owner: resolved.owner,
+            threshold_tokens: resolved.threshold_tokens,
+            context_tokens: observed_compaction_tokens,
+        });
+        Ok((decision, prev_last_context_tokens, pending_compaction))
     })
     .await
 }
@@ -5630,6 +5731,7 @@ mod file_stream_tests {
                     usage_sink: None,
                     file_sink: None,
                     activity_sink: None,
+                    launch_gate: None,
                     cancel_rx: None,
                 },
                 |_| {},
@@ -6299,7 +6401,7 @@ pub(crate) async fn persist_usage_snapshot(
                     (snapshot.reported_cost_usd, None)
                 }
             };
-            let has_usage = snapshot.has_tokens() || reported_cost_usd.is_some();
+            let has_usage = snapshot.has_usage() || reported_cost_usd.is_some();
             let usage_input = has_usage.then(|| RecordTurnUsageInput {
                 session_id: session_id.clone(),
                 turn_id,
@@ -6327,6 +6429,7 @@ pub(crate) async fn persist_usage_snapshot(
                 prefix_sha256: prefix_sha256.clone(),
                 peak_context_tokens: snapshot.peak_context_tokens(),
                 started_at,
+                usage_observed: snapshot.usage_observed,
             });
             let codex_ctx = (matches!(usage_mode, UsageMode::CumulativeThread)
                 && !codex_thread_id.trim().is_empty())
@@ -6713,6 +6816,7 @@ async fn run_gated_session_turn_attempt(
         usage_sink: Some(Arc::clone(ctx.usage_sink)),
         file_sink: Some(Arc::clone(ctx.file_sink)),
         activity_sink: Some(Arc::clone(ctx.activity_sink)),
+        launch_gate: None,
         cancel_rx: Some(acp_cancel_rx),
     };
     let activity_for_progress = Arc::clone(ctx.activity_sink);
@@ -8233,38 +8337,60 @@ pub fn spawn_session_turn_with_provenance(
                 }
             };
 
-        let (resume_decision, prev_last_context_tokens) = match resolve_session_resume_decision(
-            &db,
-            &session,
-            &turn_id,
-            resolved_account_id.as_deref(),
-        )
-        .await
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                let session_lock = state.session_lock(&session.id);
-                let _session_guard = session_lock.lock().await;
-                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+        let (resume_decision, prev_last_context_tokens, pending_compaction) =
+            match resolve_session_resume_decision(
+                &db,
+                &data_dir,
+                &session,
+                &turn_id,
+                resolved_account_id.as_deref(),
+            )
+            .await
+            {
+                Ok(triple) => triple,
+                Err(err) => {
+                    let session_lock = state.session_lock(&session.id);
+                    let _session_guard = session_lock.lock().await;
+                    if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                        return;
+                    }
+                    fail_turn_and_notify(
+                        &db,
+                        &realtime,
+                        &turn,
+                        "turn_context_failed",
+                        &err.to_string(),
+                        None,
+                        None,
+                    )
+                    .await;
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                     return;
                 }
-                fail_turn_and_notify(
-                    &db,
-                    &realtime,
-                    &turn,
-                    "turn_context_failed",
-                    &err.to_string(),
-                    None,
-                    None,
-                )
-                .await;
-                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
-                return;
-            }
-        };
+            };
+        if cancel_rx.try_recv().is_ok() {
+            release_active_turn_slot(&state, &session.id, &turn_id);
+            return;
+        }
         if resume_decision.reseed_reason.is_some() {
             let sid_clear = session.id.clone();
-            match run_db(&db, move |d| d.clear_session_resume_token(&sid_clear)).await {
+            let pending_compaction_rec = pending_compaction;
+            match run_db(&db, move |d| {
+                let cleared = d.clear_session_resume_token(&sid_clear)?;
+                if cleared && let Some(rec) = pending_compaction_rec {
+                    let _ = d.record_session_compaction_event(
+                        &sid_clear,
+                        false,
+                        "threshold_exceeded",
+                        rec.owner,
+                        rec.threshold_tokens,
+                        rec.context_tokens,
+                    );
+                }
+                Ok(cleared)
+            })
+            .await
+            {
                 Ok(cleared) => {
                     if cleared {
                         sync_db_events_and_notify(&db, &realtime).await;
@@ -9462,6 +9588,24 @@ pub fn spawn_session_turn_with_provenance(
                 if let Some(reason) =
                     auto_compacted.or_else(|| compact_boundary.then_some("compact_boundary"))
                 {
+                    let sid_rec = session.id.clone();
+                    let reason_owned = reason.to_string();
+                    let ctx_tok = output
+                        .usage
+                        .as_ref()
+                        .and_then(CliUsageSnapshot::last_context_tokens);
+                    let _ = run_db(&db, move |d| {
+                        let _ = d.record_session_compaction_event(
+                            &sid_rec,
+                            false,
+                            &reason_owned,
+                            "provider",
+                            None,
+                            ctx_tok,
+                        );
+                        Ok(())
+                    })
+                    .await;
                     instruction_receipts::invalidate_session_turn_context(&session.id);
                     reset_session_skill_receipts_async(&data_dir, &session.id, reason).await;
                 }
@@ -10563,6 +10707,7 @@ async fn execute_session_failover_attempt(
             usage_sink: Some(Arc::clone(&usage_sink)),
             file_sink: Some(Arc::clone(&file_sink)),
             activity_sink: None,
+            launch_gate: None,
             cancel_rx: Some(acp_rx),
         };
         let fo_tool_approval = (attempt_permission.policy() == TurnPermissionPolicy::Supervised
@@ -12171,6 +12316,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             move |signal| {
@@ -12265,6 +12411,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                     usage_sink: None,
                     file_sink: None,
                     activity_sink: None,
+                    launch_gate: None,
                     cancel_rx: None,
                 },
                 move |_| {
@@ -12406,6 +12553,7 @@ done
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             move |signal| signal_sink.lock().expect("signals").push(signal),
@@ -12528,6 +12676,7 @@ done
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             |_| {},
@@ -13457,6 +13606,7 @@ exit 0\n",
                     usage_sink: None,
                     file_sink: None,
                     activity_sink: None,
+                    launch_gate: None,
                     cancel_rx: None,
                 },
                 |_| {},
@@ -13647,6 +13797,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
     #[test]
     fn parse_cli_output_extracts_claude_codex_and_agy_tool_events_safely() {
         let claude_ndjson = concat!(
+            r#"{"type":"system","subtype":"init","tools":["mcp__af_skills__skills_get",{"name":"uninvoked"}]}"#,
+            "\n",
             r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"WebSearch","input":{"query":"AI coding tools"}},{"type":"tool_use","name":"Skill","input":{"skill":"bug-reproduction","args":"login"}}]},"session_id":"c-1"}"#,
             "\n",
             r#"{"type":"result","result":"done","session_id":"c-1"}"#

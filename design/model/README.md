@@ -23,7 +23,9 @@
 - `policy_model`의 `P4`는 소유자가 프로바이더를 켜거나 계정 기본 모델을 변경할 때 허용 목록을 갱신하는 경로를 포함한다. `1c4f682e0`에서 `write.rs`의 `apply_settings_patch_on_conn`·`append_account_default_model_on_conn`, `projects_settings.rs`·`providers_secrets.rs`의 HTTP 경로, `policy_provider_model_enforce_e2e.rs`의 소유자·비소유자 시험을 대조했다.
 - `330966a72`에서 `normalize_mcp_catalog_entry_effective_surface`가 동작 분류를 확인할 수 없는 카탈로그 항목에 승인을 요구하도록 바꿨다. 정책 모델 입력 75,497,566개에서 반례 0건을 확인했다. 변이 28개를 모두 검출했고 실제 코드 대응 시험 4개가 통과했다.
 - `policy_output.txt`: `policy_model`의 출력이다.
-- `coverage.tsv`: 전체 13개 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
+- `src/bin/project_materials_model.rs`: 비-GitHub 최근 자료 권한·비밀 보호(19a, B1: `M1`–`M6`), 전송 전 서버 권위 `materialRef` 재검증(19b, B3: `S1`–`S5`), 비승인 결과 카드 체크리스트 영속·승인/`run.done` 분리(19c, B2: `C1`–`C4`) 모델이다(`SPEC/CONTRACTS.md` §46, `#1194` 대안 A, `#1193`).
+- `project_materials_output.txt`: `project_materials_model`의 출력이다.
+- `coverage.tsv`: 전체 14개 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
 - `src/bin/check_model_drift.rs`: 외부 크레이트 0개의 순수 Rust 드리프트 점검기다(`coverage.tsv` 검증 및 `git diff --name-only <sync_commit>..HEAD` 기반 `"verification drift vs. code change"` 검출).
 
 ## 실행
@@ -44,6 +46,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin resume_reseed_
 cargo run --release --manifest-path design/model/Cargo.toml --bin stream_fanout_model
 cargo run --release --manifest-path design/model/Cargo.toml --bin swarm_board_model > /tmp/sb.txt; echo "rc=$?"
 diff /tmp/sb.txt design/model/swarm_board_output.txt && echo SAME
+cargo run --release --manifest-path design/model/Cargo.toml --bin project_materials_model | diff -u - design/model/project_materials_output.txt && echo SAME
 cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
 ```
 
@@ -371,9 +374,26 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin swarm_board_mo
 
 `391a05a7e`에서 `CONTRACTS §32.8`(모델 전이 무변경)을 확인하고 `abort_model`, `gates_model`, `failover_model`, `resume_reseed_model`, `stream_fanout_model`, `session_failover_model`, `delegation_model`, `swarm_board_model`, `policy_model`의 설계와 변이 전수 검증을 통과했다.
 
+## 프로젝트 최근 자료·전송 전 `materialRef` 재검증·비승인 체크리스트 모델 (`src/bin/project_materials_model.rs`, #1194 대안 A, #1193)
+
+비-GitHub 프로젝트 최근 자료 조회·미리보기 권한·비밀 보호(`B1`, 모델 19a), 5개 전송 경로의 서버 권위 `materialRef` 재검증 및 세션 0건·전송 0건·초안 보존(`B3`, 모델 19b), 1:1 봇 결과 카드 비승인 체크리스트 영속·승인 분리·`run.done` 불변(`B2`, 모델 19c)을 전수 탐색으로 검증한다(`SPEC/CONTRACTS.md` §46). `af` 원장·중단 상태가 아니므로 `abort_model`·`gates_model`과 분리하고 탐색기(`explore`, `found`, `report`)만 공유한다.
+
+```sh
+cargo run --release --manifest-path design/model/Cargo.toml --bin project_materials_model -- --trace
+cargo run --release --manifest-path design/model/Cargo.toml --bin project_materials_model
+```
+
+| 모델 | 다루는 것 | 성질 | 기준선·변이 |
+|---|---|---|---|
+| 19a (`B1`) | 호출자 6종(`local`, `ssh_attach`, `cds_mobile_rw`, `cds_mobile_readonly`, `qa_node`, `unauth`) × `allowed_project_ids` × 파일 5종(`normal_doc`, `secret_env_or_key`, `agent_flow_internal`, `symlink_escape`, `outside_root`) × `forSend`(`false`/`true`), `Cache-Control: no-store`, 읽기 부작용 0건 | `M1`–`M6`, `L19a` (반례 0, 순환 0) | 기준선 1(`BaselineB1LegacyProjectFiles`) + 변이 7(`MutB1SkipAuth`, `MutB1SkipAllowedProjects`, `MutB1ExposeSecretOrInternal`, `MutB1ExposeSymlinkOrOutside`, `MutB1AllowReadonlyForSend`, `MutB1OmitNoStore`, `MutB1ReadCreatesSession`) |
+| 19b (`B3`) | 전송 5경로(`POST /api/sessions`, `POST /api/sessions/:id/messages`, `/api/orchestration/home/project-request`, `/api/bots/:id/messages`, `/api/bots/rooms/:roomId/messages`), 선택 후 라이브 드리프트(삭제·권한 철회·SHA-256/`live_kind` 변경·수신자 불일치·요청 불일치·클라이언트 정규식 우회), 전송 거절 시 세션 0건·전송 0건·초안 보존 | `S1`–`S5`, `L19b` (반례 0, 순환 0) | 기준선 1(`BaselineB3NoServerMaterialRef`) + 변이 8(`MutB3SkipPermissionCheck`, `MutB3SkipExistenceCheck`, `MutB3SkipSha256VersionCheck`, `MutB3ClientOnlyRegexBypass`, `MutB3SkipRecipientOrRequestMatch`, `MutB3CreateSessionBeforeRevalidate`, `MutB3WriteMessageBeforeRevalidate`, `MutB3DropDraftOnReject`) |
+| 19c (`B2`) | 1:1 봇 결과 카드 비승인 체크리스트 토글, 홈·탭 왕복 및 재연결 후 서버 재수화, 승인 요청 0건, `run.done` 진실 불변(`isRunDoneTruth: false`), 소유권·`mobile:readonly` 쓰기 403 가드 | `C1`–`C4`, `L19c` (반례 0, 순환 0) | 기준선 1(`BaselineB2LegacyGenuiSubmit`) + 변이 4(`MutB2RouteThroughApprovalSubmit`, `MutB2TreatChecklistCompleteAsRunDone`, `MutB2SkipOwnershipOrReadonlyGuard`, `MutB2ClientMemoryOnlyNoPersist`) |
+
+- **모델이 말하지 않는 것과 담당 검증:** HTTP JSON 필드 직렬화·와이어 키 대소문자, OS 심볼릭 링크/대소문자 무시 파일시스템 정규화 시스템 콜, 실제 SHA-256 바이트 해싱, SQLite 마이그레이션 DDL 및 서버 재기동 후 디스크 영속, 4개 클라이언트 초안·첨부 보존 UI 상호작용은 `SPEC/CONTRACTS.md` §46.4의 서버 통합 시험과 4플랫폼 실서버 E2E가 검증한다.
+
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
 
-`design/model/coverage.tsv`가 저장소의 모든 12개 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
+`design/model/coverage.tsv`가 저장소의 모든 14개 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
 
 ```sh
 cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
@@ -395,6 +415,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `delegation_model` | `1b7b7a590` | `af_cli/delegation.rs`, `af_cli/cli.rs`, `af-desk-db/src/{af_delegations,write_bots,bot_approvals}.rs`(승인 CAS·거절·툴 게이트), `af-protocol/src/delegation.rs`, `routes_batch3/{bots_platform,bot_approvals}.rs`, `af_cli/{tamper_verdict_gate,completion_receipt,js_json}.rs`, `tests/{af_delegation_and_room_reply_target_e2e,af_attach_loop_e2e,af_delegation_completion_seal}.rs`, `af-desk-db/tests/af_delegate_tool_gate.rs` | `start_af_delegation`, `resume_active_af_delegations_on_boot`, `poll_af_delegation_until_terminal`, `finalize_delegation`, `abort_af_delegation_best_effort`, `create_af_delegation`, `submit_af_delegation`, `begin_af_delegation_start_attempt`, `update_af_delegation_status`, `complete_af_delegation_verified`, `record_af_abort_outcome`, `evaluate_tamper_condition`, `evaluate_completion_tamper`, `commit_diff`, `AfRunReceipt`, `parse_af_summary`, `stringify`, `consume_bot_approval_cas`, `consume_bot_approval_on_tx`, `deny_bot_approval_on_tx`, `af_delegate_payload_sha256`, `af_delegation_request_id`, `submit_persisted_delegation`, `resubmit_pending_delegation`, `estop_block_code`, `parse_delegation_approval_binding`, `delegation_policy_denied`, `af_delegate_payload_override`, `evaluate_and_gate_bot_tool_action_with_schema`, `handle_room_card_commit`, `desk_host_id` | 없음 | 동기화됨 (`d111ba89d` + `origin/main` `6d42fe5b4`: WP-11·WP-12 구현 + `refuse_non_member_bot_override` 병합, 전이 변경 없음) |
 | `session_failover_model` | `61f8b2c20` | `af-desk-db/src/settings.rs`, `af-desk-db/src/write_sessions.rs`, `account_failover.rs`, `session_runner.rs`, `routes_batch3/sessions_inbox_orch.rs` | `AccountFailoverSettingsData::is_auto_switch_enabled`, `is_class_b_account_failover_disabled`, `is_account_rate_limited`, `set_account_rate_limit`, `build_failover_event_payload`, `update_session`, `clear_session_resume_token`, `complete_session_turn_with_params`, `resolve_session_resume_decision`, `spawn_session_turn`, `dispatch_session_turn_action` | 없음 | 동기화됨 (`61f8b2c20`: WP-6 리뷰 반영(cwd 한 번 판정·실행 cwd 판정) 포함, WP-6 세션 cwd를 권한 계산 전에 구함, 전이 변경 없음) |
 | `swarm_board_model` | `1b7b7a590` | `af_cli/{cli,attach,attach_plan}.rs`, `session_runner.rs` | `with_exec_args`, `start_provider_from_argv`, `WorkerAutonomyPreset::exec_args`, `desk_host_id`, `build_headless_worker_argv_with_policy`, `attach_suppressed`, `parse_all_board_snapshot`, `format_registered_projects` | `external_repo:agentFlow/crates/af-cli/src/{start,plan,board,review,global_hold}.rs` | 설계 선행(코드 미반영) |
+| `project_materials_model` | `1f3e20312` | `features/read_api/projects.rs`, `auth.rs`, `af-protocol/src/policy.rs`, `routes_batch3/{sessions_inbox_orch,bots_platform,bot_genui_skills}.rs`, `work_items.rs` | `list_folder_tree`, `is_ssh_attach_denied_path`, `is_cds_denied_path`, `is_forbidden_config_filename`, `handle_home_project_request`, `handle_rooms_route`, `handle_bot_subroute`, `handle_bot_genui_route`, `handle_session_work_items_route` | 없음 | 설계 선행(`#1194` 대안 A) |
 
 ## Rust 모델(pstack) 작성·유지 절차
 

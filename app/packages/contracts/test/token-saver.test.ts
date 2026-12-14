@@ -38,6 +38,8 @@ describe("Settings.tokenSaver", () => {
     expect(tokenSaverLevel(s, "pm", "p1")).toBe("off");
     expect(tokenSaverLevel(s, "pm", "p2")).toBe("full");
     expect(tokenSaverLevel(s, "agent", "p2")).toBe("lite");
+    expect(tokenSaverLevel(s, "worker", "p1")).toBe("off");
+    expect(tokenSaverLevel(s, "worker", "p2")).toBe("lite");
     expect(tokenSaverLevel(s, "orchestrator", null)).toBe("lite");
   });
 });
