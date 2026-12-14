@@ -1831,6 +1831,17 @@ impl DeskDb {
         now_override: Option<i64>,
         token_cap_override: Option<i64>,
     ) -> Result<Value, DbError> {
+        self.build_bot_memory_pack_scoped(bot_id, now_override, token_cap_override, None, &[])
+    }
+
+    pub fn build_bot_memory_pack_scoped(
+        &self,
+        bot_id: &str,
+        now_override: Option<i64>,
+        token_cap_override: Option<i64>,
+        allowed_scopes: Option<&std::collections::HashSet<String>>,
+        prior_units: &[crate::memory_scope::PriorInstructionUnit],
+    ) -> Result<Value, DbError> {
         let now = now_override.unwrap_or_else(now_millis);
         if now < 0 {
             return Err(DbError::InvalidInput {
@@ -1854,7 +1865,8 @@ impl DeskDb {
             };
             let effective_token_cap = token_cap_override.or(db_token_cap);
             let mut stmt = conn.prepare(
-                "SELECT n.note_id, n.rev, n.title, n.body, n.body_sha256, n.provenance, n.pinned, n.priority, n.updated_at \
+                "SELECT n.note_id, n.rev, n.title, n.body, n.body_sha256, n.provenance, \
+                 n.source_ref, n.scope_ref, n.pinned, n.priority, n.updated_at \
                  FROM p4_bot_memory_notes n \
                  LEFT JOIN bot_memory_tombstones t ON t.bot_id = n.bot_id AND t.note_id = n.note_id \
                  WHERE n.bot_id = ?1 AND t.note_id IS NULL \
@@ -1868,6 +1880,8 @@ impl DeskDb {
                 body: String,
                 body_sha256: String,
                 provenance: String,
+                source_ref: Option<String>,
+                scope_ref: Option<String>,
                 pinned: bool,
                 priority: i64,
                 updated_at: i64,
@@ -1881,12 +1895,18 @@ impl DeskDb {
                         body: r.get(3)?,
                         body_sha256: r.get(4)?,
                         provenance: r.get(5)?,
-                        pinned: r.get::<_, i64>(6)? != 0,
-                        priority: r.get(7)?,
-                        updated_at: r.get(8)?,
+                        source_ref: r.get(6)?,
+                        scope_ref: r.get(7)?,
+                        pinned: r.get::<_, i64>(8)? != 0,
+                        priority: r.get(9)?,
+                        updated_at: r.get(10)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
+
+            if let Some(allowed) = allowed_scopes {
+                candidates.retain(|c| c.scope_ref.as_ref().is_none_or(|s| allowed.contains(s)));
+            }
 
             candidates.sort_by(|a, b| {
                 b.pinned
@@ -1902,6 +1922,7 @@ impl DeskDb {
             let mut entries = String::new();
             let mut pack_seeds = Vec::new();
             let mut total_bytes = 0usize;
+            let mut deduper = crate::memory_scope::StructuredMemoryDeduper::new(prior_units);
 
             for MemoryCandidate {
                 note_id,
@@ -1910,6 +1931,8 @@ impl DeskDb {
                 body,
                 body_sha256: body_sha,
                 provenance,
+                source_ref,
+                scope_ref,
                 pinned,
                 priority,
                 updated_at,
@@ -1919,7 +1942,28 @@ impl DeskDb {
                     skipped.push(note_id);
                     continue;
                 }
-                let entry = format_memory_pack_entry(&note_id, &provenance, &title, &body);
+                let Some(prepared) =
+                    deduper.prepare_note(&crate::memory_scope::MemoryNoteCandidate {
+                        bot_id,
+                        note_id: &note_id,
+                        rev,
+                        title: &title,
+                        body: &body,
+                        body_sha256: &body_sha,
+                        provenance: &provenance,
+                        source_ref: source_ref.as_deref(),
+                        scope_ref: scope_ref.as_deref(),
+                    })
+                else {
+                    skipped.push(note_id);
+                    continue;
+                };
+                let entry = format_memory_pack_entry(
+                    &note_id,
+                    &provenance,
+                    &prepared.title,
+                    &prepared.body,
+                );
                 let entry_bytes = entry.len();
                 let next_entries_bytes = total_bytes + entry_bytes;
                 let next_wrapped_bytes =
@@ -1937,14 +1981,17 @@ impl DeskDb {
                 }
                 total_bytes = next_entries_bytes;
                 entries.push_str(&entry);
+                deduper.accept_note(&prepared);
                 pack_seeds.push(format!("{note_id}:{body_sha}"));
                 included.push(json!({
                     "noteId": note_id,
                     "rev": rev,
-                    "title": title,
-                    "body": body,
+                    "title": prepared.title,
+                    "body": prepared.body,
                     "bodySha256": body_sha,
                     "provenance": provenance,
+                    "sourceRef": source_ref,
+                    "scopeRef": scope_ref,
                     "pinned": pinned,
                     "priority": priority,
                     "updatedAt": updated_at,
