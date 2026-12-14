@@ -41,7 +41,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
-class Ds6CommonTokensPropagationRealServerE2eTest {
+class Ds6CommonTokensPropagationAvdTest {
     @get:Rule
     val composeRule = createComposeRule()
 

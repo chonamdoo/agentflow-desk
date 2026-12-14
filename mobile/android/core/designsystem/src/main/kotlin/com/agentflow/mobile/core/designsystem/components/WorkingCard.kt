@@ -889,7 +889,7 @@ private fun WorkingDetailDrawer(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = AgentFlowWorkingCardMetrics.horizontalInset, vertical = AgentFlowWorkingCardMetrics.detailVerticalInset),
-        verticalArrangement = Arrangement.spacedBy(13.dp),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowWorkingCardMetrics.detailVerticalInset),
     ) {
         details.fullCommand?.takeIf { it.isNotBlank() }?.let { command ->
             Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
