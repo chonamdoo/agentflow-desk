@@ -139,7 +139,7 @@ pub struct AcpTurnPlan {
     pub extra_readable_dirs: Vec<PathBuf>,
 }
 
-pub(crate) struct AcpTurnRequest<'a> {
+pub(crate) struct AcpTurnRequest<'a, 'g> {
     pub(crate) plan: &'a AcpTurnPlan,
     pub(crate) cwd: &'a Path,
     pub(crate) heartbeat_interval: Duration,
@@ -147,6 +147,7 @@ pub(crate) struct AcpTurnRequest<'a> {
     pub(crate) file_sink: Option<FileEvidenceSink>,
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
     pub(crate) cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    pub(crate) launch_gate: Option<&'g crate::providers::drivers::LaunchGate<'g>>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     pub(crate) sandbox_host:
         Option<&'a crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext>,
@@ -3694,6 +3695,7 @@ pub async fn run_agy_pm_turn_with_sandbox_config(
             usage_sink: None,
             file_sink: None,
             evidence_sink: None,
+            launch_gate: None,
             cancel_rx: None,
             tool_approval: None,
             sandbox_host: None,
@@ -3727,6 +3729,7 @@ pub async fn run_agy_pm_turn_with_default_sandbox_and_host(
             usage_sink: None,
             file_sink: None,
             evidence_sink: None,
+            launch_gate: None,
             cancel_rx: None,
             tool_approval: None,
             sandbox_host: host,
@@ -3887,7 +3890,7 @@ pub async fn probe_sandboxed_agy_acp_session_new(
 
 pub(crate) async fn run_agy_acp_turn<F>(
     command: Command,
-    request: AcpTurnRequest<'_>,
+    request: AcpTurnRequest<'_, '_>,
     on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
@@ -3921,7 +3924,7 @@ fn filter_sandbox_work_items_mcp(
 
 async fn run_agy_acp_turn_with_sandbox<F>(
     mut command: Command,
-    mut request: AcpTurnRequest<'_>,
+    mut request: AcpTurnRequest<'_, '_>,
     explicit_sandbox_config: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxConfig>,
     sandbox_support: crate::providers::agy_sandbox_profile::AgyPmSandboxSupport,
     on_progress: F,
@@ -4022,12 +4025,15 @@ where
     {
         command.process_group(0);
     }
-    let mut child = command.spawn().map_err(|err| {
-        CliTurnError::new(
-            "cli_spawn_failed",
-            format!("Failed to start agy acp: {err}"),
-        )
-    })?;
+    let mut child = match request.launch_gate {
+        Some(launch) => launch(command).await?,
+        None => command.spawn().map_err(|err| {
+            CliTurnError::new(
+                "cli_spawn_failed",
+                format!("Failed to start agy acp: {err}"),
+            )
+        })?,
+    };
     let child_pgid = child.id();
     let reap_grace = pgid_reap_grace_duration();
     let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
@@ -5651,6 +5657,7 @@ done
                 usage_sink: None,
                 file_sink: None,
                 evidence_sink: None,
+                launch_gate: None,
                 cancel_rx: Some(cancel_rx),
                 tool_approval: None,
                 sandbox_host: None,
@@ -7348,6 +7355,7 @@ done
                 usage_sink: None,
                 file_sink: None,
                 evidence_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
                 tool_approval: None,
                 sandbox_host: None,
@@ -9825,6 +9833,7 @@ done
                     usage_sink: None,
                     file_sink: None,
                     evidence_sink: None,
+                    launch_gate: None,
                     cancel_rx: None,
                     tool_approval: None,
                     sandbox_host: None,
