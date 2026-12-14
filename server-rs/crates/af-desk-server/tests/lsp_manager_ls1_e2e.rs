@@ -516,7 +516,11 @@ async fn real_server_lsp_owner_lifecycle_and_ssh_mobile_denials() {
                 body,
             )
             .await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "ssh-attach must reject {path}");
+        assert_eq!(
+            st,
+            StatusCode::NOT_FOUND,
+            "ssh-attach must hide {path} with 404"
+        );
     }
 
     for (scope, dev) in [
