@@ -1286,6 +1286,7 @@ public struct OrchestratorState: Sendable, Equatable {
     public var composerText: String
     public var attachments: [ChatAttachmentDraft]
     public var pendingSentAttachments: [ChatAttachmentDraft]
+    public var pendingSentRawText: String?
     public var attachedMaterial: AttachedMaterialDraft?
     public var pendingSentMaterialRef: MaterialRef?
     public var materialSendRefusal: MaterialSendRefusalKind?
@@ -1322,6 +1323,7 @@ public struct OrchestratorState: Sendable, Equatable {
         composerText: String = "",
         attachments: [ChatAttachmentDraft] = [],
         pendingSentAttachments: [ChatAttachmentDraft] = [],
+        pendingSentRawText: String? = nil,
         attachedMaterial: AttachedMaterialDraft? = nil,
         pendingSentMaterialRef: MaterialRef? = nil,
         materialSendRefusal: MaterialSendRefusalKind? = nil,
@@ -1357,6 +1359,7 @@ public struct OrchestratorState: Sendable, Equatable {
         self.composerText = composerText
         self.attachments = attachments
         self.pendingSentAttachments = pendingSentAttachments
+        self.pendingSentRawText = pendingSentRawText
         self.attachedMaterial = attachedMaterial
         self.pendingSentMaterialRef = pendingSentMaterialRef
         self.materialSendRefusal = materialSendRefusal
@@ -1447,7 +1450,13 @@ public enum OrchestratorIntent: Sendable, Equatable {
 
 public enum OrchestratorEffect: Sendable, Equatable {
     case fetchSession(knownSessionId: String?, resolveSession: Bool, generation: Int)
-    case sendPrompt(text: String, attachments: [ChatAttachmentDraft] = [], model: ComposerModel?, sendToken: Int)
+    case sendPrompt(
+        text: String,
+        attachments: [ChatAttachmentDraft] = [],
+        model: ComposerModel?,
+        sendToken: Int,
+        materialRef: MaterialRef? = nil
+    )
     case sendHomeProjectRequest(input: HomeProjectRequestInput, rawInput: String, fallbackTargetName: String, sendToken: Int)
     case confirmHomeProjectRequest(bindingId: String, input: ConfirmHomeProjectRequestInput, chosenProjectName: String)
 }
@@ -1684,6 +1693,8 @@ public struct OrchestratorReducer: MviReducer {
             next.activeSendIsChoice = true
             next.pendingChoiceBlockId = blockId
             next.pendingSentAttachments = []
+            next.pendingSentRawText = nil
+            next.pendingSentMaterialRef = nil
             let pending = PendingOrchestratorPrompt(
                 sendToken: token,
                 baselineCount: next.persistedMessages.count,
@@ -1787,13 +1798,15 @@ public struct OrchestratorReducer: MviReducer {
                 )
             }
             let submittedAttachments = next.attachments
+            let attachedRef = next.attachedMaterial?.ref
             next.nextSendToken += 1
             let token = next.nextSendToken
             next.activeSendToken = token
             next.activeSendIsChoice = false
             next.pendingChoiceBlockId = nil
             next.pendingSentAttachments = submittedAttachments
-            next.pendingSentMaterialRef = next.attachedMaterial?.ref
+            next.pendingSentRawText = rawText
+            next.pendingSentMaterialRef = attachedRef
             next.materialSendRefusal = nil
             next.pendingStarterPrompt = nil
             next.starterUndo = nil
@@ -1817,9 +1830,18 @@ public struct OrchestratorReducer: MviReducer {
             next.isSending = true
             next.isAwaitingReply = true
             next.errorMessage = nil
+            let effectText = attachedRef == nil ? trimmed : rawText
             return ReduceResult(
                 state: next,
-                effects: [.sendPrompt(text: trimmed, attachments: submittedAttachments, model: next.selectedModel, sendToken: token)]
+                effects: [
+                    .sendPrompt(
+                        text: effectText,
+                        attachments: submittedAttachments,
+                        model: next.selectedModel,
+                        sendToken: token,
+                        materialRef: attachedRef
+                    )
+                ]
             )
 
         case .promptAccepted(let sessionId, let status, _, let sendToken):
@@ -1827,6 +1849,7 @@ public struct OrchestratorReducer: MviReducer {
             next.activeSendToken = nil
             let submittedIds = Set(next.pendingSentAttachments.map(\.id))
             next.pendingSentAttachments = []
+            next.pendingSentRawText = nil
             if let sentMaterial = next.pendingSentMaterialRef {
                 next.pendingSentMaterialRef = nil
                 if next.attachedMaterial?.ref == sentMaterial {
@@ -1867,7 +1890,9 @@ public struct OrchestratorReducer: MviReducer {
             next.activeSendToken = nil
             let wasChoice = next.activeSendIsChoice
             let restoredAttachments = next.pendingSentAttachments
+            let restoredText = next.pendingSentRawText ?? sentText
             next.pendingSentAttachments = []
+            next.pendingSentRawText = nil
             next.pendingSentMaterialRef = nil
             next.pendingChoiceBlockId = nil
             next.activeSendIsChoice = false
@@ -1878,8 +1903,8 @@ public struct OrchestratorReducer: MviReducer {
                 next.isAwaitingReply = false
             }
             if !wasChoice {
-                if !sentText.isEmpty && next.composerText.isEmpty {
-                    next.composerText = sentText
+                if !restoredText.isEmpty && next.composerText.isEmpty {
+                    next.composerText = restoredText
                 }
                 if !restoredAttachments.isEmpty {
                     let existingIds = Set(next.attachments.map(\.id))

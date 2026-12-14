@@ -262,7 +262,7 @@ public enum MaterialSendRefusalKind: String, Sendable, Equatable, Hashable {
             return .permissionDenied
         case "project_forbidden":
             return .projectForbidden
-        case "readonly_forbidden", "mobile_readonly", "readonly_scope", "mobile_scope_denied":
+        case "readonly_forbidden", "mobile_readonly", "readonly_scope", "mobile_scope_denied", "mobile_forbidden":
             return .readonlyForbidden
         case "material_unavailable", "http_410":
             return .unavailable
@@ -421,7 +421,7 @@ public enum BotResultChecklistRefusalKind: String, Sendable, Equatable, Hashable
         switch raw {
         case "invalid_checklist_input":
             return .invalidInput
-        case "readonly_forbidden", "mobile_readonly", "readonly_scope", "mobile_scope_denied":
+        case "readonly_forbidden", "mobile_readonly", "readonly_scope", "mobile_scope_denied", "mobile_forbidden":
             return .readonlyForbidden
         case "project_forbidden", "forbidden":
             return .projectForbidden

@@ -769,9 +769,23 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
                     }
-                case .sendPrompt(let text, let attachments, let model, let sendToken):
+                case .sendPrompt(let text, let attachments, let model, let sendToken, let materialRef):
                     do {
-                        let receipt = try await projectRepo.sendOrchestratorPrompt(text, model: model, attachments: attachments)
+                        let receipt: OrchestratorPromptReceipt
+                        if let materialRef {
+                            receipt = try await projectRepo.sendOrchestratorPrompt(
+                                text,
+                                model: model,
+                                attachments: attachments,
+                                materialRef: materialRef
+                            )
+                        } else {
+                            receipt = try await projectRepo.sendOrchestratorPrompt(
+                                text,
+                                model: model,
+                                attachments: attachments
+                            )
+                        }
                         dispatch(.promptAccepted(sessionId: receipt.sessionId, status: receipt.status, sentText: text, sendToken: sendToken))
                     } catch {
                         notifyIfUnauthorized(error)

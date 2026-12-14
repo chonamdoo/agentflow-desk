@@ -935,4 +935,147 @@ final class HomeProjectStartPhaseBTests: XCTestCase {
         XCTAssertNotNil(topChrome.body)
         XCTAssertNotNil(checklistFrame.body)
     }
+
+    func testB3HomeGeneralSendForwardsMaterialRefAndPreservesExactWhitespaceOnFailure() async throws {
+        let material = sampleMaterialDraft(projectId: "proj-1", kind: .document)
+        let attachment = sampleAttachment(id: "att-gen-1", name: "draft.txt")
+        let exactDraft = "  홈 일반 초안 공백 유지  \n둘째 줄  "
+
+        let orch = OrchestratorReducer()
+        var state = OrchestratorState()
+        state = orch.reduce(state: state, intent: .updateComposer(exactDraft)).state
+        state = orch.reduce(state: state, intent: .updateAttachments([attachment])).state
+        state = orch.reduce(state: state, intent: .attachMaterial(material)).state
+        XCTAssertNil(state.selectedProjectId)
+
+        let submitted = orch.reduce(state: state, intent: .submitPrompt)
+        XCTAssertEqual(
+            submitted.effects,
+            [
+                .sendPrompt(
+                    text: exactDraft,
+                    attachments: [attachment],
+                    model: nil,
+                    sendToken: 1,
+                    materialRef: material.ref
+                )
+            ]
+        )
+
+        let failed = orch.reduce(
+            state: submitted.state,
+            intent: .sendFailed(
+                message: MaterialSendRefusalKind.recipientMismatch.userFacingMessageKo,
+                sentText: exactDraft,
+                sendToken: 1,
+                refusal: .recipientMismatch
+            )
+        ).state
+        XCTAssertEqual(failed.composerText, exactDraft)
+        XCTAssertEqual(failed.attachments, [attachment])
+        XCTAssertEqual(failed.attachedMaterial, material)
+        XCTAssertEqual(failed.materialSendRefusal, .recipientMismatch)
+
+        let retry = orch.reduce(state: failed, intent: .submitPrompt)
+        let accepted = orch.reduce(
+            state: retry.state,
+            intent: .promptAccepted(sessionId: "orch-1", status: "running", sentText: exactDraft, sendToken: 2)
+        ).state
+        XCTAssertNil(accepted.attachedMaterial)
+        XCTAssertNil(accepted.materialSendRefusal)
+
+        let plainState = orch.reduce(state: OrchestratorState(), intent: .updateComposer(exactDraft)).state
+        let plainSubmit = orch.reduce(state: plainState, intent: .submitPrompt)
+        let plainFailed = orch.reduce(
+            state: plainSubmit.state,
+            intent: .sendFailed(message: "전송 실패", sentText: "홈 일반 초안 공백 유지\n둘째 줄", sendToken: 1)
+        ).state
+        XCTAssertEqual(plainFailed.composerText, exactDraft)
+
+        let (repo, _) = try await makeRepository(scope: .standard)
+        PhaseBMockURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if request.httpMethod == "GET" && url.path == "/api/orchestration/orchestrator" {
+                let json = #"{"session":{"id":"orch-1","projectId":"","title":"홈 대화","status":"idle","role":"orchestrator"}}"#
+                return (try self.response(url), Data(json.utf8))
+            }
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(url.path, "/api/sessions/orch-1/messages")
+            let body = try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any]
+            let inputObj = try XCTUnwrap(body?["input"] as? [String: Any])
+            XCTAssertEqual(inputObj["text"] as? String, exactDraft)
+            let mat = try XCTUnwrap(body?["materialRef"] as? [String: Any])
+            XCTAssertEqual(mat["id"] as? String, material.ref.id)
+            XCTAssertEqual(mat["projectId"] as? String, material.ref.projectId)
+            let errJson = #"{"error":{"code":"material_recipient_mismatch","message":"orchestrator session has no project"}}"#
+            return (try self.response(url, 409), Data(errJson.utf8))
+        }
+        do {
+            _ = try await repo.sendOrchestratorPrompt(
+                exactDraft,
+                model: nil,
+                attachments: [attachment],
+                materialRef: material.ref
+            )
+            XCTFail("Expected 409 material_recipient_mismatch from POST /api/sessions/orch-1/messages")
+        } catch let error as DomainError {
+            XCTAssertEqual(MaterialSendRefusalKind.parse(error: error), .recipientMismatch)
+        }
+        XCTAssertEqual(
+            PhaseBMockURLProtocol.recordedRequests().map { "\($0.httpMethod ?? "") \($0.url?.path ?? "")" },
+            ["GET /api/orchestration/orchestrator", "POST /api/sessions/orch-1/messages"]
+        )
+
+        let (readonlyRepo, _) = try await makeRepository(scope: .readonly)
+        PhaseBMockURLProtocol.configure { request in
+            XCTFail("Readonly orchestrator send with materialRef must fail closed before network call")
+            let url = try XCTUnwrap(request.url)
+            return (try self.response(url, 403), Data())
+        }
+        do {
+            _ = try await readonlyRepo.sendOrchestratorPrompt(
+                exactDraft,
+                model: nil,
+                attachments: [],
+                materialRef: material.ref
+            )
+            XCTFail("Expected readonly_forbidden")
+        } catch let DomainError.serverRefused(code, _) {
+            XCTAssertEqual(code, "readonly_forbidden")
+            XCTAssertEqual(MaterialSendRefusalKind.parse(code: code), .readonlyForbidden)
+        }
+        XCTAssertTrue(PhaseBMockURLProtocol.recordedRequests().isEmpty)
+    }
+
+    func testB3BotChatReadonlyWithMaterialRefThrowsReadonlyForbiddenAndParsesMobileForbidden() async throws {
+        XCTAssertEqual(MaterialSendRefusalKind.parse(code: "mobile_forbidden"), .readonlyForbidden)
+
+        let (readonlyRepo, _) = try await makeRepository(scope: .readonly)
+        let ref = sampleMaterialRef(projectId: "proj-1", kind: .document)
+        PhaseBMockURLProtocol.configure { request in
+            XCTFail("Readonly bot chat send with materialRef must fail closed before network call")
+            let url = try XCTUnwrap(request.url)
+            return (try self.response(url, 403), Data())
+        }
+
+        do {
+            _ = try await readonlyRepo.sendBotChatMessage(
+                botId: "bot-1",
+                prompt: "  자료 확인  ",
+                conversationId: "conv-1",
+                model: nil,
+                attachments: [],
+                deepDrill: nil,
+                materialRef: ref
+            )
+            XCTFail("Expected readonly_forbidden on mobile:readonly bot chat send with materialRef")
+        } catch let error as DomainError {
+            guard case .serverRefused(let code, _) = error else {
+                return XCTFail("Expected DomainError.serverRefused")
+            }
+            XCTAssertEqual(code, "readonly_forbidden")
+            XCTAssertEqual(MaterialSendRefusalKind.parse(error: error), .readonlyForbidden)
+        }
+        XCTAssertTrue(PhaseBMockURLProtocol.recordedRequests().isEmpty)
+    }
 }

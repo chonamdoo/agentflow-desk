@@ -984,6 +984,12 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
     ) async throws -> BotChatSendResult {
         let (profile, token) = try await activeContext()
         guard profile.scope == .standard else {
+            if materialRef != nil {
+                throw DomainError.serverRefused(
+                    code: "readonly_forbidden",
+                    message: MaterialSendRefusalKind.readonlyForbidden.userFacingMessageKo
+                )
+            }
             throw DomainError.serverRefused(code: "mobile_forbidden", message: "읽기 전용 기기에서는 메시지를 보낼 수 없습니다.")
         }
         let encodedBot = try encodedSegment(botId, field: "botId")
@@ -1548,13 +1554,48 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         model: ComposerModel? = nil,
         attachments: [ChatAttachmentDraft]
     ) async throws -> OrchestratorPromptReceipt {
+        try await sendOrchestratorPrompt(
+            prompt,
+            model: model,
+            attachments: attachments,
+            materialRef: nil
+        )
+    }
+
+    public func sendOrchestratorPrompt(
+        _ prompt: String,
+        model: ComposerModel? = nil,
+        attachments: [ChatAttachmentDraft],
+        materialRef: MaterialRef?
+    ) async throws -> OrchestratorPromptReceipt {
         let (profile, token) = try await activeContext()
         if profile.scope == .readonly {
+            if materialRef != nil {
+                throw DomainError.serverRefused(
+                    code: "readonly_forbidden",
+                    message: MaterialSendRefusalKind.readonlyForbidden.userFacingMessageKo
+                )
+            }
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 대화에 메시지를 보낼 수 없습니다.")
         }
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else {
             throw DomainError.invalidInput("메시지를 입력하세요.")
+        }
+        if let materialRef {
+            let session = try await resolveOrchestratorSession()
+            let status = try await sendSessionMessage(
+                sessionId: session.id,
+                text: prompt,
+                model: model,
+                attachments: attachments,
+                materialRef: materialRef
+            )
+            return OrchestratorPromptReceipt(
+                sessionId: session.id,
+                turnId: nil,
+                status: status
+            )
         }
         let response: OrchestratorMessageResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
