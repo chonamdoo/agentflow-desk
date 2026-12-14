@@ -38,30 +38,6 @@ pub enum ProjectionRefreshOutcome {
     Applied(ProjectionApplyReport),
 }
 
-pub async fn refresh_projection_once(
-    data_dir: &Path,
-    timeout: Option<Duration>,
-    publish_credential: Option<&PublishCredentialHandle>,
-) -> Result<ProjectionRefreshOutcome, String> {
-    refresh_projection_once_with_env(data_dir, timeout, publish_credential, None).await
-}
-
-pub async fn refresh_projection_once_with_env(
-    data_dir: &Path,
-    timeout: Option<Duration>,
-    publish_credential: Option<&PublishCredentialHandle>,
-    env_override: Option<&BTreeMap<String, String>>,
-) -> Result<ProjectionRefreshOutcome, String> {
-    refresh_projection_once_inner(
-        data_dir,
-        timeout,
-        publish_credential,
-        env_override,
-        ProjectionWriter::apply_snapshot_json,
-    )
-    .await
-}
-
 pub async fn refresh_projection_once_for_publish_startup(
     data_dir: &Path,
     timeout: Option<Duration>,
