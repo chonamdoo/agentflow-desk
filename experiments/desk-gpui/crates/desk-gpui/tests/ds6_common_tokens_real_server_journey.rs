@@ -231,10 +231,14 @@ fn measure_padded_symmetry(
     let ib = inner_cap.borrow().expect("inner bounds");
     let left_pad = f32::from(ib.origin.x - ob.origin.x);
     let right_pad = f32::from((ob.origin.x + ob.size.width) - (ib.origin.x + ib.size.width));
-    let diff = (left_pad - right_pad).abs();
-    let clipped =
-        f32::from(ib.origin.x + ib.size.width) > f32::from(ob.origin.x + ob.size.width) + 0.5;
-    (left_pad, right_pad, diff, clipped)
+    let top_pad = f32::from(ib.origin.y - ob.origin.y);
+    let bottom_pad = f32::from((ob.origin.y + ob.size.height) - (ib.origin.y + ib.size.height));
+    let h_diff = (left_pad - right_pad).abs();
+    let v_diff = (top_pad - bottom_pad).abs();
+    let clipped = f32::from(ib.origin.x + ib.size.width)
+        > f32::from(ob.origin.x + ob.size.width) + 0.5
+        || f32::from(ib.origin.y + ib.size.height) > f32::from(ob.origin.y + ob.size.height) + 0.5;
+    (h_diff, v_diff, h_diff.max(v_diff), clipped)
 }
 
 fn verify_ds6_consumers(
@@ -304,7 +308,7 @@ fn verify_ds6_consumers(
                 window,
                 cx,
             );
-            let (_lp, _rp, sym_diff, clipped) =
+            let (h_diff, v_diff, sym_diff, clipped) =
                 measure_padded_symmetry(palette, server_version, vw, vh, window, cx);
 
             if f32::from(run_pill.size.width) <= 0.0 || f32::from(done_pill.size.width) <= 0.0 {
@@ -333,9 +337,9 @@ fn verify_ds6_consumers(
                     f32::from(popover.size.width)
                 ));
             }
-            if clipped || sym_diff > 1.5 {
+            if clipped || h_diff > 1.5 || v_diff > 1.5 || sym_diff > 1.5 {
                 return Err(format!(
-                    "{mode:?}@{vw}x{vh}: clipped={clipped} sym_diff={sym_diff:.2}"
+                    "{mode:?}@{vw}x{vh}: clipped={clipped} h_diff={h_diff:.2} v_diff={v_diff:.2}"
                 ));
             }
         }
@@ -438,6 +442,10 @@ pub fn run() {
                 })
             },
         ) {
+            if let Some(mut guard) = server_slot.lock().expect("server slot").take() {
+                guard.shutdown();
+            }
+            let _ = tmp_slot.lock().expect("tmp slot").take();
             eprintln!("FAIL: failed to open hidden DS6 journey window: {err}");
             std::process::exit(1);
         }

@@ -6,7 +6,7 @@ use desk_protocol::{BotSkillItem, GenUiField};
 use gpui::{
     AnyElement, App, Bounds, Corner, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, anchored, deferred, div, px,
-    rgb, rgba,
+    rgb,
 };
 
 use crate::composer::floor_char_boundary;

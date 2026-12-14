@@ -240,21 +240,15 @@ pub mod space {
 pub const SPACE_SCALE: [f32; generated_spacing::SPACE_SCALE.len()] = generated_spacing::SPACE_SCALE;
 
 pub mod border {
-    pub use super::generated_tokens::border::{HAIRLINE, THICK};
+    pub use super::generated_tokens::border::*;
 }
 
 pub mod opacity {
-    pub use super::generated_tokens::opacity::{DISABLED, MUTED, SCRIM, TINT_BG, TINT_BORDER};
+    pub use super::generated_tokens::opacity::*;
 }
 
 pub mod component_size {
-    pub use super::generated_tokens::component_size::{
-        AVATAR_MD, AVATAR_SM, CONTROL_LG, CONTROL_MD, CONTROL_SM, ICON_LG, ICON_MD, ICON_SM,
-    };
-}
-
-pub mod duration {
-    pub use super::generated_tokens::duration::{DUR_1, DUR_2, DUR_3, DUR_4};
+    pub use super::generated_tokens::component_size::*;
 }
 
 pub mod spacing {
@@ -334,7 +328,7 @@ pub mod target_switcher {
 }
 
 pub mod radius {
-    pub use super::generated_tokens::radius::{LG, MD, PILL, SM, XL, XS, XXL};
+    pub use super::generated_tokens::radius::*;
 
     pub mod legacy {
         pub const R4: f32 = 4.0;
@@ -347,8 +341,8 @@ pub const RADIUS_SCALE: [f32; generated_tokens::radius::RADIUS_SCALE.len()] =
     generated_tokens::radius::RADIUS_SCALE;
 
 pub mod motion {
-    pub use super::generated_tokens::duration::{DUR_1, DUR_2, DUR_3, DUR_4};
-    pub use super::generated_tokens::motion::PRESS_SCALE;
+    pub use super::generated_tokens::duration::*;
+    pub use super::generated_tokens::motion::*;
 
     fn cubic_bezier_sample(a: f32, b: f32, t: f32) -> f32 {
         let u = 1.0 - t;
@@ -387,10 +381,7 @@ pub mod motion {
 }
 
 pub mod type_scale {
-    pub use super::generated_tokens::type_scale::{
-        BODY, DISPLAY, H2, HERO, LH_BODY, LH_DISPLAY, LH_H2, LH_HERO, LH_TITLE, LH_UI, LH_XS2,
-        LH_XS3, TITLE, UI, XS2, XS3,
-    };
+    pub use super::generated_tokens::type_scale::*;
     #[cfg(target_os = "macos")]
     pub const FONT_SANS: &str = ".AppleSystemUIFont";
     #[cfg(target_os = "windows")]
