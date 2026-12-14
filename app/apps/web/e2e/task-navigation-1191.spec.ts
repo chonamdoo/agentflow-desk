@@ -525,6 +525,13 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
       });
       expect(setupRes.status()).toBeLessThan(300);
 
+      const localeRes = await setupPage.request.fetch(`${server.url}/api/settings`, {
+        method: "PATCH",
+        headers: authHeaders,
+        data: { appearance: { language: "ko" } },
+      });
+      expect(localeRes.status()).toBeLessThan(300);
+
       const createA = await setupPage.request.fetch(`${server.url}/api/projects`, {
         method: "POST",
         headers: authHeaders,
@@ -715,8 +722,8 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
 
     const scopeNotice = page.getByTestId("github-scope-notice");
     await expect(scopeNotice).toHaveAttribute("data-truncated", "possible");
-    await expect(scopeNotice).toContainText("100 synced issues");
-    await expect(scopeNotice).toContainText("up to 100/sync · repo total unknown");
+    await expect(scopeNotice).toContainText("동기화된 이슈 100건");
+    await expect(scopeNotice).toContainText("동기화당 최대 100건 · 저장소 전체 건수 미확인");
 
     await page.getByTestId("github-page-next").click();
     await expect(page.getByTestId("github-page-range")).toHaveText("51–100 / 100");
@@ -728,7 +735,7 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     const labelFilter = page.getByTestId("github-issue-label-filter");
     await labelFilter.selectOption("bug");
     await expect(page.getByTestId("github-issue-row")).toHaveCount(50);
-    await expect(scopeNotice).toContainText("50 matches in 100 synced issues");
+    await expect(scopeNotice).toContainText("동기화된 이슈 100건 중 50건 일치");
     await expect(page.getByTestId("github-issue-row").first()).toHaveAttribute(
       "data-item-id",
       "2100",
@@ -741,7 +748,7 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await expect(page.getByTestId("github-assignee-chip")).toBeVisible();
     await expect(page.getByTestId("github-assignee-chip")).toContainText("haneul");
     await expect(page.getByTestId("github-issue-row")).toHaveCount(17);
-    await expect(scopeNotice).toContainText("17 matches in 100 synced issues");
+    await expect(scopeNotice).toContainText("동기화된 이슈 100건 중 17건 일치");
     const filteredIssueTexts = await page.getByTestId("github-issue-row").allTextContents();
     expect(
       filteredIssueTexts.every((text) => text.includes("haneul") && text.includes("bug")),
@@ -750,11 +757,11 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await page.getByTestId("github-assignee-chip").click();
     await expect(page.getByTestId("github-assignee-chip")).toHaveCount(0);
     await expect(page.getByTestId("github-issue-row")).toHaveCount(50);
-    await expect(scopeNotice).toContainText("50 matches in 100 synced issues");
+    await expect(scopeNotice).toContainText("동기화된 이슈 100건 중 50건 일치");
 
     await labelFilter.selectOption("");
     await expect(page.getByTestId("github-page-range")).toHaveText("1–50 / 100");
-    await expect(scopeNotice).toContainText("100 synced issues");
+    await expect(scopeNotice).toContainText("동기화된 이슈 100건");
 
     const ghSearch = page.getByTestId("github-search-input");
     await ghSearch.fill("#2001");
@@ -776,7 +783,7 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await expect(page.getByTestId("github-pr-row")).toHaveCount(50);
     await expect(page.getByTestId("github-issue-row")).toHaveCount(0);
     await expect(scopeNotice).toHaveAttribute("data-truncated", "possible");
-    await expect(scopeNotice).toContainText("100 synced PRs");
+    await expect(scopeNotice).toContainText("동기화된 PR 100건");
 
     await ghSearch.fill("#4001");
     await expect(page.getByTestId("github-pr-row")).toHaveCount(1);
@@ -795,13 +802,13 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
 
     await ghSearch.fill("yoon");
     await expect(page.getByTestId("github-pr-row")).toHaveCount(50);
-    await expect(scopeNotice).toContainText("50 matches in 100 synced PRs");
+    await expect(scopeNotice).toContainText("동기화된 PR 100건 중 50건 일치");
     const yoonPrTexts = await page.getByTestId("github-pr-row").allTextContents();
     expect(yoonPrTexts.every((text) => text.includes("yoon"))).toBe(true);
 
     await ghSearch.fill("jun");
     await expect(page.getByTestId("github-pr-row")).toHaveCount(50);
-    await expect(scopeNotice).toContainText("50 matches in 100 synced PRs");
+    await expect(scopeNotice).toContainText("동기화된 PR 100건 중 50건 일치");
     const junPrTexts = await page.getByTestId("github-pr-row").allTextContents();
     expect(junPrTexts.every((text) => text.includes("jun"))).toBe(true);
 
@@ -832,6 +839,39 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     );
     await expect(page.getByTestId("af-card-list")).toBeVisible();
     await expect(page.getByTestId("project-github")).toHaveCount(0);
+
+    const authHeaders = { authorization: `Bearer ${server.token}` };
+    try {
+      const enRes = await page.request.fetch(`${server.url}/api/settings`, {
+        method: "PATCH",
+        headers: authHeaders,
+        data: { appearance: { language: "en" } },
+      });
+      expect(enRes.status()).toBeLessThan(300);
+
+      await page.reload({ waitUntil: "networkidle" });
+      await page.getByTestId("github-tab-issues").click();
+      await expect(page.getByTestId("project-github")).toBeVisible({ timeout: 15_000 });
+      await expect(scopeNotice).toHaveAttribute("data-truncated", "possible");
+      await expect(scopeNotice).toContainText("100 synced issues");
+      await expect(scopeNotice).toContainText("up to 100/sync · repo total unknown");
+
+      await page.getByTestId("github-issue-label-filter").selectOption("bug");
+      await expect(page.getByTestId("github-issue-row")).toHaveCount(50);
+      await expect(scopeNotice).toContainText("50 matches in 100 synced issues");
+      await page.getByTestId("github-issue-label-filter").selectOption("");
+
+      await page.getByTestId("github-tab-prs").click();
+      await expect(scopeNotice).toContainText("100 synced PRs");
+      await expect(scopeNotice).toContainText("up to 100/sync · repo total unknown");
+    } finally {
+      const koRes = await page.request.fetch(`${server.url}/api/settings`, {
+        method: "PATCH",
+        headers: authHeaders,
+        data: { appearance: { language: "ko" } },
+      });
+      expect(koRes.status()).toBeLessThan(300);
+    }
   });
 
   test("G1: direct ?tab=github entry lands on GitHub list without tasks and opens issue/PR details with zero writes", async ({
@@ -893,6 +933,153 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await expect(page.getByTestId("pr-detail-dialog")).toBeVisible();
     await expect(page.getByTestId("pr-details")).toContainText("#4001");
     await closeDialogCleanly(page, "pr-detail-dialog");
+
+    expect(apiWrites).toEqual([]);
+    const newAfWrites = readAfCalls()
+      .slice(afBeforeCount)
+      .filter((call) => call.kind === "write");
+    expect(newAfWrites).toEqual([]);
+    const newGhWrites = readGhCalls()
+      .slice(ghBeforeCount)
+      .filter((call) => {
+        const pair = call.argv.slice(0, 2).join(" ");
+        return !["api user", "issue list", "issue view", "pr list", "pr view"].includes(pair);
+      });
+    expect(newGhWrites).toEqual([]);
+  });
+
+  test("G1: switching from ?tab=work&archived=true to Issues or PRs clears archived state, preserves toggle/reload/direct links/scroll, and sends zero writes", async ({
+    page,
+  }) => {
+    seedAfBoard();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const origin = new URL(server.url).origin;
+    await page.goto(`${origin}/auth/callback?token=${encodeURIComponent(server.token)}`, {
+      waitUntil: "networkidle",
+    });
+
+    const apiWrites: string[] = [];
+    page.on("request", (req) => {
+      const url = req.url();
+      if (!url.includes("/api/")) return;
+      const method = req.method();
+      if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+        apiWrites.push(`${method} ${url}`);
+      }
+    });
+    const afBeforeCount = readAfCalls().length;
+    const ghBeforeCount = readGhCalls().length;
+
+    const activeSessionTab = page.getByRole("tab", { name: /^활성 · / });
+    const archivedSessionTab = page.getByRole("tab", { name: /^보관됨 · / });
+
+    await page.goto(
+      `${origin}/projects/${encodeURIComponent(projectA.id)}?tab=work&archived=true`,
+      { waitUntil: "networkidle" },
+    );
+    await expect(page.getByTestId("project-work-view")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("af-card-list")).toBeVisible();
+    await expect(page.getByTestId("project-github")).toHaveCount(0);
+    await expect(page.getByTestId("work-section-tab-tasks")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(archivedSessionTab).toHaveAttribute("aria-selected", "true");
+    expect(new URL(page.url()).searchParams.get("archived")).toBe("true");
+
+    await page.getByTestId("github-tab-issues").click();
+    await expect(page.getByTestId("project-github")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("af-card-list")).toHaveCount(0);
+    await expect(page.getByTestId("github-tab-issues")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("work-section-tab-tasks")).toHaveAttribute(
+      "aria-selected",
+      "false",
+    );
+    await expect(page.getByTestId("github-issue-row")).toHaveCount(50);
+    await expect
+      .poll(() => {
+        const params = new URL(page.url()).searchParams;
+        return { tab: params.get("tab"), archived: params.get("archived") };
+      })
+      .toEqual({ tab: "work", archived: null });
+
+    await page.getByTestId("github-tab-prs").click();
+    await expect(page.getByTestId("github-tab-prs")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("github-pr-row")).toHaveCount(50);
+    await expect(page.getByTestId("github-issue-row")).toHaveCount(0);
+    expect(new URL(page.url()).searchParams.get("archived")).toBeNull();
+
+    await page.getByTestId("work-section-tab-tasks").click();
+    await expect(page.getByTestId("af-card-list")).toBeVisible();
+    await expect(page.getByTestId("project-github")).toHaveCount(0);
+    await expect(activeSessionTab).toHaveAttribute("aria-selected", "true");
+    await expect(archivedSessionTab).toHaveAttribute("aria-selected", "false");
+    expect(new URL(page.url()).searchParams.get("archived")).toBeNull();
+
+    const workScroll = page.getByTestId("project-work-scroll");
+    await workScroll.evaluate((el) => {
+      el.scrollTop = 320;
+      el.dispatchEvent(new Event("scroll"));
+    });
+    await page.getByTestId("github-tab-issues").click();
+    await expect(page.getByTestId("project-github")).toBeVisible();
+    await page.getByTestId("work-section-tab-tasks").click();
+    await expect(page.getByTestId("af-card-list")).toBeVisible();
+    await expect
+      .poll(async () => workScroll.evaluate((el) => el.scrollTop))
+      .toBeGreaterThanOrEqual(300);
+
+    await archivedSessionTab.click();
+    await expect(archivedSessionTab).toHaveAttribute("aria-selected", "true");
+    await expect.poll(() => new URL(page.url()).searchParams.get("archived")).toBe("true");
+
+    await page.getByTestId("github-tab-prs").click();
+    await expect(page.getByTestId("project-github")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("af-card-list")).toHaveCount(0);
+    await expect(page.getByTestId("github-tab-prs")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("github-pr-row")).toHaveCount(50);
+    await expect
+      .poll(() => {
+        const params = new URL(page.url()).searchParams;
+        return { tab: params.get("tab"), archived: params.get("archived") };
+      })
+      .toEqual({ tab: "work", archived: null });
+
+    await page.getByTestId("sidebar-home").click();
+    await expect(page).toHaveURL(new RegExp(`^${origin}/?$`));
+
+    await page.goBack();
+    await expect(page.getByTestId("project-work-view")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("project-github")).toBeVisible();
+    await expect(page.getByTestId("github-tab-prs")).toHaveAttribute("aria-selected", "true");
+    expect(new URL(page.url()).searchParams.get("archived")).toBeNull();
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByTestId("project-work-view")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("af-card-list")).toBeVisible();
+    await expect(activeSessionTab).toHaveAttribute("aria-selected", "true");
+    expect(new URL(page.url()).searchParams.get("archived")).toBeNull();
+
+    await page.goto(
+      `${origin}/projects/${encodeURIComponent(projectA.id)}?tab=work&archived=true`,
+      { waitUntil: "networkidle" },
+    );
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByTestId("af-card-list")).toBeVisible();
+    await expect(archivedSessionTab).toHaveAttribute("aria-selected", "true");
+    expect(new URL(page.url()).searchParams.get("archived")).toBe("true");
+
+    await activeSessionTab.click();
+    await expect(activeSessionTab).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("af-card-list")).toBeVisible();
+    await expect.poll(() => new URL(page.url()).searchParams.get("archived")).toBeNull();
+
+    await page.goto(`${origin}/projects/${encodeURIComponent(projectA.id)}?tab=github`, {
+      waitUntil: "networkidle",
+    });
+    await expect(page.getByTestId("project-github")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("github-tab-issues")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("af-card-list")).toHaveCount(0);
 
     expect(apiWrites).toEqual([]);
     const newAfWrites = readAfCalls()

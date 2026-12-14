@@ -913,6 +913,310 @@ describe("Direct ?tab=github route entry and read-only issue/PR navigation (G1)"
     expect(mutatingRequests).toEqual([]);
   });
 
+  it("clears archived search state when switching from ?tab=work&archived=true to Issues or PRs while preserving Tasks normal/archived toggle, reload, direct links, scroll, and zero writes", async () => {
+    const fixtureA = makeTaskFixture(PROJ_A, 12);
+    const baseSnapshot = await buildSnapshot([fixtureA]);
+    const githubProjectBase = baseSnapshot.projects.find((p) => p.id === PROJ_A);
+    if (!githubProjectBase) throw new Error("Expected PROJ_A in base snapshot");
+    const githubSnapshot = Snapshot.parse({
+      ...baseSnapshot,
+      settings: {
+        ...baseSnapshot.settings,
+        appearance: {
+          ...baseSnapshot.settings.appearance,
+          language: "ko",
+        },
+      },
+      archivedSessionCounts: { [PROJ_A]: 1 },
+      roleSessions: {
+        orchestrator: baseSnapshot.roleSessions?.orchestrator ?? "s-orchestrator",
+        pms: {
+          ...baseSnapshot.roleSessions?.pms,
+          [PROJ_A]: "s-pm-atlas-a",
+        },
+      },
+      projects: baseSnapshot.projects.map((p) =>
+        p.id === PROJ_A
+          ? {
+              ...p,
+              kind: "github" as const,
+              github: {
+                owner: "acme",
+                repo: "atlas-api",
+                remoteUrl: "https://github.com/acme/atlas-api.git",
+                defaultBranch: "main",
+              },
+            }
+          : p,
+      ),
+    });
+
+    const fixtureIssues: GithubIssue[] = [
+      {
+        projectId: PROJ_A,
+        number: 2002,
+        title: "Archived switch issue beta",
+        state: "open",
+        url: "https://github.com/acme/atlas-api/issues/2002",
+        labels: ["bug"],
+        author: "haneul",
+        body: "Body #2002",
+        comments: 0,
+        createdAt: "2026-12-10T00:00:00.000Z",
+        updatedAt: "2026-12-12T00:00:00.000Z",
+        closedAt: null,
+        sessionIds: [],
+      },
+      {
+        projectId: PROJ_A,
+        number: 2001,
+        title: "Archived switch issue alpha",
+        state: "open",
+        url: "https://github.com/acme/atlas-api/issues/2001",
+        labels: ["enhancement"],
+        author: "min",
+        body: "Body #2001",
+        comments: 0,
+        createdAt: "2026-12-10T00:00:00.000Z",
+        updatedAt: "2026-12-12T00:00:00.000Z",
+        closedAt: null,
+        sessionIds: [],
+      },
+    ];
+
+    const fixturePrs: GithubPr[] = [
+      {
+        id: `${PROJ_A}:4001`,
+        projectId: PROJ_A,
+        number: 4001,
+        title: "Archived switch PR alpha",
+        state: "open",
+        url: "https://github.com/acme/atlas-api/pull/4001",
+        author: "jun",
+        headBranch: "feat/pr-4001",
+        baseBranch: "main",
+        headSha: "sha-4001",
+        checks: { state: "success", total: 1, passed: 1, failed: 0, pending: 0, checks: [] },
+        reviewDecision: "approved",
+        reviews: [],
+        mergeable: "mergeable",
+        linkedIssues: [],
+        commits: [],
+        sessionId: null,
+        createdAt: "2026-12-10T00:00:00.000Z",
+        updatedAt: "2026-12-12T00:00:00.000Z",
+        mergedAt: null,
+        closedAt: null,
+      },
+    ];
+
+    const ghConnection = { connected: true, source: "gh" as const, login: "tester", message: null };
+    const ghSync = {
+      projectId: PROJ_A,
+      lastSyncAt: "2026-12-14T00:00:00.000Z",
+      lastError: null,
+      intervalMs: 60_000,
+      nextSyncAt: "2026-12-14T00:01:00.000Z",
+    };
+
+    const requests: Array<{ method: string; url: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        const method = (
+          init?.method ?? (input instanceof Request ? input.method : "GET")
+        ).toUpperCase();
+        requests.push({ method, url });
+        const parsedUrl = new URL(url, "http://desk");
+        const path = parsedUrl.pathname;
+
+        if (path === "/api/snapshot") return Response.json(githubSnapshot);
+        if (path === `/api/projects/${PROJ_A}/sessions/archived`) {
+          return Response.json({ sessions: [], nextCursor: null });
+        }
+        if (path === `/api/projects/${PROJ_A}/github/issues`) {
+          return Response.json({ connection: ghConnection, sync: ghSync, issues: fixtureIssues });
+        }
+        if (path === `/api/projects/${PROJ_A}/github/prs`) {
+          return Response.json({ connection: ghConnection, sync: ghSync, prs: fixturePrs });
+        }
+        if (path === `/api/orchestration/projects/${PROJ_A}/status`) {
+          return Response.json({
+            project: {
+              id: PROJ_A,
+              name: githubProjectBase.name,
+              kind: "github",
+              mode: "assisted",
+            },
+            running: [],
+            queued: [],
+            scheduled: [],
+            inbox: { open: 0, items: [] },
+            recent: [],
+            factory: null,
+          });
+        }
+        if (path === "/api/orchestration/notices") return Response.json([]);
+        if (path === "/api/host/status") {
+          return Response.json({
+            hostId: "local-host",
+            mode: "normal",
+            healthy: true,
+            updatedAt: "2026-12-14T00:00:00.000Z",
+          });
+        }
+        if (path === "/api/updates") {
+          return Response.json({
+            currentVersion: "0.2.0",
+            latestVersion: null,
+            updateAvailable: false,
+            checkedAt: "2026-12-14T00:00:00.000Z",
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const makeClient = (): CodeDenClient => {
+      const httpClient = createHttpClient("http://desk");
+      return {
+        ...httpClient,
+        subscribe: () => () => {},
+        onConnectionChange: () => () => {},
+      };
+    };
+
+    const mountAt = (entry: string) => {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const router = createAppRouter(createMemoryHistory({ initialEntries: [entry] }));
+      const view = render(
+        <ClientProvider client={makeClient()}>
+          <QueryClientProvider client={queryClient}>
+            <TooltipProvider>
+              <RouterProvider router={router} />
+            </TooltipProvider>
+          </QueryClientProvider>
+        </ClientProvider>,
+      );
+      return { view, router };
+    };
+
+    const archivedTabName = /^보관됨 · /;
+    const activeTabName = /^활성 · /;
+
+    const first = mountAt(`/projects/${PROJ_A}?tab=work&archived=true`);
+    expect(await screen.findByTestId("af-card-list")).toBeTruthy();
+    expect(first.router.state.location.search).toEqual({ tab: "work", archived: true });
+    expect(screen.getByTestId("work-section-tab-tasks").getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("tab", { name: archivedTabName }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+
+    fireEvent.click(screen.getByTestId("github-tab-issues"));
+    expect(await screen.findByTestId("project-github")).toBeTruthy();
+    await waitFor(() => {
+      expect(first.router.state.location.search).toEqual({ tab: "work" });
+      expect(screen.getByTestId("github-tab-issues").getAttribute("aria-selected")).toBe("true");
+      expect(screen.getByTestId("work-section-tab-tasks").getAttribute("aria-selected")).toBe(
+        "false",
+      );
+      expect(screen.queryByTestId("af-card-list")).toBeNull();
+    });
+    expect(await screen.findAllByTestId("github-issue-row")).toHaveLength(2);
+
+    fireEvent.click(screen.getByTestId("github-tab-prs"));
+    expect(await screen.findAllByTestId("github-pr-row")).toHaveLength(1);
+    expect(first.router.state.location.search).toEqual({ tab: "work" });
+    expect(screen.getByTestId("github-tab-prs").getAttribute("aria-selected")).toBe("true");
+
+    fireEvent.click(screen.getByTestId("work-section-tab-tasks"));
+    expect(await screen.findByTestId("af-card-list")).toBeTruthy();
+    expect(first.router.state.location.search).toEqual({ tab: "work" });
+    expect(screen.getByRole("tab", { name: activeTabName }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+    expect(screen.getByRole("tab", { name: archivedTabName }).getAttribute("aria-selected")).toBe(
+      "false",
+    );
+
+    const scrollBox = screen.getByTestId("project-work-scroll");
+    scrollBox.scrollTop = 280;
+    fireEvent.scroll(scrollBox);
+    fireEvent.click(screen.getByTestId("github-tab-issues"));
+    expect(await screen.findByTestId("project-github")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("work-section-tab-tasks"));
+    expect(await screen.findByTestId("af-card-list")).toBeTruthy();
+    await waitFor(() => expect(screen.getByTestId("project-work-scroll").scrollTop).toBe(280));
+
+    fireEvent.click(screen.getByRole("tab", { name: archivedTabName }));
+    await waitFor(() => {
+      expect(first.router.state.location.search).toEqual({ tab: "work", archived: true });
+      expect(screen.getByRole("tab", { name: archivedTabName }).getAttribute("aria-selected")).toBe(
+        "true",
+      );
+    });
+
+    fireEvent.click(screen.getByTestId("github-tab-prs"));
+    expect(await screen.findByTestId("project-github")).toBeTruthy();
+    await waitFor(() => {
+      expect(first.router.state.location.search).toEqual({ tab: "work" });
+      expect(screen.getByTestId("github-tab-prs").getAttribute("aria-selected")).toBe("true");
+      expect(screen.queryByTestId("af-card-list")).toBeNull();
+    });
+    expect(await screen.findAllByTestId("github-pr-row")).toHaveLength(1);
+
+    const urlAfterSwitch = first.router.state.location.href;
+    first.view.unmount();
+
+    const directArchivedWithStaleGithubMemory = mountAt(
+      `/projects/${PROJ_A}?tab=work&archived=true`,
+    );
+    expect(await screen.findByTestId("af-card-list")).toBeTruthy();
+    expect(directArchivedWithStaleGithubMemory.router.state.location.search).toEqual({
+      tab: "work",
+      archived: true,
+    });
+    expect(screen.getByRole("tab", { name: archivedTabName }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+    fireEvent.click(screen.getByRole("tab", { name: activeTabName }));
+    await waitFor(() => {
+      expect(directArchivedWithStaleGithubMemory.router.state.location.search).toEqual({
+        tab: "work",
+      });
+      expect(screen.getByRole("tab", { name: activeTabName }).getAttribute("aria-selected")).toBe(
+        "true",
+      );
+    });
+    expect(screen.getByTestId("af-card-list")).toBeTruthy();
+    expect(screen.queryByTestId("project-github")).toBeNull();
+    directArchivedWithStaleGithubMemory.view.unmount();
+
+    resetProjectNavigationState();
+    const reloaded = mountAt(urlAfterSwitch);
+    expect(await screen.findByTestId("af-card-list")).toBeTruthy();
+    expect(reloaded.router.state.location.search).toEqual({ tab: "work" });
+    expect(screen.getByRole("tab", { name: activeTabName }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+    reloaded.view.unmount();
+
+    resetProjectNavigationState();
+    const directGithub = mountAt(`/projects/${PROJ_A}?tab=github`);
+    expect(await screen.findByTestId("project-github")).toBeTruthy();
+    expect(directGithub.router.state.location.search).toEqual({ tab: "github" });
+    expect(screen.getByTestId("github-tab-issues").getAttribute("aria-selected")).toBe("true");
+    expect(screen.queryByTestId("af-card-list")).toBeNull();
+    directGithub.view.unmount();
+
+    const mutatingRequests = requests.filter((r) =>
+      ["POST", "PUT", "PATCH", "DELETE"].includes(r.method),
+    );
+    expect(mutatingRequests).toEqual([]);
+  });
+
   it("restores exact pre-drawer scroll across repeated desktop reflows, disables overflowAnchor during close, and cancels stale rAFs on rapid reopen", async () => {
     const fixture = makeTaskFixture(PROJ_A, 120);
     const snapshot = await buildSnapshot([fixture]);
