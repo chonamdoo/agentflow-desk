@@ -184,12 +184,19 @@ async function measureLayoutAndLatestOverlap(page: Page, rootFontPx: number, car
       a.bottom > b.top;
 
     let overlappingSelectors: string[] = [];
-    if (latestRect && card) {
+    if (latestRect && scrollerRect && card) {
       const targets = card.querySelectorAll(
         "p, dd, dt, span, pre, input, button, [data-testid='approval-scope-mismatch-notice'], [data-testid='approval-blocked-reason']",
       );
       overlappingSelectors = Array.from(targets)
-        .filter((el) => intersects(latestRect, el.getBoundingClientRect()))
+        .filter((el) => {
+          const r = el.getBoundingClientRect();
+          const clippedTop = Math.max(r.top, scrollerRect.top);
+          const clippedBottom = Math.min(r.bottom, scrollerRect.bottom);
+          if (clippedBottom <= clippedTop) return false;
+          const visibleRect = new DOMRect(r.left, clippedTop, r.width, clippedBottom - clippedTop);
+          return intersects(latestRect, visibleRect);
+        })
         .map((el) => el.getAttribute("data-testid") || el.tagName.toLowerCase());
     }
 
