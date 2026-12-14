@@ -43,6 +43,7 @@ import { Logo } from "../logo";
 import { NavRow, rowBase } from "./nav-row";
 import { SortableProjectGroup } from "./project-list";
 import { SidebarFooter } from "./sidebar-footer";
+import { SidebarUpdateNotice } from "./sidebar-update-notice";
 
 const SIDEBAR_BOTS_QUERY_KEY = ["shell", "sidebar-bots"] as const;
 const NON_ACTIONABLE_INBOX_KINDS = new Set(["message", "automation_result"]);
@@ -633,6 +634,8 @@ export function Sidebar({
           </section>
         </div>
       </ScrollArea>
+
+      <SidebarUpdateNotice />
 
       <div className="flex flex-col gap-[var(--s0_5u)] border-t border-[var(--line,var(--sidebar-border))] px-[var(--s3u)] py-[var(--s2u)]">
         <NavRow

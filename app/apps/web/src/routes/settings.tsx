@@ -14,6 +14,7 @@ import {
   type LucideIcon,
   MessageSquare,
   Mic,
+  RefreshCw,
   Settings2,
   ShieldAlert,
   ShieldCheck,
@@ -38,6 +39,7 @@ import { VoiceSettings } from "@/components/settings/sections-voice";
 import { SettingRow, SettingsSection } from "@/components/settings/settings-ui";
 import { SettingsShortcuts } from "@/components/settings/shortcuts-section";
 import { UpdateCheck } from "@/components/settings/update-check";
+import { WebUpdateSection } from "@/components/settings/web-update-card";
 import { Logo } from "@/components/shell/logo";
 import { Button } from "@/components/ui/button";
 import { isMockMode } from "@/lib/api";
@@ -206,6 +208,12 @@ const SECTIONS: { id: string; labelKey: MessageKey; icon: LucideIcon; render: ()
       labelKey: "settings.nav.network",
       icon: Smartphone,
       render: () => <NetworkSettings />,
+    },
+    {
+      id: "updates",
+      labelKey: "settings.nav.updates",
+      icon: RefreshCw,
+      render: () => <WebUpdateSection />,
     },
     ...(platform.capabilities.osIntegration
       ? [
