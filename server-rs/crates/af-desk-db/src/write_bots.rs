@@ -1946,6 +1946,19 @@ pub(crate) fn create_bot_on_tx(
     if let Some(ref host_id) = exec_host_id {
         validate_bot_exec_host_assignment_on_conn(tx, host_id)?;
     }
+    let bot_exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM bots WHERE bot_id = ?1 LIMIT 1",
+            [&bot_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if bot_exists.is_some() {
+        return Err(DbError::Conflict {
+            code: "bot_already_exists",
+            message: format!("Bot {bot_id} already exists"),
+        });
+    }
     let display_name = unique_bot_display_name(tx, &requested_display_name)?;
     let slug = unique_bot_slug(tx, &requested_slug)?;
     let soul_sha = ensure_sha256(
@@ -1984,7 +1997,8 @@ pub(crate) fn create_bot_on_tx(
             input.get("originTemplateId").and_then(Value::as_str),
             avatar_seed
         ],
-    )?;
+    )
+    .map_err(|err| insert_bot_conflict(err, &bot_id, &slug))?;
     tx.execute(
         "INSERT INTO bot_memory_generation_floors (bot_id, min_generation, updated_at) \
          VALUES (?1, ?2, ?3) \
@@ -8841,6 +8855,50 @@ fn unique_bot_slug(conn: &Connection, requested: &str) -> Result<String, DbError
     Ok(deduplicate_bot_label(requested, &existing, "-"))
 }
 
+fn insert_bot_conflict(err: rusqlite::Error, bot_id: &str, slug: &str) -> DbError {
+    match err {
+        rusqlite::Error::SqliteFailure(e, ref msg)
+            if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+                || (e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                    && msg.as_deref().is_some_and(|m| m.contains("bots.bot_id"))) =>
+        {
+            DbError::Conflict {
+                code: "bot_already_exists",
+                message: format!("Bot {bot_id} already exists"),
+            }
+        }
+        rusqlite::Error::SqliteFailure(e, ref msg)
+            if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                && msg.as_deref().is_some_and(|m| m.contains("bots.slug")) =>
+        {
+            DbError::Conflict {
+                code: "bot_slug_already_exists",
+                message: format!("Bot slug {slug} already exists"),
+            }
+        }
+        rusqlite::Error::SqliteFailure(e, ref msg)
+            if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                && msg
+                    .as_deref()
+                    .is_some_and(|m| m.contains("bots.kind") || m.contains("bots_one_primary")) =>
+        {
+            DbError::Conflict {
+                code: "primary_bot_already_exists",
+                message: "An active primary bot already exists".to_string(),
+            }
+        }
+        rusqlite::Error::SqliteFailure(e, _)
+            if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+        {
+            DbError::Conflict {
+                code: "bot_conflict",
+                message: "Bot conflicts with an existing bot".to_string(),
+            }
+        }
+        other => other.into(),
+    }
+}
+
 fn normalize_terminal_bot_run_state(raw: &str) -> Result<&'static str, DbError> {
     match raw.trim().to_ascii_uppercase().as_str() {
         "DONE" | "COMPLETED" => Ok("DONE"),
@@ -10849,6 +10907,183 @@ mod bot_name_dedup_tests {
                 .expect("local alias ready"),
             "local-box-2"
         );
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn duplicate_explicit_bot_id_returns_conflict_without_sqlite_leak() {
+        let dir = std::env::temp_dir().join(format!("af-dup-bot-id-{}", super::new_uuid()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let db = DeskDb::open(
+            &dir.join("desk.db"),
+            Some(&crate::test_support::migrations_dir()),
+        )
+        .expect("open db");
+
+        let created = db
+            .create_bot(&json!({
+                "botId": "c09-dup-bot",
+                "slug": "c09-dup-bot",
+                "displayName": "C09 First"
+            }))
+            .expect("create initial bot");
+        assert_eq!(created["botId"], "c09-dup-bot");
+
+        let active_err = db
+            .create_bot(&json!({
+                "botId": "c09-dup-bot",
+                "slug": "c09-dup-bot-other",
+                "displayName": "C09 Second"
+            }))
+            .expect_err("duplicate active botId must return Conflict");
+        match active_err {
+            crate::DbError::Conflict { code, message } => {
+                assert_eq!(code, "bot_already_exists");
+                assert!(!message.contains("UNIQUE"));
+                assert!(!message.contains("SQLite"));
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+        assert_eq!(db.list_bots().expect("list bots").len(), 1);
+
+        db.archive_bot("c09-dup-bot").expect("archive bot");
+        let archived_err = db
+            .create_bot(&json!({
+                "botId": "c09-dup-bot",
+                "slug": "c09-dup-bot-recreate",
+                "displayName": "C09 Recreate"
+            }))
+            .expect_err("duplicate archived botId must return Conflict");
+        assert!(matches!(
+            archived_err,
+            crate::DbError::Conflict {
+                code: "bot_already_exists",
+                ..
+            }
+        ));
+
+        let auto_a = db
+            .create_bot(&json!({ "slug": "auto-dup", "displayName": "Auto Dup" }))
+            .expect("auto bot a");
+        let auto_b = db
+            .create_bot(&json!({ "slug": "auto-dup", "displayName": "Auto Dup" }))
+            .expect("auto bot b");
+        assert_ne!(auto_a["botId"], auto_b["botId"]);
+        assert_eq!(auto_b["slug"], "auto-dup-2");
+
+        let pk_mapped = super::insert_bot_conflict(
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::ConstraintViolation,
+                    extended_code: rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY,
+                },
+                Some("UNIQUE constraint failed: bots.bot_id".to_string()),
+            ),
+            "bot-x",
+            "slug-x",
+        );
+        assert!(matches!(
+            pk_mapped,
+            crate::DbError::Conflict {
+                code: "bot_already_exists",
+                ..
+            }
+        ));
+        let slug_mapped = super::insert_bot_conflict(
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::ConstraintViolation,
+                    extended_code: rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE,
+                },
+                Some("UNIQUE constraint failed: bots.slug".to_string()),
+            ),
+            "bot-y",
+            "slug-y",
+        );
+        assert!(matches!(
+            slug_mapped,
+            crate::DbError::Conflict {
+                code: "bot_slug_already_exists",
+                ..
+            }
+        ));
+
+        db.create_bot(&json!({
+            "botId": "c09-primary-1",
+            "slug": "c09-primary-1",
+            "displayName": "Primary One",
+            "kind": "primary"
+        }))
+        .expect("create first active primary bot");
+        let second_primary_err = db
+            .create_bot(&json!({
+                "botId": "c09-primary-2",
+                "slug": "c09-primary-2",
+                "displayName": "Primary Two",
+                "kind": "primary"
+            }))
+            .expect_err("second active primary bot must return Conflict");
+        match second_primary_err {
+            crate::DbError::Conflict { code, message } => {
+                assert_eq!(code, "primary_bot_already_exists");
+                assert!(!message.contains("UNIQUE"));
+                assert!(!message.contains("SQLite"));
+                assert!(!message.contains("bots.kind"));
+            }
+            other => panic!("expected primary_bot_already_exists, got {other:?}"),
+        }
+
+        db.archive_bot("c09-primary-1")
+            .expect("archive first primary bot");
+        let replacement_primary = db
+            .create_bot(&json!({
+                "botId": "c09-primary-3",
+                "slug": "c09-primary-3",
+                "displayName": "Primary Replacement",
+                "kind": "primary"
+            }))
+            .expect("recreating active primary bot after archiving prior primary must succeed");
+        assert_eq!(replacement_primary["botId"], "c09-primary-3");
+        assert_eq!(replacement_primary["kind"], "primary");
+
+        let primary_mapped = super::insert_bot_conflict(
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::ConstraintViolation,
+                    extended_code: rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE,
+                },
+                Some("UNIQUE constraint failed: bots.kind".to_string()),
+            ),
+            "bot-p",
+            "slug-p",
+        );
+        assert!(matches!(
+            primary_mapped,
+            crate::DbError::Conflict {
+                code: "primary_bot_already_exists",
+                ..
+            }
+        ));
+        let generic_mapped = super::insert_bot_conflict(
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::ConstraintViolation,
+                    extended_code: rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE,
+                },
+                Some("UNIQUE constraint failed: bots.future_unique_col".to_string()),
+            ),
+            "bot-z",
+            "slug-z",
+        );
+        assert!(matches!(
+            generic_mapped,
+            crate::DbError::Conflict {
+                code: "bot_conflict",
+                ..
+            }
+        ));
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup temp dir");
