@@ -161,8 +161,26 @@ class RoomWorkspaceFooterTest {
 
         workspaceLabel = "agentflow-desk"
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("room-workspace-footer").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("작업 공간: agentflow-desk").assertIsDisplayed()
         composeRule.onNodeWithText("agentflow-desk", useUnmergedTree = true).assertIsDisplayed()
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("📁", substring = true, useUnmergedTree = true).fetchSemanticsNodes().size,
+        )
+
+        val longLabel = "agentflow-desk-mobile-android-very-long-workspace-directory-name-exceeding-eighty-characters-for-ellipsis-check"
+        workspaceLabel = longLabel
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("room-workspace-footer").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("작업 공간: $longLabel").assertIsDisplayed()
+        composeRule.onNodeWithText(longLabel, useUnmergedTree = true).assertIsDisplayed()
+        val longFooterBounds = composeRule.onNodeWithTag("room-workspace-footer").getUnclippedBoundsInRoot()
+        val longTextBounds = composeRule.onNodeWithText(longLabel, useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertTrue(longFooterBounds.right <= 360.dp + 1.dp)
+        assertTrue(longFooterBounds.bottom <= 740.dp - AgentFlowSpacing.s1u)
+        assertTrue(longTextBounds.right <= longFooterBounds.right - AgentFlowSpacing.s2u + 1.dp)
+        assertTrue((longTextBounds.bottom - longTextBounds.top) <= 24.dp)
         assertEquals(
             0,
             composeRule.onAllNodesWithText("📁", substring = true, useUnmergedTree = true).fetchSemanticsNodes().size,
