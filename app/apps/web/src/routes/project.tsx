@@ -166,12 +166,13 @@ export function ProjectPage({
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [detailRetrying, setDetailRetrying] = useState(false);
   const [detailRetryError, setDetailRetryError] = useState<string | null>(null);
+  const showArchived = sessionView === "archived";
   const [trackedScope, setTrackedScope] = useState({ projectId, tab });
   const [workSection, setWorkSection] = useState<ProjectNavigationTab>(() => {
+    if (showArchived) return "tasks";
     if (tab === "github") return getGithubActiveSubTab(projectId);
     return getProjectWorkSection(projectId);
   });
-  const showArchived = sessionView === "archived";
   const isSettingsView = tab === "settings";
   const primaryTab = normalizePrimaryTab(tab);
 
@@ -198,8 +199,11 @@ export function ProjectPage({
     drawerOpenScrollTopRef.current = null;
     pendingRestoreRef.current = null;
     retrySeqRef.current += 1;
-    const nextSection =
-      tab === "github" ? getGithubActiveSubTab(projectId) : getProjectWorkSection(projectId);
+    const nextSection = showArchived
+      ? "tasks"
+      : tab === "github"
+        ? getGithubActiveSubTab(projectId)
+        : getProjectWorkSection(projectId);
     setWorkSection(nextSection);
   }
 
@@ -324,6 +328,12 @@ export function ProjectPage({
     [cancelCloseRestore, effectiveAfProjId, effectiveWorkSection, showArchived],
   );
 
+  const go = useCallback(
+    (search: ProjectSearch) =>
+      void navigate({ to: "/projects/$projectId", params: { projectId }, search, replace: true }),
+    [navigate, projectId],
+  );
+
   const handleWorkSectionChange = useCallback(
     (nextSection: ProjectNavigationTab) => {
       cancelCloseRestore();
@@ -345,6 +355,9 @@ export function ProjectPage({
       }
       setProjectWorkSection(projectId, nextSection);
       setWorkSection(nextSection);
+      if (showArchived && nextSection !== "tasks") {
+        go({ tab: tab === "github" ? "github" : "work" });
+      }
       if (nextSection === "tasks") {
         const savedTaskTop = getProjectWorkNavState(effectiveAfProjId).scrollTop;
         savedScrollTopRef.current = savedTaskTop;
@@ -361,8 +374,11 @@ export function ProjectPage({
       drawerOpen,
       effectiveAfProjId,
       effectiveWorkSection,
+      go,
       projectId,
       setWorkScrollTop,
+      showArchived,
+      tab,
     ],
   );
 
@@ -547,8 +563,6 @@ export function ProjectPage({
   const active = activeSessions(data.sessions, projectId);
   const factory = isFactoryMode(project.autonomyMode);
   const titleOf = (id: string | null) => data.sessions.find((s) => s.id === id)?.title ?? null;
-  const go = (search: ProjectSearch) =>
-    void navigate({ to: "/projects/$projectId", params: { projectId }, search, replace: true });
   const tabSearch: ProjectSearch = {
     ...(primaryTab === "chat" ? {} : { tab: "work" }),
     ...(showArchived ? { archived: true } : {}),
@@ -937,6 +951,8 @@ export function ProjectPage({
                                   : undefined
                               }
                               onClick={() => {
+                                setProjectWorkSection(projectId, "tasks");
+                                setWorkSection("tasks");
                                 const { archived: _archived, ...rest } = tabSearch;
                                 go(
                                   view === "archived"
