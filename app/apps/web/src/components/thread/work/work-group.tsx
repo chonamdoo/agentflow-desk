@@ -1,6 +1,7 @@
 import { ChevronRight, Layers } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ImageGallery, ImageThumbnail } from "@/components/common/image-viewer";
+import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { duration, plural } from "@/lib/format";
 import { summarizeWork, type WorkEntry, type WorkStep } from "@/lib/transcript/timeline";
@@ -95,11 +96,12 @@ export function WorkGroup({
 
   return (
     <div>
-      <button
+      <Button
         type="button"
+        variant="ghost"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        className="group/wg flex h-[26px] pointer-coarse:h-10 w-full min-w-0 items-center gap-[var(--s2u)] rounded-md px-1.5 text-left text-[13px] transition-colors hover:bg-accent/50"
+        className="group/wg flex h-[26px] pointer-coarse:h-10 w-full min-w-0 justify-start gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s1_5u)] text-left text-[var(--t-ui)] font-normal transition-colors hover:bg-accent/50"
       >
         <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
           <Layers className="size-3.5" />
@@ -119,7 +121,7 @@ export function WorkGroup({
             )}
           />
         </span>
-      </button>
+      </Button>
 
       {open ? (
         <div className="relative mt-0.5 ml-[13px] border-l border-border pl-2.5">

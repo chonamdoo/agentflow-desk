@@ -4,7 +4,7 @@ import { Slot } from "radix-ui";
 import type * as React from "react";
 
 const buttonVariants = cva(
-  "group/button inline-flex shrink-0 items-center justify-center rounded-[var(--r-md)] border border-transparent bg-clip-padding text-[var(--t-ui)] font-semibold whitespace-nowrap transition-[background-color,color,transform,box-shadow,border-color] duration-[var(--dur-2)] ease-[var(--e-spring)] outline-none select-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/60 active:not-aria-[haspopup]:scale-[0.985] disabled:pointer-events-none disabled:opacity-36 data-[pending=true]:cursor-progress data-[pending=true]:bg-s1 data-[pending=true]:text-fg3 data-[pending=true]:shadow-[inset_0_0_0_1px_var(--line)] aria-invalid:border-failed aria-invalid:ring-2 aria-invalid:ring-failed/25 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+  "group/button inline-flex shrink-0 items-center justify-center rounded-[var(--r-md)] border border-transparent bg-clip-padding text-[var(--t-ui)] font-semibold whitespace-nowrap transition-[background-color,color,transform,box-shadow,border-color] duration-[var(--dur-2)] ease-[var(--e-spring)] outline-none select-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/60 active:not-aria-[haspopup]:scale-[var(--press-scale)] disabled:pointer-events-none disabled:opacity-[var(--op-disabled)] data-[pending=true]:cursor-progress data-[pending=true]:bg-s1 data-[pending=true]:text-fg3 data-[pending=true]:shadow-[inset_0_0_0_1px_var(--line)] aria-invalid:border-failed aria-invalid:ring-2 aria-invalid:ring-failed/25 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-[var(--sz-icon-md)]",
   {
     variants: {
       variant: {
@@ -23,18 +23,21 @@ const buttonVariants = cva(
         danger:
           "bg-[color-mix(in_oklch,var(--failed)_14%,transparent)] text-failed shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed)_38%,transparent)] hover:-translate-y-px hover:bg-[color-mix(in_oklch,var(--failed)_22%,transparent)] focus-visible:border-failed/40 focus-visible:ring-failed/30",
         link: "text-fg underline-offset-4 hover:underline",
+        unstyled: "",
       },
       size: {
         default:
-          "h-8.5 gap-1.5 px-3.5 has-data-[icon=inline-end]:pr-2.5 has-data-[icon=inline-start]:pl-2.5",
-        xs: "h-6 gap-1 rounded-[var(--r-sm)] px-2 text-2xs in-data-[slot=button-group]:rounded-[var(--r-md)] has-data-[icon=inline-end]:pr-1.5 has-data-[icon=inline-start]:pl-1.5 [&_svg:not([class*='size-'])]:size-3",
-        sm: "h-7 gap-1 rounded-[var(--r-sm)] px-2.5 text-2xs in-data-[slot=button-group]:rounded-[var(--r-md)] has-data-[icon=inline-end]:pr-2 has-data-[icon=inline-start]:pl-2 [&_svg:not([class*='size-'])]:size-3.5",
-        lg: "h-11 gap-2 px-4.5 text-[var(--t-body)] has-data-[icon=inline-end]:pr-3.5 has-data-[icon=inline-start]:pl-3.5",
+          "h-[var(--sz-control-md)] gap-[var(--s1_5u)] px-[var(--s3_5u)] has-data-[icon=inline-end]:pr-[var(--s2_5u)] has-data-[icon=inline-start]:pl-[var(--s2_5u)]",
+        xs: "h-6 gap-[var(--s1u)] rounded-[var(--r-sm)] px-[var(--s2u)] text-2xs in-data-[slot=button-group]:rounded-[var(--r-md)] has-data-[icon=inline-end]:pr-[var(--s1_5u)] has-data-[icon=inline-start]:pl-[var(--s1_5u)] [&_svg:not([class*='size-'])]:size-[var(--sz-icon-sm)]",
+        sm: "h-[var(--sz-control-sm)] gap-[var(--s1u)] rounded-[var(--r-sm)] px-[var(--s2_5u)] text-2xs in-data-[slot=button-group]:rounded-[var(--r-md)] has-data-[icon=inline-end]:pr-[var(--s2u)] has-data-[icon=inline-start]:pl-[var(--s2u)] [&_svg:not([class*='size-'])]:size-[var(--sz-icon-sm)]",
+        lg: "h-[var(--sz-control-lg)] gap-[var(--s2u)] px-[var(--s5u)] text-[var(--t-body)] has-data-[icon=inline-end]:pr-[var(--s3_5u)] has-data-[icon=inline-start]:pl-[var(--s3_5u)]",
         icon: "size-8",
         "icon-xs":
-          "size-6 rounded-[var(--r-sm)] in-data-[slot=button-group]:rounded-[var(--r-md)] [&_svg:not([class*='size-'])]:size-3",
-        "icon-sm": "size-7 rounded-[var(--r-sm)] in-data-[slot=button-group]:rounded-[var(--r-md)]",
+          "size-6 rounded-[var(--r-sm)] in-data-[slot=button-group]:rounded-[var(--r-md)] [&_svg:not([class*='size-'])]:size-[var(--sz-icon-sm)]",
+        "icon-sm":
+          "size-[var(--sz-control-sm)] rounded-[var(--r-sm)] in-data-[slot=button-group]:rounded-[var(--r-md)]",
         "icon-lg": "size-9",
+        unstyled: "",
       },
     },
     defaultVariants: {

@@ -291,11 +291,11 @@ export function GeneralSettings() {
           label="상태 뿌리 경로"
           help="호스트 및 CLI가 참조하는 상태 저장소 디렉터리입니다 (읽기 전용)."
         >
-          <input
+          <Input
             readOnly
             data-testid="af-state-root"
             value={afState?.state_root ?? afState?.host_state_root ?? "설정되지 않음"}
-            className="in mono min-h-[30px] w-full text-muted-foreground outline-none sm:w-80"
+            className="in mono h-auto min-h-[30px] w-full text-muted-foreground outline-none sm:w-80"
           />
         </SettingRow>
       </SettingsSection>
@@ -456,15 +456,17 @@ export function AutonomySettings() {
           const a = AUTONOMY[level];
           const active = settings.autonomy.default === level;
           return (
-            <button
+            <Button
               key={level}
               type="button"
+              variant="unstyled"
+              size="unstyled"
               aria-pressed={active}
               data-autonomy-level={level}
               onClick={() => update({ autonomy: { default: level } })}
-              className="pick transition-colors hover:bg-[var(--s2)]"
+              className="pick flex-col items-stretch justify-start whitespace-normal font-normal transition-colors hover:bg-[var(--s2)]"
             >
-              <span className="flex w-full items-center gap-2.5">
+              <span className="flex w-full items-center gap-[var(--s2_5u)]">
                 <a.icon
                   className={cn("ic size-[18px] shrink-0", active ? "text-[var(--ember)]" : a.tone)}
                   aria-hidden="true"
@@ -478,7 +480,7 @@ export function AutonomySettings() {
                 {a.description}
               </span>
               <code className="t-3xs ink4 mono mt-[var(--s2u)] block">{level}</code>
-            </button>
+            </Button>
           );
         })}
       </div>

@@ -252,20 +252,21 @@ export function CoreChoiceSurface({
               data-slot="genui-choice-item"
               className="flex min-w-0 flex-col gap-1.5"
             >
-              <button
+              <Button
                 type="button"
+                variant="ghost"
                 aria-pressed={active}
                 disabled={!canPick}
                 onClick={() => setSelected(option.id)}
                 className={cn(
-                  "flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-[var(--r-md)] border-0 px-[var(--s3u)] py-[var(--s2u)] text-left transition-colors disabled:cursor-default",
+                  "h-auto w-full min-w-0 cursor-pointer justify-start gap-[var(--s2_5u)] rounded-[var(--r-md)] border-0 px-[var(--s3u)] py-[var(--s2u)] text-left font-normal whitespace-normal transition-colors disabled:cursor-default",
                   active
                     ? "bg-s2 shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--genui-hue,var(--agent-2))_50%,transparent)]"
                     : "bg-transparent hover:bg-s2/60",
                 )}
               >
-                <span className="grid min-w-0 flex-1 gap-0.5">
-                  <span className="flex flex-wrap items-center gap-1.5">
+                <span className="grid min-w-0 flex-1 gap-[var(--s0_5u)]">
+                  <span className="flex flex-wrap items-center gap-[var(--s1_5u)]">
                     <span className="min-w-0 break-words t-2xs text-fg">{option.title}</span>
                     {recommended && <DecisionRecommendationBadge />}
                   </span>
@@ -273,7 +274,7 @@ export function CoreChoiceSurface({
                     <span className="break-words t-3xs text-fg4">{option.subtitle}</span>
                   )}
                 </span>
-              </button>
+              </Button>
               {(option.lines.length > 0 || option.chips.length > 0) && (
                 <div className="flex min-w-0 flex-col gap-[var(--s1u)] pl-[var(--s3u)]">
                   {option.lines.map((line) => (
