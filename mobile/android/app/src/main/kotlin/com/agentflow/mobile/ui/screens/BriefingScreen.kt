@@ -281,20 +281,27 @@ fun BriefingScreen(
                 Text("다음에 할 일 정리하기")
             }
         }
-        if (isConnected && (projects.isNotEmpty() || state.selectedProjectId != null)) {
-            HomeProjectTargetPickerBar(
-                projects = projects,
-                selectedProjectId = state.selectedProjectId,
-                disabled = state.isSending,
-                onSelect = onSelectProjectTarget,
-            )
-        }
-
         val canSelectModel = writable && !BriefingReducer.isProjectTargetedInput(state)
         UnifiedChatComposer(
             value = state.input,
             placeholder = "메시지를 입력하세요",
             focusRequester = composerFocus,
+            headerContextSlot = if (isConnected) {
+                {
+                    HomeComposerContextRow(
+                        projects = projects,
+                        selectedProjectId = state.selectedProjectId,
+                        writable = writable,
+                        activeScope = activeScope,
+                        disabled = state.isSending,
+                        onSelect = onSelectProjectTarget,
+                        onOpenSettings = onOpenSettings,
+                        onOpenProjects = onOpenProjects,
+                    )
+                }
+            } else {
+                null
+            },
             canSend = canSend,
             isSending = state.isSending,
             onEdit = onEdit,
@@ -420,10 +427,69 @@ private fun HomeTopChrome(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        FloatingConnectionStatusPill(
-            pill = statusPill,
-            onClick = onClickStatusPill,
-        )
+        if (statusPill.tone == StatusTone.DONE) {
+            FloatingDeviceButton(
+                statusLabel = statusPill.label,
+                onClick = onClickStatusPill,
+            )
+        } else {
+            FloatingConnectionStatusPill(
+                pill = statusPill,
+                onClick = onClickStatusPill,
+            )
+        }
+    }
+}
+
+@Composable
+private fun FloatingDeviceButton(
+    statusLabel: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) AgentFlowMotion.CHIP_PRESS_SCALE else 1f,
+        animationSpec = AgentFlowMotion.springSpec(),
+        label = "device-btn-scale",
+    )
+    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.5f) else tokens.fg.copy(alpha = 0.14f)
+
+    Box(
+        modifier = modifier
+            .size(AgentFlowSpacing.s8u)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .testTag("home-device-button")
+            .semantics { contentDescription = "기기 연결 · $statusLabel" }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .shadow(elevation = AgentFlowSpacing.s1u, shape = CircleShape, ambientColor = shadowColor, spotColor = shadowColor)
+                .clip(CircleShape)
+                .background(tokens.s1, CircleShape)
+                .innerTopHighlight(highlightColor = tokens.hl, shape = CircleShape, borderColor = tokens.line),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = DsIcons.Device,
+                contentDescription = null,
+                tint = tokens.fg,
+                modifier = Modifier.size(18.dp),
+            )
+        }
     }
 }
 
@@ -468,7 +534,7 @@ private fun FloatingDrawerButton(
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                imageVector = DsIcons.DrawerMenu,
+                imageVector = DsIcons.Folder,
                 contentDescription = null,
                 tint = tokens.fg,
                 modifier = Modifier.size(18.dp),
@@ -664,7 +730,34 @@ private fun HomeRequestGuide(
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
         Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
             Text("무엇을 맡길까요?", color = tokens.fg, style = MaterialTheme.typography.headlineSmall, fontSize = 25.sp, lineHeight = 31.sp, fontWeight = FontWeight.Bold)
-            if (hostName.isNotBlank()) Text("$hostName · 연결됨", color = tokens.fg3, fontSize = 15.sp)
+            if (hostName.isNotBlank()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                ) {
+                    Icon(
+                        imageVector = DsIcons.Device,
+                        contentDescription = null,
+                        tint = tokens.fg3,
+                        modifier = Modifier.size(AgentFlowSpacing.s4u),
+                    )
+                    Text(
+                        text = "$hostName ·",
+                        color = tokens.fg3,
+                        fontSize = 15.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Text(
+                        text = "연결됨",
+                        color = tokens.fg3,
+                        fontSize = 15.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
         }
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Text(if (failed) "이어서 확인할 일" else "최근 대화", color = tokens.fg, style = heading, modifier = Modifier.weight(1f))
@@ -702,7 +795,7 @@ private fun HomeRequestGuide(
             Text("새 요청 예시", style = heading, color = tokens.fg)
             Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                 RequestExample("주요 폴더와 처음 읽을 파일을 알려 줘", DsIcons.Folder, tokens.accent, onEdit, Modifier.weight(1f))
-                RequestExample("최근 변경에서 주의할 부분을 짚어 줘", DsIcons.TabBoard, tokens.running, onEdit, Modifier.weight(1f))
+                RequestExample("최근 변경에서 주의할 부분을 짚어 줘", DsIcons.Checklist, tokens.running, onEdit, Modifier.weight(1f))
             }
             Text("누르면 입력창에서 수정할 수 있어요.", color = tokens.fg3, fontSize = 13.sp)
         }
@@ -1278,17 +1371,57 @@ private fun HomeQuickActionsSheet(
     }
 }
 
+private data class HomeComposerPermissionMode(
+    val label: String,
+    val detail: String,
+    val isReadOnly: Boolean,
+    val policyLabel: String,
+)
+
+private fun resolveHomeComposerPermissionMode(
+    writable: Boolean,
+    selectedProject: RegisteredProject?,
+): HomeComposerPermissionMode {
+    if (!writable) {
+        return HomeComposerPermissionMode(
+            label = "읽기 전용",
+            detail = "이 기기는 읽기 전용 권한으로 연결되어 있어 파일을 바꾸지 않습니다.",
+            isReadOnly = true,
+            policyLabel = "기기 읽기 전용",
+        )
+    }
+    val rawAutonomy = selectedProject?.autonomy?.trim()?.lowercase()
+    if (rawAutonomy in setOf("readonly", "read_only", "read-only")) {
+        return HomeComposerPermissionMode(
+            label = "읽기 전용",
+            detail = "${selectedProject?.name ?: "선택한 프로젝트"}는 서버 정책상 읽기 전용으로 설정되어 있습니다.",
+            isReadOnly = true,
+            policyLabel = "프로젝트 읽기 전용",
+        )
+    }
+    return HomeComposerPermissionMode(
+        label = "승인 후 수정",
+        detail = "파일을 바꾸기 전에 확인 탭에서 변경 내용을 먼저 검토하고 승인합니다.",
+        isReadOnly = false,
+        policyLabel = selectedProject?.autonomy?.takeIf { it.isNotBlank() } ?: "승인 후 수정",
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun HomeProjectTargetPickerBar(
+private fun HomeComposerContextRow(
     projects: List<RegisteredProject>,
     selectedProjectId: String?,
+    writable: Boolean,
+    activeScope: String,
     disabled: Boolean,
     onSelect: (String?) -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenProjects: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
-    val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
     var expanded by rememberSaveable { mutableStateOf(false) }
+    var showPermissionSheet by rememberSaveable { mutableStateOf(false) }
     val opener = remember { FocusRequester() }
     var restoreFocus by remember { mutableStateOf(false) }
     LaunchedEffect(expanded, disabled) {
@@ -1298,39 +1431,47 @@ private fun HomeProjectTargetPickerBar(
         }
     }
     val selected = selectedProjectId?.let { id -> projects.firstOrNull { it.projectId == id } }
-    val label = selected?.let { "${it.name} · PM 직접 요청" } ?: if (selectedProjectId == null) "홈 전체" else "받는 곳 다시 선택"
+    val label = selected?.name ?: if (selectedProjectId == null) "홈 전체" else "받는 곳 다시 선택"
+    val permissionMode = resolveHomeComposerPermissionMode(
+        writable = writable,
+        selectedProject = selected,
+    )
 
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.weight(1f, fill = false)) {
+        Row(
+            modifier = Modifier.weight(1f, fill = false),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Row(
                 modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .clip(pillShape)
-                    .background(tokens.s2, pillShape)
-                    .border(1.dp, if (selected != null) tokens.line2 else tokens.line, pillShape)
+                    .weight(1f, fill = false)
+                    .heightIn(min = AgentFlowSpacing.s8u)
+                    .clip(RoundedCornerShape(AgentFlowRadius.md))
                     .focusRequester(opener)
-                    .clickable(enabled = !disabled, role = Role.Button) { expanded = true; restoreFocus = true }
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .clickable(enabled = !disabled, role = Role.Button) {
+                        expanded = true
+                        restoreFocus = true
+                    }
+                    .padding(horizontal = AgentFlowSpacing.s1u)
                     .testTag("home-project-target-picker"),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
                     imageVector = DsIcons.Folder,
                     contentDescription = null,
-                    tint = tokens.fg3,
-                    modifier = Modifier.size(14.dp),
+                    tint = if (disabled) tokens.fg3 else tokens.accent,
+                    modifier = Modifier.size(AgentFlowSpacing.s4u),
                 )
                 Text(
                     text = label,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (disabled) tokens.fg3 else tokens.fg,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (disabled) tokens.fg3 else tokens.accent,
                     modifier = Modifier.weight(1f, fill = false),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1338,42 +1479,20 @@ private fun HomeProjectTargetPickerBar(
                 Icon(
                     imageVector = DsIcons.ChevronDown,
                     contentDescription = null,
-                    tint = tokens.fg3,
+                    tint = if (disabled) tokens.fg3 else tokens.accent,
                     modifier = Modifier.size(14.dp),
                 )
             }
 
-            if (expanded) {
-                AgentFlowModalBottomSheet(onDismissRequest = { expanded = false }, dragHandle = null) {
-                    ProjectTargetList(
-                        projects = projects,
-                        selectedId = selectedProjectId,
-                        onSelect = { id ->
-                            expanded = false
-                            if (!disabled) onSelect(id)
-                        },
-                        onDismiss = { expanded = false },
-                    )
-                }
-            }
-        }
-
-        if (selected != null) {
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .clickable(enabled = !disabled, role = Role.Button, onClickLabel = "프로젝트 지정 해제") {
-                        onSelect(null)
-                    }
-                    .testTag("home-project-target-clear"),
-                contentAlignment = Alignment.Center,
-            ) {
+            if (selected != null) {
                 Box(
                     modifier = Modifier
-                        .size(28.dp)
-                        .background(tokens.s2, CircleShape)
-                        .border(1.dp, tokens.line, CircleShape),
+                        .size(AgentFlowSpacing.s8u)
+                        .clip(CircleShape)
+                        .clickable(enabled = !disabled, role = Role.Button, onClickLabel = "프로젝트 지정 해제") {
+                            onSelect(null)
+                        }
+                        .testTag("home-project-target-clear"),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -1381,6 +1500,117 @@ private fun HomeProjectTargetPickerBar(
                         contentDescription = "프로젝트 지정 해제",
                         tint = tokens.fg3,
                         modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .heightIn(min = AgentFlowSpacing.s8u)
+                .clip(RoundedCornerShape(AgentFlowRadius.md))
+                .clickable(role = Role.Button, onClickLabel = "파일 변경 권한 확인") {
+                    showPermissionSheet = true
+                }
+                .padding(horizontal = AgentFlowSpacing.s1u)
+                .testTag("home-composer-permission-mode"),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = if (permissionMode.isReadOnly) DsIcons.Lock else DsIcons.Shield,
+                contentDescription = null,
+                tint = tokens.fg3,
+                modifier = Modifier.size(14.dp),
+            )
+            Text(
+                text = permissionMode.label,
+                style = MaterialTheme.typography.labelMedium,
+                color = tokens.fg3,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+
+    if (expanded) {
+        AgentFlowModalBottomSheet(onDismissRequest = { expanded = false }, dragHandle = null) {
+            ProjectTargetList(
+                projects = projects,
+                selectedId = selectedProjectId,
+                onSelect = { id ->
+                    expanded = false
+                    if (!disabled) onSelect(id)
+                },
+                onDismiss = { expanded = false },
+            )
+        }
+    }
+
+    if (showPermissionSheet) {
+        AgentFlowModalBottomSheet(onDismissRequest = { showPermissionSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
+                    .padding(horizontal = AgentFlowSpacing.s5u)
+                    .padding(bottom = AgentFlowSpacing.s6u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+            ) {
+                Text(
+                    text = "파일 변경 권한",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = tokens.fg,
+                )
+                DsCard {
+                    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = if (permissionMode.isReadOnly) DsIcons.Lock else DsIcons.Shield,
+                                contentDescription = null,
+                                tint = tokens.accent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = permissionMode.label,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = tokens.fg,
+                            )
+                        }
+                        Text(
+                            text = permissionMode.detail,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg2,
+                        )
+                        Text(
+                            text = "기기 권한: $activeScope · 정책: ${permissionMode.policyLabel}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tokens.fg3,
+                        )
+                    }
+                }
+                QuickMenuSheetRow(
+                    title = "기기 · 권한 설정",
+                    subtitle = "연결된 기기와 권한 범위 확인",
+                    icon = Icons.Outlined.Settings,
+                    onClick = {
+                        showPermissionSheet = false
+                        onOpenSettings()
+                    },
+                )
+                if (projects.isNotEmpty()) {
+                    QuickMenuSheetRow(
+                        title = "프로젝트 목록",
+                        subtitle = "프로젝트별 실행 권한 확인",
+                        icon = DsIcons.Folder,
+                        onClick = {
+                            showPermissionSheet = false
+                            onOpenProjects()
+                        },
                     )
                 }
             }

@@ -21,6 +21,7 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
@@ -77,20 +78,49 @@ class ShellAndApprovalsRealServerE2eTest {
                     waitForNode("봇", 20_000L),
             )
             assertTrue(
-                "Home screen must show live connected status, canonical title, 2 starter cards, and prior session",
+                "Home screen must show live connected status, canonical title, auth-expired prior work, 2 starter cards, and integrated composer controls",
                 waitForCondition(25_000L) {
                     hasAnyNodeWithText("연결됨") &&
                         !hasAnyNodeWithText("재연결 필요") &&
                         !hasAnyNodeWithText("기기 다시 연결") &&
                         hasAnyNodeWithText("무엇을 맡길까요?") &&
+                        hasAnyNodeWithText("이어서 확인할 일") &&
                         hasAnyNodeWithText("주요 폴더와 처음 읽을 파일을 알려 줘") &&
                         hasAnyNodeWithText("최근 변경에서 주의할 부분을 짚어 줘") &&
-                        hasAnyNodeWithText("회귀 점검 1")
+                        hasAnyNodeWithText("회귀 점검 1") &&
+                        composeRule.onAllNodesWithTag("home-device-button").fetchSemanticsNodes().isNotEmpty() &&
+                        composeRule.onAllNodesWithTag("home-project-target-picker").fetchSemanticsNodes().isNotEmpty() &&
+                        composeRule.onAllNodesWithTag("home-composer-permission-mode").fetchSemanticsNodes().isNotEmpty()
                 },
             )
             composeRule.onNode(hasText("홈").and(isSelectable())).assertIsSelected()
             Thread.sleep(600L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-home")
+
+            composeRule.onNodeWithTag("home-project-target-picker").assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+            assertTrue("Project target sheet must show real project atlas-api", waitForNode("atlas-api", 10_000L))
+            composeRule.onAllNodesWithText("atlas-api").onFirst().performClick()
+            composeRule.waitForIdle()
+            assertTrue(
+                "Selecting atlas-api must show clear target button inside composer",
+                waitForCondition(10_000L) {
+                    composeRule.onAllNodesWithTag("home-project-target-clear").fetchSemanticsNodes().isNotEmpty()
+                },
+            )
+            composeRule.onNodeWithTag("home-project-target-clear").assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+            assertTrue("Clearing project target must return to 홈 전체", waitForNode("홈 전체", 10_000L))
+
+            composeRule.onNodeWithTag("home-composer-permission-mode").assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+            assertTrue("Permission sheet must render real scope and policy", waitForNode("파일 변경 권한", 10_000L))
+            Espresso.pressBack()
+            composeRule.waitForIdle()
+            assertTrue(
+                "Permission sheet must dismiss cleanly back to Home",
+                waitForCondition(10_000L) { !hasAnyNodeWithText("파일 변경 권한") },
+            )
 
             val starter1 = "주요 폴더와 처음 읽을 파일을 알려 줘"
             val starter2 = "최근 변경에서 주의할 부분을 짚어 줘"
@@ -264,11 +294,26 @@ class ShellAndApprovalsRealServerE2eTest {
                 },
             )
 
+            postControl(ctrlUrl, "/__test_ctrl/theme?mode=light")
+            assertTrue("Bottom tabs must remain ready after light theme switch", waitForNode("홈", 20_000L))
+            Thread.sleep(600L)
+            composeRule.waitForIdle()
+            clickTab("확인")
+            assertTrue(
+                "Light theme 확인 tab must still show remaining docs.approve pending approval",
+                waitForCondition(20_000L) {
+                    hasAnyNodeWithText("확인 1") && hasSubstringNode("docs.approve")
+                },
+            )
+
             scrollToAndClickSubstring("docs.approve")
             assertTrue(
-                "Second approval detail must display 승인 button",
-                waitForCondition(15_000L) { hasAnyNodeWithText("승인") },
+                "Light approval detail must display confirm title and 승인 button",
+                waitForCondition(15_000L) { hasAnyNodeWithText("확인 요청") && hasAnyNodeWithText("승인") },
             )
+            Thread.sleep(500L)
+            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-approval-detail")
+
             scrollToAndClick("승인")
             assertTrue(
                 "Approved card must settle from authoritative snapshot",
@@ -284,35 +329,32 @@ class ShellAndApprovalsRealServerE2eTest {
                     hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다")
                 },
             )
-
-            postControl(ctrlUrl, "/__test_ctrl/theme?mode=light")
-            assertTrue("Bottom tabs must remain ready after light theme switch", waitForNode("홈", 20_000L))
-            Thread.sleep(600L)
-            composeRule.waitForIdle()
+            assertTrue(
+                "Transient approval snackbar must fully disappear before Light captures",
+                waitForCondition(15_000L) {
+                    !hasSubstringNode("접수했습니다") && !hasSubstringNode("승인했습니다")
+                },
+            )
+            composeRule.onAllNodesWithText("정지").assertCountEquals(0)
+            Thread.sleep(500L)
+            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-confirm-empty")
 
             clickTab("홈")
             assertTrue(
-                "Light Home screen must show live connected status and 2 starter cards before capture",
+                "Light Home screen must show live connected status, auth-expired prior work, 2 starter cards, and zero transient snackbar",
                 waitForCondition(25_000L) {
                     hasAnyNodeWithText("연결됨") &&
                         !hasAnyNodeWithText("재연결 필요") &&
                         !hasAnyNodeWithText("기기 다시 연결") &&
+                        !hasSubstringNode("접수했습니다") &&
                         hasAnyNodeWithText("무엇을 맡길까요?") &&
+                        hasAnyNodeWithText("이어서 확인할 일") &&
                         hasAnyNodeWithText("주요 폴더와 처음 읽을 파일을 알려 줘") &&
                         hasAnyNodeWithText("최근 변경에서 주의할 부분을 짚어 줘")
                 },
             )
             Thread.sleep(600L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-home")
-
-            clickTab("확인")
-            assertTrue(
-                "Light theme 확인 tab must preserve empty state without fixed top global stop",
-                waitForCondition(15_000L) { hasAnyNodeWithText("확인 0") && hasAnyNodeWithText("확인할 항목이 없습니다") },
-            )
-            composeRule.onAllNodesWithText("정지").assertCountEquals(0)
-            Thread.sleep(500L)
-            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-confirm-empty")
 
             clickTab("프로젝트")
             Thread.sleep(500L)

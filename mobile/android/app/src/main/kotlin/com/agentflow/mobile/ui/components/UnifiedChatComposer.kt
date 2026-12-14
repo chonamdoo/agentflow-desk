@@ -59,6 +59,7 @@ import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
@@ -160,6 +161,7 @@ internal fun UnifiedChatComposer(
     onRemoveAttachment: ((String) -> Unit)? = null,
     errorBanner: (@Composable () -> Unit)? = null,
     focusRequester: FocusRequester? = null,
+    headerContextSlot: (@Composable () -> Unit)? = null,
     leadingActionSlot: (@Composable RowScope.() -> Unit)? = null,
     footerSlot: (@Composable () -> Unit)? = null,
 ) {
@@ -238,9 +240,15 @@ internal fun UnifiedChatComposer(
                         )
                     },
                 )
-                .padding(start = 14.dp, end = 10.dp, top = 12.dp, bottom = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+                .padding(
+                    start = AgentFlowSpacing.s3u,
+                    end = AgentFlowSpacing.s3u,
+                    top = if (headerContextSlot != null) AgentFlowSpacing.s1u else AgentFlowSpacing.s3u,
+                    bottom = AgentFlowSpacing.s2u,
+                ),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
+            headerContextSlot?.invoke()
             VoiceListeningStrip(
                 visible = activeVoice.state.isListening,
                 onStop = activeVoice::stopListening,

@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
@@ -14,10 +15,14 @@ import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
@@ -225,5 +230,90 @@ class BriefingHomeGuideMeasurementTest {
         composeRule.waitForIdle()
         composeRule.onAllNodesWithText(example1).assertCountEquals(0)
         composeRule.onAllNodesWithText(example2).assertCountEquals(0)
+    }
+
+    @Test
+    fun homeComposerIntegratesProjectAndPermissionInsideCardAndTopChromeUsesDeviceControl() {
+        assertEquals(24f, DsIcons.Checklist.viewportWidth)
+        assertEquals(24f, DsIcons.Device.viewportWidth)
+
+        var selectedProjectId by mutableStateOf<String?>("proj-ro")
+        var activeScope by mutableStateOf("mobile:standard")
+        var settingsOpened = 0
+        var projectsOpened = 0
+        val projects = listOf(
+            RegisteredProject(
+                projectId = "proj-ro",
+                name = "agentflow-desk",
+                autonomy = "readonly",
+            ),
+            RegisteredProject(
+                projectId = "proj-rw",
+                name = "atlas-api",
+                autonomy = "approve_first",
+            ),
+        )
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(modifier = Modifier.width(360.dp).height(740.dp)) {
+                    BriefingScreen(
+                        home = loadedHome(),
+                        state = BriefingUiState(selectedProjectId = selectedProjectId),
+                        unreadCount = 0,
+                        pendingConfirmCount = 0,
+                        estopActive = false,
+                        nowMs = 1_734_000_000_000L,
+                        onEdit = {},
+                        onSend = {},
+                        onRetry = {},
+                        onOpenSettings = { settingsOpened += 1 },
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenPairing = {},
+                        onOpenApprovals = {},
+                        onOpenProjects = { projectsOpened += 1 },
+                        activeScope = activeScope,
+                        projects = projects,
+                        onSelectProjectTarget = { selectedProjectId = it },
+                    )
+                }
+            }
+        }
+
+        val cardBounds = composeRule.onNodeWithTag("unified-composer-card")
+            .assertIsDisplayed()
+            .getUnclippedBoundsInRoot()
+        val pickerBounds = composeRule.onNodeWithTag("home-project-target-picker")
+            .assertIsDisplayed()
+            .getUnclippedBoundsInRoot()
+        val permBounds = composeRule.onNodeWithTag("home-composer-permission-mode")
+            .assertIsDisplayed()
+            .getUnclippedBoundsInRoot()
+
+        assertTrue("Project picker must sit inside composer card", pickerBounds.top.value >= cardBounds.top.value && pickerBounds.bottom.value <= cardBounds.bottom.value)
+        assertTrue("Permission control must sit inside composer card", permBounds.top.value >= cardBounds.top.value && permBounds.bottom.value <= cardBounds.bottom.value)
+        assertTrue("Picker touch height >= 48dp", (pickerBounds.bottom - pickerBounds.top).value >= 48f)
+        assertTrue("Permission touch height >= 48dp", (permBounds.bottom - permBounds.top).value >= 48f)
+
+        composeRule.onNodeWithTag("home-device-button").assertIsDisplayed().performClick()
+        assertEquals(1, settingsOpened)
+        composeRule.onNodeWithContentDescription("빠른 메뉴 열기").assertIsDisplayed()
+
+        composeRule.onNodeWithText("읽기 전용").assertIsDisplayed()
+        selectedProjectId = "proj-rw"
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("승인 후 수정").assertIsDisplayed()
+
+        activeScope = "mobile:readonly"
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("읽기 전용").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("home-composer-permission-mode").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("파일 변경 권한").assertIsDisplayed()
+        composeRule.onNodeWithText("프로젝트 목록").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        assertEquals(1, projectsOpened)
     }
 }

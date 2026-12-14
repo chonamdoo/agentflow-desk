@@ -102,6 +102,20 @@ object DsIcons {
         "folder",
         line("M3.6 5.2a1.8 1.8 0 0 1 1.8-1.8h3.9l2.1 3h7.2a1.8 1.8 0 0 1 1.8 1.8v10.6a1.8 1.8 0 0 1-1.8 1.8H5.4a1.8 1.8 0 0 1-1.8-1.8z"),
     )
+    val Checklist = build(
+        "checklist",
+        line("M10 6h11"),
+        line("M10 12h11"),
+        line("M10 18h11"),
+        line("M3 5l1 1 2-2"),
+        line("M3 11l1 1 2-2"),
+        line("M3 17l1 1 2-2"),
+    )
+    val Device = build(
+        "device",
+        line("M4 17V5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v12"),
+        line("M2 17h20a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3Z"),
+    )
     val Terminal = build(
         "terminal",
         line("M2.8 5.4a2 2 0 0 1 2-2h14.4a2 2 0 0 1 2 2v13.2a2 2 0 0 1-2 2H4.8a2 2 0 0 1-2-2z"),
