@@ -226,6 +226,10 @@ async fn bot_tone_file_g1_upload_runtime_injection_and_removal_e2e() {
         call1_argv.contains("핵심 역할: API 문서를 검증합니다."),
         "expected bot instructions preserved alongside tone: {call1_argv}"
     );
+    assert!(
+        !call1_argv.contains("[Response Style]"),
+        "per-bot tone file must suppress conflicting global response style: {call1_argv}"
+    );
 
     let (st, del_tone) = f
         .request(Method::DELETE, "/api/bots/bot-tone-g1/tone", Value::Null)
@@ -259,6 +263,11 @@ async fn bot_tone_file_g1_upload_runtime_injection_and_removal_e2e() {
     assert!(
         !call2_argv.contains("[Bot Tone (bot-tone.md)]"),
         "removed bot tone must not be injected on next turn: {call2_argv}"
+    );
+    assert!(
+        call2_argv.contains("[Response Style]")
+            && call2_argv.contains("## 기본 응답 말투 (쉬운 설명 · 간결체)"),
+        "bot without tone file must inherit global response style: {call2_argv}"
     );
 
     f.finish().await;
