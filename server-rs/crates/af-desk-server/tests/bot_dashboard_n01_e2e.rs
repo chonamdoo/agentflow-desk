@@ -2024,3 +2024,265 @@ async fn c13_bot_pages_persist_both_formats_hashes_fail_closed_and_stream_live_e
     server3.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn c13_r2_legacy_hash_upgrade_and_concurrent_publish_rollback_parity() {
+    let root = temp_dir("c13-r2-parity");
+    let server = spawn_test_server(&root).await;
+    let port = server.port();
+
+    let bot_a = create_bot(port, "c13-r2-bot", "C13 R2 Bot").await;
+
+    let seed_legacy_row = |db: &af_desk_db::DeskDb, page_id: &str, title: &str, kind: &str| {
+        let now = now_millis();
+        let legacy_sha =
+            af_desk_db::write_bots::legacy_bot_page_metadata_sha256(&bot_a, page_id, title, kind);
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_pages (page_id, bot_id, owner_id, title, source_kind, current_version, \
+                 visibility, allowed_readers_json, bundle_path, compiled_sha256, source_sha256, \
+                 data_snapshot_sha256, assets_sha256, style_sha256, compiler_version, created_at, updated_at) \
+                 VALUES (?1, ?2, 'local-human', ?3, ?4, 1, 'private', '[]', ?5, ?6, ?6, ?6, ?6, ?6, 'v1', ?7, ?7)",
+                rusqlite::params![
+                    page_id,
+                    bot_a,
+                    title,
+                    kind,
+                    format!("pages/{page_id}"),
+                    legacy_sha,
+                    now
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("seed legacy page row");
+        legacy_sha
+    };
+
+    let db_path = root.join("data/agentflow.db");
+    let migrations = af_desk_db::test_support::migrations_dir();
+    let db = af_desk_db::DeskDb::open(&db_path, Some(&migrations)).expect("open db");
+
+    let legacy_ok_sha = seed_legacy_row(&db, "pg-legacy-ok", "Legacy Valid", "html_subset");
+    let _ = seed_legacy_row(&db, "pg-legacy-missing", "Legacy Missing", "html_subset");
+    let _ = seed_legacy_row(&db, "pg-legacy-corrupt", "Legacy Corrupt", "html_subset");
+    let _ = seed_legacy_row(&db, "pg-legacy-mismatch", "Legacy Mismatch", "html_subset");
+
+    let ok_dir = root.join("data/pages/pg-legacy-ok");
+    fs::create_dir_all(&ok_dir).expect("mkdir legacy ok");
+    let ok_bundle_bytes = serde_json::to_vec_pretty(&json!({
+        "pageId": "pg-legacy-ok",
+        "title": "Legacy Valid",
+        "sourceKind": "html_subset",
+        "content": "<section><p>legacy preserved body</p></section>",
+        "blocks": [],
+        "cspHeader": "default-src 'none'; sandbox"
+    }))
+    .expect("serialize legacy bundle");
+    let ok_bundle_path = ok_dir.join("bundle.json");
+    fs::write(&ok_bundle_path, &ok_bundle_bytes).expect("write legacy ok bundle");
+    let expected_upgraded_sha = sha256_lower_hex(&ok_bundle_bytes);
+    assert_ne!(expected_upgraded_sha, legacy_ok_sha);
+
+    let corrupt_dir = root.join("data/pages/pg-legacy-corrupt");
+    fs::create_dir_all(&corrupt_dir).expect("mkdir legacy corrupt");
+    fs::write(corrupt_dir.join("bundle.json"), b"{not valid json").expect("write corrupt");
+
+    let mismatch_dir = root.join("data/pages/pg-legacy-mismatch");
+    fs::create_dir_all(&mismatch_dir).expect("mkdir legacy mismatch");
+    fs::write(
+        mismatch_dir.join("bundle.json"),
+        serde_json::to_vec(&json!({
+            "pageId": "pg-legacy-mismatch",
+            "title": "Wrong Title",
+            "sourceKind": "html_subset",
+            "content": "<p>bad</p>",
+            "blocks": [],
+            "cspHeader": "default-src 'none'; sandbox"
+        }))
+        .expect("serialize mismatch"),
+    )
+    .expect("write mismatch");
+
+    let (st_ok, ok_resp) = send_request(
+        port,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-legacy-ok/bundle"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK, "{ok_resp}");
+    assert_eq!(ok_resp["page"]["compiledSha256"], expected_upgraded_sha);
+    assert_ne!(ok_resp["page"]["sourceSha256"], legacy_ok_sha);
+    assert_eq!(
+        ok_resp["bundle"]["content"],
+        "<section><p>legacy preserved body</p></section>"
+    );
+
+    let (st_miss, miss_resp) = send_request(
+        port,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-legacy-missing/bundle"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_miss, StatusCode::INTERNAL_SERVER_ERROR, "{miss_resp}");
+    assert_eq!(miss_resp["error"]["code"], "page_bundle_missing");
+
+    let (st_cor, cor_resp) = send_request(
+        port,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-legacy-corrupt/bundle"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_cor, StatusCode::INTERNAL_SERVER_ERROR, "{cor_resp}");
+    assert_eq!(cor_resp["error"]["code"], "page_bundle_corrupt");
+
+    let (st_mis, mis_resp) = send_request(
+        port,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-legacy-mismatch/bundle"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_mis, StatusCode::INTERNAL_SERVER_ERROR, "{mis_resp}");
+    assert_eq!(mis_resp["error"]["code"], "page_bundle_integrity_mismatch");
+
+    fs::write(&ok_bundle_path, b"{\"tampered\":\"after-upgrade\"}").expect("tamper upgraded");
+    let (st_tamp_after, tamp_after) = send_request(
+        port,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-legacy-ok/bundle"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_tamp_after,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{tamp_after}"
+    );
+    assert_eq!(
+        tamp_after["error"]["code"],
+        "page_bundle_integrity_mismatch"
+    );
+    fs::write(&ok_bundle_path, &ok_bundle_bytes).expect("restore upgraded");
+
+    let race_body_1 = json!({
+        "pageId": "pg-concurrent",
+        "title": "Concurrent Page",
+        "sourceKind": "html_subset",
+        "htmlSource": "<section><p>writer-one-payload</p></section>"
+    });
+    let race_body_2 = json!({
+        "pageId": "pg-concurrent",
+        "title": "Concurrent Page",
+        "sourceKind": "html_subset",
+        "htmlSource": "<section><p>writer-two-payload</p></section>"
+    });
+    let ((st_r1, r1), (st_r2, r2)) = tokio::join!(
+        send_request(
+            port,
+            "POST",
+            &format!("/api/bots/{bot_a}/pages"),
+            Some(TEST_TOKEN),
+            Some(&race_body_1),
+        ),
+        send_request(
+            port,
+            "POST",
+            &format!("/api/bots/{bot_a}/pages"),
+            Some(TEST_TOKEN),
+            Some(&race_body_2),
+        )
+    );
+    assert_eq!(st_r1, StatusCode::CREATED, "{r1}");
+    assert_eq!(st_r2, StatusCode::CREATED, "{r2}");
+
+    let (st_conc_pre, conc_pre) = send_request(
+        port,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-concurrent/bundle"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_conc_pre, StatusCode::OK, "{conc_pre}");
+    assert_eq!(conc_pre["page"]["currentVersion"], 2);
+    let winning_sha = conc_pre["page"]["compiledSha256"]
+        .as_str()
+        .expect("winning sha")
+        .to_string();
+    let winning_content = conc_pre["bundle"]["content"]
+        .as_str()
+        .expect("winning content")
+        .to_string();
+    let disk_conc =
+        fs::read(root.join("data/pages/pg-concurrent/bundle.json")).expect("read conc bundle");
+    assert_eq!(sha256_lower_hex(&disk_conc), winning_sha);
+
+    let head_before_rollback = db.head_seq().expect("head before rollback");
+    let prepared_fail = db
+        .prepare_bot_page_upsert(
+            &bot_a,
+            &json!({
+                "pageId": "pg-concurrent",
+                "title": "Concurrent Page",
+                "sourceKind": "html_subset",
+                "htmlSource": "<section><p>must-roll-back</p></section>"
+            }),
+        )
+        .expect("prepare rollback case");
+    let rollback_err = db
+        .commit_bot_page_upsert_with_publish(&prepared_fail, || {
+            Err(af_desk_db::DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated rename failure",
+            )))
+        })
+        .expect_err("publish failure must abort commit");
+    assert!(matches!(rollback_err, af_desk_db::DbError::Io(_)));
+    assert_eq!(
+        db.head_seq().expect("head after rollback"),
+        head_before_rollback,
+        "failed publish must roll back bot.page_updated event"
+    );
+    drop(db);
+
+    server.shutdown().await;
+
+    let server2 = spawn_test_server(&root).await;
+    let port2 = server2.port();
+
+    let (st_ok2, ok2) = send_request(
+        port2,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-legacy-ok/bundle"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_ok2, StatusCode::OK, "{ok2}");
+    assert_eq!(ok2["page"]["compiledSha256"], expected_upgraded_sha);
+
+    let (st_conc2, conc2) = send_request(
+        port2,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-concurrent/bundle"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_conc2, StatusCode::OK, "{conc2}");
+    assert_eq!(conc2["page"]["currentVersion"], 2);
+    assert_eq!(conc2["page"]["compiledSha256"], winning_sha);
+    assert_eq!(conc2["bundle"]["content"], winning_content);
+
+    server2.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

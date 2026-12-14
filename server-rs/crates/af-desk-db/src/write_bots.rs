@@ -4565,6 +4565,105 @@ const MAX_BOT_PAGE_COLUMNS: usize = 24;
 const MAX_BOT_PAGE_ROWS: usize = 5_000;
 const MAX_BOT_PAGE_KPIS: usize = 16;
 
+pub struct BotPageHashes {
+    pub compiled_sha256: String,
+    pub source_sha256: String,
+    pub data_snapshot_sha256: String,
+    pub assets_sha256: String,
+    pub style_sha256: String,
+}
+
+pub fn legacy_bot_page_metadata_sha256(
+    bot_id: &str,
+    page_id: &str,
+    title: &str,
+    source_kind: &str,
+) -> String {
+    sha256_lower_hex(format!("{bot_id}:{page_id}:{title}:{source_kind}").as_bytes())
+}
+
+pub fn compute_bot_page_hashes_from_stored_bundle(
+    raw_bytes: &[u8],
+    bundle: &Value,
+    subtitle: Option<&str>,
+) -> BotPageHashes {
+    let compiled_sha256 = sha256_lower_hex(raw_bytes);
+    let source_canonical = canonical_json_string(&json!({
+        "sourceKind": bundle.get("sourceKind").cloned().unwrap_or(Value::Null),
+        "title": bundle.get("title").cloned().unwrap_or(Value::Null),
+        "subtitle": subtitle,
+        "content": bundle.get("content").cloned().unwrap_or(Value::Null),
+        "blocks": bundle.get("blocks").cloned().unwrap_or_else(|| json!([])),
+    }));
+    let source_sha256 = sha256_lower_hex(source_canonical.as_bytes());
+    let data_snapshot_canonical = match bundle.get("dataSnapshot").filter(|v| !v.is_null()) {
+        Some(ds) => canonical_json_string(ds),
+        None => canonical_json_string(&json!({
+            "columns": [],
+            "rows": [],
+            "declaredKpis": []
+        })),
+    };
+    let data_snapshot_sha256 = sha256_lower_hex(data_snapshot_canonical.as_bytes());
+    let assets_sha256 = sha256_lower_hex(b"[]");
+    let style_sha256 = sha256_lower_hex(format!("v1:{BOT_PAGE_CSP_HEADER}").as_bytes());
+    BotPageHashes {
+        compiled_sha256,
+        source_sha256,
+        data_snapshot_sha256,
+        assets_sha256,
+        style_sha256,
+    }
+}
+
+pub fn validate_stored_bot_page_bundle_for_legacy_upgrade(
+    bundle: &Value,
+    expected_page_id: &str,
+    expected_title: &str,
+    expected_source_kind: &str,
+) -> bool {
+    let Some(obj) = bundle.as_object() else {
+        return false;
+    };
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "pageId" | "title" | "sourceKind" | "cspHeader" | "blocks" | "content" | "dataSnapshot"
+        ) {
+            return false;
+        }
+    }
+    if obj.get("pageId").and_then(Value::as_str) != Some(expected_page_id)
+        || obj.get("title").and_then(Value::as_str) != Some(expected_title)
+        || obj.get("sourceKind").and_then(Value::as_str) != Some(expected_source_kind)
+        || obj.get("cspHeader").and_then(Value::as_str) != Some(BOT_PAGE_CSP_HEADER)
+    {
+        return false;
+    }
+    match obj.get("content") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) if s.len() <= MAX_BOT_PAGE_SOURCE_BYTES => {}
+        _ => return false,
+    }
+    match obj.get("blocks") {
+        None => {}
+        Some(v) => {
+            let Ok(blocks) = validate_bot_page_blocks(v, 0) else {
+                return false;
+            };
+            if expected_source_kind == "html_subset" && !blocks.is_empty() {
+                return false;
+            }
+        }
+    }
+    if let Some(ds) = obj.get("dataSnapshot").filter(|v| !v.is_null())
+        && validate_bot_page_data_snapshot(ds).is_err()
+    {
+        return false;
+    }
+    true
+}
+
 pub struct PreparedBotPageUpsert {
     pub page_id: String,
     pub bot_id: String,
@@ -5121,26 +5220,11 @@ impl DeskDb {
         }
         let bundle_value = Value::Object(bundle_map);
         let bundle_bytes = serde_json::to_vec_pretty(&bundle_value)?;
-        let compiled_sha256 = sha256_lower_hex(&bundle_bytes);
-        let source_canonical = canonical_json_string(&json!({
-            "sourceKind": source_kind,
-            "title": title,
-            "subtitle": blocks_spec_subtitle,
-            "content": content,
-            "blocks": blocks,
-        }));
-        let source_sha256 = sha256_lower_hex(source_canonical.as_bytes());
-        let data_snapshot_canonical = match &data_snapshot {
-            Some(ds) => canonical_json_string(ds),
-            None => canonical_json_string(&json!({
-                "columns": [],
-                "rows": [],
-                "declaredKpis": []
-            })),
-        };
-        let data_snapshot_sha256 = sha256_lower_hex(data_snapshot_canonical.as_bytes());
-        let assets_sha256 = sha256_lower_hex(b"[]");
-        let style_sha256 = sha256_lower_hex(format!("v1:{BOT_PAGE_CSP_HEADER}").as_bytes());
+        let hashes = compute_bot_page_hashes_from_stored_bundle(
+            &bundle_bytes,
+            &bundle_value,
+            blocks_spec_subtitle.as_deref(),
+        );
         Ok(PreparedBotPageUpsert {
             page_id,
             bot_id: bid,
@@ -5148,19 +5232,23 @@ impl DeskDb {
             source_kind,
             expires_at,
             bundle_bytes,
-            compiled_sha256,
-            source_sha256,
-            data_snapshot_sha256,
-            assets_sha256,
-            style_sha256,
+            compiled_sha256: hashes.compiled_sha256,
+            source_sha256: hashes.source_sha256,
+            data_snapshot_sha256: hashes.data_snapshot_sha256,
+            assets_sha256: hashes.assets_sha256,
+            style_sha256: hashes.style_sha256,
             updated_at: now,
         })
     }
 
-    pub fn commit_bot_page_upsert(
+    pub fn commit_bot_page_upsert_with_publish<F>(
         &self,
         prepared: &PreparedBotPageUpsert,
-    ) -> Result<Value, DbError> {
+        publish: F,
+    ) -> Result<Value, DbError>
+    where
+        F: FnOnce() -> Result<(), DbError>,
+    {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let existed = check_existing_bot_page_update_guard(
@@ -5214,10 +5302,65 @@ impl DeskDb {
                         "updatedAt": prepared.updated_at
                     }),
                 )?;
+                publish()?;
                 Ok(())
             })
         })?;
         self.get_bot_page(&prepared.bot_id, &prepared.page_id)
+    }
+
+    pub fn commit_bot_page_upsert(
+        &self,
+        prepared: &PreparedBotPageUpsert,
+    ) -> Result<Value, DbError> {
+        self.commit_bot_page_upsert_with_publish(prepared, || Ok(()))
+    }
+
+    pub fn backfill_legacy_bot_page_hashes(
+        &self,
+        bot_id: &str,
+        page_id: &str,
+        expected_legacy_sha256: &str,
+        hashes: &BotPageHashes,
+    ) -> Result<Value, DbError> {
+        let bot = self.get_bot(bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id)
+            .to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "UPDATE bot_pages \
+                     SET compiled_sha256 = ?1, \
+                         source_sha256 = ?2, \
+                         data_snapshot_sha256 = ?3, \
+                         assets_sha256 = ?4, \
+                         style_sha256 = ?5 \
+                     WHERE page_id = ?6 \
+                       AND bot_id = ?7 \
+                       AND compiler_version = 'v1' \
+                       AND compiled_sha256 = ?8 \
+                       AND source_sha256 = ?8 \
+                       AND data_snapshot_sha256 = ?8 \
+                       AND assets_sha256 = ?8 \
+                       AND style_sha256 = ?8",
+                    params![
+                        hashes.compiled_sha256,
+                        hashes.source_sha256,
+                        hashes.data_snapshot_sha256,
+                        hashes.assets_sha256,
+                        hashes.style_sha256,
+                        page_id,
+                        bid,
+                        expected_legacy_sha256
+                    ],
+                )?;
+                Ok(())
+            })
+        })?;
+        self.get_bot_page(&bid, page_id)
     }
 
     pub fn upsert_bot_page(&self, bot_id: &str, body: &Value) -> Result<Value, DbError> {

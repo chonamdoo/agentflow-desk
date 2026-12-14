@@ -15,7 +15,8 @@ use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::write_bots::{
     AppendMemoryNoteInput, ApproveMemoryProposalInput, ConsumeBotApprovalInput,
     CreateBotApprovalBoundInput, PinBotSkillInput, ProposeBotToolInput, ProposeMemoryNoteInput,
-    RecordToolReceiptInput, UpdateMemoryNoteInput,
+    RecordToolReceiptInput, UpdateMemoryNoteInput, compute_bot_page_hashes_from_stored_bundle,
+    legacy_bot_page_metadata_sha256, validate_stored_bot_page_bundle_for_legacy_upgrade,
 };
 use af_redact::{
     SecretVerdict, inspect_chat_markdown_for_persistence, redact_sensitive_text_untruncated,
@@ -5628,19 +5629,17 @@ async fn handle_bot_subroute(
                     ctx.skip_csp,
                 ));
             }
-            let res = run_db(ctx.db, move |db| db.commit_bot_page_upsert(&prepared)).await;
+            let tmp_for_publish = tmp_path.clone();
+            let bundle_for_publish = bundle_path.clone();
+            let res = run_db(ctx.db, move |db| {
+                db.commit_bot_page_upsert_with_publish(&prepared, move || {
+                    fs::rename(&tmp_for_publish, &bundle_for_publish)?;
+                    Ok(())
+                })
+            })
+            .await;
             return Some(match res {
                 Ok(v) => {
-                    if let Err(err) = fs::rename(&tmp_path, &bundle_path) {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Some(json_error_opts(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "page_bundle_write_failed",
-                            &format!("Failed to publish page bundle: {err}"),
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ));
-                    }
                     if let Some(pid) = v.get("pageId").and_then(Value::as_str)
                         && let Some(exp_ms) = v.get("expiresAt").and_then(Value::as_i64)
                     {
@@ -5653,6 +5652,16 @@ async fn handle_bot_subroute(
                     }
                     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(af_desk_db::DbError::Io(err)) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "page_bundle_write_failed",
+                        &format!("Failed to publish page bundle: {err}"),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
                 }
                 Err(err) => {
                     let _ = fs::remove_file(&tmp_path);
@@ -5747,15 +5756,6 @@ async fn handle_bot_subroute(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let observed_sha = sha256_lower_hex(&raw_bytes);
-            if expected_sha.is_empty() || observed_sha != expected_sha {
-                return Some(json_error_opts(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "page_bundle_integrity_mismatch",
-                    "Persisted page bundle digest does not match metadata",
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            }
             let bundle = match serde_json::from_slice::<Value>(&raw_bytes) {
                 Ok(v) if v.is_object() => v,
                 _ => {
@@ -5768,18 +5768,80 @@ async fn handle_bot_subroute(
                     ));
                 }
             };
-            if bundle.get("pageId") != page.get("pageId")
-                || bundle.get("title") != page.get("title")
-                || bundle.get("sourceKind") != page.get("sourceKind")
-            {
-                return Some(json_error_opts(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "page_bundle_integrity_mismatch",
-                    "Persisted page bundle metadata does not match database record",
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            }
+            let page = if !expected_sha.is_empty() && observed_sha == expected_sha {
+                if bundle.get("pageId") != page.get("pageId")
+                    || bundle.get("title") != page.get("title")
+                    || bundle.get("sourceKind") != page.get("sourceKind")
+                {
+                    return Some(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "page_bundle_integrity_mismatch",
+                        "Persisted page bundle metadata does not match database record",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                page
+            } else {
+                let is_v1 = page.get("compilerVersion").and_then(Value::as_str) == Some("v1");
+                let page_bot_id = page.get("botId").and_then(Value::as_str).unwrap_or("");
+                let page_pid = page.get("pageId").and_then(Value::as_str).unwrap_or("");
+                let page_title = page.get("title").and_then(Value::as_str).unwrap_or("");
+                let page_kind = page.get("sourceKind").and_then(Value::as_str).unwrap_or("");
+                let legacy_sha =
+                    legacy_bot_page_metadata_sha256(page_bot_id, page_pid, page_title, page_kind);
+                let is_legacy_meta_row = is_v1
+                    && expected_sha == legacy_sha
+                    && page.get("sourceSha256").and_then(Value::as_str)
+                        == Some(legacy_sha.as_str())
+                    && page.get("dataSnapshotSha256").and_then(Value::as_str)
+                        == Some(legacy_sha.as_str())
+                    && page.get("assetsSha256").and_then(Value::as_str)
+                        == Some(legacy_sha.as_str())
+                    && page.get("styleSha256").and_then(Value::as_str) == Some(legacy_sha.as_str());
+                if !is_legacy_meta_row
+                    || !validate_stored_bot_page_bundle_for_legacy_upgrade(
+                        &bundle, page_pid, page_title, page_kind,
+                    )
+                {
+                    return Some(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "page_bundle_integrity_mismatch",
+                        "Persisted page bundle digest does not match metadata",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                let upgraded_hashes =
+                    compute_bot_page_hashes_from_stored_bundle(&raw_bytes, &bundle, None);
+                let bid_up = page_bot_id.to_string();
+                let pid_up = page_pid.to_string();
+                let upgraded_page = match run_db(ctx.db, move |db| {
+                    db.backfill_legacy_bot_page_hashes(
+                        &bid_up,
+                        &pid_up,
+                        &legacy_sha,
+                        &upgraded_hashes,
+                    )
+                })
+                .await
+                {
+                    Ok(p) => p,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
+                if upgraded_page.get("compiledSha256").and_then(Value::as_str)
+                    != Some(observed_sha.as_str())
+                {
+                    return Some(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "page_bundle_integrity_mismatch",
+                        "Persisted page bundle changed during legacy hash upgrade",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                upgraded_page
+            };
             return Some(with_sandboxed_artifact_headers(json_response_opts(
                 StatusCode::OK,
                 &json!({ "page": page, "bundle": bundle }),
