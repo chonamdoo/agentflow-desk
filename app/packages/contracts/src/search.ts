@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { Id, Role, Timestamp } from "./common";
+import { Id, Timestamp, TranscriptSearchRole } from "./common";
 
 /**
  * Full-text search over transcripts (§6, §13): what was asked, answered and run in any session,
@@ -28,7 +28,7 @@ export const TranscriptSearchQuery = z.object({
   /** Only sessions of this project. */
   projectId: Id.optional(),
   /** Only sessions with this role (§8.1). */
-  role: Role.optional(),
+  role: TranscriptSearchRole.optional(),
   /** Whether matches in archived sessions are included (they are by default). */
   includeArchived: QueryBoolean.default(true),
   /**

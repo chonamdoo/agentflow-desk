@@ -60,15 +60,18 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                             .and_then(Value::as_bool)
                     })
                     .unwrap_or(false);
-                let automations = if automations_enabled {
-                    db.list_automations()?
+                let (automations, scheduled) = if automations_enabled {
+                    let records = db.list_automations()?;
+                    let scheduled = crate::automations_catalog::upcoming_for_automations(
+                        db, &records, None, 20,
+                    )?;
+                    let automations = records
+                        .iter()
+                        .map(crate::automation_engine::automation_to_contract)
+                        .collect::<Vec<_>>();
+                    (automations, scheduled)
                 } else {
-                    Vec::new()
-                };
-                let scheduled = if automations_enabled {
-                    db.list_scheduled_runs(20)?
-                } else {
-                    Vec::new()
+                    (Vec::new(), json!([]))
                 };
                 let (orchestrator, pms) = db.role_session_refs()?;
                 let providers = match discovery {

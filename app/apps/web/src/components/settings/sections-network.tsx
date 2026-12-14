@@ -232,7 +232,9 @@ function DeviceRow({
         <div className="truncate text-2xs text-muted-foreground">
           {t("settings.network.deviceMeta", {
             address: device.address ?? t("settings.network.unknownAddress"),
-            seen: ago(device.lastSeenAt),
+            seen: device.lastSeenAt
+              ? ago(device.lastSeenAt)
+              : t("settings.network.unknownLastSeen"),
             created: ago(device.createdAt),
           })}
         </div>
@@ -576,7 +578,9 @@ function TailscaleMobileSection({
                   </div>
                   <div className="truncate text-2xs text-muted-foreground">
                     {t("settings.network.tsDeviceMeta", {
-                      seen: ago(device.lastSeenAt),
+                      seen: device.lastSeenAt
+                        ? ago(device.lastSeenAt)
+                        : t("settings.network.unknownLastSeen"),
                       paired: ago(device.createdAt),
                     })}
                   </div>
