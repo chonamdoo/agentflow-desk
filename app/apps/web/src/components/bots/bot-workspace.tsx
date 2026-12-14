@@ -60,6 +60,7 @@ import { applySuggestionDraftText, getStarterCopy } from "@/lib/new-session-star
 import { isClientDisconnected, offlineActionErrorMessage } from "@/lib/offline-guard";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
+import { type BotDraftHandle, useBotDraftStore } from "@/stores/bot-drafts";
 import { type ComposerAttachment, newSessionDraftKey, useComposerStore } from "@/stores/composer";
 import {
   getComposerDraftAuthEpoch,
@@ -1124,6 +1125,7 @@ export function BotWorkspace({
     }
   }, [streamingMessageId]);
   const storeHostMode = useConnectionStore((s) => s.hostMode);
+  const isUnauthorized = useConnectionStore((s) => s.auth === "unauthorized");
   const bootHold = snapshotHostMode === "boot-hold" || storeHostMode === "boot-hold";
   const [liveComputerOpen, setLiveComputerOpen] = useState(false);
   const draftEpoch = useComposerDraftAuthEpoch();
@@ -1136,11 +1138,9 @@ export function BotWorkspace({
   );
   const [promptEpoch, setPromptEpoch] = useState(draftEpoch);
   const promptLocked = authLocked || promptEpoch !== draftEpoch;
-  const [runPromptByBotId, setRunPromptByBotId] = useState<Record<string, string>>({});
   const [pendingStarter, setPendingStarter] = useState<string | null>(null);
   const [starterUndo, setStarterUndo] = useState<{ before: string; after: string } | null>(null);
   const composingPrompt = useRef(false);
-  const [runPromptCaret, setRunPromptCaret] = useState(0);
   const [slashDismissedAt, setSlashDismissedAt] = useState<number | null>(null);
   const [slashActive, setSlashActive] = useState(0);
   const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
@@ -1226,13 +1226,40 @@ export function BotWorkspace({
     [orderedBots, effectiveBotId],
   );
   const activeBotId = activeBot?.botId ?? null;
-  const runPrompt = activeBotId && !promptLocked ? (runPromptByBotId[activeBotId] ?? "") : "";
+  const authEpoch = useBotDraftStore((state) => state.authEpoch);
+  const [claimedHandle, setClaimedHandle] = useState<BotDraftHandle | null>(null);
+  useLayoutEffect(() => {
+    void authEpoch;
+    if (!activeBotId || isUnauthorized) {
+      setClaimedHandle(null);
+      return;
+    }
+    const issued = useBotDraftStore.getState().issueHandle(activeBotId);
+    setClaimedHandle(issued);
+    return () => {
+      useBotDraftStore.getState().flushComposition(issued);
+    };
+  }, [activeBotId, authEpoch, isUnauthorized]);
+  const activeHandle: BotDraftHandle | null =
+    claimedHandle && claimedHandle.botId === activeBotId ? claimedHandle : null;
+  const activeBotDraftEntry = useBotDraftStore((state) => {
+    const key = state.resolveHandleKey(activeHandle);
+    return key ? state.entries[key] : undefined;
+  });
+  const runPrompt = !promptLocked ? (activeBotDraftEntry?.text ?? "") : "";
+  const runPromptCaret = activeBotDraftEntry?.caret ?? runPrompt.length;
   const setRunPrompt = useCallback(
-    (value: string) => {
-      if (!activeBotId || !canEditBotPrompt(draftEpoch)) return;
-      setRunPromptByBotId((prev) => ({ ...prev, [activeBotId]: value }));
+    (value: string, caret?: number) => {
+      if (!canEditBotPrompt(draftEpoch)) return;
+      useBotDraftStore.getState().writeDraft(activeHandle, value, caret);
     },
-    [activeBotId, draftEpoch],
+    [activeHandle, draftEpoch],
+  );
+  const setRunPromptCaret = useCallback(
+    (caret: number) => {
+      useBotDraftStore.getState().writeCaret(activeHandle, caret);
+    },
+    [activeHandle],
   );
 
   const effectiveRoomId = controlledRoomId ?? internalSelectedRoomId;
@@ -1265,14 +1292,19 @@ export function BotWorkspace({
 
   const selectedView: "bot" | "room" | "empty" = activeRoom ? "room" : activeBot ? "bot" : "empty";
   useLayoutEffect(() => {
+    void activeBotId;
+    void selectedView;
     if (promptEpoch !== draftEpoch) {
       setPromptEpoch(draftEpoch);
-      setRunPromptByBotId({});
+      useBotDraftStore.getState().purgeAll();
     }
     setStarterUndo(null);
   }, [activeBotId, selectedView, draftEpoch, promptEpoch]);
 
   useLayoutEffect(() => {
+    void activeBotId;
+    void selectedView;
+    void promptLocked;
     setPendingStarter(null);
     composingPrompt.current = false;
     setRoomReplyMenuOpen(false);
@@ -1292,14 +1324,32 @@ export function BotWorkspace({
     runBusy ||
     Boolean(controlledBotId && controlledBotId !== activeBotId);
 
-  useEffect(() => {
-    void focusBotTrigger;
-    if (selectedView !== "bot" || !activeBotId || runPromptInputDisabled) return;
-    const el = runPromptRef.current;
-    if (el && document.activeElement !== el) {
-      el.focus();
+  const prevFocusBotTriggerRef = useRef(focusBotTrigger);
+  const blurRafRef = useRef<number | null>(null);
+
+  useLayoutEffect(() => {
+    if (!activeHandle) return;
+    if (selectedView !== "bot" || runPromptInputDisabled) {
+      useBotDraftStore.getState().flushComposition(activeHandle);
     }
-  }, [selectedView, activeBotId, focusBotTrigger, runPromptInputDisabled]);
+  }, [selectedView, activeHandle, runPromptInputDisabled]);
+
+  useEffect(() => {
+    const triggerChanged = focusBotTrigger !== prevFocusBotTriggerRef.current;
+    prevFocusBotTriggerRef.current = focusBotTrigger;
+    if (selectedView !== "bot" || !activeHandle || runPromptInputDisabled) return;
+    const saved = useBotDraftStore.getState().readDraft(activeHandle);
+    const shouldFocus = triggerChanged || saved?.wasFocused !== false;
+    const el = runPromptRef.current;
+    if (shouldFocus && el && document.activeElement !== el) {
+      el.focus();
+      useBotDraftStore.getState().writeFocus(activeHandle, true);
+      if (saved) {
+        const pos = Math.min(Math.max(0, saved.caret), el.value.length);
+        el.setSelectionRange(pos, pos);
+      }
+    }
+  }, [selectedView, activeHandle, focusBotTrigger, runPromptInputDisabled]);
 
   const subscribeFramesRef = useRef(onSubscribeComputerFrames);
   subscribeFramesRef.current = onSubscribeComputerFrames;
@@ -2022,17 +2072,15 @@ export function BotWorkspace({
           }));
           toast.error(missingBotText);
         } else {
-          const existingDraft = (runPromptByBotId[targetBotId] ?? "").trim();
-          const shouldPrefill = prefillPrompt.length > 0 && existingDraft.length === 0;
-          if (shouldPrefill) {
-            setRunPromptByBotId((prev) => ({ ...prev, [targetBotId]: prefillPrompt }));
-          }
+          const prefill = useBotDraftStore
+            .getState()
+            .prefillIfEmpty(activeHandle, targetBotId, prefillPrompt);
           selectBot(targetBotId);
-          if (shouldPrefill) {
+          if (prefill.applied) {
             schedulePromptSelection(prefillPrompt, prefillPrompt.length);
           }
           toast.success(
-            existingDraft.length > 0
+            prefill.existingNonEmpty
               ? "1:1 대화로 이동했습니다. 기존 작성 중인 초안은 유지했습니다."
               : (result.message ?? "1:1 대화로 이어갑니다."),
           );
@@ -2422,6 +2470,10 @@ export function BotWorkspace({
       if (selectionRafRef.current !== null) {
         cancelAnimationFrame(selectionRafRef.current);
       }
+      if (blurRafRef.current !== null) {
+        cancelAnimationFrame(blurRafRef.current);
+        blurRafRef.current = null;
+      }
     };
   }, []);
 
@@ -2441,8 +2493,7 @@ export function BotWorkspace({
   const handlePickSlashSuggestion = (suggestion: Suggestion) => {
     if (!slashTrigger) return;
     const next = applyTrigger(runPrompt, runPromptCaret, slashTrigger, suggestion.insert);
-    setRunPrompt(next.text);
-    setRunPromptCaret(next.caret);
+    setRunPrompt(next.text, next.caret);
     setSlashDismissedAt(null);
     schedulePromptSelection(next.text, next.caret);
   };
@@ -2450,8 +2501,7 @@ export function BotWorkspace({
   const handlePickMentionCandidate = (candidate: BotMentionCandidate) => {
     if (!mentionTrigger) return;
     const next = applyAtMention(runPrompt, mentionTrigger, candidate.displayName);
-    setRunPrompt(next.text);
-    setRunPromptCaret(next.caret);
+    setRunPrompt(next.text, next.caret);
     setMentionDismissedAt(null);
     setMentionActive(0);
     schedulePromptSelection(next.text, next.caret);
@@ -2471,19 +2521,17 @@ export function BotWorkspace({
       nextText = `/${runPrompt.trimStart()}`;
       nextCaret = 1;
     }
-    setRunPrompt(nextText);
-    setRunPromptCaret(nextCaret);
+    setRunPrompt(nextText, nextCaret);
     setSlashDismissedAt(null);
     setSlashActive(0);
     schedulePromptSelection(nextText, nextCaret);
   };
 
   const clearRunPromptInput = useCallback(() => {
-    setRunPrompt("");
-    setRunPromptCaret(0);
+    useBotDraftStore.getState().clearDraftWithHandle(activeHandle);
     setSlashDismissedAt(null);
     setMentionDismissedAt(null);
-  }, [setRunPrompt]);
+  }, [activeHandle]);
 
   const scrollBotChatToBottom = useCallback(() => {
     const listEl = botRunsListRef.current;
@@ -2595,8 +2643,10 @@ export function BotWorkspace({
     scrollBotChatToBottom();
     requestAnimationFrame(scrollBotChatToBottom);
     const submittedBotId = activeBot.botId;
-    const submittedDraft = runPrompt;
-    clearRunPromptInput();
+    const submitToken = useBotDraftStore.getState().beginSubmit(activeHandle);
+    setPendingStarter(null);
+    setStarterUndo(null);
+    setSlashDismissedAt(null);
     const restoreSubmittedDraft = () => {
       if (
         draftEpoch !== getComposerDraftAuthEpoch() ||
@@ -2604,9 +2654,7 @@ export function BotWorkspace({
       ) {
         return;
       }
-      setRunPromptByBotId((prev) =>
-        prev[submittedBotId] ? prev : { ...prev, [submittedBotId]: submittedDraft },
-      );
+      useBotDraftStore.getState().restoreFailedSubmit(submitToken);
     };
     const result = onRunBot(submittedBotId, trimmed);
     if (result && typeof (result as PromiseLike<unknown>).then === "function") {
@@ -2625,6 +2673,7 @@ export function BotWorkspace({
     }
   }, [
     activeBot,
+    activeHandle,
     clearRunPromptInput,
     directSendDisabled,
     draftEpoch,
@@ -2709,8 +2758,7 @@ export function BotWorkspace({
     if (runPromptInputDisabled || composingPrompt.current || !canEditBotPrompt(draftEpoch)) return;
     const after = applySuggestionDraftText(runPrompt, starter, mode);
     setStarterUndo(runPrompt ? { before: runPrompt, after } : null);
-    setRunPrompt(after);
-    setRunPromptCaret(after.length);
+    setRunPrompt(after, after.length);
     setSlashDismissedAt(null);
     schedulePromptSelection(after, after.length);
   };
@@ -3803,6 +3851,7 @@ export function BotWorkspace({
                     {suggestionStatus(slashMenuOpen, false, slashSuggestions.length, slashTrigger)}
                   </span>
                   <textarea
+                    key={`${activeBot.botId}:${authEpoch}`}
                     ref={runPromptRef}
                     aria-label="봇 실행 프롬프트"
                     data-testid="bot-run-prompt-input"
@@ -3817,12 +3866,6 @@ export function BotWorkspace({
                     }
                     rows={4}
                     value={runPrompt}
-                    onCompositionStart={() => {
-                      composingPrompt.current = true;
-                    }}
-                    onCompositionEnd={() => {
-                      composingPrompt.current = false;
-                    }}
                     onChange={(event) => {
                       setStarterUndo(null);
                       if (selectionRafRef.current !== null) {
@@ -3830,12 +3873,74 @@ export function BotWorkspace({
                         selectionRafRef.current = null;
                       }
                       const nextValue = event.target.value;
-                      setRunPrompt(nextValue);
-                      setRunPromptCaret(event.target.selectionStart ?? nextValue.length);
+                      useBotDraftStore
+                        .getState()
+                        .writeDraft(
+                          activeHandle,
+                          nextValue,
+                          event.target.selectionStart ?? nextValue.length,
+                        );
                       setMentionDismissedAt(null);
                       if (!nextValue.startsWith("/") || (nextValue === "/" && runPrompt !== "/")) {
                         setSlashDismissedAt(null);
                       }
+                    }}
+                    onFocus={() => {
+                      if (blurRafRef.current !== null) {
+                        cancelAnimationFrame(blurRafRef.current);
+                        blurRafRef.current = null;
+                      }
+                      useBotDraftStore.getState().writeFocus(activeHandle, true);
+                    }}
+                    onBlur={(event) => {
+                      if (blurRafRef.current !== null) {
+                        cancelAnimationFrame(blurRafRef.current);
+                        blurRafRef.current = null;
+                      }
+                      const blurredHandle = activeHandle;
+                      const el = event.currentTarget;
+                      if (event.relatedTarget !== null) {
+                        useBotDraftStore.getState().writeFocus(blurredHandle, false);
+                        return;
+                      }
+                      blurRafRef.current = requestAnimationFrame(() => {
+                        blurRafRef.current = null;
+                        if (el.isConnected && document.activeElement !== el) {
+                          useBotDraftStore.getState().writeFocus(blurredHandle, false);
+                        }
+                      });
+                    }}
+                    onCompositionStart={(event) => {
+                      composingPrompt.current = true;
+                      const target = event.currentTarget;
+                      useBotDraftStore
+                        .getState()
+                        .beginComposition(
+                          activeHandle,
+                          target.value,
+                          target.selectionStart ?? target.value.length,
+                        );
+                    }}
+                    onCompositionUpdate={(event) => {
+                      const target = event.currentTarget;
+                      useBotDraftStore
+                        .getState()
+                        .updateComposition(
+                          activeHandle,
+                          target.value,
+                          target.selectionStart ?? target.value.length,
+                        );
+                    }}
+                    onCompositionEnd={(event) => {
+                      composingPrompt.current = false;
+                      const target = event.currentTarget;
+                      useBotDraftStore
+                        .getState()
+                        .endComposition(
+                          activeHandle,
+                          target.value,
+                          target.selectionStart ?? target.value.length,
+                        );
                     }}
                     onSelect={(event) =>
                       setRunPromptCaret(event.currentTarget.selectionStart ?? runPrompt.length)
@@ -3997,8 +4102,7 @@ export function BotWorkspace({
                           type="button"
                           disabled={runPromptInputDisabled}
                           onClick={() => {
-                            setRunPrompt(insertPrefix);
-                            setRunPromptCaret(insertPrefix.length);
+                            setRunPrompt(insertPrefix, insertPrefix.length);
                             setSlashDismissedAt(null);
                             schedulePromptSelection(insertPrefix, insertPrefix.length);
                           }}

@@ -209,7 +209,8 @@ for arg in "$@"; do
     CAPTURE_NEXT=1
   fi
 done
-printf '%s' "$PROMPT" > "$CALLS_DIR/call-$SEQ.prompt"
+printf '%s' "$PROMPT" > "$CALLS_DIR/call-$SEQ.prompt.tmp"
+/bin/mv -f "$CALLS_DIR/call-$SEQ.prompt.tmp" "$CALLS_DIR/call-$SEQ.prompt"
 MODE="normal"
 if [ -f "$MODE_FILE" ]; then
   MODE=$(cat "$MODE_FILE")
@@ -284,7 +285,7 @@ async fn wait_for_session_idle(port: u16, session_id: &str, allow_error: bool) -
 fn extract_open_work_items_block(prompt: &str) -> &str {
     let start = prompt
         .find("[Open Work Items]")
-        .expect("prompt must contain [Open Work Items]");
+        .unwrap_or_else(|| panic!("prompt must contain [Open Work Items]: {prompt:?}"));
     let tail = &prompt[start..];
     match tail.find("\n\n") {
         Some(end) => &tail[..end],
@@ -2788,4 +2789,528 @@ for raw in sys.stdin:
         drop(srv);
         let _ = fs::remove_dir_all(&root);
     }
+}
+
+#[tokio::test]
+async fn c52_compaction_restart_device_switch_and_queue_cancel_preserves_checklist_e2e() {
+    let root = unique_temp_dir("c52-queue-cancel");
+    let cwd = root.join("workspace");
+    let calls_dir = root.join("calls");
+    fs::create_dir_all(&cwd).expect("workspace dir");
+    fs::create_dir_all(&calls_dir).expect("calls dir");
+    let hold_flag = root.join("hold-turn-2");
+    let started_flag = root.join("turn-2-started");
+    let release_flag = root.join("release-turn-2");
+    fs::write(&hold_flag, "1").expect("enable hold");
+
+    let script_path = root.join("bin/claude");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+CALLS_DIR="{calls_dir}"
+COUNT_FILE="$CALLS_DIR/count"
+SEQ=1
+if [ -f "$COUNT_FILE" ]; then
+  SEQ=$(( $(cat "$COUNT_FILE") + 1 ))
+fi
+echo "$SEQ" > "$COUNT_FILE"
+PROMPT=""
+CAPTURE_NEXT=0
+for arg in "$@"; do
+  if [ "$CAPTURE_NEXT" -eq 1 ]; then
+    PROMPT="$arg"
+    CAPTURE_NEXT=0
+  elif [ "$arg" = "-p" ] || [ "$arg" = "--print" ]; then
+    CAPTURE_NEXT=1
+  fi
+done
+printf '%s' "$PROMPT" > "$CALLS_DIR/call-$SEQ.prompt.tmp"
+/bin/mv -f "$CALLS_DIR/call-$SEQ.prompt.tmp" "$CALLS_DIR/call-$SEQ.prompt"
+if [ "$SEQ" -eq 2 ] && [ -f "{hold_flag}" ]; then
+  printf 'started\n' > "{started_flag}"
+  i=0
+  while [ ! -f "{release_flag}" ] && [ "$i" -lt 200 ]; do
+    /bin/sleep 0.05
+    i=$((i + 1))
+  done
+fi
+RESULT_TEXT="ok-q-$SEQ"
+if [ "$SEQ" -eq 1 ]; then
+  RESULT_TEXT="VALID_BASELINE_ASSISTANT_REPLY"
+fi
+printf '{{"type":"assistant","message":{{"id":"msg-q-%s","model":"claude-sonnet-4-5","usage":{{"input_tokens":40000,"output_tokens":200,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}}}\n' "$SEQ"
+printf '{{"type":"result","subtype":"success","result":"%s","usage":{{"input_tokens":40000,"output_tokens":200}}}}\n' "$RESULT_TEXT"
+"#,
+        calls_dir = calls_dir.display(),
+        hold_flag = hold_flag.display(),
+        started_flag = started_flag.display(),
+        release_flag = release_flag.display(),
+    );
+    write_executable(&script_path, &script);
+
+    let srv1 = spawn_server_subprocess(&root, &script_path, false).await;
+    let (st_sess, created) = http_req(
+        srv1.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "role": "worker",
+            "cwd": cwd.to_str().unwrap(),
+            "title": "C52 queue cancel recovery"
+        })),
+    )
+    .await
+    .expect("create session");
+    assert_eq!(st_sess, StatusCode::CREATED, "resp={created}");
+    let sid = created["sessionId"].as_str().unwrap().to_string();
+
+    let (st_done_create, _) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "id": "wi-q-done",
+            "originTurnSeq": 1,
+            "title": "Completed foundation task",
+            "assignee": "device-a",
+            "expectedRevision": 0
+        })),
+    )
+    .await
+    .expect("create done item");
+    assert_eq!(st_done_create, StatusCode::CREATED);
+
+    let (st_done_close, done_close) = http_req(
+        srv1.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-q-done"),
+        Some(json!({
+            "status": "verified_done",
+            "evidenceRef": "cargo test work_items PASS",
+            "expectedRevision": 1
+        })),
+    )
+    .await
+    .expect("close done item");
+    assert_eq!(st_done_close, StatusCode::OK, "resp={done_close}");
+
+    let (st_open_create, open_create) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "id": "wi-q-open",
+            "originTurnSeq": 2,
+            "title": "Survive compaction and queue cancel",
+            "assignee": "device-b",
+            "dependsOn": ["wi-q-done"],
+            "verbatimConstraint": "Must survive queue cancel and restart",
+            "expectedRevision": 0
+        })),
+    )
+    .await
+    .expect("create open item");
+    assert_eq!(st_open_create, StatusCode::CREATED, "resp={open_create}");
+
+    let (st_t0, t0_resp) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "VALID_BASELINE_GOAL_SENTINEL" })),
+    )
+    .await
+    .expect("send valid baseline turn");
+    assert_eq!(st_t0, StatusCode::OK, "resp={t0_resp}");
+    let baseline_turn_id = t0_resp["turnId"]
+        .as_str()
+        .expect("baseline turnId")
+        .to_string();
+    let _ = wait_for_prompt_file(&calls_dir, 1).await;
+    wait_for_session_idle(srv1.port, &sid, false).await;
+
+    let (st_t1, _) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "HELD_INTERRUPTED_TURN_SENTINEL" })),
+    )
+    .await
+    .expect("start held turn 2");
+    assert_eq!(st_t1, StatusCode::OK);
+    let _ = wait_for_file(&started_flag).await;
+
+    let (st_q_add, q_add) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/queue"),
+        Some(json!({ "input": { "text": "CANCELLED_QUEUE_DRAFT_SENTINEL" } })),
+    )
+    .await
+    .expect("enqueue draft message");
+    assert_eq!(st_q_add, StatusCode::CREATED, "q_add={q_add}");
+    let q_msg_id = q_add["message"]["id"]
+        .as_str()
+        .expect("queued draft id")
+        .to_string();
+
+    let (st_q_del, q_del) = http_req(
+        srv1.port,
+        Method::DELETE,
+        &format!("/api/sessions/{sid}/queue/{q_msg_id}"),
+        None,
+    )
+    .await
+    .expect("cancel queued draft message");
+    assert_eq!(st_q_del, StatusCode::OK, "q_del={q_del}");
+    assert_eq!(q_del["messages"].as_array().map(Vec::len), Some(0));
+
+    let (st_q_del_again, q_del_again) = http_req(
+        srv1.port,
+        Method::DELETE,
+        &format!("/api/sessions/{sid}/queue/{q_msg_id}"),
+        None,
+    )
+    .await
+    .expect("repeat cancel queued draft message");
+    assert_eq!(st_q_del_again, StatusCode::NOT_FOUND, "resp={q_del_again}");
+    assert_eq!(
+        q_del_again["error"]["code"].as_str(),
+        Some("queue_item_not_found")
+    );
+
+    let (st_queued_turn, queued_turn) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "CANCELLED_QUEUED_TURN_SENTINEL" })),
+    )
+    .await
+    .expect("queue follow-up turn while running");
+    assert_eq!(st_queued_turn, StatusCode::OK, "resp={queued_turn}");
+    assert_eq!(queued_turn["status"], json!("queued"), "resp={queued_turn}");
+    let queued_turn_id = queued_turn["turnId"]
+        .as_str()
+        .expect("queued turnId")
+        .to_string();
+    let queued_item_id = queued_turn["itemId"]
+        .as_str()
+        .expect("queued itemId")
+        .to_string();
+    assert!(!queued_turn_id.is_empty());
+    assert!(!queued_item_id.is_empty());
+
+    let (st_int, int_resp) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/interrupt"),
+        Some(json!({})),
+    )
+    .await
+    .expect("interrupt running and queued turns");
+    assert_eq!(st_int, StatusCode::OK, "resp={int_resp}");
+    fs::write(&release_flag, "1").expect("release gate");
+    wait_for_session_idle(srv1.port, &sid, true).await;
+
+    assert_eq!(
+        fs::read_to_string(calls_dir.join("count"))
+            .unwrap_or_default()
+            .trim(),
+        "2",
+        "cancelled queue items must never execute"
+    );
+    assert!(!calls_dir.join("call-3.prompt").exists());
+
+    let forbidden_cancelled = [
+        "CANCELLED_QUEUE_DRAFT_SENTINEL",
+        "CANCELLED_QUEUED_TURN_SENTINEL",
+        "HELD_INTERRUPTED_TURN_SENTINEL",
+    ];
+
+    let (st_pre_compact, _) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Pre-compaction follow-up after queue cancel" })),
+    )
+    .await
+    .expect("send pre-compaction turn");
+    assert_eq!(st_pre_compact, StatusCode::OK);
+    let p3 = wait_for_prompt_file(&calls_dir, 3).await;
+    wait_for_session_idle(srv1.port, &sid, false).await;
+    assert!(
+        p3.contains("[Previous Conversation Handoff]"),
+        "pre-compaction turn must include handoff: {p3}"
+    );
+    assert!(
+        p3.contains("VALID_BASELINE_GOAL_SENTINEL")
+            && p3.contains("VALID_BASELINE_ASSISTANT_REPLY"),
+        "pre-compaction handoff must preserve completed conversation: {p3}"
+    );
+    let p3_block = extract_open_work_items_block(&p3);
+    assert!(
+        p3_block.contains("wi-q-open"),
+        "missing wi-q-open: {p3_block}"
+    );
+    assert!(
+        !p3_block.contains("Completed foundation task"),
+        "completed item must not resurrect before compaction: {p3_block}"
+    );
+    for forbidden in forbidden_cancelled {
+        assert!(
+            !p3.contains(forbidden),
+            "pre-compaction prompt leaked {forbidden}: {p3}"
+        );
+    }
+
+    let (st_compact_1, _) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/compact"),
+        Some(json!({})),
+    )
+    .await
+    .expect("compact session before restart");
+    assert_eq!(st_compact_1, StatusCode::OK);
+
+    let (st_post_compact, _) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Post-compaction check before restart" })),
+    )
+    .await
+    .expect("send post-compaction turn");
+    assert_eq!(st_post_compact, StatusCode::OK);
+    let p4 = wait_for_prompt_file(&calls_dir, 4).await;
+    wait_for_session_idle(srv1.port, &sid, false).await;
+    let (p4_summary, p4_handoff) = p4
+        .split_once("[Previous Conversation Handoff]")
+        .expect("post-compaction prompt must include both summary and handoff");
+    assert!(
+        p4_summary.contains("[Conversation Summary]"),
+        "missing [Conversation Summary]: {p4_summary}"
+    );
+    assert!(
+        p4_summary.contains("VALID_BASELINE_GOAL_SENTINEL"),
+        "post-compaction summary must preserve valid baseline: {p4_summary}"
+    );
+    assert!(
+        p4_handoff.contains("VALID_BASELINE_GOAL_SENTINEL")
+            && p4_handoff.contains("VALID_BASELINE_ASSISTANT_REPLY"),
+        "post-compaction handoff must preserve valid baseline: {p4_handoff}"
+    );
+    let p4_block = extract_open_work_items_block(&p4);
+    assert!(
+        p4_block.contains("wi-q-open"),
+        "missing wi-q-open: {p4_block}"
+    );
+    assert!(
+        !p4_block.contains("Completed foundation task"),
+        "completed item must not resurrect after compaction: {p4_block}"
+    );
+    for forbidden in forbidden_cancelled {
+        assert!(
+            !p4_summary.contains(forbidden),
+            "post-compaction [Conversation Summary] leaked {forbidden}: {p4_summary}"
+        );
+        assert!(
+            !p4_handoff.contains(forbidden),
+            "post-compaction [Previous Conversation Handoff] leaked {forbidden}: {p4_handoff}"
+        );
+    }
+
+    drop(srv1);
+    let srv2 = spawn_server_subprocess(&root, &script_path, false).await;
+
+    let (st_snap, snap) = http_req(
+        srv2.port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/snapshot"),
+        None,
+    )
+    .await
+    .expect("device B snapshot after restart");
+    assert_eq!(st_snap, StatusCode::OK, "snap={snap}");
+    let snap_turns = snap["turns"].as_array().expect("turns after restart");
+    let baseline_turn = snap_turns
+        .iter()
+        .find(|t| t["id"] == baseline_turn_id)
+        .expect("baseline completed turn preserved after restart");
+    assert_eq!(baseline_turn["status"], json!("completed"));
+    let cancelled_turn = snap_turns
+        .iter()
+        .find(|t| t["id"] == queued_turn_id)
+        .expect("queued turn record preserved after restart");
+    assert_eq!(
+        cancelled_turn["status"],
+        json!("interrupted"),
+        "cancelled queued turn must settle as interrupted after restart: {cancelled_turn}"
+    );
+    let snap_items = snap["items"].as_array().expect("items after restart");
+    assert!(
+        snap_items
+            .iter()
+            .any(|entry| entry["item"]["input"]["text"] == json!("VALID_BASELINE_GOAL_SENTINEL")),
+        "original user transcript must remain intact after restart: {snap}"
+    );
+    assert!(
+        snap_items
+            .iter()
+            .any(|entry| entry["item"]["text"] == json!("VALID_BASELINE_ASSISTANT_REPLY")),
+        "original assistant transcript must remain intact after restart: {snap}"
+    );
+    assert!(
+        snap_items
+            .iter()
+            .any(|entry| entry["item"]["id"] == queued_item_id),
+        "expected queued itemId {queued_item_id} in snapshot: {snap}"
+    );
+
+    for (method, path) in [
+        (
+            Method::DELETE,
+            format!("/api/sessions/{sid}/queue/{q_msg_id}"),
+        ),
+        (
+            Method::POST,
+            format!("/api/sessions/{sid}/queue/{q_msg_id}/send-now"),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/sessions/{sid}/queue/{queued_turn_id}"),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/sessions/{sid}/queue/{queued_item_id}"),
+        ),
+    ] {
+        let (st_post_restart_rej, rej_body) = http_req(srv2.port, method, &path, None)
+            .await
+            .expect("post-restart cancel rejection");
+        assert_eq!(
+            st_post_restart_rej,
+            StatusCode::NOT_FOUND,
+            "path={path} body={rej_body}"
+        );
+        assert_eq!(
+            rej_body["error"]["code"].as_str(),
+            Some("queue_item_not_found"),
+            "path={path} body={rej_body}"
+        );
+    }
+
+    let (st_stale_after_restart, stale_after_restart) = http_req(
+        srv2.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-q-done"),
+        Some(json!({
+            "status": "open",
+            "expectedRevision": 1
+        })),
+    )
+    .await
+    .expect("stale revision rejection after restart");
+    assert_eq!(
+        st_stale_after_restart,
+        StatusCode::CONFLICT,
+        "resp={stale_after_restart}"
+    );
+    assert_eq!(
+        stale_after_restart["error"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
+
+    let items = snap["workItems"].as_array().expect("workItems");
+    assert_eq!(items.len(), 2, "items={items:?}");
+    let open_item = items.iter().find(|i| i["id"] == "wi-q-open").expect("open");
+    assert_eq!(open_item["status"], json!("open"));
+    assert_eq!(open_item["revision"], json!(1));
+    assert_eq!(open_item["assignee"], json!("device-b"));
+    assert_eq!(open_item["dependsOn"], json!(["wi-q-done"]));
+    assert_eq!(
+        open_item["verbatimConstraint"],
+        json!("Must survive queue cancel and restart")
+    );
+    let done_item = items.iter().find(|i| i["id"] == "wi-q-done").expect("done");
+    assert_eq!(done_item["status"], json!("verified_done"));
+    assert_eq!(
+        done_item["evidenceRef"],
+        json!("cargo test work_items PASS")
+    );
+
+    let (st_q_list, q_list) = http_req(
+        srv2.port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/queue"),
+        None,
+    )
+    .await
+    .expect("check queue after restart");
+    assert_eq!(st_q_list, StatusCode::OK, "q_list={q_list}");
+    assert_eq!(q_list["messages"].as_array().map(Vec::len), Some(0));
+
+    let (st_compact_2, _) = http_req(
+        srv2.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/compact"),
+        Some(json!({})),
+    )
+    .await
+    .expect("compact session after restart");
+    assert_eq!(st_compact_2, StatusCode::OK);
+
+    let (st_t2, _) = http_req(
+        srv2.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Continue on device B after queue cancel and restart" })),
+    )
+    .await
+    .expect("send post-restart turn");
+    assert_eq!(st_t2, StatusCode::OK);
+    let p5 = wait_for_prompt_file(&calls_dir, 5).await;
+    wait_for_session_idle(srv2.port, &sid, false).await;
+    let (p5_summary, p5_handoff) = p5
+        .split_once("[Previous Conversation Handoff]")
+        .expect("post-restart prompt must include both summary and handoff");
+    assert!(
+        p5_summary.contains("[Conversation Summary]"),
+        "missing post-restart [Conversation Summary]: {p5_summary}"
+    );
+    assert!(
+        p5_summary.contains("VALID_BASELINE_GOAL_SENTINEL"),
+        "post-restart summary must preserve valid baseline: {p5_summary}"
+    );
+    assert!(
+        p5_handoff.contains("VALID_BASELINE_GOAL_SENTINEL")
+            && p5_handoff.contains("VALID_BASELINE_ASSISTANT_REPLY"),
+        "post-restart handoff must preserve valid baseline: {p5_handoff}"
+    );
+    let p5_block = extract_open_work_items_block(&p5);
+    assert!(
+        p5_block.contains("wi-q-open"),
+        "missing wi-q-open: {p5_block}"
+    );
+    assert!(
+        p5_block.contains("Must survive queue cancel and restart"),
+        "missing verbatimConstraint: {p5_block}"
+    );
+    assert!(
+        !p5_block.contains("Completed foundation task"),
+        "completed item must not resurrect in {p5_block}"
+    );
+    for forbidden in forbidden_cancelled {
+        assert!(
+            !p5_summary.contains(forbidden),
+            "post-restart [Conversation Summary] leaked {forbidden}: {p5_summary}"
+        );
+        assert!(
+            !p5_handoff.contains(forbidden),
+            "post-restart [Previous Conversation Handoff] leaked {forbidden}: {p5_handoff}"
+        );
+    }
+
+    drop(srv2);
+    let _ = fs::remove_dir_all(&root);
 }
