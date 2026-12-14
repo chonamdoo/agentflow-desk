@@ -176,22 +176,39 @@ export function AfCardList({
   const runMap = new Map(runs.map((run) => [run.run, run]));
   const prMap = new Map((project?.prs ?? []).map((pr) => [pr.run, pr]));
   const capacity = project?.capacity ?? null;
-  const queuedCount = cards.filter((card) => card.card_state === "QUEUED").length;
-  const activeCards = cards.filter((card) => {
-    const authState = resolveAuthoritativeCardState(
+  const empty = cards.length === 0 && runs.length === 0;
+  const hasActiveFilter = Boolean(searchQuery.trim() || stateFilter);
+  const activeCards: AfCard[] = [];
+  const filteredCards: AfCard[] = [];
+  const states = new Set<string>();
+  if (stateFilter) states.add(stateFilter);
+  let queuedCount = 0;
+  for (const card of cards) {
+    const { displayState } = resolveAuthoritativeCardState(
       card,
       card.run ? runMap.get(card.run) : undefined,
     );
-    return ["WORKING", "QUEUED", "NEEDS_YOU", "IDLE", "PAUSED"].includes(
-      authState.displayState.toUpperCase(),
-    );
-  });
-  const empty = cards.length === 0 && runs.length === 0;
-  const stateOptions = collectTaskStateOptions(cards);
-  const hasActiveFilter = Boolean(searchQuery.trim() || stateFilter);
-  const filteredCards = cards.filter((card) =>
-    matchesAfCardFilter(card, card.run ? prMap.get(card.run) : undefined, searchQuery, stateFilter),
-  );
+    const state = displayState.toUpperCase();
+    states.add(state);
+    if (state === "QUEUED") queuedCount++;
+    const displayCard =
+      displayState === card.card_state ? card : { ...card, card_state: displayState };
+    if (["WORKING", "QUEUED", "NEEDS_YOU", "IDLE", "PAUSED"].includes(state)) {
+      activeCards.push(displayCard);
+    }
+    if (
+      !hasActiveFilter ||
+      matchesAfCardFilter(
+        displayCard,
+        card.run ? prMap.get(card.run) : undefined,
+        searchQuery,
+        stateFilter,
+      )
+    ) {
+      filteredCards.push(card);
+    }
+  }
+  const stateOptions = collectTaskStateOptions(states);
 
   const searchInputRefCallback = useCallback((node: HTMLInputElement | null) => {
     searchInputRef.current = node;

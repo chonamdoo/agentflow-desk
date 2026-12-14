@@ -498,6 +498,21 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     await expect(createdCard).toBeVisible();
     await expect(createdCard.getByTestId("af-card-state")).toHaveText("WORKING");
     await expect(createdCard.getByTestId(`af-card-select-run-${codexReceipt.run}`)).toBeVisible();
+    const originalViewport = page.viewportSize();
+    await page.setViewportSize({ width: 390, height: 844 });
+    for (const control of [
+      createdCard.getByTestId(`af-card-title-${codexReceipt.origin}`),
+      createdCard.getByTestId(`af-card-select-run-${codexReceipt.run}`),
+    ]) {
+      await control.click({ trial: true });
+      const size = await control.evaluate((el) => ({
+        width: el.clientWidth,
+        overflow: el.scrollWidth - el.clientWidth,
+      }));
+      expect(size.width).toBeGreaterThanOrEqual(44);
+      expect(size.overflow).toBe(0);
+    }
+    if (originalViewport) await page.setViewportSize(originalViewport);
 
     await Promise.all([
       page.waitForResponse((res) => res.url().endsWith("/api/af/hold") && res.status() === 200),
@@ -735,6 +750,12 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     await expect(prOpenCard.getByTestId("af-card-run-done-missing")).toContainText("PR_OPEN");
     await expect(prOpenCard.getByTestId("af-card-pr-link")).toHaveCount(0);
     await expect(prOpenCard.getByTestId("af-action-merge")).toHaveCount(0);
+
+    const stateFilter = page.getByTestId("af-task-state-filter");
+    await stateFilter.selectOption("WORKING");
+    await expect(page.getByTestId("af-card-state")).toHaveText(["WORKING", "WORKING", "WORKING"]);
+    await expect(truthCard.getByTestId("af-card-run-done-missing")).toBeVisible();
+    await stateFilter.selectOption("");
 
     await truthCard.getByTestId("af-card-select-run-run-c23-truth").click();
     const runPanel = page.getByTestId("af-run-panel");

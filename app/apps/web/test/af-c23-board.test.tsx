@@ -1595,6 +1595,20 @@ describe("C23 run.done authority vs worker self-report and failure/offline side 
     expect(within(realDoneCard).queryByTestId("af-card-run-done-missing")).toBeNull();
     expect(within(realDoneCard).getByTestId("af-action-publish")).toBeTruthy();
 
+    const filter = screen.getByTestId("af-task-state-filter");
+    expect(within(filter).queryByRole("option", { name: /MERGED/ })).toBeNull();
+    fireEvent.change(filter, { target: { value: "READY_TO_MERGE" } });
+    expect(screen.getAllByTestId("af-card-state").map((el) => el.textContent)).toEqual([
+      "READY_TO_MERGE",
+    ]);
+    expect(screen.getByTestId("af-card-card:real-done")).toBeTruthy();
+    fireEvent.change(filter, { target: { value: "" } });
+    const search = screen.getByTestId("af-task-search-input");
+    fireEvent.change(search, { target: { value: "진행 중" } });
+    expect(screen.getAllByTestId("af-card-run-done-missing")).toHaveLength(3);
+    expect(screen.queryByTestId("af-card-card:real-done")).toBeNull();
+    fireEvent.change(search, { target: { value: "" } });
+
     const target = resolvePinnedAbortTarget(project, {
       key: "card:fake-merged",
       run: "run-fake-merged",

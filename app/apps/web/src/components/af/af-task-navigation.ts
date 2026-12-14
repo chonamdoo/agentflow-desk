@@ -139,17 +139,15 @@ export function formatTaskStateLabel(state: string): string {
   return label ? `${label} (${upper})` : state;
 }
 
-export function collectTaskStateOptions(cards: readonly AfCard[]): string[] {
-  const present = new Set(cards.map((card) => card.card_state.toUpperCase()));
+export function collectTaskStateOptions(present: ReadonlySet<string>): string[] {
   const options: string[] = [];
   for (const state of AF_TASK_STATE_ORDER) {
     if (present.has(state) || state === "WORKING" || state === "NEEDS_YOU" || state === "BLOCKED") {
       options.push(state);
-      present.delete(state);
     }
   }
   for (const extra of present) {
-    options.push(extra);
+    if (!AF_TASK_STATE_ORDER.some((state) => state === extra)) options.push(extra);
   }
   return options;
 }
