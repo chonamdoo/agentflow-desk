@@ -146,6 +146,13 @@ function invalidateWorkbench(queryClient: QueryClient, env: EventEnvelope): void
       env.type === "message.queued" ? env.payload.message.sessionId : env.payload.sessionId;
     void queryClient.invalidateQueries({ queryKey: ["session-detail", id] });
   }
+  if (env.type === "session.work_items.updated") {
+    const id = env.payload.sessionId || env.sessionId;
+    if (id) {
+      void queryClient.invalidateQueries({ queryKey: sessionWorkItemsKey(id) });
+      void queryClient.invalidateQueries({ queryKey: sessionWorkItemsHistoryKey(id) });
+    }
+  }
 }
 
 /**
@@ -264,25 +271,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   const stopHeartbeat = client.kind === "http" ? startHostHeartbeat(client, queryClient) : () => {};
 
   const apply = (raw: RawEventEnvelope) => {
-    if (raw.type === "session.work_items.updated") {
-      if (typeof raw.seq === "number" && raw.seq > conn().seq) {
-        conn().setSeq(raw.seq);
-      }
-      const payloadSessionId =
-        typeof raw.payload === "object" &&
-        raw.payload !== null &&
-        "sessionId" in raw.payload &&
-        typeof (raw.payload as { sessionId?: unknown }).sessionId === "string"
-          ? (raw.payload as { sessionId: string }).sessionId
-          : raw.sessionId;
-      if (payloadSessionId) {
-        void queryClient.invalidateQueries({ queryKey: sessionWorkItemsKey(payloadSessionId) });
-        void queryClient.invalidateQueries({
-          queryKey: sessionWorkItemsHistoryKey(payloadSessionId),
-        });
-      }
-      return;
-    }
     const roomCardUpdate = applyRoomCardRealtimeEvent(queryClient, raw);
     if (roomCardUpdate.handled) {
       if (roomCardUpdate.seq !== undefined && roomCardUpdate.seq > conn().seq) {

@@ -1,77 +1,26 @@
+import {
+  type SessionWorkItem,
+  type SessionWorkItemHistoryEntry,
+  type SessionWorkItemHistoryResponse,
+  SessionWorkItemHistoryResponse as SessionWorkItemHistoryResponseSchema,
+  type SessionWorkItemMutationResponse,
+  SessionWorkItemMutationResponse as SessionWorkItemMutationResponseSchema,
+  type SessionWorkItemStatus,
+  type SessionWorkItemsListResponse,
+  SessionWorkItemsListResponse as SessionWorkItemsListResponseSchema,
+} from "@codeden/contracts";
 import { z } from "zod";
 import { serverOrigin } from "@/lib/api";
+import { useConnectionStore } from "@/stores/connection";
 
-const SessionWorkItemStatusSchema = z.enum([
-  "open",
-  "in_progress",
-  "blocked",
-  "verified_done",
-  "dropped_by_user",
-]);
-export type SessionWorkItemStatus = z.infer<typeof SessionWorkItemStatusSchema>;
-
-const SessionWorkItemSchema = z.object({
-  id: z.string(),
-  sessionId: z.string(),
-  projectId: z.string().nullable(),
-  originTurnSeq: z.number(),
-  title: z.string(),
-  assignee: z.string().nullable(),
-  dependsOn: z.array(z.string()).default([]),
-  verbatimConstraint: z.string().nullable(),
-  status: SessionWorkItemStatusSchema,
-  evidenceRef: z.string().nullable(),
-  revision: z.number(),
-  createdAt: z.string(),
-  updatedAt: z.string(),
-});
-export type SessionWorkItem = z.infer<typeof SessionWorkItemSchema>;
-
-const SessionWorkItemsListResponseSchema = z.object({
-  sessionId: z.string(),
-  workItems: z.array(SessionWorkItemSchema),
-  completionAuthority: z.string(),
-  isRunDoneTruth: z.literal(false),
-});
-export type SessionWorkItemsListResponse = z.infer<typeof SessionWorkItemsListResponseSchema>;
-
-const SessionWorkItemMutationResponseSchema = z.object({
-  sessionId: z.string(),
-  workItem: SessionWorkItemSchema,
-  workItems: z.array(SessionWorkItemSchema),
-  seq: z.number(),
-  deduplicated: z.boolean(),
-  completionAuthority: z.string(),
-  isRunDoneTruth: z.literal(false),
-});
-export type SessionWorkItemMutationResponse = z.infer<typeof SessionWorkItemMutationResponseSchema>;
-
-const SessionWorkItemHistoryEntrySchema = z.object({
-  id: z.number(),
-  sessionId: z.string(),
-  workItemId: z.string(),
-  revision: z.number(),
-  action: z.string(),
-  actor: z.string(),
-  fromStatus: z.string().nullable(),
-  toStatus: z.string(),
-  title: z.string(),
-  assignee: z.string().nullable(),
-  dependsOn: z.array(z.string()).default([]),
-  verbatimConstraint: z.string().nullable(),
-  evidenceRef: z.string().nullable(),
-  idempotencyKey: z.string().nullable(),
-  createdAt: z.string(),
-});
-export type SessionWorkItemHistoryEntry = z.infer<typeof SessionWorkItemHistoryEntrySchema>;
-
-const SessionWorkItemHistoryResponseSchema = z.object({
-  sessionId: z.string(),
-  history: z.array(SessionWorkItemHistoryEntrySchema),
-  completionAuthority: z.string(),
-  isRunDoneTruth: z.literal(false),
-});
-export type SessionWorkItemHistoryResponse = z.infer<typeof SessionWorkItemHistoryResponseSchema>;
+export type {
+  SessionWorkItem,
+  SessionWorkItemHistoryEntry,
+  SessionWorkItemHistoryResponse,
+  SessionWorkItemMutationResponse,
+  SessionWorkItemStatus,
+  SessionWorkItemsListResponse,
+};
 
 const WorkItemErrorEnvelopeSchema = z.object({
   error: z
@@ -147,6 +96,9 @@ export function formatWorkItemError(
 }
 
 async function parseWorkItemResponse<T>(res: Response, schema: z.ZodType<T>): Promise<T> {
+  if (res.status === 401) {
+    useConnectionStore.getState().setAuth("unauthorized");
+  }
   const raw: unknown = await res.json().catch(() => null);
   if (!res.ok) {
     const parsedErr = WorkItemErrorEnvelopeSchema.safeParse(raw);

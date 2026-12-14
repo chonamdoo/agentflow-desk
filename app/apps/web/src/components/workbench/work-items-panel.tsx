@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, History, ListChecks, Lock, Plus, RefreshCw, XCircle } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Button, Card, Chip, type DsStatusTone, Input } from "@/components/ui/design-system";
+import { useClient } from "@/lib/api";
 import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useProjectArchived, useSession } from "@/lib/queries";
@@ -55,6 +56,7 @@ function isTerminalStatus(status: SessionWorkItemStatus): boolean {
 export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
   const { lang } = useI18n();
   const isKo = lang === "ko";
+  const client = useClient();
   const queryClient = useQueryClient();
   const session = useSession(sessionId);
   const archived = useProjectArchived(session?.projectId);
@@ -65,67 +67,98 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
   const [evidenceDrafts, setEvidenceDrafts] = useState<Record<string, string>>({});
   const [readOnlyDenied, setReadOnlyDenied] = useState(false);
   const [errorBanner, setErrorBanner] = useState<{ code: string; message: string } | null>(null);
+  const activeSessionRef = useRef(sessionId);
+  activeSessionRef.current = sessionId;
 
   const isReadOnly = archived || readOnlyDenied;
 
   const listQuery = useQuery({
     queryKey: sessionWorkItemsKey(sessionId),
     queryFn: () => listSessionWorkItems(sessionId),
+    enabled: Boolean(sessionId && client.kind === "http"),
     retry: false,
   });
 
   const historyQuery = useQuery({
     queryKey: sessionWorkItemsHistoryKey(sessionId),
     queryFn: () => listSessionWorkItemHistory(sessionId),
-    enabled: view === "history",
+    enabled: Boolean(sessionId && client.kind === "http" && view === "history"),
     retry: false,
   });
 
-  const handleMutationError = (err: unknown) => {
+  const handleMutationError = (err: unknown, targetSessionId: string) => {
+    if (err instanceof WorkItemApiError && err.status === 409) {
+      void queryClient.invalidateQueries({ queryKey: sessionWorkItemsKey(targetSessionId) });
+      void queryClient.invalidateQueries({ queryKey: sessionWorkItemsHistoryKey(targetSessionId) });
+    }
+    if (activeSessionRef.current !== targetSessionId) return;
     const formatted = formatWorkItemError(err, isKo);
     if (err instanceof WorkItemApiError && err.status === 403) {
       setReadOnlyDenied(true);
     }
     setErrorBanner({ code: formatted.code, message: formatted.message });
-    if (err instanceof WorkItemApiError && err.status === 409) {
-      void queryClient.invalidateQueries({ queryKey: sessionWorkItemsKey(sessionId) });
-      void queryClient.invalidateQueries({ queryKey: sessionWorkItemsHistoryKey(sessionId) });
-    }
   };
 
   const createMutation = useMutation({
-    mutationFn: () =>
-      createSessionWorkItem(sessionId, {
-        title: title.trim(),
-        ...(constraint.trim() ? { verbatimConstraint: constraint.trim() } : {}),
+    mutationFn: (vars: { targetSessionId: string; title: string; verbatimConstraint?: string }) =>
+      createSessionWorkItem(vars.targetSessionId, {
+        title: vars.title,
+        ...(vars.verbatimConstraint ? { verbatimConstraint: vars.verbatimConstraint } : {}),
       }),
-    onSuccess: (res) => {
-      setErrorBanner(null);
-      setTitle("");
-      setConstraint("");
-      queryClient.setQueryData(sessionWorkItemsKey(sessionId), {
+    onSuccess: (res, vars) => {
+      queryClient.setQueryData(sessionWorkItemsKey(vars.targetSessionId), {
         sessionId: res.sessionId,
         workItems: res.workItems,
         completionAuthority: res.completionAuthority,
         isRunDoneTruth: res.isRunDoneTruth,
       });
-      void queryClient.invalidateQueries({ queryKey: sessionWorkItemsHistoryKey(sessionId) });
+      void queryClient.invalidateQueries({
+        queryKey: sessionWorkItemsHistoryKey(vars.targetSessionId),
+      });
+      if (activeSessionRef.current !== vars.targetSessionId) return;
+      setErrorBanner(null);
+      setTitle("");
+      setConstraint("");
     },
-    onError: handleMutationError,
+    onError: (err, vars) => handleMutationError(err, vars.targetSessionId),
   });
 
   const transitionMutation = useMutation({
     mutationFn: (vars: {
+      targetSessionId: string;
       item: SessionWorkItem;
       status: SessionWorkItemStatus;
       evidenceRef?: string;
-    }) =>
-      transitionSessionWorkItem(sessionId, vars.item.id, {
+    }) => {
+      const trimmedEvidence = vars.evidenceRef?.trim();
+      if (vars.status === "verified_done" && !trimmedEvidence) {
+        return Promise.reject(
+          new WorkItemApiError(
+            400,
+            "evidence_ref_required",
+            isKo
+              ? "검증 완료로 전환하려면 검증 근거를 직접 입력해야 합니다."
+              : "Verification evidence is required before marking an item verified done.",
+          ),
+        );
+      }
+      return transitionSessionWorkItem(vars.targetSessionId, vars.item.id, {
         status: vars.status,
         expectedRevision: vars.item.revision,
-        ...(vars.evidenceRef ? { evidenceRef: vars.evidenceRef } : {}),
-      }),
+        ...(trimmedEvidence ? { evidenceRef: trimmedEvidence } : {}),
+      });
+    },
     onSuccess: (res, vars) => {
+      queryClient.setQueryData(sessionWorkItemsKey(vars.targetSessionId), {
+        sessionId: res.sessionId,
+        workItems: res.workItems,
+        completionAuthority: res.completionAuthority,
+        isRunDoneTruth: res.isRunDoneTruth,
+      });
+      void queryClient.invalidateQueries({
+        queryKey: sessionWorkItemsHistoryKey(vars.targetSessionId),
+      });
+      if (activeSessionRef.current !== vars.targetSessionId) return;
       setErrorBanner(null);
       setEvidenceDrafts((prev) => {
         if (!(vars.item.id in prev)) return prev;
@@ -133,15 +166,8 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
         delete next[vars.item.id];
         return next;
       });
-      queryClient.setQueryData(sessionWorkItemsKey(sessionId), {
-        sessionId: res.sessionId,
-        workItems: res.workItems,
-        completionAuthority: res.completionAuthority,
-        isRunDoneTruth: res.isRunDoneTruth,
-      });
-      void queryClient.invalidateQueries({ queryKey: sessionWorkItemsHistoryKey(sessionId) });
     },
-    onError: handleMutationError,
+    onError: (err, vars) => handleMutationError(err, vars.targetSessionId),
   });
 
   const items = listQuery.data?.workItems ?? [];
@@ -255,8 +281,13 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
                 className="space-y-[var(--s2u)]"
                 onSubmit={(e) => {
                   e.preventDefault();
-                  if (!title.trim() || isReadOnly || createMutation.isPending) return;
-                  createMutation.mutate();
+                  const trimmedTitle = title.trim();
+                  if (!trimmedTitle || isReadOnly || createMutation.isPending) return;
+                  createMutation.mutate({
+                    targetSessionId: sessionId,
+                    title: trimmedTitle,
+                    ...(constraint.trim() ? { verbatimConstraint: constraint.trim() } : {}),
+                  });
                 }}
               >
                 <Input
@@ -321,7 +352,12 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
                           setEvidenceDrafts((prev) => ({ ...prev, [item.id]: val }))
                         }
                         onTransition={(status, evidenceRef) =>
-                          transitionMutation.mutate({ item, status, evidenceRef })
+                          transitionMutation.mutate({
+                            targetSessionId: sessionId,
+                            item,
+                            status,
+                            evidenceRef,
+                          })
                         }
                       />
                     ))}
@@ -347,7 +383,12 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
                           setEvidenceDrafts((prev) => ({ ...prev, [item.id]: val }))
                         }
                         onTransition={(status, evidenceRef) =>
-                          transitionMutation.mutate({ item, status, evidenceRef })
+                          transitionMutation.mutate({
+                            targetSessionId: sessionId,
+                            item,
+                            status,
+                            evidenceRef,
+                          })
                         }
                       />
                     ))}
@@ -446,6 +487,28 @@ function WorkItemCard({
         </div>
       </div>
 
+      {(item.assignee || item.dependsOn.length > 0) && (
+        <div
+          data-testid={`work-item-meta-${item.id}`}
+          className="flex flex-wrap items-center gap-[var(--s2u)] text-2xs text-[var(--fg3,var(--muted-foreground))]"
+        >
+          {item.assignee && (
+            <span>
+              {isKo ? "담당: " : "Assignee: "}
+              <span className="font-mono text-[var(--fg2,var(--foreground))]">{item.assignee}</span>
+            </span>
+          )}
+          {item.dependsOn.length > 0 && (
+            <span>
+              {isKo ? "선행: " : "Depends on: "}
+              <span className="font-mono text-[var(--fg2,var(--foreground))]">
+                {item.dependsOn.join(", ")}
+              </span>
+            </span>
+          )}
+        </div>
+      )}
+
       {item.verbatimConstraint && (
         <div className="rounded-[var(--r-sm)] bg-[var(--sunk,var(--muted))]/60 px-[var(--s2u)] py-[var(--s1u)] text-2xs text-[var(--fg2,var(--foreground))]">
           {item.verbatimConstraint}
@@ -501,13 +564,12 @@ function WorkItemCard({
               variant="secondary"
               size="xs"
               data-testid={`work-item-verify-${item.id}`}
-              disabled={busy}
-              onClick={() =>
-                onTransition(
-                  "verified_done",
-                  evidenceDraft.trim() || `ui:verified:rev:${item.revision}`,
-                )
-              }
+              disabled={busy || evidenceDraft.trim().length === 0}
+              onClick={() => {
+                const trimmed = evidenceDraft.trim();
+                if (!trimmed) return;
+                onTransition("verified_done", trimmed);
+              }}
             >
               <CheckCircle2 className="size-3.5" />
               {isKo ? "검증 완료" : "Verify done"}

@@ -98,6 +98,22 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
     const sid = created.json.session?.id ?? created.json.sessionId ?? "";
     expect(sid).toBeTruthy();
 
+    const createdB = await apiJson<{ session?: { id: string }; sessionId?: string }>(
+      server.url,
+      "POST",
+      "/sessions",
+      server.token,
+      {
+        projectId: proj.json.project.id,
+        role: "agent",
+        provider: "claude",
+        purpose: "C52 session B isolation",
+        workKey: `task:c52-e2e-b-${Date.now()}`,
+      },
+    );
+    const sidB = createdB.json.session?.id ?? createdB.json.sessionId ?? "";
+    expect(sidB).toBeTruthy();
+
     const pair = async (scope: "mobile:standard" | "mobile:readonly", name: string) => {
       const p = await apiJson<{ code: string; environmentId: string }>(
         server.url,
@@ -177,11 +193,12 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
     await expect(pageB.getByTestId("work-items-readonly-banner")).toBeVisible();
     await expect(pageB.getByTestId("work-item-create-btn")).toBeDisabled();
 
-    const listAfterCreate = await apiJson<{
+    const listAfterReadonlyReject = await apiJson<{
       workItems: Array<{ id: string; title: string; revision: number; status: string }>;
     }>(server.url, "GET", `/sessions/${encodeURIComponent(sid)}/work-items`, server.token);
-    expect(listAfterCreate.status).toBe(200);
-    const item1 = listAfterCreate.json.workItems[0];
+    expect(listAfterReadonlyReject.status).toBe(200);
+    expect(listAfterReadonlyReject.json.workItems).toHaveLength(1);
+    const item1 = listAfterReadonlyReject.json.workItems[0];
     if (!item1) throw new Error("expected created work item");
     expect(item1.revision).toBe(1);
 
@@ -200,7 +217,7 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
     expect(dupBatch.status).toBeGreaterThanOrEqual(400);
     expect(dupBatch.json.error?.code).toBe("duplicate_work_item_id_in_batch");
 
-    const idemFirst = await apiJson<{ deduplicated: boolean }>(
+    const idemFirst = await apiJson<{ workItem: { id: string }; deduplicated: boolean }>(
       server.url,
       "POST",
       `/sessions/${encodeURIComponent(sid)}/work-items`,
@@ -208,6 +225,7 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
       { title: "멱등 확인 항목", idempotencyKey: "c52-idem-1" },
     );
     expect(idemFirst.status).toBe(201);
+    const item2Id = idemFirst.json.workItem.id;
     const idemConflict = await apiJson<{ error?: { code?: string } }>(
       server.url,
       "POST",
@@ -327,11 +345,81 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
       }
     }
 
+    await expect(pageA.getByTestId(`work-item-row-${item2Id}`)).toBeVisible();
+    const verifyBtn2 = pageA.getByTestId(`work-item-verify-${item2Id}`);
+    const evInput2 = pageA.getByTestId(`work-item-evidence-${item2Id}`);
+    await expect(verifyBtn2).toBeDisabled();
+    await evInput2.fill("   ");
+    await expect(verifyBtn2).toBeDisabled();
+    const userEvidenceText = "e2e:verified-sha-c52-explicit";
+    await evInput2.fill(userEvidenceText);
+    await expect(verifyBtn2).toBeEnabled();
+    await verifyBtn2.click();
+    await expect(pageA.getByTestId(`work-item-row-${item2Id}`)).toHaveAttribute(
+      "data-status",
+      "verified_done",
+    );
+    await expect(pageA.getByTestId(`work-item-row-${item2Id}`)).toContainText(userEvidenceText);
+
+    await pageA.getByTestId("work-item-title-input").fill("세션 A 임시 초안");
+    await pageA.goto(`${devStandard.base}/sessions/${encodeURIComponent(sidB)}`, {
+      waitUntil: "networkidle",
+    });
+    await openWorkItemsTab(pageA, false);
+    await expect(pageA.getByTestId("work-item-title-input")).toHaveValue("");
+    await expect(pageA.getByTestId("work-items-empty")).toBeVisible();
+    await pageA.goto(`${devStandard.base}/sessions/${encodeURIComponent(sid)}`, {
+      waitUntil: "networkidle",
+    });
+    await openWorkItemsTab(pageA, false);
+    await expect(pageA.getByTestId(`work-item-row-${item1.id}`)).toHaveAttribute(
+      "data-status",
+      "dropped_by_user",
+    );
+    await expect(pageA.getByTestId(`work-item-row-${item2Id}`)).toHaveAttribute(
+      "data-status",
+      "verified_done",
+    );
+
     await pageA.getByTestId("work-items-tab-history").click();
     await expect(pageA.getByTestId("work-items-history-list")).toContainText("dropped_by_user");
+    await expect(pageA.getByTestId("work-items-history-list")).toContainText(userEvidenceText);
 
     await ctxA.close();
     await ctxB.close();
+
+    const beforeRevokeCount = (
+      await apiJson<{ workItems: unknown[] }>(
+        server.url,
+        "GET",
+        `/sessions/${encodeURIComponent(sid)}/work-items`,
+        server.token,
+      )
+    ).json.workItems.length;
+    const revokeRes = await apiJson(
+      server.url,
+      "DELETE",
+      `/network/devices/${encodeURIComponent(devStandard.id)}`,
+      server.token,
+    );
+    expect(revokeRes.status).toBe(200);
+    const revokedWriteRes = await apiJson(
+      devStandard.base,
+      "POST",
+      `/sessions/${encodeURIComponent(sid)}/work-items`,
+      devStandard.token,
+      { title: "철회된 기기 쓰기 차단" },
+    );
+    expect(revokedWriteRes.status).toBe(401);
+    const afterRevokeCount = (
+      await apiJson<{ workItems: unknown[] }>(
+        server.url,
+        "GET",
+        `/sessions/${encodeURIComponent(sid)}/work-items`,
+        server.token,
+      )
+    ).json.workItems.length;
+    expect(afterRevokeCount).toBe(beforeRevokeCount);
 
     await server.restart();
 
@@ -349,9 +437,14 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
       "data-status",
       "dropped_by_user",
     );
-    await expect(pageAfter.getByText("멱등 확인 항목", { exact: true })).toBeVisible();
+    await expect(pageAfter.getByTestId(`work-item-row-${item2Id}`)).toHaveAttribute(
+      "data-status",
+      "verified_done",
+    );
+    await expect(pageAfter.getByTestId(`work-item-row-${item2Id}`)).toContainText(userEvidenceText);
     await pageAfter.getByTestId("work-items-tab-history").click();
     await expect(pageAfter.getByTestId("work-items-history-list")).toContainText("dropped_by_user");
+    await expect(pageAfter.getByTestId("work-items-history-list")).toContainText(userEvidenceText);
 
     if (evidDir) {
       await pageAfter.screenshot({

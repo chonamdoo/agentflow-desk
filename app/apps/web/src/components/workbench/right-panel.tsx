@@ -188,7 +188,9 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
       <div className="relative min-h-0 flex-1">
         {active === "diff" && hasWorkbench && <DiffPanel sessionId={sessionId} />}
         {active === "files" && hasWorkbench && <FilesPanel sessionId={sessionId} />}
-        {active === "work-items" && hasWorkbench && <WorkItemsPanel sessionId={sessionId} />}
+        {active === "work-items" && hasWorkbench && (
+          <WorkItemsPanel key={sessionId} sessionId={sessionId} />
+        )}
         {active === "browser" && hasWorkbench && <BrowserPanel sessionId={sessionId} />}
         {active === "github" && hasWorkbench && <GitHubPanel sessionId={sessionId} />}
         {active === "details" && session && <DetailsPanel session={session} />}
