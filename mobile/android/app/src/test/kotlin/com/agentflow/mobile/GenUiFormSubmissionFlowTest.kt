@@ -198,7 +198,7 @@ class GenUiFormSubmissionFlowTest {
                 Result.success(BotChatSendResult())
         }
         val opsRepo = object : BotOperationsRepository {
-            override suspend fun loadBotDetail(botId: String) = Result.success(BotDetailSummary(bot = bot))
+            override suspend fun loadBotDetail(botId: String) = Result.success(BotDetailSummary(bot = sampleBot(botId = botId)))
             override suspend fun toggleBotPaused(botId: String, paused: Boolean) = Result.success(bot)
             override suspend fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean) =
                 Result.failure<BotRoutineSummary>(UnsupportedOperationException())
