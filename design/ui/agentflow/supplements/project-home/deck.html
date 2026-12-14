@@ -1,0 +1,41 @@
+<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AgentFlow · 프로젝트별 시작 화면</title>
+<style>
+*{box-sizing:border-box}body{background:#f2f1f7;color:#292332;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo",system-ui,sans-serif;letter-spacing:-.02em;margin:0;padding:20px 2.5vw 36px;word-break:keep-all}h1{font-size:21px;letter-spacing:-.045em;margin:0}p{margin:5px 0 12px;color:#645d71}.bar,.group,header,.cap{display:flex;align-items:center;flex-wrap:wrap;gap:6px}.bar{gap:10px;margin:12px 0 20px}.group{background:#e4e1ee;border-radius:12px;padding:4px;gap:1px}button,select,a{font:inherit;font-weight:600;background:white;color:inherit;border:1px solid #ded9e8;border-radius:9px;padding:8px 12px;cursor:pointer;text-decoration:none}select{max-width:100%}.group button{background:none;border:0;padding:7px 13px}.group button.on{background:#312942;color:white}header,.cap{justify-content:space-between}main{display:flex;justify-content:center;align-items:flex-start;gap:24px;flex-wrap:wrap}iframe{border:0;transform-origin:0 0;display:block}article{min-width:0}.cap{font-size:15px;font-weight:700;margin:0 3px 10px}.box{background:#19181f;border-radius:18px;overflow:hidden;box-shadow:0 8px 24px #34294513}small{font-size:12px;color:#696279;font-weight:520}.cap b{color:#785da6;margin-right:6px}.note{text-align:center;margin-top:20px}body>div,header,body>p,main{max-width:1900px;margin-inline:auto}header a{font-size:13px}button:focus-visible,select:focus-visible{outline:3px solid #8157c9}@media(max-width:600px){body{padding:14px 10px}.bar{gap:6px}.group button{padding:8px 9px}.cap{font-size:14px}}
+</style>
+<header><h1>AgentFlow · 프로젝트별 시작 화면</h1><small>main · d7e854914　 /　오프라인 시안</small></header>
+<p>프로젝트를 바꿔 같은 ‘다음 할 일 정리’를 눌러 보세요. 동네 소식지에서는 최근 자료를 눌러 원고와 행사 메모 사이를 오갈 수 있어요.</p>
+<div class="bar"><div class="group" id="device"></div><div class="group" id="mode"></div>
+<select id="scene" aria-label="프로젝트와 상태"><option value="writing">동네 산책 에세이</option><option value="event">봄밤 낭독회</option><option value="scoped">개발 프로젝트</option><option value="mixed">동네 소식지 · 여러 자료</option><option value="empty">자료 없는 프로젝트</option><option value="start">홈</option><option value="first">처음 사용 · 연결 전</option><option value="return">중단된 작업</option><option value="draft">코드 검토 초안</option><option value="project">프로젝트 선택</option><option value="route">대상과 권한 확인</option><option value="wrong">잘못된 추천</option><option value="team">그룹 공유</option><option value="offline">연결 끊김</option><option value="long">긴 요청과 첨부</option><option value="done">검토 결과</option><option value="proof">검사 기록</option><option value="text">공지 초안</option><option value="todo">회의 준비</option></select>
+<select id="theme" aria-label="색상"><option value="dark">다크</option><option value="light">라이트</option><option value="wire">와이어프레임</option></select>
+<select id="size" aria-label="크기"><option>기본 크기</option><option>좁게</option><option>낮게</option><option>글자 150%</option></select>
+<button id="reset">처음부터</button></div>
+<main></main><p class="note">홈과 프로젝트 시작 화면은 D안을 적용합니다. 기존 두 시안에는 글쓰기와 행사 프로젝트가 없어 기존 기본 화면과 비교합니다. 모든 데이터는 예시입니다. 실제 봇 호출, 파일 전송, 승인, 병합은 일어나지 않습니다. 비교 옵션을 바꾸면 예시를 다시 불러옵니다.</p>
+<script>__AGENTFLOW_DATA__
+const $=s=>document.querySelector(s), sizes={Android:[360,740],iOS:[390,844],Web:[1280,800],Mac:[1440,900]}
+const unpack=t=>new TextDecoder().decode(Uint8Array.from(atob(t),c=>c.charCodeAt(0)))
+let d='Android',mode='최종 D안',w,h
+function adjust(){
+const a=[...document.querySelectorAll('article')],available=$('main').clientWidth,cols=a.length>1&&available>=(w<500?650:940)?2:1
+const scale=Math.min(1,(available-(cols-1)*24)/cols/w)
+for(const el of a){el.style.width=w*scale+'px';el.lastElementChild.style.height=h*scale+'px';el.querySelector('iframe').style.transform='scale('+scale+')'}
+}
+function paint(){
+const t=$('#theme').value,z=$('#size').selectedIndex,m=sizes[d][0]<500
+;[w,h]=sizes[d];if(z===1)w=m?320:800;if(z===2)h=m?435:540
+const menu=(id,arr,k)=>$(id).innerHTML=arr.map(v=>'<button aria-pressed="'+(v===k)+'" class="'+(v===k?'on':'')+'">'+v+'</button>').join('')
+menu('#device',Object.keys(sizes),d);menu('#mode',['확정안과 비교','직전안과 비교','최종 D안'],mode)
+$('main').replaceChildren()
+for(const n of (mode==='최종 D안'?[2]:[mode==='확정안과 비교'?0:1,2])){
+
+let a=document.createElement('article'),title=['기존 확정 홈','직전 홈 · 공통 예시','최종안 · 최근 자료 기준'][n]
+a.innerHTML='<div class="cap"><span><b>'+'ACD'[n]+'</b> '+title+'</span><small>'+w+' × '+h+'</small></div><div class="box"><iframe title="'+title+'" width="'+w+'" height="'+h+'"></iframe></div>'
+$('main').append(a)
+let f=a.querySelector('iframe'),opts='d='+d+'&t='+(t==='dark'?'dark':'light')+'&s='+$('#scene').value+(t==='wire'?'&wire':'')+(z===3?'&zoom':'')
+f.srcdoc=n?unpack(n===1?prev:version).replace('window.options||location.search',JSON.stringify(n===1?opts.replace(/&s=(writing|event|empty|mixed)/,'&s=scoped'):opts)):unpack(refs[d]).replaceAll('THEMEVALUE',t==='dark'?'dark':'light').replace('</title>','</title><style>'+(t==='wire'?'body{filter:grayscale(1)}':'')+(z===3?'html{font-size:24px!important}':'')+'</style>')
+}adjust()}
+$('#device').onclick=e=>{if(e.target.tagName==='BUTTON'){d=e.target.textContent;paint()}}
+$('#mode').onclick=e=>{if(e.target.tagName==='BUTTON'){mode=e.target.textContent;paint()}}
+for(let el of document.querySelectorAll('select'))el.onchange=()=>{paint()}
+$('#reset').onclick=()=>{$('#scene').selectedIndex=0;paint()}
+window.onresize=adjust;paint()
+</script></html>

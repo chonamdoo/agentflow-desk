@@ -183,12 +183,19 @@ fn cap_stream_terminal_text(text: &str, cap: usize) -> String {
 
 pub(crate) type ActivityLabelSink = Arc<std::sync::Mutex<Option<String>>>;
 
+pub(crate) type LaunchGateFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<tokio::process::Child, CliTurnError>> + Send + 'a>,
+>;
+
+pub(crate) type LaunchGate<'a> = dyn Fn(Command) -> LaunchGateFuture<'a> + Send + Sync + 'a;
+
 pub(crate) struct TurnHandles<'a> {
     pub provider_label: &'a str,
     pub heartbeat_interval: Duration,
     pub usage_sink: Option<UsageSnapshotSink>,
     pub file_sink: Option<FileEvidenceSink>,
     pub activity_sink: Option<ActivityLabelSink>,
+    pub launch_gate: Option<&'a LaunchGate<'a>>,
     pub cancel_rx: Option<oneshot::Receiver<()>>,
 }
 
@@ -509,6 +516,7 @@ where
             let retry_usage = handles.usage_sink.clone();
             let retry_file = handles.file_sink.clone();
             let retry_activity = handles.activity_sink.clone();
+            let launch_gate = handles.launch_gate;
             let retry_evidence = evidence_sink.clone();
             let retry_approval = tool_approval.clone();
             let retry_live_progress = live_progress.clone();
@@ -552,6 +560,7 @@ where
                         usage_sink: retry_usage,
                         file_sink: retry_file,
                         activity_sink: retry_activity,
+                        launch_gate,
                         cancel_rx: None,
                     };
                     let retried = run_one_shot_with_evidence_and_approval(
@@ -586,6 +595,7 @@ where
                     file_sink: handles.file_sink,
                     evidence_sink,
                     cancel_rx: handles.cancel_rx,
+                    launch_gate: handles.launch_gate,
                     tool_approval,
                     sandbox_host: Some(&cli.sandbox_host),
                     clear_inherited_env: cli.clear_inherited_env,
@@ -678,12 +688,15 @@ where
     if control.interactive_control.is_some() {
         cmd.stdin(Stdio::piped());
     }
-    let mut child = cmd.spawn().map_err(|err| {
-        CliTurnError::new(
-            "cli_spawn_failed",
-            format!("Failed to start {}: {err}", cli.binary.display()),
-        )
-    })?;
+    let mut child = match handles.launch_gate {
+        Some(launch) => launch(cmd).await?,
+        None => cmd.spawn().map_err(|err| {
+            CliTurnError::new(
+                "cli_spawn_failed",
+                format!("Failed to start {}: {err}", cli.binary.display()),
+            )
+        })?,
+    };
     if let Some(sink) = &evidence_sink {
         let mut guard = sink.lock().unwrap_or_else(|err| err.into_inner());
         guard.prompt_dispatched = true;
@@ -3273,6 +3286,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             Some(Arc::clone(&evidence_sink)),
@@ -3502,6 +3516,7 @@ done
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             |_| {},

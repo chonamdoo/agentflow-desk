@@ -74,6 +74,10 @@ describe("transcript search contracts", () => {
     });
     for (const bad of [
       { role: "boss" },
+      { role: "worker" },
+      { role: "explorer" },
+      { role: "coder" },
+      { role: "readonly" },
       { includeArchived: "yes" },
       { cursor: "abc" },
       { cursor: "-1" },

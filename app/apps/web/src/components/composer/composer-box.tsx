@@ -33,6 +33,7 @@ export const composerPlaceholderKeys: Record<Session["role"], MessageKey> = {
   orchestrator: "composer.placeholder.orchestrator",
   pm: "composer.placeholder.pm",
   agent: "composer.placeholder.agent",
+  worker: "composer.placeholder.agent",
 };
 
 /** A draft can be sent with text, attachments or both. */

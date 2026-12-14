@@ -7,6 +7,7 @@ import { cn } from "@/lib/utils";
 const roleTextKey: Record<Exclude<Role, "agent">, { label: MessageKey; short: MessageKey }> = {
   orchestrator: { label: "role.orchestrator", short: "role.orchestrator" },
   pm: { label: "role.pm", short: "role.pmShort" },
+  worker: { label: "role.worker", short: "role.worker" },
 };
 
 /** The pill a role badge is drawn in (also used for the other message senders). */

@@ -574,7 +574,7 @@ async fn g10_bot_approvals_cards_send_preview_deny_and_needs_you_question_option
         Some(json!({
             "title": "Inbox Respond Session",
             "provider": "claude",
-            "role": "general"
+            "role": "agent"
         })),
     )
     .await;

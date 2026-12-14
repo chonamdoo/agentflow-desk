@@ -3663,6 +3663,42 @@
           "revoked": false
         }
       ]
+    },
+    {
+      "id": "edit-manuscript",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/edit-manuscript/1.0.0",
+            "baseCommit": "a0b50dc3ca098e2e01306e17058f47925f3c47fb"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "d165f0bc0b06559455b6d6935b7e4f61a1a42f80cc458a26f3fd638e7ba1cc37",
+              "bytes": 4701
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "0fcb5ea6b51d61a3c47779ea5fcceb427e98d426d93c2034477df2f86cf8ff23"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "bb0820b4b3b7cbed99c07cd14084ac8d0c681173bae96dd473d06007bb70847b",
+            "bytes": 4379
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentflow-desk"
+          },
+          "revoked": false
+        }
+      ]
     }
   ]
 }
