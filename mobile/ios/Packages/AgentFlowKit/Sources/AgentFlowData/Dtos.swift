@@ -1901,12 +1901,68 @@ extension DtoMapper {
         return String(data: data, encoding: .utf8)
     }
 
+    private static func extractStructuredAttachments(_ value: JsonValue?) -> [SessionMessageAttachment] {
+        guard let attachments = value?.arrayValue, !attachments.isEmpty else { return [] }
+        return attachments.map { entry in
+            if let obj = entry.objectValue {
+                let directName = [
+                    obj["name"]?.stringValue,
+                    obj["filename"]?.stringValue,
+                    obj["fileName"]?.stringValue,
+                    obj["title"]?.stringValue
+                ]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty }
+                let pathName = obj["path"]?.stringValue?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .split(separator: "/")
+                    .last
+                    .map(String.init)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedName = directName ?? (pathName?.isEmpty == false ? pathName : nil)
+                let mimeType = [
+                    obj["mimeType"]?.stringValue,
+                    obj["mediaType"]?.stringValue,
+                    obj["contentType"]?.stringValue
+                ]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty }
+                let sizeBytes: Int?
+                if let intVal = obj["sizeBytes"]?.intValue {
+                    sizeBytes = intVal
+                } else if let intVal = obj["size_bytes"]?.intValue {
+                    sizeBytes = intVal
+                } else {
+                    sizeBytes = nil
+                }
+                let kind = [
+                    obj["kind"]?.stringValue,
+                    obj["type"]?.stringValue
+                ]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty }
+                return SessionMessageAttachment(
+                    name: resolvedName,
+                    mimeType: mimeType,
+                    sizeBytes: sizeBytes,
+                    kind: kind
+                )
+            }
+            let trimmed = (entry.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return SessionMessageAttachment(name: trimmed.isEmpty ? nil : trimmed)
+        }
+    }
+
     private static func mapSessionItem(_ entry: SessionItemDTO) -> ProjectSessionMessage? {
         guard let obj = entry.item?.objectValue else { return nil }
         let kind = (obj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let id = obj["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             ? obj["id"]!.stringValue!
             : "\(entry.turnId ?? "turn")-\(entry.position ?? 0)"
+        let turnId = entry.turnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTurnId = (turnId?.isEmpty == false) ? turnId : nil
+        let rawClientId = obj["clientMessageId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clientMessageId = (rawClientId?.isEmpty == false) ? rawClientId : nil
         let createdAt = entry.createdAt?.date ?? entry.updatedAt?.date
         switch kind {
         case "user_message":
@@ -1917,8 +1973,18 @@ extension DtoMapper {
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty }
             let attachments = obj["input"]?.objectValue?["attachments"] ?? obj["attachments"]
+            let structuredAttachments = extractStructuredAttachments(attachments)
             guard let content = formatSessionMessageContent(text, attachments: attachments) else { return nil }
-            return ProjectSessionMessage(id: id, role: .user, content: content, createdAt: createdAt)
+            return ProjectSessionMessage(
+                id: id,
+                turnId: cleanTurnId,
+                clientMessageId: clientMessageId,
+                role: .user,
+                content: content,
+                rawText: text ?? "",
+                attachments: structuredAttachments,
+                createdAt: createdAt
+            )
         case "assistant_message", "agent_message":
             let text = [
                 obj["text"]?.stringValue,
@@ -1928,8 +1994,19 @@ extension DtoMapper {
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty }
             let attachments = obj["attachments"] ?? obj["output"]?.objectValue?["attachments"]
+            let structuredAttachments = extractStructuredAttachments(attachments)
             guard let content = formatSessionMessageContent(text, attachments: attachments) else { return nil }
-            return ProjectSessionMessage(id: id, role: .assistant, content: content, createdAt: createdAt, genuiBlocksJson: encodedJson(obj["genuiBlocks"]))
+            return ProjectSessionMessage(
+                id: id,
+                turnId: cleanTurnId,
+                clientMessageId: clientMessageId,
+                role: .assistant,
+                content: content,
+                rawText: text ?? "",
+                attachments: structuredAttachments,
+                createdAt: createdAt,
+                genuiBlocksJson: encodedJson(obj["genuiBlocks"])
+            )
         case "error":
             let text = [
                 obj["error"]?.objectValue?["message"]?.stringValue,

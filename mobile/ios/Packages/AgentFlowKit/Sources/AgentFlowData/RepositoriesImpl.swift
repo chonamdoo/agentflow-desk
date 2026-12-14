@@ -1332,19 +1332,27 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
     }
 
     public func sendOrchestratorPrompt(_ prompt: String, model: ComposerModel? = nil) async throws -> OrchestratorPromptReceipt {
+        try await sendOrchestratorPrompt(prompt, model: model, attachments: [])
+    }
+
+    public func sendOrchestratorPrompt(
+        _ prompt: String,
+        model: ComposerModel? = nil,
+        attachments: [ChatAttachmentDraft]
+    ) async throws -> OrchestratorPromptReceipt {
         let (profile, token) = try await activeContext()
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 대화에 메시지를 보낼 수 없습니다.")
         }
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+        guard !trimmed.isEmpty || !attachments.isEmpty else {
             throw DomainError.invalidInput("메시지를 입력하세요.")
         }
         let response: OrchestratorMessageResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/orchestration/orchestrator/messages",
             body: OrchestratorMessageRequestDTO(
-                input: OrchestratorInput(text: trimmed),
+                input: OrchestratorInput(text: trimmed, attachments: attachments),
                 whenBusy: "queue",
                 model: model
             ),
@@ -1353,6 +1361,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         return OrchestratorPromptReceipt(
             sessionId: response.sessionId,
             turnId: response.turnId,
+            itemId: response.itemId,
+            clientMessageId: response.clientMessageId,
             status: response.status ?? "sent"
         )
     }
