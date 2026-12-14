@@ -545,6 +545,7 @@ class BotLiveViewModel @Inject constructor(
                     submittedChannel.trySend(it.approvalId)
                     if (generation == botGeneration && activeFormBotId == botId) {
                         effectChannel.trySend("접수했습니다 · 승인 카드로 올라갔습니다")
+                        hydrateGenUiBlocks(botId, mutableState.value.bot?.displayName.orEmpty())
                     }
                 }
                 .onFailure { error ->
@@ -556,6 +557,7 @@ class BotLiveViewModel @Inject constructor(
                             submittedChannel.trySend(block.blockId)
                             if (generation == botGeneration && activeFormBotId == botId) {
                                 effectChannel.trySend("$message · 확인 대기 승인 카드를 확인하세요")
+                                hydrateGenUiBlocks(botId, mutableState.value.bot?.displayName.orEmpty())
                             }
                         }
                         is UnauthorizedSessionException -> {
@@ -594,11 +596,15 @@ class BotLiveViewModel @Inject constructor(
     private var realtimeJob: Job? = null
     private var historyJob: Job? = null
     private var historySyncJob: Job? = null
+    private var genUiHydrateJob: Job? = null
     private var pendingReplyPollJob: Job? = null
     private var attachedRunId: String? = null
     private var isThreadVisible: Boolean = true
     private var botGeneration = 0L
     private var loadHistoryGeneration = 0L
+    private var genUiHydrateGeneration = 0L
+    private var hydratedGenUiBotId: String? = null
+    private var hydratedGenUiBlocks: List<GenUiGateResult> = emptyList()
     private data class PendingReplyRefresh(
         val conversationId: String,
         val contentRevision: Long?,
@@ -622,6 +628,7 @@ class BotLiveViewModel @Inject constructor(
         attachedRunId = null
         botGeneration++
         loadHistoryGeneration++
+        genUiHydrateGeneration++
         streamJob?.cancel()
         streamJob = null
         realtimeJob?.cancel()
@@ -630,6 +637,10 @@ class BotLiveViewModel @Inject constructor(
         historyJob = null
         historySyncJob?.cancel()
         historySyncJob = null
+        genUiHydrateJob?.cancel()
+        genUiHydrateJob = null
+        hydratedGenUiBotId = null
+        hydratedGenUiBlocks = emptyList()
         pendingReplyPollJob?.cancel()
         pendingReplyPollJob = null
         replyRefreshJob?.cancel()
@@ -638,6 +649,8 @@ class BotLiveViewModel @Inject constructor(
         pendingReplies.clear()
         stagedHandoffDrafts.clear()
         draftsByBotId.clear()
+        formsByBot.clear()
+        activeFormBotId = null
         mutableForms.value = persistentMapOf()
         mutableBrowserScreenshots.value = persistentMapOf()
         mutableState.value = BotLiveUiState()
@@ -686,6 +699,9 @@ class BotLiveViewModel @Inject constructor(
             if (stagedPrompt != null && mutableComposerState.value.input.isBlank()) {
                 mutableComposerState.value = mutableComposerState.value.copy(input = stagedPrompt)
             }
+            if (hydratedGenUiBotId != bot.botId) {
+                hydrateGenUiBlocks(bot.botId, bot.displayName)
+            }
             syncPendingReplyPolling(bot.botId)
             return
         }
@@ -697,6 +713,11 @@ class BotLiveViewModel @Inject constructor(
             activeFormBotId = bot.botId
             mutableForms.value = formsByBot[bot.botId]?.toImmutableMap() ?: persistentMapOf()
             loadHistoryGeneration++
+            genUiHydrateGeneration++
+            genUiHydrateJob?.cancel()
+            genUiHydrateJob = null
+            hydratedGenUiBotId = null
+            hydratedGenUiBlocks = emptyList()
             refreshedReplies.clear()
             replyRefreshJob?.cancel()
             replyRefreshJob = null
@@ -767,6 +788,7 @@ class BotLiveViewModel @Inject constructor(
             refreshHistory(bot.botId)
             viewModelScope.launch { loadDetailInternal(bot.botId) }
         }
+        hydrateGenUiBlocks(bot.botId, bot.displayName)
         streamJob?.cancel()
         streamJob = viewModelScope.launch {
             observeBotLiveRun(bot.botId, bot.activeRunId).collect { signal ->
@@ -778,13 +800,7 @@ class BotLiveViewModel @Inject constructor(
                 ).state
                 val custom = event as? AgUiEvent.Custom
                 custom?.terminalChatMessage()?.let { handleRealtimeEvent(bot.botId, it) }
-                val streamState = mutableState.value.streamState
-                mutableState.value = BotLiveReducer.reduce(
-                    mutableState.value,
-                    BotLiveUiIntent.GenUiEvaluated(
-                        GenUiActivityMapper.evaluate(bot.displayName, streamState.activities.values),
-                    ),
-                ).state
+                rebuildGenUiBlocks(bot.botId, bot.displayName)
             }
         }
         realtimeJob?.cancel()
@@ -821,11 +837,63 @@ class BotLiveViewModel @Inject constructor(
         if (mutableState.value.bot?.botId != botId) return
         val generation = botGeneration
         val currentConvId = mutableState.value.conversationId?.trim()?.takeIf { it.isNotEmpty() }
+        val botDisplayName = mutableState.value.bot?.displayName.orEmpty()
+        hydrateGenUiBlocks(botId, botDisplayName)
         historySyncJob?.cancel()
         historySyncJob = viewModelScope.launch {
             if (generation != botGeneration) return@launch
             loadHistory(botId, currentConvId)
         }
+    }
+
+    private fun hydrateGenUiBlocks(botId: String, botDisplayName: String) {
+        val generation = botGeneration
+        val hydrateGen = ++genUiHydrateGeneration
+        genUiHydrateJob?.cancel()
+        genUiHydrateJob = viewModelScope.launch {
+            val result = genUi.loadBlocks(botId)
+            if (generation != botGeneration ||
+                hydrateGen != genUiHydrateGeneration ||
+                mutableState.value.bot?.botId != botId
+            ) {
+                return@launch
+            }
+            result.onSuccess { rawBlocks ->
+                val resolvedName = mutableState.value.bot?.displayName?.takeIf { it.isNotBlank() } ?: botDisplayName
+                hydratedGenUiBotId = botId
+                hydratedGenUiBlocks = GenUiActivityMapper.evaluateStoredBlocks(resolvedName, rawBlocks)
+                rebuildGenUiBlocks(botId, resolvedName)
+            }.onFailure { error ->
+                if (error is UnauthorizedSessionException || error is SecurityException) {
+                    if (hydratedGenUiBotId == botId) {
+                        hydratedGenUiBotId = null
+                        hydratedGenUiBlocks = emptyList()
+                    }
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.GenUiEvaluated(emptyList()),
+                    ).state
+                }
+            }
+        }
+    }
+
+    private fun rebuildGenUiBlocks(botId: String, botDisplayName: String) {
+        val current = mutableState.value
+        val currentBot = current.bot ?: return
+        if (currentBot.botId != botId) return
+        val resolvedName = currentBot.displayName.takeIf { it.isNotBlank() } ?: botDisplayName
+        val streamEvaluated = GenUiActivityMapper.evaluate(resolvedName, current.streamState.activities.values)
+        val hydrated = if (hydratedGenUiBotId == botId) hydratedGenUiBlocks else emptyList()
+        val merged = GenUiActivityMapper.mergeMonotonic(
+            existing = current.genUiBlocks,
+            incoming = hydrated + streamEvaluated,
+            activeConversationId = current.conversationId,
+        )
+        mutableState.value = BotLiveReducer.reduce(
+            current,
+            BotLiveUiIntent.GenUiEvaluated(merged),
+        ).state
     }
 
     private fun shouldDropSseProgressEvent(event: AgUiEvent?): Boolean {
@@ -948,6 +1016,7 @@ class BotLiveViewModel @Inject constructor(
                     request = requestBinding,
                 ),
             ).state
+            rebuildGenUiBlocks(botId, mutableState.value.bot?.displayName.orEmpty())
             outcome = HistoryLoadOutcome.APPLIED
             syncPendingReplyPolling(botId)
         }.onFailure { error ->

@@ -899,6 +899,7 @@ private fun BotThreadMessageList(
         ) { block ->
             val submitState = formStates[block.id]
             val approvalId = (submitState as? FormSubmitState.Accepted)?.approvalId
+                ?: block.approvalId
                 ?: approvals.firstOrNull { it.actionId == "genui:${block.blockId}" }?.approvalId
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 BandedFrame(botName = bot.displayName) {
