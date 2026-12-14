@@ -435,8 +435,8 @@ export function filterActiveApiBots(rows: readonly BotApiSummaryRow[]): BotApiSu
   return rows.filter((row) => !isArchivedBotState(row.state));
 }
 
-export function mapBotStateToStatus(state: string): BotRosterItem["status"] {
-  const normalized = state.trim().toLowerCase();
+export function mapBotStateToStatus(state: string | null | undefined): BotRosterItem["status"] {
+  const normalized = typeof state === "string" ? state.trim().toLowerCase() : "";
   if (normalized === "paused" || normalized === "estopped") {
     return "paused";
   }
@@ -476,7 +476,7 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
     ),
     soulSha256: row.soulSha256 ?? "",
     modelLabel: "default",
-    harnessLabel: `tier-${row.execTier}`,
+    harnessLabel: `tier-${row.execTier ?? 0}`,
     currentRunId: null,
     ephemeralSessions: [],
     computerState: "idle",
@@ -1826,6 +1826,58 @@ export async function postBotRoomMessage(
       return { ok: false, error: "전송 결과를 확인하지 못했어요." };
     }
     return { ok: true, room, message, queued: body?.queued === true };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export interface CreateBotRoomPayload {
+  readonly name: string;
+  readonly memberBotIds: readonly string[];
+  readonly mode?: "pipeline" | "round_robin" | "broadcast";
+  readonly autoRun?: boolean;
+}
+
+export type CreateBotRoomResult =
+  | { readonly ok: true; readonly room: BotRoomSummary }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly statusCode?: number;
+      readonly code?: string;
+    };
+
+export async function postCreateBotRoom(
+  payload: CreateBotRoomPayload,
+): Promise<CreateBotRoomResult> {
+  try {
+    const res = await fetch(`${serverOrigin}/api/bots/rooms`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: payload.name.trim(),
+        memberBotIds: payload.memberBotIds,
+        mode: payload.mode ?? "pipeline",
+        autoRun: payload.autoRun ?? false,
+      }),
+    });
+    if (!res.ok) {
+      const parsedErr = await readApiErrorDetails(res, "그룹을 만들지 못했습니다.");
+      return {
+        ok: false,
+        error: parsedErr.message,
+        statusCode: res.status,
+        ...(parsedErr.code ? { code: parsedErr.code } : {}),
+      };
+    }
+    const body = readRecord(await res.json().catch(() => null));
+    const roomSource = readRecord(body?.room) ?? (body?.roomId ? body : null);
+    const room = roomSource ? normalizeRoomSummary(roomSource) : null;
+    if (!room?.roomId) {
+      return { ok: false, error: "그룹 응답 형식이 올바르지 않습니다." };
+    }
+    return { ok: true, room };
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }
