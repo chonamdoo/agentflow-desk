@@ -553,6 +553,33 @@ class BotLiveViewModel @Inject constructor(
     private val stagedHandoffDrafts = mutableMapOf<String, String>()
     private val draftsByBotId = mutableMapOf<String, ComposerDraftSnapshot>()
 
+    fun resetConnection() {
+        isThreadVisible = false
+        attachedRunId = null
+        botGeneration++
+        loadHistoryGeneration++
+        streamJob?.cancel()
+        streamJob = null
+        realtimeJob?.cancel()
+        realtimeJob = null
+        historyJob?.cancel()
+        historyJob = null
+        historySyncJob?.cancel()
+        historySyncJob = null
+        pendingReplyPollJob?.cancel()
+        pendingReplyPollJob = null
+        replyRefreshJob?.cancel()
+        replyRefreshJob = null
+        refreshedReplies.clear()
+        pendingReplies.clear()
+        stagedHandoffDrafts.clear()
+        draftsByBotId.clear()
+        mutableForms.value = persistentMapOf()
+        mutableBrowserScreenshots.value = persistentMapOf()
+        mutableState.value = BotLiveUiState()
+        mutableComposerState.value = BotChatComposerState()
+    }
+
     private fun saveCurrentBotDraft() {
         val currentBotId = mutableState.value.bot?.botId?.trim()?.takeIf { it.isNotEmpty() } ?: return
         val composer = mutableComposerState.value
@@ -2088,6 +2115,20 @@ class BriefingViewModel internal constructor(
         }
     }
 
+    fun resetConnection() {
+        isConnected = false
+        loadJob?.cancel()
+        loadJob = null
+        pollJob?.cancel()
+        pollJob = null
+        pollJobIsActiveMode = false
+        activeSendId = null
+        preSendMessageCount = 0
+        lastSessionIsActiveTurn = false
+        loadGeneration += 1L
+        mutableState.value = BriefingUiState()
+    }
+
     fun syncSession(connected: Boolean, snapshotSessionId: String?) {
         isConnected = connected
         if (!connected) {
@@ -2316,6 +2357,11 @@ class BriefingViewModel internal constructor(
                         } else {
                             latest.undoByTarget
                         }
+                        val nextUndoExpected = if (shouldClearInput) {
+                            (latest.undoExpectedTextByTarget - sentTargetKey).toPersistentMap()
+                        } else {
+                            latest.undoExpectedTextByTarget
+                        }
                         val nextCard = when (result) {
                             is HomeProjectRequestResult.Delivered -> HomeProjectRequestUiState.Delivered(
                                 bindingId = result.bindingId,
@@ -2337,6 +2383,7 @@ class BriefingViewModel internal constructor(
                             input = if (shouldClearInput) "" else latest.input,
                             draftsByTarget = nextDrafts,
                             undoByTarget = nextUndo,
+                            undoExpectedTextByTarget = nextUndoExpected,
                             isSending = false,
                             resultMessage = null,
                             resultIsError = false,
@@ -2399,10 +2446,29 @@ class BriefingViewModel internal constructor(
                             }
                         }
                     } else {
+                        val saved = latest.draftsByTarget[sentTargetKey]
+                        val nextDrafts = if (saved != null) {
+                            val remainingText = if (saved.text.trim() == sentText) "" else saved.text
+                            val remainingAttachments = saved.attachments
+                                .filterNot { it.id in sentAttachmentIds }
+                                .toImmutableList()
+                            val reconciled = ComposerDraftSnapshot(
+                                text = remainingText,
+                                attachments = remainingAttachments,
+                            )
+                            if (reconciled.hasContent) {
+                                (latest.draftsByTarget + (sentTargetKey to reconciled)).toPersistentMap()
+                            } else {
+                                (latest.draftsByTarget - sentTargetKey).toPersistentMap()
+                            }
+                        } else {
+                            latest.draftsByTarget
+                        }
                         latest.copy(
                             sessionId = resolvedSessionId ?: latest.sessionId,
-                            draftsByTarget = (latest.draftsByTarget - sentTargetKey).toPersistentMap(),
+                            draftsByTarget = nextDrafts,
                             undoByTarget = (latest.undoByTarget - sentTargetKey).toPersistentMap(),
+                            undoExpectedTextByTarget = (latest.undoExpectedTextByTarget - sentTargetKey).toPersistentMap(),
                             isSending = false,
                             isAwaitingReply = true,
                             pendingPrompt = sentText.takeIf { it.isNotEmpty() },

@@ -182,6 +182,7 @@ data class BriefingUiState(
     val attachments: ImmutableList<ChatAttachmentDraft> = persistentListOf(),
     val draftsByTarget: ImmutableMap<String, ComposerDraftSnapshot> = persistentMapOf(),
     val undoByTarget: ImmutableMap<String, ComposerDraftSnapshot> = persistentMapOf(),
+    val undoExpectedTextByTarget: ImmutableMap<String, String> = persistentMapOf(),
     val cursorToEndRevision: Int = 0,
     val submittedChoiceMessageId: String? = null,
     val isLoading: Boolean = false,
@@ -197,7 +198,13 @@ data class BriefingUiState(
         get() = HomeDraftTargetKey.forProject(selectedProjectId)
 
     val activeUndoSnapshot: ComposerDraftSnapshot?
-        get() = undoByTarget[activeDraftTargetKey]
+        get() {
+            val key = activeDraftTargetKey
+            val snapshot = undoByTarget[key] ?: return null
+            val expectedText = undoExpectedTextByTarget[key]
+            if (expectedText != null && input != expectedText) return null
+            return snapshot
+        }
 
     val canSubmitChoice: Boolean
         get() = !isSending &&
@@ -224,10 +231,12 @@ object BriefingReducer {
 
     fun edit(state: BriefingUiState, text: String): BriefingUiState {
         val key = state.activeDraftTargetKey
+        val textChanged = text != state.input
         return state.copy(
             input = text,
             draftsByTarget = updateDraftMap(state.draftsByTarget, key, text, state.attachments),
-            undoByTarget = (state.undoByTarget - key).toPersistentMap(),
+            undoByTarget = if (textChanged) (state.undoByTarget - key).toPersistentMap() else state.undoByTarget,
+            undoExpectedTextByTarget = if (textChanged) (state.undoExpectedTextByTarget - key).toPersistentMap() else state.undoExpectedTextByTarget,
             resultMessage = null,
             resultIsError = false,
         )
@@ -285,6 +294,7 @@ object BriefingReducer {
             attachments = applied.attachments,
             draftsByTarget = updateDraftMap(state.draftsByTarget, key, applied.text, applied.attachments),
             undoByTarget = (state.undoByTarget + (key to applied.previousSnapshot)).toPersistentMap(),
+            undoExpectedTextByTarget = (state.undoExpectedTextByTarget + (key to applied.text)).toPersistentMap(),
             cursorToEndRevision = state.cursorToEndRevision + 1,
             resultMessage = null,
             resultIsError = false,
@@ -293,12 +303,15 @@ object BriefingReducer {
 
     fun undoStarter(state: BriefingUiState): BriefingUiState {
         val key = state.activeDraftTargetKey
-        val previous = state.undoByTarget[key] ?: return state
+        val previous = state.activeUndoSnapshot ?: return state.copy(
+            undoByTarget = (state.undoByTarget - key).toPersistentMap(),
+            undoExpectedTextByTarget = (state.undoExpectedTextByTarget - key).toPersistentMap(),
+        )
         return state.copy(
             input = previous.text,
-            attachments = previous.attachments,
-            draftsByTarget = updateDraftMap(state.draftsByTarget, key, previous.text, previous.attachments),
+            draftsByTarget = updateDraftMap(state.draftsByTarget, key, previous.text, state.attachments),
             undoByTarget = (state.undoByTarget - key).toPersistentMap(),
+            undoExpectedTextByTarget = (state.undoExpectedTextByTarget - key).toPersistentMap(),
             cursorToEndRevision = state.cursorToEndRevision + 1,
             resultMessage = null,
             resultIsError = false,
@@ -307,8 +320,11 @@ object BriefingReducer {
 
     fun dismissUndo(state: BriefingUiState): BriefingUiState {
         val key = state.activeDraftTargetKey
-        if (key !in state.undoByTarget) return state
-        return state.copy(undoByTarget = (state.undoByTarget - key).toPersistentMap())
+        if (key !in state.undoByTarget && key !in state.undoExpectedTextByTarget) return state
+        return state.copy(
+            undoByTarget = (state.undoByTarget - key).toPersistentMap(),
+            undoExpectedTextByTarget = (state.undoExpectedTextByTarget - key).toPersistentMap(),
+        )
     }
 
     fun selectModel(state: BriefingUiState, selection: ChatModelOption?) =
@@ -377,6 +393,7 @@ object BriefingReducer {
             attachments = persistentListOf(),
             draftsByTarget = (state.draftsByTarget - key).toPersistentMap(),
             undoByTarget = (state.undoByTarget - key).toPersistentMap(),
+            undoExpectedTextByTarget = (state.undoExpectedTextByTarget - key).toPersistentMap(),
             isSending = false,
             isAwaitingReply = true,
             pendingPrompt = prompt,

@@ -27,6 +27,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.unit.Density
@@ -60,6 +61,7 @@ import com.agentflow.mobile.domain.mvi.BriefingUiState
 import com.agentflow.mobile.domain.mvi.HomeChatMessage
 import com.agentflow.mobile.domain.mvi.HomeChatRole
 import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.mvi.StarterDraftApplyMode
 import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
@@ -75,6 +77,7 @@ import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.BriefingViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -706,6 +709,442 @@ class HomeProjectStarterDPhaseATest {
             runCurrent()
         } finally {
             Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun starterInsertThenMiddleTypingInsertsInMiddleAndKeepsCursorInMiddle() {
+        var state by mutableStateOf(BriefingUiState(sessionId = "sess-orch-1"))
+        var sendCount = 0
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(360.dp).height(740.dp)) {
+                    BriefingScreen(
+                        home = HomeUiState(activeHost = sampleHost(), snapshot = sampleSnapshot()),
+                        state = state,
+                        unreadCount = 0,
+                        pendingConfirmCount = 0,
+                        estopActive = false,
+                        nowMs = 1_765_000_000_000L,
+                        onEdit = { state = BriefingReducer.edit(state, it) },
+                        onSend = { sendCount += 1 },
+                        onRetry = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenPairing = {},
+                        onOpenApprovals = {},
+                        activeScope = MobileScope.MOBILE_STANDARD.wire,
+                        onApplyStarter = { prompt, mode ->
+                            state = BriefingReducer.applyStarter(state, prompt, mode)
+                        },
+                        onUndoStarter = { state = BriefingReducer.undoStarter(state) },
+                        onDismissUndo = { state = BriefingReducer.dismissUndo(state) },
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithTag("home-starter-row-polish-writing").performClick()
+        composeRule.waitForIdle()
+
+        val inserted = state.input
+        val inputNode = composeRule.onNodeWithTag("unified-composer-input")
+        assertEquals(
+            TextRange(inserted.length),
+            inputNode.fetchSemanticsNode().config[SemanticsProperties.TextSelectionRange],
+        )
+
+        val middleIndex = 4
+        inputNode.performClick()
+        composeRule.waitForIdle()
+        inputNode.performSemanticsAction(SemanticsActions.SetSelection) { it(middleIndex, middleIndex, false) }
+        composeRule.waitForIdle()
+        assertEquals(
+            TextRange(middleIndex),
+            inputNode.fetchSemanticsNode().config[SemanticsProperties.TextSelectionRange],
+        )
+
+        val added = "추가"
+        inputNode.performTextInput(added)
+        composeRule.waitForIdle()
+
+        val expectedText = inserted.substring(0, middleIndex) + added + inserted.substring(middleIndex)
+        assertEquals(expectedText, state.input)
+        assertEquals(
+            TextRange(middleIndex + added.length),
+            inputNode.fetchSemanticsNode().config[SemanticsProperties.TextSelectionRange],
+        )
+        assertEquals(0, sendCount)
+    }
+
+    @Test
+    fun hostChangeAndAuthExpiryPurgeViewModelDraftsAndUndo() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val quickRepo = object : QuickInstructionRepository {
+                override suspend fun resolveSession(): Result<ProjectSessionSummary> =
+                    Result.success(ProjectSessionSummary("sess-home", "", "홈", "idle"))
+
+                override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
+                    Result.success(ProjectSessionDetail(ProjectSessionSummary(sessionId, "", "홈", "idle")))
+
+                override suspend fun send(
+                    sessionId: String?,
+                    text: String,
+                    selection: ChatModelOption?,
+                ): Result<HomeInstructionReceipt> = Result.success(HomeInstructionReceipt("running", "sess-home"))
+            }
+            val briefingVm = BriefingViewModel(quickRepo)
+            briefingVm.edit("호스트1 홈 초안")
+            briefingVm.addAttachment(sampleAttachment("att-h1", "h1.txt"))
+            briefingVm.applyStarter("예시", StarterDraftApplyMode.OVERWRITE)
+            briefingVm.selectProjectTarget("proj-1")
+            briefingVm.edit("호스트1 프로젝트 초안")
+
+            briefingVm.resetConnection()
+            assertEquals("", briefingVm.state.value.input)
+            assertTrue(briefingVm.state.value.attachments.isEmpty())
+            assertTrue(briefingVm.state.value.draftsByTarget.isEmpty())
+            assertTrue(briefingVm.state.value.undoByTarget.isEmpty())
+            assertEquals(null, briefingVm.state.value.selectedProjectId)
+
+            val sessionRepo = object : ProjectSessionRepository {
+                override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
+                    Result.success(ProjectSessionDetail(ProjectSessionSummary(sessionId, "p1", sessionId, "idle")))
+
+                override suspend fun sendMessage(
+                    sessionId: String,
+                    text: String,
+                    selection: ChatModelOption?,
+                ): Result<String> = Result.success("running")
+            }
+            val sessionVm = ProjectSessionViewModel(sessionRepo)
+            sessionVm.openSession("sess-a", "Proj A")
+            runCurrent()
+            sessionVm.editInput("호스트1 세션 초안")
+            sessionVm.addAttachment(sampleAttachment("att-s1", "s1.txt"))
+            sessionVm.resetConnection()
+            assertEquals("", sessionVm.state.value.inputText)
+            assertTrue(sessionVm.state.value.attachments.isEmpty())
+            sessionVm.openSession("sess-a", "Proj A")
+            runCurrent()
+            assertEquals("", sessionVm.state.value.inputText)
+            assertTrue(sessionVm.state.value.attachments.isEmpty())
+            sessionVm.closeSession()
+            runCurrent()
+
+            val botVm = BotLiveViewModel(
+                observeBotLiveRun = ObserveBotLiveRunUseCase(
+                    object : BotStreamRepository {
+                        override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = emptyFlow()
+                    },
+                ),
+                genUi = object : GenUiRepository {
+                    override suspend fun submit(botId: String, blockId: String, values: Map<String, String>) =
+                        Result.failure<GenUiSubmission>(UnsupportedOperationException())
+                },
+                botChat = object : BotChatRepository {
+                    override suspend fun loadMessages(botId: String, conversationId: String?) =
+                        Result.success(BotChatThread())
+
+                    override suspend fun sendMessage(
+                        botId: String,
+                        prompt: String,
+                        conversationId: String?,
+                        selection: ChatModelOption?,
+                    ): Result<BotChatSendResult> =
+                        Result.success(BotChatSendResult(conversationId = conversationId ?: "conv-1"))
+                },
+            )
+            val botA = BotSummary(
+                botId = "bot-a",
+                slug = "bot-a",
+                displayName = "Bot A",
+                role = "helper",
+                cardState = CardState.IDLE,
+                characterState = BotCharacterState.IDLE,
+                hueSlot = AgentHueSlot.SLOT_1,
+                policyEpoch = 1,
+                activeRunId = null,
+                stateRaw = "idle",
+            )
+            botVm.attach(botA)
+            runCurrent()
+            botVm.editChatInput("호스트1 봇 초안")
+            botVm.addChatAttachment(sampleAttachment("att-b1", "b1.txt"))
+            botVm.stageHandoffDraft("bot-a", "핸드오프")
+            botVm.resetConnection()
+            assertEquals("", botVm.composerState.value.input)
+            assertTrue(botVm.composerState.value.attachments.isEmpty())
+            botVm.attach(botA)
+            runCurrent()
+            assertEquals("", botVm.composerState.value.input)
+            assertTrue(botVm.composerState.value.attachments.isEmpty())
+            botVm.setVisible(botA.botId, false)
+            runCurrent()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun hostChangeAuthExpiryProjectChangeAndSendingDismissConflictDialog() {
+        var homeState by mutableStateOf(HomeUiState(activeHost = sampleHost(), snapshot = sampleSnapshot()))
+        var uiState by mutableStateOf(BriefingReducer.edit(BriefingUiState(sessionId = "sess-orch-1"), "기존 초안"))
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(360.dp).height(740.dp)) {
+                    BriefingScreen(
+                        home = homeState,
+                        state = uiState,
+                        unreadCount = 0,
+                        pendingConfirmCount = 0,
+                        estopActive = false,
+                        nowMs = 1_765_000_000_000L,
+                        onEdit = { uiState = BriefingReducer.edit(uiState, it) },
+                        onSend = {},
+                        onRetry = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenPairing = {},
+                        onOpenApprovals = {},
+                        activeScope = MobileScope.MOBILE_STANDARD.wire,
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithTag("home-starter-row-polish-writing").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("starter-conflict-dialog").assertIsDisplayed()
+
+        homeState = HomeUiState(
+            activeHost = sampleHost().copy(id = "host-2", baseUrl = "http://127.0.0.1:49999"),
+            snapshot = sampleSnapshot(),
+        )
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithTag("starter-conflict-dialog").assertCountEquals(0)
+
+        composeRule.onNodeWithTag("home-starter-row-polish-writing").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("starter-conflict-dialog").assertIsDisplayed()
+
+        homeState = homeState.copy(authExpired = true)
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithTag("starter-conflict-dialog").assertCountEquals(0)
+
+        homeState = homeState.copy(authExpired = false)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home-starter-row-polish-writing").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("starter-conflict-dialog").assertIsDisplayed()
+
+        uiState = uiState.copy(selectedProjectId = "p-1")
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithTag("starter-conflict-dialog").assertCountEquals(0)
+
+        uiState = uiState.copy(selectedProjectId = null)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home-starter-row-polish-writing").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("starter-conflict-dialog").assertIsDisplayed()
+
+        uiState = uiState.copy(isSending = true)
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithTag("starter-conflict-dialog").assertCountEquals(0)
+    }
+
+    @Test
+    fun projectSessionInactiveDraftReconciliationPreservesNewAttachmentsAndEdits() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val pendingResults = ArrayDeque<CompletableDeferred<Result<String>>>()
+            val sessionRepo = object : ProjectSessionRepository {
+                override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
+                    Result.success(ProjectSessionDetail(ProjectSessionSummary(sessionId, "p1", sessionId, "idle")))
+
+                override suspend fun sendMessage(
+                    sessionId: String,
+                    text: String,
+                    selection: ChatModelOption?,
+                ): Result<String> = pendingResults.removeFirst().await()
+
+                override suspend fun sendMessage(
+                    sessionId: String,
+                    text: String,
+                    selection: ChatModelOption?,
+                    attachments: List<ChatAttachmentDraft>,
+                ): Result<String> = pendingResults.removeFirst().await()
+            }
+            val sessionVm = ProjectSessionViewModel(sessionRepo)
+            val attSent = sampleAttachment("att-sent", "sent.txt")
+            val attAddedWhilePending = sampleAttachment("att-new", "unsent.png")
+
+            sessionVm.openSession("sess-a", "Proj A")
+            runCurrent()
+            sessionVm.editInput("보내는 메시지")
+            sessionVm.addAttachment(attSent)
+
+            val firstDeferred = CompletableDeferred<Result<String>>()
+            pendingResults.addLast(firstDeferred)
+            sessionVm.sendMessage()
+            runCurrent()
+
+            sessionVm.addAttachment(attAddedWhilePending)
+            sessionVm.openSession("sess-b", "Proj B")
+            runCurrent()
+
+            firstDeferred.complete(Result.success("running"))
+            runCurrent()
+
+            sessionVm.openSession("sess-a", "Proj A")
+            runCurrent()
+            assertEquals("", sessionVm.state.value.inputText)
+            assertEquals(listOf(attAddedWhilePending), sessionVm.state.value.attachments)
+
+            sessionVm.editInput("두 번째 전송")
+            val secondDeferred = CompletableDeferred<Result<String>>()
+            pendingResults.addLast(secondDeferred)
+            sessionVm.sendMessage()
+            runCurrent()
+
+            sessionVm.editInput("전송 중 새로 작성한 초안")
+            sessionVm.openSession("sess-b", "Proj B")
+            runCurrent()
+
+            secondDeferred.complete(Result.success("running"))
+            runCurrent()
+
+            sessionVm.openSession("sess-a", "Proj A")
+            runCurrent()
+            assertEquals("전송 중 새로 작성한 초안", sessionVm.state.value.inputText)
+            assertTrue(sessionVm.state.value.attachments.isEmpty())
+
+            sessionVm.closeSession()
+            runCurrent()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun attachmentOnlyConflictHidesAppendAndPostAssistantFollowUpUsesConflictDialog() {
+        val attachment = sampleAttachment("att-only", "photo.png")
+        var state by mutableStateOf(
+            BriefingReducer.addAttachment(
+                BriefingUiState(
+                    sessionId = "sess-orch-1",
+                    messages = listOf(
+                        HomeChatMessage(
+                            id = "m-assistant",
+                            role = HomeChatRole.ASSISTANT,
+                            text = "요약을 마쳤어요.",
+                        ),
+                    ),
+                ),
+                attachment,
+            ),
+        )
+        var sendCount = 0
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).height(740.dp)) {
+                    BriefingScreen(
+                        home = HomeUiState(activeHost = sampleHost(), snapshot = sampleSnapshot()),
+                        state = state,
+                        unreadCount = 0,
+                        pendingConfirmCount = 0,
+                        estopActive = false,
+                        nowMs = 1_765_000_000_000L,
+                        onEdit = { state = BriefingReducer.edit(state, it) },
+                        onSend = { sendCount += 1 },
+                        onRetry = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenPairing = {},
+                        onOpenApprovals = {},
+                        activeScope = MobileScope.MOBILE_STANDARD.wire,
+                        onApplyStarter = { prompt, mode -> state = BriefingReducer.applyStarter(state, prompt, mode) },
+                        onUndoStarter = { state = BriefingReducer.undoStarter(state) },
+                        onDismissUndo = { state = BriefingReducer.dismissUndo(state) },
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithText("다음에 할 일 정리하기").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("starter-conflict-dialog").assertIsDisplayed()
+        composeRule.onAllNodesWithTag("starter-conflict-append").assertCountEquals(0)
+        composeRule.onAllNodesWithText("이어 붙이기").assertCountEquals(0)
+        composeRule.onNodeWithTag("starter-conflict-overwrite").performScrollTo().assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+
+        assertEquals("다음에 할 일을 정리해 주세요.", state.input)
+        assertEquals(listOf(attachment), state.attachments)
+        assertEquals(0, sendCount)
+    }
+
+    @Test
+    fun fontScale150WithUndoBannerAndCompactViewportReachesAllThreeStarterRows() {
+        var viewportHeightDp by mutableStateOf(740)
+        val state = BriefingReducer.applyStarter(
+            state = BriefingUiState(sessionId = "sess-orch-1"),
+            prompt = "아래 메모를 읽는 사람이 이해하기 쉽게 자연스럽게 다듬어 주세요.",
+            mode = StarterDraftApplyMode.INSERT,
+        )
+
+        composeRule.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(baseDensity.density, fontScale = 1.5f)) {
+                AgentFlowTheme(darkTheme = true) {
+                    Box(Modifier.width(360.dp).height(viewportHeightDp.dp)) {
+                        BriefingScreen(
+                            home = HomeUiState(activeHost = sampleHost(), snapshot = sampleSnapshot()),
+                            state = state,
+                            unreadCount = 0,
+                            pendingConfirmCount = 0,
+                            estopActive = false,
+                            nowMs = 1_765_000_000_000L,
+                            onEdit = {},
+                            onSend = {},
+                            onRetry = {},
+                            onOpenSettings = {},
+                            onOpenNotifications = {},
+                            onOpenHalt = {},
+                            onOpenPairing = {},
+                            onOpenApprovals = {},
+                            activeScope = MobileScope.MOBILE_STANDARD.wire,
+                        )
+                    }
+                }
+            }
+        }
+
+        for (heightDp in listOf(740, 480)) {
+            viewportHeightDp = heightDp
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("home-starter-undo-banner").assertIsDisplayed()
+            for (tag in listOf(
+                "home-starter-row-polish-writing",
+                "home-starter-row-organize-todos",
+                "home-starter-row-continue-project",
+            )) {
+                val bounds = composeRule.onNodeWithTag(tag)
+                    .performScrollTo()
+                    .assertIsDisplayed()
+                    .getUnclippedBoundsInRoot()
+                assertTrue((bounds.bottom - bounds.top).value >= 48f)
+                assertTrue(bounds.right.value <= 360.5f)
+            }
         }
     }
 }

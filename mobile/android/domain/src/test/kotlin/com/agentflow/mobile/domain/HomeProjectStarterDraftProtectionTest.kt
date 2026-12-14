@@ -103,6 +103,48 @@ class HomeProjectStarterDraftProtectionTest {
     }
 
     @Test
+    fun undoStarterPreservesAttachmentsAddedAfterStarterApply() {
+        val attExisting = sampleAttachment("att-1", "before.txt")
+        val attAddedAfter = sampleAttachment("att-2", "after.png")
+        val initial = BriefingReducer.addAttachment(
+            BriefingReducer.edit(BriefingUiState(sessionId = "sess-home"), "기존 초안"),
+            attExisting,
+        )
+
+        val applied = BriefingReducer.applyStarter(
+            state = initial,
+            prompt = "예시 문장입니다.",
+            mode = StarterDraftApplyMode.OVERWRITE,
+        )
+        val withNewAttachment = BriefingReducer.addAttachment(applied, attAddedAfter)
+        assertNotNull(withNewAttachment.activeUndoSnapshot)
+
+        val undone = BriefingReducer.undoStarter(withNewAttachment)
+        assertEquals("기존 초안", undone.input)
+        assertEquals(listOf(attExisting, attAddedAfter), undone.attachments)
+        assertEquals(listOf(attExisting, attAddedAfter), undone.draftsByTarget[HomeDraftTargetKey.HOME]?.attachments)
+        assertNull(undone.activeUndoSnapshot)
+    }
+
+    @Test
+    fun undoStarterIsInvalidatedAfterUserEditsText() {
+        val initial = BriefingReducer.edit(BriefingUiState(sessionId = "sess-home"), "기존 초안")
+        val applied = BriefingReducer.applyStarter(
+            state = initial,
+            prompt = "예시 문장입니다.",
+            mode = StarterDraftApplyMode.OVERWRITE,
+        )
+        assertNotNull(applied.activeUndoSnapshot)
+
+        val edited = BriefingReducer.edit(applied, "예시 문장입니다. 추가 수정")
+        assertNull(edited.activeUndoSnapshot)
+
+        val afterUndoAttempt = BriefingReducer.undoStarter(edited)
+        assertEquals("예시 문장입니다. 추가 수정", afterUndoAttempt.input)
+        assertNull(afterUndoAttempt.activeUndoSnapshot)
+    }
+
+    @Test
     fun requiresConfirmationCoversWhitespaceOnlyNewlinesAndAttachmentOnlyDrafts() {
         assertFalse(ComposerDraftProtection.requiresConfirmation("", emptyList()))
         assertTrue(ComposerDraftProtection.requiresConfirmation("   ", emptyList()))

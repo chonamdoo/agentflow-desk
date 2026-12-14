@@ -181,17 +181,40 @@ internal fun UnifiedChatComposer(
     var textFieldValue by remember {
         mutableStateOf(TextFieldValue(text = value, selection = TextRange(value.length)))
     }
+    var lastObservedValue by remember { mutableStateOf(value) }
+    val pendingEmittedTexts = remember { ArrayDeque<String>() }
     var appliedCursorRevision by remember { mutableIntStateOf(cursorToEndRevision) }
-    if (value != textFieldValue.text || cursorToEndRevision != appliedCursorRevision) {
+    if (cursorToEndRevision != appliedCursorRevision) {
+        pendingEmittedTexts.clear()
         textFieldValue = TextFieldValue(
             text = value,
             selection = TextRange(value.length),
         )
+        lastObservedValue = value
         appliedCursorRevision = cursorToEndRevision
+    } else if (value != lastObservedValue) {
+        lastObservedValue = value
+        if (value == textFieldValue.text) {
+            pendingEmittedTexts.clear()
+        } else {
+            val matchedIndex = pendingEmittedTexts.indexOfFirst { it == value }
+            if (matchedIndex >= 0) {
+                repeat(matchedIndex + 1) { pendingEmittedTexts.removeFirst() }
+            } else if (textFieldValue.composition == null || value.isEmpty()) {
+                pendingEmittedTexts.clear()
+                textFieldValue = TextFieldValue(
+                    text = value,
+                    selection = TextRange(value.length),
+                )
+            }
+        }
     }
-    LaunchedEffect(cursorToEndRevision, value) {
-        if (textFieldValue.text == value && textFieldValue.selection != TextRange(value.length) && cursorToEndRevision > 0 && appliedCursorRevision == cursorToEndRevision) {
-            textFieldValue = textFieldValue.copy(selection = TextRange(value.length))
+    LaunchedEffect(cursorToEndRevision) {
+        if (cursorToEndRevision > 0) {
+            val currentText = textFieldValue.text
+            if (textFieldValue.selection != TextRange(currentText.length)) {
+                textFieldValue = textFieldValue.copy(selection = TextRange(currentText.length))
+            }
         }
     }
     val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.55f) else tokens.fg.copy(alpha = 0.14f)
@@ -311,8 +334,13 @@ internal fun UnifiedChatComposer(
                 BasicTextField(
                     value = textFieldValue,
                     onValueChange = { updated ->
+                        val previousText = textFieldValue.text
                         textFieldValue = updated
-                        if (updated.text != value) {
+                        if (updated.text != previousText) {
+                            if (pendingEmittedTexts.size >= 16) {
+                                pendingEmittedTexts.removeFirst()
+                            }
+                            pendingEmittedTexts.addLast(updated.text)
                             activeVoice.cancelForManualEdit()
                             onEdit(updated.text)
                         }

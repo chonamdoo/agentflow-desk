@@ -213,10 +213,10 @@ fun BriefingScreen(
     LaunchedEffect(showStarterProjectPicker) {
         if (!showStarterProjectPicker) {
             if (focusComposerAfterPicker) {
-                composerFocus.requestFocus()
+                runCatching { composerFocus.requestFocus() }
                 focusComposerAfterPicker = false
             } else if (restoreStarterPickerFocus) {
-                starterPickerOpener?.requestFocus()
+                runCatching { starterPickerOpener?.requestFocus() }
                 restoreStarterPickerFocus = false
             }
         }
@@ -224,9 +224,32 @@ fun BriefingScreen(
 
     LaunchedEffect(pendingStarterConflict) {
         if (pendingStarterConflict == null && restoreConflictFocusTarget != null) {
-            restoreConflictFocusTarget?.requestFocus()
+            runCatching { restoreConflictFocusTarget?.requestFocus() }
             restoreConflictFocusTarget = null
         }
+    }
+
+    LaunchedEffect(
+        home.activeHost?.id,
+        home.activeHost?.baseUrl,
+        home.activeHost?.pairedAtEpochMs,
+        home.authExpired,
+        state.selectedProjectId,
+        state.isSending,
+    ) {
+        pendingStarterConflict = null
+        restoreConflictFocusTarget = null
+    }
+
+    LaunchedEffect(
+        home.activeHost?.id,
+        home.activeHost?.baseUrl,
+        home.activeHost?.pairedAtEpochMs,
+        home.authExpired,
+    ) {
+        showStarterProjectPicker = false
+        restoreStarterPickerFocus = false
+        focusComposerAfterPicker = false
     }
 
     val voiceController = rememberVoiceInputController(
@@ -263,7 +286,7 @@ fun BriefingScreen(
                         pendingStarterConflict = item to opener
                     } else {
                         onApplyStarter(action.prompt, StarterDraftApplyMode.INSERT)
-                        composerFocus.requestFocus()
+                        runCatching { composerFocus.requestFocus() }
                     }
                 }
             }
@@ -337,7 +360,7 @@ fun BriefingScreen(
             HomeStarterUndoBanner(
                 onUndo = {
                     onUndoStarter()
-                    composerFocus.requestFocus()
+                    runCatching { composerFocus.requestFocus() }
                 },
                 onDismiss = onDismissUndo,
             )
@@ -346,14 +369,21 @@ fun BriefingScreen(
         if (showFollowUps && writable && state.input.isEmpty() && !state.isSending && !state.isAwaitingReply &&
             state.messages.lastOrNull()?.let { it.role == HomeChatRole.ASSISTANT && !it.isError } == true
         ) {
+            val followUpFocus = remember { FocusRequester() }
+            val followUpStarter = remember {
+                HomeStarterItem(
+                    id = "post-assistant-next-steps",
+                    label = "다음에 할 일 정리하기",
+                    icon = HomeStarterIcon.CHECKLIST,
+                    action = HomeStarterAction.InsertPrompt("다음에 할 일을 정리해 주세요."),
+                )
+            }
             TextButton(
-                onClick = {
-                    onApplyStarter("다음에 할 일을 정리해 주세요.", StarterDraftApplyMode.INSERT)
-                    composerFocus.requestFocus()
-                },
+                onClick = { handleStarterSelected(followUpStarter, followUpFocus) },
                 modifier = Modifier
                     .padding(horizontal = AgentFlowSpacing.s4u)
-                    .heightIn(min = AgentFlowSpacing.s8u),
+                    .heightIn(min = AgentFlowSpacing.s8u)
+                    .focusRequester(followUpFocus),
             ) {
                 Text("다음에 할 일 정리하기")
             }
@@ -727,7 +757,13 @@ private fun HomeIdleCanvas(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+            .testTag("home-idle-scroll")
+            .padding(
+                start = AgentFlowSpacing.s4u,
+                end = AgentFlowSpacing.s4u,
+                top = AgentFlowSpacing.s2u,
+                bottom = AgentFlowSpacing.s4u,
+            ),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
     ) {
         if (hostStatus != null && hostStatus.mode != HostMode.NORMAL) {
@@ -888,70 +924,87 @@ private fun HomeStarterList(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
+    val groupShape = RoundedCornerShape(AgentFlowRadius.xl)
     Column(
         modifier = modifier
             .fillMaxWidth()
             .testTag("home-starter-list"),
-        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
     ) {
-        items.forEachIndexed { index, item ->
-            val rowFocus = remember(item.id) { FocusRequester() }
-            val tint = when (index) {
-                0 -> tokens.accent
-                1 -> tokens.running
-                else -> tokens.ember
-            }
-            val iconVector = when (item.icon) {
-                HomeStarterIcon.EDIT -> DsIcons.EditNote
-                HomeStarterIcon.CHECKLIST -> DsIcons.Checklist
-                HomeStarterIcon.FOLDER -> DsIcons.Folder
-            }
-            val actionLabel = if (item.action is HomeStarterAction.OpenProjectPicker) {
-                "프로젝트 목록 열기"
-            } else {
-                "입력창에 예시 채우기"
-            }
-            val shape = RoundedCornerShape(AgentFlowRadius.lg)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = AgentFlowSpacing.s8u)
-                    .clip(shape)
-                    .background(tokens.s1, shape)
-                    .border(AgentFlowBorder.hairline, tokens.line, shape)
-                    .focusRequester(rowFocus)
-                    .clickable(role = Role.Button, onClickLabel = actionLabel) { onSelect(item, rowFocus) }
-                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s3u)
-                    .testTag("home-starter-row-${item.id}"),
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(RoundedCornerShape(AgentFlowRadius.md))
-                        .background(tint.copy(alpha = 0.14f), RoundedCornerShape(AgentFlowRadius.md)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = iconVector,
-                        contentDescription = null,
-                        tint = tint,
-                        modifier = Modifier.size(18.dp),
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(groupShape)
+                .background(tokens.s1, groupShape)
+                .border(AgentFlowBorder.hairline, tokens.line, groupShape)
+                .testTag("home-starter-group"),
+        ) {
+            items.forEachIndexed { index, item ->
+                if (index > 0) {
+                    HorizontalDivider(
+                        thickness = AgentFlowBorder.hairline,
+                        color = tokens.line,
                     )
                 }
-                Text(
-                    text = item.label,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = tokens.fg,
-                    modifier = Modifier.weight(1f),
-                )
-                Icon(
-                    imageVector = DsIcons.Chevron,
-                    contentDescription = null,
-                    tint = tokens.fg3,
-                    modifier = Modifier.size(16.dp),
-                )
+                val rowFocus = remember(item.id) { FocusRequester() }
+                val tint = when (item.icon) {
+                    HomeStarterIcon.EDIT -> tokens.accent
+                    HomeStarterIcon.CHECKLIST -> tokens.done
+                    HomeStarterIcon.FOLDER -> tokens.running
+                }
+                val iconVector = when (item.icon) {
+                    HomeStarterIcon.EDIT -> DsIcons.EditNote
+                    HomeStarterIcon.CHECKLIST -> DsIcons.Checklist
+                    HomeStarterIcon.FOLDER -> DsIcons.Folder
+                }
+                val trailingIcon = if (item.action is HomeStarterAction.OpenProjectPicker) {
+                    DsIcons.Chevron
+                } else {
+                    DsIcons.ArrowUpRight
+                }
+                val actionLabel = if (item.action is HomeStarterAction.OpenProjectPicker) {
+                    "프로젝트 목록 열기"
+                } else {
+                    "입력창에 예시 채우기"
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .focusRequester(rowFocus)
+                        .clickable(role = Role.Button, onClickLabel = actionLabel) { onSelect(item, rowFocus) }
+                        .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u)
+                        .testTag("home-starter-row-${item.id}"),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(AgentFlowRadius.md))
+                            .background(tint.copy(alpha = 0.16f), RoundedCornerShape(AgentFlowRadius.md)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = iconVector,
+                            contentDescription = null,
+                            tint = tint,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Text(
+                        text = item.label,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = tokens.fg,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        imageVector = trailingIcon,
+                        contentDescription = null,
+                        tint = tokens.fg3,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
             }
         }
         Text(
@@ -961,7 +1014,6 @@ private fun HomeStarterList(
             textAlign = TextAlign.Center,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = AgentFlowSpacing.s1u)
                 .testTag("home-starter-hint"),
         )
     }
@@ -1104,15 +1156,17 @@ private fun StarterDraftConflictDialog(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
-                    StarterConflictActionButton(
-                        label = "이어 붙이기",
-                        primary = true,
-                        testTag = "starter-conflict-append",
-                        onClick = onAppend,
-                    )
+                    if (existingText.isNotEmpty()) {
+                        StarterConflictActionButton(
+                            label = "이어 붙이기",
+                            primary = true,
+                            testTag = "starter-conflict-append",
+                            onClick = onAppend,
+                        )
+                    }
                     StarterConflictActionButton(
                         label = "덮어쓰기",
-                        primary = false,
+                        primary = existingText.isEmpty(),
                         testTag = "starter-conflict-overwrite",
                         onClick = onOverwrite,
                     )
@@ -1767,7 +1821,7 @@ private fun HomeComposerContextRow(
     var restoreFocus by remember { mutableStateOf(false) }
     LaunchedEffect(expanded, disabled) {
         if (!expanded && restoreFocus && !disabled) {
-            opener.requestFocus()
+            runCatching { opener.requestFocus() }
             restoreFocus = false
         }
     }

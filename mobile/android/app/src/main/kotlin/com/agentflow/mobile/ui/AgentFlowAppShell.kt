@@ -393,15 +393,25 @@ fun AgentFlowAppShell(
     val rail = currentTab != null && LocalConfiguration.current.screenWidthDp >= 600
     val openSession: (String, String) -> Unit = { id, title -> push(AppDestination.ProjectSession(id, title)) }
     var lastHost by remember { mutableStateOf(activeHost) }
+    var lastAuthExpired by remember { mutableStateOf(false) }
     LaunchedEffect(activeHost, homeState.authExpired) {
+        val hostIdentityChanged = lastHost?.id != activeHost?.id ||
+            lastHost?.baseUrl != activeHost?.baseUrl ||
+            lastHost?.pairedAtEpochMs != activeHost?.pairedAtEpochMs
+        val authJustExpired = homeState.authExpired && !lastAuthExpired
         if (lastHost != activeHost || homeState.authExpired) {
-            briefingViewModel.syncSession(false, null)
-            if (lastHost?.id != activeHost?.id || lastHost?.baseUrl != activeHost?.baseUrl ||
-                lastHost?.pairedAtEpochMs != activeHost?.pairedAtEpochMs || homeState.authExpired
-            ) roomThreadViewModel.resetConnection()
+            if (hostIdentityChanged || authJustExpired) {
+                briefingViewModel.resetConnection()
+                botLiveViewModel.resetConnection()
+                projectSessionViewModel.resetConnection()
+                roomThreadViewModel.resetConnection()
+            } else {
+                briefingViewModel.syncSession(false, null)
+            }
             if (lastHost != null && lastHost != activeHost && currentKey is AppDestination.ProjectSession) pop()
             lastHost = activeHost
         }
+        lastAuthExpired = homeState.authExpired
     }
     LaunchedEffect(activeHost?.id, activeHost?.baseUrl, homeState.authExpired) {
         settingsViewModel.resetAccountFailoverForConnectionChange()
