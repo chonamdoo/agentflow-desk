@@ -20,10 +20,7 @@ export interface ConnectorCardsProps {
     config: Record<string, unknown>,
     connectorId: string | null,
   ) => Promise<void>;
-  readonly onDisconnect: (
-    provider: MessengerProvider,
-    connectorId: string | null,
-  ) => Promise<void>;
+  readonly onDisconnect: (provider: MessengerProvider, connectorId: string | null) => Promise<void>;
   readonly onTestDelivery: (
     provider: MessengerProvider,
     input: { channelId: string; text?: string; dryRun: boolean },
