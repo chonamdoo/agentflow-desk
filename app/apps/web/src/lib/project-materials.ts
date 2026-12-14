@@ -75,6 +75,9 @@ export function classifyMaterialApiError(error: unknown): MaterialSendErrorKind 
     if (KNOWN_MATERIAL_ERROR_CODES.has(code)) {
       return code as MaterialRefErrorCode;
     }
+    if (code === "route_unsupported") {
+      return "route_unsupported";
+    }
     if (error.status === 410) {
       return "material_unavailable";
     }
@@ -101,6 +104,9 @@ export function classifyMaterialApiError(error: unknown): MaterialSendErrorKind 
     if (KNOWN_MATERIAL_ERROR_CODES.has(code)) {
       return code as MaterialRefErrorCode;
     }
+    if (code === "route_unsupported") {
+      return "route_unsupported";
+    }
     if (status === 410) return "material_unavailable";
     if (status === 403) return "material_permission_denied";
     if (status === 501 || code === "capability_unavailable") return "unsupported";
@@ -109,14 +115,24 @@ export function classifyMaterialApiError(error: unknown): MaterialSendErrorKind 
   return null;
 }
 
+export function formatMaterialLabel(title: string, relPath: string): string {
+  const cleanTitle = title.trim();
+  const cleanPath = relPath.trim();
+  if (!cleanTitle || cleanTitle === cleanPath) return cleanPath;
+  return `${cleanTitle} (${cleanPath})`;
+}
+
 export function buildMaterialDraftPrompt(
   lang: UiLanguage,
   item: Pick<ProjectMaterialItem, "title" | "relPath">,
 ): string {
-  const label = item.title.trim() || item.relPath;
+  const cleanTitle = item.title.trim();
+  const cleanPath = item.relPath.trim();
+  const label =
+    !cleanTitle || cleanTitle === cleanPath ? `"${cleanPath}"` : `"${cleanTitle}" (${cleanPath})`;
   return lang === "en"
-    ? `Review "${label}" (${item.relPath}) and help me with the next step.`
-    : `"${label}" (${item.relPath}) 자료를 바탕으로 다음 작업을 정리해 주세요.`;
+    ? `Review ${label} and help me with the next step.`
+    : `${label} 자료를 바탕으로 다음 작업을 정리해 주세요.`;
 }
 
 export interface ProjectMaterialsCopy {
@@ -168,7 +184,7 @@ const KO_COPY: ProjectMaterialsCopy = {
   previewTruncatedNotice: "파일이 커서 앞부분만 표시했습니다.",
   useInDraftAction: "초안에 연결",
   linkedBadge: "연결됨",
-  draftBanner: (title, relPath) => `연결된 자료: ${title} (${relPath})`,
+  draftBanner: (title, relPath) => `연결된 자료: ${formatMaterialLabel(title, relPath)}`,
   draftUnlink: "자료 연결 해제",
   draftRefresh: "자료 다시 불러오기",
   sendBlockedTitle: "연결된 자료를 확인할 수 없어 전송을 멈췄습니다",
@@ -232,7 +248,7 @@ const EN_COPY: ProjectMaterialsCopy = {
   previewTruncatedNotice: "Preview truncated because the file is large.",
   useInDraftAction: "Use in draft",
   linkedBadge: "Linked",
-  draftBanner: (title, relPath) => `Linked material: ${title} (${relPath})`,
+  draftBanner: (title, relPath) => `Linked material: ${formatMaterialLabel(title, relPath)}`,
   draftUnlink: "Unlink material",
   draftRefresh: "Refresh material",
   sendBlockedTitle: "Send paused until linked material is resolved",

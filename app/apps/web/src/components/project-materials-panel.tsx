@@ -12,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
-import { ago } from "@/lib/format";
+import { agoLocalized } from "@/lib/format";
 import {
   applySuggestionDraftText,
   attachmentIdsOf,
@@ -430,11 +430,15 @@ export function ProjectMaterialsPanel({
                     <p className="break-words text-sm font-medium leading-snug text-[var(--fg)]">
                       {item.title}
                     </p>
-                    <p className="truncate font-mono text-3xs text-[var(--fg3)]">{item.relPath}</p>
+                    {item.title.trim() !== item.relPath.trim() && (
+                      <p className="truncate font-mono text-3xs text-[var(--fg3)]">
+                        {item.relPath}
+                      </p>
+                    )}
                     {item.excerpt && (
                       <p className="line-clamp-2 text-xs text-[var(--fg2)]">{item.excerpt}</p>
                     )}
-                    <p className="text-3xs text-[var(--fg3)]">{ago(item.mtime)}</p>
+                    <p className="text-3xs text-[var(--fg3)]">{agoLocalized(item.mtime, lang)}</p>
                   </div>
                   <div className="flex flex-wrap items-center gap-[var(--s2u)]">
                     <Button
@@ -488,9 +492,11 @@ export function ProjectMaterialsPanel({
                 <h4 className="mt-[var(--s1u)] break-words text-sm font-medium text-[var(--fg)]">
                   {activePreview.title}
                 </h4>
-                <p className="mt-[var(--s0_5u)] font-mono text-3xs text-[var(--fg3)]">
-                  {activePreview.relPath}
-                </p>
+                {activePreview.title.trim() !== activePreview.relPath.trim() && (
+                  <p className="mt-[var(--s0_5u)] font-mono text-3xs text-[var(--fg3)]">
+                    {activePreview.relPath}
+                  </p>
+                )}
               </div>
               <Button
                 type="button"

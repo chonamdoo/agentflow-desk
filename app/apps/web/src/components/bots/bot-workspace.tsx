@@ -1837,11 +1837,23 @@ export function BotWorkspace({
   ]);
   const checklistStateRef = useRef(checklistStateByKey);
   checklistStateRef.current = checklistStateByKey;
+  const checklistSeqRef = useRef(0);
+  const checklistItemSeqRef = useRef<Record<string, number>>({});
+  const checklistPendingItemsRef = useRef<Record<string, Set<string>>>({});
 
   const handleToggleChecklistItem = useCallback(
     async (botId: string, blockId: string, itemId: string, nextChecked: boolean) => {
       if (!resultChecklistsSupported) return;
       const stateKey = `${botId}:${blockId}`;
+      const itemKey = `${stateKey}:${itemId}`;
+      const reqSeq = ++checklistSeqRef.current;
+      checklistItemSeqRef.current[itemKey] = reqSeq;
+      let pendingSet = checklistPendingItemsRef.current[stateKey];
+      if (!pendingSet) {
+        pendingSet = new Set<string>();
+        checklistPendingItemsRef.current[stateKey] = pendingSet;
+      }
+      pendingSet.add(itemId);
       const prevBlock = checklistStateRef.current[stateKey];
       const baseItems = prevBlock?.items ?? {};
       const prevChecked = baseItems[itemId] ?? !nextChecked;
@@ -1863,21 +1875,42 @@ export function BotWorkspace({
         checked: nextChecked,
         ...(effectiveConversationId ? { conversationId: effectiveConversationId } : {}),
       });
+      const isLatestForItem = checklistItemSeqRef.current[itemKey] === reqSeq;
+      if (isLatestForItem) {
+        pendingSet.delete(itemId);
+      }
+      const nextPendingItemId = pendingSet.size > 0 ? (Array.from(pendingSet)[0] ?? null) : null;
       if (result.ok) {
-        const nextItems: Record<string, boolean> = {};
-        for (const item of result.checklist.items) {
-          nextItems[item.itemId] = item.checked;
-        }
-        setChecklistOverrideByKey((prev) => ({
-          ...prev,
-          [stateKey]: {
-            items: nextItems,
-            conversationId: result.checklist.conversationId,
-            readOnly: false,
-            pendingItemId: null,
-            error: null,
-          },
-        }));
+        setChecklistOverrideByKey((prev) => {
+          const mergedItems: Record<string, boolean> = {
+            ...baseItems,
+            ...(prev[stateKey]?.items ?? {}),
+          };
+          for (const item of result.checklist.items) {
+            const otherKey = `${stateKey}:${item.itemId}`;
+            const otherSeq = checklistItemSeqRef.current[otherKey] ?? 0;
+            if (item.itemId === itemId) {
+              if (isLatestForItem) {
+                mergedItems[item.itemId] = item.checked;
+              }
+            } else if (!pendingSet.has(item.itemId) && otherSeq <= reqSeq) {
+              mergedItems[item.itemId] = item.checked;
+            }
+          }
+          return {
+            ...prev,
+            [stateKey]: {
+              items: mergedItems,
+              conversationId: result.checklist.conversationId,
+              readOnly: false,
+              pendingItemId: nextPendingItemId,
+              error: prev[stateKey]?.error ?? null,
+            },
+          };
+        });
+        return;
+      }
+      if (!isLatestForItem) {
         return;
       }
       const formatted = formatChecklistErrorMessage(lang, result.code, result.statusCode);
@@ -1889,7 +1922,7 @@ export function BotWorkspace({
             prev[stateKey]?.conversationId ?? prevBlock?.conversationId ?? activeConversationId,
           readOnly:
             formatted.readOnly || (prev[stateKey]?.readOnly ?? prevBlock?.readOnly ?? false),
-          pendingItemId: null,
+          pendingItemId: nextPendingItemId,
           error: { code: result.code, message: formatted.message },
         },
       }));

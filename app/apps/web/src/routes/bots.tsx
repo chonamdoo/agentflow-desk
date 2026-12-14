@@ -143,6 +143,64 @@ export interface BotsPageProps {
   readonly onTicketDispatched?: (ticket: CardTicketDispatch) => void;
 }
 
+export async function dispatchBotMessageOrFallback(
+  botId: string,
+  prompt: string,
+  opts: {
+    readonly conversationId?: string;
+    readonly clientMessageId: string;
+    readonly projectId?: string;
+    readonly materialRef?: import("@codeden/contracts").MaterialRef;
+  },
+): Promise<
+  | {
+      readonly kind: "chat";
+      readonly result: Extract<Awaited<ReturnType<typeof postBotMessage>>, { readonly ok: true }>;
+    }
+  | {
+      readonly kind: "run";
+      readonly result: Extract<Awaited<ReturnType<typeof postBotRun>>, { readonly ok: true }>;
+    }
+  | {
+      readonly kind: "error";
+      readonly error: string;
+      readonly code?: string;
+      readonly statusCode?: number;
+      readonly fromChat: boolean;
+    }
+> {
+  const chatResult = await postBotMessage(botId, {
+    content: prompt,
+    conversationId: opts.conversationId,
+    clientMessageId: opts.clientMessageId,
+    ...(opts.projectId ? { projectId: opts.projectId } : {}),
+    ...(opts.materialRef ? { materialRef: opts.materialRef } : {}),
+  });
+  if (chatResult.ok) {
+    return { kind: "chat", result: chatResult };
+  }
+  if (!chatResult.fallbackToRuns || opts.materialRef) {
+    return {
+      kind: "error",
+      error: chatResult.error,
+      code: opts.materialRef && chatResult.fallbackToRuns ? "route_unsupported" : chatResult.code,
+      statusCode:
+        opts.materialRef && chatResult.fallbackToRuns
+          ? (chatResult.statusCode ?? 501)
+          : chatResult.statusCode,
+      fromChat: true,
+    };
+  }
+  const runResult = await postBotRun(botId, {
+    prompt,
+    ...(opts.projectId ? { projectId: opts.projectId } : {}),
+  });
+  if (!runResult.ok) {
+    return { kind: "error", error: runResult.error, fromChat: false };
+  }
+  return { kind: "run", result: runResult };
+}
+
 export function BotsPage(props: BotsPageProps = {}) {
   const epoch = useComposerDraftAuthEpoch();
   return <ScopedBotsPage key={epoch} {...props} />;
@@ -1169,14 +1227,14 @@ function ScopedBotsPage({
           : `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       try {
         const currentConversationId = botTranscriptsRef.current[botId]?.conversationId ?? undefined;
-        const chatResult = await postBotMessage(botId, {
-          content: trimmed,
+        const outcome = await dispatchBotMessageOrFallback(botId, trimmed, {
           conversationId: currentConversationId,
           clientMessageId,
-          ...(projectId ? { projectId } : {}),
-          ...(materialRef ? { materialRef } : {}),
+          projectId,
+          materialRef,
         });
-        if (chatResult.ok) {
+        if (outcome.kind === "chat") {
+          const chatResult = outcome.result;
           if (mountedRef.current) {
             const currentTranscript =
               botTranscriptsRef.current[botId] ?? createEmptyBotTranscript(botId);
@@ -1198,25 +1256,17 @@ function ScopedBotsPage({
           return true;
         }
         if (!mountedRef.current) return false;
-        if (!chatResult.fallbackToRuns) {
-          setDispatchError(chatResult.error);
+        if (outcome.kind === "error") {
+          setDispatchError(outcome.error);
+          if (!outcome.fromChat) return false;
           return {
             ok: false,
-            error: chatResult.error,
-            code: chatResult.code,
-            statusCode: chatResult.statusCode,
+            error: outcome.error,
+            code: outcome.code,
+            statusCode: outcome.statusCode,
           };
         }
-        const result = await postBotRun(botId, {
-          prompt: trimmed,
-          ...(projectId ? { projectId } : {}),
-        });
-        if (!result.ok) {
-          if (mountedRef.current) {
-            setDispatchError(result.error);
-          }
-          return false;
-        }
+        const result = outcome.result;
         if (mountedRef.current) {
           setBotRunsByBotId((prev) => {
             const existing = prev[botId] ?? [];

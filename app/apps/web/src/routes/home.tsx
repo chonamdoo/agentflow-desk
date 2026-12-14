@@ -15,7 +15,7 @@ import {
   type HomeProjectRequestController,
   useHomeProjectRequestController,
 } from "@/components/orchestration/home-project-request-controller";
-import { RoleChat } from "@/components/orchestration/role-chat";
+import { RoleChat, roleDraftKey, useRoleSession } from "@/components/orchestration/role-chat";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import { RequestExample, RequestHeading } from "@/components/request-example";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
@@ -531,7 +531,9 @@ function OrchestratorEmpty({
 
 export function HomePage() {
   const { lang } = useI18n();
-  const homeController = useHomeProjectRequestController();
+  const session = useRoleSession("orchestrator", null);
+  const activeDraftKey = session ? session.id : roleDraftKey("orchestrator", null);
+  const homeController = useHomeProjectRequestController(activeDraftKey);
   const pinnedBanner =
     homeController.selectedMaterial || homeController.materialBlocked ? (
       <MaterialDraftBanner

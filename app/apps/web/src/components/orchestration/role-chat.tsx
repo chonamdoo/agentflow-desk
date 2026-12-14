@@ -425,26 +425,43 @@ export function StartComposer({
           </>
         }
         options={
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-            {activeHomeController ? (
-              <HomeProjectTargetPicker
-                projects={activeHomeController.projects}
-                selectedProjectId={activeHomeController.selectedProjectId}
-                disabled={isBusy}
-                onSelect={activeHomeController.setSelectedProjectId}
-              />
-            ) : null}
-            {role === "orchestrator" ? (
-              <span
-                className="inline-flex max-w-full items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 text-3xs font-medium text-[var(--human,var(--status-running))]"
-                data-testid="execution-location-bar"
-              >
-                <Lock className="size-2.5 shrink-0" />
-                {t("role.readonlyNoWorktree")}
-              </span>
+          activeHomeController || role === "orchestrator" ? (
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-[var(--s1_5u)]">
+              {activeHomeController ? (
+                <HomeProjectTargetPicker
+                  projects={activeHomeController.projects}
+                  selectedProjectId={activeHomeController.selectedProjectId}
+                  disabled={isBusy}
+                  onSelect={activeHomeController.setSelectedProjectId}
+                />
+              ) : null}
+              {role === "orchestrator" ? (
+                <span
+                  className="inline-flex max-w-full items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 text-3xs font-medium text-[var(--human,var(--status-running))]"
+                  data-testid="execution-location-bar"
+                >
+                  <Lock className="size-2.5 shrink-0" />
+                  {t("role.readonlyNoWorktree")}
+                </span>
+              ) : null}
+            </div>
+          ) : undefined
+        }
+        footer={
+          <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-[var(--s3u)] gap-y-[var(--s1u)]">
+            {projectScope ? (
+              <div className="flex min-w-0" data-testid="execution-location-bar">
+                <span
+                  className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 font-medium text-[var(--human,var(--status-running))]"
+                  title={projectScope}
+                >
+                  <Lock className="size-2.5 shrink-0" />
+                  <span className="min-w-0 truncate">{projectScope}</span>
+                </span>
+              </div>
             ) : null}
             <span
-              className="min-w-0 break-keep px-1 text-2xs text-muted-foreground [overflow-wrap:anywhere]"
+              className="min-w-0 break-keep text-2xs text-muted-foreground [overflow-wrap:anywhere]"
               data-testid="role-first-message-hint"
             >
               {t("role.firstMessageStarts", {
@@ -452,19 +469,6 @@ export function StartComposer({
               })}
             </span>
           </div>
-        }
-        footer={
-          projectScope ? (
-            <div className="flex min-w-0 flex-1" data-testid="execution-location-bar">
-              <span
-                className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 font-medium text-[var(--human,var(--status-running))]"
-                title={projectScope}
-              >
-                <Lock className="size-2.5 shrink-0" />
-                <span className="min-w-0 truncate">{projectScope}</span>
-              </span>
-            </div>
-          ) : undefined
         }
       >
         <Button
@@ -588,7 +592,7 @@ export function RoleChat({
         </header>
       )}
       <div
-        className="flex min-h-28 min-w-0 flex-1 flex-col overflow-y-auto scroll-py-3 scroll-thin"
+        className="flex min-h-16 min-w-0 flex-1 flex-col overflow-y-auto scroll-py-3 scroll-thin sm:min-h-28"
         data-testid="role-chat-starters"
       >
         {starters}

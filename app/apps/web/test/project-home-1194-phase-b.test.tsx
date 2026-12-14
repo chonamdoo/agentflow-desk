@@ -27,8 +27,15 @@ import { AssistantMessage } from "@/components/thread/messages";
 import type { CodeDenClient } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
-import { type MaterialDraftRef, toMaterialDraftRef } from "@/lib/project-materials";
+import { agoLocalized } from "@/lib/format";
+import {
+  buildMaterialDraftPrompt,
+  formatMaterialLabel,
+  type MaterialDraftRef,
+  toMaterialDraftRef,
+} from "@/lib/project-materials";
 import { sendToSession } from "@/lib/send-to-session";
+import { dispatchBotMessageOrFallback } from "@/routes/bots";
 import { HomePage } from "@/routes/home";
 import { NewSessionPage } from "@/routes/new-session";
 import { PmPage } from "@/routes/pm";
@@ -485,7 +492,7 @@ describe("Issue #1194 Phase B Web: B1 recent materials browse, preview, and draf
       sendToSession(client, pmSession, { text: "PM direct" }, "send", {
         materialRef: sampleMaterialRef,
       }),
-    ).rejects.toMatchObject({ status: 501, code: "unsupported" });
+    ).rejects.toMatchObject({ status: 501, code: "route_unsupported" });
     expect(sendRole).not.toHaveBeenCalled();
     expect(sendMessage).not.toHaveBeenCalled();
 
@@ -1108,6 +1115,236 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
     expect(secondPayload?.materialRef).toBeUndefined();
     expect(secondPayload?.clientMessageId).not.toBe(firstPayload?.clientMessageId);
   });
+
+  it("blocks POST /api/bots/:id/runs fallback when materialRef is attached, preserving draft and showing route_unsupported", async () => {
+    const fetchCalls: { url: string; method: string }[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const method = init?.method ?? "GET";
+      fetchCalls.push({ url, method });
+      if (url.includes("/api/bots/bot-event/messages")) {
+        return new Response(
+          JSON.stringify({ error: { code: "not_found", message: "messages route unavailable" } }),
+          { status: 404, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/bots/bot-event/runs")) {
+        return new Response(
+          JSON.stringify({
+            run: {
+              runId: "run-fallback-1",
+              botId: "bot-event",
+              status: "running",
+              prompt: "plain",
+              startedAt: 1700000000000,
+              updatedAt: 1700000000000,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    try {
+      const client = makeBotClient(
+        makePhaseBCapabilities({ materials: true, materialRefGuard: true, resultChecklists: true }),
+      );
+      const botMaterial: MaterialDraftRef = toMaterialDraftRef(MATERIAL_DOC);
+      renderWithClient(
+        <BotMaterialHarness
+          initialMaterial={botMaterial}
+          onRunBot={async (botId, prompt, projectId, materialRef) => {
+            const out = await dispatchBotMessageOrFallback(botId, prompt, {
+              clientMessageId: "cm-guard-1",
+              projectId,
+              materialRef,
+            });
+            if (out.kind === "error") {
+              return { ok: false, error: out.error, code: out.code, statusCode: out.statusCode };
+            }
+            return true;
+          }}
+          onSendRoomMessage={vi.fn()}
+        />,
+        client,
+      );
+
+      const botInput = await screen.findByTestId("bot-run-prompt-input");
+      fireEvent.change(botInput, { target: { value: "자료 포함 봇 요청" } });
+      fireEvent.submit(screen.getByTestId("bot-run-form"));
+
+      const blocked = await screen.findByTestId("bot-material-send-blocked");
+      expect(blocked.getAttribute("data-error-code")).toBe("route_unsupported");
+      expect(fetchCalls.filter((c) => c.url.includes("/api/bots/bot-event/runs"))).toHaveLength(0);
+      expect((botInput as HTMLTextAreaElement).value).toBe("자료 포함 봇 요청");
+      expect(screen.getByTestId("bot-mat-state").textContent).toBe("mat-event-plan");
+
+      const plainFallback = await dispatchBotMessageOrFallback("bot-event", "plain", {
+        clientMessageId: "cm-plain-1",
+      });
+      expect(plainFallback.kind).toBe("run");
+      expect(fetchCalls.filter((c) => c.url.includes("/api/bots/bot-event/runs"))).toHaveLength(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("wires HomePage useHomeProjectRequestController with existing orchestrator session draftKey", async () => {
+    const base = createMockClient();
+    const baseSnap = await base.getSnapshot();
+    const template = baseSnap.projects[0];
+    const agentTemplate = baseSnap.sessions.find((s) => s.role === "agent");
+    if (!template || !agentTemplate) throw new Error("expected mock project and session");
+    const localProject = makeLocalProject(template, "p-notes", "행사 준비", "/work/event");
+    const orchSession: Session = {
+      ...agentTemplate,
+      id: "s-orch-existing",
+      role: "orchestrator",
+      projectId: null,
+      rootThreadId: "t-orch-existing",
+      status: "idle",
+      archivedAt: null,
+    };
+    const sendHomeProjectRequest = vi.fn().mockResolvedValueOnce({
+      kind: "delivered",
+      bindingId: "bind-orch-1",
+      homeMessageId: "hm-orch-1",
+      projectId: "p-notes",
+      sessionId: "s-pm-notes",
+    });
+    const client: CodeDenClient = {
+      ...base,
+      orchestration: { ...base.orchestration, sendHomeProjectRequest },
+      getSnapshot: async () => ({
+        ...baseSnap,
+        projects: [localProject],
+        sessions: [orchSession],
+        roleSessions: { orchestrator: orchSession.id, pms: {} },
+        capabilities: makePhaseBCapabilities({ materials: true, materialRefGuard: true }),
+      }),
+      getSessionSnapshot: async () => ({
+        seq: 1,
+        session: orchSession,
+        threads: [
+          {
+            id: "t-orch-existing",
+            sessionId: orchSession.id,
+            parentThreadId: null,
+            parentItemId: null,
+            title: null,
+            agentType: null,
+            createdAt: orchSession.createdAt,
+          },
+        ],
+        turns: [],
+        items: [],
+        earlierTurns: 0,
+      }),
+      getSessionDetail: async () => ({
+        session: orchSession,
+        items: [],
+        pendingApprovals: [],
+        queuedMessages: 0,
+        usage: null,
+        followups: null,
+        startMeta: null,
+      }),
+      projectMaterials: {
+        list: vi.fn().mockResolvedValue({ projectId: "p-notes", items: [MATERIAL_DOC] }),
+        preview: vi.fn(),
+      },
+    };
+
+    renderWithClient(<HomePage />, client, { withRouter: true });
+    const targetSelect = await screen.findByTestId("home-project-target-select");
+    fireEvent.change(targetSelect, { target: { value: "p-notes" } });
+    expect(getDraft(useComposerStore.getState(), orchSession.id).recipient?.id).toBe("p-notes");
+
+    await screen.findByTestId("home-materials-select-mat-event-plan");
+    fireEvent.click(screen.getByTestId("home-materials-select-mat-event-plan"));
+    expect(getDraft(useComposerStore.getState(), orchSession.id).text).toContain(
+      "가을 행사 기획안",
+    );
+
+    const textarea = await waitFor(() => {
+      const el = document.querySelector("textarea");
+      if (!el) throw new Error("expected Home existing orchestrator composer textarea");
+      return el;
+    });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() => {
+      expect(sendHomeProjectRequest).toHaveBeenCalledTimes(1);
+    });
+    expect(sendHomeProjectRequest.mock.calls[0]?.[0]?.materialRef).toEqual({
+      id: "mat-event-plan",
+      projectId: "p-notes",
+      sha256: SHA_V1,
+      kind: "document",
+    });
+  });
+
+  it("localizes relative time in Korean and avoids duplicate filename when title equals relPath", async () => {
+    const now = Date.parse("2026-12-14T12:00:00Z");
+    expect(agoLocalized("2026-12-14T11:59:40Z", "ko", now)).toBe("방금 전");
+    expect(agoLocalized("2026-12-14T11:57:00Z", "ko", now)).toBe("3분 전");
+    expect(agoLocalized("2026-12-14T10:00:00Z", "ko", now)).toBe("2시간 전");
+    expect(agoLocalized("2026-12-13T12:00:00Z", "ko", now)).toBe("어제");
+    expect(agoLocalized("2026-12-09T12:00:00Z", "ko", now)).toBe("5일 전");
+    expect(agoLocalized("2026-12-14T11:59:40Z", "en", now)).toBe("just now");
+
+    expect(formatMaterialLabel("guests.txt", "guests.txt")).toBe("guests.txt");
+    expect(formatMaterialLabel("가을 행사 기획안", "docs/event-plan.md")).toBe(
+      "가을 행사 기획안 (docs/event-plan.md)",
+    );
+    expect(
+      buildMaterialDraftPrompt("ko", { title: "guests.txt", relPath: "guests.txt" }),
+    ).not.toContain("(guests.txt)");
+    expect(
+      buildMaterialDraftPrompt("ko", { title: "가을 행사 기획안", relPath: "docs/event-plan.md" }),
+    ).toContain("(docs/event-plan.md)");
+
+    const base = createMockClient();
+    const baseSnap = await base.getSnapshot();
+    const template = baseSnap.projects[0];
+    if (!template) throw new Error("expected mock project");
+    const localProject = makeLocalProject(template, "p-notes", "행사 준비", "/work/event");
+    const sameNameItem: ProjectMaterialItem = {
+      ...MATERIAL_NOTES,
+      materialId: "mat-same-name",
+      title: "guests.txt",
+      relPath: "guests.txt",
+      mtime: new Date().toISOString(),
+    };
+    const client: CodeDenClient = {
+      ...base,
+      getSnapshot: async () => ({
+        ...baseSnap,
+        projects: [localProject],
+        sessions: [],
+        roleSessions: { orchestrator: null, pms: {} },
+        capabilities: makePhaseBCapabilities({ materials: true, materialRefGuard: true }),
+      }),
+      projectMaterials: {
+        list: vi.fn().mockResolvedValue({ projectId: "p-notes", items: [sameNameItem] }),
+        preview: vi.fn(),
+      },
+    };
+
+    renderWithClient(<PmPage projectId="p-notes" />, client);
+    const card = await screen.findByTestId("pm-materials-card-mat-same-name");
+    expect(card.textContent).toContain("방금 전");
+    expect(card.textContent).not.toContain("just now");
+    expect(card.textContent?.match(/guests\.txt/g)).toHaveLength(1);
+
+    fireEvent.click(screen.getByTestId("pm-materials-select-mat-same-name"));
+    const pill = screen.getByTestId("pm-material-draft-pill");
+    expect(pill.textContent).toContain("guests.txt");
+    expect(pill.textContent).not.toContain("guests.txt (guests.txt)");
+  });
 });
 
 describe("Issue #1194 Phase B Web: B2 1:1 bot result-card checklist persistence", () => {
@@ -1273,6 +1510,105 @@ describe("Issue #1194 Phase B Web: B2 1:1 bot result-card checklist persistence"
     expect(onToggleResultChecklistItem).not.toHaveBeenCalled();
     expect(onSubmitGenUiForm).not.toHaveBeenCalled();
     expect(screen.queryByTestId("bot-checklist-non-truth-note")).toBeNull();
+  });
+
+  it("preserves both items when two checklist toggles resolve out of order", async () => {
+    const client = makeBotClient(
+      makePhaseBCapabilities({ materials: true, materialRefGuard: true, resultChecklists: true }),
+    );
+    const onLoad = vi.fn().mockResolvedValue({
+      ok: true as const,
+      checklist: {
+        botId: "bot-event",
+        blockId: "blk-event-checklist",
+        conversationId: "conv-event-1",
+        items: [
+          { itemId: "item-venue", checked: false, updatedAt: "2026-12-14T06:20:00Z" },
+          { itemId: "item-catering", checked: false, updatedAt: "2026-12-14T06:20:00Z" },
+        ],
+        isRunDoneTruth: false,
+        createsApproval: false,
+      },
+    });
+    const resolvers: Record<string, (value: BotResultChecklistResult) => void> = {};
+    const onToggle = vi.fn(
+      (
+        _botId: string,
+        _blockId: string,
+        itemId: string,
+        _body: PatchBotResultChecklistItemRequest,
+      ) =>
+        new Promise<BotResultChecklistResult>((resolve) => {
+          resolvers[itemId] = resolve;
+        }),
+    );
+
+    renderWithClient(
+      <BotWorkspace
+        bots={[SAMPLE_BOT]}
+        rooms={[]}
+        studios={[]}
+        needsYouCards={[]}
+        afProjects={[]}
+        onDispatchTicket={() => {}}
+        selectedBotId="bot-event"
+        activeConversationId="conv-event-1"
+        genUiBlocks={[SAMPLE_CHECKLIST_GENUI_ROW]}
+        onLoadResultChecklist={onLoad}
+        onToggleResultChecklistItem={onToggle}
+      />,
+      client,
+    );
+
+    const venueSwitch = await screen.findByRole("switch", { name: "장소 계약 확인" });
+    const cateringSwitch = await screen.findByRole("switch", { name: "다과 주문 확정" });
+    await waitFor(() => {
+      expect(venueSwitch.getAttribute("aria-checked")).toBe("false");
+      expect(cateringSwitch.getAttribute("aria-checked")).toBe("false");
+    });
+
+    fireEvent.click(venueSwitch);
+    fireEvent.click(cateringSwitch);
+    expect(venueSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(cateringSwitch.getAttribute("aria-checked")).toBe("true");
+
+    await act(async () => {
+      resolvers["item-catering"]?.({
+        ok: true,
+        checklist: {
+          botId: "bot-event",
+          blockId: "blk-event-checklist",
+          conversationId: "conv-event-1",
+          items: [
+            { itemId: "item-venue", checked: false, updatedAt: "2026-12-14T06:20:01Z" },
+            { itemId: "item-catering", checked: true, updatedAt: "2026-12-14T06:20:02Z" },
+          ],
+          isRunDoneTruth: false,
+          createsApproval: false,
+        },
+      });
+    });
+    expect(venueSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(cateringSwitch.getAttribute("aria-checked")).toBe("true");
+
+    await act(async () => {
+      resolvers["item-venue"]?.({
+        ok: true,
+        checklist: {
+          botId: "bot-event",
+          blockId: "blk-event-checklist",
+          conversationId: "conv-event-1",
+          items: [
+            { itemId: "item-venue", checked: true, updatedAt: "2026-12-14T06:20:01Z" },
+            { itemId: "item-catering", checked: false, updatedAt: "2026-12-14T06:20:00Z" },
+          ],
+          isRunDoneTruth: false,
+          createsApproval: false,
+        },
+      });
+    });
+    expect(venueSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(cateringSwitch.getAttribute("aria-checked")).toBe("true");
   });
 });
 

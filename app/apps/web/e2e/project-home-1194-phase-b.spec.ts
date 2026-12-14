@@ -580,12 +580,16 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
     await page.goto(`${server.url}/projects/${projectId}/new`);
     const newSession = page.getByTestId("new-session");
     await expect(newSession).toBeVisible();
+    await expect(
+      page.getByTestId("new-session-materials").locator("article[data-material-id]").first(),
+    ).toBeVisible();
 
     await expect(newSession).toContainText("프로젝트 폴더");
     await expect(newSession).toContainText("기본 (권장)");
     await expect(newSession).toContainText("보통");
     await expect(newSession).toContainText("자동");
     await expect(newSession).toContainText("계획");
+    await expect(newSession).toContainText("방금 전");
 
     const fullText = (await newSession.textContent()) ?? "";
     expect(fullText).not.toContain("Project folder");
@@ -593,6 +597,9 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
     expect(fullText).not.toContain("Medium");
     expect(fullText).not.toContain("Auto");
     expect(fullText).not.toContain("Plan");
+    expect(fullText).not.toMatch(
+      /\b(just now|\d+\s*min ago|\d+\s*h ago|yesterday|\d+\s*days ago)\b/i,
+    );
 
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,

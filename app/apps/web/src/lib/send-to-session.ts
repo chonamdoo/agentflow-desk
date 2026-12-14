@@ -15,7 +15,7 @@ export async function sendToSession(
   if (opts?.materialRef) {
     throw new ApiRequestError(
       501,
-      "unsupported",
+      "route_unsupported",
       "Verified material references are not supported on this route",
     );
   }
