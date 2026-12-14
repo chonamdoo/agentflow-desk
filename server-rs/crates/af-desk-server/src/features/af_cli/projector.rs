@@ -1,21 +1,24 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use af_desk_db::{ProjectionApplyReport, ProjectionWriter};
+use af_desk_db::{DbError, DeskDb, ProjectionApplyReport, ProjectionWriter};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::{Mutex, Notify, watch};
 use tokio::task::JoinHandle;
 
+use crate::event_hub::Batch4State;
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, default_xdg_af_state_root_if_locked_from, invoke_af_with_env,
     invoke_af_with_options, resolve_af_executable_with_default_xdg, resolve_af_executable_with_env,
     spawn_af_streaming,
 };
+use crate::features::read_api::registry::provision_missing;
 use crate::publish_credential::PublishCredentialHandle;
 
 pub const DEFAULT_PROJECTION_POLL_INTERVAL: Duration = Duration::from_secs(10);
@@ -49,7 +52,14 @@ pub async fn refresh_projection_once_with_env(
     publish_credential: Option<&PublishCredentialHandle>,
     env_override: Option<&BTreeMap<String, String>>,
 ) -> Result<ProjectionRefreshOutcome, String> {
-    refresh_projection_once_inner(data_dir, timeout, publish_credential, env_override, true).await
+    refresh_projection_once_inner(
+        data_dir,
+        timeout,
+        publish_credential,
+        env_override,
+        ProjectionWriter::apply_snapshot_json,
+    )
+    .await
 }
 
 pub async fn refresh_projection_once_for_publish_startup(
@@ -58,7 +68,14 @@ pub async fn refresh_projection_once_for_publish_startup(
     publish_credential: Option<&PublishCredentialHandle>,
     env_override: Option<&BTreeMap<String, String>>,
 ) -> Result<ProjectionRefreshOutcome, String> {
-    refresh_projection_once_inner(data_dir, timeout, publish_credential, env_override, false).await
+    refresh_projection_once_inner(
+        data_dir,
+        timeout,
+        publish_credential,
+        env_override,
+        ProjectionWriter::apply_snapshot_json_without_corrupt_rebuild,
+    )
+    .await
 }
 
 async fn refresh_projection_once_inner(
@@ -66,7 +83,9 @@ async fn refresh_projection_once_inner(
     timeout: Option<Duration>,
     publish_credential: Option<&PublishCredentialHandle>,
     env_override: Option<&BTreeMap<String, String>>,
-    allow_corrupt_rebuild: bool,
+    apply: impl FnOnce(&ProjectionWriter, &str) -> Result<ProjectionApplyReport, DbError>
+    + Send
+    + 'static,
 ) -> Result<ProjectionRefreshOutcome, String> {
     let argv = vec![
         "status".to_string(),
@@ -142,19 +161,57 @@ async fn refresh_projection_once_inner(
 
     let dir = data_dir.to_path_buf();
     let stdout = out.stdout;
-    let report = tokio::task::spawn_blocking(move || {
-        let writer = ProjectionWriter::for_data_dir(&dir);
-        if allow_corrupt_rebuild {
-            writer.apply_snapshot_json(&stdout)
-        } else {
-            writer.apply_snapshot_json_without_corrupt_rebuild(&stdout)
-        }
-    })
-    .await
-    .map_err(|err| format!("projection write task failed: {err}"))?
-    .map_err(|err| format!("projection write failed: {err}"))?;
+    let report =
+        tokio::task::spawn_blocking(move || apply(&ProjectionWriter::for_data_dir(&dir), &stdout))
+            .await
+            .map_err(|err| format!("projection write task failed: {err}"))?
+            .map_err(|err| format!("projection write failed: {err}"))?;
 
     Ok(ProjectionRefreshOutcome::Applied(report))
+}
+
+struct RegistryUpdates {
+    db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
+    signature: Option<u64>,
+}
+
+impl RegistryUpdates {
+    fn apply_snapshot(
+        &mut self,
+        writer: &ProjectionWriter,
+        raw: &str,
+        after_mutation: bool,
+    ) -> Result<ProjectionApplyReport, DbError> {
+        let snapshot: Value = serde_json::from_str(raw.trim())?;
+        let report = writer.apply_snapshot_value(&snapshot)?;
+        if report.is_complete() {
+            let projects = snapshot["projects"].as_array().expect("validated projects");
+            let mut hasher = DefaultHasher::new();
+            for project in projects {
+                project["id"].hash(&mut hasher);
+                project["path"].hash(&mut hasher);
+                project
+                    .get("kit")
+                    .unwrap_or_else(|| &project["board"]["kit"])
+                    .hash(&mut hasher);
+            }
+            let signature = hasher.finish();
+            let changed = self.signature != Some(signature);
+            if changed {
+                provision_missing(&self.db, projects)?;
+                self.signature = Some(signature);
+            }
+            if changed || after_mutation {
+                self.realtime.publish_frame(serde_json::json!({
+                    "type": "resync",
+                    "reason": "projection_updated",
+                    "seq": self.realtime.last_broadcast_seq.load(Ordering::Acquire),
+                }));
+            }
+        }
+        Ok(report)
+    }
 }
 
 pub struct AfProjector {
@@ -165,9 +222,9 @@ pub struct AfProjector {
     local_stop_tx: watch::Sender<bool>,
     started: AtomicBool,
     stopping: AtomicBool,
-    pending_refresh: AtomicBool,
-    refresh_notify: Arc<Notify>,
-    refresh_lock: Mutex<()>,
+    pending_mutation: AtomicBool,
+    refresh_notify: Notify,
+    refresh_lock: Arc<Mutex<Option<RegistryUpdates>>>,
     tasks: StdMutex<Vec<JoinHandle<()>>>,
 }
 
@@ -177,7 +234,21 @@ impl AfProjector {
         publish_credential: Option<Arc<PublishCredentialHandle>>,
         shutdown_rx: watch::Receiver<bool>,
     ) -> Arc<Self> {
+        Self::new_with_realtime(data_dir, publish_credential, shutdown_rx, None)
+    }
+
+    pub(crate) fn new_with_realtime(
+        data_dir: PathBuf,
+        publish_credential: Option<Arc<PublishCredentialHandle>>,
+        shutdown_rx: watch::Receiver<bool>,
+        services: Option<(Arc<DeskDb>, Arc<Batch4State>)>,
+    ) -> Arc<Self> {
         let (local_stop_tx, _) = watch::channel(false);
+        let updates = services.map(|(db, realtime)| RegistryUpdates {
+            db,
+            realtime,
+            signature: None,
+        });
         Arc::new(Self {
             data_dir,
             poll_interval: DEFAULT_PROJECTION_POLL_INTERVAL,
@@ -186,9 +257,9 @@ impl AfProjector {
             local_stop_tx,
             started: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
-            pending_refresh: AtomicBool::new(false),
-            refresh_notify: Arc::new(Notify::new()),
-            refresh_lock: Mutex::new(()),
+            pending_mutation: AtomicBool::new(false),
+            refresh_notify: Notify::new(),
+            refresh_lock: Arc::new(Mutex::new(updates)),
             tasks: StdMutex::new(Vec::new()),
         })
     }
@@ -217,16 +288,27 @@ impl AfProjector {
         if self.stopping.load(Ordering::SeqCst) {
             return;
         }
-        self.pending_refresh.store(true, Ordering::SeqCst);
+        self.pending_mutation.store(true, Ordering::SeqCst);
         self.refresh_notify.notify_one();
     }
 
     pub async fn refresh_now(&self) -> Result<ProjectionRefreshOutcome, String> {
-        let _guard = self.refresh_lock.lock().await;
+        let mut updates = Arc::clone(&self.refresh_lock).lock_owned().await;
         if self.is_stopping() {
             return Ok(ProjectionRefreshOutcome::AfUnavailable);
         }
-        refresh_projection_once(&self.data_dir, None, self.publish_credential.as_deref()).await
+        let after_mutation = self.pending_mutation.swap(false, Ordering::SeqCst);
+        refresh_projection_once_inner(
+            &self.data_dir,
+            None,
+            self.publish_credential.as_deref(),
+            None,
+            move |writer, raw| match updates.as_mut() {
+                Some(updates) => updates.apply_snapshot(writer, raw, after_mutation),
+                None => writer.apply_snapshot_json(raw),
+            },
+        )
+        .await
     }
 
     pub async fn shutdown(&self) {
@@ -299,12 +381,7 @@ impl AfProjector {
                     Self::log_refresh_outcome("periodic_poll", self.refresh_now().await);
                 }
                 _ = self.refresh_notify.notified() => {
-                    while self.pending_refresh.swap(false, Ordering::SeqCst) {
-                        if self.is_stopping() {
-                            return;
-                        }
-                        Self::log_refresh_outcome("notified_refresh", self.refresh_now().await);
-                    }
+                    Self::log_refresh_outcome("notified_refresh", self.refresh_now().await);
                 }
                 _ = wait_for_stop(&mut local_stop_rx, &mut shutdown_rx) => {
                     break;
@@ -405,7 +482,7 @@ impl AfProjector {
                                             max_seq_this_run = Some(seq);
                                         }
                                         state.error_streak = 0;
-                                        self.notify_refresh();
+                                        self.refresh_notify.notify_one();
                                     }
                                 }
                                 Ok(None) | Err(_) => break,
@@ -908,6 +985,78 @@ mod tests {
         assert!(is_watch_event_object(
             &json!({"event": "run.updated", "run": "r1"})
         ));
+    }
+
+    #[test]
+    fn resync_tracks_committed_registry_and_explicit_mutations_only() {
+        let dir = std::env::temp_dir().join(format!("af-proj-registry-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let writer = ProjectionWriter::for_data_dir(&dir);
+        let db = Arc::new(
+            DeskDb::open(
+                &dir.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("open desk db"),
+        );
+        let realtime = Arc::new(Batch4State::default());
+        realtime.last_broadcast_seq.store(42, Ordering::Release);
+        let mut frames = realtime.subscribe_frames();
+        let mut updates = RegistryUpdates {
+            db: Arc::clone(&db),
+            realtime,
+            signature: None,
+        };
+        let mut apply = |projects: &Value, after_mutation: bool, expected: bool| {
+            let raw = json!({"schema": "af-board/1", "projects": projects}).to_string();
+            let report = updates
+                .apply_snapshot(&writer, &raw, after_mutation)
+                .expect("apply board");
+            if expected {
+                let frame = frames.try_recv().expect("projection resync");
+                assert_eq!(
+                    serde_json::from_str::<Value>(&frame).unwrap(),
+                    json!({"type": "resync", "reason": "projection_updated", "seq": 42})
+                );
+            }
+            assert!(matches!(
+                frames.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+            report
+        };
+        let empty = json!([]);
+        apply(&empty, false, true);
+        apply(&empty, false, false);
+        let mut projects = json!([
+            {"id": "a", "path": "/a", "board": {"runs": [], "kit": {"version": 1}}},
+            {"id": "b", "path": "/b", "board": {"runs": []}}
+        ]);
+        apply(&projects, false, true);
+        assert_eq!(db.get_project("a").expect("provisioned project").path, "/a");
+        projects[0]["board"]["runs"] =
+            json!([{"run": "r1", "desired": "done", "card_state": "PR_OPEN"}]);
+        assert!(apply(&projects, false, false).is_complete());
+        apply(&projects, true, true);
+        projects[0]["path"] = json!("/moved");
+        apply(&projects, false, true);
+        projects[0]["board"]["kit"]["version"] = json!(2);
+        apply(&projects, false, true);
+        projects[0]["kit"] = json!({"version": 3});
+        apply(&projects, false, true);
+        projects.as_array_mut().unwrap().reverse();
+        apply(&projects, false, true);
+        let partial = json!([
+            {"id": "c", "path": "/c", "board": {"runs": []}},
+            {"id": "b", "error": "busy"}
+        ]);
+        assert!(!apply(&partial, true, false).is_complete());
+        assert!(db.get_project("c").is_err());
+        apply(&projects, false, false);
+        apply(&empty, false, true);
+        apply(&empty, false, false);
+        db.close().expect("close desk db");
+        fs::remove_dir_all(dir).expect("cleanup");
     }
 
     #[tokio::test]
