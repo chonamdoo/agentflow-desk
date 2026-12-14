@@ -323,16 +323,32 @@ export function StartComposer({
           </>
         }
         options={
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 sm:flex-nowrap">
             {activeHomeController ? (
-              <HomeProjectTargetPicker
-                projects={activeHomeController.projects}
-                selectedProjectId={activeHomeController.selectedProjectId}
-                disabled={isBusy}
-                onSelect={activeHomeController.setSelectedProjectId}
-              />
+              <div className="shrink-0">
+                <HomeProjectTargetPicker
+                  projects={activeHomeController.projects}
+                  selectedProjectId={activeHomeController.selectedProjectId}
+                  disabled={isBusy}
+                  onSelect={activeHomeController.setSelectedProjectId}
+                />
+              </div>
             ) : null}
-            <span className="px-2 text-2xs text-muted-foreground">
+            {role === "orchestrator" ? (
+              <span
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 text-3xs font-medium text-[var(--human,var(--status-running))]"
+                data-testid="execution-location-bar"
+              >
+                <Lock className="size-2.5 shrink-0" />
+                {t("role.readonlyNoWorktree")}
+              </span>
+            ) : null}
+            <span
+              className="min-w-0 truncate px-1 text-2xs text-muted-foreground"
+              title={t("role.firstMessageStarts", {
+                role: role === "orchestrator" ? t("role.orchestratorLower") : t("role.pmShort"),
+              })}
+            >
               {t("role.firstMessageStarts", {
                 role: role === "orchestrator" ? t("role.orchestratorLower") : t("role.pmShort"),
               })}
@@ -340,19 +356,19 @@ export function StartComposer({
           </div>
         }
         footer={
-          <div
-            className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
-            data-testid="execution-location-bar"
-          >
-            <span className="inline-flex items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 font-medium text-[var(--human,var(--status-running))]">
-              <Lock className="size-2.5" />
-              {role === "orchestrator"
-                ? t("role.readonlyNoWorktree")
-                : t("role.readonlyProject", {
-                    project: project?.name ?? t("role.projectFallback"),
-                  })}
-            </span>
-          </div>
+          role === "orchestrator" ? undefined : (
+            <div
+              className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
+              data-testid="execution-location-bar"
+            >
+              <span className="inline-flex items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 font-medium text-[var(--human,var(--status-running))]">
+                <Lock className="size-2.5" />
+                {t("role.readonlyProject", {
+                  project: project?.name ?? t("role.projectFallback"),
+                })}
+              </span>
+            </div>
+          )
         }
       >
         <Button

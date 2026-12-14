@@ -3503,7 +3503,7 @@ html[data-theme="dark"] {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: var(--s3u);
-    margin-top: var(--s8u);
+    margin-top: var(--s7u);
   }
 
   .request-example {
@@ -3571,7 +3571,7 @@ html[data-theme="dark"] {
     .request-grid {
       grid-template-columns: 1fr;
       gap: var(--s2u);
-      margin-top: var(--s4u);
+      margin-top: calc(var(--s9u) / 4);
     }
     .request-example {
       flex-direction: row;
@@ -3580,9 +3580,6 @@ html[data-theme="dark"] {
       gap: calc(var(--s3u) - var(--example-stroke));
       min-height: 0;
       line-height: 1.45;
-    }
-    .request-heading h2 {
-      margin-bottom: var(--s4u);
     }
   }
 }

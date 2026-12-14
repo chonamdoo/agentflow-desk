@@ -281,4 +281,26 @@ describe("RoleChat before the role session exists", () => {
     });
     expect(screen.queryByText("Couldn't load this session")).toBeNull();
   });
+
+  it("integrates Home execution-location-bar inline in toolbar without a separate footer while keeping PM footer intact", async () => {
+    const { unmount } = renderWithClient(
+      <RoleChat kind="orchestrator" projectId={null} empty={() => null} />,
+      freshInstall(),
+    );
+    const homeBar = await screen.findByTestId("execution-location-bar");
+    expect(homeBar.textContent).toContain("Read-only · No worktree");
+    const homeFieldset = homeBar.closest("fieldset");
+    expect(homeFieldset).not.toBeNull();
+    expect(homeBar.closest(".border-t")).toBeNull();
+    expect(homeFieldset?.querySelector(".border-t")).toBeNull();
+    unmount();
+
+    renderWithClient(
+      <RoleChat kind="pm" projectId="p-storefront" empty={() => null} />,
+      freshInstall(),
+    );
+    const pmBar = await screen.findByTestId("execution-location-bar");
+    expect(pmBar.textContent).toContain("Read-only");
+    expect(pmBar.closest(".border-t")).not.toBeNull();
+  });
 });
