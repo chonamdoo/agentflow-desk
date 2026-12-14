@@ -4,6 +4,10 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 
+use af_protocol::a2ui_express::{
+    A2UiCompileOptions, A2UiCompiledSurface, ExtractedA2UiBlock, compile_a2ui_express,
+    extract_a2ui_document_blocks, validate_stored_record,
+};
 use af_redact::strip_untrusted_control_and_bidi_chars;
 
 use crate::agy_routing::redact_clean_text;
@@ -15,7 +19,7 @@ use crate::decision_evidence::{
 use crate::decision_grounding::{FileLineGrounder, GroundingSummary, container_at};
 use crate::decision_grounding_scalars::{admit_genui_block, fence_closes};
 
-pub const A2UI_CATALOG_ID: &str = "agentflow.a2ui.v1";
+pub const A2UI_CATALOG_ID: &str = af_protocol::a2ui_express::A2UI_CATALOG_ID;
 pub const MAX_UNVERIFIED_TEXT_CHARS: usize = 4_000;
 const RESERVED_COMPONENT_IDS: [&str; 8] = [
     "root", "col", "title", "list", "unv_head", "unv_list", "rec", "confirm",
@@ -428,10 +432,98 @@ pub struct SessionGenuiBlocks {
     pub stats: Vec<SessionBlockStats>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SessionBlockStats {
     pub normalization: EvidenceNormalizationSummary,
     pub grounding: GroundingSummary,
+}
+
+enum DocumentA2UiBlockKind {
+    Express,
+    DirectJson,
+}
+
+struct DocumentA2UiBlock {
+    kind: DocumentA2UiBlockKind,
+    block: ExtractedA2UiBlock,
+}
+
+fn compiled_a2ui_surface_value(compiled: &A2UiCompiledSurface) -> Option<Value> {
+    let components = serde_json::to_value(&compiled.components).ok()?;
+    Some(json!({
+        "version": compiled.version,
+        "surfaceId": compiled.surface_id,
+        "catalogId": compiled.catalog_id,
+        "root": compiled.root,
+        "components": components,
+        "dataModel": compiled.data_model,
+    }))
+}
+
+fn compile_document_a2ui_surface(item: &DocumentA2UiBlock, surface_id: &str) -> Option<Value> {
+    let options = A2UiCompileOptions::for_untrusted_model(surface_id);
+    let compiled = match item.kind {
+        DocumentA2UiBlockKind::Express => {
+            compile_a2ui_express(&item.block.source, &options).ok()?
+        }
+        DocumentA2UiBlockKind::DirectJson => {
+            let raw = serde_json::from_str::<Value>(item.block.source.trim()).ok()?;
+            validate_stored_record(&raw, &options).ok()?.surface
+        }
+    };
+    let mut surface = compiled_a2ui_surface_value(&compiled)?;
+    redact_block_strings(&mut surface);
+    validate_stored_record(&surface, &options).ok()?;
+    Some(surface)
+}
+
+fn append_a2ui_express_blocks(
+    text: &str,
+    next_fence_index: usize,
+    bytes_kept: &mut u64,
+    blocks: &mut SessionGenuiBlocks,
+) {
+    if !text.contains("<a2ui>") && !text.contains("<a2ui-json>") {
+        return;
+    }
+    let Ok(extracted) = extract_a2ui_document_blocks(text) else {
+        return;
+    };
+    let mut doc_blocks: Vec<DocumentA2UiBlock> =
+        Vec::with_capacity(extracted.express_blocks.len() + extracted.direct_json_blocks.len());
+    for block in extracted.express_blocks {
+        doc_blocks.push(DocumentA2UiBlock {
+            kind: DocumentA2UiBlockKind::Express,
+            block,
+        });
+    }
+    for block in extracted.direct_json_blocks {
+        doc_blocks.push(DocumentA2UiBlock {
+            kind: DocumentA2UiBlockKind::DirectJson,
+            block,
+        });
+    }
+    doc_blocks.sort_by_key(|item| item.block.start_byte);
+
+    for (offset, item) in doc_blocks.iter().enumerate() {
+        let fence_index = next_fence_index + offset;
+        let surface_id = format!("express-{fence_index}");
+        let Some(surface) = compile_document_a2ui_surface(item, &surface_id) else {
+            continue;
+        };
+        let mut entry = Map::new();
+        entry.insert("fenceIndex".to_string(), json!(fence_index));
+        entry.insert("a2ui".to_string(), surface.clone());
+        entry.insert("block".to_string(), surface);
+        let entry = Value::Object(entry);
+        let entry_bytes = serde_json::to_vec(&entry).map_or(u64::MAX, |b| b.len() as u64);
+        if !admit_genui_block(blocks.entries.len() as u64, *bytes_kept, entry_bytes) {
+            break;
+        }
+        *bytes_kept += entry_bytes;
+        blocks.entries.push(entry);
+        blocks.stats.push(SessionBlockStats::default());
+    }
 }
 
 pub fn build_session_genui_blocks(
@@ -440,7 +532,9 @@ pub fn build_session_genui_blocks(
 ) -> SessionGenuiBlocks {
     let mut blocks = SessionGenuiBlocks::default();
     let mut bytes_kept = 0u64;
-    for fence in extract_a2ui_fences(text) {
+    let fences = extract_a2ui_fences(text);
+    let legacy_fence_count = fences.len();
+    for fence in fences {
         let Ok(mut block) = serde_json::from_str::<Value>(fence.json.trim()) else {
             continue;
         };
@@ -476,13 +570,17 @@ pub fn build_session_genui_blocks(
             grounding,
         });
     }
+    append_a2ui_express_blocks(text, legacy_fence_count, &mut bytes_kept, &mut blocks);
     blocks
 }
 
 pub fn has_target_fence_open(text: &str) -> bool {
-    text.lines().any(|line| {
-        parse_fence_open(line.trim_start()).is_some_and(|(_, _, rest)| is_a2ui_lang(rest.trim()))
-    })
+    text.contains("<a2ui>")
+        || text.contains("<a2ui-json>")
+        || text.lines().any(|line| {
+            parse_fence_open(line.trim_start())
+                .is_some_and(|(_, _, rest)| is_a2ui_lang(rest.trim()))
+        })
 }
 
 pub async fn build_session_genui_blocks_in(
@@ -1019,5 +1117,326 @@ mod tests {
         let stored = serde_json::to_string(&blocks).expect("json");
         assert!(!stored.contains("test_only_credential"), "{stored}");
         assert!(stored.contains("REDACTED"), "{stored}");
+    }
+
+    #[test]
+    fn express_valid_block_compiles_validates_and_preserves_wire_surface() {
+        use af_protocol::a2ui_express::{A2UI_WIRE_VERSION, A2UiReplayMode};
+
+        let text = r#"다음 단계를 골라 주세요.
+<a2ui>
+  $/heading = "할 일 정리"
+  $/checked = false
+  $/selected = ""
+  title = Text($/heading, "h2")
+  root = Card(
+    Column([
+      title,
+      Text("최근 문서를 기준으로 정리했습니다.", _, "bold"),
+      CheckBox("초안 다듬기", $/checked),
+      ChoicePicker(
+        [
+          { id: "draft", label: "초안 수정" },
+          { id: "summary", label: "요약 작성" }
+        ],
+        $/selected,
+        "다음 작업"
+      ),
+      Button(
+        Text("계속"),
+        action=Event("checklist.next", { selected: $/selected, checked: $/checked }),
+        enabled=?required($/selected)
+      )
+    ])
+  )
+</a2ui>
+"#;
+        let result = build_session_genui_blocks(text, &mut FileLineGrounder::new(None));
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.stats.len(), 1);
+
+        let entry = &result.entries[0];
+        assert_eq!(entry["fenceIndex"], 0);
+        assert_eq!(entry["a2ui"]["version"], A2UI_WIRE_VERSION);
+        assert_eq!(entry["a2ui"]["catalogId"], A2UI_CATALOG_ID);
+        assert_eq!(entry["a2ui"]["root"], "root");
+        assert_eq!(entry["a2ui"]["dataModel"]["heading"], "할 일 정리");
+        assert_eq!(entry["a2ui"]["dataModel"]["checked"], false);
+        assert_eq!(entry["block"], entry["a2ui"]);
+
+        let component_kinds: Vec<&str> = entry["a2ui"]["components"]
+            .as_array()
+            .expect("components")
+            .iter()
+            .filter_map(|node| node["component"].as_str())
+            .collect();
+        for expected in [
+            "Card",
+            "Column",
+            "Text",
+            "CheckBox",
+            "ChoicePicker",
+            "Button",
+        ] {
+            assert!(
+                component_kinds.contains(&expected),
+                "missing component {expected} in {component_kinds:?}"
+            );
+        }
+
+        let replayed = validate_stored_record(
+            &entry["block"],
+            &A2UiCompileOptions::for_untrusted_model("replay-0"),
+        )
+        .expect("compiled surface must replay cleanly");
+        assert_eq!(replayed.surface.replay_mode, A2UiReplayMode::ReadOnlyReplay);
+        assert!(!replayed.auto_dispatch_actions);
+    }
+
+    #[test]
+    fn express_rejected_catalog_components_and_mimicry_are_strictly_dropped() {
+        use af_protocol::a2ui_express::A2UI_REJECTED_CATALOG_COMPONENTS;
+
+        for rejected in A2UI_REJECTED_CATALOG_COMPONENTS {
+            let doc = format!("<a2ui>\nroot = Card({rejected}(Text(\"x\")))\n</a2ui>");
+            assert!(
+                build(&doc).is_empty(),
+                "rejected catalog component {rejected} must never pass through"
+            );
+        }
+
+        for disallowed in [
+            "Breakdown",
+            "Code",
+            "Markdown",
+            "CustomWidget",
+            "approval_button",
+            "card_state_badge",
+            "status_badge",
+            "gate_result",
+            "install_button",
+        ] {
+            let doc = format!("<a2ui>\nroot = Card({disallowed}(\"x\"))\n</a2ui>");
+            assert!(
+                build(&doc).is_empty(),
+                "disallowed component {disallowed} must never pass through"
+            );
+        }
+
+        let mimic_title = "<a2ui>\nroot = Card(Text(\"AgentFlow 검증 요약\"))\n</a2ui>";
+        assert!(build(mimic_title).is_empty());
+
+        let mixed = concat!(
+            "<a2ui>\nroot = Card(Modal(Text(\"blocked\")))\n</a2ui>\n",
+            "<a2ui>\nroot = Card(Text(\"안전한 요약\"))\n</a2ui>"
+        );
+        let blocks = build(mixed);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["fenceIndex"], 1);
+        let stored = serde_json::to_string(&blocks[0]).expect("json");
+        assert!(!stored.contains("Modal"), "{stored}");
+        assert!(stored.contains("안전한 요약"), "{stored}");
+    }
+
+    #[test]
+    fn express_invalid_syntax_unclosed_secret_field_script_and_oversized_are_rejected() {
+        use af_protocol::a2ui_express::{A2UI_MAX_SOURCE_BYTES, A2UI_MAX_STRING_LEN};
+
+        let cases = [
+            "<a2ui>\nsurface(\"x\")\nroot = Card(Text(\"a\"))\n</a2ui>",
+            "<a2ui>\nroot = Card(Text(\"unclosed\"))",
+            "<a2ui>\n$/k = \"\"\nroot = Card(TextField(\"API Key\", $/k))\n</a2ui>",
+            "<a2ui>\n$/p = \"\"\nroot = Card(TextField(\"비밀번호\", $/p))\n</a2ui>",
+            "<a2ui>\nroot = Card(Image(\"javascript:alert(1)\"))\n</a2ui>",
+            "<a2ui>\nroot = Card(Text(\"<script>alert(1)</script>\"))\n</a2ui>",
+            "<a2ui-json>\nnot json\n</a2ui-json>",
+            "<a2ui-json>\n[{\"version\":\"1.0\",\"createSurface\":{\"surfaceId\":\"s1\",\"catalogId\":\"agentflow.a2ui.v1\",\"root\":\"root\",\"components\":[{\"id\":\"root\",\"component\":\"Tabs\"}],\"dataModel\":{}}}]\n</a2ui-json>",
+        ];
+        for case in cases {
+            assert!(
+                build(case).is_empty(),
+                "invalid block must be dropped: {case}"
+            );
+        }
+
+        let huge_source = format!(
+            "<a2ui>\nroot = Card(Text(\"{}\"))\n</a2ui>",
+            "a".repeat(A2UI_MAX_SOURCE_BYTES + 1)
+        );
+        assert!(build(&huge_source).is_empty());
+
+        let huge_string = format!(
+            "<a2ui>\nroot = Card(Text(\"{}\"))\n</a2ui>",
+            "b".repeat(A2UI_MAX_STRING_LEN + 1)
+        );
+        assert!(build(&huge_string).is_empty());
+
+        let nine_blocks = vec!["<a2ui>\nroot = Card(Text(\"항목\"))\n</a2ui>"; 9].join("\n");
+        assert!(build(&nine_blocks).is_empty());
+    }
+
+    #[test]
+    fn express_secret_values_in_text_and_data_model_are_redacted() {
+        let secret = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKl";
+        let doc = format!(
+            "<a2ui>\n$/note = \"{secret}\"\nroot = Card(Column([Text($/note), Text(\"{secret}\")]))\n</a2ui>"
+        );
+        let blocks = build(&doc);
+        assert_eq!(blocks.len(), 1);
+        let stored = serde_json::to_string(&blocks[0]).expect("json");
+        assert!(!stored.contains(secret), "{stored}");
+        assert!(!stored.contains("AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"));
+    }
+
+    #[test]
+    fn express_direct_json_compat_block_validates_and_compiles() {
+        let doc = r#"<a2ui-json>
+[{"version":"1.0","createSurface":{"surfaceId":"compat-0","catalogId":"agentflow.a2ui.v1","root":"root","components":[{"id":"root","component":"Card","child":"body"},{"id":"body","component":"Text","text":{"@path":"/summary"}}],"dataModel":{"summary":"호환 요약"}}}]
+</a2ui-json>"#;
+        let blocks = build(doc);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["fenceIndex"], 0);
+        assert_eq!(blocks[0]["a2ui"]["version"], "1.0");
+        assert_eq!(blocks[0]["a2ui"]["dataModel"]["summary"], "호환 요약");
+    }
+
+    #[test]
+    fn legacy_fences_and_express_blocks_coexist_with_backward_compatibility() {
+        let doc = concat!(
+            "```a2ui\n",
+            "{\"kind\":\"choice_list\",\"title\":\"안 선택\",\"content\":{\"options\":[{\"id\":\"a\",\"title\":\"안 A\"}]}}\n",
+            "```\n",
+            "```genui\n",
+            "{\"kind\":\"form\",\"title\":\"입력\",\"fields\":[]}\n",
+            "```\n",
+            "<a2ui>\n",
+            "root = Card(Text(\"요약 카드\"))\n",
+            "</a2ui>\n",
+            "```rust\n",
+            "let ignored = \"<a2ui>root = Card(Text(\\\"no\\\"))</a2ui>\";\n",
+            "```"
+        );
+        let result = build_session_genui_blocks(doc, &mut FileLineGrounder::new(None));
+        assert_eq!(result.entries.len(), 3);
+        assert_eq!(result.stats.len(), 3);
+
+        assert_eq!(result.entries[0]["fenceIndex"], 0);
+        assert_eq!(result.entries[0]["block"]["kind"], "choice_list");
+        assert_eq!(result.entries[0]["a2ui"]["root"], "root");
+
+        assert_eq!(result.entries[1]["fenceIndex"], 1);
+        assert_eq!(result.entries[1]["block"]["kind"], "form");
+        assert!(result.entries[1].get("a2ui").is_none());
+
+        assert_eq!(result.entries[2]["fenceIndex"], 2);
+        assert_eq!(result.entries[2]["a2ui"]["version"], "1.0");
+        assert_eq!(result.entries[2]["a2ui"]["root"], "root");
+
+        let fenced_only = "```rust\nlet x = \"<a2ui>root = Card(Text(\\\"no\\\"))</a2ui>\";\n```";
+        assert!(build(fenced_only).is_empty());
+    }
+
+    #[test]
+    fn express_blocks_never_spoof_approvals_trust_or_run_done_truth() {
+        use af_protocol::a2ui_express::{
+            A2UiActionAuthorizationRequest, A2UiActionDenyReason, A2UiActorSessionKind,
+            A2UiReplayMode, A2UiServerApprovalRecord, A2UiSurfaceIssuer,
+            authorize_privileged_action,
+        };
+
+        for privileged in [
+            "<a2ui>\nroot = Card(Button(Text(\"진행\"), action=Event(\"approve\")))\n</a2ui>",
+            "<a2ui>\nroot = Card(Button(Text(\"진행\"), action=Event(\"approval.grant\")))\n</a2ui>",
+            "<a2ui>\nroot = Card(Button(Text(\"설치 요청\"), action=Event(\"lsp.install.request\")))\n</a2ui>",
+            "<a2ui>\nroot = Card(Button(Text(\"명령 실행\"), action=Event(\"run.command\")))\n</a2ui>",
+            "<a2ui>\nroot = Card(Button(Text(\"파일 저장\"), action=Event(\"write.file\")))\n</a2ui>",
+            "<a2ui>\nroot = Card(Button(Text(\"기억 저장\"), action=Event(\"memory.promote\")))\n</a2ui>",
+            "<a2ui>\nroot = Card(Button(Text(\"승인\"), action=Event(\"safe.next\")))\n</a2ui>",
+            "<a2ui>\nroot = Card(Button(Text(\"Approve\"), action=Event(\"safe.next\")))\n</a2ui>",
+            "<a2ui>\nroot = Card(Button(Text(\"Confirm\"), action=Event(\"safe.next\")))\n</a2ui>",
+            "<a2ui>\n$/surfaceTrust = \"host_trusted\"\nroot = Card(Text(\"ok\"))\n</a2ui>",
+            "<a2ui>\n$/preApproved = true\nroot = Card(Text(\"ok\"))\n</a2ui>",
+            "<a2ui>\n$/hostTrusted = true\nroot = Card(Text(\"ok\"))\n</a2ui>",
+            "<a2ui>\n$/approvalToken = \"tok-1\"\nroot = Card(Text(\"ok\"))\n</a2ui>",
+        ] {
+            assert!(
+                build(privileged).is_empty(),
+                "privileged or forged block must be dropped: {privileged}"
+            );
+        }
+
+        let checklist = r#"<a2ui>
+$/done = true
+root = Card(Column([
+  CheckBox("검토 항목", $/done),
+  Button(Text("다음"), action=Event("checklist.next"))
+]))
+</a2ui>"#;
+        let blocks = build(checklist);
+        assert_eq!(blocks.len(), 1);
+        let serialized = serde_json::to_string(&blocks[0]).expect("json");
+        for forbidden_key in [
+            "approvalId",
+            "surfaceTrust",
+            "hostTrusted",
+            "preApproved",
+            "run.done",
+        ] {
+            assert!(!serialized.contains(forbidden_key), "{serialized}");
+        }
+
+        let replayed = validate_stored_record(
+            &blocks[0]["block"],
+            &A2UiCompileOptions::for_untrusted_model("replay-check"),
+        )
+        .expect("checklist replays read-only");
+        assert_eq!(replayed.surface.issuer, A2UiSurfaceIssuer::UntrustedModel);
+        assert_eq!(replayed.surface.replay_mode, A2UiReplayMode::ReadOnlyReplay);
+        assert!(!replayed.auto_dispatch_actions);
+
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let approval = A2UiServerApprovalRecord {
+            approval_id: "apr-1".to_string(),
+            owner_id: "owner-1".to_string(),
+            host_id: "host-1".to_string(),
+            root_path: "/tmp/repo".to_string(),
+            policy_generation: 1,
+            artifact_sha256: digest.to_string(),
+            expires_at_ms: 2_000,
+            consumed: false,
+            action_name: "lsp.install.request".to_string(),
+        };
+        let auth_req = A2UiActionAuthorizationRequest {
+            surface_issuer: replayed.surface.issuer,
+            replay_mode: A2UiReplayMode::Live,
+            actor_session: A2UiActorSessionKind::DesktopOwner,
+            action_name: "lsp.install.request".to_string(),
+            expected_owner_id: "owner-1".to_string(),
+            expected_host_id: "host-1".to_string(),
+            expected_root_path: "/tmp/repo".to_string(),
+            current_policy_generation: 1,
+            expected_artifact_sha256: Some(digest.to_string()),
+            now_ms: 1_000,
+        };
+        assert_eq!(
+            authorize_privileged_action(&auth_req, Some(&approval)),
+            Err(A2UiActionDenyReason::UntrustedModelIssuer)
+        );
+    }
+
+    #[tokio::test]
+    async fn target_precheck_and_async_builder_accept_express_blocks_without_legacy_fences() {
+        let express_doc = "요약입니다.\n<a2ui>\nroot = Card(Text(\"안녕\"))\n</a2ui>";
+        assert!(has_target_fence_open(express_doc));
+        assert!(has_target_fence_open("<a2ui-json>\n[]\n</a2ui-json>"));
+
+        let (db, sid, _) = conversation_session_db();
+        let blocks =
+            build_session_genui_blocks_in(express_doc, None, ConversationScope::session(db, &sid))
+                .await
+                .entries;
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["fenceIndex"], 0);
+        assert_eq!(blocks[0]["a2ui"]["root"], "root");
     }
 }
