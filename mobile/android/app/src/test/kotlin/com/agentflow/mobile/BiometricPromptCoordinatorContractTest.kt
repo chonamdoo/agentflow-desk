@@ -860,4 +860,70 @@ class BiometricPromptCoordinatorContractTest {
         assertTrue(outcome3.get()?.isFailure == true)
         assertEquals(0, oldApprovedCount)
     }
+
+    @Test
+    fun overlappingAttachHostBBeforeDetachHostAFailsClosedHostAAndAllowsHostB() = runTest(testDispatcher) {
+        val host = SimulatedAndroidXBiometricActivityHost()
+        val vm = createViewModel()
+        val coordinator = ActivityBiometricCoordinator()
+        val crypto = dummyCryptoObject()
+
+        val hostA = host.currentActivityToken()
+        attachCoordinator(coordinator, host, vm)
+        advanceUntilIdle()
+
+        val hostAOutcome = AtomicReference<Result<BiometricPrompt.AuthenticationResult?>?>(null)
+        val tokenA = checkNotNull(
+            coordinator.requestHardwareSign(
+                title = "Host A Sign",
+                subtitle = "Overlap A",
+                cryptoObject = crypto,
+            ) { res -> hostAOutcome.set(res) },
+        )
+        assertTrue(tokenA > 0L)
+        assertEquals(1, host.authenticateCalls)
+
+        val hostB = host.createNewActivityInstanceAfterDestroy()
+        attachCoordinator(coordinator, host, vm)
+        assertTrue(hostAOutcome.get()?.isFailure == true)
+        assertEquals(1, host.cancelCallsForActivity(1))
+
+        host.simulateLateTerminalFromActivity(activityId = 1, succeeded = true)
+        host.simulateLateTerminalFromActivity(activityId = 1, succeeded = false)
+        coordinator.detachHost(hostToken = hostA, changingConfigurations = false)
+        assertTrue(coordinator.hasAttachedHost())
+
+        val hostBOutcome = AtomicReference<Result<BiometricPrompt.AuthenticationResult?>?>(null)
+        val tokenB = checkNotNull(
+            coordinator.requestHardwareSign(
+                title = "Host B Sign",
+                subtitle = "Overlap B",
+                cryptoObject = crypto,
+            ) { res -> hostBOutcome.set(res) },
+        )
+        assertTrue(tokenB > tokenA)
+        assertEquals(2, host.authenticateCalls)
+        host.simulateOsPromptSucceeded()
+        assertTrue(hostBOutcome.get()?.isSuccess == true)
+
+        vm.receiveRequest(approvalRequest("apr_overlap_b", "deliv-overlap-b"))
+        syncGateToCoordinator(coordinator, vm)
+        assertEquals(3, host.authenticateCalls)
+
+        host.createNewActivityInstanceAfterDestroy()
+        attachCoordinator(coordinator, host, vm)
+        assertEquals(1, host.cancelCallsForActivity(2))
+
+        host.simulateLateTerminalFromActivity(activityId = 2, succeeded = true)
+        coordinator.detachHost(hostToken = hostB, changingConfigurations = false)
+        assertTrue(coordinator.hasAttachedHost())
+        assertTrue(vm.machineState.value.gate is NotificationDeepLinkGateState.LockedPendingAuth)
+
+        vm.receiveRequest(approvalRequest("apr_overlap_c", "deliv-overlap-c"))
+        syncGateToCoordinator(coordinator, vm)
+        assertEquals(4, host.authenticateCalls)
+        host.simulateOsPromptSucceeded()
+        val routedC = vm.machineState.value.gate as NotificationDeepLinkGateState.ReadyToRoute
+        assertEquals("deliv-overlap-c", routedC.request.deliveryId)
+    }
 }

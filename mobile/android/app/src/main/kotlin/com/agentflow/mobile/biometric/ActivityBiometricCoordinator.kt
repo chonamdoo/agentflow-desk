@@ -87,16 +87,26 @@ class ActivityBiometricCoordinator @Inject constructor() {
         onDeepLinkResult: (succeeded: Boolean, biometricAvailable: Boolean, deliveryId: String, authGeneration: Long) -> Unit,
     ) {
         val channelId: Long
+        var supersededChannel: BiometricPromptChannel? = null
+        var supersededAttempt: ActiveAttempt? = null
         synchronized(stateLock) {
             channelId = ++nextChannelId
+            if (awaitingRotationRebind) {
+                activeAttempt?.boundChannelId = channelId
+                awaitingRotationRebind = false
+            } else if (attachedHostToken != null || activeAttempt != null || activeChannel != null) {
+                supersededChannel = activeChannel
+                supersededAttempt = activeAttempt
+                activeChannel = null
+                activeAttempt = null
+                cancelingAttemptToken = null
+                cancelDispatchedChannelId = 0L
+                pendingDeepLink = null
+            }
             attachedHostToken = hostToken
             this.channelFactory = channelFactory
             deepLinkResultSink = onDeepLinkResult
             activeChannelId = channelId
-            if (awaitingRotationRebind) {
-                activeAttempt?.boundChannelId = channelId
-                awaitingRotationRebind = false
-            }
         }
         val createdChannel = channelFactory.createChannel(
             onSucceeded = { result ->
@@ -124,6 +134,10 @@ class ActivityBiometricCoordinator @Inject constructor() {
             } else {
                 null
             }
+        }
+        if (supersededAttempt != null) {
+            runCatching { supersededChannel?.cancelAuthentication() }
+            failClosedDetached(supersededAttempt!!)
         }
         if (channelToCancelOnRebind != null) {
             runCatching { channelToCancelOnRebind!!.cancelAuthentication() }
@@ -164,8 +178,9 @@ class ActivityBiometricCoordinator @Inject constructor() {
         attachedHostToken != null && activeChannel != null
     }
 
-    internal fun isStrongAvailable(): Boolean = synchronized(stateLock) {
-        channelFactory?.isStrongAvailable() == true
+    internal fun isStrongAvailable(): Boolean {
+        val factory = synchronized(stateLock) { channelFactory }
+        return factory?.isStrongAvailable() == true
     }
 
     internal fun onHostBackgrounded() {
@@ -237,12 +252,16 @@ class ActivityBiometricCoordinator @Inject constructor() {
         subtitle: String,
         onResult: (Boolean) -> Unit,
     ) {
+        val factorySnapshot = synchronized(stateLock) { channelFactory }
+        if (factorySnapshot == null || !factorySnapshot.isStrongAvailable()) {
+            onResult(false)
+            return
+        }
         var channel: BiometricPromptChannel? = null
         var token: Long = 0L
         val rejected = synchronized(stateLock) {
-            val factory = channelFactory
             val currentChannel = activeChannel
-            if (factory == null || currentChannel == null || !factory.isStrongAvailable() ||
+            if (channelFactory !== factorySnapshot || currentChannel == null ||
                 activeAttempt != null || pendingDeepLink != null
             ) {
                 true
@@ -290,13 +309,17 @@ class ActivityBiometricCoordinator @Inject constructor() {
         cryptoObject: BiometricPrompt.CryptoObject,
         onResult: (Result<BiometricPrompt.AuthenticationResult?>) -> Unit,
     ): Long? {
+        val factorySnapshot = synchronized(stateLock) { channelFactory }
+        if (factorySnapshot == null || !factorySnapshot.isStrongAvailable()) {
+            onResult(Result.failure(IllegalStateException("이 기기에 지문이 등록돼 있지 않습니다")))
+            return null
+        }
         var channel: BiometricPromptChannel? = null
         var token: Long = 0L
         val failureMessage: String? = synchronized(stateLock) {
-            val factory = channelFactory
             val currentChannel = activeChannel
             when {
-                factory == null || currentChannel == null || !factory.isStrongAvailable() ->
+                channelFactory !== factorySnapshot || currentChannel == null ->
                     "이 기기에 지문이 등록돼 있지 않습니다"
                 activeAttempt != null || pendingDeepLink != null ->
                     "다른 지문 인증이 진행 중입니다"
