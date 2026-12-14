@@ -1115,20 +1115,46 @@ async fn run_handoff_or_review(
             "Only sessions on a git repository support this action",
         )
     })?;
-    let source_branch = match source
+    let stored_branch = source
         .branch
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-    {
-        Some(b) => b,
-        None => git_current_branch_or_head(&repo_top).await.ok_or_else(|| {
-            bad_req(
-                "fork_unsupported",
-                "Source repository has no commits or branch yet",
-            )
-        })?,
+        .map(ToString::to_string);
+    let has_pinned_worktree = source
+        .worktree_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let (source_branch, should_sync_source_branch) = if has_pinned_worktree {
+        match stored_branch {
+            Some(b) => (b, false),
+            None => {
+                let live = git_current_branch_or_head(&repo_top).await.ok_or_else(|| {
+                    bad_req(
+                        "fork_unsupported",
+                        "Source repository has no commits or branch yet",
+                    )
+                })?;
+                (live, false)
+            }
+        }
+    } else {
+        match git_current_branch_or_head(&repo_top).await {
+            Some(live) => {
+                let changed = stored_branch.as_deref() != Some(live.as_str());
+                (live, changed)
+            }
+            None => match stored_branch {
+                Some(b) => (b, false),
+                None => {
+                    return Err(bad_req(
+                        "fork_unsupported",
+                        "Source repository has no commits or branch yet",
+                    ));
+                }
+            },
+        }
     };
     if !is_safe_git_ref(&source_branch) {
         return Err(bad_req("invalid_git_ref", "Source branch name is invalid"));
@@ -1361,6 +1387,7 @@ async fn run_handoff_or_review(
     let brief_clone = brief.clone();
     let new_branch_for_db = new_branch.clone();
     let base_branch_for_db = base_branch.clone();
+    let source_branch_for_sync = should_sync_source_branch.then(|| source_branch.clone());
     let data_dir_derived = ctx.data_dir.to_path_buf();
     let source_id_for_cap = source.id.clone();
     let provider_update_derived = std::sync::Arc::clone(&ctx.state.provider_update);
@@ -1469,6 +1496,9 @@ async fn run_handoff_or_review(
                     ),
                 );
             }
+        }
+        if let Some(ref synced_branch) = source_branch_for_sync {
+            db.sync_session_branch(&source_id_for_cap, synced_branch)?;
         }
         let (created, _) = db.create_derived_session(
             &create_input,

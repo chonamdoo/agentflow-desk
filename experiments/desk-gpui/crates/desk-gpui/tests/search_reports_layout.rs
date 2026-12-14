@@ -328,6 +328,7 @@ fn measure_search_modal(
         project_filter: None,
         provider_filter: None,
         kind_filter: None,
+        include_archived: false,
         hits: &hits,
         selected_index: 0,
         loading: false,

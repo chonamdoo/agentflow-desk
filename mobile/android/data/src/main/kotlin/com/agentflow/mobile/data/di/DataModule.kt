@@ -17,6 +17,7 @@ import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
 import com.agentflow.mobile.data.repository.PushRegistrationRepositoryImpl
 import com.agentflow.mobile.data.repository.QuickInstructionRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionRecoveryRepositoryImpl
+import com.agentflow.mobile.data.repository.UpdatesRepositoryImpl
 import com.agentflow.mobile.data.repository.SharedPrefsNotificationReadStore
 import com.agentflow.mobile.data.repository.UsageRepositoryImpl
 import com.agentflow.mobile.data.repository.WorkspaceRepository
@@ -58,6 +59,7 @@ import com.agentflow.mobile.domain.repository.QaRepository
 import com.agentflow.mobile.domain.repository.QaResumeStore
 import com.agentflow.mobile.domain.repository.RoomRepository
 import com.agentflow.mobile.domain.repository.SessionRecoveryRepository
+import com.agentflow.mobile.domain.repository.UpdatesRepository
 import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
@@ -195,4 +197,8 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindAccountFailoverRepository(impl: AccountFailoverRepositoryImpl): AccountFailoverRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindUpdatesRepository(impl: UpdatesRepositoryImpl): UpdatesRepository
 }

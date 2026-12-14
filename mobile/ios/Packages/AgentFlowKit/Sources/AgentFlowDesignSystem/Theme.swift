@@ -83,104 +83,104 @@ public struct AgentFlowPalette: Sendable {
     }
 
     public static let dark = AgentFlowPalette(
-        bg: Color(red: 27.0 / 255.0, green: 26.0 / 255.0, blue: 33.0 / 255.0),
-        sunk: Color(red: 20.0 / 255.0, green: 19.0 / 255.0, blue: 26.0 / 255.0),
-        s1: Color(red: 39.0 / 255.0, green: 38.0 / 255.0, blue: 47.0 / 255.0),
-        s2: Color(red: 43.0 / 255.0, green: 42.0 / 255.0, blue: 53.0 / 255.0),
-        s3: Color(red: 52.0 / 255.0, green: 50.0 / 255.0, blue: 63.0 / 255.0),
-        fg: Color(red: 246.0 / 255.0, green: 245.0 / 255.0, blue: 250.0 / 255.0),
-        fg2: Color(red: 199.0 / 255.0, green: 195.0 / 255.0, blue: 211.0 / 255.0),
-        fg3: Color(red: 177.0 / 255.0, green: 173.0 / 255.0, blue: 191.0 / 255.0),
-        fg4: Color(red: 151.0 / 255.0, green: 147.0 / 255.0, blue: 166.0 / 255.0),
-        hl: Color.white.opacity(0.05),
-        hl2: Color.white.opacity(0.09),
-        line: Color(red: 57.0 / 255.0, green: 55.0 / 255.0, blue: 65.0 / 255.0),
-        line2: Color(red: 69.0 / 255.0, green: 65.0 / 255.0, blue: 80.0 / 255.0),
-        ember: Color(red: 239.0 / 255.0, green: 188.0 / 255.0, blue: 134.0 / 255.0),
-        emberInk: Color(red: 36.0 / 255.0, green: 25.0 / 255.0, blue: 50.0 / 255.0),
-        tileBg: Color(red: 65.0 / 255.0, green: 54.0 / 255.0, blue: 86.0 / 255.0),
-        tileFg: Color(red: 201.0 / 255.0, green: 175.0 / 255.0, blue: 255.0 / 255.0),
-        accent: Color(red: 201.0 / 255.0, green: 175.0 / 255.0, blue: 255.0 / 255.0),
+        bg: GeneratedAgentFlowDarkColors.bg,
+        sunk: GeneratedAgentFlowDarkColors.sunk,
+        s1: GeneratedAgentFlowDarkColors.s1,
+        s2: GeneratedAgentFlowDarkColors.s2,
+        s3: GeneratedAgentFlowDarkColors.s3,
+        fg: GeneratedAgentFlowDarkColors.fg,
+        fg2: GeneratedAgentFlowDarkColors.fg2,
+        fg3: GeneratedAgentFlowDarkColors.fg3,
+        fg4: GeneratedAgentFlowDarkColors.fg4,
+        hl: GeneratedAgentFlowDarkColors.hl,
+        hl2: GeneratedAgentFlowDarkColors.hl2,
+        line: GeneratedAgentFlowDarkColors.line,
+        line2: GeneratedAgentFlowDarkColors.line2,
+        ember: GeneratedAgentFlowDarkColors.ember,
+        emberInk: GeneratedAgentFlowDarkColors.emberInk,
+        tileBg: GeneratedAgentFlowDarkColors.tileBg,
+        tileFg: GeneratedAgentFlowDarkColors.tileFg,
+        accent: GeneratedAgentFlowDarkColors.tileFg,
         accentTint: Color(red: 64.0 / 255.0, green: 51.0 / 255.0, blue: 89.0 / 255.0),
-        accentTintInk: Color(red: 201.0 / 255.0, green: 175.0 / 255.0, blue: 255.0 / 255.0),
-        action: Color(red: 187.0 / 255.0, green: 154.0 / 255.0, blue: 249.0 / 255.0),
-        actionInk: Color(red: 36.0 / 255.0, green: 25.0 / 255.0, blue: 50.0 / 255.0),
+        accentTintInk: GeneratedAgentFlowDarkColors.tileFg,
+        action: GeneratedAgentFlowDarkColors.action,
+        actionInk: GeneratedAgentFlowDarkColors.actionInk,
         userBubbleBg: Color(red: 72.0 / 255.0, green: 54.0 / 255.0, blue: 101.0 / 255.0),
         userBubbleFg: Color(red: 249.0 / 255.0, green: 245.0 / 255.0, blue: 255.0 / 255.0),
         stopBg: Color(red: 69.0 / 255.0, green: 47.0 / 255.0, blue: 56.0 / 255.0),
         stopFg: Color(red: 255.0 / 255.0, green: 195.0 / 255.0, blue: 190.0 / 255.0),
-        running: Color(red: 112.0 / 255.0, green: 207.0 / 255.0, blue: 232.0 / 255.0),
-        needs: Color(red: 239.0 / 255.0, green: 188.0 / 255.0, blue: 134.0 / 255.0),
-        done: Color(red: 109.0 / 255.0, green: 212.0 / 255.0, blue: 160.0 / 255.0),
-        failed: Color(red: 255.0 / 255.0, green: 139.0 / 255.0, blue: 144.0 / 255.0),
-        idle: Color(red: 151.0 / 255.0, green: 147.0 / 255.0, blue: 166.0 / 255.0),
-        refusal: Color(red: 166.0 / 255.0, green: 202.0 / 255.0, blue: 253.0 / 255.0),
-        sealed: Color(red: 201.0 / 255.0, green: 175.0 / 255.0, blue: 255.0 / 255.0),
-        human: Color(red: 101.0 / 255.0, green: 204.0 / 255.0, blue: 223.0 / 255.0),
-        merged: Color(red: 212.0 / 255.0, green: 186.0 / 255.0, blue: 250.0 / 255.0),
-        taint: Color(red: 242.0 / 255.0, green: 155.0 / 255.0, blue: 224.0 / 255.0),
-        diffAdd: Color(red: 109.0 / 255.0, green: 212.0 / 255.0, blue: 160.0 / 255.0),
-        diffDel: Color(red: 255.0 / 255.0, green: 139.0 / 255.0, blue: 144.0 / 255.0),
-        ring: Color(red: 170.0 / 255.0, green: 136.0 / 255.0, blue: 242.0 / 255.0),
+        running: GeneratedAgentFlowDarkColors.running,
+        needs: GeneratedAgentFlowDarkColors.needs,
+        done: GeneratedAgentFlowDarkColors.done,
+        failed: GeneratedAgentFlowDarkColors.failed,
+        idle: GeneratedAgentFlowDarkColors.idle,
+        refusal: GeneratedAgentFlowDarkColors.refusal,
+        sealed: GeneratedAgentFlowDarkColors.sealed,
+        human: GeneratedAgentFlowDarkColors.human,
+        merged: GeneratedAgentFlowDarkColors.merged,
+        taint: GeneratedAgentFlowDarkColors.taint,
+        diffAdd: GeneratedAgentFlowDarkColors.diffAdd,
+        diffDel: GeneratedAgentFlowDarkColors.diffDel,
+        ring: GeneratedAgentFlowDarkColors.ring,
         agents: [
-            Color(red: 101.0 / 255.0, green: 204.0 / 255.0, blue: 223.0 / 255.0),
-            Color(red: 197.0 / 255.0, green: 162.0 / 255.0, blue: 255.0 / 255.0),
-            Color(red: 245.0 / 255.0, green: 184.0 / 255.0, blue: 117.0 / 255.0),
-            Color(red: 255.0 / 255.0, green: 159.0 / 255.0, blue: 186.0 / 255.0),
-            Color(red: 148.0 / 255.0, green: 173.0 / 255.0, blue: 255.0 / 255.0),
-            Color(red: 109.0 / 255.0, green: 212.0 / 255.0, blue: 160.0 / 255.0),
-            Color(red: 212.0 / 255.0, green: 186.0 / 255.0, blue: 250.0 / 255.0)
+            GeneratedAgentFlowDarkColors.agent1,
+            GeneratedAgentFlowDarkColors.agent2,
+            GeneratedAgentFlowDarkColors.agent3,
+            GeneratedAgentFlowDarkColors.agent4,
+            GeneratedAgentFlowDarkColors.agent5,
+            GeneratedAgentFlowDarkColors.agent6,
+            GeneratedAgentFlowDarkColors.agent7
         ]
     )
 
     public static let light = AgentFlowPalette(
-        bg: Color(red: 245.0 / 255.0, green: 244.0 / 255.0, blue: 250.0 / 255.0),
-        sunk: Color(red: 237.0 / 255.0, green: 234.0 / 255.0, blue: 246.0 / 255.0),
-        s1: Color.white,
-        s2: Color(red: 247.0 / 255.0, green: 246.0 / 255.0, blue: 252.0 / 255.0),
-        s3: Color(red: 237.0 / 255.0, green: 234.0 / 255.0, blue: 246.0 / 255.0),
-        fg: Color(red: 35.0 / 255.0, green: 30.0 / 255.0, blue: 48.0 / 255.0),
-        fg2: Color(red: 53.0 / 255.0, green: 48.0 / 255.0, blue: 68.0 / 255.0),
-        fg3: Color(red: 95.0 / 255.0, green: 90.0 / 255.0, blue: 112.0 / 255.0),
-        fg4: Color(red: 112.0 / 255.0, green: 108.0 / 255.0, blue: 128.0 / 255.0),
-        hl: Color.white.opacity(0.90),
-        hl2: Color.white,
-        line: Color(red: 222.0 / 255.0, green: 219.0 / 255.0, blue: 233.0 / 255.0),
-        line2: Color(red: 207.0 / 255.0, green: 203.0 / 255.0, blue: 222.0 / 255.0),
-        ember: Color(red: 154.0 / 255.0, green: 83.0 / 255.0, blue: 17.0 / 255.0),
-        emberInk: Color.white,
-        tileBg: Color(red: 237.0 / 255.0, green: 234.0 / 255.0, blue: 246.0 / 255.0),
-        tileFg: Color(red: 83.0 / 255.0, green: 61.0 / 255.0, blue: 133.0 / 255.0),
-        accent: Color(red: 105.0 / 255.0, green: 69.0 / 255.0, blue: 170.0 / 255.0),
+        bg: GeneratedAgentFlowLightColors.bg,
+        sunk: GeneratedAgentFlowLightColors.sunk,
+        s1: GeneratedAgentFlowLightColors.s1,
+        s2: GeneratedAgentFlowLightColors.s2,
+        s3: GeneratedAgentFlowLightColors.s3,
+        fg: GeneratedAgentFlowLightColors.fg,
+        fg2: GeneratedAgentFlowLightColors.fg2,
+        fg3: GeneratedAgentFlowLightColors.fg3,
+        fg4: GeneratedAgentFlowLightColors.fg4,
+        hl: GeneratedAgentFlowLightColors.hl,
+        hl2: GeneratedAgentFlowLightColors.hl2,
+        line: GeneratedAgentFlowLightColors.line,
+        line2: GeneratedAgentFlowLightColors.line2,
+        ember: GeneratedAgentFlowLightColors.ember,
+        emberInk: GeneratedAgentFlowLightColors.emberInk,
+        tileBg: GeneratedAgentFlowLightColors.tileBg,
+        tileFg: GeneratedAgentFlowLightColors.tileFg,
+        accent: GeneratedAgentFlowLightColors.ring,
         accentTint: Color(red: 226.0 / 255.0, green: 214.0 / 255.0, blue: 252.0 / 255.0),
         accentTintInk: Color(red: 76.0 / 255.0, green: 46.0 / 255.0, blue: 134.0 / 255.0),
-        action: Color(red: 103.0 / 255.0, green: 69.0 / 255.0, blue: 191.0 / 255.0),
-        actionInk: Color.white,
+        action: GeneratedAgentFlowLightColors.action,
+        actionInk: GeneratedAgentFlowLightColors.actionInk,
         userBubbleBg: Color(red: 72.0 / 255.0, green: 54.0 / 255.0, blue: 101.0 / 255.0),
         userBubbleFg: Color.white,
         stopBg: Color(red: 246.0 / 255.0, green: 226.0 / 255.0, blue: 228.0 / 255.0),
-        stopFg: Color(red: 185.0 / 255.0, green: 28.0 / 255.0, blue: 34.0 / 255.0),
-        running: Color(red: 0.0 / 255.0, green: 98.0 / 255.0, blue: 168.0 / 255.0),
-        needs: Color(red: 129.0 / 255.0, green: 71.0 / 255.0, blue: 18.0 / 255.0),
-        done: Color(red: 13.0 / 255.0, green: 110.0 / 255.0, blue: 59.0 / 255.0),
-        failed: Color(red: 185.0 / 255.0, green: 28.0 / 255.0, blue: 34.0 / 255.0),
-        idle: Color(red: 95.0 / 255.0, green: 90.0 / 255.0, blue: 112.0 / 255.0),
-        refusal: Color(red: 61.0 / 255.0, green: 82.0 / 255.0, blue: 107.0 / 255.0),
-        sealed: Color(red: 83.0 / 255.0, green: 61.0 / 255.0, blue: 133.0 / 255.0),
-        human: Color(red: 0.0 / 255.0, green: 104.0 / 255.0, blue: 133.0 / 255.0),
-        merged: Color(red: 93.0 / 255.0, green: 56.0 / 255.0, blue: 158.0 / 255.0),
-        taint: Color(red: 155.0 / 255.0, green: 31.0 / 255.0, blue: 108.0 / 255.0),
-        diffAdd: Color(red: 13.0 / 255.0, green: 110.0 / 255.0, blue: 59.0 / 255.0),
-        diffDel: Color(red: 185.0 / 255.0, green: 28.0 / 255.0, blue: 34.0 / 255.0),
-        ring: Color(red: 105.0 / 255.0, green: 69.0 / 255.0, blue: 170.0 / 255.0),
+        stopFg: GeneratedAgentFlowLightColors.failed,
+        running: GeneratedAgentFlowLightColors.running,
+        needs: GeneratedAgentFlowLightColors.needs,
+        done: GeneratedAgentFlowLightColors.done,
+        failed: GeneratedAgentFlowLightColors.failed,
+        idle: GeneratedAgentFlowLightColors.idle,
+        refusal: GeneratedAgentFlowLightColors.refusal,
+        sealed: GeneratedAgentFlowLightColors.sealed,
+        human: GeneratedAgentFlowLightColors.human,
+        merged: GeneratedAgentFlowLightColors.merged,
+        taint: GeneratedAgentFlowLightColors.taint,
+        diffAdd: GeneratedAgentFlowLightColors.diffAdd,
+        diffDel: GeneratedAgentFlowLightColors.diffDel,
+        ring: GeneratedAgentFlowLightColors.ring,
         agents: [
-            Color(red: 0.0 / 255.0, green: 118.0 / 255.0, blue: 143.0 / 255.0),
-            Color(red: 111.0 / 255.0, green: 73.0 / 255.0, blue: 181.0 / 255.0),
-            Color(red: 154.0 / 255.0, green: 90.0 / 255.0, blue: 16.0 / 255.0),
-            Color(red: 173.0 / 255.0, green: 59.0 / 255.0, blue: 103.0 / 255.0),
-            Color(red: 55.0 / 255.0, green: 91.0 / 255.0, blue: 181.0 / 255.0),
-            Color(red: 13.0 / 255.0, green: 110.0 / 255.0, blue: 59.0 / 255.0),
-            Color(red: 105.0 / 255.0, green: 69.0 / 255.0, blue: 170.0 / 255.0)
+            GeneratedAgentFlowLightColors.agent1,
+            GeneratedAgentFlowLightColors.agent2,
+            GeneratedAgentFlowLightColors.agent3,
+            GeneratedAgentFlowLightColors.agent4,
+            GeneratedAgentFlowLightColors.agent5,
+            GeneratedAgentFlowLightColors.agent6,
+            GeneratedAgentFlowLightColors.agent7
         ]
     )
 
@@ -206,34 +206,58 @@ public enum AgentFlowSpace {
 }
 
 public enum AgentFlowRadius {
-    public static let xs: CGFloat = 8
-    public static let sm: CGFloat = 10
-    public static let md: CGFloat = 15
-    public static let lg: CGFloat = 18
-    public static let xl: CGFloat = 20
-    public static let xl2: CGFloat = 28
-    public static let pill: CGFloat = 999
+    public static let xs: CGFloat = GeneratedAgentFlowRadius.xs
+    public static let sm: CGFloat = GeneratedAgentFlowRadius.sm
+    public static let md: CGFloat = GeneratedAgentFlowRadius.md
+    public static let lg: CGFloat = GeneratedAgentFlowRadius.lg
+    public static let xl: CGFloat = GeneratedAgentFlowRadius.xl
+    public static let xl2: CGFloat = GeneratedAgentFlowRadius.xl2
+    public static let pill: CGFloat = GeneratedAgentFlowRadius.pill
+}
+
+public enum AgentFlowBorder {
+    public static let hairline: CGFloat = GeneratedAgentFlowBorder.hairline
+    public static let thick: CGFloat = GeneratedAgentFlowBorder.thick
+}
+
+public enum AgentFlowOpacity {
+    public static let tintBg: Double = GeneratedAgentFlowOpacity.tintBg
+    public static let tintBorder: Double = GeneratedAgentFlowOpacity.tintBorder
+    public static let disabled: Double = GeneratedAgentFlowOpacity.disabled
+    public static let muted: Double = GeneratedAgentFlowOpacity.muted
+    public static let scrim: Double = GeneratedAgentFlowOpacity.scrim
+}
+
+public enum AgentFlowComponentSize {
+    public static let iconSm: CGFloat = GeneratedAgentFlowComponentSize.iconSm
+    public static let iconMd: CGFloat = GeneratedAgentFlowComponentSize.iconMd
+    public static let iconLg: CGFloat = GeneratedAgentFlowComponentSize.iconLg
+    public static let controlSm: CGFloat = GeneratedAgentFlowComponentSize.controlSm
+    public static let controlMd: CGFloat = GeneratedAgentFlowComponentSize.controlMd
+    public static let controlLg: CGFloat = GeneratedAgentFlowComponentSize.controlLg
+    public static let avatarSm: CGFloat = GeneratedAgentFlowComponentSize.avatarSm
+    public static let avatarMd: CGFloat = GeneratedAgentFlowComponentSize.avatarMd
 }
 
 public enum AgentFlowFont {
-    public static let hero = Font.system(size: 34, weight: .bold)
-    public static let display = Font.system(size: 28, weight: .bold)
-    public static let h2 = Font.system(size: 20, weight: .bold)
-    public static let title = Font.system(size: 16, weight: .semibold)
-    public static let body = Font.system(size: 16, weight: .regular)
-    public static let ui = Font.system(size: 15, weight: .medium)
-    public static let xxs = Font.system(size: 13, weight: .medium)
-    public static let xxxs = Font.system(size: 12, weight: .semibold)
-    public static let mono = Font.system(size: 13, weight: .regular, design: .monospaced)
-    public static let monoSmall = Font.system(size: 12, weight: .medium, design: .monospaced)
+    public static let hero = Font.system(size: GeneratedAgentFlowTypeSize.hero, weight: .bold)
+    public static let display = Font.system(size: GeneratedAgentFlowTypeSize.display, weight: .bold)
+    public static let h2 = Font.system(size: GeneratedAgentFlowTypeSize.h2, weight: .bold)
+    public static let title = Font.system(size: GeneratedAgentFlowTypeSize.title, weight: .semibold)
+    public static let body = Font.system(size: GeneratedAgentFlowTypeSize.body, weight: .regular)
+    public static let ui = Font.system(size: GeneratedAgentFlowTypeSize.ui, weight: .medium)
+    public static let xxs = Font.system(size: GeneratedAgentFlowTypeSize.xxs, weight: .medium)
+    public static let xxxs = Font.system(size: GeneratedAgentFlowTypeSize.xxxs, weight: .semibold)
+    public static let mono = Font.system(size: GeneratedAgentFlowTypeSize.xxs, weight: .regular, design: .monospaced)
+    public static let monoSmall = Font.system(size: GeneratedAgentFlowTypeSize.xxxs, weight: .medium, design: .monospaced)
     public static let monoXxs = Font.system(size: 11, weight: .semibold, design: .monospaced)
 }
 
 public enum AgentFlowDuration {
-    public static let d1: TimeInterval = 0.12
-    public static let d2: TimeInterval = 0.18
-    public static let d3: TimeInterval = 0.26
-    public static let d4: TimeInterval = 0.42
+    public static let d1: TimeInterval = GeneratedAgentFlowDuration.d1
+    public static let d2: TimeInterval = GeneratedAgentFlowDuration.d2
+    public static let d3: TimeInterval = GeneratedAgentFlowDuration.d3
+    public static let d4: TimeInterval = GeneratedAgentFlowDuration.d4
 }
 
 public enum AgentFlowLayout {
@@ -242,20 +266,20 @@ public enum AgentFlowLayout {
     public static let scrollBottomClearance: CGFloat = 44
     /// Additive bottom clearance inside modal sheet ScrollViews above the home indicator or sticky sheet footer.
     public static let sheetBottomClearance: CGFloat = 36
-    public static let tabBarTopPadding: CGFloat = 8
+    public static let tabBarTopPadding: CGFloat = AgentFlowSpace.u2
     public static let tabBarBottomPadding: CGFloat = 14
     public static let tabBarHorizontalMargin: CGFloat = 14
-    public static let screenHorizontalPadding: CGFloat = 20
+    public static let screenHorizontalPadding: CGFloat = AgentFlowSpace.u5
     public static let headerMinHeight: CGFloat = 74
     public static let headerHorizontalPadding: CGFloat = 18
-    public static let headerVerticalPadding: CGFloat = 12
-    public static let controlMinHeight: CGFloat = 48
+    public static let headerVerticalPadding: CGFloat = AgentFlowSpace.u3
+    public static let controlMinHeight: CGFloat = AgentFlowComponentSize.controlMd
 }
 
 public enum AgentFlowMotion {
     public static let spring = Animation.spring(response: 0.28, dampingFraction: 0.78)
     public static let quickSpring = Animation.spring(response: 0.20, dampingFraction: 0.80)
-    public static let pressScale: CGFloat = 0.985
+    public static let pressScale: CGFloat = GeneratedAgentFlowMotion.pressScale
     public static let pillPressScale: CGFloat = 0.96
 }
 
@@ -293,7 +317,7 @@ public enum AgentFlowElevation: Sendable {
         case .lift2:
             return isDark ? Color.black.opacity(0.52) : lightShadowTint.opacity(0.13)
         case .lift3:
-            return isDark ? Color.black.opacity(0.68) : lightShadowTint.opacity(0.18)
+            return isDark ? Color.black.opacity(AgentFlowOpacity.scrim) : lightShadowTint.opacity(0.18)
         }
     }
 
@@ -374,7 +398,7 @@ public struct AchromaticPrimaryButtonStyle: ButtonStyle {
                     } else {
                         shape
                             .fill(disabledColors.background)
-                            .overlay(shape.strokeBorder(disabledColors.border, lineWidth: 1))
+                            .overlay(shape.strokeBorder(disabledColors.border, lineWidth: AgentFlowBorder.hairline))
                     }
                 }
             )
@@ -411,8 +435,8 @@ public struct SurfaceSecondaryButtonStyle: ButtonStyle {
                 )
             )
             .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.md, color: configuration.isPressed ? palette.hl2 : palette.hl))
-            .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
-            .opacity(isEnabled ? 1.0 : 0.36)
+            .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            .opacity(isEnabled ? 1.0 : AgentFlowOpacity.disabled)
             .scaleEffect(configuration.isPressed && !reduceMotion ? AgentFlowMotion.pressScale : 1.0)
             .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: configuration.isPressed)
     }
@@ -442,8 +466,8 @@ public struct DangerButtonStyle: ButtonStyle {
                     }
                 }
             )
-            .overlay(shape.strokeBorder(palette.failed.opacity(0.32), lineWidth: 1))
-            .opacity(isEnabled ? 1.0 : 0.36)
+            .overlay(shape.strokeBorder(palette.failed.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
+            .opacity(isEnabled ? 1.0 : AgentFlowOpacity.disabled)
             .scaleEffect(configuration.isPressed && !reduceMotion ? AgentFlowMotion.pressScale : 1.0)
             .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: configuration.isPressed)
     }
@@ -471,7 +495,7 @@ public struct TopHighlightOverlay: View {
                     startPoint: .top,
                     endPoint: .bottom
                 ),
-                lineWidth: 1
+                lineWidth: AgentFlowBorder.hairline
             )
             .allowsHitTesting(false)
     }
@@ -520,7 +544,7 @@ public struct SurfaceCardModifier: ViewModifier {
                     TopHighlightOverlay(cornerRadius: cornerRadius, color: highlight)
                 }
             }
-            .overlay(shape.strokeBorder(borderColor ?? elevation.borderColor(in: palette), lineWidth: 1))
+            .overlay(shape.strokeBorder(borderColor ?? elevation.borderColor(in: palette), lineWidth: AgentFlowBorder.hairline))
     }
 }
 

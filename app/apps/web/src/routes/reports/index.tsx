@@ -45,9 +45,9 @@ const FIELD_NAME_KEYS: Record<keyof Filters, MessageKey> = {
 };
 
 function toQuery(range: UsageRange, filters: Filter[]): UsageQuery {
-  const q: Record<string, string> = { from: range.from, to: range.to };
-  for (const f of filters) q[f.field] = f.value;
-  return q as UsageQuery;
+  const extra: Record<string, string> = {};
+  for (const f of filters) extra[f.field] = f.value;
+  return { from: range.from, to: range.to, ...(extra as Filters) };
 }
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {

@@ -46,6 +46,7 @@ import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
 
@@ -187,7 +188,7 @@ internal fun ChatModelPicker(
                     .clip(pillShape)
                     .background(tokens.sunk, pillShape)
                     .border(1.dp, if (chipEnabled) tokens.line2 else tokens.line, pillShape)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -245,7 +246,7 @@ internal fun ChatModelPicker(
                             pillShape,
                         )
                         .padding(horizontal = 10.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
@@ -308,12 +309,12 @@ internal fun ChatModelPicker(
                         .heightIn(max = 460.dp)
                         .sheetScrollBarrier(),
                     contentPadding = PaddingValues(
-                        start = 16.dp,
-                        end = 16.dp,
-                        top = 12.dp,
-                        bottom = 24.dp,
+                        start = AgentFlowSpacing.s4u,
+                        end = AgentFlowSpacing.s4u,
+                        top = AgentFlowSpacing.s3u,
+                        bottom = AgentFlowSpacing.s6u,
                     ),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
                     if (activeOption != null && activeOption.efforts.isNotEmpty()) {
                         item(key = "effort-selector") {
@@ -346,7 +347,7 @@ internal fun ChatModelPicker(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(vertical = 12.dp, horizontal = 4.dp),
+                                        .padding(vertical = AgentFlowSpacing.s3u, horizontal = AgentFlowSpacing.s1u),
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
@@ -365,7 +366,7 @@ internal fun ChatModelPicker(
                         }
                         currentResult.isFailure -> {
                             item(key = "error") {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                                     NoticeBox(
                                         title = "모델 목록을 불러오지 못했습니다",
                                         body = currentResult.exceptionOrNull()?.message.orEmpty(),
@@ -378,7 +379,7 @@ internal fun ChatModelPicker(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(AgentFlowRadius.md))
                                             .clickable(role = Role.Button) { reloadNonce += 1 }
-                                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                                            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u),
                                     )
                                 }
                             }
@@ -389,7 +390,7 @@ internal fun ChatModelPicker(
                                     text = "선택할 수 있는 구독 모델이 없습니다",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = tokens.fg3,
-                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+                                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1_5u),
                                 )
                             }
                         }
@@ -455,12 +456,12 @@ internal fun ChatModelPicker(
                         .heightIn(max = 380.dp)
                         .sheetScrollBarrier(),
                     contentPadding = PaddingValues(
-                        start = 16.dp,
-                        end = 16.dp,
-                        top = 12.dp,
-                        bottom = 24.dp,
+                        start = AgentFlowSpacing.s4u,
+                        end = AgentFlowSpacing.s4u,
+                        top = AgentFlowSpacing.s3u,
+                        bottom = AgentFlowSpacing.s6u,
                     ),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
                     item(key = "effort-default") {
                         ModelOptionCard(
@@ -502,7 +503,7 @@ private fun SheetHeaderBar(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
     ) {
         IconButton(
             onClick = onClose,
@@ -533,7 +534,7 @@ private fun ProviderSectionHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 8.dp, bottom = 2.dp, start = 4.dp, end = 4.dp),
+            .padding(top = AgentFlowSpacing.s2u, bottom = AgentFlowSpacing.s0_5u, start = AgentFlowSpacing.s1u, end = AgentFlowSpacing.s1u),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -565,8 +566,8 @@ private fun EffortSelectorSection(
             .clip(cardShape)
             .background(tokens.s1, cardShape)
             .border(1.dp, tokens.line, cardShape)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s3u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
         Text(
             text = "추론 강도",
@@ -577,7 +578,7 @@ private fun EffortSelectorSection(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val allChoices: List<String?> = listOf(null) + efforts
@@ -608,7 +609,7 @@ private fun EffortSelectorSection(
                                 if (isSelected) tokens.action else tokens.line2,
                                 pillShape,
                             )
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -652,7 +653,7 @@ private fun ModelOptionCard(
                 onClick = onClick,
             )
             .padding(horizontal = 14.dp, vertical = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(

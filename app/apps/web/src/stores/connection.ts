@@ -28,8 +28,10 @@ interface ConnectionState {
   hostInstanceId: string | null;
   draftScope: DraftScope | null;
   checkingDrafts: boolean;
+  accountScope: string | null;
   setSocket: (socket: SocketState) => void;
   setAuth: (auth: AuthState) => void;
+  setAccountScope: (accountScope: string | null) => void;
   setSeq: (seq: number) => void;
   setRunner: (runner: RunnerConnectionStatus, runners?: RunnerRecord[]) => void;
   markHealthy: (timestampMs: number, health?: Partial<HealthResponse>) => void;
@@ -60,9 +62,20 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
   hostInstanceId: null,
   draftScope: null,
   checkingDrafts: false,
+  accountScope: null,
   setSocket: (socket) => set({ socket }),
   setAuth: (auth) =>
-    set(auth === "ok" ? { auth } : { auth, draftScope: null, checkingDrafts: false }),
+    set((state) => ({
+      auth,
+      ...(auth === "ok"
+        ? { accountScope: state.accountScope }
+        : {
+            draftScope: null,
+            checkingDrafts: false,
+            accountScope: auth === "unauthorized" ? null : state.accountScope,
+          }),
+    })),
+  setAccountScope: (accountScope) => set({ accountScope }),
   setSeq: (seq) => set({ seq }),
   setRunner: (runner, runners) => set(runners ? { runner, runners } : { runner }),
   markHealthy: (timestampMs, health) =>
@@ -122,5 +135,6 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
       hostInstanceId: null,
       draftScope: null,
       checkingDrafts: false,
+      accountScope: null,
     }),
 }));

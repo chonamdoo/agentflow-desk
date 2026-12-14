@@ -1217,6 +1217,7 @@ exit 1
             "provider": "codex",
             "purpose": "Missing branch",
             "cwd": target_neg,
+            "worktreePath": target_neg,
             "branch": "nonexistent-branch-for-test",
         }))?;
         db_neg.with_write_tx(|tx| {
@@ -2590,6 +2591,69 @@ async fn c04_session_branch_persists_across_restart_for_git_detached_non_git_and
         "handoff child baseBranch must persist source branch: {ho_sess}"
     );
 
+    run_git_sync(&harness.repo_dir, &["checkout", "-b", "feat/live-switch"]);
+    let (st_sw_rev, sw_rev_resp) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{orig_sid}/review"),
+            Some(json!({ "provider": "codex", "note": "Review after live branch switch" })),
+        )
+        .await;
+    assert_eq!(st_sw_rev, StatusCode::OK, "{sw_rev_resp}");
+    let sw_rev_sid = sw_rev_resp["sessionId"]
+        .as_str()
+        .expect("switched review sessionId")
+        .to_string();
+    let sw_rev_sess = wait_for_session_idle(&harness, &sw_rev_sid).await;
+    let sw_rev_wt = PathBuf::from(
+        sw_rev_sess["worktreePath"]
+            .as_str()
+            .expect("switched review worktree"),
+    );
+    let sw_rev_wt_branch = run_git_sync(&sw_rev_wt, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    assert_eq!(
+        sw_rev_sess["branch"].as_str(),
+        Some(sw_rev_wt_branch.as_str())
+    );
+    assert_eq!(
+        sw_rev_sess["baseBranch"].as_str(),
+        Some("feat/live-switch"),
+        "review after live branch switch must target live HEAD: {sw_rev_sess}"
+    );
+
+    run_git_sync(
+        &harness.repo_dir,
+        &["branch", "-m", "feat/live-switch", "feat/renamed-live"],
+    );
+    let (st_rn_ho, rn_ho_resp) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{orig_sid}/handoff"),
+            Some(json!({ "provider": "codex", "note": "Handoff after live branch rename" })),
+        )
+        .await;
+    assert_eq!(st_rn_ho, StatusCode::OK, "{rn_ho_resp}");
+    let rn_ho_sid = rn_ho_resp["sessionId"]
+        .as_str()
+        .expect("renamed handoff sessionId")
+        .to_string();
+    let rn_ho_sess = wait_for_session_idle(&harness, &rn_ho_sid).await;
+    let rn_ho_wt = PathBuf::from(
+        rn_ho_sess["worktreePath"]
+            .as_str()
+            .expect("renamed handoff worktree"),
+    );
+    let rn_ho_wt_branch = run_git_sync(&rn_ho_wt, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    assert_eq!(
+        rn_ho_sess["branch"].as_str(),
+        Some(rn_ho_wt_branch.as_str())
+    );
+    assert_eq!(
+        rn_ho_sess["baseBranch"].as_str(),
+        Some("feat/renamed-live"),
+        "handoff after branch rename must target renamed live HEAD: {rn_ho_sess}"
+    );
+
     let (st_det, det_created) = harness
         .call(
             Method::POST,
@@ -2712,6 +2776,15 @@ async fn c04_session_branch_persists_across_restart_for_git_detached_non_git_and
 
     let (st_snap, snap) = harness.call(Method::GET, "/api/snapshot", None).await;
     assert_eq!(st_snap, StatusCode::OK, "{snap}");
+    let providers = snap["providers"].as_array().expect("providers array");
+    assert!(!providers.is_empty(), "expected providers in snapshot");
+    for prov in providers {
+        assert_eq!(
+            prov["capabilities"]["fork"],
+            json!(false),
+            "UI fork capability must remain false: {prov}"
+        );
+    }
     let sessions = snap["sessions"].as_array().expect("sessions array");
     let find_sess = |id: &str| {
         sessions
@@ -2721,11 +2794,28 @@ async fn c04_session_branch_persists_across_restart_for_git_detached_non_git_and
     };
 
     let orig_after = find_sess(&orig_sid);
-    assert_eq!(
-        orig_after["branch"].as_str(),
-        Some(orig_git_branch.as_str())
-    );
+    assert_eq!(orig_after["branch"].as_str(), Some("feat/renamed-live"));
     assert!(orig_after["baseBranch"].is_null());
+
+    let sw_rev_after = find_sess(&sw_rev_sid);
+    assert_eq!(
+        sw_rev_after["branch"].as_str(),
+        Some(sw_rev_wt_branch.as_str())
+    );
+    assert_eq!(
+        sw_rev_after["baseBranch"].as_str(),
+        Some("feat/live-switch")
+    );
+
+    let rn_ho_after = find_sess(&rn_ho_sid);
+    assert_eq!(
+        rn_ho_after["branch"].as_str(),
+        Some(rn_ho_wt_branch.as_str())
+    );
+    assert_eq!(
+        rn_ho_after["baseBranch"].as_str(),
+        Some("feat/renamed-live")
+    );
 
     let rev_after = find_sess(&rev_sid);
     assert_eq!(rev_after["branch"].as_str(), Some(rev_wt_branch.as_str()));
@@ -2772,7 +2862,7 @@ async fn c04_session_branch_persists_across_restart_for_git_detached_non_git_and
     assert_eq!(st_orig_detail, StatusCode::OK, "{orig_detail}");
     assert_eq!(
         orig_detail["session"]["branch"].as_str(),
-        Some(orig_git_branch.as_str())
+        Some("feat/renamed-live")
     );
 
     harness.shutdown().await;
