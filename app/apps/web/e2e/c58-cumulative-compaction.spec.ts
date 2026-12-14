@@ -741,6 +741,45 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     expect(afterRestart.contextUsage?.compaction?.thresholdPercent).toBe(50);
     expect(afterRestart.contextUsage?.compaction?.autoCompactCount).toBe(1);
 
+    const persistedSettings = await fetchJson<{
+      compaction?: { autoCompactThresholdPercent?: number | null };
+    }>(server.url, "GET", "/settings", server.token);
+    expect(persistedSettings.compaction?.autoCompactThresholdPercent).toBe(50);
+
+    await page.goto(`${server.url}/settings/general`, { waitUntil: "networkidle" });
+    await expect(page.getByTestId("global-compaction-input")).toHaveValue("50");
+    await expect(page.getByTestId("global-compaction-clear")).toBeEnabled();
+    await page.getByTestId("global-compaction-clear").click();
+    await expect(page.getByTestId("global-compaction-clear")).toBeDisabled();
+
+    await expect
+      .poll(async () => {
+        const s = await fetchJson<{
+          compaction?: { autoCompactThresholdPercent?: number | null };
+        }>(server.url, "GET", "/settings", server.token);
+        return s.compaction?.autoCompactThresholdPercent ?? null;
+      })
+      .toBeNull();
+    await expect
+      .poll(async () => {
+        const u = await fetchJson<{
+          contextUsage?: { compaction?: { source?: string; thresholdPercent?: number | null } };
+        }>(server.url, "GET", `/usage/sessions/${encodeURIComponent(claudeSid)}`, server.token);
+        return `${u.contextUsage?.compaction?.source}:${u.contextUsage?.compaction?.thresholdPercent}`;
+      })
+      .toBe("provider_default:null");
+
+    await server.restart();
+    const afterClearRestart = await fetchJson<{
+      compaction?: { autoCompactThresholdPercent?: number | null };
+    }>(server.url, "GET", "/settings", server.token);
+    expect(afterClearRestart.compaction?.autoCompactThresholdPercent ?? null).toBeNull();
+    const usageAfterClearRestart = await fetchJson<{
+      contextUsage?: { compaction?: { source?: string; thresholdPercent?: number | null } };
+    }>(server.url, "GET", `/usage/sessions/${encodeURIComponent(claudeSid)}`, server.token);
+    expect(usageAfterClearRestart.contextUsage?.compaction?.source).toBe("provider_default");
+    expect(usageAfterClearRestart.contextUsage?.compaction?.thresholdPercent ?? null).toBeNull();
+
     await lcCtx.close();
   } finally {
     await server.stop();
