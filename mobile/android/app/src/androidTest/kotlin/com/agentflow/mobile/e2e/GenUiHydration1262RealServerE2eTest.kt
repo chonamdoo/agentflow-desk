@@ -2,6 +2,8 @@ package com.agentflow.mobile.e2e
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.net.Uri
 import android.util.Log
 import androidx.compose.ui.semantics.SemanticsNode
@@ -31,6 +33,7 @@ import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import com.agentflow.mobile.MainActivity
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -62,15 +65,36 @@ class GenUiHydration1262RealServerE2eTest {
             waitForText("보내면 승인 카드로 올라갑니다", timeoutMs = 20_000L)
             composeRule.onAllNodesWithText("보내기").onFirst().assertIsDisplayed()
             if (sheetTitle.isNotEmpty()) {
-                waitForScrollableText(sheetTitle, timeoutMs = 10_000L)
+                val sheetTrigger = scrollIntoViewAndWaitButton(sheetTitle, timeoutMs = 15_000L)
+                tapNodeAtRealCoordinates(sheetTrigger, "phase1_open_sheet")
+                waitForScrollableText("항목 1", timeoutMs = 15_000L)
+                waitForScrollableText("항목 4", timeoutMs = 10_000L)
+                Log.i(TAG, "stage=phase1_sheet_reached title=$sheetTitle")
+                if (capturePrefix.isNotEmpty()) capture("$capturePrefix-01b-sheet-open")
+                pressSystemBack()
+                waitForScrollableText("보내면 승인 카드로 올라갑니다", timeoutMs = 15_000L)
             }
             if (a2uiTitle.isNotEmpty()) {
                 waitForScrollableText(a2uiTitle, timeoutMs = 10_000L)
+                waitForScrollableText("항목", timeoutMs = 10_000L)
+                waitForScrollableText("값", timeoutMs = 10_000L)
+                Log.i(TAG, "stage=phase1_a2ui_table_reached title=$a2uiTitle")
             }
-            waitForScrollableText("보내기", timeoutMs = 10_000L)
+            val submitButton = scrollIntoViewAndWaitButton("보내기", timeoutMs = 15_000L)
             if (capturePrefix.isNotEmpty()) capture("$capturePrefix-01-before-submit")
 
-            composeRule.onAllNodesWithText("보내기").onFirst().assertIsDisplayed().performClick()
+            val submitBounds = submitButton.fetchSemanticsNode().boundsInWindow
+            Log.i(
+                TAG,
+                "stage=phase1_rapid_double_tap cx=${submitBounds.center.x.roundToInt()} cy=${submitBounds.center.y.roundToInt()} tapCount=2",
+            )
+            submitButton.performTouchInput {
+                down(center)
+                up()
+                down(center)
+                up()
+            }
+            composeRule.waitForIdle()
             waitForScrollableText("최초 제출 접수됨 · 승인 대기", timeoutMs = 20_000L)
             waitForScrollableText("보낸 값", timeoutMs = 10_000L)
             waitForScrollableText("승인 카드 열기", timeoutMs = 20_000L)
@@ -91,8 +115,7 @@ class GenUiHydration1262RealServerE2eTest {
             assertTrue("CTA clipped horizontally", ctaBounds.left >= 0f && ctaBounds.right <= rootBounds.right)
             if (capturePrefix.isNotEmpty()) capture("$capturePrefix-02-after-submit-201")
 
-            ctaNode.assertIsDisplayed().assertIsEnabled().performClick()
-            composeRule.waitForIdle()
+            tapNodeAtRealCoordinates(ctaNode, "phase1_open_approval_cta")
             waitForText("확인 요청", timeoutMs = 20_000L)
             if (expectedApprovalId.isNotEmpty()) {
                 waitForTag("approval-detail:$expectedApprovalId", timeoutMs = 15_000L)
@@ -131,11 +154,31 @@ class GenUiHydration1262RealServerE2eTest {
             composeRule.onAllNodesWithText("보내기").assertCountEquals(0)
             composeRule.onAllNodesWithText("최초 제출 접수됨 · 승인 대기").assertCountEquals(0)
             composeRule.onAllNodesWithText("보내지 못했습니다").assertCountEquals(0)
-            val ctaNode = scrollIntoViewAndWaitButton("승인 카드 열기", timeoutMs = 20_000L)
+            val ctaBeforeRotate = scrollIntoViewAndWaitButton("승인 카드 열기", timeoutMs = 20_000L)
+            assertTrue(ctaBeforeRotate.fetchSemanticsNode().boundsInRoot.width > 0f)
             if (capturePrefix.isNotEmpty()) capture("$capturePrefix-04-after-force-stop-reentry")
 
-            ctaNode.assertIsDisplayed().assertIsEnabled().performClick()
-            composeRule.waitForIdle()
+            val beforeRotateActivity = requireNotNull(currentResumedMainActivity())
+            val landscapeActivity = rotateAndWait(
+                previous = beforeRotateActivity,
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,
+                expectedOrientation = Configuration.ORIENTATION_LANDSCAPE,
+            )
+            waitForScrollableText("제출 기록됨 · 재전송 불가", timeoutMs = 20_000L)
+            composeRule.onAllNodesWithText("보내기").assertCountEquals(0)
+            Log.i(TAG, "stage=phase2_landscape_preserved orientation=${landscapeActivity.resources.configuration.orientation}")
+
+            val portraitActivity = rotateAndWait(
+                previous = landscapeActivity,
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+                expectedOrientation = Configuration.ORIENTATION_PORTRAIT,
+            )
+            waitForScrollableText("제출 기록됨 · 재전송 불가", timeoutMs = 20_000L)
+            composeRule.onAllNodesWithText("보내기").assertCountEquals(0)
+            Log.i(TAG, "stage=phase2_portrait_preserved orientation=${portraitActivity.resources.configuration.orientation}")
+
+            val ctaNode = scrollIntoViewAndWaitButton("승인 카드 열기", timeoutMs = 20_000L)
+            tapNodeAtRealCoordinates(ctaNode, "phase2_open_approval_cta")
             waitForTag("approval-detail:$expectedApprovalId", timeoutMs = 20_000L)
             val detailTag = findApprovalDetailTag()
             Log.i(TAG, "stage=phase2_opened_approval tag=$detailTag expected=$expectedApprovalId")
@@ -224,6 +267,52 @@ class GenUiHydration1262RealServerE2eTest {
             return null
         }
         return walk(root).orEmpty()
+    }
+
+    private fun tapNodeAtRealCoordinates(node: SemanticsNodeInteraction, stage: String) {
+        node.assertIsDisplayed().assertIsEnabled()
+        val bounds = node.fetchSemanticsNode().boundsInWindow
+        val cx = bounds.center.x.roundToInt()
+        val cy = bounds.center.y.roundToInt()
+        assertTrue("$stage non-positive boundsInWindow: $bounds", bounds.width > 0f && bounds.height > 0f && cx > 0 && cy > 0)
+        Log.i(TAG, "stage=$stage coordTap=($cx,$cy) boundsInWindow=[${bounds.left},${bounds.top},${bounds.right},${bounds.bottom}]")
+        val pfd = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("input tap $cx $cy")
+        android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).bufferedReader().use { it.readText() }
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        composeRule.waitForIdle()
+    }
+
+    private fun pressSystemBack() {
+        val pfd = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("input keyevent 4")
+        android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).bufferedReader().use { it.readText() }
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        composeRule.waitForIdle()
+    }
+
+    private fun currentResumedMainActivity(): MainActivity? {
+        var found: MainActivity? = null
+        runOnMain {
+            found = ActivityLifecycleMonitorRegistry.getInstance()
+                .getActivitiesInStage(Stage.RESUMED)
+                .filterIsInstance<MainActivity>()
+                .lastOrNull()
+        }
+        return found
+    }
+
+    private fun rotateAndWait(
+        previous: MainActivity,
+        requestedOrientation: Int,
+        expectedOrientation: Int,
+    ): MainActivity {
+        runOnMain { previous.requestedOrientation = requestedOrientation }
+        val rotated = waitForMainActivity(timeoutMs = 20_000L) { current ->
+            !current.isFinishing && !current.isDestroyed &&
+                current.resources.configuration.orientation == expectedOrientation
+        }
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        composeRule.waitForIdle()
+        return rotated
     }
 
     private fun capture(stem: String) {
