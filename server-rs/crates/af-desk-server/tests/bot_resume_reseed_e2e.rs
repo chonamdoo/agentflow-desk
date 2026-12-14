@@ -2071,3 +2071,210 @@ fn repo_tree_demotion_changes_the_binding_hash_input() {
         "both closed kinds demote to the same read-only permission"
     );
 }
+
+#[tokio::test]
+async fn agy_direct_memory_dedup_resume_and_revocation_reseed_e2e() {
+    let root = std::env::temp_dir().join(format!("agy-mem-scope-e2e-{}", uuid::Uuid::new_v4()));
+    let logs = root.join("acp-logs");
+    fs::create_dir_all(&logs).expect("create acp logs");
+    let sentinel = "AGY_MEM_SCOPE_SENTINEL_54";
+    let fixture = ServerFixture::start_with_script(
+        root.clone(),
+        &mock_acp_script(&logs, "normal", sentinel, None, &[]),
+    )
+    .await;
+
+    let global_doc = "GLOBAL54\n\nPayment\ntimeout: 30s\nretry: 3\n";
+    fs::write(root.join("data/INSTRUCTIONS.md"), global_doc).expect("write global instructions");
+
+    let (st, created, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "bot-agy-mem",
+                "slug": "bot-agy-mem",
+                "displayName": "Agy Memory Bot",
+                "role": "researcher",
+                "executionMode": "single_pass",
+                "writeMode": "workspace_write",
+                "instructionsMd": "<!-- agentflow-desk:managed:start -->\nGLOBAL54\n\nPayment\ntimeout: 30s\nretry: 3\n<!-- agentflow-desk:managed:end -->\n\nBOT_INST54"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let (st_other, _, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "bot-agy-other",
+                "slug": "bot-agy-other",
+                "displayName": "Other Bot",
+                "role": "researcher",
+                "executionMode": "single_pass"
+            }),
+        )
+        .await;
+    assert_eq!(st_other, StatusCode::CREATED);
+
+    let (st_patch, patched, _) = fixture
+        .request(
+            Method::PATCH,
+            "/api/bots/bot-agy-mem",
+            json!({ "agentHarness": "agy" }),
+        )
+        .await;
+    assert_eq!(st_patch, StatusCode::OK, "{patched}");
+
+    for (bot, id, title, body, source_ref, scope_ref) in [
+        (
+            "bot-agy-other",
+            "foreign",
+            "Foreign",
+            "FOREIGN54",
+            None,
+            None,
+        ),
+        (
+            "bot-agy-mem",
+            "global-dup",
+            "Global Copy",
+            "GLOBAL54\n\nPayment\ntimeout: 30s\nretry: 3",
+            Some("global:instructions"),
+            None,
+        ),
+        (
+            "bot-agy-mem",
+            "own-mixed",
+            "Personal",
+            "<!-- agentflow-desk:managed:start -->\nGLOBAL54\n\nPayment\ntimeout: 30s\nretry: 3\n<!-- agentflow-desk:managed:end -->\n\nOWN54",
+            None,
+            None,
+        ),
+        (
+            "bot-agy-mem",
+            "notif",
+            "Notification",
+            "timeout: 30s",
+            None,
+            None,
+        ),
+        (
+            "bot-agy-mem",
+            "unbound",
+            "Other Scope",
+            "UNBOUND54",
+            None,
+            Some("proj-other"),
+        ),
+    ] {
+        let (st_n, body_n, _) = fixture
+            .request(
+                Method::POST,
+                &format!("/api/bots/{bot}/memory"),
+                json!({
+                    "noteId": id,
+                    "title": title,
+                    "body": body,
+                    "sourceRef": source_ref,
+                    "scopeRef": scope_ref,
+                }),
+            )
+            .await;
+        assert_eq!(st_n, StatusCode::CREATED, "{id}: {body_n}");
+    }
+
+    async fn send_and_wait(
+        fixture: &ServerFixture,
+        ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+        content: &str,
+    ) {
+        let (st, sent, _) = fixture
+            .request(
+                Method::POST,
+                "/api/bots/bot-agy-mem/messages",
+                json!({ "conversationId": "conv-agy-mem", "content": content }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{sent}");
+        let assistant_id = sent["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("assistant id")
+            .to_string();
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        let mut saw_done = false;
+        while tokio::time::Instant::now() < deadline && !saw_done {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(Some(Ok(Message::Text(text)))) =
+                tokio::time::timeout(remaining, ws.next()).await
+            else {
+                break;
+            };
+            let Ok(frame) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let events: Vec<&Value> = if frame["type"] == "events" {
+                frame["events"]
+                    .as_array()
+                    .map(|a| a.iter().collect())
+                    .unwrap_or_default()
+            } else {
+                vec![&frame]
+            };
+            for ev in events {
+                let payload = if ev.get("payload").is_some() {
+                    &ev["payload"]
+                } else {
+                    ev
+                };
+                if payload["messageId"].as_str() == Some(assistant_id.as_str())
+                    && payload["phase"].as_str() == Some("done")
+                {
+                    saw_done = true;
+                }
+            }
+        }
+        assert!(saw_done, "agy turn must reach done");
+    }
+
+    let mut ws = fixture.connect_ws().await;
+
+    send_and_wait(&fixture, &mut ws, "agy turn 1").await;
+    let rpc1 = fs::read_to_string(logs.join("rpc-1.jsonl")).expect("rpc 1");
+    assert!(rpc1.contains(r#""method":"session/new""#));
+    assert_eq!(rpc1.matches("GLOBAL54").count(), 1);
+    assert_eq!(rpc1.matches("BOT_INST54").count(), 1);
+    assert_eq!(rpc1.matches("OWN54").count(), 1);
+    assert_eq!(rpc1.matches("Notification").count(), 1);
+    assert_eq!(rpc1.matches("timeout: 30s").count(), 2);
+    assert!(!rpc1.contains("FOREIGN54"));
+    assert!(!rpc1.contains("UNBOUND54"));
+    assert!(!rpc1.contains("agentflow-desk:managed:"));
+
+    send_and_wait(&fixture, &mut ws, "agy turn 2").await;
+    let rpc2 = fs::read_to_string(logs.join("rpc-2.jsonl")).expect("rpc 2");
+    assert!(rpc2.contains(r#""method":"session/resume""#));
+    assert_eq!(rpc2.matches("GLOBAL54").count(), 0);
+    assert_eq!(rpc2.matches("OWN54").count(), 0);
+    assert_eq!(rpc2.matches("<untrusted_memory_pack>").count(), 0);
+
+    let (st_del, _, _) = fixture
+        .request(
+            Method::DELETE,
+            "/api/bots/bot-agy-mem/memory/own-mixed?expectedRev=1",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st_del, StatusCode::OK);
+
+    send_and_wait(&fixture, &mut ws, "agy turn 3").await;
+    let rpc3 = fs::read_to_string(logs.join("rpc-3.jsonl")).expect("rpc 3");
+    assert!(rpc3.contains(r#""method":"session/new""#));
+    assert!(!rpc3.contains(r#""method":"session/resume""#));
+    assert_eq!(rpc3.matches("GLOBAL54").count(), 1);
+    assert_eq!(rpc3.matches("OWN54").count(), 0);
+    assert_eq!(rpc3.matches("Notification").count(), 1);
+
+    fixture.finish().await;
+}
