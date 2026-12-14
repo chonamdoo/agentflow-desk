@@ -119,7 +119,13 @@ export class RealtimeSocket {
         break;
       case "events": {
         const sub = this.subscription;
-        if (sub) for (const e of msg.events) sub.seq = Math.max(sub.seq, e.seq);
+        if (sub) {
+          for (const e of msg.events) {
+            if (e.type !== "bot.chat.progress" && e.seq > 0) {
+              sub.seq = Math.max(sub.seq, e.seq);
+            }
+          }
+        }
         break;
       }
       default:
