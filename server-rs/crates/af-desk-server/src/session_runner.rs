@@ -1880,6 +1880,9 @@ pub(crate) fn extract_claude_or_agy_tool_events(val: &Value, out: &mut Vec<Value
                 extract_tool_entry_from_object(val, out);
             }
             for list_key in ["tool_calls", "toolCalls", "tools", "tool_uses", "toolUses"] {
+                if list_key == "tools" && (val["type"] == "system" || val["subtype"] == "init") {
+                    continue;
+                }
                 if let Some(Value::Array(entries)) = map.get(list_key) {
                     for entry in entries {
                         if let Some(name) = entry.as_str() {
@@ -5452,6 +5455,7 @@ mod file_stream_tests {
                     usage_sink: None,
                     file_sink: None,
                     activity_sink: None,
+                    launch_gate: None,
                     cancel_rx: None,
                 },
                 |_| {},
@@ -6536,6 +6540,7 @@ async fn run_gated_session_turn_attempt(
         usage_sink: Some(Arc::clone(ctx.usage_sink)),
         file_sink: Some(Arc::clone(ctx.file_sink)),
         activity_sink: Some(Arc::clone(ctx.activity_sink)),
+        launch_gate: None,
         cancel_rx: Some(acp_cancel_rx),
     };
     let activity_for_progress = Arc::clone(ctx.activity_sink);
@@ -10556,6 +10561,7 @@ async fn execute_session_failover_attempt(
             usage_sink: Some(Arc::clone(&usage_sink)),
             file_sink: Some(Arc::clone(&file_sink)),
             activity_sink: None,
+            launch_gate: None,
             cancel_rx: Some(acp_rx),
         };
         let fo_tool_approval = (attempt_permission.policy() == TurnPermissionPolicy::Supervised
@@ -12164,6 +12170,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             move |signal| {
@@ -12258,6 +12265,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                     usage_sink: None,
                     file_sink: None,
                     activity_sink: None,
+                    launch_gate: None,
                     cancel_rx: None,
                 },
                 move |_| {
@@ -12399,6 +12407,7 @@ done
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             move |signal| signal_sink.lock().expect("signals").push(signal),
@@ -12521,6 +12530,7 @@ done
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             |_| {},
@@ -13450,6 +13460,7 @@ exit 0\n",
                     usage_sink: None,
                     file_sink: None,
                     activity_sink: None,
+                    launch_gate: None,
                     cancel_rx: None,
                 },
                 |_| {},
@@ -13640,6 +13651,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
     #[test]
     fn parse_cli_output_extracts_claude_codex_and_agy_tool_events_safely() {
         let claude_ndjson = concat!(
+            r#"{"type":"system","subtype":"init","tools":["mcp__af_skills__skills_get",{"name":"uninvoked"}]}"#,
+            "\n",
             r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"WebSearch","input":{"query":"AI coding tools"}},{"type":"tool_use","name":"Skill","input":{"skill":"bug-reproduction","args":"login"}}]},"session_id":"c-1"}"#,
             "\n",
             r#"{"type":"result","result":"done","session_id":"c-1"}"#

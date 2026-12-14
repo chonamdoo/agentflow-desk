@@ -1,4 +1,4 @@
-import type { Role, Session, TranscriptSearchHit } from "@codeden/contracts";
+import type { Session, TranscriptSearchHit, TranscriptSearchRole } from "@codeden/contracts";
 import { onlineManager, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { useConnectionStore } from "@/stores/connection";
@@ -22,7 +22,7 @@ export function useDebouncedValue<T>(value: T, ms: number): T {
 /** Which sessions a transcript search looks in. */
 export interface TranscriptSearchFilters {
   projectId?: string;
-  role?: Role;
+  role?: TranscriptSearchRole;
   /** False leaves out archived sessions (they are included by default). */
   includeArchived?: boolean;
 }
@@ -181,5 +181,6 @@ const TOOL_LABELS: Record<string, string> = {
 export function roleBadge(role: Session["role"]): string | null {
   if (role === "pm") return "PM";
   if (role === "orchestrator") return "Orchestrator";
+  if (role === "worker") return "Worker";
   return null;
 }

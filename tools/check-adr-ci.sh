@@ -164,6 +164,7 @@ SERVER_TEST_TARGETS=(
   "bot_upload_redesign_e2e"
   "starter_issues_e2e"
   "c37_usage_unknown_vs_zero_e2e"
+  "session_role_policy_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(
