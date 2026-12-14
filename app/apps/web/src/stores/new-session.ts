@@ -19,7 +19,6 @@ export interface NewSessionDraft {
 export const emptyNewSessionDraft: NewSessionDraft = {
   choice: emptyChoice,
   workKey: "",
-  starterIssue: null,
 };
 
 interface NewSessionState {
@@ -63,12 +62,15 @@ export const useNewSessionStore = create<NewSessionState>()(
           drafts: { ...s.drafts, [projectId]: { ...getNewSessionDraft(s, projectId), workKey } },
         })),
       setStarterIssue: (projectId, starterIssue) =>
-        set((s) => ({
-          drafts: {
-            ...s.drafts,
-            [projectId]: { ...getNewSessionDraft(s, projectId), starterIssue },
-          },
-        })),
+        set((s) => {
+          const { starterIssue: _prev, ...rest } = getNewSessionDraft(s, projectId);
+          return {
+            drafts: {
+              ...s.drafts,
+              [projectId]: starterIssue ? { ...rest, starterIssue } : rest,
+            },
+          };
+        }),
       reset: (projectId) =>
         set((s) => {
           const { [projectId]: _gone, ...rest } = s.drafts;

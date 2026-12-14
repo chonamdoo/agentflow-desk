@@ -69,6 +69,7 @@ export interface StarterIssueNoticeInput {
   readonly capabilityAvailable: boolean;
   readonly loading: boolean;
   readonly queryError: boolean;
+  readonly queryUnsupported?: boolean;
   readonly responseStatus: StarterIssuesStatus | null;
   readonly itemCount: number;
 }
@@ -418,6 +419,7 @@ export function resolveStarterIssueNoticeKind(
   if (input.project.kind !== "github") return "none";
   if (!input.capabilityAvailable) return "unsupported";
   if (input.loading) return "loading";
+  if (input.queryUnsupported) return "unsupported";
   if (input.queryError) return "error";
   if (input.responseStatus === null) return "none";
   if (input.responseStatus === "ok") {

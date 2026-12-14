@@ -1,5 +1,5 @@
 import type { Project, StarterIssueItem, UiLanguage } from "@codeden/contracts";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import {
   AlertCircle,
@@ -29,7 +29,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
-import { useClient } from "@/lib/api";
+import { ApiRequestError, useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { ago } from "@/lib/format";
 import {
@@ -42,9 +42,11 @@ import {
   isSameStarterPrompt,
   resolveStarterIssueNoticeKind,
   type StarterBlockKind,
+  type StarterIssueSendBlockReason,
   type StarterUndoSnapshot,
   shouldAutoCollapseStarters,
 } from "@/lib/new-session-starters";
+import { isClientDisconnected } from "@/lib/offline-guard";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/composer";
@@ -62,6 +64,24 @@ interface PendingDraftChoice {
   readonly hasText: boolean;
   readonly hasAttachments: boolean;
   readonly generation: number;
+}
+
+interface ValidatedIssueDetail {
+  readonly projectId: string;
+  readonly generation: number;
+  readonly item: StarterIssueItem;
+}
+
+interface DetailBlockedState {
+  readonly projectId: string;
+  readonly generation: number;
+  readonly number: number;
+  readonly reason: StarterIssueSendBlockReason;
+}
+
+function isUnsupportedStarterIssuesError(error: unknown): boolean {
+  if (!(error instanceof ApiRequestError)) return false;
+  return error.status === 404 || error.status === 501 || error.code === "capability_unavailable";
 }
 
 function subscribeOnline(onStoreChange: () => void): () => void {
@@ -103,6 +123,7 @@ export function NewSessionStarters({
   onDraftIssueChanged?: () => void;
 }) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
   const starterIssuesSupported =
@@ -119,12 +140,16 @@ export function NewSessionStarters({
   const [expandedSignature, setExpandedSignature] = useState<string | null>(null);
   const [guideOpen, setGuideOpen] = useState(false);
   const [selectedIssueNumber, setSelectedIssueNumber] = useState<number | null>(null);
+  const [validatedDetail, setValidatedDetail] = useState<ValidatedIssueDetail | null>(null);
+  const [detailBlocked, setDetailBlocked] = useState<DetailBlockedState | null>(null);
+  const [detailValidatingNumber, setDetailValidatingNumber] = useState<number | null>(null);
   const [mobileExpanded, setMobileExpanded] = useState(false);
   const [pendingChoice, setPendingChoice] = useState<PendingDraftChoice | null>(null);
   const [undoDraft, setUndoDraft] = useState<StarterUndoSnapshot | null>(null);
 
   const mountedRef = useRef(false);
   const focusFrameRef = useRef<number | null>(null);
+  const detailRequestSeqRef = useRef(0);
   const activeProjectIdRef = useRef(project.id);
   const isComposingRef = useRef(isComposing);
   const blockKindRef = useRef(blockKind);
@@ -133,6 +158,9 @@ export function NewSessionStarters({
   const permissionGenerationRef = useRef(permissionGeneration);
   const guideTriggerRef = useRef<HTMLButtonElement>(null);
   const issueTriggerRefs = useRef<Record<number, HTMLButtonElement | null>>({});
+  const detailSectionRef = useCallback((node: HTMLElement | null) => {
+    node?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, []);
 
   activeProjectIdRef.current = project.id;
   isComposingRef.current = isComposing;
@@ -163,12 +191,44 @@ export function NewSessionStarters({
     },
   });
 
-  const starterIssuesData = shouldQueryStarterIssues ? (starterIssuesQuery.data ?? null) : null;
+  const starterIssuesData =
+    shouldQueryStarterIssues && !starterIssuesQuery.isError
+      ? (starterIssuesQuery.data ?? null)
+      : null;
   const starterIssuesItems = starterIssuesData?.status === "ok" ? starterIssuesData.items : [];
   const selectedIssue: StarterIssueItem | null =
-    selectedIssueNumber === null
+    selectedIssueNumber === null ||
+    starterIssuesData === null ||
+    starterIssuesQuery.isError ||
+    validatedDetail === null ||
+    validatedDetail.projectId !== project.id ||
+    validatedDetail.generation !== permissionGeneration ||
+    validatedDetail.item.number !== selectedIssueNumber ||
+    !starterIssuesItems.some((item) => item.number === selectedIssueNumber)
       ? null
-      : (starterIssuesItems.find((item) => item.number === selectedIssueNumber) ?? null);
+      : validatedDetail.item;
+
+  if (
+    (selectedIssueNumber !== null || validatedDetail !== null) &&
+    (starterIssuesQuery.isError ||
+      !shouldQueryStarterIssues ||
+      (validatedDetail !== null &&
+        (validatedDetail.projectId !== project.id ||
+          validatedDetail.generation !== permissionGeneration)))
+  ) {
+    detailRequestSeqRef.current += 1;
+    setSelectedIssueNumber(null);
+    setValidatedDetail(null);
+    setDetailValidatingNumber(null);
+  }
+
+  const visibleDetailBlocked =
+    detailBlocked !== null &&
+    detailBlocked.projectId === project.id &&
+    detailBlocked.generation === permissionGeneration &&
+    blockKind !== "auth_locked"
+      ? detailBlocked
+      : null;
 
   if (
     pendingChoice !== null &&
@@ -276,6 +336,8 @@ export function NewSessionStarters({
     store.focus();
     setExpandedSignature(null);
     setSelectedIssueNumber(null);
+    setValidatedDetail(null);
+    setDetailBlocked(null);
   };
 
   const requestStarterFill = (prompt: string, starterIssue: StarterIssueDraftRef | null = null) => {
@@ -384,7 +446,10 @@ export function NewSessionStarters({
   const handleCloseIssueDetail = (issueNumber: number) => {
     const capturedProjectId = project.id;
     const capturedGeneration = permissionGenerationRef.current;
+    detailRequestSeqRef.current += 1;
     setSelectedIssueNumber(null);
+    setValidatedDetail(null);
+    setDetailValidatingNumber(null);
     if (focusFrameRef.current !== null) {
       cancelAnimationFrame(focusFrameRef.current);
     }
@@ -397,11 +462,123 @@ export function NewSessionStarters({
     });
   };
 
+  const handleToggleIssueDetail = async (item: StarterIssueItem) => {
+    if (selectedIssue?.number === item.number) {
+      handleCloseIssueDetail(item.number);
+      return;
+    }
+    const capturedProjectId = project.id;
+    const capturedGeneration = permissionGenerationRef.current;
+    const reqSeq = ++detailRequestSeqRef.current;
+    setDetailBlocked(null);
+
+    if (offline || isClientDisconnected()) {
+      setSelectedIssueNumber(null);
+      setValidatedDetail(null);
+      setDetailValidatingNumber(null);
+      setDetailBlocked({
+        projectId: capturedProjectId,
+        generation: capturedGeneration,
+        number: item.number,
+        reason: "offline",
+      });
+      return;
+    }
+    if (!starterIssuesSupported || !client.starterIssues) {
+      setSelectedIssueNumber(null);
+      setValidatedDetail(null);
+      setDetailValidatingNumber(null);
+      setDetailBlocked({
+        projectId: capturedProjectId,
+        generation: capturedGeneration,
+        number: item.number,
+        reason: "unsupported",
+      });
+      return;
+    }
+    const isAuthLockedNow = () =>
+      useConnectionStore.getState().auth === "unauthorized" ||
+      blockKindRef.current === "auth_locked";
+    if (isAuthLockedNow()) {
+      setSelectedIssueNumber(null);
+      setValidatedDetail(null);
+      setDetailValidatingNumber(null);
+      return;
+    }
+
+    setDetailValidatingNumber(item.number);
+    try {
+      const reval = await client.starterIssues.revalidate(capturedProjectId, item.number, {
+        repo: item.repo,
+        forSend: false,
+      });
+      if (
+        !mountedRef.current ||
+        detailRequestSeqRef.current !== reqSeq ||
+        activeProjectIdRef.current !== capturedProjectId ||
+        permissionGenerationRef.current !== capturedGeneration ||
+        isAuthLockedNow()
+      ) {
+        return;
+      }
+      setDetailValidatingNumber(null);
+      if (!reval.valid || reval.status !== "ok") {
+        setSelectedIssueNumber(null);
+        setValidatedDetail(null);
+        setDetailBlocked({
+          projectId: capturedProjectId,
+          generation: capturedGeneration,
+          number: item.number,
+          reason: reval.status,
+        });
+        void queryClient.invalidateQueries({ queryKey: ["starter-issues", capturedProjectId] });
+        return;
+      }
+      setDetailBlocked(null);
+      setValidatedDetail({
+        projectId: capturedProjectId,
+        generation: capturedGeneration,
+        item: reval.item ?? item,
+      });
+      setSelectedIssueNumber(item.number);
+    } catch (error) {
+      if (
+        !mountedRef.current ||
+        detailRequestSeqRef.current !== reqSeq ||
+        activeProjectIdRef.current !== capturedProjectId ||
+        permissionGenerationRef.current !== capturedGeneration
+      ) {
+        return;
+      }
+      setDetailValidatingNumber(null);
+      setSelectedIssueNumber(null);
+      setValidatedDetail(null);
+      let reason: StarterIssueSendBlockReason = "request_failed";
+      if (error instanceof ApiRequestError) {
+        if (error.status === 403) reason = "permission_denied";
+        else if (isUnsupportedStarterIssuesError(error)) reason = "unsupported";
+        else if (error.status === 0) reason = "offline";
+      }
+      setDetailBlocked({
+        projectId: capturedProjectId,
+        generation: capturedGeneration,
+        number: item.number,
+        reason,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["starter-issues", capturedProjectId] });
+    }
+  };
+
   const handleOpenLinkedSession = (sessionId: string) => {
     const capturedProjectId = project.id;
     if (!mountedRef.current || activeProjectIdRef.current !== capturedProjectId) return;
     void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
   };
+
+  const queryUnsupported =
+    shouldQueryStarterIssues &&
+    starterIssuesQuery.isError &&
+    isUnsupportedStarterIssuesError(starterIssuesQuery.error);
 
   const issueNoticeKind = resolveStarterIssueNoticeKind({
     project,
@@ -410,6 +587,7 @@ export function NewSessionStarters({
     capabilityAvailable: starterIssuesSupported,
     loading: shouldQueryStarterIssues && starterIssuesQuery.isPending,
     queryError: shouldQueryStarterIssues && starterIssuesQuery.isError,
+    queryUnsupported,
     responseStatus: starterIssuesData?.status ?? null,
     itemCount: starterIssuesItems.length,
   });
@@ -595,12 +773,9 @@ export function NewSessionStarters({
                           size="sm"
                           data-testid={`starter-issue-view-${item.number}`}
                           aria-expanded={isSelected}
+                          disabled={detailValidatingNumber === item.number}
                           className="h-11 min-h-11 flex-1 justify-center text-xs"
-                          onClick={() =>
-                            setSelectedIssueNumber((prev) =>
-                              prev === item.number ? null : item.number,
-                            )
-                          }
+                          onClick={() => void handleToggleIssueDetail(item)}
                         >
                           <Eye className="size-3.5 shrink-0" />
                           {copy.issueActionView}
@@ -623,6 +798,7 @@ export function NewSessionStarters({
               </div>
               {selectedIssue && (
                 <section
+                  ref={detailSectionRef}
                   data-testid="starter-issue-detail"
                   data-issue-number={selectedIssue.number}
                   aria-label={copy.issueDetailTitle}
@@ -701,6 +877,19 @@ export function NewSessionStarters({
                   </div>
                 </section>
               )}
+            </div>
+          )}
+
+          {visibleDetailBlocked && (
+            <div
+              role="status"
+              data-testid="starter-issue-detail-blocked"
+              data-issue-number={visibleDetailBlocked.number}
+              data-revalidation-status={visibleDetailBlocked.reason}
+              className="mt-[var(--s3u)] flex items-start gap-[var(--s2u)] rounded-[var(--r-lg)] border border-[var(--line-2)] bg-[var(--s2)] px-[var(--s4u)] py-[var(--s3u)] text-xs text-[var(--fg2)]"
+            >
+              <AlertCircle className="mt-0.5 size-4 shrink-0 text-[var(--ember)]" />
+              <span>{copy.issueSendBlockedNotices[visibleDetailBlocked.reason]}</span>
             </div>
           )}
 

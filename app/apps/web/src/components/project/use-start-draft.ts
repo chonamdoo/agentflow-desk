@@ -36,6 +36,7 @@ import {
 } from "@/lib/offline-guard";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 import {
   getNewSessionDraft,
   type StarterIssueDraftRef,
@@ -109,15 +110,25 @@ export function useStartDraft(
   });
   const setConflict = (value: PendingConflict | null) =>
     queryClient.setQueryData(conflictKey, value);
+  const auth = useConnectionStore((s) => s.auth);
+  const hostMode = useConnectionStore((s) => s.hostMode);
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
+  const visitKey = `${projectId}|${auth}|${hostMode}|${hostInstanceId ?? ""}`;
   const active = useRef<string | null>(null);
+  const visitKeyRef = useRef<string | null>(null);
+  const visitGenerationRef = useRef(0);
   useLayoutEffect(() => {
     active.current = projectId;
+    visitKeyRef.current = visitKey;
+    visitGenerationRef.current += 1;
     return () => {
       active.current = null;
+      visitKeyRef.current = null;
+      visitGenerationRef.current += 1;
     };
-  }, [projectId]);
-  /** The input the conflict's decision started with: the session's first message. */
+  }, [projectId, visitKey]);
   const decidedInput = useRef<UserInputInit | undefined>(undefined);
+  const decidedGenerationRef = useRef<number | null>(null);
   const mutationKey = ["new-session", projectId];
   const sending = useIsMutating({ mutationKey }) > 0;
   const capture = () => ({
@@ -126,16 +137,23 @@ export function useStartDraft(
   });
   const decided = useRef<ReturnType<typeof capture> | null>(null);
   const sendInFlightRef = useRef(false);
-  const complete = (submitted: ReturnType<typeof capture>, sessionId: string) => {
+  const complete = (
+    submitted: ReturnType<typeof capture>,
+    sessionId: string,
+    expectedGeneration: number | null = null,
+  ) => {
+    const sameGeneration =
+      expectedGeneration === null || visitGenerationRef.current === expectedGeneration;
     const current = capture();
-    const unchanged = current.draft === submitted.draft && current.options === submitted.options;
+    const unchanged =
+      sameGeneration && current.draft === submitted.draft && current.options === submitted.options;
     if (unchanged) {
       useComposerStore.getState().clear(draftKey);
       useNewSessionStore.getState().reset(projectId);
     }
     setConflict(null);
     const open = () => void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
-    if (active.current !== projectId || !unchanged) {
+    if (!sameGeneration || active.current !== projectId || !unchanged) {
       toast.success("Session created", { action: { label: "Open", onClick: open } });
       return;
     }
@@ -194,6 +212,13 @@ export function useStartDraft(
     } catch (error) {
       if (error instanceof ApiRequestError) {
         if (error.status === 403) return { ok: false, reason: "permission_denied" };
+        if (
+          error.status === 404 ||
+          error.status === 501 ||
+          error.code === "capability_unavailable"
+        ) {
+          return { ok: false, reason: "unsupported" };
+        }
         if (error.status === 0) return { ok: false, reason: "offline" };
       }
       return { ok: false, reason: "request_failed" };
@@ -211,22 +236,28 @@ export function useStartDraft(
       input: UserInputInit;
       submitted: ReturnType<typeof capture>;
     }) => {
+      const sendGeneration = visitGenerationRef.current;
       const linkedIssue = submitted.options.starterIssue ?? null;
       let verifiedIssue: GitHubIssueRef | null = null;
       if (linkedIssue) {
         const checked = await revalidateStarterIssueForSend(linkedIssue);
+        if (visitGenerationRef.current !== sendGeneration || active.current !== projectId) {
+          return {
+            kind: "aborted" as const,
+          };
+        }
         if (!checked.ok) {
           return {
             kind: "issue_blocked" as const,
             blocked: { projectId, reason: checked.reason, issue: linkedIssue },
           };
         }
-        if (active.current !== projectId) {
-          return {
-            kind: "aborted" as const,
-          };
-        }
         verifiedIssue = checked.issue;
+      }
+      if (visitGenerationRef.current !== sendGeneration || active.current !== projectId) {
+        return {
+          kind: "aborted" as const,
+        };
       }
       if (isClientDisconnected()) {
         throw createOfflineApiError();
@@ -242,6 +273,7 @@ export function useStartDraft(
           : undefined;
         return {
           kind: "started" as const,
+          sendGeneration,
           request,
           result,
           record: persisted ?? localConflict(request, result),
@@ -250,24 +282,28 @@ export function useStartDraft(
       if (result.status === "started" || result.status === "queued") {
         await ensureInSnapshot(client, queryClient, result.sessionId);
       }
-      return { kind: "started" as const, request, result, record: null };
+      return { kind: "started" as const, sendGeneration, request, result, record: null };
     },
     onSuccess: (outcome, { submitted }) => {
       if (outcome.kind === "aborted") return;
       if (outcome.kind === "issue_blocked") {
-        setRawIssueBlocked(outcome.blocked);
-        void queryClient.invalidateQueries({ queryKey: ["starter-issues", projectId] });
+        if (active.current === projectId) {
+          setRawIssueBlocked(outcome.blocked);
+          void queryClient.invalidateQueries({ queryKey: ["starter-issues", projectId] });
+        }
         return;
       }
       setRawIssueBlocked(null);
-      const { request, result, record } = outcome;
+      const { sendGeneration, request, result, record } = outcome;
       void queryClient.invalidateQueries({ queryKey: ["conflicts"] });
       switch (result.status) {
         case "conflict":
           setConflict(record ? { record, request } : null);
           return;
         case "skipped":
-          if (active.current === projectId) toProject();
+          if (visitGenerationRef.current === sendGeneration && active.current === projectId) {
+            toProject();
+          }
           return;
         case "queued":
         case "started":
@@ -275,7 +311,7 @@ export function useStartDraft(
           if (result.status !== "joined" && request.input)
             useNewSessionStore.getState().setFirstMessage(result.sessionId, request.input);
           if (result.status === "queued") toast("Queued behind running work");
-          complete(submitted, result.sessionId);
+          complete(submitted, result.sessionId, sendGeneration);
           return;
       }
     },
@@ -301,6 +337,7 @@ export function useStartDraft(
    */
   const decide = async (decision: ConflictDecision): Promise<StartSessionResponse> => {
     if (!conflict) throw new Error("No conflict to resolve");
+    const decideGeneration = visitGenerationRef.current;
     const { record } = conflict;
     const skip = decision.resolution === "skip";
     if (!skip && keyChanged) throw new Error("The work key changed: send the draft again");
@@ -311,12 +348,19 @@ export function useStartDraft(
         getNewSessionDraft(useNewSessionStore.getState(), projectId).starterIssue ?? null;
       if (linkedIssue) {
         const checked = await revalidateStarterIssueForSend(linkedIssue);
+        if (visitGenerationRef.current !== decideGeneration || active.current !== projectId) {
+          throw new Error("stale_request_aborted");
+        }
         if (!checked.ok) {
           setRawIssueBlocked({ projectId, reason: checked.reason, issue: linkedIssue });
+          void queryClient.invalidateQueries({ queryKey: ["starter-issues", projectId] });
           throw new Error(checked.reason);
         }
         verifiedIssue = checked.issue;
       }
+    }
+    if (visitGenerationRef.current !== decideGeneration || active.current !== projectId) {
+      throw new Error("stale_request_aborted");
     }
     const request = skip
       ? conflict.request
@@ -327,29 +371,37 @@ export function useStartDraft(
         };
     decided.current = capture();
     decidedInput.current = request.input;
+    decidedGenerationRef.current = decideGeneration;
     try {
       if (!isPersisted(record))
         return await client.startSession({ ...request, conflict: decision });
       const replacement = skip ? {} : { start: request };
       return (await client.resolveConflict(record.id, { ...decision, ...replacement })).result;
     } catch (error) {
-      if (!skip) policy.refresh();
+      if (!skip && visitGenerationRef.current === decideGeneration) policy.refresh();
       throw error;
     }
   };
 
   const onConflictResolved = (outcome: ConflictOutcome) => {
     const input = decidedInput.current;
+    const expectedGeneration = decidedGenerationRef.current;
     if (outcome.sessionId && ["started", "queued", "joined"].includes(outcome.status)) {
       const startedHere = outcome.status !== "joined";
       if (startedHere) void ensureInSnapshot(client, queryClient, outcome.sessionId);
       if (startedHere && input)
         useNewSessionStore.getState().setFirstMessage(outcome.sessionId, input);
-      if (decided.current) complete(decided.current, outcome.sessionId);
+      if (decided.current) complete(decided.current, outcome.sessionId, expectedGeneration);
       return;
     }
     setConflict(null);
-    if (outcome.status === "skipped" && active.current === projectId) toProject();
+    if (
+      outcome.status === "skipped" &&
+      active.current === projectId &&
+      (expectedGeneration === null || visitGenerationRef.current === expectedGeneration)
+    ) {
+      toProject();
+    }
   };
 
   // The card names what Wait or Force would start: the draft as it is now (the server's purpose
