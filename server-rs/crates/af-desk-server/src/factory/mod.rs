@@ -579,6 +579,16 @@ async fn handle_project_resume(
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
+    let host_mode = ctx.host_state.current_mode();
+    let stop_check = run_db(ctx.db, move |db| {
+        Ok(crate::policy_shadow::enforce_stop_policy(
+            db, host_mode, false, false,
+        ))
+    })
+    .await;
+    if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+        return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
+    }
     let flags = match read_global_factory_flags(ctx.data_dir) {
         Ok(flags) => flags,
         Err(err) => return db_error_response(err, &b1),
@@ -624,6 +634,16 @@ async fn handle_project_tick_or_scout(
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
+    let host_mode = ctx.host_state.current_mode();
+    let stop_check = run_db(ctx.db, move |db| {
+        Ok(crate::policy_shadow::enforce_stop_policy(
+            db, host_mode, false, false,
+        ))
+    })
+    .await;
+    if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+        return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
+    }
     let flags = match read_global_factory_flags(ctx.data_dir) {
         Ok(flags) => flags,
         Err(err) => return db_error_response(err, &b1),
@@ -732,6 +752,16 @@ async fn handle_project_admit(
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
+    let host_mode = ctx.host_state.current_mode();
+    let stop_check = run_db(ctx.db, move |db| {
+        Ok(crate::policy_shadow::enforce_stop_policy(
+            db, host_mode, false, false,
+        ))
+    })
+    .await;
+    if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+        return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
+    }
     let flags = match read_global_factory_flags(ctx.data_dir) {
         Ok(flags) => flags,
         Err(err) => return db_error_response(err, &b1),

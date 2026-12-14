@@ -28,12 +28,13 @@ import {
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 
 export const HOME_PROJECT_ATTACHMENTS_UNSUPPORTED_MESSAGE =
-  "PM 직접 요청에는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼고 보내거나 프로젝트 PM 대화에서 보내 주세요.";
+  "프로젝트 담당자 직접 요청에는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼고 보내거나 프로젝트 담당자 대화에서 보내 주세요.";
 
-const HOME_PROJECT_READONLY_BLOCKED_MESSAGE = "읽기 전용 권한에서는 PM 요청을 보낼 수 없어요.";
+const HOME_PROJECT_READONLY_BLOCKED_MESSAGE =
+  "읽기 전용 권한에서는 프로젝트 담당자 요청을 보낼 수 없어요.";
 
 const HOME_PROJECT_LOCKED_BLOCKED_MESSAGE =
-  "읽기 전용 또는 잠금 상태에서는 PM 요청을 보낼 수 없어요.";
+  "읽기 전용 또는 잠금 상태에서는 프로젝트 담당자 요청을 보낼 수 없어요.";
 
 const HOME_PROJECT_INVALID_TARGET_MESSAGE =
   "저장된 프로젝트에 보낼 수 없어요. 대상을 다시 선택하거나 지정을 해제해 주세요.";
@@ -42,6 +43,19 @@ const HOME_PROJECT_PAUSED_MESSAGE =
   "프로젝트가 일시 정지 상태예요. 정지를 해제한 뒤 다시 보내 주세요.";
 
 const IDLE: HomeProjectRequestUiState = { phase: "idle" };
+
+const inlineReportedHomeProjectErrors = new WeakSet<object>();
+
+function markHomeProjectErrorShownInline<T>(error: T): T {
+  if (typeof error === "object" && error !== null) {
+    inlineReportedHomeProjectErrors.add(error);
+  }
+  return error;
+}
+
+export function wasHomeProjectErrorShownInline(error: unknown): boolean {
+  return typeof error === "object" && error !== null && inlineReportedHomeProjectErrors.has(error);
+}
 
 function nextRequestId(prefix: string): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -187,7 +201,8 @@ function classifyHomeProjectRequestError(error: unknown): ClassifiedError {
   if (signal.includes("turn_budget_exhausted")) {
     return {
       code: "turn_budget_exhausted",
-      message: "이 요청의 자동 전달 한도에 도달했어요. 프로젝트 PM 대화에서 이어서 진행해 주세요.",
+      message:
+        "이 요청의 자동 전달 한도에 도달했어요. 프로젝트 담당자 대화에서 이어서 진행해 주세요.",
       canRetry: false,
       readOnly: false,
     };
@@ -200,18 +215,11 @@ function classifyHomeProjectRequestError(error: unknown): ClassifiedError {
       readOnly: false,
     };
   }
-  if (raw.trim()) {
-    return {
-      code: normalizedCode || null,
-      message: raw.trim(),
-      canRetry: status === null || status >= 500 || status === 0,
-      readOnly: false,
-    };
-  }
+  const transient = status === null || status === 0 || status >= 500 || status === 408;
   return {
-    code: normalizedCode || null,
-    message: "요청을 처리하지 못했어요.",
-    canRetry: status === null || status >= 500 || status === 0,
+    code: normalizedCode || (status !== null ? `http_${status}` : null),
+    message: raw.trim() || "요청을 처리하지 못했어요.",
+    canRetry: transient,
     readOnly: false,
   };
 }
@@ -220,17 +228,17 @@ export function formatHomeProjectRequestError(error: unknown): string {
   return classifyHomeProjectRequestError(error).message;
 }
 
+export type HomeProjectInterceptDecision =
+  | { kind: "none" }
+  | { kind: "send" }
+  | { kind: "blocked"; targetLabel: string; content: string; message: string };
+
 interface PendingRetryRequest {
   readonly requestId: string;
   readonly homeMessageId: string;
   readonly targetKey: string;
   readonly content: string;
 }
-
-export type HomeProjectInterceptDecision =
-  | { kind: "none" }
-  | { kind: "send" }
-  | { kind: "blocked"; targetLabel: string; content: string; message: string };
 
 export interface HomeProjectRequestController {
   projects: HomeProjectTargetOption[];
@@ -302,7 +310,6 @@ export function useHomeProjectRequestController(
       (!client.draftIdentity || connection.auth === "ok")
     );
   }, [client, scope]);
-
   const snapshotProjects = useSnapshotData((s) => s.projects, []);
   const recipient = useComposerStore((s) => getDraft(s, draftKey).recipient);
   const projects = useMemo(
@@ -350,7 +357,7 @@ export function useHomeProjectRequestController(
       if (!isCurrent()) {
         return {
           kind: "blocked",
-          targetLabel: "PM",
+          targetLabel: "프로젝트 담당자",
           content: "",
           message: HOME_PROJECT_LOCKED_BLOCKED_MESSAGE,
         };
@@ -364,7 +371,8 @@ export function useHomeProjectRequestController(
             .getQueryData<Snapshot>(snapshotKey)
             ?.projects.find((p) => p.id === recipient.id)
         : undefined;
-      const targetLabel = project?.name ?? recipient?.id ?? directive?.projectName ?? "PM";
+      const targetLabel =
+        project?.name ?? recipient?.id ?? directive?.projectName ?? "프로젝트 담당자";
       const blocked = (message: string) => ({
         kind: "blocked" as const,
         targetLabel,
@@ -473,16 +481,19 @@ export function useHomeProjectRequestController(
         const { targetLabel, content, message } = decision;
         reportBlocked(targetLabel, content, message);
         if (message === HOME_PROJECT_ATTACHMENTS_UNSUPPORTED_MESSAGE) return null;
-        if (message === offlineActionErrorMessage()) throw createOfflineApiError();
+        if (message === offlineActionErrorMessage()) {
+          throw markHomeProjectErrorShownInline(createOfflineApiError());
+        }
         if (message === HOME_PROJECT_READONLY_BLOCKED_MESSAGE) {
-          throw new ApiRequestError(403, "forbidden", message);
+          throw markHomeProjectErrorShownInline(new ApiRequestError(403, "forbidden", message));
         }
         if (message === HOME_PROJECT_LOCKED_BLOCKED_MESSAGE) {
-          throw new ApiRequestError(403, "host_locked", message);
+          throw markHomeProjectErrorShownInline(new ApiRequestError(403, "host_locked", message));
         }
-        throw new ApiRequestError(409, "target_unavailable", message);
+        throw markHomeProjectErrorShownInline(
+          new ApiRequestError(409, "target_unavailable", message),
+        );
       }
-
       const { request, targetLabel } = decision;
       const { content, targetProjectId, targetEpoch, projectName } = request;
       const targetKey = targetProjectId
@@ -533,7 +544,7 @@ export function useHomeProjectRequestController(
           failedAt: new Date().toISOString(),
           canRetry: classified.canRetry,
         });
-        throw error;
+        throw markHomeProjectErrorShownInline(error);
       } finally {
         if (pendingSendRef.current === seq) pendingSendRef.current = null;
       }

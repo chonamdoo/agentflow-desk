@@ -10,7 +10,7 @@ import { useI18n } from "@/lib/i18n";
 import { runnerStatusText } from "@/lib/runner-status";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
-import { resolveTheme, useThemeStore } from "@/stores/theme";
+import { useResolvedTheme, useThemeStore } from "@/stores/theme";
 import { useUiStore } from "@/stores/ui";
 
 function IconButton({
@@ -47,18 +47,22 @@ function IconButton({
 export function SidebarFooter({ compact = false }: { compact?: boolean }) {
   const runner = useConnectionStore((s) => s.runner);
   const socket = useConnectionStore((s) => s.socket);
-  const preference = useThemeStore((s) => s.preference);
-  const toggleTheme = useThemeStore((s) => s.toggle);
+  const setThemePreference = useThemeStore((s) => s.setPreference);
   const openShortcuts = useUiStore((s) => s.setShortcutsOpen);
   const { lang, setLanguage, t } = useI18n();
   const { update } = useSettings();
-  const dark = resolveTheme(preference) === "dark";
+  const dark = useResolvedTheme() === "dark";
 
   const { tone, label, detail } = runnerStatusText(socket, runner);
   const handleToggleLanguage = () => {
     const next: UiLanguage = lang === "en" ? "ko" : "en";
     setLanguage(next);
     update({ appearance: { language: next } });
+  };
+  const handleToggleTheme = () => {
+    const next = dark ? "light" : "dark";
+    setThemePreference(next);
+    update({ appearance: { theme: next } });
   };
 
   return (
@@ -101,7 +105,7 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
       </IconButton>
       <IconButton
         label={dark ? t("footer.lightTheme") : t("footer.darkTheme")}
-        onClick={toggleTheme}
+        onClick={handleToggleTheme}
       >
         {dark ? <Sun /> : <Moon />}
       </IconButton>

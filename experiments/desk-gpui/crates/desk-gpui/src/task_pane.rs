@@ -629,6 +629,8 @@ pub struct TaskListPane {
     callbacks: SidebarCallbacks,
     on_select_health_studio: Option<NavClickHandler>,
     on_open_search: Option<NavClickHandler>,
+    on_open_update_notice: Option<NavClickHandler>,
+    pub update_notice_version: Option<String>,
     pub capabilities: Option<Capabilities>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
@@ -674,6 +676,8 @@ impl TaskListPane {
             callbacks,
             on_select_health_studio: None,
             on_open_search: None,
+            on_open_update_notice: None,
+            update_notice_version: None,
             capabilities: None,
             layout_probe: None,
         }
@@ -692,6 +696,17 @@ impl TaskListPane {
 
     pub fn set_on_open_search(&mut self, handler: NavClickHandler) {
         self.on_open_search = Some(handler);
+    }
+
+    pub fn set_on_open_update_notice(&mut self, handler: NavClickHandler) {
+        self.on_open_update_notice = Some(handler);
+    }
+
+    pub fn set_update_notice_version(&mut self, version: Option<String>, cx: &mut Context<Self>) {
+        if self.update_notice_version != version {
+            self.update_notice_version = version;
+            cx.notify();
+        }
     }
 
     fn sidebar_reveal_key(&self) -> Option<SidebarRevealKey> {
@@ -1630,6 +1645,27 @@ impl Render for TaskListPane {
                         move || on_toggle_theme(),
                     )),
             );
+
+        let footer = if let Some(version) = self.update_notice_version.as_deref() {
+            let on_open_notice = self
+                .on_open_update_notice
+                .clone()
+                .unwrap_or_else(|| self.callbacks.on_select_settings.clone());
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .child(crate::app_updates::render_sidebar_update_notice(
+                    version,
+                    palette,
+                    self.layout_probe.clone(),
+                    move || on_open_notice(),
+                ))
+                .child(footer)
+        } else {
+            footer
+        };
 
         let viewport_height: f32 = window.viewport_size().height.into();
         let density = sidebar_density_for_viewport(viewport_height);
