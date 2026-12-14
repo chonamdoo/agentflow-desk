@@ -13,6 +13,8 @@ import { StartComposer } from "@/components/orchestration/role-chat";
 import {
   AmbientStatusFooter,
   AmbientTopBar,
+  formatTodayUsageCost,
+  localTzOffsetMinutes,
   msUntilNextLocalMidnight,
 } from "@/components/shell/ambient-bar";
 import { resolveShellRoute } from "@/components/shell/shell-routes";
@@ -168,11 +170,27 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
       .spyOn(mockUsageApi, "report")
       .mockResolvedValueOnce({
         ...baseReport,
-        totals: { ...baseReport.totals, turns: 1, costUsd: 0.25 },
+        totals: {
+          ...baseReport.totals,
+          turns: 1,
+          costUsd: 0.25,
+          resolvedCostUsd: 0.25,
+          costStatus: "reported",
+          estimatedCostUsd: 0,
+          unpricedTurns: 0,
+        },
       })
       .mockResolvedValueOnce({
         ...baseReport,
-        totals: { ...baseReport.totals, turns: 2, costUsd: 0.75 },
+        totals: {
+          ...baseReport.totals,
+          turns: 2,
+          costUsd: 0.75,
+          resolvedCostUsd: 0.75,
+          costStatus: "reported",
+          estimatedCostUsd: 0,
+          unpricedTurns: 0,
+        },
       });
 
     useConnectionStore.setState({ socket: "open" });
@@ -239,13 +257,26 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
     );
 
     vi.spyOn(mockUsageApi, "limits").mockResolvedValue({ ...baseLimits, windows: [] });
-    const queriedDates: Array<{ from?: string; to?: string }> = [];
+    const queriedDates: Array<{ from?: string; to?: string; tzOffsetMinutes?: number }> = [];
+    const expectedTz = localTzOffsetMinutes(start);
     vi.spyOn(mockUsageApi, "report").mockImplementation(async (params) => {
-      queriedDates.push({ from: params?.from, to: params?.to });
+      queriedDates.push({
+        from: params?.from,
+        to: params?.to,
+        tzOffsetMinutes: params?.tzOffsetMinutes,
+      });
       const dayNum = Number(params?.from?.slice(-2) ?? "14");
       return {
         ...baseReport,
-        totals: { ...baseReport.totals, turns: dayNum, costUsd: dayNum / 10 },
+        totals: {
+          ...baseReport.totals,
+          turns: dayNum,
+          costUsd: dayNum / 10,
+          resolvedCostUsd: dayNum / 10,
+          costStatus: "reported",
+          estimatedCostUsd: 0,
+          unpricedTurns: 0,
+        },
       };
     });
 
@@ -262,7 +293,11 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
-    expect(queriedDates.at(-1)).toEqual({ from: "2026-12-14", to: "2026-12-14" });
+    expect(queriedDates.at(-1)).toEqual({
+      from: "2026-12-14",
+      to: "2026-12-14",
+      tzOffsetMinutes: expectedTz,
+    });
     expect(screen.getByTestId("statusbar-today").textContent).toContain("Today 14 · $1.40");
 
     await act(async () => {
@@ -271,7 +306,11 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
-    expect(queriedDates.at(-1)).toEqual({ from: "2026-12-15", to: "2026-12-15" });
+    expect(queriedDates.at(-1)).toEqual({
+      from: "2026-12-15",
+      to: "2026-12-15",
+      tzOffsetMinutes: expectedTz,
+    });
     expect(screen.getByTestId("statusbar-today").textContent).toContain("Today 15 · $1.50");
 
     await act(async () => {
@@ -280,7 +319,11 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
-    expect(queriedDates.at(-1)).toEqual({ from: "2026-12-16", to: "2026-12-16" });
+    expect(queriedDates.at(-1)).toEqual({
+      from: "2026-12-16",
+      to: "2026-12-16",
+      tzOffsetMinutes: expectedTz,
+    });
     expect(screen.getByTestId("statusbar-today").textContent).toContain("Today 16 · $1.60");
 
     vi.setSystemTime(new Date(2026, 11, 17, 23, 59, 50, 0));
@@ -291,7 +334,11 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
-    expect(queriedDates.at(-1)).toEqual({ from: "2026-12-17", to: "2026-12-17" });
+    expect(queriedDates.at(-1)).toEqual({
+      from: "2026-12-17",
+      to: "2026-12-17",
+      tzOffsetMinutes: expectedTz,
+    });
     expect(screen.getByTestId("statusbar-today").textContent).toContain("Today 17 · $1.70");
 
     const countBeforeUnmount = queriedDates.length;
@@ -302,12 +349,250 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
     expect(queriedDates.length).toBe(countBeforeUnmount);
   });
 
-  it("auto-focuses Home orchestrator StartComposer on desktop initial mount", async () => {
+  it("sends non-UTC tzOffsetMinutes (+540 KST) and recomputes offset on focus/visibility return", async () => {
+    const baseLimits = await mockUsageApi.limits();
+    const baseReport = await mockUsageApi.report({ from: "2026-12-15", to: "2026-12-15" });
+    let fakeGetTzOffset = -540;
+    const tzSpy = vi
+      .spyOn(Date.prototype, "getTimezoneOffset")
+      .mockImplementation(() => fakeGetTzOffset);
+    const seenQueries: Array<{ from?: string; to?: string; tzOffsetMinutes?: number }> = [];
+    vi.spyOn(mockUsageApi, "limits").mockResolvedValue({ ...baseLimits, windows: [] });
+    vi.spyOn(mockUsageApi, "report").mockImplementation(async (params) => {
+      seenQueries.push({
+        from: params?.from,
+        to: params?.to,
+        tzOffsetMinutes: params?.tzOffsetMinutes,
+      });
+      return {
+        ...baseReport,
+        totals: {
+          ...baseReport.totals,
+          turns: 2,
+          costUsd: 0.42,
+          resolvedCostUsd: 0.42,
+          costStatus: "reported",
+          estimatedCostUsd: 0,
+          unpricedTurns: 0,
+        },
+      };
+    });
+
+    try {
+      expect(localTzOffsetMinutes(new Date())).toBe(540);
+      renderWithClient(<AmbientStatusFooter enableLiveQuota />, createMockClient(), {
+        withRouter: true,
+      });
+      await waitFor(() => {
+        expect(seenQueries.some((q) => q.tzOffsetMinutes === 540)).toBe(true);
+      });
+
+      fakeGetTzOffset = 300;
+      await act(async () => {
+        fireEvent.focus(window);
+      });
+      await waitFor(() => {
+        expect(seenQueries.some((q) => q.tzOffsetMinutes === -300)).toBe(true);
+      });
+    } finally {
+      tzSpy.mockRestore();
+    }
+  });
+
+  it("distinguishes no_data, unknown, partial, estimated, reported, and true $0.00 in today footer", async () => {
+    const baseLimits = await mockUsageApi.limits();
+    const baseReport = await mockUsageApi.report({ from: "2026-12-15", to: "2026-12-15" });
+    const tEn = (
+      key: "ambient.todayNoData" | "ambient.todayCostUnknown" | "ambient.todayCostPartial",
+      vars?: Record<string, string | number>,
+    ) => {
+      if (key === "ambient.todayNoData") return "—";
+      if (key === "ambient.todayCostUnknown") return "Unpriced";
+      return `Partial ${vars?.cost ?? ""}`;
+    };
+
+    const baseTotals = {
+      ...baseReport.totals,
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      sessions: 1,
+      cacheHitRate: null,
+    };
+
+    expect(
+      formatTodayUsageCost(
+        {
+          ...baseTotals,
+          turns: 0,
+          costUsd: 0,
+          resolvedCostUsd: null,
+          costStatus: "no_data",
+          usageStatus: "no_data",
+          estimatedCostUsd: 0,
+          unpricedTurns: 0,
+        },
+        tEn,
+      ),
+    ).toEqual({ costText: "—", costStatus: "no_data" });
+
+    expect(
+      formatTodayUsageCost(
+        {
+          ...baseTotals,
+          turns: 2,
+          costUsd: 0,
+          resolvedCostUsd: null,
+          costStatus: "unknown",
+          usageStatus: "observed",
+          estimatedCostUsd: 0,
+          unpricedTurns: 2,
+        },
+        tEn,
+      ),
+    ).toEqual({ costText: "Unpriced", costStatus: "unknown" });
+
+    expect(
+      formatTodayUsageCost(
+        {
+          ...baseTotals,
+          turns: 3,
+          costUsd: 1.2,
+          resolvedCostUsd: 1.2,
+          costStatus: "partial",
+          usageStatus: "observed",
+          estimatedCostUsd: 0,
+          unpricedTurns: 1,
+        },
+        tEn,
+      ),
+    ).toEqual({ costText: "Partial $1.20", costStatus: "partial" });
+
+    expect(
+      formatTodayUsageCost(
+        {
+          ...baseTotals,
+          turns: 2,
+          costUsd: 0.85,
+          resolvedCostUsd: 0.85,
+          costStatus: "estimated",
+          usageStatus: "observed",
+          estimatedCostUsd: 0.85,
+          unpricedTurns: 0,
+        },
+        tEn,
+      ),
+    ).toEqual({ costText: "≈ $0.85", costStatus: "estimated" });
+
+    expect(
+      formatTodayUsageCost(
+        {
+          ...baseTotals,
+          turns: 2,
+          costUsd: 1.4,
+          resolvedCostUsd: 1.4,
+          costStatus: "reported",
+          usageStatus: "observed",
+          estimatedCostUsd: 0,
+          unpricedTurns: 0,
+        },
+        tEn,
+      ),
+    ).toEqual({ costText: "$1.40", costStatus: "reported" });
+
+    expect(
+      formatTodayUsageCost(
+        {
+          ...baseTotals,
+          turns: 1,
+          costUsd: 0,
+          resolvedCostUsd: 0,
+          costStatus: "reported",
+          usageStatus: "observed",
+          estimatedCostUsd: 0,
+          unpricedTurns: 0,
+        },
+        tEn,
+      ),
+    ).toEqual({ costText: "$0.00", costStatus: "reported" });
+
+    vi.spyOn(mockUsageApi, "limits").mockResolvedValue({ ...baseLimits, windows: [] });
+    vi.spyOn(mockUsageApi, "report").mockResolvedValueOnce({
+      ...baseReport,
+      totals: {
+        ...baseTotals,
+        turns: 2,
+        costUsd: 0,
+        resolvedCostUsd: null,
+        costStatus: "unknown",
+        usageStatus: "observed",
+        estimatedCostUsd: 0,
+        unpricedTurns: 2,
+      },
+    });
+    renderWithClient(<AmbientStatusFooter enableLiveQuota />, createMockClient(), {
+      withRouter: true,
+    });
+    const link = await screen.findByTestId("statusbar-today");
+    await waitFor(() => {
+      expect(link.getAttribute("data-cost-status")).toBe("unknown");
+    });
+    expect(link.textContent).toContain("Today 2 · Unpriced");
+    expect(link.textContent).not.toContain("$0.00");
+  });
+
+  it("auto-focuses Home orchestrator StartComposer on desktop initial mount even after checkingDrafts unlocks", async () => {
+    useConnectionStore.setState({ auth: "ok", checkingDrafts: true });
     renderWithClient(<StartComposer kind="orchestrator" projectId={null} />, createMockClient(), {
       withRouter: true,
     });
     const ta = await screen.findByRole("textbox");
+    expect(document.activeElement).not.toBe(ta);
+    act(() => {
+      useConnectionStore.setState({ checkingDrafts: false });
+    });
     await waitFor(() => expect(document.activeElement).toBe(ta));
+  });
+
+  it("never steals user focus or modal focus when StartComposer unlocks after checkingDrafts", async () => {
+    useConnectionStore.setState({ auth: "ok", checkingDrafts: true });
+    const first = renderWithClient(
+      <>
+        <button type="button" data-testid="other-focusable">
+          Other
+        </button>
+        <StartComposer kind="orchestrator" projectId={null} />
+      </>,
+      createMockClient(),
+      { withRouter: true },
+    );
+    const otherBtn = await screen.findByTestId("other-focusable");
+    otherBtn.focus();
+    expect(document.activeElement).toBe(otherBtn);
+    act(() => {
+      useConnectionStore.setState({ checkingDrafts: false });
+    });
+    expect(document.activeElement).toBe(otherBtn);
+    first.unmount();
+
+    useConnectionStore.setState({ auth: "ok", checkingDrafts: true });
+    renderWithClient(
+      <>
+        <div role="dialog" aria-modal="true" data-testid="open-modal">
+          Modal
+        </div>
+        <StartComposer kind="orchestrator" projectId={null} />
+      </>,
+      createMockClient(),
+      { withRouter: true },
+    );
+    const ta = await screen.findByRole("textbox");
+    act(() => {
+      useConnectionStore.setState({ checkingDrafts: false });
+    });
+    expect(document.activeElement).not.toBe(ta);
   });
 
   it("links project title in AmbientTopBar back to /projects/$projectId when no session is active", async () => {

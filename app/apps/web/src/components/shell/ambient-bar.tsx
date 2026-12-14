@@ -2,6 +2,8 @@ import {
   isAgentEnvelope,
   type ProviderFailoverPayload,
   type RateLimitWindow,
+  type UsageCostStatus,
+  type UsageTotals,
 } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
@@ -34,7 +36,7 @@ import {
 } from "@/components/ui/dialog";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { usageKeys, useUsageApi, useUsageReport } from "@/components/usage/api";
-import { PROVIDER_NAMES } from "@/components/usage/format";
+import { money, PROVIDER_NAMES } from "@/components/usage/format";
 import { isMockMode, serverOrigin, useClient } from "@/lib/api";
 import { statusTone, until } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
@@ -457,6 +459,50 @@ function localIsoDate(now = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
+export function localTzOffsetMinutes(now = new Date()): number {
+  const offset = -now.getTimezoneOffset();
+  if (!Number.isFinite(offset)) return 0;
+  return Math.max(-840, Math.min(840, Math.trunc(offset)));
+}
+
+export function resolveTodayCostStatus(totals: UsageTotals): UsageCostStatus {
+  if (totals.costStatus) return totals.costStatus;
+  if (totals.usageStatus === "no_data" || totals.turns <= 0) return "no_data";
+  if (totals.unpricedTurns >= totals.turns) return "unknown";
+  if (totals.unpricedTurns > 0) return "partial";
+  if (totals.estimatedCostUsd > 0) return "estimated";
+  return "reported";
+}
+
+export function formatTodayUsageCost(
+  totals: UsageTotals,
+  t: (
+    key: "ambient.todayNoData" | "ambient.todayCostUnknown" | "ambient.todayCostPartial",
+    vars?: Record<string, string | number>,
+  ) => string,
+): { readonly costText: string; readonly costStatus: UsageCostStatus } {
+  const costStatus = resolveTodayCostStatus(totals);
+  if (costStatus === "no_data") {
+    return { costText: t("ambient.todayNoData"), costStatus };
+  }
+  if (costStatus === "unknown") {
+    return { costText: t("ambient.todayCostUnknown"), costStatus };
+  }
+  const amount = totals.resolvedCostUsd ?? totals.costUsd;
+  if (costStatus === "partial") {
+    const formatted =
+      totals.estimatedCostUsd > 0 ? `≈ ${money(amount, false)}` : money(amount, false);
+    return {
+      costText: t("ambient.todayCostPartial", { cost: formatted }),
+      costStatus,
+    };
+  }
+  if (costStatus === "estimated") {
+    return { costText: `≈ ${money(amount, false)}`, costStatus };
+  }
+  return { costText: money(amount, false), costStatus };
+}
+
 export function msUntilNextLocalMidnight(now: Date = new Date()): number {
   const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 0);
   return Math.max(50, nextMidnight.getTime() - now.getTime() + 50);
@@ -471,7 +517,10 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
   const queryClient = useQueryClient();
   const [showUsed, setShowUsed] = useState(false);
   const [lastFailover, setLastFailover] = useState<ProviderFailoverPayload | null>(null);
-  const [todayIso, setTodayIso] = useState(() => localIsoDate());
+  const [todayWindow, setTodayWindow] = useState(() => {
+    const now = new Date();
+    return { day: localIsoDate(now), tzOffsetMinutes: localTzOffsetMinutes(now) };
+  });
 
   useEffect(() => {
     let cancelled = false;
@@ -484,21 +533,30 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
       }
     };
 
+    const updateTodayWindow = () => {
+      const now = new Date();
+      const nextDay = localIsoDate(now);
+      const nextOffset = localTzOffsetMinutes(now);
+      setTodayWindow((prev) =>
+        prev.day === nextDay && prev.tzOffsetMinutes === nextOffset
+          ? prev
+          : { day: nextDay, tzOffsetMinutes: nextOffset },
+      );
+    };
+
     const scheduleNextMidnight = () => {
       clearMidnightTimer();
       if (cancelled) return;
       midnightTimer = setTimeout(() => {
         midnightTimer = null;
         if (cancelled) return;
-        const nextIso = localIsoDate();
-        setTodayIso((prev) => (prev === nextIso ? prev : nextIso));
+        updateTodayWindow();
         scheduleNextMidnight();
       }, msUntilNextLocalMidnight());
     };
 
     const syncToday = () => {
-      const nextIso = localIsoDate();
-      setTodayIso((prev) => (prev === nextIso ? prev : nextIso));
+      updateTodayWindow();
       scheduleNextMidnight();
     };
 
@@ -547,7 +605,15 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
     retry: false,
   });
 
-  const todayUsage = useUsageReport(shouldFetchQuota ? { from: todayIso, to: todayIso } : null);
+  const todayUsage = useUsageReport(
+    shouldFetchQuota
+      ? {
+          from: todayWindow.day,
+          to: todayWindow.day,
+          tzOffsetMinutes: todayWindow.tzOffsetMinutes,
+        }
+      : null,
+  );
   const todayState = !shouldFetchQuota
     ? "idle"
     : todayUsage.isError
@@ -555,11 +621,15 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
       : todayUsage.data
         ? "ready"
         : "loading";
-  const todayLabel =
+  const todayFormatted =
     todayState === "ready" && todayUsage.data
+      ? formatTodayUsageCost(todayUsage.data.totals, t)
+      : null;
+  const todayLabel =
+    todayFormatted && todayUsage.data
       ? t("ambient.todayCompact", {
           count: todayUsage.data.totals.turns,
-          cost: `$${todayUsage.data.totals.costUsd.toFixed(2)}`,
+          cost: todayFormatted.costText,
         })
       : t("ambient.todayUnavailable");
 
@@ -734,6 +804,7 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
         to="/reports"
         data-testid="statusbar-today"
         data-state={todayState}
+        data-cost-status={todayFormatted?.costStatus}
         title={todayState === "error" ? t("ambient.todayError") : undefined}
         className="sb text-fg4 transition-colors hover:text-fg2"
       >

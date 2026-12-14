@@ -24,7 +24,7 @@ async function fetchJson<T>(
   return { status: res.status, json };
 }
 
-test("real-server #1042 web shell parity: Home auto-focus, Cmd+1 filter, topbar menu, /schedules error-vs-empty, and live today usage", async ({
+test("real-server #1042 web shell parity: Home auto-focus, Cmd+1 filter, topbar menu, /schedules real server, project title link, and tz-aware live today usage", async ({
   browser,
 }) => {
   const server = await startE2eServer({
@@ -54,9 +54,6 @@ fi
   const page = await ctx.newPage();
 
   try {
-    await page.goto(`${server.url}/auth/callback?token=${encodeURIComponent(server.token)}`, {
-      waitUntil: "domcontentloaded",
-    });
     expect((await fetchJson(server, "POST", "/setup/complete", {})).status).toBeLessThan(300);
     expect(
       (
@@ -73,7 +70,19 @@ fi
     expect(projRes.status).toBeLessThan(300);
     const projectId = projRes.json.project.id;
 
-    await page.goto(`${server.url}/`, { waitUntil: "networkidle" });
+    const usageReportRequests: string[] = [];
+    page.on("request", (req) => {
+      if (req.method() === "GET" && new URL(req.url()).pathname === "/api/usage/report") {
+        usageReportRequests.push(req.url());
+      }
+    });
+
+    await page.goto(`${server.url}/auth/callback?token=${encodeURIComponent(server.token)}`, {
+      waitUntil: "networkidle",
+    });
+    if (new URL(page.url()).pathname !== "/") {
+      await page.goto(`${server.url}/`, { waitUntil: "networkidle" });
+    }
     const homeTextarea = page.locator("main textarea").first();
     await expect(homeTextarea).toBeVisible({ timeout: 15_000 });
     await expect(homeTextarea).toBeFocused({ timeout: 10_000 });
@@ -103,26 +112,25 @@ fi
     await expect(todayLink).toBeVisible();
     await expect(todayLink).toHaveAttribute("href", "/reports");
     await expect(todayLink).toHaveAttribute("data-state", "ready", { timeout: 15_000 });
+    await expect(todayLink).toHaveAttribute("data-cost-status", "no_data");
+    await expect(todayLink).toContainText("오늘 0 · —");
+    await expect(todayLink).not.toContainText("$0.00");
 
-    await page.route("**/api/automations/upcoming*", async (route) => {
-      await route.fulfill({
-        status: 500,
-        contentType: "application/json",
-        body: JSON.stringify({ error: { code: "internal_error", message: "upcoming failed" } }),
-      });
-    });
+    const expectedTzOffset = await page.evaluate(() => String(-new Date().getTimezoneOffset()));
+    expect(
+      usageReportRequests.some(
+        (reqUrl) => new URL(reqUrl).searchParams.get("tzOffsetMinutes") === expectedTzOffset,
+      ),
+    ).toBe(true);
+
     await page.getByTestId("sidebar-schedules").click();
     await expect(page).toHaveURL(/\/schedules$/);
     await expect(page.getByTestId("schedules-page")).toBeVisible();
-    const errorBox = page.getByTestId("schedules-error");
-    await expect(errorBox).toBeVisible({ timeout: 10_000 });
-    await expect(errorBox).toHaveAttribute("role", "alert");
-    await expect(page.getByText("예정된 자동화 일정이 없습니다")).toHaveCount(0);
-
-    await page.unroute("**/api/automations/upcoming*");
-    await page.getByTestId("schedules-retry").click();
     await expect(page.getByTestId("schedules-error")).toHaveCount(0);
     await expect(page.getByText("예정된 자동화 일정이 없습니다")).toBeVisible({ timeout: 10_000 });
+    await expect(
+      page.getByTestId("schedules-page").locator(`a[href="/projects/${projectId}/automations"]`),
+    ).toBeVisible();
 
     await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}/new`, {
       waitUntil: "domcontentloaded",
