@@ -106,6 +106,8 @@ LINT_DIFF_REL="tools/lint-diff.sh"
 ARCH_RULES_REL=".agent-flow/arch-rules.toml"
 GENERATED_CONTRACTS_REL="app/apps/web/src/generated/contracts"
 SPACING_TOKENS_SPEC_REL="design/tokens/spacing.json"
+COLORS_TOKENS_SPEC_REL="design/tokens/colors.json"
+PRIMITIVES_TOKENS_SPEC_REL="design/tokens/primitives.json"
 
 SERVER_MANIFEST="$REPO_ROOT/$SERVER_MANIFEST_REL"
 GPUI_MANIFEST="$REPO_ROOT/$GPUI_MANIFEST_REL"
@@ -259,7 +261,7 @@ CI_STAGE_INVENTORY=(
   "7|repo_guards|run_stage_7|Rust repo guards|${LINT_DIFF_REL}"
   "8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${SERVER_TEST_TARGETS_SUMMARY}::${SERVER_LIB_TEST_FILTERS_SUMMARY}"
   "9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|${SERVER_MANIFEST_REL}:${ARCH_LINT_PKG},${ARCH_RULES_REL}"
-  "10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,${SERVER_MANIFEST_REL}:${STAGE10_PKGS_SUMMARY},${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::property_client,app/apps/web/test/property-client.test.ts,app/apps/web/e2e/property-marketplace.journey.ts,${GENERATED_CONTRACTS_REL},${SPACING_TOKENS_SPEC_REL},${MODEL_MANIFEST_REL}:check_model_drift"
+  "10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,${SERVER_MANIFEST_REL}:${STAGE10_PKGS_SUMMARY},${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::property_client,app/apps/web/test/property-client.test.ts,app/apps/web/e2e/property-marketplace.journey.ts,${GENERATED_CONTRACTS_REL},${SPACING_TOKENS_SPEC_REL},${COLORS_TOKENS_SPEC_REL},${PRIMITIVES_TOKENS_SPEC_REL},${MODEL_MANIFEST_REL}:check_model_drift"
   "11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release) + desk-protocol real-server e2e|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${G1_WIRING_TEST_TARGET}+${DESK_TOOLS_PKG},${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::$(join_by '+' "${DESK_PROTOCOL_E2E_TEST_TARGETS[@]}")"
   "12|journeys_and_redlist|run_stage_12|Journeys (report-only) & red-list --expect-fail gate|${SERVER_MANIFEST_REL}:${JOURNEY_RUNNER_PKG}+${DESK_SERVER_PKG},tests/journeys,tests/journeys-redlist"
 )
@@ -493,6 +495,13 @@ run_stage_10() {
     -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- gen-spacing-tokens \
     --repo-root "$REPO_ROOT" --check; then
     echo "check-adr-ci.sh: Stage 10 failed (generated spacing tokens drifted; run af-desk-tools gen-spacing-tokens --write)" >&2
+    exit 1
+  fi
+
+  if ! cargo run --locked --manifest-path "$SERVER_MANIFEST" \
+    -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- gen-design-tokens \
+    --repo-root "$REPO_ROOT" --check; then
+    echo "check-adr-ci.sh: Stage 10 failed (generated design tokens drifted; run af-desk-tools gen-design-tokens --write)" >&2
     exit 1
   fi
 

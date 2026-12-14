@@ -18,16 +18,19 @@ pub const IOS_SPACING_RULE_ID: &str = "ios-direct-spacing-value";
 const WEB_SRC_PREFIX: &str = "app/apps/web/src/";
 const WEB_GENERATED_PREFIX: &str = "app/apps/web/src/generated/";
 const WEB_GENERATED_SPACING_CSS: &str = "app/apps/web/src/styles/generated-spacing.css";
+const WEB_GENERATED_TOKENS_CSS: &str = "app/apps/web/src/styles/generated-tokens.css";
 const ANDROID_PREFIX: &str = "mobile/android/";
 const IOS_PREFIX: &str = "mobile/ios/";
 
-const ANDROID_SSOT_FILES: [&str; 2] = [
+const ANDROID_SSOT_FILES: [&str; 3] = [
     "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/GeneratedAgentFlowSpacing.kt",
+    "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/GeneratedAgentFlowTokens.kt",
     "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/AgentFlowTheme.kt",
 ];
 
-const IOS_SSOT_FILES: [&str; 2] = [
+const IOS_SSOT_FILES: [&str; 3] = [
     "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/GeneratedAgentFlowSpace.swift",
+    "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/GeneratedAgentFlowTokens.swift",
     "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/Theme.swift",
 ];
 
@@ -288,7 +291,10 @@ pub fn check_web_css_direct_spacing_values(
     file_diff: &FileDiff,
     violations: &mut Vec<Violation>,
 ) {
-    if !path.starts_with(WEB_SRC_PREFIX) || path == WEB_GENERATED_SPACING_CSS || is_test_path(path)
+    if !path.starts_with(WEB_SRC_PREFIX)
+        || path == WEB_GENERATED_SPACING_CSS
+        || path == WEB_GENERATED_TOKENS_CSS
+        || is_test_path(path)
     {
         return;
     }
