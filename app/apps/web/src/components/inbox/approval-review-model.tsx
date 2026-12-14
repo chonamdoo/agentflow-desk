@@ -171,16 +171,18 @@ function extractToolInputExcerpts(toolInput: unknown): {
 }
 
 const ACTION_HASH_RE = /^(?:sha256:)?[0-9a-f]{64}$/i;
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i;
 
 export function isDistinctFileVersion(
-  revision: string | number | null | undefined,
+  fileVersion: string | number | null | undefined,
   actionHash?: string | null,
 ): boolean {
-  if (revision === undefined || revision === null) return false;
-  const trimmed = String(revision).trim();
+  if (fileVersion === undefined || fileVersion === null) return false;
+  const trimmed = String(fileVersion).trim();
   if (trimmed.length === 0) return false;
   if (actionHash && trimmed === actionHash.trim()) return false;
   if (ACTION_HASH_RE.test(trimmed)) return false;
+  if (ISO_TIMESTAMP_RE.test(trimmed)) return false;
   return true;
 }
 
@@ -193,7 +195,7 @@ export function extractApprovalEvidence(
       readonly provider?: string;
     } | null;
     readonly projectName?: string | null;
-    readonly revision?: string | number | null;
+    readonly confirmedFileVersion?: string | number | null;
     readonly actionHash?: string | null;
     readonly disconnected?: boolean;
     readonly requireStrictEvidence?: boolean;
@@ -247,7 +249,7 @@ export function extractApprovalEvidence(
 
   const hasConfirmedFileVersion =
     item.requestId.trim().length > 0 &&
-    (!requiresStrictEvidenceGate || isDistinctFileVersion(opts.revision, actionHash));
+    (!requiresStrictEvidenceGate || isDistinctFileVersion(opts.confirmedFileVersion, actionHash));
 
   let approvalBlockedReason: string | null = null;
   if (opts.disconnected) {

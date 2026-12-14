@@ -203,19 +203,24 @@ export function SessionToolApprovalsList({
           actionHash={rec.actionHash}
           onDecide={async (decision) => {
             const mapped = decision === "deny" ? "deny" : "approve";
-            const updated = await decideSessionToolApproval(sessionId, rec.approvalId, {
-              decision: mapped,
-              actionHash: rec.actionHash,
-            });
-            queryClient.setQueryData<SessionToolApprovalRecord[]>(
-              sessionToolApprovalsKey(sessionId),
-              (prev) =>
-                prev
-                  ? prev.map((entry) => (entry.approvalId === updated.approvalId ? updated : entry))
-                  : [updated],
-            );
-            void queryClient.invalidateQueries({ queryKey: sessionToolApprovalsKey(sessionId) });
-            return updated;
+            try {
+              const updated = await decideSessionToolApproval(sessionId, rec.approvalId, {
+                decision: mapped,
+                actionHash: rec.actionHash,
+              });
+              queryClient.setQueryData<SessionToolApprovalRecord[]>(
+                sessionToolApprovalsKey(sessionId),
+                (prev) =>
+                  prev
+                    ? prev.map((entry) =>
+                        entry.approvalId === updated.approvalId ? updated : entry,
+                      )
+                    : [updated],
+              );
+              return updated;
+            } finally {
+              void queryClient.invalidateQueries({ queryKey: sessionToolApprovalsKey(sessionId) });
+            }
           }}
         />
       ))}

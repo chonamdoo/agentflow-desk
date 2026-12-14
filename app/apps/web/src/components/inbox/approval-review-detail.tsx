@@ -25,6 +25,7 @@ export {
 export function ApprovalReviewDetail({
   inboxItem,
   approvalItem,
+  confirmedFileVersion = null,
   sessions = [],
   disconnected = false,
   onFallbackToList,
@@ -32,6 +33,7 @@ export function ApprovalReviewDetail({
 }: {
   readonly inboxItem: InboxItem | undefined | null;
   readonly approvalItem?: ItemOf<"approval_request"> | null;
+  readonly confirmedFileVersion?: string | number | null;
   readonly sessions?: readonly { id: string; projectId: string | null }[];
   readonly disconnected?: boolean;
   readonly onFallbackToList?: (reason: string) => void;
@@ -95,7 +97,8 @@ export function ApprovalReviewDetail({
         key={`${safeTarget.sessionId}:${approvalItem.requestId}:${inboxItem?.updatedAt ?? "v0"}`}
         item={approvalItem}
         sessionId={safeTarget.sessionId}
-        revision={inboxItem?.updatedAt ?? null}
+        scopeRevision={inboxItem?.updatedAt ?? null}
+        confirmedFileVersion={confirmedFileVersion}
         disconnected={disconnected}
         requireConfirmDialog
         onRevisionDraftReady={onRevisionDraftReady}

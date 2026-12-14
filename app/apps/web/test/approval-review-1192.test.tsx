@@ -19,8 +19,13 @@ import {
   shouldDeferSuggestionsForDraft,
 } from "@/components/inbox/approval-review-detail";
 import { ApprovalCard } from "@/components/thread/cards/approval-card";
-import { toApprovalRequestItem } from "@/components/thread/session-tool-approvals";
+import {
+  SessionToolApprovalsList,
+  sessionToolApprovalsKey,
+  toApprovalRequestItem,
+} from "@/components/thread/session-tool-approvals";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import * as apiMod from "@/lib/api";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey } from "@/lib/queries";
@@ -149,7 +154,8 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
       <ApprovalCard
         item={makeFileApprovalItem()}
         sessionId="sess-1"
-        revision="2026-12-14T20:00:01Z"
+        scopeRevision="2026-12-14T20:00:01Z"
+        confirmedFileVersion="rev-1"
       />,
       client,
     );
@@ -177,7 +183,7 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
       <ApprovalCard
         item={makeFileApprovalItem({ toolInput: undefined, command: undefined })}
         sessionId="sess-1"
-        revision="2026-12-14T20:00:01Z"
+        confirmedFileVersion="rev-10"
       />,
       client,
     );
@@ -189,7 +195,12 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
     cleanup();
 
     renderWithClient(
-      <ApprovalCard item={makeFileApprovalItem()} sessionId="sess-1" revision={null} />,
+      <ApprovalCard
+        item={makeFileApprovalItem()}
+        sessionId="sess-1"
+        scopeRevision="2026-12-14T20:00:01Z"
+        confirmedFileVersion={null}
+      />,
       client,
     );
     expect(screen.getByTestId("approval-blocked-reason").textContent).toContain("최신 파일");
@@ -201,18 +212,39 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
 
     const shaActionHash = "a".repeat(64);
     expect(isDistinctFileVersion(shaActionHash, shaActionHash)).toBe(false);
-    expect(isDistinctFileVersion("2026-12-14T20:00:01Z", shaActionHash)).toBe(true);
+    expect(isDistinctFileVersion("2026-12-14T20:00:01Z", shaActionHash)).toBe(false);
+    expect(isDistinctFileVersion("rev-42", shaActionHash)).toBe(true);
     renderWithClient(
       <ApprovalCard
         item={makeFileApprovalItem({
           toolInput: { before: "a", after: "b", actionHash: shaActionHash },
         })}
         sessionId="sess-1"
-        revision={shaActionHash}
+        confirmedFileVersion={shaActionHash}
       />,
       client,
     );
     expect(screen.getByTestId("approval-blocked-reason").textContent).toContain("actionHash");
+    expect((screen.getByTestId("approval-allow-once-btn") as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+
+    cleanup();
+
+    renderWithClient(
+      <ApprovalReviewDetail
+        inboxItem={makeInboxApproval({
+          id: "in-ts-only",
+          sessionId: "sess-1",
+          requestId: "req-file-1",
+          updatedAt: "2026-12-14T20:00:01Z",
+        })}
+        approvalItem={makeFileApprovalItem()}
+        sessions={[{ id: "sess-1", projectId: "proj-1" }]}
+      />,
+      client,
+    );
+    expect(screen.getByTestId("approval-blocked-reason").textContent).toContain("최신 파일");
     expect((screen.getByTestId("approval-allow-once-btn") as HTMLButtonElement).disabled).toBe(
       true,
     );
@@ -227,7 +259,8 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
       <ApprovalCard
         item={makeFileApprovalItem()}
         sessionId="sess-1"
-        revision="rev-42"
+        scopeRevision="rev-42"
+        confirmedFileVersion="rev-42"
         onRevisionDraftReady={onDraftReady}
       />,
       client,
@@ -306,7 +339,8 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
       <ApprovalCard
         item={makeFileApprovalItem({ requestId: "req-a" })}
         sessionId="sess-1"
-        revision="rev-1"
+        scopeRevision="rev-1"
+        confirmedFileVersion="rev-1"
       />,
       client,
     );
@@ -350,6 +384,7 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
             updatedAt: "rev-1",
           })}
           approvalItem={makeFileApprovalItem({ requestId: "req-a" })}
+          confirmedFileVersion="rev-1"
           sessions={[{ id: "sess-1", projectId: "proj-1" }]}
         />,
       ),
@@ -470,5 +505,61 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
     expect(bashApprove.disabled).toBe(false);
     fireEvent.click(bashApprove);
     await waitFor(() => expect(onDecide).toHaveBeenCalledWith("allow_once"));
+  });
+
+  it("invalidates live session tool approvals in finally even when decision POST fails with 409", async () => {
+    const hash64 = "b".repeat(64);
+    const pendingBash: SessionToolApprovalRecord = SessionToolApprovalRecordSchema.parse({
+      approvalId: "tapp-409-1",
+      sessionId: "sess-409",
+      turnId: "turn-409",
+      provider: "claude",
+      requestId: "req-409-1",
+      toolName: "Bash",
+      toolInput: { command: "git status --short" },
+      riskLevel: "high",
+      mobileApprovable: false,
+      actionHash: hash64,
+      status: "pending",
+      decision: null,
+      decisionReason: null,
+      decidedBy: null,
+      createdAt: "2026-12-14T10:00:00Z",
+      expiresAt: "2026-12-14T10:02:00Z",
+      decidedAt: null,
+      consumedAt: null,
+    });
+
+    const isMockSpy = vi.spyOn(apiMod, "isMockMode", "get").mockReturnValue(false);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      if (init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            error: { code: "already_decided", message: "Already decided on another device" },
+          }),
+          { status: 409, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ approvals: [pendingBash] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    try {
+      const { queryClient } = renderWithClient(<SessionToolApprovalsList sessionId="sess-409" />);
+      const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+      const approveBtn = await screen.findByTestId("approval-allow-once-btn");
+      fireEvent.click(approveBtn);
+
+      await waitFor(() => {
+        expect(invalidateSpy).toHaveBeenCalledWith({
+          queryKey: sessionToolApprovalsKey("sess-409"),
+        });
+      });
+    } finally {
+      fetchSpy.mockRestore();
+      isMockSpy.mockRestore();
+    }
   });
 });

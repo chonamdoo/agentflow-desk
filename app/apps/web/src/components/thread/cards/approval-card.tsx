@@ -54,7 +54,8 @@ export function ApprovalCard({
   sessionId,
   compact = false,
   plan,
-  revision,
+  scopeRevision,
+  confirmedFileVersion,
   approvalId,
   actionHash,
   disconnected,
@@ -66,7 +67,8 @@ export function ApprovalCard({
   sessionId: string;
   compact?: boolean;
   plan?: string;
-  revision?: string | number | null;
+  scopeRevision?: string | number | null;
+  confirmedFileVersion?: string | number | null;
   approvalId?: string;
   actionHash?: string | null;
   disconnected?: boolean;
@@ -82,7 +84,8 @@ export function ApprovalCard({
       item={item}
       sessionId={sessionId}
       compact={compact}
-      revision={revision}
+      scopeRevision={scopeRevision}
+      confirmedFileVersion={confirmedFileVersion}
       approvalId={approvalId}
       actionHash={actionHash}
       disconnected={disconnected}
@@ -97,7 +100,8 @@ function ActionApprovalCard({
   item,
   sessionId,
   compact,
-  revision,
+  scopeRevision,
+  confirmedFileVersion,
   approvalId,
   actionHash,
   disconnected: disconnectedProp,
@@ -108,7 +112,8 @@ function ActionApprovalCard({
   item: ItemOf<"approval_request">;
   sessionId: string;
   compact: boolean;
-  revision?: string | number | null;
+  scopeRevision?: string | number | null;
+  confirmedFileVersion?: string | number | null;
   approvalId?: string;
   actionHash?: string | null;
   disconnected?: boolean;
@@ -134,7 +139,7 @@ function ActionApprovalCard({
     projectId: session?.projectId ?? null,
     sessionId,
     requestId: item.requestId,
-    revision,
+    revision: scopeRevision,
   });
 
   const [syncedScopeKey, setSyncedScopeKey] = useState(scopeKey);
@@ -157,7 +162,7 @@ function ActionApprovalCard({
   const evidence = extractApprovalEvidence(item, {
     session,
     projectName: project?.name ?? null,
-    revision,
+    confirmedFileVersion,
     actionHash,
     disconnected,
     requireStrictEvidence: requireConfirmDialog,

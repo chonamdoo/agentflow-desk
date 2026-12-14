@@ -63,7 +63,7 @@ function MirroredRequest({ item }: { item: InboxItem }) {
         sessionId={item.sessionId}
         compact
         plan={plan}
-        revision={item.updatedAt}
+        scopeRevision={item.updatedAt}
       />
     );
   }
