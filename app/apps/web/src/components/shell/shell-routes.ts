@@ -185,6 +185,15 @@ export function resolveShellRoute(
     };
   }
 
+  if (path === "/schedules" || path.startsWith("/schedules/")) {
+    return {
+      titleKey: "nav.schedules",
+      customTitle: null,
+      showMobileBottomNav: true,
+      mobileTab: null,
+    };
+  }
+
   return {
     titleKey: "nav.home",
     customTitle: null,

@@ -263,8 +263,8 @@ impl TurnToolApprovalContext {
             created_at.clone(),
             expires_at.clone(),
         );
-        let created = match run_db(&self.db, move |d| {
-            let rec = d.create_session_tool_approval(&CreateSessionToolApprovalInput {
+        let (created, created_estop_epoch) = match run_db(&self.db, move |d| {
+            d.create_session_tool_approval_unless_estopped(&CreateSessionToolApprovalInput {
                 approval_id: &aid_c,
                 session_id: &sid_c,
                 turn_id: &tid_c,
@@ -276,14 +276,18 @@ impl TurnToolApprovalContext {
                 action_hash: &hash_c,
                 created_at: &cat_c,
                 expires_at: &eat_c,
-            })?;
-            let payload = approval_requested_event_payload(&rec);
-            d.append_event(Some(&sid_c), "session.tool_approval.requested", &payload)?;
-            Ok(rec)
+            })
         })
         .await
         {
-            Ok(rec) => rec,
+            Ok(pair) => pair,
+            Err(af_desk_db::DbError::Forbidden {
+                code: "estop_active",
+                ..
+            }) => {
+                self.broker.remove_waiter(&approval_id);
+                return ToolApprovalVerdict::Cancelled;
+            }
             Err(_) => {
                 self.broker.remove_waiter(&approval_id);
                 return ToolApprovalVerdict::Deny {
@@ -331,6 +335,22 @@ impl TurnToolApprovalContext {
             action_hash,
         );
         let now_rfc = Utc::now().to_rfc3339();
+        let sid_stop = self.session_id.clone();
+        let estop_blocked = run_db(&self.db, move |d| {
+            let af_bound = d
+                .get_session(&sid_stop)
+                .map(|s| s.is_af_bound())
+                .unwrap_or(false);
+            let (estop_now, _, epoch_now) = d.get_estop_state()?;
+            Ok(!af_bound && (estop_now || epoch_now != created_estop_epoch))
+        })
+        .await
+        .unwrap_or(true);
+        if estop_blocked {
+            self.expire_unconsumed_and_notify(&created.approval_id, "estop_active")
+                .await;
+            return ToolApprovalVerdict::Cancelled;
+        }
         match run_db(&self.db, move |d| {
             d.consume_approved_session_tool_action(&ConsumeSessionToolApprovalInput {
                 approval_id: &aid_k,
@@ -403,6 +423,25 @@ impl TurnToolApprovalContext {
         }
     }
 
+    async fn expire_unconsumed_and_notify(&self, approval_id: &str, reason: &str) {
+        let aid = approval_id.to_string();
+        let reason_owned = reason.to_string();
+        let sid = self.session_id.clone();
+        let now_rfc = Utc::now().to_rfc3339();
+        let expired = run_db(&self.db, move |d| {
+            let rec = d.expire_unconsumed_session_tool_approval(&aid, &reason_owned, &now_rfc)?;
+            if let Some(ref updated) = rec {
+                let payload = approval_resolved_event_payload(updated);
+                d.append_event(Some(&sid), "session.tool_approval.resolved", &payload)?;
+            }
+            Ok(rec.is_some())
+        })
+        .await;
+        if matches!(expired, Ok(true)) {
+            sync_db_events_and_notify(&self.db, &self.realtime).await;
+        }
+    }
+
     async fn lookup_denial_reason(&self, approval_id: &str) -> String {
         let aid = approval_id.to_string();
         match run_db(&self.db, move |d| d.get_session_tool_approval(&aid)).await {
@@ -433,24 +472,6 @@ async fn wait_opt_cancel(rx: Option<watch::Receiver<bool>>) {
         }
         None => std::future::pending::<()>().await,
     }
-}
-
-pub fn approval_requested_event_payload(rec: &SessionToolApprovalRecord) -> Value {
-    json!({
-        "approvalId": rec.approval_id,
-        "sessionId": rec.session_id,
-        "turnId": rec.turn_id,
-        "provider": rec.provider,
-        "requestId": rec.request_id,
-        "toolName": rec.tool_name,
-        "toolInput": rec.tool_input,
-        "riskLevel": rec.risk_level,
-        "mobileApprovable": rec.mobile_approvable,
-        "actionHash": rec.action_hash,
-        "status": rec.status,
-        "createdAt": rec.created_at,
-        "expiresAt": rec.expires_at,
-    })
 }
 
 pub fn approval_resolved_event_payload(rec: &SessionToolApprovalRecord) -> Value {
@@ -1018,6 +1039,27 @@ async fn handle_decision(
         return ctx.err(StatusCode::FORBIDDEN, code, &msg);
     }
 
+    if decision == TOOL_APPROVAL_DECISION_APPROVE {
+        let host_mode = ctx.host_state.current_mode();
+        let sid_stop = existing.session_id.clone();
+        let stop_check = run_db(ctx.db, move |d| {
+            let af_bound = d
+                .get_session(&sid_stop)
+                .map(|s| s.is_af_bound())
+                .unwrap_or(false);
+            if af_bound && host_mode == crate::config::HostMode::Normal {
+                return Ok(Ok(()));
+            }
+            Ok(crate::policy_shadow::enforce_stop_policy(
+                d, host_mode, false, false,
+            ))
+        })
+        .await;
+        if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+            return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
+        }
+    }
+
     let (aid_u, sid_u, hash_u, dec_u, actor_u, now_rfc) = (
         approval_id.to_string(),
         expected_session_id.map(ToString::to_string),
@@ -1257,5 +1299,52 @@ mod tests {
         let deny_json: Value = serde_json::from_str(&deny_line).expect("deny json");
         assert_eq!(deny_json["response"]["response"]["behavior"], "deny");
         assert_eq!(deny_json["response"]["response"]["message"], "denied");
+    }
+
+    #[tokio::test]
+    async fn request_approval_cancels_with_zero_rows_when_estop_active_for_non_af_session() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open memory db"),
+        );
+        let (sess, _) = db
+            .create_session(&json!({
+                "role": "agent",
+                "provider": "claude",
+                "title": "Non-AF",
+                "cwd": "/tmp"
+            }))
+            .expect("create session");
+        db.set_estop_with_expired_approvals(true)
+            .expect("enable estop");
+
+        let broker = Arc::new(ToolApprovalBroker::default());
+        let realtime = Arc::new(Batch4State::default());
+        let ctx = TurnToolApprovalContext {
+            db: Arc::clone(&db),
+            broker: Arc::clone(&broker),
+            realtime,
+            session_id: sess.id.clone(),
+            turn_id: "turn-1".to_string(),
+            provider: "claude".to_string(),
+            cwd: Some(std::env::temp_dir()),
+        };
+        let verdict = ctx
+            .request_approval(
+                LiveToolApprovalInput {
+                    request_id: "req-blocked-by-estop",
+                    tool_name: "Bash",
+                    acp_kind: None,
+                    tool_input: &json!({ "command": "echo hi" }),
+                },
+                None,
+            )
+            .await;
+        assert_eq!(verdict, ToolApprovalVerdict::Cancelled);
+        assert!(
+            db.list_session_tool_approvals(Some(&sess.id), None, "2026-12-07T10:00:01Z")
+                .expect("list approvals")
+                .is_empty()
+        );
     }
 }
