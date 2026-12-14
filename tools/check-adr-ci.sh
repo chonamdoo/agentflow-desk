@@ -174,6 +174,7 @@ SERVER_TEST_TARGETS=(
   "bot_dashboard_n01_e2e"
   "routine_boundaries_n03_e2e"
   "c53_swarm_parallel_retry_e2e"
+  "review_quota_db_adapter"
 )
 
 SERVER_LIB_TEST_FILTERS=(
