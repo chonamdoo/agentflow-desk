@@ -43,6 +43,7 @@ pub mod schedule_pane;
 pub mod selectable_text;
 pub mod self_improvement;
 pub mod settings_general;
+pub mod settings_updates;
 pub mod setup_view;
 pub mod studios_think_pane;
 pub mod task_pane;

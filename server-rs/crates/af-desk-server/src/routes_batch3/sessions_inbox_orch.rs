@@ -88,6 +88,7 @@ pub(crate) enum SessionTurnDispatchError {
     Db(DbError),
     Attachment(AttachmentError),
     CapabilityUnavailable,
+    Recall(crate::conversation_recall::RecallError),
 }
 
 impl From<DbError> for SessionTurnDispatchError {
@@ -119,6 +120,9 @@ fn session_turn_error_response(
                 ctx.csp_host,
                 ctx.skip_csp,
             )
+        }
+        SessionTurnDispatchError::Recall(recall_err) => {
+            recall_err.into_response(ctx.csp_host, ctx.skip_csp)
         }
     }
 }
@@ -399,6 +403,9 @@ pub(crate) fn dispatch_error_pair(err: SessionTurnDispatchError) -> (String, Str
             crate::providers::CAPABILITY_UNAVAILABLE_CODE.to_string(),
             crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
         ),
+        SessionTurnDispatchError::Recall(recall_err) => {
+            (recall_err.code.to_string(), recall_err.message)
+        }
     }
 }
 
@@ -425,6 +432,8 @@ async fn dispatch_session_turn_action_locked(
     let act = action.clone();
     let sid_c = sid.clone();
     let data_dir_for_db = env.data_dir.to_path_buf();
+    let actor_for_db = env.actor.to_string();
+    let mut body = body;
     let granted = grant.cloned();
     let metrics_enabled = crate::decision_metrics::is_enabled();
     let host_mode = env.state.current_host_mode();
@@ -505,8 +514,23 @@ async fn dispatch_session_turn_action_locked(
                 )?,
             }
         };
+        let pending_recall_audit = if !is_control {
+            match crate::conversation_recall::validate_and_prepare_session_message_quotes_on_db(
+                db,
+                &data_dir_for_db,
+                &actor_for_db,
+                &sid_c,
+                &mut body,
+            ) {
+                Ok(pending_audit) => pending_audit,
+                Err(recall_err) => return Ok(Err(recall_err)),
+            }
+        } else {
+            None
+        };
         let models = (selection.as_ref(), &effort_patch);
-        let val = if !is_control && (pending.has_uploads() || extract_prompt_text(&body).is_some())
+        let turn_append_res = if !is_control
+            && (pending.has_uploads() || extract_prompt_text(&body).is_some())
         {
             let prov_key = crate::policy_shadow::last_turn_provenance_key(&sid_c);
             let narrow = |previous: &str| {
@@ -523,19 +547,34 @@ async fn dispatch_session_turn_action_locked(
                 models,
                 (role_guard.as_ref(), &prior, Some(&mut || pending.publish())),
                 origin,
-            )?
+            )
         } else {
-            db.append_session_turn_guarded(
-                &sid_c,
-                &act,
-                &body,
-                models,
-                role_guard.as_ref(),
-                origin,
-            )?
+            db.append_session_turn_guarded(&sid_c, &act, &body, models, role_guard.as_ref(), origin)
+        };
+        let val = match turn_append_res {
+            Ok(v) => v,
+            Err(DbError::Conflict {
+                code: af_desk_db::conversation_recall::ERR_IDEMPOTENCY_KEY_CONFLICT,
+                message,
+            }) => {
+                crate::conversation_recall::record_idempotency_conflict_deny_on_db(
+                    db,
+                    &actor_for_db,
+                    &sid_c,
+                    &body,
+                );
+                return Err(DbError::Conflict {
+                    code: af_desk_db::conversation_recall::ERR_IDEMPOTENCY_KEY_CONFLICT,
+                    message,
+                });
+            }
+            Err(err) => return Err(err),
         };
         let saved_attachments = pending.finish();
         let is_duplicate = val.get("duplicate").and_then(Value::as_bool) == Some(true);
+        if !is_duplicate && let Some(ref audit) = pending_recall_audit {
+            audit.record_allow(db, &sid_c);
+        }
         if metrics_enabled
             && origin == TurnOrigin::Owner
             && !is_control
@@ -586,15 +625,16 @@ async fn dispatch_session_turn_action_locked(
                 user_turn_id: grant.user_turn_id(&turn_id).to_string(),
                 grant,
             });
-            Ok((
+            Ok(Ok((
                 val,
                 Some((session, thread_id, turn_id, prompt, attachments, turn_wake)),
-            ))
+            )))
         } else {
-            Ok((val, None))
+            Ok(Ok((val, None)))
         }
     })
-    .await?;
+    .await?
+    .map_err(SessionTurnDispatchError::Recall)?;
 
     if val.get("duplicate").and_then(Value::as_bool) != Some(true) {
         if interrupts_queued {
@@ -1018,6 +1058,19 @@ async fn handle_home_project_request(
             "targetProjectId or projectName is required",
         );
     }
+    let guard_ctx = ctx.as_material_guard();
+    if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
+        &guard_ctx,
+        &body,
+        crate::project_materials::MaterialSendTarget::HomeProjectRequest {
+            target_project_id: target_project_id.as_deref(),
+            project_name: project_name.as_deref(),
+        },
+    )
+    .await
+    {
+        return *resp;
+    }
     let target_epoch = body_str(&body, "targetEpoch").map(str::to_string);
     let home_message_id = body_str(&body, "homeMessageId").map_or_else(new_uuid, str::to_string);
     let request_id = body_str(&body, "requestId").map_or_else(new_uuid, str::to_string);
@@ -1411,6 +1464,21 @@ pub async fn handle(
         if let Err(att_err) = validate_chat_attachments(&body) {
             return Some(ctx.err(att_err.status, att_err.code, &att_err.message));
         }
+        let guard_ctx = ctx.as_material_guard();
+        let target_project_id = body
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
+            &guard_ctx,
+            &body,
+            crate::project_materials::MaterialSendTarget::SessionCreate { target_project_id },
+        )
+        .await
+        {
+            return Some(*resp);
+        }
         if body
             .get("id")
             .and_then(Value::as_str)
@@ -1614,11 +1682,45 @@ pub async fn handle(
                 input_obj.insert("effort".to_string(), Value::String(norm));
             }
         }
+        if let Some(obj) = resolved.as_object_mut() {
+            obj.remove("appliedQuotes");
+        }
+        let create_project_id = resolved
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let create_actor = ctx.actor.to_string();
+        let create_data_dir = ctx.data_dir.to_path_buf();
+        let create_quote_check = run_db(ctx.db, move |db| {
+            let mut body_for_quotes = body;
+            match crate::conversation_recall::validate_and_prepare_session_create_quotes_on_db(
+                db,
+                &create_data_dir,
+                &create_actor,
+                create_project_id.as_deref(),
+                has_initial_turn,
+                &mut body_for_quotes,
+            ) {
+                Ok(pending_audit) => Ok(Ok((body_for_quotes, pending_audit))),
+                Err(recall_err) => Ok(Err(recall_err)),
+            }
+        })
+        .await;
+        let (body, create_pending_recall_audit) = match create_quote_check {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(recall_err)) => {
+                return Some(recall_err.into_response(ctx.csp_host, ctx.skip_csp));
+            }
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
         let created_res = run_db(ctx.db, move |db| db.create_session(&resolved)).await;
         let (mut session, mut seq) = match created_res {
             Ok(pair) => pair,
             Err(err) => return Some(db_error_response(err, &b1)),
         };
+        let mut created_applied_quotes: Option<Value> = None;
         if has_initial_turn {
             let data_dir_for_att = ctx.data_dir.to_path_buf();
             let sid_att = session.id.clone();
@@ -1658,16 +1760,18 @@ pub async fn handle(
                     initial_guard.as_ref(),
                     TurnOrigin::Owner,
                 )?;
-                if turn_val.get("duplicate").and_then(Value::as_bool) != Some(true) {
+                let is_dup = turn_val.get("duplicate").and_then(Value::as_bool) == Some(true);
+                if !is_dup {
+                    if let Some(ref audit) = create_pending_recall_audit {
+                        audit.record_allow(db, &sid_c);
+                    }
                     crate::policy_shadow::record_last_turn_provenance_db(
                         db,
                         &sid_c,
                         create_provenance,
                     )?;
                 }
-                if turn_val.get("duplicate").and_then(Value::as_bool) != Some(true)
-                    && !saved_attachments.is_empty()
-                {
+                if !is_dup && !saved_attachments.is_empty() {
                     register_saved_attachments_as_artifacts_on_db(
                         db,
                         &data_dir_for_db,
@@ -1693,6 +1797,7 @@ pub async fn handle(
                 Ok((refreshed, turn_val, attachments)) => {
                     session = refreshed;
                     seq = turn_val.get("seq").and_then(Value::as_i64).unwrap_or(seq);
+                    created_applied_quotes = turn_val.get("appliedQuotes").cloned();
                     let thread_id = turn_val
                         .get("threadId")
                         .and_then(Value::as_str)
@@ -1729,14 +1834,18 @@ pub async fn handle(
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
         }
         registry.session(&mut session);
+        let mut resp_payload = json!({
+            "status": "started",
+            "sessionId": session.id,
+            "session": session,
+            "seq": seq
+        });
+        if let Some(applied) = created_applied_quotes {
+            resp_payload["appliedQuotes"] = applied;
+        }
         return Some(json_response_opts(
             StatusCode::CREATED,
-            &json!({
-                "status": "started",
-                "sessionId": session.id,
-                "session": session,
-                "seq": seq
-            }),
+            &resp_payload,
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -2186,6 +2295,26 @@ pub async fn handle(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
+                if action == "messages" {
+                    let guard_ctx = ctx.as_material_guard();
+                    let body_project_id = body
+                        .get("projectId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
+                        &guard_ctx,
+                        &body,
+                        crate::project_materials::MaterialSendTarget::SessionMessage {
+                            session_id: &sid,
+                            body_project_id,
+                        },
+                    )
+                    .await
+                    {
+                        return Some(*resp);
+                    }
+                }
                 return Some(
                     match dispatch_session_turn_action(
                         ctx,

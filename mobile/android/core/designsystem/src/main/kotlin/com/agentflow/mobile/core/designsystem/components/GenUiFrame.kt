@@ -37,6 +37,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotIdentity
@@ -109,7 +110,7 @@ fun BandedFrame(
             modifier = Modifier.weight(1f).padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
                 Icon(DsIcons.Layers, null, tint = tokens.fg3, modifier = Modifier.size(16.dp))
                 Text("$botName 봇이 그린 화면", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
             }
@@ -147,7 +148,7 @@ fun GenUiFormFields(
                             .heightIn(min = 52.dp)
                             .background(tokens.sunk, fieldShape)
                             .border(1.dp, tokens.line2, fieldShape)
-                            .padding(horizontal = 16.dp),
+                            .padding(horizontal = AgentFlowSpacing.s4u),
                         contentAlignment = Alignment.CenterStart,
                     ) {
                         if ((values[field.id] ?: "").isEmpty() && field.placeholder.isNotEmpty()) {
@@ -253,8 +254,8 @@ private fun AllowedBody(
                         .border(if (isSelected) 2.dp else 1.dp, if (isSelected) tokens.ember else tokens.line, shape)
                         .semantics { selected = isSelected }
                         .clickable(enabled = optionsEnabled, role = Role.RadioButton) { onOptionSelected(result.id, option.id) }
-                        .padding(12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        .padding(AgentFlowSpacing.s3u),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -283,7 +284,7 @@ private fun AllowedBody(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(tokens.sunk, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                        .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s2u),
                 ) {
                     row.forEach { cell ->
                         Text(cell, style = MaterialTheme.typography.bodyMedium, color = tokens.fg, modifier = Modifier.weight(1f))
@@ -299,7 +300,7 @@ private fun AllowedBody(
                     .background(tokens.s2, RoundedCornerShape(12.dp))
                     .border(1.dp, tokens.line, RoundedCornerShape(12.dp))
                     .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
                 if (result.payload.previewLive) {
                     Text("실시간 미리보기", style = MaterialTheme.typography.labelMedium, color = tokens.done)

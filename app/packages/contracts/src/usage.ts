@@ -112,6 +112,7 @@ export type UsageSettingsResponse = z.infer<typeof UsageSettingsResponse>;
 export const UsageQuery = z.object({
   from: z.iso.date(),
   to: z.iso.date(),
+  tzOffsetMinutes: z.int().min(-840).max(840).optional(),
   projectId: Id.optional(),
   provider: ProviderId.optional(),
   model: z.string().optional(),

@@ -89,7 +89,7 @@ public struct GenUiFrameView: View {
         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous).fill(palette.s1))
         .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous))
         .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.xl, color: palette.hl))
-        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
         .sheet(isPresented: $isSheetPresented) {
             formSheet(palette: palette)
         }
@@ -229,7 +229,7 @@ public struct GenUiFrameView: View {
                         RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
                             .strokeBorder(
                                 focusedField == field.id ? bandColor.opacity(0.64) : palette.line,
-                                lineWidth: focusedField == field.id ? 2 : 1
+                                lineWidth: focusedField == field.id ? AgentFlowBorder.thick : AgentFlowBorder.hairline
                             )
                     )
                     .foregroundStyle(palette.fg)
@@ -307,7 +307,7 @@ public struct GenUiFrameView: View {
                             .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(isSelected ? palette.s3 : palette.s2))
                             .overlay(
                                 RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
-                                    .strokeBorder(isSplitChoice ? palette.needs.opacity(0.45) : Color.clear)
+                                    .strokeBorder(isSplitChoice ? palette.needs.opacity(AgentFlowOpacity.muted) : Color.clear, lineWidth: AgentFlowBorder.hairline)
                             )
                         }
                         .buttonStyle(.plain)
