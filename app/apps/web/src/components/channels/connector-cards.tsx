@@ -225,9 +225,9 @@ export function ConnectorCards({
               data-testid={`connector-card-${connector.provider}`}
               className="card flex flex-col gap-3 p-4"
             >
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex flex-col gap-1">
-                  <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex min-w-0 flex-col gap-1">
+                  <div className="flex flex-wrap items-center gap-2">
                     <h2 className="t-ui font-semibold text-fg">
                       {MESSENGER_PROVIDER_LABELS[connector.provider]}
                     </h2>
@@ -284,6 +284,7 @@ export function ConnectorCards({
                       type="button"
                       size="sm"
                       variant="ghost"
+                      aria-label={`${MESSENGER_PROVIDER_LABELS[connector.provider]} ${isKo ? "연결 해제" : "Disconnect"}`}
                       data-testid={`connector-disconnect-btn-${connector.provider}`}
                       onClick={() =>
                         void handleDisconnect(connector.provider, connector.connectorId)
@@ -333,6 +334,7 @@ export function ConnectorCards({
                     type="button"
                     size="xs"
                     variant="ghost"
+                    aria-label={`${MESSENGER_PROVIDER_LABELS[connector.provider]} ${isKo ? "웹훅 주소 복사" : "Copy webhook URL"}`}
                     onClick={() => void copyWebhookUrl(connector.provider, connector.webhookPath)}
                   >
                     {copiedProvider === connector.provider ? (

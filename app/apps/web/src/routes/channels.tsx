@@ -164,7 +164,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
         }
       />
 
-      <div className="flex items-center gap-0.5 border-b border-line px-4 sm:px-6">
+      <div className="flex shrink-0 flex-wrap items-center gap-0.5 border-b border-line px-4 sm:px-6">
         {CHANNEL_TABS.map((tab) => {
           const active = activeTab === tab.id;
           return (
